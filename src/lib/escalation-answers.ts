@@ -46,7 +46,8 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
-import { appendLedger, type LedgerWriterDeps } from "./ledger.js";
+import { appendLedger, appendLedgerWhole, type LedgerWriterDeps } from "./ledger.js";
+import { readLiveLedgerRows } from "./live-ledger-tail.js";
 import { appendQuestionAnswer, type QuestionAnswerEntry } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { contributionOriginFromRest, feedbackContentDigest, observeFeedbackSource, readAdmissionRestAsync,
@@ -73,6 +74,7 @@ import {
   splitConcatenatedJsonPages,
   tryEscalateAsync,
   type AsyncIssueGateway,
+  type EscalateDeps,
   type Escalation,
   type OpenIssue,
 } from "./escalate.js";
@@ -412,16 +414,19 @@ function operatorRefusal(
 /** W1-T13223: text only the fleet writes on an escalation issue. Fleet automation can post as an operator's own
  *  login (at least 105 dedup observations and 13 revalidation refreshes by cao825 since 2026-11-01), so authorship
  *  alone cannot tell the fleet from the operator; these bodies are never an answer, whoever posted them. */
-const FLEET_AUTHORED_TEXT: readonly RegExp[] = [
+const FLEET_OBSERVATION_TEXT: readonly RegExp[] = [
   /^Another escalation observed the same condition \(/,
   /^Still open as of \S+ \(issue-revalidation garden, /,
-  /_Opened automatically by Remudero \(MASTER-PLAN §4 escalation taxonomy\)/,
 ];
 
-/** Whether a comment body is the fleet's own writing ({@link FLEET_AUTHORED_TEXT}). Exported for a direct unit test. */
-export function isFleetAuthoredText(body: string): boolean {
+/** The live fleet's observation comments start with a producer heading, including under an operator login. */
+export function isFleetObservationText(body: string): boolean {
   const text = body.trimStart();
-  return FLEET_AUTHORED_TEXT.some((re) => re.test(text));
+  return FLEET_OBSERVATION_TEXT.some((re) => re.test(text));
+}
+
+export function isFleetAuthoredText(body: string): boolean {
+  return isFleetObservationText(body) || /_Opened automatically by Remudero \(MASTER-PLAN §4 escalation taxonomy\)/.test(body);
 }
 
 /** OWNER-ONLY for a reaction — a login match against `ownerLogin` (see this module's header for
@@ -517,6 +522,28 @@ function readRecordedQuestionOrigins(root: string) {
     }
   }
   return { origins, legacyReactionAnswers };
+}
+
+/** Record the no-op choice in the answer ledger. These host notices have no task or fix round to steer. */
+export function recordFleetDefaultAnswer(
+  issue: { issueUrl: string; issueNumber?: number; taskId: string; openedAtMs: number; option: string },
+  deps: Pick<EscalateDeps, "ledgerPath" | "runId">,
+): boolean {
+  const origin = `fleet-default:${issue.issueUrl}`;
+  const rows = readLiveLedgerRows(deps.ledgerPath);
+  for (const row of rows) {
+    if (row.task_id !== issue.taskId || (row.step !== "panel.question_answered" && row.step !== "panel.escalation_replied")) continue;
+    if (typeof row.origin === "string" && row.origin.startsWith("fleet-default:")) continue;
+    const issueReply = /^issue#(\d+):/.exec(String(row.origin));
+    if (issueReply ? Number(issueReply[1]) === issue.issueNumber : Date.parse(String(row.ts)) >= issue.openedAtMs) return false;
+  }
+  if (rows.some((row) => row.step === "panel.question_answered" && row.origin === origin)) return true;
+  if (!appendLedgerWhole(deps.ledgerPath, {
+    run_id: deps.runId, task_id: issue.taskId, step: "panel.question_answered",
+    issue_url: issue.issueUrl, answer: issue.option, origin, authority: "fleet-default",
+    recorded_to_question_store: false,
+  })) throw new Error("could not record the fleet default answer");
+  return true;
 }
 
 /** W1-T8511: the feedback record a `TRIAGE-<feedback id>` escalation grills — any id shape (an `fb-*` capture or a

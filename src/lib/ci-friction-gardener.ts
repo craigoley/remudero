@@ -2667,10 +2667,28 @@ const WORKFLOW_DIR = ".github/workflows/";
 const isWorkflowOwned = (owner: CiFrictionOwner): boolean => owner.files.length > 0 && owner.files.every(file => file.startsWith(WORKFLOW_DIR));
 const WORKFLOW_RUNNERS = new Set(["node", "bash", "sh", "tsx"]);
 
-/** The first src/ or scripts/ path a shell line hands to `node`, `bash`, `sh` or `tsx` (flags and `npx` skipped). */
-function invokedRepoPath(line: string): string | undefined {
+type NpmScripts = Readonly<Record<string, unknown>>;
+
+/** The package.json scripts a workflow's `npm run` names; none when the file is absent or unreadable, so such a step names no file. */
+function npmScriptsOf(search: OwnerSearch): NpmScripts {
+  try {
+    return (JSON.parse(search.readSource?.("package.json") ?? "{}") as { scripts?: NpmScripts } | null)?.scripts ?? {};
+  } catch {
+    return {}; // Reason: the job then has no owner and says so, as it did before npm scripts were read.
+  }
+}
+
+/** The first src/ or scripts/ path a shell line hands to `node`, `bash`, `sh` or `tsx` (flags and `npx` skipped), or that the
+ *  package.json script it starts with `npm run` hands to one. A path after `--` is that script's argument, not an invocation. */
+function invokedRepoPath(line: string, npmScripts: NpmScripts): string | undefined {
   for (const command of line.split(/[;&|()]+/)) {
     const tokens = command.trim().split(/\s+/).map(token => token.replace(/^["']|["']$/g, ""));
+    if (tokens[0] === "npm" && tokens[1] === "run") {
+      const text = npmScripts[tokens.slice(2).find(token => !token.startsWith("-")) ?? ""];
+      const path = typeof text === "string" ? invokedRepoPath(text, {}) : undefined;
+      if (path !== undefined) return path;
+      continue;
+    }
     const runner = tokens.findIndex(token => WORKFLOW_RUNNERS.has(token));
     if (runner < 0) continue;
     for (const token of tokens.slice(runner + 1)) {
@@ -2681,30 +2699,54 @@ function invokedRepoPath(line: string): string | undefined {
   return undefined;
 }
 
-/** W1-T13525: a workflow file is never a remedy's owner. The shard names the src/ or scripts/ file the declaring job's run
- *  steps invoke with node or bash; a job whose steps invoke none (or a workflow this cannot read) has no owner, and says why. */
+interface WorkflowSteps { steps: unknown[]; ranBy: string; unmatchedProducerCount?: number }
+
+/** The steps that produce a job's check. A job switched off with `if: false` only keeps the check's name: ci.yml's light gates run
+ *  as steps of one other job, each under the id of the check it reports, so that one step answers for the switched-off job. */
+function checkProducingSteps(jobs: Record<string, { if?: unknown; steps?: unknown }> | undefined, jobId: string): WorkflowSteps {
+  const stepsOf = (id: string): unknown[] => { const steps = jobs?.[id]?.steps; return Array.isArray(steps) ? steps : []; };
+  if (jobs?.[jobId]?.if !== false) return { steps: stepsOf(jobId), ranBy: `job ${jobId}` };
+  const hosts = Object.keys(jobs).flatMap(host => host === jobId ? [] : stepsOf(host)
+    .filter(step => (step as { id?: unknown } | null)?.id === jobId).map(step => ({ steps: [step], ranBy: `step ${jobId} of job ${host}` })));
+  return hosts.length === 1 ? hosts[0]! : { steps: [], ranBy: `job ${jobId}`, unmatchedProducerCount: hosts.length };
+}
+
+/** W1-T13525: a workflow file is never a remedy's owner. The shard names the src/ or scripts/ file that the steps producing the check
+ *  ({@link checkProducingSteps}) run with node, bash or npm; a check whose steps run none (or a workflow this cannot read) has no owner, and says why. */
 export function ciFrictionWorkflowScriptOwner(owner: CiFrictionOwner, search: OwnerSearch): CiFrictionOwner | { refusal: string } {
   const file = owner.files[0]!;
   const refuse = (why: string) => ({ refusal: `${file} declares the job for this check, but ${why}, so no remedy can be drafted against it` });
   const jobId = /declares job (\S+) for /.exec(owner.why.join("\n"))?.[1];
   if (jobId === undefined) return refuse("the owner names no job");
-  let steps: unknown;
+  let produced: WorkflowSteps;
   try {
     const document = parseDocument(search.readSource?.(file) ?? "");
-    steps = (document.toJS() as { jobs?: Record<string, { steps?: unknown }> } | null)?.jobs?.[jobId]?.steps;
+    produced = checkProducingSteps((document.toJS() as { jobs?: Record<string, { if?: unknown; steps?: unknown }> } | null)?.jobs, jobId);
   } catch (error) {
     const reason = `it could not be read (${String((error as Error)?.message ?? error).split("\n")[0]})`;
     return refuse(reason);
   }
-  for (const step of Array.isArray(steps) ? steps : []) {
+  const npmScripts = npmScriptsOf(search);
+  for (const step of produced.steps) {
     const run = typeof (step as { run?: unknown } | null)?.run === "string" ? (step as { run: string }).run : "";
     for (const line of run.split("\n")) {
-      const script = invokedRepoPath(line);
+      const script = invokedRepoPath(line, npmScripts);
       if (script !== undefined && search.fileExists(script))
-        return { ...owner, files: [script], why: [`${script}: run by job ${jobId} in ${file}`, ...owner.why] };
+        return { ...owner, files: [script], why: [`${script}: run by ${produced.ranBy} in ${file}`, ...owner.why] };
     }
   }
-  return refuse(`job ${jobId}'s run steps invoke no tracked src/ or scripts/ file`);
+  const missing = produced.unmatchedProducerCount === undefined ? ""
+    : `; found ${produced.unmatchedProducerCount} matching steps with id ${jobId} for this switched-off job`;
+  return refuse(`job ${jobId}'s run steps invoke no tracked src/ or scripts/ file${missing}`);
+}
+
+/** A script found for the check is part of the evidence, so a cause held because none was found is reconsidered once. While none
+ *  is found the evidence is the declaring job alone, and the hold stands. */
+function evidenceWithScript(evidence: CiFrictionOwnershipEvidence | undefined, owner: CiFrictionOwner | undefined, search: OwnerSearch): CiFrictionOwnershipEvidence | undefined {
+  if (!evidence || !owner || !isWorkflowOwned(owner)) return evidence;
+  const scripted = ciFrictionWorkflowScriptOwner(owner, search);
+  return "refusal" in scripted ? evidence
+    : { ...evidence, fingerprint: createHash("sha256").update(`${evidence.fingerprint}:${scripted.files[0]}`).digest("hex") };
 }
 
 /**
@@ -2782,7 +2824,7 @@ export function ciFrictionLadder(input: {
     const owner = located && !located.files.every(isCiFrictionTestFile) ? located : undefined;
     if (!owner && !pagesAPerson) continue;
     const testAlone = located && !owner ? `; the failing test ${located.failingTest ?? located.files[0]} imports no src/ or scripts/ module at runtime (no located runtime import)` : "";
-    const evidence = input.ownerSearch.evidence?.(key, details, owner);
+    const evidence = evidenceWithScript(input.ownerSearch.evidence?.(key, details, owner), owner, input.ownerSearch);
     let reconsideration: CiFrictionOwnershipReconsideration | undefined;
     if (held) {
       line.state = "escalated";

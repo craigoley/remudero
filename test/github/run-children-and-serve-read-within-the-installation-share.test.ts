@@ -7,7 +7,7 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, test, type TestContext } from "node:test";
+import { after, afterEach, test, type TestContext } from "node:test";
 
 import { configPath } from "#src/lib/config.js";
 import type { Config } from "#src/lib/config-schema.js";
@@ -26,6 +26,21 @@ import { buildServeRoutes, type ServeDeps } from "#src/lib/serve.js";
 import { DEFAULT_SWEEP_POLICY } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { runChildMain } from "#src/run-child-main.js";
+
+// W1-T14116: this suite owns its config HOME even without the shared test setup.
+const originalHome = process.env.HOME;
+const suiteHome = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}installation-share-home-`));
+process.env.HOME = suiteHome;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(suiteHome, { recursive: true, force: true });
+});
+
+test("W1-T14116 criterion 6: the installation-share suite writes config only in its own HOME", () => {
+  assert.equal(configPath(), join(suiteHome, ".config", "remudero", "config.json"));
+  assert.equal(process.env.HOME, suiteHome);
+});
 
 const INSTALLATION = "155256285";
 const LIMIT = 15_000;

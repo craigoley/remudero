@@ -8,8 +8,10 @@ import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative } from "node:path";
+import type { CallExpression, Module } from "@swc/core";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -803,6 +805,45 @@ function adoptionTokens(text: string): string[] {
   return text.match(/[A-Za-z_$][\w$]*/g) ?? [];
 }
 
+/** Collect imported bindings invoked as the right operand of a nullish coalescing callee. */
+function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
+  const called = new Set<string>();
+  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and nearly
+  // every rmd command imports this module, the read-only inspection included.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
+  let parsed: Module;
+  try {
+    parsed = parseSync(file.text, { syntax: "typescript", tsx: /\.[jt]sx$/.test(file.rel) });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "GenericFailure") throw error;
+    // Incomplete source can still supply the scanner's existing direct-call evidence.
+    return called;
+  }
+  // SWC's binding contexts distinguish the import from a local with the same spelling.
+  const importContexts = new Map<string, unknown>();
+  for (const node of parsed.body) {
+    if (node.type !== "ImportDeclaration") continue;
+    for (const { local } of node.specifiers) {
+      if ("ctxt" in local) importContexts.set(local.value, local.ctxt);
+    }
+  }
+  function visit(node: unknown): void {
+    if (node === null || typeof node !== "object") return;
+    if ("type" in node && node.type === "CallExpression") {
+      const { callee } = node as CallExpression;
+      const expression = callee.type === "ParenthesisExpression" ? callee.expression : callee;
+      if (expression.type === "BinaryExpression" && expression.operator === "??" &&
+          expression.right.type === "Identifier" && "ctxt" in expression.right &&
+          importContexts.get(expression.right.value) === expression.right.ctxt) {
+        called.add(expression.right.value);
+      }
+    }
+    for (const child of Object.values(node)) visit(child);
+  }
+  visit(parsed);
+  return called;
+}
+
 /** SHAPE 1 — symbol with no caller. Scans every `export function`/`export const` in `src/lib/**`
  *  (never `src/run-task.ts`, a wiring surface with exactly one caller by construction) and
  *  reports one with no reference outside its own definition, the same two shapes
@@ -819,6 +860,8 @@ function scanUnadoptedSymbols(
   const findings: AdoptionFinding[] = [];
   const seen = new Set<string>();
   const sources = reachableAdoptionSources(corpus);
+  const sourceFiles = new Map(corpus.map((file) => [file.rel, file]));
+  const calledFallbacks = new Map<string, Set<string>>();
   const testTokens = new Set(corpus.filter((f) => f.isTest).flatMap((f) => adoptionTokens(stripAdoptionText(f.text, true))));
   for (const file of corpus) {
     if (!file.rel.startsWith("src/lib/") || file.isTest) continue;
@@ -845,12 +888,22 @@ function scanUnadoptedSymbols(
           if (!localName) continue;
           // A spread (`...name`) is a read; a member access (`obj.name`) is not.
           const notMember = "(?<![\\w$])(?<!(?<!\\.\\.)\\.)";
+          const local = escapeAdoptionRegExp(localName);
           const evidence = isPlainValueConst
-            ? new RegExp(`${notMember}${escapeAdoptionRegExp(localName)}(?![\\w$])`)
-            : new RegExp(`${notMember}${escapeAdoptionRegExp(localName)}\\s*\\(`);
+            ? new RegExp(`${notMember}${local}(?![\\w$])`)
+            : new RegExp(`${notMember}${local}\\s*\\(`);
           if (evidence.test(executable)) {
             reached = true;
             break;
+          }
+          // Parse only likely fallback callers, once per file. The token sequence alone can also
+          // occur in an argument to a function that returns the callee, as in `get(override ?? fn)()`.
+          if (!isPlainValueConst && new RegExp(`\\?\\?\\s*${local}\\s*\\)\\s*\\(`).test(executable)) {
+            if (!calledFallbacks.has(candidate)) calledFallbacks.set(candidate, calledAdoptionFallbacks(sourceFiles.get(candidate)!));
+            if (calledFallbacks.get(candidate)?.has(localName)) {
+              reached = true;
+              break;
+            }
           }
         }
         if (reached) break;

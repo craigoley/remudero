@@ -1,4 +1,4 @@
-// @source-text-subject: compiler diagnostics of the files W1-T19437 cleaned, named here once.
+// @source-text-subject: compiler diagnostics of the files W1-T19437 and W1-T19448 cleaned, named here once.
 // @census-reads: scripts/clock-signature-ratchet.mjs scripts/generate-agents-md.mjs scripts/state-citation-check.mjs
 // @census-reads: scripts/test-repo-root-codemod.mjs src/cli/commands/daemon.ts src/cli/commands/fix.ts
 // @census-reads: src/cli/commands/review.ts src/cli/commands/sweep.ts src/lib/affected-suites.ts
@@ -15,6 +15,7 @@
 // @census-reads: src/lib/review-capacity.ts src/lib/review.ts src/lib/risk-judge-eval.ts src/lib/scout-gardener.ts
 // @census-reads: src/lib/selector-shadow-gardener.ts src/lib/source-size-followup.ts src/lib/status-board.ts
 // @census-reads: src/lib/sweep.ts src/lib/tick-read-worker.ts src/run-task.ts src/spike.ts
+// @census-reads: src/cli/commands/run-task-verb.ts src/lib/config.ts src/lib/serve.ts
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -64,6 +65,12 @@ function unusedNames(prefix = ""): string[] {
 test("W1-T19437 criterion 1: the swept sources declare no unused import or local", () => {
   assert.ok(CLEANED.includes("src/run-task.ts"), "the check must read its own list");
   assert.deepEqual(unusedNames(), []);
+});
+
+test("W1-T19448 criterion 1: the three files left for later declare no unused import or local", () => {
+  const last = ["src/cli/commands/run-task-verb.ts", "src/lib/config.ts", "src/lib/serve.ts"];
+  assert.deepEqual(last.filter((file) => !CLEANED.includes(file)), [], "the check must read all three");
+  assert.deepEqual(unusedNames().filter((line) => last.includes(line.split(":")[0]!)), []);
 });
 
 test("W1-T19437: the count sees an unused import in every swept file, also one a doc comment mentions", () => {

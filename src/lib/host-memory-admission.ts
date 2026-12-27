@@ -331,7 +331,7 @@ export interface StarvationAlert {
   runId: string;
   summary: string;
   detail: string;
-  options: Array<{ label: string; detail: string }>;
+  options: Array<{ label: string; detail: string; effect?: "none" }>;
   recommendation: string;
   consequence: string;
 }
@@ -671,7 +671,7 @@ export function starvationEscalation(input: { workerClass: WorkerClass; root: st
       `measured headroom and the container ceiling still hold.\n\nSwap-in basis: ${input.swapInBasis ?? "unmeasured"}\n\n` +
       `Largest holders: ${input.holders.length > 0 ? input.holders.join("; ") : "none measured"}.`,
     options: [
-      { label: "let the starvation rung run", detail: `one ${input.workerClass} start at a time is admitted past its soft reasons until a start fits` },
+      { label: "let the starvation rung run", effect: "none", detail: `one ${input.workerClass} start at a time is admitted past its soft reasons until a start fits` },
       { label: "retune the soft thresholds", detail: "edit sweep.hostMemoryBudget in plan/policy.yaml (swapInPagesPerSecMax, psiFullAvg10Max)" },
     ],
     recommendation: "let the starvation rung run",

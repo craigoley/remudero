@@ -21,6 +21,7 @@ import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
 import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -67,7 +68,7 @@ import { probeMerge, type MergedTypecheckPorts } from "../../lib/merge-probe.js"
 import { recordDecision, recordDecisionAsync, type LandFeedbackAsyncOpts } from "../../lib/feedback-landing.js";
 import { resolvePlanDestination } from "../../lib/plan-destination.js";
 import { preflightFailureNotice, preflightSummaryPath } from "../../lib/ci-parity.js";
-import { coverageNarrowSuites, type CoverageRun, type CoverageVerdict, type SuiteRerun } from "../../lib/coverage-narrow.js";
+import { type CoverageRun, type CoverageVerdict, type SuiteRerun } from "../../lib/coverage-narrow.js";
 import { buildAffectedSuitesGraph, type AffectedSelection } from "../../lib/affected-suites.js";
 import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourceSizeFollowupArgs, type ConsumeSourceSizeFollowupResult } from "../../lib/source-size-followup.js";
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
@@ -100,7 +101,7 @@ import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount 
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
 import { loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
 import { loadRatifications, ratificationPinCheck, ratificationsPath, type Ratifications } from "../../lib/ratification.js";
-import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type CloneReapSummary } from "../../lib/clone-reaper.js";
+import { reapStaleClones, reapStaleClonesAsync, type CloneReapSummary } from "../../lib/clone-reaper.js";
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
@@ -129,9 +130,9 @@ import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/rev
 import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
-import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
+import { classifyGhFailure, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
-import { dedupeRollupByLatestAttempt, buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
+import { buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
 import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
@@ -6289,6 +6290,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
         recon = account(await spawnRecon());
         log("recon.done", {
+          ...taskRecordMarker(recordPath, workerContract),
           session_id: recon.sessionId,
           cost_usd: recon.costUsd,
           num_turns: recon.numTurns,
@@ -6310,6 +6312,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           log("recon.retry", { subtype: recon.subtype, num_turns: recon.numTurns });
           recon = account(await spawnRecon());
           log("recon.done", {
+            ...taskRecordMarker(recordPath, workerContract),
             session_id: recon.sessionId,
             cost_usd: recon.costUsd,
             num_turns: recon.numTurns,
@@ -6473,7 +6476,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
     // the same `prompt.linted` line, never a second ledger step.
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery,
-      record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none" });
+      record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none", ...taskRecordMarker(recordPath, workerContract) });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.

@@ -72,10 +72,11 @@ test("W1-T14795 criterion 1: an ops task's rendered context carries its whole co
   assert.ok(!rendered.includes("RECORD IS AT"), "no record pointer");
   assert.ok(!rendered.includes(OPS_LABEL), "the dead tasks.d/ path is not named");
 
-  // origin/main's shape for the same task: only the pointer, with no proof text.
-  const pointer = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL });
-  assert.ok(pointer.includes(`RECORD IS AT ${OPS_LABEL}`));
-  for (const criterion of task.acceptance ?? []) assert.ok(!pointer.includes(criterion.proof));
+  // The same task with no contract: W1-T16344 says the record was not readable, and names neither the label nor a proof.
+  const unreadable = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL });
+  assert.ok(unreadable.includes(`TASK ${OPS_ID}'S OWN RECORD lives in the ops catalog and was not readable in this worktree.`));
+  assert.ok(!unreadable.includes(OPS_LABEL) && !unreadable.includes("RECORD IS AT"));
+  for (const criterion of task.acceptance ?? []) assert.ok(!unreadable.includes(criterion.proof));
 });
 
 test("the inline contract passes the provenance gate as one cited claim", () => {

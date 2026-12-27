@@ -66,3 +66,37 @@ outside-sandbox run was available. These are unavailable results, not empty list
 
 This record establishes the worker startup restriction only. It does not
 establish outside-sandbox behavior or complete the requested calibration.
+
+## Worker sandbox loader and bundle calibration
+
+Measured on 2026-12-27 with Node v24.24.0 and tsx 4.23.15, from the
+clean checkout at `2f57ada656e1f652a6d9ad8796f7f03f359348cd`.
+The local `origin/main` ref was `5a95ba27cf79666c851eebef89bbd63dd64ca749`,
+one commit ahead of HEAD, so the three-dot diff had zero changed paths.
+The positive control used `HEAD^` (`5ba9df6206dee6f377bb8baf5c005ae4815cd525`)
+against the same HEAD and had four changed paths. Both runners used
+`RMD_SELF_SYNC_DONE=1` to hold the local checkout and refs fixed.
+
+The direct socket probe, `node_modules/.bin/tsx --version`, exited 1 with
+`listen EPERM` under the same user and temporary root. The worker launcher
+uses `node --import` and makes no tsx CLI socket bind attempt.
+`node scripts/build-child-entries.mjs --root .` exited 0 before the bundled runs.
+
+| Runner | Base | Command | Exit status | User | UID | Temporary root | tsx CLI socket binds | Stdout suite count |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| worker-sandbox-loader | origin/main | `bin/rmd census-membership --base origin/main --files` | 0 | node | 1000 | `/tmp/rmd-codex-worker-FVuRZr` | no | 0 |
+| bundled-launch | origin/main | `node --enable-source-maps dist/child-entries/run-task.mjs census-membership --base origin/main --files` | 0 | node | 1000 | `/tmp/rmd-codex-worker-FVuRZr` | plain Node | 0 |
+| worker-sandbox-loader | HEAD^ | `bin/rmd census-membership --base HEAD^ --files` | 0 | node | 1000 | `/tmp/rmd-codex-worker-FVuRZr` | no | 139 |
+| bundled-launch | HEAD^ | `node --enable-source-maps dist/child-entries/run-task.mjs census-membership --base HEAD^ --files` | 0 | node | 1000 | `/tmp/rmd-codex-worker-FVuRZr` | plain Node | 139 |
+
+Compared each loader stdout row with the bundled row at the same position,
+counting any missing counterpart as a difference. The `origin/main` pair
+returned two empty lists. The positive control matched at all 139 positions.
+The SHA-256 digests identify the raw stdout streams, including their line endings.
+Both runners also reported unmodelled census candidates on stderr, so this
+comparison establishes agreement on the emitted lists.
+
+| Diff base | Suite rows compared | Different or missing rows | Loader stdout SHA-256 | Bundle stdout SHA-256 |
+| --- | --- | --- | --- | --- |
+| origin/main | 0 | 0 | e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 | e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 |
+| HEAD^ | 139 | 0 | bd266e6668648f026f107daef5f873f48741afc34a2cb85a14639c8d05b313e1 | bd266e6668648f026f107daef5f873f48741afc34a2cb85a14639c8d05b313e1 |

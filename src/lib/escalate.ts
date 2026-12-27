@@ -102,6 +102,7 @@ export interface EscalationOption {
   detail: string;
   /** The option's machine-readable kind — see {@link EscalationOptionKind}. */
   kind?: EscalationOptionKind;
+  effect?: "none";
 }
 
 /** W1-T2273: before issue creation, refuse unknown kinds/routes and mismatched tiers.
@@ -151,6 +152,8 @@ export interface Escalation {
   recommendation: string;
   /** W1-T195: dedup head dimension; vetoes a match only when BOTH sides carry disagreeing values. */
   headSha?: string;
+  /** The required checks this escalation is about, when the producer knows their names. */
+  checks?: readonly string[];
   /** W1-T3179: default `dependent`; `independent` renders the head as evidence without a dedup veto. */
   headDedup?: EscalationHeadDedup;
   /** W1-T195: separate asks for review, CI and conflict on one head; permissive when absent. */
@@ -217,6 +220,7 @@ export interface OpenIssue {
   /** Raw body — carries the `**Task:** <id>` line {@link renderIssueBody} writes, which the
    *  escalation-lifecycle reconciler parses to derive the referenced task's state. */
   body?: string;
+  createdAt?: string;
 }
 
 /** W1-T1208: labelled reads use REST, never GraphQL-throttled `gh issue list --label`.
@@ -249,6 +253,7 @@ interface RestIssueRow {
   state: string;
   title?: string;
   body?: string;
+  created_at?: string;
   /** Present ONLY on pull requests: REST's `/issues` returns PRs alongside issues. */
   pull_request?: unknown;
 }
@@ -311,7 +316,8 @@ export function parseLabelledIssuesRest(raw: string): LabelledIssue[] {
   });
   return rows
     .filter((i) => i?.pull_request === undefined)
-    .map((i) => ({ number: i.number, url: i.html_url, state: i.state, title: i.title, body: i.body }));
+    .map((i) => ({ number: i.number, url: i.html_url, state: i.state, title: i.title, body: i.body,
+      ...(typeof i.created_at === "string" ? { createdAt: i.created_at } : {}) }));
 }
 
 
@@ -1185,6 +1191,13 @@ const LAYOUT_SECTIONS = ["options", "recommendation", "details", "tail", "fields
  * W1-T972: always name Host.
  * TRAP: without Host, operators followed crash-loop reports to healthy machines.
  * Why: docs/forensics/escalate.md. */
+const NO_EFFECT_OPTION_MARKER = "<!-- rmd-option-effect: none -->";
+
+function renderEscalationOptionLine(option: EscalationOption): string {
+  const effect = option.effect === "none" ? NO_EFFECT_OPTION_MARKER + " " : "";
+  return `- **${option.label}** — ${effect}${option.detail}`;
+}
+
 export function renderIssueBody(e: Escalation, notices: readonly string[] = []): string {
   const decisionSummary = validateDecisionSummary(e.decisionSummary ?? null);
   const lead = decisionSummary
@@ -1193,7 +1206,7 @@ export function renderIssueBody(e: Escalation, notices: readonly string[] = []):
   const fields = escalationFieldLines(e);
   const sections = [
     [decisionSummary ? "card" : "summary", lead],
-    ["options", "\n\n## Options" + e.options.map((o) => `\n- **${o.label}** — ${o.detail}`).join("")],
+    ["options", ["", "", "## Options", ...e.options.map(renderEscalationOptionLine)].join("\n")],
     ["recommendation", `\n\n## Recommendation\n${e.recommendation}`],
     ["details", `\n\n## Details\n${e.detail}`],
     ["tail", `\n\n${escalationTailLines(e, notices).join("\n")}`],
@@ -1222,6 +1235,7 @@ function escalationFieldLines(e: Escalation): string[] {
     // W1-T195/W1-T3579: the composite dedup key's optional dimensions, omitted entirely (never a
     // blank/placeholder line) when the caller didn't set them.
     e.headSha ? `**Head:** ${e.headSha}` : undefined,
+    e.checks?.length ? `**Check:** ${e.checks.join(", ")}` : undefined,
     e.cause ? `**Cause:** ${e.cause}` : undefined,
     e.contractRevision ? `**Contract:** ${e.contractRevision}` : undefined,
     ...(escalationIssueTitle(e) !== unboundedEscalationTitle(e) ? [fullEscalationSummaryLine(e)] : []),
@@ -1259,7 +1273,7 @@ export function renderLegacyIssueBody(e: Escalation, notices: readonly string[] 
     e.detail,
     "",
     "## Options",
-    ...e.options.map((o) => `- **${o.label}** — ${o.detail}`),
+    ...e.options.map(renderEscalationOptionLine),
     "",
     "## Recommendation",
     e.recommendation,
@@ -1503,6 +1517,31 @@ const TASK_LINE_RE = /^\*\*Task:\*\*\s*(\S+)\s*$/m;
 /** The `**Class:** <class>` line {@link renderIssueBody} writes UNCONDITIONALLY (never optional,
  *  unlike Head/Cause) — the second dimension of the W1-T345 referent-less dedup key. */
 const CLASS_LINE_RE = /^\*\*Class:\*\*\s*(\S+)\s*$/m;
+
+export function escalationIssueClass(body: string | undefined): string | undefined {
+  return CLASS_LINE_RE.exec(escalationBodyInLegacyOrder(body) ?? "")?.[1];
+}
+
+/** Only the writer's options and recommendation can carry the no-op declaration. */
+export function escalationRecommendedNoEffect(body: string | undefined): string | undefined {
+  if (body === undefined || !body.includes(NO_EFFECT_OPTION_MARKER)) return undefined;
+  const layout = layoutOf(body);
+  const options = layout?.texts[1] ?? /^## Options[ \t]*\r?\n([\s\S]*?)(?=^## Recommendation[ \t]*\r?$)/m.exec(body)?.[1];
+  const recommendation = /^## Recommendation[ \t]*\r?\n([^\r\n]+)/m.exec(layout?.texts[2] ?? body)?.[1]?.trim();
+  if (!options || !recommendation) return undefined;
+  const matching = [...options.matchAll(/^- \*\*(.+?)\*\* — ([^\r\n]*)/gm)]
+    .filter((line) => line[1] === recommendation);
+  return matching.length === 1 && matching[0]![2]!.startsWith(NO_EFFECT_OPTION_MARKER + " ") ? recommendation : undefined;
+}
+
+/** An empty or repeated machine field is present but cannot establish a check list. */
+export function escalationCheckField(body: string | undefined): string | undefined {
+  if (!body) return undefined;
+  const layout = layoutOf(body);
+  const fields = layout ? body.slice(layout.fieldsBody, layout.fieldsAt) : body.split(/\r?\n\r?\n/, 1)[0]!;
+  const matches = [...fields.matchAll(/^\*\*Check:\*\*[ \t]*([^\r\n]*)/gm)];
+  return matches.length > 1 ? "" : matches[0]?.[1]?.trim();
+}
 
 /** The `**Head:** <sha>` line {@link renderIssueBody} writes ONLY when {@link Escalation.headSha}
  *  is set (W1-T195) — absent on every issue predating this task or opened by an un-migrated caller. */
@@ -2770,7 +2809,7 @@ function engineRepository(): string {
 
 const OPEN_ISSUES_BY_LABEL_QUERY =
   "query($owner:String!,$name:String!,$label:String!,$cursor:String){repository(owner:$owner,name:$name){" +
-  "issues(labels:[$label],states:OPEN,first:100,after:$cursor){nodes{number url title body}pageInfo{hasNextPage endCursor}}}}";
+  "issues(labels:[$label],states:OPEN,first:100,after:$cursor){nodes{number url title body createdAt}pageInfo{hasNextPage endCursor}}}}";
 
 const CREATE_ISSUE_MUTATION =
   "mutation($repositoryId:ID!,$title:String!,$body:String!,$labelIds:[ID!]){" +
@@ -2808,8 +2847,9 @@ export function ghIssueGatewayGraphql(
         const data = await graphql(OPEN_ISSUES_BY_LABEL_QUERY, { owner, name: repo, label, ...(cursor === undefined ? {} : { cursor }) });
         const page = (data.repository as { issues?: { nodes?: unknown; pageInfo?: { hasNextPage?: unknown; endCursor?: unknown } } } | null)?.issues;
         if (!page || !Array.isArray(page.nodes)) throw new Error(`GraphQL issue list for ${repoArg} carried no nodes`);
-        for (const node of page.nodes as Array<{ number: number; url: string; title?: string; body?: string }>) {
-          issues.push({ number: node.number, url: node.url, state: "open", title: node.title, body: node.body });
+        for (const node of page.nodes as OpenIssue[]) {
+          issues.push({ number: node.number, url: node.url, state: "open", title: node.title, body: node.body,
+            ...(typeof node.createdAt === "string" ? { createdAt: node.createdAt } : {}) });
         }
         const next = page.pageInfo?.endCursor;
         if (page.pageInfo?.hasNextPage === true && typeof next !== "string") throw new Error(`GraphQL issue list for ${repoArg} has a next page and no cursor`);
