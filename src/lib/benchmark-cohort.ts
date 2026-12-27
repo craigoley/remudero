@@ -79,7 +79,23 @@ export interface CohortVerifiedOutcome {
   /** W1-T14988: this cohort's attempted calls from a lane that builds nothing (a judge, a draft, a review), by lane.
    * They have no build to complete, so the join counts none of them; present only when there is one. */
   nonBuildCalls?: Record<string, number>;
+  /** W1-T19436: what the counted build calls cost. */
+  cost: CohortBuildCost;
 }
+
+/** W1-T19436: the cost of a cohort's build calls alone, beside their outcomes. A cohort's own `apiCostUsd` and
+ * `subscriptionNotionalUsd` cover every call, reviews and judges included, so dividing them by build completions overstates
+ * what a finished task costs. `pricedCalls` and `pricedCompleted` say how many counted calls, and how many completed ones,
+ * carry a price, so a reader can divide a cost by the completions it paid for. */
+export interface CohortBuildCost {
+  apiCostUsd: number;
+  subscriptionNotionalUsd: number;
+  pricedCalls: number;
+  pricedCompleted: number;
+}
+
+const noOutcomes = (): CohortVerifiedOutcome => ({ assignments: 0, completed: 0, endedWithoutCompletion: 0, censored: 0,
+  unavailable: 0, reasons: {}, cost: { apiCostUsd: 0, subscriptionNotionalUsd: 0, pricedCalls: 0, pricedCompleted: 0 } });
 
 /** W1-T14988: the lane whose calls build a task. A call row with no lane predates lane stamping and stays a build call
  * (none was observed on the host ledger, 286 files, 2026-11-26). */
@@ -817,7 +833,7 @@ function eligibleAssignmentIds(index: ReturnType<typeof indexEvidence>,
   return eligible;
 }
 
-type CohortAssignment = VerifiedAssignment & { cohortKey: string; lane: string | null;
+type CohortAssignment = VerifiedAssignment & { cohortKey: string; lane: string | null; billedUsd: number | null;
   exposure: Omit<ModelExposure, "verified" | "cost"> };
 
 function cohortAssignments(sources: SourceRecord[], faults: SourceFault[]): CohortAssignment[] {
@@ -841,7 +857,7 @@ function cohortAssignments(sources: SourceRecord[], faults: SourceFault[]): Coho
       assignedAt: typeof row.ts === "string" ? row.ts : null,
       taskClass: dimensions.taskClass, selectedModel: dimensions.model, servedModel,
       billingMode: billingMode === "api" || billingMode === "subscription" ? billingMode : null,
-      costUsd: callCost(sameRunCall), attempted: !!sameRunCall,
+      costUsd: callCost(sameRunCall), billedUsd: finiteCost(sameRunCall?.total_cost_usd), attempted: !!sameRunCall,
       exposure: { at: canonicalTimestamp(row.ts) ? row.ts : null,
         fleet: typeof row.host === "string" && row.host ? row.host : null,
         harnessRevision: dimensions.harnessRevision, taskClass: dimensions.taskClass,
@@ -941,8 +957,7 @@ function withCohortOutcomes(cohorts: readonly Omit<BenchmarkCohort, "verifiedOut
   for (const assignment of assignments) {
     // An assignment that never reached a worker call is not a call, so no row counts it.
     if (!assignment.attempted) continue;
-    const tally = tallies.get(assignment.cohortKey)
-      ?? { assignments: 0, completed: 0, endedWithoutCompletion: 0, censored: 0, unavailable: 0, reasons: {} };
+    const tally = tallies.get(assignment.cohortKey) ?? noOutcomes();
     tallies.set(assignment.cohortKey, tally);
     // W1-T14988: a judge, draft or review call has no build to complete; it is counted by lane, never joined.
     if (assignment.lane !== null && assignment.lane !== BUILD_LANE) {
@@ -956,12 +971,20 @@ function withCohortOutcomes(cohorts: readonly Omit<BenchmarkCohort, "verifiedOut
     tally.endedWithoutCompletion += coverage.endedWithoutCompletion;
     tally.censored += coverage.censored;
     tally.unavailable += coverage.unavailable;
+    // The same rule the cohort's own totals use: billed money for an api call, the comparison price for a subscription call.
+    const price = assignment.billingMode === "api" ? assignment.billedUsd
+      : assignment.billingMode === "subscription" ? assignment.costUsd : null;
+    if (price !== null) {
+      tally.cost[assignment.billingMode === "api" ? "apiCostUsd" : "subscriptionNotionalUsd"] += price;
+      tally.cost.pricedCalls += 1;
+      tally.cost.pricedCompleted += coverage.completed;
+    }
     for (const [reason, count] of Object.entries(coverage.reasons)) tally.reasons[reason] = (tally.reasons[reason] ?? 0) + count;
     // The join censors only a call whose PR is open at the cutoff; the row names that reason too.
     if (coverage.censored > 0) tally.reasons["open-at-cutoff"] = (tally.reasons["open-at-cutoff"] ?? 0) + coverage.censored;
   }
   return cohorts.map((cohort) => ({ ...cohort, verifiedOutcome: tallies.get(JSON.stringify(cohort.dimensions))
-    ?? { assignments: 0, completed: 0, endedWithoutCompletion: 0, censored: 0, unavailable: 0, reasons: {} } }));
+    ?? noOutcomes() }));
 }
 
 function withVerifiedOutcome(snapshot: BenchmarkCohortSnapshot, sources: SourceRecord[], faults: SourceFault[],
