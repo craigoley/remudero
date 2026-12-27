@@ -327,6 +327,7 @@ import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
+import { targetProfileFor, type SuiteRoot } from "./target-profiles.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -6841,6 +6842,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readReviewReuseReach: reviewReuseReachReader({
       plan,
       repoRoot,
+      target: { owner, repo },
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntryAsync(pacer, isGhRateLimitError, () => runStepsAsync(reviewReuseReachFactsSteps(
           owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, (args) => readJsonImpl(args)))),
@@ -15922,9 +15924,12 @@ export function reviewModeAfterReach(
 }
 
 /** W1-T9047 — proof paths that are test suites, plus the PR's own suites (a `unit test:` title
- *  names no file). */
-export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[]): string[] {
-  const suite = (path: string): boolean => /^test\/.*\.test\.[cm]?[jt]sx?$/.test(path);
+ *  names no file). W1-T18323: a suite is a test file under one of the repository's registered suite roots, never under
+ *  `test/` by name, so a product's `tests/` or `__tests__/` file is read too. A node root takes `.test.` only (core's
+ *  own shape, unchanged); a vitest root also takes `.spec.`. */
+export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[], roots: readonly SuiteRoot[]): string[] {
+  const suite = (path: string): boolean => roots.some((root) =>
+    path.startsWith(root.root) && (root.runner === "node" ? /\.test\.[cm]?[jt]sx?$/ : /\.(?:test|spec)\.[cm]?[jt]sx?$/).test(path));
   return [...new Set([...proofTargets, ...prFiles].filter(suite))].sort();
 }
 
@@ -15933,11 +15938,17 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
 export function reviewReuseReachReader(input: {
   plan: Plan;
   repoRoot: string;
+  /** W1-T18323: the repository under review. Required: a proof parses and a test file is recognised by THIS repository's
+   *  registered suite roots, and a missing one reads as core's, so a product's `tests/` proof would be skipped. */
+  target: SuiteRegistryTarget;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts | Promise<ReviewReuseReachFacts>;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = await input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
+    // An unregistered repository names no suite root: each of its proofs parses to nothing below, so the reach is incomplete.
+    const suiteRoots = targetProfileFor(input.target.owner, input.target.repo)?.suiteRoots;
+    const coreSuite = suiteRoots?.length === 1 && suiteRoots[0]!.root === "test/" && suiteRoots[0]!.runner === "node";
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
@@ -15959,7 +15970,7 @@ export function reviewReuseReachReader(input: {
       for (const tree of [currentMergeBaseSha, undefined]) {
         let resolved: ReturnType<typeof resolveProofTestPath>;
         try {
-          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? { target: input.target } : { tree, target: input.target });
         } catch {
           // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
           continue;
@@ -15974,8 +15985,13 @@ export function reviewReuseReachReader(input: {
       }
       // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
       if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
-      const parsed = parseWhitelistedProof(resolvedProof);
-      if (parsed === null) continue;
+      const parsed = parseWhitelistedProof(resolvedProof, input.target);
+      if (parsed === null) {
+        // W1-T18323: for a product, a proof that parses to nothing names no path this reader can reach, so it never proves
+        // "unreached". Core keeps its own reading (a `./`-prefixed suite parses to nothing and still counts as a target).
+        if (!coreSuite && proof.trim() !== "") proofTestsComplete = false;
+        continue;
+      }
       if (parsed.kind === "grep") {
         // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
         // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
@@ -15987,12 +16003,17 @@ export function reviewReuseReachReader(input: {
         proofTargetSet.add(repoPath(parsed.label));
         continue;
       }
+      // The title search reads THIS checkout's `test/`, which is core's corpus: a product's title cannot be located in it.
+      if (parsed.runner === "vitest") {
+        proofTestsComplete = false;
+        continue;
+      }
       const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
       if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
       else proofTestsComplete = false;
     }
     const proofTargets = [...proofTargetSet].sort();
-    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles, suiteRoots ?? []);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);

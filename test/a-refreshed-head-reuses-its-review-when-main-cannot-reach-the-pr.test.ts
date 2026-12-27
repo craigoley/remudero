@@ -229,6 +229,7 @@ test("W1-T9047: a main change inside the PR's proof import closure forces a full
     ] }],
   } as unknown as Plan;
   const read = reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan,
     repoRoot: process.cwd(),
     readFacts: (from, to, head) => {
