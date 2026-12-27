@@ -24378,6 +24378,13 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
+    // An in-process pre-strike stop can write on either side of its seed and never writes fix.dispatch.
+    // A CLOSED read from that repair is stale now that this same PR and head are in the open list.
+    if (earlyStandDown === undefined && seed.runId !== undefined) {
+      const ownStandDown = window.findLast(line => line.step === "fix.stood_down" && atHead(line) && line.run_id === seed.runId);
+      if (ownStandDown?.site === "rung.strike" && ownStandDown.outcome !== "handed_off" &&
+          ownStandDown.reason === terminalStateReason("CLOSED")) return { kind: "ended", seed };
+    }
     // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
     // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
     if (earlyStandDown === undefined &&
