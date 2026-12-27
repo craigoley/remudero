@@ -62,7 +62,7 @@ function fixture(t: TestContext) {
 test("W1-T19350 criterion 1: a waiting type check whose sandbox has ended is removed while a Codex worker's launcher hides its links", (t) => {
   const f = fixture(t), listing = () => listPidNamespaces(procWith(() => LAUNCHER));
   assert.deepEqual(listing(), { complete: true, namespaces: new Set([ROOT_NS]) });
-  const dead = f.plant({ pid: 2, pidNs: SANDBOX_NS, processStart: "proc:100" });
+  const dead = f.plant({ pid: 424_242, pidNs: SANDBOX_NS, processStart: "proc:100" });
   const admission = f.ask({ pidNamespaceListing: listing });
   assert.equal(existsSync(dead), false, "the ended sandbox's record is gone");
   assert.equal(admission.outcome, "admitted", admission.note);
@@ -104,7 +104,7 @@ test("W1-T19350 invariant: a hidden process that may be in another namespace sti
   for (const [why, proc] of cases) {
     const listing = () => listPidNamespaces(proc), f = fixture(t);
     assert.equal(listing().complete, false, why);
-    const kept = f.plant({ pid: 2, pidNs: SANDBOX_NS, processStart: "proc:100" });
+    const kept = f.plant({ pid: 424_242, pidNs: SANDBOX_NS, processStart: "proc:100" });
     assert.equal(f.ask({ pidNamespaceListing: listing }).outcome, "wait_bound_exceeded", why);
     assert.equal(existsSync(kept), true, why);
   }
