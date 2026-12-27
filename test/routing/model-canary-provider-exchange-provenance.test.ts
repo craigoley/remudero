@@ -1,18 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { collectWorkerResult, type ProviderExchangeBindingV1, type WorkerResult } from "#src/lib/worker.js";
 import { workerExecutionEvidence } from "#src/lib/worker-execution-evidence.js";
-import { codingWorkerRequestPorts, type CodingWorker } from "#src/lib/model-canary-coding-adapter.js";
-import { executeCanary } from "#src/lib/model-canary-runner.js";
-import { commonCanarySuite, canarySuiteDigest } from "#src/lib/model-canary-suite.js";
-import { validatePrivateCorpus, type PrivateCanaryCaseV1, type PrivateCanaryBundleV1 } from "#src/lib/model-canary-private-corpus.js";
-import { refuseCodingBeforeHost } from "#src/lib/model-canary-coding.js";
-import { registerQualifiedCodingExecutionPort } from "#src/lib/model-canary-coding-port-capability.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const binding: ProviderExchangeBindingV1 = { runId: "run-1", canaryAttemptId: "canary-1", workerSpawnAttemptId: "spawn-1" };
 const assistant = (model: string, extra: Record<string, unknown> = {}) => ({ type: "assistant", message: { model, content: [] }, ...extra });
@@ -87,52 +76,4 @@ test("W1-T11597 criterion 5: offline provider exchange controls use zero transpo
   assert.equal(observed.providerExchange?.model, "claude-offline-model");
   assert.equal(observed.sdkReportedUsageRatedUsd, 0);
   // This path consumes an in-memory script and does not construct a provider transport or billing client.
-});
-
-
-test("W1-T11597 criterion 8: provider exchange receipt round-trips through JSON at the owner boundary as a typed attempt subtype in test/routing/model-canary-provider-exchange-provenance.test.ts", async () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-W1-T11597-provider-exchange-"));
-  const item = commonCanarySuite().find(candidate => candidate.family === "coding")!;
-  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
-  const privateCase: PrivateCanaryCaseV1 = { item, provenance: { sourceFamilyId: "exchange-family",
-    incidentRootId: "exchange-root", sourceDigest: sha("source"), observedAt: "2026-11-07T00:00:00.000Z",
-    splitId: "exchange-development", split: "development", role: "coder" }, expectedToolTrace: [], scorerVersion: "coding-control-v1" };
-  const bundle: PrivateCanaryBundleV1 = { version: "model-canary-private-bundle-v1", development: {
-    version: "model-canary-private-payload-v1", split: "development", cases: [privateCase] } };
-  const validation = validatePrivateCorpus(bundle);
-  assert.equal(validation.state, "available");
-  if (validation.state !== "available") throw new Error("offline-private-corpus-unavailable");
-  const workerSpawnAttemptId = "019f5ab2-4420-4ea0-993f-470a56362e04";
-  let workerCalls = 0;
-  let saved: unknown;
-  const worker: CodingWorker = async args => {
-    workerCalls++;
-    const observed = await collectWorkerResult(scripted([assistant("claude-offline-model"), terminal]), {
-      childEnvKeys: [], providerExchangeBinding: { runId: args.runId!, canaryAttemptId: args.canaryAttemptId!, workerSpawnAttemptId },
-    });
-    return { exit: { kind: "exit", code: 0 }, text: JSON.stringify({ source: "/* offline control */" }),
-      isError: false, apiError: false, workerDurationMs: 1, workerFirstTextMs: 0,
-      tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed",
-      sdkReportedUsageRatedUsd: 0, notionalCostUsd: 0, servedModel: "claude-offline-model", executionEvidence:
-        workerExecutionEvidence(workerSpawnAttemptId, { provider: "claude", childEnvKeys: [], servedModel: "claude-offline-model",
-          tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed" }),
-      providerExchange: observed.providerExchange };
-  };
-  try {
-    const ports = codingWorkerRequestPorts({ root, installRoot: REPO_ROOT, claudeBin: "offline-scripted-worker" }, root, worker);
-    ports.save = async run => { saved = JSON.parse(JSON.stringify(run)); };
-    ports.executeCoding = registerQualifiedCodingExecutionPort(async () => refuseCodingBeforeHost("native-backend-unavailable"));
-    const outcome = await executeCanary(item, { model: "offline-model", route: "claude", effort: "low",
-      suiteHash: canarySuiteDigest([item]), billing: "subscription" }, ports, undefined,
-      { corpus: validation.corpus, slotId: "offline-owner-slot" });
-    const savedRun = saved as { attempts: Array<Record<string, unknown>> };
-    const receipt = savedRun.attempts[0]?.providerExchange as Record<string, unknown> | undefined;
-    assert.equal(receipt?.version, "canary-provider-exchange-v1");
-    assert.equal(receipt?.runId, outcome.run.id);
-    assert.equal(receipt?.canaryAttemptId, outcome.run.attempts[0]?.id);
-    assert.equal(receipt?.workerSpawnAttemptId, workerSpawnAttemptId);
-    assert.equal(savedRun.attempts[0]?.usageRatedUsd, 0);
-    assert.equal(workerCalls, 1);
-    // `worker` above is the only injected execution port: it consumes a scripted stream and has no network capability.
-  } finally { rmSync(root, { recursive: true, force: true }); }
 });

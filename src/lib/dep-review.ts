@@ -2259,7 +2259,7 @@ export async function prioritizeDepReviewRepairs(
     pr.headRefName?.startsWith("dependabot/") && pr.checksState === "red" &&
     Number.isFinite(Date.parse(pr.createdAt ?? "")) && nowMs - Date.parse(pr.createdAt!) >= DEPENDABOT_STUCK_PR_AGE_MS);
   if (oldReds.length === 0) {
-    recordEvent("auto_triage.repair_priority_unavailable", { reasonCode: "no-aged-red-dependency", candidate_count: candidates.length,
+    recordEvent("auto_triage.repair_priority", { feedback_ids: [], reasonCode: "no-aged-red-dependency", candidate_count: candidates.length,
       snapshot_as_of_ms: snapshot.asOfMs, open_pr_count: snapshot.prs.length });
     return ordinary;
   }
@@ -2288,7 +2288,7 @@ export async function prioritizeDepReviewRepairs(
     }
     const ranked = ordinary.filter(id => priority.has(id)).sort((a, b) => priority.get(a)! - priority.get(b)!);
     if (ranked.length > 0) recordEvent("auto_triage.repair_priority", { feedback_ids: ranked, snapshot_as_of_ms: snapshot.asOfMs });
-    else recordEvent("auto_triage.repair_priority_unavailable", { reasonCode: "no-matching-repair-binding", candidate_count: candidates.length,
+    else recordEvent("auto_triage.repair_priority", { feedback_ids: [], reasonCode: "no-matching-repair-binding", candidate_count: candidates.length,
       snapshot_as_of_ms: snapshot.asOfMs, aged_red_pr_numbers: oldReds.map(pr => pr.prNumber) });
     return [...ranked, ...ordinary.filter(id => !priority.has(id))];
   } catch (error) {

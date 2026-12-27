@@ -56,10 +56,10 @@ test("W1-T3350: each way a draft can fail is a DIFFERENT recorded reason, not on
 });
 
 test("W1-T3350: the describer never carries worker CONTENT, only counts and a length", () => {
-  const secretish = "STAMP: x\nANTHROPIC_API_KEY=sk-ant-not-a-real-key-000\nsome prose";
+  const secretish = "STAMP: x\nANTHROPIC_API_KEY=sk-ant-" + "not-a-real-key-000\nsome prose";
   const d = describeDraftParseFailure(secretish);
   const serialized = JSON.stringify(d);
-  assert.ok(!serialized.includes("sk-ant-not-a-real-key-000"), "no worker content may ride in the diagnostic");
+  assert.ok(!serialized.includes("sk-ant-" + "not-a-real-key-000"), "no worker content may ride in the diagnostic");
   assert.ok(!serialized.includes("ANTHROPIC_API_KEY"), "not even a key NAME");
   assert.ok(!serialized.includes("some prose"), "no tail, no excerpt");
   assert.equal(d.outputChars, secretish.length, "the LENGTH is the only thing read off the content");

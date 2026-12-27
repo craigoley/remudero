@@ -89,6 +89,7 @@ import {
 import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput, type CiFailurePair } from "./ci-failure-corpus.js";
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { interventionFromLedgerRow, interventionKey, mostChangedFile, OPERATOR_INTERVENTION_STEP, type OperatorInterventionRow } from "./operator-interventions.js";
 import { foldKnowledgeGaps, KNOWLEDGE_MEASURED_STEP, type KnowledgeGapReport } from "./knowledge-gaps.js";
 import { foldLearningOutcomes, type LearningOutcomeReport } from "./knowledge-outcome.js";
@@ -1490,8 +1491,6 @@ export function mintAdoptionProposals(
 export const FIX_LINEAGE_SIGNIFICANCE_P = 0.05;
 /** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
 const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
-/** The one step a run enters after its report, so a finished run ends on this or on `spend_per_merged`. */
-const FIX_LINEAGE_PHASE = "fix_lineage_replay";
 
 export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
   /** The cases the replay could take when it began (W1-T19364: within its sample). */
@@ -1593,18 +1592,39 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
   }
 }
 
-/** Runs {@link runFixLineageCadence} after a fire's other measurements: a replay is long, and they must not wait on it. */
-export function withFixLineageCadence(
-  hooks: { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> },
-  ports: () => FixLineageCadencePorts,
-): { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> } {
-  return {
-    runMeasurementCadence: async () => {
-      const result = await hooks.runMeasurementCadence();
-      noteMeasurementCadencePhase(FIX_LINEAGE_PHASE);
-      return { ...result, fixLineage: await runFixLineageCadence(ports()) };
-    },
-  };
+/** W1-T19365: the replay's own row, once per measurement run. The run's row is written before the replay starts. */
+export const FIX_LINEAGE_RUN_STEP = "fix.lineage_replay.run";
+
+/** W1-T19365: OBSERVED 2026-12-27: the replay was the run's last step, core restarted 24 minutes into it, and the finished
+ *  report was discarded with the run. A run therefore records its result first, and its process goes on with the replay. The
+ *  daemon may start the next run meanwhile, so a lock keeps two replays from paying for the same case. Never throws: the
+ *  run's exit code is its own. */
+export async function measurementThenFixLineage(runId: string, measure: () => Promise<number>, ports: () => FixLineageCadencePorts): Promise<number> {
+  const code = await measure();
+  if (code !== 0) return code;
+  try {
+    const { stateDir, ...rest } = ports();
+    const started = systemClock.now();
+    let lock: ReturnType<typeof acquireDrainLock> | undefined;
+    let outcome: FixLineageCadenceResult;
+    try {
+      lock = acquireDrainLock(join(stateDir, "fix-lineage-replay.lock"));
+      outcome = await runFixLineageCadence({ stateDir, ...rest });
+    } catch (e) {
+      if (!(e instanceof DrainLockError)) throw e;
+      outcome = { status: "refused", refusedReason: `another replay is working (pid ${e.holder.pid})`, pendingCases: 0,
+        mintedProposalIds: [], supersededProposalIds: [] };
+    } finally {
+      lock?.release();
+    }
+    const row: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(outcome)) row[cadenceRowKeyName(key)] = value;
+    appendLedger(join(stateDir, LEDGER_FILENAME), { ...row, run_id: runId, task_id: "measurement-cadence", lane: "measurement-cadence",
+      step: FIX_LINEAGE_RUN_STEP, duration_ms: systemClock.now() - started });
+  } catch (e) {
+    process.stderr.write(`fix-lineage replay not run or not recorded: ${String((e as Error)?.message ?? e)}\n`); // the run stands
+  }
+  return code;
 }
 
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
@@ -2175,8 +2195,6 @@ export interface MeasurementCadenceRunResult {
   knowledge?: KnowledgeMeasurementResult;
   /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
   stepHeapPeakMb?: Record<string, number>;
-  /** W1-T16370: the fix-lineage replay this fire ran, set by {@link withFixLineageCadence}. */
-  fixLineage?: FixLineageCadenceResult;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -4726,9 +4744,8 @@ function doneMeasurementCompletion(finished: CadenceChildState<unknown, unknown>
   const state = finished.kept === undefined ? finished : { ...finished, ...finished.kept };
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
   // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
-  // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
   const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at
-    : state.phase?.stepStartedAt?.spend_per_merged ?? (state.phase?.verb === FIX_LINEAGE_PHASE ? state.phase.at : undefined);
+    : state.phase?.stepStartedAt?.spend_per_merged;
   if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
   return parseMeasurementCompletion({ ...state, reportedAt });
 }

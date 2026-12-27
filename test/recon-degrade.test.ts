@@ -1048,7 +1048,7 @@ test("an absent task record is ledgered once as task_record.unresolved with its 
   assert.equal(rows[0]!.path, "plan/tasks.yaml", "the worker-visible relative path");
   assert.doesNotMatch(JSON.stringify(rows[0]), /"\//, "never an absolute path");
   // The other two reasons, decided by the same function the call site uses.
-  const tree = mkdtempSync(join(tmpdir(), "runtask-unresolved-"));
+  const tree = mkdtempSync(join(tmpdir(), "rmd-runtask-unresolved-"));
   try {
     assert.deepEqual(unresolvedTaskRecord(tree, true, undefined), { reason: "no_record" });
     assert.deepEqual(unresolvedTaskRecord(tree, false, undefined), { reason: "escapes_tree" });
