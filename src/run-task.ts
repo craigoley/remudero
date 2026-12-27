@@ -2169,20 +2169,20 @@ async function prepareFreshOriginMainTree(repoDir: string, deps: FreshTreeTools,
   // INVARIANT one-cut-at-a-time-per-path: git is awaited, so a second review at this sha can arrive while the first is
   // still checking the tree out. It waits for that cut and then reads the finished tree, as it did while a cut was one step.
   const earlier = freshTreeCuts.get(worktree);
-  const cut = (async () => {
-    await earlier?.catch(() => { /* deliberate: the earlier caller reports its own failure; this one reads the tree afresh */ });
+  const own = { done: (async () => {
+    await earlier?.done.catch(() => { /* deliberate: the earlier caller reports its own failure; this one reads the tree afresh */ });
     return cutFreshOriginMainTree(repoDir, deps, prefix, sha, worktree);
-  })();
-  freshTreeCuts.set(worktree, cut);
+  })() };
+  freshTreeCuts.set(worktree, own);
   try {
-    return await cut;
+    return await own.done;
   } finally {
-    if (freshTreeCuts.get(worktree) === cut) freshTreeCuts.delete(worktree);
+    if (freshTreeCuts.get(worktree) === own) freshTreeCuts.delete(worktree);
   }
 }
 
 /** The newest cut in this process at each stable reviewer path, until it settles. */
-const freshTreeCuts = new Map<string, Promise<string>>();
+const freshTreeCuts = new Map<string, { done: Promise<string> }>();
 
 async function cutFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string, worktree: string): Promise<string> {
   const existing = await freshTreeInspector(deps)(repoDir, worktree, sha);
@@ -45467,7 +45467,6 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     buildFreshTreeReviewRunner,
     buildReviewerCodeFreshnessGate,
     spawnRmdReviewForFreshTree,
-    realDeps,
     reviewCommandHost,
     fixCommandHost,
     materializeReviewWorktree: materializeReviewWorktreeAsync,

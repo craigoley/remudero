@@ -1,43 +1,55 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
-import { buildFreshTreeReviewRunner, type FreshTreeReviewSeams } from "#test/helpers/run-task-test.js";
+import { buildSweepEffects, type SweepCommandHost } from "#src/cli/commands/sweep.js";
+import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
+import { buildFreshTreeReviewRunner, sweepCommandHost, type FreshTreeReviewSeams } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
-/** A repository whose origin/main is its own HEAD, and seams that answer each git call a turn later. */
-function daemon(t: Parameters<typeof ownedFixtureDir>[0], extra: Partial<FreshTreeReviewSeams> = {}) {
+/** The seams the sweep itself hands its fresh-tree runner, taken where the sweep builds that runner. */
+function sweepSeams(root: string): FreshTreeReviewSeams {
+  let handed: FreshTreeReviewSeams | undefined;
+  const host = {
+    ...sweepCommandHost({ freshTreeGit: (args) => hostWorktreeGitAsync(args[1]!, args.slice(2)) }),
+    buildFreshTreeReviewRunner: (_dir: string, seams: FreshTreeReviewSeams) => { handed = seams; return async () => 0; },
+  } as unknown as SweepCommandHost & Required<Pick<SweepCommandHost, "freshTreeGit">>;
+  buildSweepEffects(host, { owner: "o", repo: "r", localRepoName: "not-r", config: { root } as never, ledgerPath: join(root, "ledger.ndjson"),
+    runId: "reviewer-tree-fixture", plan: { tasks: [], byId: new Map() } as never, log: () => {}, reviewRunner: async () => 0 });
+  assert.ok(handed, "the sweep builds a fresh-tree runner");
+  return handed;
+}
+
+/** A repository whose origin/main is its own HEAD, reviewed through the sweep's own git and worktree seams. */
+function daemon(t: Parameters<typeof ownedFixtureDir>[0]) {
   const origin = gitRepo({ bare: true, scope: t });
   const repo = gitRepo({ scope: t });
   repo.addRemote("origin", origin.dir);
   repo.git("push", "-q", "origin", "HEAD:refs/heads/main");
   const sha = repo.git("rev-parse", "HEAD").trim();
   const worktreeRoot = ownedFixtureDir(t, "reviewer-trees").dir;
+  const production = sweepSeams(ownedFixtureDir(t, "reviewer-state").dir);
   const adds: string[] = [];
   const reviewed: string[] = [];
   let cutting = 0;
   let most = 0;
-  const later = async (args: string[]): Promise<string> => {
-    await nextTurn();
-    return execFileSync("git", args, { encoding: "utf8", stdio: "pipe" });
-  };
   const seams: FreshTreeReviewSeams = {
-    git: later,
+    ...production,
     addWorktree: async (dir, path, revision) => {
       most = Math.max(most, ++cutting);
       adds.push(path);
-      await later(["-C", dir, "worktree", "add", "--detach", path, revision]);
+      const added = production.addWorktree(dir, path, revision);
+      assert.equal(existsSync(join(path, ".git")), false, "the loop has its turn back before git has cut the tree");
+      await added;
       cutting--;
     },
     prepareWorktree: () => true,
     withWorktreeLease: (_tree, action) => action(),
     spawnReview: async (tree) => { reviewed.push(tree); return 0; },
     worktreeRoot,
-    ...extra,
   };
   return { repo, sha, worktreeRoot, adds, reviewed, seams, most: () => most };
 }
