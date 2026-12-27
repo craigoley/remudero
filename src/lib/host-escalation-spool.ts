@@ -33,6 +33,7 @@ export const ESCALATION_SPOOL_DRAIN_PASS = ".drain-pass";
 const DELIVERED_DIRNAME = "delivered";
 /** Not `.json`: the drain and the heartbeat count every `.json` file in the spool as an entry. */
 const NOT_FILED_SUFFIX = ".not-filed";
+const WITHDRAWN_SUFFIX = ".withdrawn";
 /** The source of the memory budget's alert. The host's daemons share that memory, so several often raise it together. */
 export const HOST_MEMORY_ALERT_SOURCE = "memory-budget";
 /** W1-T18954: a condition that returns within a week of its close is the same page again, not a new one. */
@@ -59,6 +60,8 @@ interface SpoolEntryBase {
   firstAt: string;
   lastAt: string;
   count: number;
+  /** Distinguishes observations even when a condition clears and returns within one clock tick. */
+  observationId?: string;
   /** One line, no quotes or backslashes, so the heartbeat's grep can publish it verbatim. */
   headline: string;
   /** Why the producer spooled rather than posted, when it tried. */
@@ -90,6 +93,14 @@ export function escalationSpoolKey(e: Pick<Escalation, "taskId" | "summary">): s
 
 function actionKey(kind: SpoolActionKind, url: string, body: string): string {
   return kind === "close" ? `close-${digest(url)}` : `comment-${digest(url, body)}`;
+}
+
+function withdrawalName(entry: SpoolEntryBase): string {
+  return `${entry.key}.${digest(entry.lastAt, String(entry.count), entry.observationId ?? "")}${WITHDRAWN_SUFFIX}`;
+}
+
+function sameObservation(current: SpoolEntryBase, posted: SpoolEntryBase): boolean {
+  return current.lastAt === posted.lastAt && current.count === posted.count && current.observationId === posted.observationId;
 }
 
 function headline(source: string, text: string): string {
@@ -173,7 +184,7 @@ export function deliveredEscalationUrl(stateDir: string, e: Pick<Escalation, "ta
 export function spoolEscalation(stateDir: string, e: Escalation, meta: SpoolMeta): string {
   const prior = delivered(stateDir, e);
   if (prior.url && prior.detail === digest(e.detail)) return prior.url;
-  upsert(stateDir, { ...base(escalationSpoolKey(e), meta, e.summary), kind: "escalate", escalation: e }, e.taskId);
+  upsert(stateDir, { ...base(escalationSpoolKey(e), meta, e.summary), kind: "escalate", observationId: randomUUID(), escalation: e }, e.taskId);
   return prior.url ?? "";
 }
 
@@ -253,8 +264,12 @@ export function withdrawSpooledIssueAction(stateDir: string, key: string): void 
  */
 export function withdrawSpooledEscalation(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, comment: string, meta: SpoolMeta): void {
   const key = escalationSpoolKey(e);
-  const pending = join(escalationSpoolDir(stateDir), `${key}.json`);
-  if (readJson(pending, true)) {
+  const dir = escalationSpoolDir(stateDir);
+  const pending = join(dir, `${key}.json`);
+  const entry = readJson<SpoolEntry>(pending, true);
+  if (entry) {
+    // Publish the intent before checking delivery. The drain writes delivery before checking intent.
+    writeAtomic(join(dir, withdrawalName(entry)), `${JSON.stringify(comment)}\n`);
     rmSync(pending, { force: true });
     ledger(stateDir, e.taskId, HOST_ESCALATION_STEPS.withdrawn, { key });
   }
@@ -313,12 +328,19 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
   const result: SpoolDrainResult = { delivered: 0, failed: 0 };
   let names: string[];
   try {
-    names = readdirSync(dir).filter((n) => n.endsWith(".json")).sort();
+    names = readdirSync(dir);
   } catch {
     return result; // no spool yet: nothing has ever been spooled on this state dir
   }
+  // Each daemon runs one pass at a time. A record can outlive its pending entry when no post was in
+  // flight or the daemon stopped, so keep only records that can match an entry in this pass.
+  for (const name of names.filter((n) => n.endsWith(WITHDRAWN_SUFFIX))) {
+    const key = name.slice(0, name.indexOf("."));
+    const pending = readJson<SpoolEntry>(join(dir, `${key}.json`));
+    if (!pending || withdrawalName(pending) !== name) rmSync(join(dir, name), { force: true });
+  }
   const startedAt = d.clock.iso();
-  for (const name of names) {
+  for (const name of names.filter((n) => n.endsWith(".json")).sort()) {
     const path = join(dir, name);
     const entry = readJson<SpoolEntry>(path);
     if (!entry) {
@@ -336,27 +358,39 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
       let url: string;
       let reopened = false;
       if (entry.kind === "escalate") {
+        const withdrawalPath = join(dir, withdrawalName(entry));
         const e = { ...entry.escalation, detail: entry.escalation.detail + provenance(entry) };
         const closedPage = recentlyClosedPage(stateDir, entry.escalation, d.clock.now());
-        reopened = closedPage !== undefined && await d.reopen?.(closedPage, e) === true;
-        url = reopened ? closedPage! : await d.escalate(e, entry.firstAt);
-        if (!url) throw new Error("escalate opened no issue (its dedup read was unreadable, or it refused)");
+        try {
+          reopened = closedPage !== undefined && await d.reopen?.(closedPage, e) === true;
+          url = reopened ? closedPage! : await d.escalate(e, entry.firstAt);
+          if (!url) throw new Error("escalate opened no issue (its dedup read was unreadable, or it refused)");
+        } catch (error) {
+          rmSync(withdrawalPath, { force: true });
+          throw error;
+        }
         // The host may have posted it itself meanwhile (recordHostDeliveredEscalation): that issue is still wanted.
         const postedByHost = delivered(stateDir, entry.escalation).url !== undefined;
         mkdirSync(join(dir, DELIVERED_DIRNAME), { recursive: true });
         writeAtomic(join(dir, DELIVERED_DIRNAME, name), `${JSON.stringify({ url, detail: digest(entry.escalation.detail), deliveredAt: d.clock.iso() })}\n`);
-        // Withdrawn while it was being posted: the withdrawal knew no issue to close, so close the new one here. Checked
-        // after the record is written, so a later withdrawal finds the URL itself.
-        if (!postedByHost && !existsSync(path)) {
-          spoolIssueAction(stateDir, { kind: "close", url, body: ENDED_WHILE_POSTED }, { source: entry.source, host: entry.host, clock: d.clock });
+        // A later withdrawal can now find this URL. Honor a matching intent while its producer is
+        // still removing the pending entry, and leave any newer observation to the next pass.
+        const withdrawn = readJson<string>(withdrawalPath);
+        const pending = readJson<SpoolEntry>(path);
+        const missing = !pending && !existsSync(path);
+        const matchesWithdrawal = withdrawn !== undefined && (missing || (pending && sameObservation(pending, entry)));
+        if (matchesWithdrawal || (missing && !postedByHost)) {
+          const body = withdrawn ? `${ENDED_WHILE_POSTED}\n\n${withdrawn}` : ENDED_WHILE_POSTED;
+          spoolIssueAction(stateDir, { kind: "close", url, body }, { source: entry.source, host: entry.host, clock: d.clock });
         }
+        rmSync(withdrawalPath, { force: true });
       } else {
         url = entry.url;
         await (entry.kind === "close" ? d.close(url, entry.body) : d.comment(url, entry.body));
         if (entry.kind === "close") markClosed(dir, url, d.clock);
       }
       const now = readJson<SpoolEntry>(path);
-      if (now && now.lastAt === entry.lastAt && now.count === entry.count) rmSync(path, { force: true });
+      if (now && sameObservation(now, entry)) rmSync(path, { force: true });
       loggedFailures.delete(entry.key);
       result.delivered += 1;
       ledger(stateDir, taskId, HOST_ESCALATION_STEPS.delivered, { key: entry.key, kind: entry.kind, source: entry.source, issue_url: url, ...(reopened ? { reopened } : {}), spooled_count: entry.count, first_spooled_at: entry.firstAt });
