@@ -248,7 +248,7 @@ test("an answer accepted while its plan is being prepared waits for the plan aft
   assert.match(f.briefs[2]!, /Answer: Blue\./);
 });
 
-test("a run an older daemon started counts answers from the start of that run", async (t) => {
+for (const left of ["no answer window", "another run's window"]) test(`a run an older daemon started, with ${left}, counts answers from its start`, async (t) => {
   const f = fixture(t), planner = f.planner();
   f.answers(4, "Too old.");
   f.pass(1000);
@@ -256,9 +256,11 @@ test("a run an older daemon started counts answers from the start of that run", 
   assert.deepEqual(Object.keys(f.marker()).sort(), ["merged", "operationId", "since", "startedAt"], "a rolled-back daemon still reads this record");
   const window = join(f.stateDir, "drained-queue-plan.craigoley.wreckterra.answers.json");
   assert.equal((JSON.parse(readFileSync(window, "utf8")) as { operationId: string }).operationId, f.marker().operationId);
-  rmSync(window);
   f.pass(1000);
   f.answers(5, "Blue.");
+  f.pass(1000);
+  rmSync(window);
+  if (left !== "no answer window") writeFileSync(window, JSON.stringify({ operationId: "another", from: f.clock.iso(), to: f.clock.iso() }));
   idle(f);
   assert.equal((await f.planner()(queue)).outcome, "started");
   assert.match(f.briefs[1]!, /Blue\./);
