@@ -46,6 +46,8 @@ export const DEAD_SCRATCH_SWITCH = "/nonexistent/W1-T5631-scratch-switch-blocked
 function deriveDeadHostSwitches(): Record<string, string> {
   const deploy = join(import.meta.dirname, "..", "..", "deploy");
   const dead: Record<string, string> = {};
+  // Source-only mutation sandboxes copy this preload without deploy scripts and inherit the parent's pins.
+  if (lstatSync(deploy, { throwIfNoEntry: false }) === undefined) return dead;
   for (const entry of readdirSync(deploy, { withFileTypes: true })) {
     if (entry.isDirectory() || !entry.name.endsWith(".sh")) continue;
     const script = readFileSync(join(deploy, entry.name), "utf8");
