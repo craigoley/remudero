@@ -286,6 +286,8 @@ export interface FixLineagePorts {
   capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
   /** The reason no worker may start now (a fleet STOP or PAUSE), or `undefined`. */
   startHold?: () => string | undefined;
+  /** Told why the replay stopped, because its exit code can't carry the reason. */
+  onStopped?: (reason: string) => void;
   otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => Promise<string | undefined> | string | undefined;
   transcript: (sessionId: string) => string | undefined;
   prepare: (trial: FixLineageCase) => Promise<PreparedLineageCase>;
@@ -667,7 +669,9 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
     }
     log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` + (held > 0 ? `; ${held} held for a later run` : "") +
       (stopped === undefined ? "" : `; stopped because no worker may start: ${stopped}`));
-    return stopped === undefined ? 0 : FIX_LINEAGE_HELD_EXIT;
+    if (stopped === undefined) return 0;
+    ports.onStopped?.(stopped);
+    return FIX_LINEAGE_HELD_EXIT;
   } catch (error) {
     // stderr by default: a detached cadence child keeps only that stream.
     (ports.log ?? console.error)(`fix-lineage-replay: ${errorMessage(error)}`);

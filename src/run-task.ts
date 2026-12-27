@@ -12858,7 +12858,7 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
   });
 }
 
-function fixLineageProductionInput(): FixLineagePorts {
+export function fixLineageProductionInput(): FixLineagePorts {
   let loaded: Config | undefined;
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));

@@ -73,7 +73,7 @@ function cadence(dir: string, used: { claude: number; codex: number } = { claude
     log: () => {},
     runId: () => `run-${runs++}-${argvs.length}`,
   };
-  const fire = () => runFixLineageCadence({ stateDir: dir, replay: argv => { argvs.push(argv); return fixLineageReplayCommand(argv, ports); } });
+  const fire = () => runFixLineageCadence({ stateDir: dir, replay: (argv, onStopped) => { argvs.push(argv); return fixLineageReplayCommand(argv, { ...ports, onStopped }); } });
   return { argvs, spawned, ports, fire };
 }
 
@@ -248,7 +248,7 @@ test("W1-T19443 criterion 1: a repair refused before it began leaves its case fr
     const first = await paused.fire();
     assert.deepEqual(asked, ["W1-T2:A", "W1-T2:B"], "no other arm or case is tried against the same hold");
     assert.equal(first.status, "refused");
-    assert.match(first.refusedReason ?? "", /no worker may start now/);
+    assert.match(first.refusedReason ?? "", /no worker may start: /);
     assert.deepEqual([first.pendingCases, first.sample?.waitingCases, first.sample?.startedCases], [2, 2, 1]);
     assert.deepEqual(await caseRows(dir), []);
     const [a, b] = await read(dir, "fix.lineage_replay");
@@ -270,10 +270,11 @@ test("W1-T19443 criterion 2: a hold is read before each arm and case, so a held 
     held.ports.prepare = async () => assert.fail("a held fleet reads no pull request");
     const result = await held.fire();
     assert.deepEqual([result.status, held.spawned, await read(dir, "fix.lineage_replay", "fix.lineage_replay.held")], ["refused", [], []]);
+    assert.match(result.refusedReason ?? "", /PAUSE requested: container recycle/, "the run's row names the hold");
     // The hold begins while arm A runs: A still gets its verdict, and nothing starts after it.
     const later = cadence(dir);
     later.ports.startHold = () => later.spawned.length > 0 ? "PAUSE requested: container recycle" : undefined;
-    await later.fire();
+    assert.match((await later.fire()).refusedReason ?? "", /PAUSE requested: container recycle/);
     assert.deepEqual(later.spawned, ["W1-T2:A"]);
     assert.deepEqual((await read(dir, "fix.lineage_replay")).map(row => [row.arm, row.shadow_verdict]), [["A", "pass"]]);
     assert.deepEqual((await read(dir, "fix.lineage_replay.held")).map(row => row.arms_run), [["A"]]);
@@ -525,7 +526,7 @@ test("fix-lineage cadence: the child's production ports run the replay verb and 
     seed(state, failedCase("W1-T4", 30));
     writeFileSync(join(state, "PAUSE"), JSON.stringify({ reason: "container recycle", requestedAt: new Date(NOW).toISOString() }));
     const paused = await runFixLineageCadence(fixLineageCadencePorts(undefined));
-    assert.match(paused.refusedReason ?? "", /no worker may start now/);
+    assert.match(paused.refusedReason ?? "", /no worker may start: PAUSE.*container recycle/);
     assert.equal((await caseRows(state)).length, 1);
     // A broken $HOME config under a daemon-named one is named on the result, never thrown past the other measurements.
     writeFileSync(join(dir, ...FIXTURE_CONFIG_PATH_SEGMENTS), "{");
