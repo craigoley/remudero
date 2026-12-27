@@ -381,7 +381,7 @@ test("listTrackedTestFiles reads via `git ls-files`, not a raw directory walk --
 });
 
 test("listTrackedTestFiles throws, naming the repo root, when `git ls-files` fails (not a git repository at all)", () => {
-  const root = mkdtempSync(join(tmpdir(), "coverage-session-blanking-not-a-repo-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-coverage-session-blanking-not-a-repo-"));
   try {
     assert.throws(() => listTrackedTestFiles(root), /coverage-session-blanking-check: `git ls-files` failed in/);
   } finally {
