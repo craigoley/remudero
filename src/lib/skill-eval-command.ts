@@ -398,7 +398,8 @@ export function skillEvalProductionInput(repoRoot: string, harnessRevision: Benc
       const visibleTask = { ...task, acceptance: visibleCriteria(task.acceptance ?? []) };
       const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task: visibleTask });
       const record = renderTaskRecordContext({ taskId: task.id, recordPath: undefined, contract });
-      const spawn = benchmarkNonDispatchSpawn("paired-trial", options.spawn ?? spawnWorker);
+      const rawSpawn = options.spawn ?? spawnWorker;
+      const spawn = benchmarkNonDispatchSpawn("paired-trial", rawSpawn);
       return (request) => trialBuildDispatcher({ ...attempt, spawn, live: {
         base: item.baseSha, tools: [...(request.pin.provider === "cash" ? IMPLEMENT_CASH_TOOLS : IMPLEMENT_CLAUDE_TOOLS)],
         prompt: renderImplementPromptWithParts(visibleTask, record, request.pairId, "", "", "", skillsPartFor(request),
