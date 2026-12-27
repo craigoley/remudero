@@ -750,8 +750,10 @@ class StalledThreadTime {
     const queued = usableMs(row.run_queue_ms);
     const children = usableMs(row.sync_spawn_ms) ?? 0;
     const step = row.step as string;
-    const loop = this.#loops.get(step) ?? { stalls: 0, queued: 0, faults: 0, ms: [0, 0, 0, 0, 0] };
-    const times = [blocked, ran, queued ?? 0, children, Math.max(0, blocked - ran - (queued ?? 0) - children)];
+    const loop = this.#loops.get(step) ?? { stalls: 0, queued: 0, faults: 0, ms: [0, 0, 0, 0, 0, 0] };
+    // Without the kernel's queue time, a wait for a CPU cannot be told from any other wait, so it is named as neither.
+    const rest = Math.max(0, blocked - ran - (queued ?? 0) - children);
+    const times = [blocked, ran, queued ?? 0, children, ...(queued === undefined ? [0, rest] : [rest, 0])];
     this.#loops.set(step, { stalls: loop.stalls + 1, queued: loop.queued + (queued === undefined ? 0 : 1),
       faults: loop.faults + (usableMs(row.process_major_faults) ?? 0), ms: loop.ms.map((ms, i) => ms + times[i]!) });
   }
@@ -759,9 +761,11 @@ class StalledThreadTime {
   tables(): LogRequestTable[] {
     if (this.#loops.size === 0) return [];
     return [table("Where the loop's thread was in those stalls, in seconds",
-      ["step", "stalls that say", "blocked", "running", "waiting for a CPU", "in sync children", "waiting for something else", "pages read from disk by the process"],
-      [...this.#loops].sort((a, b) => a[0].localeCompare(b[0])).map(([step, { stalls, queued, faults, ms: [blocked, ran, wait, children, rest] }]) =>
-        [step, String(stalls), seconds(blocked!), seconds(ran!), queued === 0 ? "not known" : seconds(wait!), seconds(children!), seconds(rest!), String(faults)]))];
+      ["step", "stalls that say", "blocked", "running", "waiting for a CPU", "in sync children", "waiting for something else", "waiting, the kernel does not say for what", "pages read from disk by the process"],
+      [...this.#loops].sort((a, b) => a[0].localeCompare(b[0])).map(([step, { stalls, queued, faults, ms: [blocked, ran, wait, children, rest, unsaid] }]) => {
+        const known = (ms: number): string => queued === 0 ? "not known" : seconds(ms);
+        return [step, String(stalls), seconds(blocked!), seconds(ran!), known(wait!), seconds(children!), known(rest!), seconds(unsaid!), String(faults)];
+      }))];
   }
 }
 

@@ -122,13 +122,15 @@ test("loop blockers: a table says how long the loop's thread ran, waited for a C
     stall(2, { cpu_ms: 10_100, run_queue_ms: 0, process_major_faults: 2 }),
     stall(3, {}),
     stall(4, { step: "runtime.loop_stall_profile", cpu_ms: 4_000 }),
+    stall(5, { cpu_ms: 3_000, sync_spawn_ms: 1_500 }),
   ], t);
   const found = answer.tables.find((x) => x.title === TITLE)!;
-  assert.deepEqual(found.columns.slice(1, 7), ["stalls that say", "blocked", "running", "waiting for a CPU", "in sync children", "waiting for something else"]);
+  assert.deepEqual(found.columns.slice(1, 8), ["stalls that say", "blocked", "running", "waiting for a CPU", "in sync children", "waiting for something else",
+    "waiting, the kernel does not say for what"]);
   assert.deepEqual(found.rows, [
-    [STEP, "2", "20.0", "12.1", "5.0", "1.0", "2.0", "42"],
-    ["runtime.loop_stall_profile", "1", "10.0", "4.0", "not known", "0.0", "6.0", "0"],
-  ], "a row from before this reading is left out, and work past the lag never cancels another stall's wait");
+    [STEP, "3", "30.0", "15.1", "5.0", "2.5", "2.0", "5.5", "42"],
+    ["runtime.loop_stall_profile", "1", "10.0", "4.0", "not known", "0.0", "not known", "6.0", "0"],
+  ], "a row from before this reading is left out, work past the lag cancels no other stall's wait, and a wait the kernel does not explain is named as neither kind");
   assert.ok(renderLogAnswer("q-1", "{}", answer, "2026-12-20T02:00:00.000Z").includes(TITLE));
 });
 
