@@ -875,6 +875,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.usage_reset_unrecognised",
   // impl-EV: ops.ts's `priorReconciledAlertFeedbackIds` dedups closed alert-feedback entries.
   "ops.feedback_reconciled",
+  // W1-T16429: the same reader; without it an archived recapture reads as still retired.
+  "ops.feedback_recaptured",
   "ops.alert_escalation_retired",
   "ops.alert_poll",
   "ops.alert_inbox",
