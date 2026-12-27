@@ -5,9 +5,11 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendLedger } from "./ledger.js";
 import { ghIssueGateway, tryEscalate, type IssueGateway } from "./escalate.js";
+import { processCpu } from "./garden-child-cpu.js";
 import type { SiteImportOutcome } from "./field-trials-site-import.js";
 import { planSiteAggregateRefresh, type SiteAggregateOutcome } from "./field-trials-site-aggregates.js";
 
+export const FIELD_TRIALS_REFRESH_STEP = "field-trials.refresh";
 export const REFRESH_STEPS = ["routing-review", "case-files", "snapshot"] as const;
 export interface RefreshStep {
   name: typeof REFRESH_STEPS[number];
@@ -200,7 +202,10 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
     `The daily Field Trials update could not read a source to its end at ${input.asOf}, as on the pass before, so its newest days are missing. `
       + "The source, the reason and the last complete moment are in incompleteSources of the newest field-trials.refresh ledger row.");
   }
-  appendLedger(input.ledgerPath, { run_id: runId, task_id: "field-trials-refresh", step: "field-trials.refresh", asOf: input.asOf, ...result });
+  // W1-T19204: the pass runs in a container of its own, where only this row can say what it cost. A run that took no snapshot did
+  // none of that work.
+  const cost = input.snapshotAsOf === null ? {} : { ...processCpu(), elapsedMs: Math.round(process.uptime() * 1_000) };
+  appendLedger(input.ledgerPath, { run_id: runId, task_id: "field-trials-refresh", step: FIELD_TRIALS_REFRESH_STEP, asOf: input.asOf, ...result, ...cost });
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(result) + "\n", { mode: 0o600 });
