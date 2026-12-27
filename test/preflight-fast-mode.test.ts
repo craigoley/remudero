@@ -397,12 +397,13 @@ test("preflight fast closes each announced step with a returned or threw event",
 
 test("a remeasured fast census step is announced again on the observer", () => {
   const { order, events, result } = observedFastRun({ onPhase: "record", slow: "census:c" });
-  assert.match(result.steps[2]!.detail, /RE-MEASURED/);
-  const once = ["started:census:c", "spawn:census:c", "returned:census:c"];
-  assert.deepEqual(order.filter((entry) => entry.endsWith(":census:c")), [...once, ...once], "the re-run is announced before it spawns, and closed after");
-  const slow = events.filter(({ phase }) => phase === "census:c");
-  assert.equal(slow[2]!.phaseId, slow[3]!.phaseId);
-  assert.notEqual(slow[0]!.phaseId, slow[2]!.phaseId, "the re-measure is a phase of its own");
+  assert.match(result.steps[2]!.detail, /RE-MEASURED: .*census:b re-timed back to back/);
+  const run = (job: string) => [`started:${job}`, `spawn:${job}`, `returned:${job}`];
+  assert.deepEqual(order, ["census:a", "census:b", "census:c", "census:c", "census:b"].flatMap(run),
+    "the re-measured step and the reference re-timed beside it are each announced before they spawn: no process runs silently");
+  const ids = events.map(({ phaseId }) => phaseId);
+  for (let i = 0; i < ids.length; i += 2) assert.equal(ids[i], ids[i + 1], "each run closes the phase it opened");
+  assert.equal(new Set(ids).size, 5, "every run, first or repeated, is a phase of its own");
 });
 
 test("preflight fast verdicts are identical with and without a progress observer", () => {

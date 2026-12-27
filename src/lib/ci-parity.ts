@@ -4029,7 +4029,8 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
         continue;
       }
       const reference = gateSteps[referenceIndex];
-      const refAgainMs = timedCensus(reference.script, timings[referenceIndex].wrap("reference", job)).elapsedMs;
+      const refAgainMs = observeSynchronousPreflightPhase(reference.job,
+        () => timedCensus(reference.script, timings[referenceIndex].wrap("reference", job)), deps.onPhase).elapsedMs;
       const refAgain = `${reference.job} re-timed back to back at ${refAgainMs}ms`;
       const confirmationThreshold = Math.ceil(
         Math.max(FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, refAgainMs) * FAST_GATE_CENSUS_RUNAWAY_MULTIPLE * FAST_GATE_CENSUS_REMEASURE_MARGIN,
