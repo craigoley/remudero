@@ -5037,7 +5037,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     ciGateState,
     waitForCiGreen,
     runReview,
-    ghLiveState,
     ghLiveStateFresh,
     ghLiveHead,
     captureWorktreeSnapshotViaGit,
