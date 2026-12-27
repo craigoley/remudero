@@ -30,17 +30,18 @@ const ANCHOR_BYTES = 64;
 
 /** W1-T13828: each retained row's parsed time, so the retention pass parses a row's time once, not once a call. */
 const rowTimes = new WeakMap<object, number | null>();
-function rowMs(row: Record<string, unknown>): number | undefined {
+function rowMs(row: unknown): number | undefined {
   if (row === null || typeof row !== "object") return undefined;
   const held = rowTimes.get(row);
   if (held !== undefined) return held ?? undefined;
-  const parsed = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+  const { ts } = row as { ts?: unknown };
+  const parsed = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
   const ms = Number.isFinite(parsed) ? parsed : null;
   rowTimes.set(row, ms);
   return ms ?? undefined;
 }
 
-function retained(row: Record<string, unknown>, cutoff: number, keepUntimed: boolean): boolean {
+function retained(row: unknown, cutoff: number, keepUntimed: boolean): boolean {
   const t = rowMs(row);
   return t === undefined ? keepUntimed : t > cutoff;
 }
@@ -58,14 +59,38 @@ function lineFilter(pattern: RegExp): (line: string) => boolean {
   };
 }
 
-function parseLines(path: string, text: string, out: Array<Record<string, unknown>>, keepLine?: (line: string) => boolean): void {
+/** What a tail keeps of one complete line, and of a last line whose newline has not landed yet. */
+interface LineReader<T> {
+  complete: (line: string) => T;
+  unfinished: (line: string) => T | undefined;
+}
+
+const PARSED_ROWS: LineReader<Record<string, unknown>> = {
+  complete: (line) => JSON.parse(line) as Record<string, unknown>,
+  unfinished: (line) => {
+    try {
+      return JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      // A line still being written is not torn yet: it is skipped this call and parsed once its newline lands.
+      return undefined;
+    }
+  },
+};
+
+/** The line's own copy: a line cut from the text just read would keep that whole text in memory. */
+const RAW_LINES: LineReader<string> = {
+  complete: (line) => Buffer.from(line, "utf8").toString("utf8"),
+  unfinished: () => undefined,
+};
+
+function takeLines<T>(path: string, text: string, out: T[], reader: LineReader<T>, keepLine?: (line: string) => boolean): void {
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     // W1-T13828: a caller that reads only some steps skips every other line before it is parsed.
     if (keepLine && !keepLine(line)) continue;
     try {
-      out.push(JSON.parse(line) as Record<string, unknown>);
+      out.push(reader.complete(line));
     } catch {
       console.error(`ledger: dropping unparseable line in ${path}: ${line}`);
     }
@@ -78,18 +103,27 @@ export function isUnterminatedLedgerRow(row: Readonly<Record<string, unknown>>):
   return row !== null && typeof row === "object" && unterminatedRows.has(row);
 }
 
-function tentativeRow(text: string, keepLine?: (line: string) => boolean): Record<string, unknown> | undefined {
+function tentative<T>(text: string, reader: LineReader<T>, keepLine?: (line: string) => boolean): T | undefined {
   const line = text.trim();
-  if (!line || (keepLine && !keepLine(line))) return undefined;
-  try {
-    return JSON.parse(line) as Record<string, unknown>;
-  } catch {
-    // A line still being written is not torn yet: it is skipped this call and parsed once its newline lands.
-    return undefined;
-  }
+  return !line || (keepLine && !keepLine(line)) ? undefined : reader.unfinished(line);
 }
 
-export function createLiveLedgerTail(path: string, retainMs: number, opts: { keepUntimed?: boolean; keepLine?: RegExp; onKeep?: (rows: ReadonlyArray<Record<string, unknown>> | undefined) => void } = {}): LiveLedgerTail {
+interface TailOptions<T> { keepUntimed?: boolean; keepLine?: RegExp; onKeep?: (rows: readonly T[] | undefined) => void }
+
+export function createLiveLedgerTail(path: string, retainMs: number, opts: TailOptions<Record<string, unknown>> = {}): LiveLedgerTail {
+  return createTail(path, retainMs, opts, PARSED_ROWS);
+}
+
+/**
+ * The live file's lines that match `keepLine`, as written, kept across calls so each call reads only the appended bytes.
+ * A complete line that does not parse is kept too, for a caller that counts torn lines; one still being written waits.
+ */
+export function createLiveLedgerLineTail(path: string, keepLine: RegExp): () => readonly string[] {
+  const tail = createTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, keepLine }, RAW_LINES);
+  return () => tail(0);
+}
+
+function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, reader: LineReader<T>): (nowMs: number) => readonly T[] {
   const keepUntimed = opts.keepUntimed === true;
   const keepLine = opts.keepLine && lineFilter(opts.keepLine);
   let identity: string | undefined;
@@ -98,11 +132,11 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
   let offset = 0;
   let head: Buffer = Buffer.alloc(0);
   let anchor: Buffer = Buffer.alloc(0);
-  let rows: ReadonlyArray<Record<string, unknown>> = [];
+  let rows: readonly T[] = [];
   // W1-T11260: the last unterminated trailing line, its parse, and the array returned with it.
   let pendingBytes: Buffer = Buffer.alloc(0);
-  let pendingRow: Record<string, unknown> | undefined;
-  let withPending: ReadonlyArray<Record<string, unknown>> | undefined;
+  let pendingRow: T | undefined;
+  let withPending: readonly T[] | undefined;
   const reset = (): void => {
     identity = undefined;
     seenStat = undefined;
@@ -166,7 +200,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
         seenStat = from + read.length === stat.size ? { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs } : undefined;
       }
       const end = chunk.lastIndexOf(NEWLINE) + 1;
-      const appended: Array<Record<string, unknown>> = [];
+      const appended: T[] = [];
       let start = 0;
       if (pendingRow && chunk[pendingBytes.length] === NEWLINE &&
           chunk.subarray(0, pendingBytes.length).equals(pendingBytes)) {
@@ -174,7 +208,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
         appended.push(pendingRow);
         start = pendingBytes.length + 1;
       }
-      parseLines(path, chunk.subarray(start, end).toString("utf8"), appended, keepLine);
+      takeLines(path, chunk.subarray(start, end).toString("utf8"), appended, reader, keepLine);
       offset += end;
       if (appended.length > 0) opts.onKeep?.(appended);
       const cutoff = nowMs - retainMs;
@@ -189,7 +223,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       const tailBytes = chunk.subarray(end);
       if (end > 0 || !tailBytes.equals(pendingBytes)) {
         pendingBytes = Buffer.from(tailBytes);
-        pendingRow = tentativeRow(tailBytes.toString("utf8"), keepLine);
+        pendingRow = tentative(tailBytes.toString("utf8"), reader, keepLine);
         if (pendingRow && typeof pendingRow === "object") unterminatedRows.add(pendingRow);
         withPending = undefined;
       }

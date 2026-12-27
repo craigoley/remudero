@@ -981,6 +981,10 @@ export function staleBodyFindingsForTick(
   return detectStaleBody(views, rows);
 }
 
+/** The ledger lines a restart score reads: refused review posts, and the incidents a waiting fix may end. The score is
+ *  taken on every refill decision while main is ahead, up to 775 times an hour on 2026-12-26. */
+export const RESTART_SCORE_LINE = /"review\.post_refused"|"incident\./;
+
 /** W1-T5476: count postReviewStatusGuarded's terminal stale-code refusals since sinceMs via DaemonDeps.readLedgerLines, the only record of them. Count torn
  * lines; distinguish failed reads. W1-T5530: unreadable freshness adds no restart pressure, since a restart cannot fix fetch races. */
 export function withheldReviewsSince(
@@ -1964,6 +1968,8 @@ export interface DaemonDeps {
   /** W1-T3216: the ledger's RAW lines for {@link resolveReleasedIds}, so a console KICK for an operator-released `verify: human` task is admitted as in the
    * drain. Same contract as `DrainDeps`'s; ABSENT means an empty released set. */
   readLedgerLines?: () => readonly string[];
+  /** The {@link RESTART_SCORE_LINE} lines alone, each call reading only what was appended. Absent, `readLedgerLines`. */
+  readRestartScoreLines?: () => readonly string[];
   /** W1-T10348 — the operator releases kept in state/operator-releases.json, which ledger rotation cannot
    *  shed. Read with `readLedgerLines` once per tick by the shared release resolver. Absent = ledger only. */
   readDurableReleases?: () => ReleaseEvidence;
@@ -7341,7 +7347,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     };
     // W1-T5476: a review withheld for stale reviewer code is the lag itself. An unreadable ledger is named and the count stays absent, never zero.
     let ledgerLines: readonly string[] | undefined;
-    const withheld = deps.readLedgerLines ? withheldReviewsSince(deps.readLedgerLines, staleAtMs, (lines) => { ledgerLines = lines; }) : undefined;
+    const readScoreLines = deps.readRestartScoreLines ?? deps.readLedgerLines;
+    const withheld = readScoreLines ? withheldReviewsSince(readScoreLines, staleAtMs, (lines) => { ledgerLines = lines; }) : undefined;
     // W1-T15462: the same read, for the blocked-on-loaded-code rows; unread is the withheld count's own error.
     const ledgerRead = ledgerLines !== undefined ? { lines: ledgerLines } : withheld?.kind === "unreadable" ? { error: withheld.error } : undefined;
     const withheldReviews = withheld?.kind === "counted" ? withheld.withheld : undefined;
