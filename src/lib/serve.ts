@@ -175,7 +175,7 @@ import { startLoopStallProfiler, type LoopStallProfiler, type LoopStallProfilerO
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { asyncGit, checkServiceFreshness } from "./self-sync.js";
 import { boundGitCall, GATEWAY_FETCH_TIMEOUT_MS } from "./git-fetch-retry.js";
-import { reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
+import { serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
 import { publishThreadPlan } from "./thread-plan.js";
 import { serveOnlyAdvanceIn, serveOnlyVerdict, type ServeOnlyAdvanceReader } from "./serve-own-code.js";
 import { changedPathsSince, serveRestartRelevant, touchesPerRequestPath, type ChangedPathsRead, type ChangedPathsReader } from "./serve-restart-relevance.js";
@@ -3012,6 +3012,10 @@ function assembleServeRoutes(
   // W1-T5886: panel routes and the inbox view's legacy side share ONE deps object: the classification memo is keyed
   // by it, and a copy answered "not classified yet". W1-T5897: under the slow lane no inbox read classifies here.
   const coreInbox = deps.readModel?.slowLane?.inbox;
+  const readConsolePlan = (): PlanSourceHolder["plan"] => {
+    const catalog = serveBoardCatalogs(deps.board);
+    return catalog?.outcome === "ok" ? catalog.plan ?? deps.board.plan : deps.board.plan;
+  };
   const panelReadDeps: PanelGraphDeps = { ...panelGraphDeps, readPlanSnapshot: () => deps.board.plan, readPlanSource: () => deps.board.planSource,
     ...(coreInbox ? { inboxFromSlowLane: true, inboxBuildOffLoop: true, inboxAuditScope: panelGraphDeps.inboxAuditScope ?? { instance: CORE_INSTANCE, repository: coreInbox.repository } } : {}) };
   // W1-T13692: the boot read and its lanes are built in place, before any request, so a generation starts from the file
@@ -3118,7 +3122,7 @@ function assembleServeRoutes(
       [CHANGES_VIEW_NAME]: (params, source) => validateChangesRequest(params, source),
     },
     // W1-T13180: the agent view's legacy side runs the worker's own readers over each instance's ledger and analytics.
-    legacy: [navBadge, analyticsLegacy, inboxLegacyView(panelReadDeps), feedbackLegacyView(panelGraphDeps, () => deps.board.plan), hostLegacy, agentLegacyView({ scopes: navBadgeScopes })] });
+    legacy: [navBadge, analyticsLegacy, inboxLegacyView(panelReadDeps), feedbackLegacyView(panelGraphDeps, readConsolePlan), hostLegacy, agentLegacyView({ scopes: navBadgeScopes })] });
   const served = { ...shadowed, legacy: shadowed.legacy.map((view) => view === navBadge ? navBadgeWithDecisions(navBadge, needsYouGates) : view) };
   const rawRoutes = [
     ...makeNewPathApprovalIssuerRoutes({ binding: deps.newPathApprovalIssuer, repository: deps.assistantRepository,
@@ -3149,6 +3153,7 @@ function assembleServeRoutes(
       incidentsDir: deps.incidents?.stateDir ?? dirname(deps.ledgerPath),
       ledgerPath: deps.ledgerPath,
       planPath: deps.panelGraph.planPath,
+      readPlanSnapshot: readConsolePlan,
     }),
     buildRecentRoute(deps.board),
     ...buildReadModelViewRoutes(served).map((route): Route => route.path !== "/v1/views/repositories" || selectedRegistryObserver === undefined ? route : { ...route,

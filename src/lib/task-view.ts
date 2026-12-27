@@ -19,8 +19,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { snapshotGeneration, snapshotGithub, type NowInstance } from "./now-view.js";
 import type { AcceptanceCriterion, Plan, Task } from "./plan.js";
+import { serveBoardCatalogs, type BoardCatalogClient } from "./serve-plan-reload.js";
 import { threadPlan, threadPlanPin } from "./thread-plan.js";
 import type { ReadModelDb } from "./read-model-db.js";
 import type { GitHub, StatusProjection } from "./status.js";
@@ -141,6 +143,7 @@ export interface TaskViewData {
 
 export interface TaskViewOptions {
   instances: readonly NowInstance[];
+  catalogs?: BoardCatalogClient;
   /** The worker's `ledger:<i>` source judge. */
   ledgerSource: (state: ReadModelInstanceState, now: number) => ViewSource;
   demand: DemandBook;
@@ -297,7 +300,9 @@ export function createTaskView(opts: TaskViewOptions): {
     const stamp = `${mtime}:${mtimeOf(join(dirname(path), "tasks.d")) ?? "-"}:${threadPlanPin(path)}`;
     let held = plans.get(instance.name);
     if (held?.stamp !== stamp) plans.set(instance.name, (held = { stamp, plan: threadPlan(path) }));
-    const task = held.plan.byId.get(id);
+    const catalog = opts.catalogs ? opts.catalogs.current(held.plan, instance.ledgerDir)
+      : serveBoardCatalogs({ plan: held.plan, ledgerPath: join(instance.ledgerDir, LEDGER_FILENAME) });
+    const task = (catalog?.outcome === "ok" ? catalog.plan ?? held.plan : held.plan).byId.get(id);
     return { ...(task ? { task } : {}), source: { asOf: fixedClock(mtime).iso(), state: "fresh" as const } };
   });
   const tailOf = opts.readTail ?? ((instance: NowInstance, runId: string) => readRunTail(instance, runId));
