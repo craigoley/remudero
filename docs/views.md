@@ -121,7 +121,9 @@ reads no file and no SQLite.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
-    `peakHeapBytes`.
+    `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
+  - The Workstreams comparison keeps the few rows that it uses of each ledger archive on disk, beside those of `GET /v1/operator-activity`,
+    so the next wake opens only the archives that are new or changed.
 - **Two ways to be ready.** A view is ready after a full day of samples, one a minute per key, with no real
   difference. It is also ready after matching samples in 72 different hours, with at least one per key per hour
   on average (`SHADOW_READY_HOURS`). Both ask for at least three times the view's daily requests in samples. A real difference
