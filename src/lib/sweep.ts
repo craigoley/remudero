@@ -30139,22 +30139,27 @@ async function runSweepPinned(
   const requeuedBeforePass: ReadonlySet<string> = new Set(requeuedCheckKeys);
   const checkDeferrals = checkRequeueDeferralsFromLedger(ledgerLines); // W1-T5920
   // W1-T19416: one attempts read per PR head for this pass, whatever number of its checks read as cancelled again.
-  const attemptsByHead = new Map<string, Promise<RollupCheckEntry[] | undefined>>();
+  const attemptsByHead = new Map<string, Promise<{ attempts?: RollupCheckEntry[]; error?: string }>>();
   /** Opens the alarm for a check whose one re-run is spent, once its attempts confirm it. Answers whether it opened, and what the pass says. */
   const alarmSecondCancellation = async (pr: OpenPrView, check: CancelledRequiredCheck, reason: string): Promise<{ opened: boolean; note: string }> => {
     let kind: CancelledCheckEscalationKind = "cancelled-twice";
     let detail = reason;
     if (deps.readCheckAttempts) {
       const key = `${pr.prNumber}@${pr.headSha}`;
-      if (!attemptsByHead.has(key)) attemptsByHead.set(key, (async () => deps.readCheckAttempts!(pr))().catch(() => undefined));
+      if (!attemptsByHead.has(key)) {
+        attemptsByHead.set(key, (async () => ({ attempts: await deps.readCheckAttempts!(pr) }))()
+          .catch((error: unknown) => ({ error: String((error as Error)?.message ?? error).slice(0, 200) })));
+      }
+      const read: { attempts?: RollupCheckEntry[]; error?: string } = await attemptsByHead.get(key)!;
       // A re-run this pass asked for is not in the ledger rows it started from. One nobody recorded has no request.
       const checkKey = `${pr.headSha}@${check.name}`;
       const request = requeuedBeforePass.has(checkKey) ? checkRequeueRequest(ledgerLines, pr.headSha, check.name)
         : requeuedCheckKeys.has(checkKey) ? { atMs: now } : undefined;
-      const finding = secondCancellationFinding(check.name, await attemptsByHead.get(key), request, now);
-      if (!finding.alarm) return { opened: false, note: `no second cancellation of "${check.name}": ${finding.reason}` };
+      const finding = secondCancellationFinding(check.name, read.attempts, request, now);
+      const found = read.error === undefined ? finding.reason : `${finding.reason} (${read.error})`;
+      if (!finding.alarm) return { opened: false, note: `no second cancellation of "${check.name}": ${found}` };
       kind = finding.kind;
-      detail = kind === "cancelled-twice" ? `${reason} (${finding.reason})` : finding.reason;
+      detail = kind === "cancelled-twice" ? `${reason} (${found})` : found;
     }
     await deps.escalateCancelledCheck?.(pr, check, detail, kind);
     return { opened: deps.escalateCancelledCheck !== undefined, note: `escalated "${check.name}" (${detail})` };

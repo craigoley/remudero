@@ -109,17 +109,19 @@ test("W1-T19416 criterion 2: two cancelled attempts still open the alarm and the
 });
 
 test("W1-T19416 criterion 3: attempts that stay unreadable open the alarm after the wait and it says so", async () => {
-  const unreadable: Array<NonNullable<SweepDeps["readCheckAttempts"]>> = [
-    async () => undefined, async () => { throw new Error("HTTP 502"); }, () => { throw new Error("HTTP 502"); },
+  const unreadable: Array<[NonNullable<SweepDeps["readCheckAttempts"]>, string]> = [
+    [async () => undefined, ""],
+    [async () => { throw new Error("HTTP 502"); }, " (HTTP 502)"],
+    [() => { throw new Error("HTTP 502"); }, " (HTTP 502)"],
   ];
   for (const { route, isPlanFiling } of ROUTES) {
-    for (const read of unreadable) {
+    for (const [read, cause] of unreadable) {
       const early = await pass(isPlanFiling, RERUN_RESULT_WAIT_MS - MINUTE, read);
       assert.deepEqual(early.issues, [], route);
       assert.match(early.said, /the check's attempts could not be read yet/, route);
       const late = await pass(isPlanFiling, RERUN_RESULT_WAIT_MS, read);
       assert.equal(late.issues.length, 1, route);
-      assert.match(late.issues[0]!.body, /the check's attempts could not be read/, route);
+      assert.ok(late.issues[0]!.body.includes(`the check's attempts could not be read${cause}.`), `${route}: the cause of a failed read is named`);
       assert.doesNotMatch(late.issues[0]!.title, /cancelled twice/, `${route}: nobody saw a second cancellation`);
     }
   }
