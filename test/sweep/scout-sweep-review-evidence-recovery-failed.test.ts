@@ -17,7 +17,7 @@ const NOW = Date.now();
 const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
 const ROW = { pr_url: PR, head_sha: HEAD, review_input_digest: DIGEST, state: "success" as const,
   reviewer_code_sha: CODE, capped: false, plan_only: false, partially_executed: false,
-  decision_verdict: { criteria: [{ claim: "it works", proof: "unit test: it works", met: true, reason: "ran", proof_exec: "executed_pass" }] },
+  decision_verdict: { criteria: [{ claim: "it works", proof: "unit test: it works", met: true, reason: "ran", proof_exec: "executed_pass" as const }] },
   unmet_criteria: [], reasons: [] };
 const pull = (over: Partial<OpenPrView> = {}): OpenPrView => ({ prNumber: 42, prUrl: PR, taskId: "W1-T19231",
   headSha: HEAD, reviewInputDigest: DIGEST, reviewState: "success", checksState: "green", mergeState: "clean",
@@ -41,7 +41,7 @@ function fixture(t: TestContext) {
   return { deps, rows: () => readLedgerLines(ledgerPath).filter((row) => row.step === "sweep.review_evidence_recovery_failed") };
 }
 
-test("W1-T19231 criterion 1: sweep.review_evidence_recovery_failed no longer recurs", async (t) => {
+test("W1-T19231: sweep.review_evidence_recovery_failed no longer recurs", async (t) => {
   const { deps, rows } = fixture(t);
   // A previous daemon instance recorded this exact rejected comment. The next instance must
   // consult the durable ledger rather than emit the same symptom again.
@@ -51,7 +51,7 @@ test("W1-T19231 criterion 1: sweep.review_evidence_recovery_failed no longer rec
   assert.equal(rows().length, 1);
 });
 
-test("W1-T19231 criterion 2: the symptom is still recorded when its failure occurs", async (t) => {
+test("W1-T19231: the symptom is still recorded when its failure occurs", async (t) => {
   const { deps, rows } = fixture(t);
   await withGhShim(routes(), () => runSweepLightPass([pull()], deps, DEFAULT_SWEEP_POLICY));
   assert.deepEqual(rows().map((row) => [row.pr_number, row.head_sha, row.reason]), [[42, HEAD, rejection]]);
