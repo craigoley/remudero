@@ -21557,11 +21557,16 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       const nowMs = clock.now();
       judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
-      // Names, sizes and gzip trailers only; kept so a pass the pricing declines is remembered under what it selected.
+      judgedSelectionKey = undefined;
+      const seen = { corpusKey: judgedCorpusKey, lastNothingEligible, lastDeclined };
+      const unselected = decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER, seen);
+      // The key opens every archive for its gzip trailer, and it can only turn a pass that would fire into a wait.
+      if (!unselected.fire) return unselected;
+      // Kept so a pass the pricing declines is remembered under what it selected.
       judgedSelectionKey = ledgerCompactionSelectionKey(stateDir, pressure, nowMs,
         { readdir: readdirSync, sizeOf: (path) => statSync(path).size });
       return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
-        { corpusKey: judgedCorpusKey, lastNothingEligible, selectionKey: judgedSelectionKey, lastDeclined });
+        { ...seen, selectionKey: judgedSelectionKey });
     });
   const run =
     deps.run ??
