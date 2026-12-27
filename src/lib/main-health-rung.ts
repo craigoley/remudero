@@ -444,6 +444,8 @@ export interface MainRepairPr {
  *  neither pushes to main. `readPr`/`closePr` default to GitHub's REST calls over `fetch`. */
 export interface MainRepairLane {
   openFixPr(request: MainRepairFixRequest): Awaitable<string | undefined>;
+  /** What keeps a fix worker from starting now, such as a pause; undefined when one may start. */
+  startHold?(): string | undefined;
   openRevertPr(request: MainRepairRevertRequest): Awaitable<MainRepairRevertOutcome>;
   /** The recorded-baseline PR for a red that is only a ratified ceiling. Absent, such a red takes
    *  the fix-then-revert path like any other. */
@@ -824,6 +826,8 @@ export interface MainRepairRecord {
   attempts: MainRepairAttempt[];
   fixPrUrl?: string;
   fixRefused?: string;
+  /** Why the newest fix run never started. It is no attempt: it is dispatched again once the hold is over. */
+  fixWithheld?: string;
   /** The fix-progress judge's ruling on the newest ended attempt, if it was asked. */
   judgement?: { attempt: number; verdict: FixProgressVerdict };
   revertPrUrl?: string;
@@ -887,6 +891,13 @@ export async function readMainRepairHistory(
   return history.rows;
 }
 
+/** A worker that was never started, as the lane's typed error says it (worker.ts, WorkerNotStartedError). OBSERVED
+ *  2026-12-27 03:22: a pause refused two fix starts 17 seconds apart, both counted as failed attempts, and the lane gave
+ *  up on a red main without one worker having run. */
+function fixNeverStarted(error: unknown): boolean {
+  return typeof (error as { notStarted?: unknown } | undefined)?.notStarted === "string";
+}
+
 /** W1-T6403 — every offending merge this lane has acted on, keyed by its sha. The ledger, not
  *  memory, is the dedupe: a restarted daemon must not open a second fix PR for the same merge. */
 export function mainRepairRecordsFromLedger(lines: readonly Record<string, unknown>[]): Map<string, MainRepairRecord> {
@@ -945,12 +956,18 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
       });
       delete record.fixPrUrl;
       delete record.fixRefused;
+      delete record.fixWithheld;
     } else if (line.step === "main.repair.fix_opened") {
       record.fixPrUrl = String(line.pr_url);
       if (attempt) attempt.outcome = "opened";
     } else if (line.step === "main.repair.fix_refused" && line.lost === true) {
       // W1-T13134: a lost run is not a refusal the fix-progress judge rules on; it is dispatched again.
       if (attempt) Object.assign(attempt, { outcome: "lost", reason: String(line.reason) });
+    } else if (line.step === "main.repair.fix_refused" && line.withheld === true) {
+      // No worker ran, so nothing was tried: the dispatch is taken back and spends no attempt.
+      record.attempts.pop();
+      record.fixDispatched = false;
+      record.fixWithheld = String(line.reason);
     } else if (line.step === "main.repair.fix_refused") {
       record.fixRefused = String(line.reason);
       if (attempt) Object.assign(attempt, { outcome: "no_pr", reason: String(line.reason) });
@@ -1949,7 +1966,8 @@ export function buildMainHealthRung(
           prUrl
             ? repairRow("main.repair.fix_opened", { ...at, pr_url: prUrl })
             : repairRow("main.repair.fix_refused", { ...at, reason: "the fix run opened no pull request" }),
-        (error) => repairRow("main.repair.fix_refused", { ...at, reason: String((error as Error)?.message ?? error) }),
+        (error) => repairRow("main.repair.fix_refused", { ...at, ...(fixNeverStarted(error) ? { withheld: true } : {}),
+          reason: String((error as Error)?.message ?? error) }),
       )
       .catch((error) => deps.log("main.repair.error", { ...at, error: String((error as Error)?.message ?? error) }))
       .finally(() => fixInFlight.delete(request.offendingSha));
@@ -2001,11 +2019,15 @@ export function buildMainHealthRung(
       `the files it names, and ${record.offendingSha.slice(0, 12)} is in every one's merge base and no green PR's (W1-T8042)`,
     mergesSinceGreen: await mergesSinceGreenOf(first, sha, inherited.testFiles),
   });
+  /** Whether what kept this repair's last fix run from starting is still in force. */
+  const startStillHeld = (lane: MainRepairLane, record: MainRepairRecord): boolean =>
+    record.fixWithheld !== undefined && lane.startHold?.() !== undefined;
   /** Dispatch an inherited red while main's verdict is inconclusive or its test files still fail at the tip. */
   const repairInheritedReds = async (lane: MainRepairLane, observation: MainHealthObservation, sha: string, branch: string,
     { waiting, failing }: { waiting: ReadonlySet<string>; failing: ReadonlySet<string> }): Promise<void> => {
     for (const record of mainRepairRecordsFromLedger(readLedgerLines(deps.ledgerPath)).values()) {
       if (record.resolved || !record.inherited || record.fixDispatched || waiting.has(record.offendingSha) || fixInFlight.has(record.offendingSha)) continue;
+      if (startStillHeld(lane, record)) continue;
       if (observation.state === "green" && !failing.has(record.offendingSha)) continue;
       const reason = failing.has(record.offendingSha) ? `base reproduction still fails at main ${sha}` : observation.reason;
       dispatchFix(lane, await inheritedFixRequest(record, record.inherited, sha, branch, reason, observation.firstRedCommit), record.red);
@@ -2317,8 +2339,20 @@ export function buildMainHealthRung(
     if (record.revertPrUrl) return (await readRepairPr(record.revertPrUrl))?.state !== "closed";
     if (fixInFlight.has(record.offendingSha)) return true;
     const red = record.red ?? ctx.red;
+    if (startStillHeld(lane, record)) return true;
     if (record.inherited && !record.fixDispatched) {
       dispatchFix(lane, await inheritedFixRequest(record, record.inherited, sha, branch, ctx.observation.reason, ctx.observation.firstRedCommit), record.red ?? ctx.red);
+      return true;
+    }
+    if (record.fixWithheld !== undefined) {
+      if (ctx.headUnanswered) return true; // another merge may already have repaired this red
+      fixProgress.delete(record.offendingSha);
+      // The judge's ruling on the attempt before this one still holds: it was made for a run that never started.
+      const ruling = record.judgement?.attempt === record.attempts.length ? record.judgement.verdict : undefined;
+      const approach = ruling?.verdict === "change-approach" ? ` Take this approach: ${ruling.approach}` : "";
+      const reason = `${record.redAtParent ?? ctx.observation.reason}. This fix run was held back before it started (${record.fixWithheld}).${approach}`;
+      const request = await fixRequestFor(ctx.observation, sha, branch, record.offendingSha, record.offendingPr, ctx.failures, reason);
+      dispatchFix(lane, record.redAtParent ? { ...request, redAtParent: true } : request, red);
       return true;
     }
     let stalled: string | undefined;
