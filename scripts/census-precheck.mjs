@@ -3010,6 +3010,37 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
   }
 }
 
+/**
+ * W1-T19382: runs `count` while git also lists the tree's new files, which `git diff` and `git ls-files` leave out until they
+ * are added. A build worker saves its edits and the harness commits them later, so without this a count over them reads OK.
+ * The names go into a copy of the index that this process and its children read. The checkout's own index is not written, nor
+ * any object: each entry names the empty blob, and every counter reads the file itself.
+ *
+ * @template T
+ * @param {string} root
+ * @param {() => T} count
+ * @returns {T}
+ */
+export function withNewFilesListed(root, count) {
+  const added = gitOut(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")
+    .filter((p) => p && lstatSync(join(root, p)).isFile());
+  if (added.length === 0) return count();
+  const dir = mkdtempSync(join(tmpdir(), "rmd-census-index-"));
+  const before = process.env.GIT_INDEX_FILE;
+  try {
+    const index = join(dir, "index");
+    writeFileSync(index, readFileSync(resolve(root, gitOut(root, ["rev-parse", "--git-path", "index"]).trim())));
+    process.env.GIT_INDEX_FILE = index;
+    const empty = gitOut(root, ["hash-object", "--stdin"], { input: "" }).trim();
+    gitOut(root, ["update-index", "-z", "--index-info"], { input: added.map((p) => `100644 ${empty}\t${p}\0`).join("") });
+    return count();
+  } finally {
+    if (before === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** W1-T11940: the line census-precheck prints when --skip-when-unread skips the full pass. */
 export const CENSUS_FULL_PASS_SKIPPED_LABEL = "census-precheck: full pass SKIPPED (no census-read file changed)";
 
@@ -3036,8 +3067,16 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     ({ values } = parseArgs({
       args: argv,
       options: { root: { type: "string", default: "." }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
-        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false } },
+        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false },
+        uncommitted: { type: "boolean", default: false } },
     }));
+    // The suites run on what git holds, so only the counts can be asked of files it does not hold yet.
+    if (values.uncommitted && !values["counts-only"]) throw new Error("--uncommitted needs --counts-only");
+    // A snapshot already names the tree's new files.
+    if (values.uncommitted && !process.env[CENSUS_SNAPSHOT_ENV]) {
+      return withNewFilesListed(resolve(values.root), () => main(argv.filter((arg) => arg !== "--uncommitted"),
+        { measure, admitted, runSuites, suiteHistoryPath, platform }));
+    }
   } catch (e) {
     console.error(`census-precheck: could not measure — ${String(e.message ?? e)}`);
     return 2;

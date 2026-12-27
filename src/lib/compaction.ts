@@ -236,11 +236,22 @@ export const GH_PR_EDIT_FALLBACK_LINES: readonly string[] = [
   "  with `@` as a FILENAME and substitutes `{owner}`/`{repo}`/`{branch}` placeholders.",
 ];
 
+/** W1-T19382: the repository's counted totals, asked of saved edits the harness has not committed yet, new files included. */
+export const SAVED_EDITS_COUNTS_COMMAND = "node scripts/census-precheck.mjs --counts-only --uncommitted";
+
 /** What the harness does for a worker it commits for, in place of the pre-push checks a shell worker runs itself. */
 function harnessCheckLines(): string[] {
   return [
     "- THE HARNESS CHECKS YOUR CHANGE FOR YOU: before the pull request opens, it runs the repository's",
     "  fast checks on your edits. If a step fails, it hands that step back to you once to fix.",
+    // W1-T19382: the count check was the costliest step handed back, and it needs seconds and nothing from the harness.
+    "- ONE OF THOSE CHECKS IS YOURS TO RUN FIRST. When your edits are done, if you have a shell and this",
+    "  repository has the script, run:",
+    `    ${SAVED_EDITS_COUNTS_COMMAND}`,
+    "  It takes seconds. It counts totals that may not grow, with your new files included: ledger steps that",
+    "  nothing reads, test helpers that build a repository or a ledger by hand, tests that import",
+    "  src/run-task.ts. Repair each count it names, the way it says, and run it again until it prints",
+    "  `counts OK`.",
     ...UNRECORDABLE_RATCHET_LINES,
     "- Never add or edit an acceptance claim or proof under `plan/` beside a code change; review refuses it.",
   ];
@@ -299,8 +310,8 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
     "  `QUESTION: <what you do not know>` `CURRENT_ASSUMPTION: <what you proceed on>` `IMPACT_IF_WRONG: low|med`.",
     ...(harnessCommits
       ? [
-        "- Otherwise: just SAVE YOUR EDITS TO THE FILES. Do NOT run git or gh — you have no shell,",
-        "  and attempting one wastes a turn. The harness commits your edits, pushes the branch and",
+        "- Otherwise: just SAVE YOUR EDITS TO THE FILES. Do NOT run git or gh, even if you have a shell:",
+        "  attempting one wastes a turn. The harness commits your edits, pushes the branch and",
         "  opens the pull request for you.",
         "- Name the commit subject on its own line, anchored exactly like PR_URL:",
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>`. Conventional Commits, lower-case subject,",
