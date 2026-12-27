@@ -26183,11 +26183,12 @@ export function planReloader(
   const planRelativePath = relative(planRepoRoot, target.planPath) || "plan/tasks.yaml";
   const repoDirForGit = planRepoRoot;
   // W1-T7743: AWAITED children, never `execFileSync` — the tick awaits this reload, so a slow git (10.7 s measured)
-  // no longer parks the daemon's event loop.
+  // no longer parks the daemon's event loop. It runs on every tick, so the spawn helper starts it: a direct start copies
+  // this process's memory map on the loop each time. An answer lost with the helper fails the tick, which asks again.
   const treeSha =
     deps.treeSha ??
     (async () =>
-      (await execFilePromise("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
+      (await execFileRouted("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
   const load = deps.load ?? (() => loadPlanAtRefAsync(planRepoRoot, planRelativePath, "origin/main"));
   let lastSha: string | undefined;
   return async () => {
@@ -26249,7 +26250,7 @@ export function dedicatedTargetPlanReloader(
   const fetch =
     deps.fetch ??
     (async () => {
-      await execFilePromise("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"]);
+      await execFileRouted("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"], { encoding: "utf8" });
     });
   // W1-T14585: `ls-tree`, not `rev-parse origin/main:plan`, so ABSENCE is a distinct answer. For a
   // target with no plan, rev-parse failed every tick and each failure became one
@@ -26258,7 +26259,7 @@ export function dedicatedTargetPlanReloader(
   const treeSha =
     deps.treeSha ??
     (async () => {
-      const { stdout } = await execFilePromise("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
+      const { stdout } = await execFileRouted("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
       const entry = stdout.trim();
       // `<mode> <type> <sha>\tplan` — the sha is the third space-separated field.
       return entry === "" ? null : entry.split(/\s+/)[2]!;
