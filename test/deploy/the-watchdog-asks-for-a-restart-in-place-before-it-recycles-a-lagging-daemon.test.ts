@@ -83,10 +83,15 @@ test("W1-T19450 criterion 1: a lag past its bound asks for one restart in place 
 
 test("W1-T19450 criterion 2: a request the daemon has not answered in time is followed by a recycle", (t) => {
   const host = laggingHost(t);
-  host.setMark(`${host.since} ${DAEMON_HEAD} asked ${nowS() - 1801}`);
+  host.tick();
+  const recordedAsk = host.mark().match(new RegExp(`^${host.since} ${DAEMON_HEAD} asked (\\d+)$`));
+  assert.ok(recordedAsk, "the in-place request time is recorded in the lag mark");
+  assert.equal(host.recycles(), 0, "the first request does not recycle");
+
+  host.setMark(`${host.since} ${DAEMON_HEAD} asked ${Number(recordedAsk[1]) - 1801}`);
   assert.match(host.tick(), /the daemon never restarted onto it; recycling remudero-daemon/);
   assert.equal(host.recycles(), 1);
-  assert.deepEqual(host.requests(), []);
+  assert.equal(host.requests().length, 1, "the timed-out request is not sent a second time");
   assert.match(host.mark(), / recycled$/);
 });
 
