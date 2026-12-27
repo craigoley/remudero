@@ -9,8 +9,6 @@
  * (delta archiving), so a union reader still sees it; only the live file drops it.
  */
 
-import type { BlockerEpisode, BlockerEpisodes } from "./ledger.js";
-
 /** The rotation's parsed row, structurally — ledger.ts's own `ParsedLedgerLine` satisfies it. */
 export interface CarriedRow {
   json?: Record<string, unknown>;
@@ -57,11 +55,11 @@ export const PR_TERMINAL_STEP = "pr.terminal";
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
 /** The terminal fact's measured episodes that have yet to be persisted as summaries. */
-export function terminalBlockerHistory<B extends string>(
-  history: BlockerEpisodes<B>, pr: number, endMs: number,
-): Array<BlockerEpisode<B> & { endMs: number }> {
-  const pending: Array<BlockerEpisode<B> & { endMs: number }> = [];
-  for (const episode of history.cleared.values()) {
+export function terminalBlockerHistory<Episode extends { pr: number; endMs?: number; endedBy?: string; endInferred?: boolean }>(
+  cleared: Iterable<Episode>, pr: number, endMs: number,
+): Array<Episode & { endMs: number }> {
+  const pending: Array<Episode & { endMs: number }> = [];
+  for (const episode of cleared) {
     if (episode.pr === pr && episode.endedBy === "terminal" && !episode.endInferred && episode.endMs === endMs) {
       pending.push({ ...episode, endMs });
     }

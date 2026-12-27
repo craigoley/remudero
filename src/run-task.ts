@@ -28606,7 +28606,8 @@ export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath:
     if (row.step !== PR_TERMINAL_STEP || typeof row.pr_number !== "number" || typeof end !== "string") return;
     const lines = readLiveLedgerRows(path).filter(line => line.pr_url === row.pr_url || // ledger-read-intent: live
       (line.pr_url === undefined && line.pr_number === row.pr_number));
-    for (const episode of terminalBlockerHistory(blockerEpisodes(lines), row.pr_number, Date.parse(end))) {
+    const { cleared } = blockerEpisodes(lines);
+    for (const episode of terminalBlockerHistory(cleared.values(), row.pr_number, Date.parse(end))) {
       appendLedger(path, { ...blockerClearedRow(episode), run_id: row.run_id, task_id: row.task_id });
     }
   } });
