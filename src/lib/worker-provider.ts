@@ -7117,7 +7117,7 @@ export async function spawnFoundryClaudeWorker(
     if (args.responseFormat !== undefined) throw new Error(`cash ${label} structured output is not declared by the Foundry adapter`);
     const env = args.env ?? process.env;
     const key = env[FOUNDRY_CLAUDE_API_KEY_ENV];
-    if (!key) throw new Error(`cash ${label} requires ${FOUNDRY_CLAUDE_API_KEY_ENV}`);
+    if (!key) throw new Error(`cash ${label} requires RMD_FOUNDRY_CLAUDE_API_KEY`);
     const endpoint = foundryClaudeEndpoint(env, label);
     const tools = openWeightTools(args.tools, false).map((row) => {
       const fn = row.function as { name: string; description: string; parameters: Record<string, unknown> };

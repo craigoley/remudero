@@ -1,3 +1,4 @@
+import { logText } from "./lib/log-text.js";
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import { copySourceIntoLane } from "./lib/architect-source-copy.js";
@@ -1564,7 +1565,7 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, readFixLineageLedger, withLineageWorktree,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -3153,7 +3154,8 @@ export function handedOffHeadRiskJudge(
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
-        gatesState: { review_state: pr.reviewState, checks_state: pr.checksState, owner: "sweep (handed-off head)" },
+        gatesState: { review_state: pr.reviewState, owner: "sweep (handed-off head)",
+          checks_state: pr.checksState === "pending" ? "still running; this head merges only if every required check passes" : pr.checksState },
         planContext: riskJudgePlanContext(pr.taskId, task),
         planContextDigest: riskJudgePlanContextDigest(task),
       },
@@ -8350,6 +8352,13 @@ export class GeneratorRecoveryOverlapError extends RmdError {
   }
 }
 
+class GeneratorForeignIndexError extends RmdError {
+  constructor(readonly paths: readonly string[]) {
+    super("git", GENERIC_EXIT_CODE, `generator commit refused: staged paths outside its scope: ${paths.join(", ")}`, { paths: [...paths] });
+    this.name = "GeneratorForeignIndexError";
+  }
+}
+
 /** W1-T15824: one path's content digest — `git hash-object`, or the literal `deleted` when the file is gone. */
 function carriedPathDigest(cwd: string, git: (cwd: string, args: string[]) => string, path: string): string {
   let st;
@@ -8382,7 +8391,7 @@ export function carriedSourceEditDigests(cwd: string, git: (cwd: string, args: s
   return out;
 }
 
-/** W1-T2551: the real, `git`-backed implementation of {@link runFixRung}'s `deps.commitGeneratorOutput` — `git add -A` then `git commit`, the ONLY write
+/** W1-T2551: the real, `git`-backed implementation of {@link runFixRung}'s `deps.commitGeneratorOutput` — stage and commit, the ONLY write
  * this pair ever makes to the worktree beyond whatever the generator itself already wrote (acceptance criterion 5: the rung commits the generator's OWN
  * output, never a hand-composed edit). `changed: false`, no commit made, when `git add -A` staged nothing. W1-T3243: a REFUSED commit (e.g.
  * `hooks/pre-commit` rejecting the generator's own output) must not leave `git add -A`'s staging behind — the same shape and same fix as this file's
@@ -8397,8 +8406,18 @@ export function commitGeneratorOutputViaGit(opts: {
   git?: (cwd: string, args: string[]) => string;
   /** W1-T15824: digests taken before the generator ran ({@link carriedSourceEditDigests}); those paths are never committed. */
   carried?: ReadonlyMap<string, string>;
+  /** Exact paths admitted by the caller after observing the generator output. */
+  paths?: readonly string[];
 }): { sha: string; changed: boolean } {
   const git = opts.git ?? hostWorktreeGit;
+  const { paths } = opts;
+  if (paths?.length === 0) return { sha: "", changed: false };
+  if (paths) {
+    const admitted = new Set(paths);
+    const foreign = git(opts.cwd, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+      .split("\0").filter((path) => path !== "" && !admitted.has(path));
+    if (foreign.length > 0) throw new GeneratorForeignIndexError(foreign);
+  }
   const carried = opts.carried !== undefined && opts.carried.size > 0 ? opts.carried : undefined;
   if (carried) {
     const rewritten = [...carried].filter(([path, before]) => carriedPathDigest(opts.cwd, git, path) !== before).map(([path]) => path);
@@ -8414,8 +8433,14 @@ export function commitGeneratorOutputViaGit(opts: {
       `commitGeneratorOutputViaGit: snapshot.error ${String((e as Error)?.message ?? e)}\n`,
     );
   }
-  const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
-  git(opts.cwd, addAllArgs(placeholders));
+  let checkIndex = paths !== undefined || carried !== undefined;
+  if (paths) {
+    git(opts.cwd, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
+  } else {
+    const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+    git(opts.cwd, addAllArgs(placeholders));
+    checkIndex ||= placeholders.size > 0;
+  }
   if (carried) {
     try {
       // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
@@ -8431,7 +8456,7 @@ export function commitGeneratorOutputViaGit(opts: {
       throw resetError;
     }
   }
-  const staged = carried || placeholders.size > 0 ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
+  const staged = checkIndex ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
   if (staged.trim().length === 0) return { sha: "", changed: false };
   try {
     git(opts.cwd, ["commit", "-m", opts.message]);
@@ -12187,14 +12212,14 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       fetchLifecycle: () => fetchPrLifecycle(view.url, deps.gh ?? ghJson, DEP_REVIEW_ENGINE_REVISION),
     });
     if (!posted.posted) {
-      console.log(`no remudero-review posted (refused: ${posted.reason}): ${view.url}`);
+      console.log(`no remudero-review posted (refused: ${logText(posted.reason)}): ${logText(view.url)}`);
       return 1;
     }
     if (posted.effectiveState !== undefined && posted.effectiveState !== "success") {
       log("review.posted", { context: REVIEW_CONTEXT, state: posted.effectiveState, head_sha: view.headRefOid,
         pr_url: view.url, review_input_digest: inputDigest, review_engine_revision: DEP_REVIEW_ENGINE_REVISION,
         dep_review: true, proof_exec: [], decision_verdict: posted.effectiveVerdict });
-      console.log(`remudero-review=${posted.effectiveState}: ${posted.effectiveVerdict?.summary ?? posted.reason}: ${view.url}`);
+      console.log(`remudero-review=${posted.effectiveState}: ${logText(posted.effectiveVerdict?.summary ?? posted.reason)}: ${logText(view.url)}`);
       return 1;
     }
     // W1-T230: armAutoMerge no longer trusts the live status just posted above
@@ -12286,7 +12311,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       proof_exec: [],
     });
   } else {
-    console.log(`remudero-review=failure NOT posted (refused: ${postedFailure.reason}) — still escalating: ${view.url}`);
+    console.log(`remudero-review=failure NOT posted (refused: ${logText(postedFailure.reason)}) — still escalating: ${logText(view.url)}`);
   }
   const escalation = buildDepReviewEscalation({
     prUrl: view.url,
@@ -12297,7 +12322,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
   });
   const issueUrl = escalate(escalation, { issues: deps.issues ?? ghIssueGateway(owner, repo), ledgerPath, runId });
   log("dep-review.escalated", { issue_url: issueUrl });
-  console.log(`remudero-review=failure posted (no auto-merge); escalated: ${issueUrl}`);
+  console.log(`remudero-review=failure posted (no auto-merge); escalated: ${logText(issueUrl)}`);
   return 1;
 }
 
@@ -12858,13 +12883,13 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
   });
 }
 
-function fixLineageProductionInput(): FixLineagePorts {
+export function fixLineageProductionInput(): FixLineagePorts {
   let loaded: Config | undefined;
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));
   const reservePercent = () => resolveProviderRoutingPolicy(config().root, config()).reservePercent;
-  const mountFor = (prepared: Parameters<typeof lineageRisk>[0]) =>
-    resolveMount(reviewMounts(repoRoot, resolveInstallRoot(config())), "fix", lineageRisk(prepared));
+  const mounts = () => reviewMounts(repoRoot, resolveInstallRoot(config()));
+  const mountFor = (prepared: Parameters<typeof lineageRisk>[0]) => resolveMount(mounts(), "fix", lineageRisk(prepared));
   const preparedCases = new WeakMap<FixLineageCase, {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
@@ -12884,12 +12909,8 @@ function fixLineageProductionInput(): FixLineagePorts {
     reservePercent,
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
-    otherModel: (provider, prepared) => {
-      const mount = mountFor(prepared);
-      if (mount.provider === provider) return mount.model;
-      return provider === "codex" ? config().workerProviders?.codexModel :
-        provider === "claude" ? workerModel(config()) : undefined;
-    },
+    startHold: () => fleetAdmissionHold(config().root)?.detail,
+    otherModel: (provider, prepared) => otherLabFixModel(provider, mountFor(prepared), mounts().capabilities, config()),
     transcript: findBuilderTranscript,
     prepare: async trial => {
       const view = await ghJsonAsync(singlePrRestArgs(trial.owner, trial.repo, trial.prNumber)) as RestPullRow & {
@@ -17229,7 +17250,7 @@ export async function nextTaskIdCommand(
   try {
     destinationSnapshot = await taskIdDestinationSnapshot(deps, offline);
   } catch (error) {
-    console.error(`### rmd next-task-id: ${(error as Error).message}`);
+    console.error(`### rmd next-task-id: ${logText((error as Error).message)}`);
     return 2;
   }
   if (rest.includes("--audit")) {
@@ -17257,7 +17278,7 @@ export async function nextTaskIdCommand(
       destinationSnapshot: destinationSnapshot ?? null,
     });
   } catch (e) {
-    console.error(`### rmd next-task-id: ${(e as Error).message}`);
+    console.error(`### rmd next-task-id: ${logText((e as Error).message)}`);
     return 2;
   }
   // RESERVE BY DEFAULT; NOT CLAIMING IS THE OPT-OUT (W1-T3091).
