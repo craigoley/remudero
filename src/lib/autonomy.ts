@@ -67,7 +67,7 @@ export function parseTrailerMerges(gitDump: string): MergeRecord[] {
 
 /** Every ledger step this module reads, in one `resolveLedgerUnion` pass — same single-read
  *  discipline as `mineVerdictRows`. */
-const LEDGER_STEP_PATTERN =
+export const AUTONOMY_LEDGER_PATTERN =
   /"step":"(?:automerge\.armed|automerge\.capped_override_granted|review\.posted|fix\.resolved|fix\.exhausted|fix\.stood_down|ratify\.reframed|panel\.operator_note_added)"/;
 
 function parseLedgerJson(raw: string): Record<string, unknown> | null {
@@ -96,8 +96,10 @@ export function mineAutonomyLedgerLines(
   stateDir: string,
   fsDeps?: LedgerGrepFsDeps,
   opts: LedgerUnionOptions = {},
+  /** W1-T19259: the union read, for a caller that answers {@link AUTONOMY_LEDGER_PATTERN} from kept digests. */
+  ledgerUnion: (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps, opts?: LedgerUnionOptions) => LedgerUnionResult = resolveLedgerUnion,
 ): AutonomyLedgerMining {
-  const ledger = resolveLedgerUnion(stateDir, LEDGER_STEP_PATTERN, fsDeps, opts);
+  const ledger = ledgerUnion(stateDir, AUTONOMY_LEDGER_PATTERN, fsDeps, opts);
   if (!ledger.ok) return { ledger, linesByTaskId: new Map() };
 
   const byTask = new Map<string, Record<string, unknown>[]>();

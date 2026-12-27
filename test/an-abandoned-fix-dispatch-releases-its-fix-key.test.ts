@@ -18,6 +18,10 @@ import { runFixRung } from "./helpers/run-task-test.js";
 import type { Config } from "../src/lib/config.js";
 import type { ReviewVerdict } from "../src/lib/review.js";
 import { activeWorkerCount, spawnWorker, type SpawnWorkerArgs } from "../src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+// Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
+const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
 
 const NOW = Date.now();
 const KEY = "W1-T9969@waiting-head";
@@ -218,7 +222,7 @@ test("W1-T9969: the real fix round records admission abandonment before commit o
     capped: false, keywordOnly: false, planOnly: false, headSha: "waiting-head", reviewerOutcome: "failure" } as ReviewVerdict & { headSha: string; reviewerOutcome: string };
   const outcome = await runFixRung({
     taskId: "W1-T9969", runId: "ROUND-T9969", task: { id: "W1-T9969", title: "repair", files: ["src/run-task.ts"] },
-    prUrl: "https://github.com/o/r/pull/9969", branch: "run-W1-T9969-1", worktreePath: process.cwd(),
+    prUrl: "https://github.com/o/r/pull/9969", branch: "run-W1-T9969-1", worktreePath: FIXTURE_CHECKOUT,
     initialSessionId: "writer", mount, settingsFile: "/must-not-read-settings", config: { root } as Config,
     budgetUsd: 10, strikeCap: 2, initialReview: review,
     ciFailures: [{ name: "ci", logTail: "assertion failed" }],

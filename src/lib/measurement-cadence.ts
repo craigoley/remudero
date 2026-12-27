@@ -20,8 +20,9 @@ import {
 } from "./worktree-git.js";
 import { validateConfig, type Config } from "./config.js";
 import { validateConfigShape } from "./config-schema.js";
-import { ruleEfficacyReport, escalateRepeatingRules, type RuleEfficacyReport, type RuleSignature } from "./rule-efficacy.js";
+import { ruleEfficacyLedgerPattern, ruleEfficacyReport, escalateRepeatingRules, type RuleEfficacyReport, type RuleSignature } from "./rule-efficacy.js";
 import {
+  VERDICT_MINING_LEDGER_PATTERN,
   mineVerdictRows,
   verdictCalibrationReport,
   classifyVerdictDrift,
@@ -32,7 +33,7 @@ import {
   DEFAULT_DRIFT_BANDS,
   type DriftBands,
 } from "./verdict-calibration.js";
-import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
+import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
 import { readGoldenReplayLedger } from "./replay-harness.js";
@@ -115,7 +116,7 @@ import {
   type InjectCoverageImprovementDeps,
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
-import { handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
+import { HAND_RUN_OPERATOR_LEDGER_PATTERN, handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
 import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
@@ -2830,7 +2831,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 
   // ── rule-efficacy: no git needed, escalation is the ONE write in this whole module ──────────
   noteMeasurementCadencePhase("rule_efficacy");
-  const efficacyReport: RuleEfficacyReport = opts.ruleSignatures ? ruleEfficacyReport(opts.stateDir, opts.ruleSignatures) : ruleEfficacyReport(opts.stateDir);
+  const efficacyReport: RuleEfficacyReport = ruleEfficacyReport(opts.stateDir, opts.ruleSignatures, undefined, undefined, opts.ledgerUnion);
   let escalatedProposalIds: string[] = [];
   if (opts.escalate) {
     const drafted = escalateRepeatingRules(efficacyReport, registryPath);
@@ -2860,10 +2861,10 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 
   // ── verdict-calibration + autonomy-rate share the ONE git dump read ──────────────────────────
   noteMeasurementCadencePhase("verdict_calibration");
-  const verdictMining = mineVerdictRows(opts.stateDir);
+  const verdictMining = mineVerdictRows(opts.stateDir, undefined, opts.ledgerUnion);
   const { rows } = verdictMining;
   noteMeasurementCadencePhase("autonomy_rate");
-  const autonomyLedger = mineAutonomyLedgerLines(opts.stateDir);
+  const autonomyLedger = mineAutonomyLedgerLines(opts.stateDir, undefined, undefined, opts.ledgerUnion);
 
   noteMeasurementCadencePhase("git_log");
   let gitDump = "";
@@ -3202,7 +3203,7 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     noteMeasurementCadencePhase("refusal_clusters");
     result.refusalClusters = await clusterRefusalReasons({
       cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
-      windowMs: DAY_MS, ports: opts.refusalClusters,
+      windowMs: DAY_MS, ports: opts.refusalClusters, onPart: (part) => noteMeasurementCadencePhase(`refusal_${part}`),
     });
   }
   shipDates?.finish();
@@ -3260,6 +3261,8 @@ const MEASUREMENT_CADENCE_RAN_PATTERN = /"step":"measurement_cadence\.ran"/;
 // W1-T16867
 const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
+// W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
+const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
 const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
@@ -3294,19 +3297,26 @@ function forEachLedgerLine(buf: Buffer, visit: (line: string) => void): void {
 }
 
 export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): MeasurementCadenceDigestUnion {
-  const served = new Map<string, RegExp>();
-  for (const pattern of [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
-    ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-    HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]) served.set(pattern.source, pattern);
-  const rawPattern = new RegExp([...served.keys()].map((source) => `(?:${source})`).join("|"));
-  const digests = ledgerRotationDigests(stateDir, (rows) => rows, {
-    holder: MEASUREMENT_CADENCE_DIGEST_HOLDER,
-    reducerVersion: incrementalLedgerDigestVersion(MEASUREMENT_CADENCE_DIGEST_VERSION, [], rawPattern),
-    rawPattern,
-    projectLine: (_row, line) => ({ line }),
-  }, fsDeps);
+  const group = (holder: string, patterns: ReadonlyArray<RegExp | undefined>) => {
+    const served = new Set(patterns.flatMap((pattern) => pattern?.source ?? []));
+    const rawPattern = new RegExp([...served].map((source) => `(?:${source})`).join("|"));
+    return { served, rawPattern, digests: ledgerRotationDigests(stateDir, (rows) => rows, {
+      holder,
+      reducerVersion: incrementalLedgerDigestVersion(MEASUREMENT_CADENCE_DIGEST_VERSION, [], rawPattern),
+      rawPattern,
+      projectLine: (_row, line) => ({ line }),
+    }, fsDeps) };
+  };
+  type DigestGroup = ReturnType<typeof group>;
+  const groups: DigestGroup[] = [
+    group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
+      ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
+      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern(),
+      HAND_RUN_OPERATOR_LEDGER_PATTERN]),
+  ];
   let fallbacks = 0;
-  const rotationLines = (entry: LedgerCorpusEntry): string[] => {
+  const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
     const read = digests.rotationRecords(entry, () => { throw new Error("a digest hook parses its own rotation"); });
     if (read.rows.every((row) => typeof row.line === "string" && Object.keys(row).length === 1)) {
       return [...read.rows.map((row) => row.line as string), ...read.tornLines];
@@ -3321,7 +3331,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   };
   const resolveLedgerUnionFromDigests: MeasurementCadenceLedgerUnion = (dir, pattern, callFs, opts = {}) => {
     const { since, sinceTs, ...rest } = opts;
-    const own = pattern instanceof RegExp && pattern.flags === "" && served.has(pattern.source);
+    const servedPattern = pattern instanceof RegExp && pattern.flags === "" ? pattern : undefined;
+    const own = servedPattern && groups.find(({ served }) => served.has(servedPattern.source));
     if (!own || dir !== stateDir || callFs !== undefined || Object.values(rest).some((value) => value !== undefined)) {
       return resolveLedgerUnion(dir, pattern, callFs, opts);
     }
@@ -3342,14 +3353,14 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
     const seen = new Set<string>();
     const matches: string[] = [];
     const take = (line: string): void => {
-      if (!pattern.test(line) || seen.has(line)) return;
+      if (!servedPattern.test(line) || seen.has(line)) return;
       seen.add(line);
       matches.push(line);
     };
     for (const entry of rotations) {
       const stamp = rotationStampIso(basename(entry.path));
       if (minimumTs !== undefined && stamp !== undefined && Date.parse(stamp) < minimumTs) continue;
-      const read = readWhole(() => rotationLines(entry));
+      const read = readWhole(() => rotationLines(own, entry));
       if (!read.ok) unread.push(entry.path);
       else for (const line of read.value) take(line);
     }
@@ -3358,7 +3369,17 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
     const ok = unread.length === 0;
     return result(ok, ok ? matches : []);
   };
-  return { ledgerUnion: resolveLedgerUnionFromDigests, counts: () => ({ ...digests.counts(), fallbacks }) };
+  return { ledgerUnion: resolveLedgerUnionFromDigests, counts: () => {
+    const total = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0, fallbacks };
+    for (const { digests } of groups) {
+      const counts = digests.counts();
+      total.hits += counts.hits;
+      total.parsed += counts.parsed;
+      total.writeFailed += counts.writeFailed;
+      total.pruned += counts.pruned;
+    }
+    return total;
+  } };
 }
 
 function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: MeasurementCadenceLedgerUnion): Partial<MeasurementCadenceReportOpts> {

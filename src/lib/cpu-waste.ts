@@ -34,6 +34,7 @@ import { openLedgerUnion } from "./ledger-union.js";
 import { framePlace } from "./log-request.js";
 import { DAEMON_LOOP_STALL_STEPS, THREAD_USE_FRAMES, THREAD_USE_ROW_MS } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_ONE_IN, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
+import { SERVE_CPU_LEVEL_FILE, type ServeCpuLevel } from "./serve-cpu-level.js";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -352,6 +353,14 @@ export function steadyCpu(days: readonly CpuDay[]): CpuFinding[] {
   })).sort((a, b) => b.cores - a.cores);
 }
 
+/** What serve's hourly alarm compares with: its middle cost of the last week, and how it grew. Undefined until it has enough days. */
+function serveLevel(days: readonly CpuDay[], findings: readonly CpuFinding[]): ServeCpuLevel | undefined {
+  const week = costs(days, "serve", TOTAL_PART).slice(-WEEK);
+  if (week.length < MIN_DAYS || week.at(-1)!.day !== days.at(-1)) return undefined;
+  const grew = findings.find((finding) => finding.kind === "serve");
+  return { day: week.at(-1)!.day.day, cores: round(levelOf(week, 0.5).value / HOUR_MS), ...(grew ? { grew: describe(grew) } : {}) };
+}
+
 /** One finding in one line. */
 export function describe({ reason, kind, part, unit, now, level, cores }: CpuFinding): string {
   if (reason === "more-often") return `${kind} runs more often: ${Math.round(level)} to ${Math.round(now)} a day, ${round(cores)} cores`;
@@ -422,6 +431,8 @@ async function pass(ports: CpuWastePorts): Promise<void> {
   const today = days.at(-1);
   if (today?.day !== through) return; // Nothing ran on the newest day.
   const { findings, notes } = cpuGrowth(state);
+  const level = serveLevel(state.days, findings);
+  if (level) writeAtomic(join(ports.stateDir, SERVE_CPU_LEVEL_FILE), JSON.stringify(level) + "\n");
   const wouldFile: string[] = [], held: string[] = [];
   const steady = steadyCpu(state.days);
   const free = async (finding: CpuFinding): Promise<boolean> => {
