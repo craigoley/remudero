@@ -7,8 +7,8 @@ import { test, type TestContext } from "node:test";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
-import { createRouteReadRollup, ROUTE_READS_FILE, ROUTE_READS_STEP } from "#src/lib/route-read-rollup.js";
-import { createRetirementReadTracker, startViewRetirementGate, VIEW_RETIREMENTS, VIEW_RETIREMENT_GATE_STEP, type ViewRetirementReport } from "#src/lib/view-retirement-gate.js";
+import { createRetirementReadTracker, createRouteReadRollup, ROUTE_READS_FILE, ROUTE_READS_STEP } from "#src/lib/route-read-rollup.js";
+import { startViewRetirementGate, VIEW_RETIREMENTS, VIEW_RETIREMENT_GATE_STEP, type ViewRetirementReport } from "#src/lib/view-retirement-gate.js";
 import { buildReadModelViewRoutes, type ViewBodyEntry } from "#src/lib/views.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
@@ -129,9 +129,14 @@ test("W1-T18500 criterion 2: each missing condition names its view or route and 
 });
 
 test("W1-T18500 criterion 3: unreadable, missing, malformed or short evidence stays unknown", async (t) => {
-  for (const failure of ["short", "route-missing", "route-malformed", "ledger-missing", "archive-unreadable", "ledger-malformed", "mode-short", "coverage-gap"] as const) {
+  for (const failure of ["short", "route-missing", "route-malformed", "ledger-missing", "archive-unreadable", "ledger-malformed", "mode-short", "coverage-gap", "cold-window", "cold-unreadable"] as const) {
     const h = rig(t, { days: failure === "short" ? 6 : 8 });
     const file = join(h.dir, ROUTE_READS_FILE);
+    if (failure === "cold-window" || failure === "cold-unreadable") {
+      mkdirSync(join(h.dir, "ledger-cold"));
+      writeFileSync(join(h.dir, "ledger-cold", "index.ndjson"), failure === "cold-unreadable" ? "broken\n" :
+        JSON.stringify({ archive: "ledger.2026-01-01.ndjson.gz", last_ts: h.clock.iso() }) + "\n");
+    }
     if (failure === "route-missing") renameSync(file, file + ".saved");
     if (failure === "route-malformed") writeFileSync(file, "{broken");
     if (failure === "ledger-missing") renameSync(h.ledger.path, h.ledger.path + ".saved");

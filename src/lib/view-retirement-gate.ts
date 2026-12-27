@@ -1,12 +1,11 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { appendLedger } from "./ledger.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
-import { CONSOLE_CACHED_READ_PATHS, ROUTE_READS_FILE, ROUTE_READS_STEP, routeReadCaller, type RouteReadCaller, type RouteReadRollup } from "./route-read-rollup.js";
-import type { Route } from "./service.js";
-import { VIEW_BATCH_PATH } from "./views.js";
+
+const ROUTE_READS_STEP = "serve.route_reads";
+const ROUTE_READS_FILE = "route-reads.json";
 
 export const VIEW_RETIREMENT_GATE_STEP = "view.retirement_gate";
 const DAY_MS = 86_400_000;
@@ -15,23 +14,11 @@ const HOUR_MS = 3_600_000;
 const MODE_STEPS = ["view.auto_promoted", "view.auto_demoted", "read_model.switch", "read_model.switch_absent", "read_model.switch_unreadable"];
 
 export const VIEW_RETIREMENTS = [
-  { task: "W1-T5061", views: ["now", "inbox", "feedback", "host", "repositories", "workstreams"], paths: [...CONSOLE_CACHED_READ_PATHS] },
+  { task: "W1-T5061", views: ["now", "inbox", "feedback", "host", "repositories", "workstreams"], paths: ["/v1/status", "/v1/recent", "/v1/inbox", "/v1/daemon-health", "/v1/repos", "/v1/repos/summary", "/v1/feedback", "/v1/operator-activity"] },
   { task: "W1-T5062", views: ["agent", "actions", "workstreams", "inbox", "host"], paths: ["/v1/action-results", "/v1/operator-activity", "/v1/inbox/attention-census", "/v1/self-measurement", "/v1/operator-agent/*"] },
   { task: "W1-T5063", views: ["repositories"], paths: ["/v1/repos", "/v1/repos/summary"] },
   { task: "W1-T5065", views: ["analytics"], paths: ["/v1/analytics"] },
 ] as const;
-
-export function createRetirementReadTracker(reads: Pick<RouteReadRollup, "count">): { onAnswer: (view: string) => void; wrap: (route: Route) => Route } {
-  const callers = new AsyncLocalStorage<RouteReadCaller>();
-  return {
-    onAnswer: (view) => {
-      const caller = callers.getStore();
-      if (caller) reads.count(`/v1/views/${view}`, caller);
-    },
-    wrap: (route) => route.path !== VIEW_BATCH_PATH ? route : { ...route,
-      handler: (req, res, context) => callers.run(routeReadCaller(req), () => route.handler(req, res, context)) },
-  };
-}
 
 interface MissingCondition {
   condition: "served_seven_days" | "console_read_view" | "console_read_old_route" | "source";
@@ -48,10 +35,15 @@ export interface ViewRetirementReport {
   missing: MissingCondition[];
 }
 
+interface RetirementReads {
+  since: string | null;
+  routes: { path: string; console?: { lastAt: string | null } }[];
+}
+
 interface GateOptions {
   ledgerPath: string;
   routeReadsDir: string;
-  routeReads: Pick<RouteReadRollup, "summary">;
+  routeReads: { summary(): RetirementReads };
   modeOf: (view: string) => string | undefined;
   clock?: Clock;
   every?: (fn: () => void, ms: number) => () => void;
@@ -116,7 +108,7 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
     const asOf = iso(now), day = asOf.slice(0, 10);
     const sourceMissing: MissingCondition[] = [];
     let rows: Record<string, unknown>[] = [];
-    let reads: ReturnType<RouteReadRollup["summary"]> | undefined;
+    let reads: RetirementReads | undefined;
     const source = (subject: string, reason: string, lastSeenAt: string | null = null): void => {
       sourceMissing.push({ condition: "source", subject, reason, lastSeenAt });
     };
