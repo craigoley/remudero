@@ -641,7 +641,6 @@
     "test/a-merge-queue-ejection-during-an-actions-incident-spends-no-re-arm.test.ts": 1400,
     "test/a-merge-refused-for-unread-mergeability-is-read-again-in-the-same-pass.test.ts": 900,
     "test/a-merge-round-holding-main-routes-to-the-real-red.test.ts": 44,
-    "test/a-merged-fix-is-re-measured-against-its-symptom.test.ts": 1600,
     "test/a-merged-gate-garden-pr-cannot-hold-the-defuse-lane.test.ts": 220,
     "test/a-merged-scope-amendment-fixes-in-the-same-round.test.ts": 13000,
     "test/a-merged-scope-amendment-is-progress-to-the-fix-judge.test.ts": 1500,

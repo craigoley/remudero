@@ -208,7 +208,6 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "shadow.verdict": AFTER_PR_OPENED,
   // Another run's PR.
   "dispatch.rerun_override": ANOTHER_RUNS_PR,
-  "fix.remeasured": ANOTHER_RUNS_PR,
 };
 
 const PRICED = /\b(?:pr_url|cost_usd)\b/;
