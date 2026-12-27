@@ -35,7 +35,7 @@ import {
 } from "./verdict-calibration.js";
 import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
+import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, fixLineageSample } from "./fix-lineage-replay.js";
 import { readGoldenReplayLedger } from "./replay-harness.js";
 import { appendLedger } from "./ledger.js";
 import { WorkerNotStartedError } from "./worker.js";
@@ -1494,13 +1494,24 @@ const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
 const FIX_LINEAGE_PHASE = "fix_lineage_replay";
 
 export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
+  /** The cases the replay could take when it began (W1-T19364: within its sample). */
   pendingCases: number;
+  /** W1-T19364: the sample when it ended. Without these a refused replay could not read its rows. */
+  sample?: {
+    /** Recent cases not replayed yet: they wait for a later run, or stay out once the sample is complete. */
+    waitingCases: number;
+    /** Cases not replayed because their failed review is older than the window. */
+    tooOldCases: number;
+    startedCases: number;
+    fullSets: number;
+  };
   mintedProposalIds: string[];
   supersededProposalIds: string[];
 }
 
 export interface FixLineageCadencePorts {
   stateDir: string;
+  clock?: Clock;
   /** The `rmd fix-lineage-replay` entry over its production ports. */
   replay: (argv: string[]) => number | Promise<number>;
 }
@@ -1555,23 +1566,27 @@ function mintFixLineageProposals(rows: readonly Record<string, unknown>[], state
   return { mintedProposalIds, supersededProposalIds };
 }
 
-/** Replay every case with no case row, then file what the readout over all case rows supports. Never throws: a failure
+/** Replay the sample's next cases, then file what the readout over all case rows supports. Never throws: a failure
  *  is named on this member, so the fire's other measurements still reach their row. */
 export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promise<FixLineageCadenceResult> {
   const read = () => readGoldenReplayLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP]);
   let pendingCases = 0;
   try {
+    const now = (ports.clock ?? systemClock).now();
     let rows = await read();
-    pendingCases = pendingFixLineageCases(rows, 0, []).length;
+    let sample = fixLineageSample(rows, now);
+    pendingCases = sample.cases.length;
     let code = 0;
     if (pendingCases > 0) {
       // The cadence is the opt-in: it sets the flag a hand run must pass.
-      code = await ports.replay(["--since", "1970-01-01", "--confirm-spend"]);
+      code = await ports.replay(["--sample", "--confirm-spend"]);
       rows = await read();
+      sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
       ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
-      pendingCases, ...mintFixLineageProposals(rows, ports.stateDir) };
+      pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
+        fullSets: sample.fullSets }, ...mintFixLineageProposals(rows, ports.stateDir) };
   } catch (error) {
     return { status: "refused", refusedReason: String((error as Error)?.message ?? error), pendingCases,
       mintedProposalIds: [], supersededProposalIds: [] };
