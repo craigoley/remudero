@@ -293,21 +293,21 @@ test("a legacy alias never matches another repository's issue", () => {
     title: escalationIssueTitle(legacy),
     body: withCodeRepositoryField(renderIssueBody(legacy), "craigoley/remudero"),
   };
-  const forRepo = (repo: string) => ({
-    issues: ghIssueGateway("craigoley", repo, {
-      destination: () => ({ outcome: "named", repository: pool }),
-      exec: (args) => {
-        assert.deepEqual(args, labelledIssuesRestArgs(pool, NEEDS_HUMAN_LABEL, "open"));
-        return JSON.stringify([row]);
-      },
-    }),
-  });
+  const gatewayOptions = {
+    destination: () => ({ outcome: "named" as const, repository: pool }),
+    exec: (args: string[]) => {
+      assert.deepEqual(args, labelledIssuesRestArgs(pool, NEEDS_HUMAN_LABEL, "open"));
+      return JSON.stringify([row]);
+    },
+  };
 
   const other = buildAlertEscalation({
     ...alert, url: "https://github.com/craigoley/other-repo/security/code-scanning/5",
   }, "craigoley", "other-repo");
-  assert.equal(findDuplicateEscalation(other, forRepo("other-repo")), undefined);
-  assert.equal(findDuplicateEscalation(own, forRepo("remudero"))?.url, row.html_url);
+  const otherIssues = ghIssueGateway("craigoley", "other-repo", gatewayOptions);
+  const ownIssues = ghIssueGateway("craigoley", "remudero", gatewayOptions);
+  assert.equal(findDuplicateEscalation(other, { issues: otherIssues }), undefined);
+  assert.equal(findDuplicateEscalation(own, { issues: ownIssues })?.url, row.html_url);
 });
 
 // ── priorEscalatedAlertIds ────────────────────────────────────────────────
