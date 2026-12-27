@@ -807,8 +807,15 @@ const { typecheckStep, defaultPreflightSpawn } = await import(process.argv[1]);
 const cache = mkdtempSync(join(process.env.HOME, "typecheck-"));
 const result = typecheckStep(process.cwd(), (file, args, options) =>
   defaultPreflightSpawn(file, [...args, "--incremental", "--tsBuildInfoFile", join(cache, "recheck.tsbuildinfo")], options), {}, () => false);
+if (!result.ok) process.stdout.write(result.detail);
 process.exitCode = result.ok ? 0 : 1;
 `;
+
+function retainedGateDetail(detail: string, home: string): string {
+  const hostHome = homedir();
+  const redacted = redactProofOutput(detail).split(home).join("$GATE_HOME");
+  return gateDetailTail(hostHome === "/" ? redacted : redacted.split(hostHome).join("$HOME"));
+}
 
 const LINT_PLAN_STEP = "lint-plan";
 const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
@@ -833,7 +840,7 @@ async function lintPlanRecheckBase(cwd: string, compared: string, signal?: Abort
   return undefined;
 }
 
-function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>) {
   const otherSteps = (steps: string[]) => steps.filter((step) => step !== LINT_PLAN_STEP);
   const failedSteps = otherSteps(summary.failedSteps);
   const failedDetail = { ...summary.failedDetail };
@@ -894,9 +901,10 @@ export function defaultRunGate(
       const sandboxMetrics = read.sandboxMetrics ?? { sandbox_unmeasured: "unreadable" in read ? read.unreadable : "the child wrote no sandbox measurement" };
       // W1-T11105: read on every exit, so a gate the backstop ended still says which units finished.
       const stepLog = harnessRmd === undefined ? readPreflightStepLog(stepLogFile, containment.readFile) : undefined;
-      let result: GateRun = { ...exited, containment: "sandboxed", sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" } : {}) };
+      const observed: GateRun = { ...exited, containment: "sandboxed", sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" } : {}) };
       const stopped = () => deadline.signal?.aborted === true;
-      if (!summary || "unreadable" in summary || stopped()) return result;
+      if (!summary || "unreadable" in summary || stopped()) return observed;
+      let result = { ...observed, summary };
       if (summary.lintPlanMergeBase && harnessRmd === undefined) {
         const base = await lintPlanRecheckBase(cwd, summary.lintPlanMergeBase, deadline.signal);
         if (base && !stopped()) {
@@ -907,10 +915,16 @@ export function defaultRunGate(
       }
       const paths = summary.unwritableTypecheckBuildInfo;
       if (paths === undefined || paths.some((path) => !isOwnTypecheckBuildInfo(cwd, path))) return result;
-      const rechecked = await launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
+      return launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
         "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
-        .then(() => true, () => false); // A refused or interrupted recheck leaves the original failure intact.
-      return rechecked && !stopped() ? { ...result, typecheckRecovered: true } : result;
+        .then<GateRun, GateRun>(() => stopped() ? result : { ...result, typecheckRecovered: true }, (error: { code?: unknown; stdout?: string }) => {
+          const output = error.stdout;
+          if (stopped() || error.code !== 1 || !output || !TS_DIAGNOSTIC.test(output)) return result;
+          // The original verdict still stands. Give the worker the diagnostic from the fresh cache as well.
+          const { failedDetail } = result.summary;
+          const typecheck = retainedGateDetail([failedDetail?.typecheck, output].join("\n"), home);
+          return { ...result, summary: { ...result.summary, failedDetail: { ...failedDetail, typecheck } } };
+        });
     });
   };
   let env: NodeJS.ProcessEnv = {};
@@ -948,7 +962,6 @@ export function readGateSummary(
   const failed = steps.filter((s) => s && s.ok === false);
   // W1-T10920: the summary sits in the gate's throwaway HOME; its path names nothing the row should keep.
   const home = dirname(summaryFile);
-  const hostHome = homedir();
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
   const offlineSteps: string[] = [];
@@ -965,9 +978,7 @@ export function readGateSummary(
       }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
       else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
-      let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
-      if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
-      failedDetail[name] = gateDetailTail(detail);
+      failedDetail[name] = retainedGateDetail(s.detail, home);
     }
     return name;
   });

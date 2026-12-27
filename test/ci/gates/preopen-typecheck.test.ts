@@ -81,11 +81,20 @@ test("W1-T19389: a failure the remedy does not heal still goes back to the worke
   assert.doesNotMatch(prompt, /TS5033/);
 });
 
-test("a compiler rejection on the fresh cache keeps the original typecheck failure", async (t) => {
-  const { result, calls } = await replay(t, { source: "export const value: string = 1;\n" });
+test("W1-T19458: a failure the remedy does not heal still goes back to the worker", async (t) => {
+  // The type mismatch behind #24818: assert.rejects needs a callback returning a Promise,
+  // but the async gateway port permits a synchronous value as well.
+  const { result, calls } = await replay(t, { source: `
+declare function rejects(callback: () => Promise<unknown>): Promise<void>;
+declare function create(): string | Promise<string>;
+void rejects(() => create());
+` });
   assert.equal(result.kind, "fail");
+  assert.equal(result.typecheckRecovered, undefined);
   assert.deepEqual(result.failedSteps, ["typecheck"]);
-  assert.match(result.failedDetail?.typecheck ?? "", /TS5033/);
+  const prompt = renderPreopenGatePrompt(result.failedSteps, true, result.failedDetail);
+  assert.match(prompt, /TS5033/);
+  assert.match(prompt, /source\.ts.*error TS2322/);
   assert.deepEqual(calls, ["preflight", "typecheck"]);
 });
 
