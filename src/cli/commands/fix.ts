@@ -7180,6 +7180,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const action = decideFixOutcomeAction(roundOutcome, {
         admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
         hasWorktreeEdits: roundOutcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
+        mergesMain: currentMergeConflict !== undefined && merged?.started === true,
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;
