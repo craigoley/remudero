@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { COST_ANOMALY_STEP } from "#src/lib/cost-anomaly.js";
 import { aggregateCacheHitTotals, aggregateLearningsInjection } from "#src/lib/digest.js";
@@ -15,6 +15,7 @@ import { readLedgerUnionBounded, readSelectorShadowUnreplayable, SELECTOR_SHADOW
 import { boardReadsStep, boardRowFilter, buildStatusBoard, renderStatusBoardText, type StatusBoardDeps } from "#src/lib/status-board.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T19269: on 2026-12-27 `rmd status` ended in "JavaScript heap out of memory" at 7 GB. It parsed the whole seven-day
 // window (8 million rows), because its early stop waits for a `daemon.headroom.degraded` row a healthy host never writes.
@@ -131,7 +132,7 @@ function droppedSteps(source: string): string[] {
 }
 
 test("W1-T19269: a step a section reads and the filter drops is named", () => {
-  const board = readFileSync(join(dirname(new URL(import.meta.url).pathname), "../../../src/lib/status-board.ts"), "utf8");
+  const board = readFileSync(join(REPO_ROOT, "src/lib/status-board.ts"), "utf8");
   const shared = [aggregateCacheHitTotals, aggregateLearningsInjection, ledgerProposalVerdicts, releasedHumanTaskIds,
     qualifyReleaseEvidence, latestSpendPerMergedRow, readSelectorShadowUnreplayable].map(String).join("\n");
   assert.ok([...board.matchAll(/\bstep\)?\s*[!=]==\s*["A-Z]/g)].length >= 15, "the scan sees the board's step reads");
