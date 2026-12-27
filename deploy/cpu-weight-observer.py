@@ -91,7 +91,7 @@ def recent_lines(ledger):
         with open(ledger, "rb") as source:
             yield from filter(relevant, newest_lines(source))
     except FileNotFoundError:
-        pass
+        pass  # no live ledger yet: the archives below may still hold the rows
     # Rotation publishes the archive before replacing the live file. Discover archives after
     # reading live so a concurrent rotation cannot move a decision past both reads.
     directory = os.path.dirname(ledger)
@@ -446,7 +446,7 @@ class Observer:
                     try:
                         write_at(i, targets[i], live[i])
                     except (OSError, ValueError):
-                        pass
+                        pass  # restore the rest; the first failure is raised below
                 raise
 
     def reconcile(self, ownership, fleet, ledger):
