@@ -211,6 +211,14 @@ export interface Config {
       minRelativeSuccess?: number;
       windowDays?: number;
     };
+    /** The Kimi build canary's policy (W1-T15859); see src/lib/kimi-build-canary.ts for each default. */
+    kimiBuildCanary?: {
+      enabled?: boolean;
+      sharePercent?: number;
+      minSample?: number;
+      minRelativeSuccess?: number;
+      windowDays?: number;
+    };
   };
   learningsHomes?: { userOverall?: string; global?: string };
 }
@@ -344,6 +352,16 @@ const workerProvidersShape: ValueSchema = {
       fields: [
         configField("enabled", "boolean", true, true, "config.json", "Run the canary at all.", booleanShape),
         configField("sharePercent", "number", true, 25, "config.json", "Share of risk:low src builds whose first attempt starts on Luna.", numberShape),
+        configField("minSample", "number", true, 20, "config.json", "Runs per arm before a relative verdict.", numberShape),
+        configField("minRelativeSuccess", "number", true, 0.8, "config.json", "Hold below this fraction of the control's first-attempt PR rate.", numberShape),
+        configField("windowDays", "number", true, 7, "config.json", "Rolling evidence window; a hold expires with it.", numberShape),
+      ],
+    }),
+    configField("kimiBuildCanary", "object", true, undefined, "config.json", "Kimi build canary policy; defaults in src/lib/kimi-build-canary.ts (W1-T15859).", {
+      kind: "object",
+      fields: [
+        configField("enabled", "boolean", true, true, "config.json", "Run the canary at all.", booleanShape),
+        configField("sharePercent", "number", true, 25, "config.json", "Share of risk:low src builds whose first attempt starts on Kimi.", numberShape),
         configField("minSample", "number", true, 20, "config.json", "Runs per arm before a relative verdict.", numberShape),
         configField("minRelativeSuccess", "number", true, 0.8, "config.json", "Hold below this fraction of the control's first-attempt PR rate.", numberShape),
         configField("windowDays", "number", true, 7, "config.json", "Rolling evidence window; a hold expires with it.", numberShape),
@@ -576,6 +594,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_REVIEW_STARTED_AT_MS", "Internal: when the run child that starts a fresh-tree `rmd review` began, so its proofs count their time from there; its wait for memory came before (W1-T18375); read once and deleted.", ["src/lib/review.ts"]),
   envEntry("RMD_TEST_SLOT_PARENT","Internal live parent test-slot claim for nested static descendants; directory, nonce, PID, kernel start and ancestry are verified before borrowing admission.", ["src/lib/test-slot.ts"]),
   envEntry("RMD_TEST_SLOT_DIR", "The directory holding the host-wide test-run slots, shared by every container and the host; default /mnt/scratch/rmd/test-slots on the host, else /tmp/rmd-test-slots.", ["src/lib/test-slot.ts"]),
+  envEntry("RMD_STATIC_RECORD_NAME", "Internal name chosen by the static-record launcher for its direct child. The writer consumes it once at admission.", ["src/lib/static-record-launch.ts"]),
   envEntry("RMD_TEST_SLOTS", "How many test-suite runs may hold a host-wide slot at once; default one per four cores.", ["src/lib/test-slot.ts"]),
   envEntry("RMD_TEST_LIVE_DENY_ROOT", "Test-only operator root that ledger writes must never reach; propagated to children.", ["src/lib/live-write-guard.ts", "src/lib/env.ts"]),
   envEntry("RMD_BOOT_CHECKOUT_BLOCKED", "Set by deploy/entrypoint.sh on a STALE BOOT to the target sha its checkout could not reach; the daemon does not freshness-restart toward it (W1-T9631).", ["src/lib/daemon.ts"]),

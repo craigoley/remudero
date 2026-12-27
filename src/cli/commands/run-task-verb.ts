@@ -104,6 +104,7 @@ import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type 
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
+import { decideKimiBuildCanary, kimiBuildCanarySpawnFields } from "../../lib/kimi-build-canary.js";
 import { learnedJudgeForHead } from "../../lib/risk-judge-exam-run.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
@@ -5392,6 +5393,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       ...(lunaCanary.evidence ? { evidence: lunaCanary.evidence } : {}) });
   }
   let lunaCanaryAttempts = 0;
+  const kimiCanary = await decideKimiBuildCanary({ task, routeClass: implementRouteClass(task, taskClass),
+    mountProvider: implementMount.provider, lunaCanary, config, harnessCommits: implementCashTools !== undefined,
+    stateDir: dirname(ledgerPath) });
+  if (kimiCanary) log("implement.kimi_canary", { canary: kimiCanary.id, arm: kimiCanary.arm, reason: kimiCanary.reason,
+    luna_arm: kimiCanary.lunaArm, ...(kimiCanary.evidence ? { evidence: kimiCanary.evidence } : {}) });
+  let kimiCanaryAttempts = 0;
 
   /** A blocked auction cannot run the shell-backed subscription probes on cash. Prove the shell-less cash boundary, require a
    *  cash equivalent for every later spawn and pin it, so a recovered subscription cannot inherit the proof. */
@@ -6543,6 +6550,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (attemptMount !== implementMount) log("implement.step_up", { from: implementMount.model, to: attemptMount.model });
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
+      const kimiFirst = kimiCanary?.arm === "kimi" && kimiCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
       impl = await accountImplement(
         // `spawn` (opts.spawn ?? spawnWorker), as for recon, not the raw import: identical in production, and it lets tests drive
@@ -6567,6 +6575,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...(attemptMount === implementMount ? cashTrialSpawn : {}),
+          ...(kimiFirst ? kimiBuildCanarySpawnFields(kimiCanary, implementCashTools) : {}),
           ...(lunaFirst
             ? { economyFirst: { codexCapability: "economy" as const, reason: "build-economy-first" as const,
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
@@ -6614,6 +6623,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           start_reason: lunaStart ?? "not-decided", ...(lunaCanary!.evidence ? { evidence: lunaCanary!.evidence } : {}) });
       }
       const attemptOutcome = implementAttemptOutcome(impl);
+      if (kimiFirst && !attemptOutcome.success) {
+        log("implement.kimi_canary_escalated", { failed_assignment_id: impl.selectionAssignmentId ?? null,
+          from_model: impl.servedModel ?? impl.model ?? null, to_mount: implementMount.model });
+      }
       if (lunaFirst && lunaStart === "economy-first" && !attemptOutcome.success) {
         log("implement.luna_canary_escalated", { failed_assignment_id: impl.selectionAssignmentId ?? null,
           from_model: impl.servedModel ?? impl.model ?? null, to_mount: implementMount.model });

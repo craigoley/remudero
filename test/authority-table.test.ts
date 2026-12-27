@@ -409,7 +409,6 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "hand-ship-open-pr": "07951faedcfc40ad",
   "hand-ship-amend-pr": "248806a562843814",
   "create-product-repository": "c75665ea4e8925f0",
-  "propose-product-runner-config": "f4add31d2e9f816e",
   "restore-checkpoint-branch": "3369093791eeb635",
   "arm-auto-merge-at-open": "a928e813caacaa3a",
   "arm-auto-merge-ledger-gated": "b229b5dc18d856a9",

@@ -389,3 +389,100 @@ TAP duration 36580.57806 ms. Selection also reported unmodelled candidates and
 three unplaced suites (`config-reader-seams`, `enforcement-data-carveout`,
 `source-text-assertion-census`); these were not run. This is scoped document
 validation, not a full-suite or complete census-coverage claim.
+
+## CENSUS-ATTRIBUTION
+
+December 27, 2026: **UNKNOWN** for run `W1-T13416-1797835149056`.
+The supplied run-filtered ledger extract contains zero bytes and zero rows.
+Its extraction summary reports 1 live source, 0 plain archives and 30 gzip
+archives read, no unread archives, and no matching steps. The extraction window
+is `[2026-12-26T12:27:30.980Z, 2026-12-27T12:27:30.980Z)`; `newestTs` is null.
+This establishes absence from the supplied window, not absence of a historical
+failure. With no rows, there is no positive row control or timestamp establishing
+coverage of the original failure.
+
+Missing fields: the failed child's identity (executable/argv or source call
+site), its configured timeout/deadline in ms, and its termination record
+(elapsed ms, error code, exit status and signal). Without the child identity,
+the reported 60-second failure cannot be assigned to a particular bound.
+The suite name alone does not distinguish an enclosing census runner, a proof
+spawn inside it, or an instrument-surface derivation child.
+
+Source checks at `2d3ac7f27fbdf173db260a71001aa1a5aae7a646` distinguish
+the possible bounds without attributing the missing event:
+
+- The former literal `60_000` at parity test line 157 was replaced by
+  `checkProofTimeoutMs()` in ancestor commit
+  `e646a9430cd45569f1744fb62d5b8c9bb2977184`. The current call is at
+  `test/check-proof-executor-parity.test.ts:158`; line 157 now starts its `try`.
+- `INSTRUMENT_CHILD_TIME_BOUND_MS = 60_000` is now at
+  `scripts/census-precheck.mjs:349` (formerly line 345). Its use at line 435
+  bounds the `instrument-surface-census.mjs` derivation child, not the parity
+  suite.
+- The census suite backstop is `CENSUS_SUITE_CHILD_TIME_BOUND_MS = 120_000`
+  at `scripts/census-precheck.mjs:556`. `censusSuiteChildBound` at line 799
+  can instead select a deadline from completed runtime history. Neither the
+  current backstop nor an unavailable historical runtime identifies the bound
+  used by the missing failed child.
+
+The earlier reproduced baseline failures in this document concern other runs
+and revisions; they do not supply attribution for the named census failure.
+
+## FIVE-RUN-TIMING
+
+Measured source HEAD: `2d3ac7f27fbdf173db260a71001aa1a5aae7a646`,
+Node v24.24.0, Linux, December 27, 2026. The prerequisite timeout change is
+present in this tree. At inspection, cached `origin/main` was
+`e232a59d8db4e56ec8debdad3aa4cf67c9112ed1` (0 ahead, 1 behind);
+the parity suite, executor, check-proof implementation and timeout policy had
+no differences between those revisions. Both new headings were absent from
+that cached main's document; the existing `ROOT-CAUSE-CLASS` heading provided
+a positive search control. No remote freshness is claimed.
+
+`plan/policy.yaml:49-54` sets `proofTimeoutMs.value` to **180000 ms**.
+`checkProofTimeoutMs` at `src/lib/check-proof.ts:655-667` reads that value;
+the baseline passes it into `execWhitelistedProof`. The suite's existing
+`W1-T18616 criterion 2` test observes the timeout supplied to the real default
+spawner and compares it with the loaded policy. The full suite includes this
+runtime assertion on each invocation. No source, test, policy or bound was
+changed for these measurements.
+
+Exact command, repeated sequentially with no name filter or diagnostic preload:
+
+```sh
+node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts test/check-proof-executor-parity.test.ts
+```
+
+The launcher sets `TMPDIR` to its own private temporary directory and otherwise
+inherits the environment. Python `time.monotonic_ns()` measures wall time
+immediately before `subprocess.run` through its return after runner exit, with
+stdout and stderr redirected to a per-run TAP log. Wall ms is the integer floor
+of elapsed nanoseconds divided by 1,000,000; final TAP duration is also retained
+below as a distinct interval. No outer launcher deadline or synthetic CPU load
+is added. Shared host activity is uncontrolled. No other test runner is launched
+by this worker during the five invocations.
+
+| Run | Start UTC | Wall ms through exit | Exit | Timeout count | Final TAP duration ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 2026-12-27T12:31:27.794240Z | 40139 | 0 | 0 | 39464.389397 |
+| 2 | 2026-12-27T12:32:07.939417Z | 11095 | 0 | 0 | 11009.737622 |
+| 3 | 2026-12-27T12:32:19.036155Z | 26604 | 0 | 0 | 26475.259481 |
+| 4 | 2026-12-27T12:32:45.641697Z | 18072 | 0 | 0 | 17954.243874 |
+| 5 | 2026-12-27T12:33:03.714741Z | 13124 | 0 | 0 | 12991.513076 |
+| Total | Five completed invocations | 109034 | All 0 | 0 | — |
+
+Each runner reached exit with the complete final TAP summary: `tests 12`,
+`suites 0`, `pass 12`, `fail 0`, `cancelled 0`, `skipped 0`, `todo 0`.
+Thus all 60 outer test results passed. Timeout count means failed child/test
+timeouts, not occurrences of the word "timeout" in passing test titles.
+No log contains `ETIMEDOUT`, `testTimeoutFailure` or a "timed out" diagnostic;
+all five real-spawner policy assertions passed and no policy-fallback warning
+appeared. These passing assertions and complete summaries are positive controls
+that the zero counts cover actual executions. **Observed result: 0/5 suite
+invocations timed out at the 180000 ms policy bound.** No executor-cause
+investigation is triggered by this sample. This is not a reproduction or
+attribution of the historical census event, nor an estimate under every host load.
+
+Raw per-run TAP logs and launcher results are retained locally under the ignored
+`.rmd-evidence/W1-T18617-timing/` directory; they are not committed. The table
+and complete summary counts above are the durable report of these measurements.

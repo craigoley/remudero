@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { AcceptanceCriterion } from "#src/lib/plan.js";
 import {
   defaultProofRunnerAsync,
@@ -112,4 +113,24 @@ test("W1-T14789 criterion 2: a gate that measured nothing is returned unchanged 
   assert.deepEqual(await withFiledProofCheck(async () => unmeasured, criteria, runner)("/w"), unmeasured);
   assert.deepEqual(await withFiledProofCheck(async () => skipped, criteria, runner)("/w"), skipped);
   assert.equal(runs, 0);
+});
+
+test("three test-only modules criterion 2: the first-draft pre-open grep-proof wrapper and its test are gone", () => {
+  const modulePath = "src/lib/preopen-filed-grep-proofs.ts";
+  const testPath = "test/github/a-filed-grep-proof-that-misses-at-head-is-a-preopen-repair-step.test.ts";
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-manifest.json"), "utf8"));
+
+  assert.equal(existsSync(join(REPO_ROOT, modulePath)), false, `${modulePath} should be absent`);
+  assert.equal(existsSync(join(REPO_ROOT, testPath)), false, `${testPath} should be absent`);
+  assert.equal(Object.hasOwn(manifest.files, testPath), false, `${testPath} should have no manifest row`);
+});
+
+test("three test-only modules criterion 3: the read-queue replay module and its test are gone", () => {
+  const modulePath = "src/lib/github-read-queue-replay.ts";
+  const testPath = "test/github-read-queue-replay.test.ts";
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-manifest.json"), "utf8"));
+
+  assert.equal(existsSync(join(REPO_ROOT, modulePath)), false, `${modulePath} should be absent`);
+  assert.equal(existsSync(join(REPO_ROOT, testPath)), false, `${testPath} should be absent`);
+  assert.equal(Object.hasOwn(manifest.files, testPath), false, `${testPath} should have no manifest row`);
 });

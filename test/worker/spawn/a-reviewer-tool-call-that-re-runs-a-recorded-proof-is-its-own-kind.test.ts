@@ -387,3 +387,13 @@ test("W1-T14867: a sampled shadow judge does not count as the reviewer's query",
   assert.ok(run.shadowQueried >= 1, `PR ${pr} samples the shadow judge, which really queries (spawns: ${run.spawns.length})`);
   assert.equal(run.queried, 1, "the reviewer's own query is counted once, the shadow's apart from it");
 });
+
+test("three test-only modules criterion 1: the first-draft reviewer tool classifier and its test are gone", () => {
+  const modulePath = "src/lib/reviewer-tool-kinds.ts";
+  const testPath = "test/review/a-reviewer-tool-call-that-reruns-a-recorded-proof-is-its-own-kind.test.ts";
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-manifest.json"), "utf8"));
+
+  assert.equal(existsSync(join(REPO_ROOT, modulePath)), false, `${modulePath} should be absent`);
+  assert.equal(existsSync(join(REPO_ROOT, testPath)), false, `${testPath} should be absent`);
+  assert.equal(Object.hasOwn(manifest.files, testPath), false, `${testPath} should have no manifest row`);
+});

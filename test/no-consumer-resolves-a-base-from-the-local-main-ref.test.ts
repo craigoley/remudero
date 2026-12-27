@@ -254,7 +254,7 @@ export function scanRepo(
 let fixtureDirs: string[] = [];
 
 function mkFixtureDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "base-ref-guard-fixture-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-base-ref-guard-fixture-"));
   fixtureDirs.push(dir);
   return dir;
 }

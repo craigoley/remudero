@@ -654,9 +654,11 @@ export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "exec
     title += char;
   }
   const progress = last === undefined ? "unrecorded" : `${completed.length} completed subtests; last: ${title}`;
+  const durationMs = lastCompletedSubtestDurationMs(stdout);
   return `${first}; ended by ${ended.join(", ") || "an unmarked error"}; ` +
     `${elapsedMs === undefined ? "elapsed ms unrecorded" : `ran ${elapsedMs} ms`} of the ${limitMs} ms limit; ` +
-    `stderr tail: ${tail === "" ? "(empty)" : tail}; TAP progress: ${progress}`;
+    `stderr tail: ${tail === "" ? "(empty)" : tail}` +
+    `${durationMs === undefined ? "" : `; last completed subtest duration_ms: ${durationMs}`}; TAP progress: ${progress}`;
 }
 
 /** Interrupted runs carry a timeout, kill signal or spawn code. Unmarked errors stay exec_error. */
@@ -4397,8 +4399,8 @@ export function execWhitelistedProof(
       // An incomplete run is not a failing one (W1-T2740): no summary means unfinished; read before the
       // wrapper-name classifier. Raising `proofTimeoutMs` only moves the problem. TRAP: #3719
       // test/retro-marker-atomic.test.ts posted `executed_fail`.
-      const completedResults = pureTestIncompleteRunResultCount(stdout);
-      if (completedResults !== undefined) throw new PureProofIncompleteRunError(completedResults);
+      const incompleteRun = pureTestIncompleteRunResultCount(stdout);
+      if (incompleteRun !== undefined) throw new PureProofIncompleteRunError(incompleteRun);
       const wrapperName = pureTestNeverExecutedWrapperName(stdout);
       if (wrapperName !== undefined) throw new PureProofNeverExecutedError(wrapperName, stdout);
     }
@@ -4626,19 +4628,36 @@ class PureProofNeverExecutedError extends Error {
 /** (W1-T2740) Real subtest results, then no summary. {@link judgeCriterion} records `proof_skip:
  * "incomplete-run"`. */
 class PureProofIncompleteRunError extends Error {
-  constructor(readonly completedResults: number) {
+  constructor(readonly run: { completedResults: number; trailerCarried: string[]; trailerLacked: string[]; lastSubtestDurationMs?: number }) {
     super(
-      `pure-path proof's run reported ${completedResults} passing subtest(s) and then stopped ` +
+      `pure-path proof's run reported ${run.completedResults} passing subtest(s) and then stopped ` +
         "before node's trailing `# duration_ms` summary — the run was cut off (a proof-timeout " +
         "kill reaped with a numeric status, an external signal, an OOM), so it never reached a " +
-        "verdict about the criterion; inconclusive, not a failing test",
+        "verdict about the criterion; inconclusive, not a failing test; " +
+        `TAP trailer carried: ${run.trailerCarried.join(", ") || "none"}; lacked: ${run.trailerLacked.join(", ")}; ` +
+        `last completed subtest duration_ms: ${run.lastSubtestDurationMs ?? "unrecorded"}`,
     );
   }
 }
 
-/** (W1-T2740) Count of real subtest results in an incomplete run (none `not ok`, no {@link hasFinalSummary});
+/** Read only the YAML diagnostic belonging to the last passing TAP result, never a prior test or the run summary. */
+function lastCompletedSubtestDurationMs(stdout: string): number | undefined {
+  const last = [...stdout.matchAll(/^[ \t]*ok[ \t]+\d+\b(?:[ \t]+-[ \t]*(.*))?[ \t]*\r?$/gm)].at(-1);
+  if (last === undefined) return undefined;
+  const indent = `${/^[ \t]*/.exec(last[0])![0]}  `;
+  const lines = stdout.slice(last.index! + last[0].length).split(/\r?\n/);
+  if (lines[1] !== `${indent}---`) return undefined;
+  for (const line of lines.slice(2)) {
+    if (!line.startsWith(indent) || line === `${indent}...`) break;
+    const duration = /^duration_ms: ([0-9]+(?:\.[0-9]+)?)$/.exec(line.slice(indent.length));
+    if (duration !== null) return Number(duration[1]);
+  }
+  return undefined;
+}
+
+/** (W1-T2740) Count and TAP diagnostics of an incomplete run (none `not ok`, no {@link hasFinalSummary});
  * `undefined` if completed, failed, or nothing observed. */
-function pureTestIncompleteRunResultCount(stdout: string): number | undefined {
+function pureTestIncompleteRunResultCount(stdout: string): PureProofIncompleteRunError["run"] | undefined {
   if (hasFinalSummary(stdout)) return undefined; // the run reached its own completion signal
   let completed = 0;
   for (const line of stdout.split("\n")) {
@@ -4647,7 +4666,11 @@ function pureTestIncompleteRunResultCount(stdout: string): number | undefined {
     if (m[1] === "not ok") return undefined; // a real subtest genuinely failed — evidence, not truncation
     completed += 1;
   }
-  return completed > 0 ? completed : undefined;
+  if (completed === 0) return undefined;
+  const trailer = ["# tests", "# pass", "# fail", "# duration_ms"];
+  const carried = new Set(trailer.filter(line => new RegExp(`^${line}\\b`, "m").test(stdout)));
+  return { completedResults: completed, trailerCarried: trailer.filter(line => carried.has(line)),
+    trailerLacked: trailer.filter(line => !carried.has(line)), lastSubtestDurationMs: lastCompletedSubtestDurationMs(stdout) };
 }
 
 /** (W1-T1077) The wrapper name when every `not ok` is the file's own ({@link isFileWrapperResultName}); else
@@ -5589,8 +5612,10 @@ export function judgeCriterion(
             // fact is that node's completion signal is absent after N real results.
             proofSkip = "incomplete-run";
             inconclusiveUnderLoad(
-              `reported ${e.completedResults} passing subtest(s) and then stopped before node's trailing summary ` +
-              "(cut off by a timeout kill, an external signal, or an OOM)",
+              `reported ${e.run.completedResults} passing subtest(s) and then stopped before node's trailing summary ` +
+              "(cut off by a timeout kill, an external signal, or an OOM); " +
+              `TAP trailer carried: ${e.run.trailerCarried.join(", ") || "none"}; lacked: ${e.run.trailerLacked.join(", ")}; ` +
+              `last completed subtest duration_ms: ${e.run.lastSubtestDurationMs ?? "unrecorded"}`,
             );
           } else if (whitelisted.kind === "test" && endedByTimeoutSignalOrSpawnError(e)) {
             // A timeout, a signal or a sandbox exec_error ended the run: it reached no verdict about the criterion.
@@ -11890,6 +11915,9 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "model unasked (W1-T4332, isOperatorOnlyMacroTable); operator-only rows reach no worker or judge. " +
     "The gate is the rule and is tracked on INSTRUMENT_SURFACE above; this file is what it measures, " +
     "the same shape as openapi/daemon.yaml directly above.",
+  "scripts/json-fixture-iso-classification.json":
+    "the hand-kept classes of JSON fixtures that carry an ISO stamp (W1-T17394). scripts/expiring-fixture-census.mjs joins them to " +
+    "a report-only line (W1-T17395); the census verdict and exit code never read them.",
   "plan/claims.yaml": "claim DATA the claims gate validates, not the checker's rule logic",
   "scripts/node-pin-follows-the-image.mjs":
     "W1-T6064's Dependabot sync: it rewrites .nvmrc to the Node version a /deploy image bump already chose and " +

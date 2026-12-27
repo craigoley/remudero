@@ -235,7 +235,9 @@ const workerProofIo = {
 };
 
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
-type FixPreflightResult = { unconfirmed?: string[]; healed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number } & (
+type FixPreflightResult = {
+  unconfirmed?: string[]; healed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number; unread_head_reads?: number;
+} & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
   | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
   | { outcome: "partial"; reason: string; suites_selected: number; suites_ran: number; first_left_to_ci: string }
@@ -477,6 +479,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let ran = 0;
   let completed = 0;
   let fromMain = 0;
+  let unreadHeadReads = 0;
+  const unreadHeadFields = () => unreadHeadReads > 0 ? { unread_head_reads: unreadHeadReads } : {};
   const cleanHeads = new Set<string>();
   const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
     try {
@@ -493,10 +497,11 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       const descends = await git(worktree, ["merge-base", "--is-ancestor", startHead, tip]).then(() => true, exitOne);
       const clean = descends && await git(worktree, ["merge-tree", "--write-tree", head, tip]).then(() => true, exitOne);
       if (clean) { cleanHeads.add(tip); return undefined; }
-      return { outcome: "head-moved", moved_head_sha: tip, suites_ran: completed,
+      return { outcome: "head-moved", moved_head_sha: tip, suites_ran: completed, ...unreadHeadFields(),
         reason: descends ? "the round's commit conflicts with the moved head" : "the moved head rewrote the round's start history" };
     } catch (error) {
       // An unreadable head or merge probe supplies no evidence of supersession; keep the existing fail-open policy.
+      unreadHeadReads++;
       headGuard.unread(String((error as Error)?.message ?? error).slice(0, 500));
       return undefined;
     }
@@ -504,7 +509,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const confirmationFields = () => ({ ...(fromMain > 0 ? { main_paths_left_to_ci: fromMain } : {}),
     ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
     ...(healed.length > 0 ? { healed } : {}),
-    ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}) });
+    ...(cleanHeads.size > 0 ? { reapplicable_heads: [...cleanHeads] } : {}),
+    ...unreadHeadFields() });
   try {
     const changed = fixScopePaths(await git(worktree, ["diff", "--name-only", "--no-renames", "-z", start, head]));
     const round = await fixRoundOwnPaths(args => git(worktree, args), start, head, changed);

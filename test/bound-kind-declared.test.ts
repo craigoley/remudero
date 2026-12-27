@@ -39,8 +39,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+// @ts-ignore the executable .mjs module has no declaration file.
+import { boundDeclarations, BOUND_KIND_BASELINE } from "#scripts/bound-kind.mjs";
+
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const BASELINE_PATH = "scripts/bound-kind-baseline.json";
 
 const GIT_ENV = {
   ...process.env,
@@ -50,38 +52,7 @@ const GIT_ENV = {
   GIT_COMMITTER_EMAIL: "t@t",
 };
 
-/** Bound-shaped: the constant's own identifier contains one of the six spellings CLAUDE.md and
- *  this task's rationale name. Substring match, deliberately: `RECAP_ACK_HEADER` and
- *  `GITHUB_POSTURE_CAPABILITIES` are name-shaped false positives the same way a human skim would
- *  read them, and grandfathering — not a narrower regex — is how this task chooses to carry them. */
-const BOUND_NAME_RE = /(MAX|CAP|LIMIT|CEIL|BOUND|TIMEOUT|THRESHOLD)/;
-
-/** A top-level `export const NAME = ...` or `export const NAME: Type = ...` declaration. */
-const DECL_LINE_RE = /^export const ([A-Z][A-Z0-9_]*)\s*(?::[^=]+)?=/;
-
-/** The literal, deliberate kind tag. Upper-case only — this does not match ordinary prose that
- *  happens to say "backstop" in passing. */
-const KIND_TAG_RE = /\bBACKSTOP\b|\bPRIMARY CONTROL\b/;
-
 type BoundDeclaration = { path: string; name: string; line: number; declaresKind: boolean };
-
-function isCommentLine(raw: string | undefined): boolean {
-  if (raw === undefined) return false;
-  const t = raw.trim();
-  return t.startsWith("//") || t.startsWith("/*") || t.startsWith("*") || t === "*/";
-}
-
-/** The contiguous block of comment lines immediately above `idx` (0-based), stopping at the first
- *  line that is not itself a comment line — so a blank line, or ordinary code, ends the block. */
-function precedingCommentBlock(lines: string[], idx: number): string {
-  const collected: string[] = [];
-  let i = idx - 1;
-  while (i >= 0 && isCommentLine(lines[i])) {
-    collected.unshift(lines[i]);
-    i--;
-  }
-  return collected.join("\n");
-}
 
 /** Every bound-shaped exported constant declared under `src/` in the tracked tree at `root`,
  *  in `git ls-files` order, each paired with whether its declaration site names its kind. */
@@ -90,15 +61,7 @@ function findBoundDeclarations(root: string): BoundDeclaration[] {
   const files = listing.split("\0").filter((f) => f.endsWith(".ts"));
   const found: BoundDeclaration[] = [];
   for (const path of files) {
-    const lines = readFileSync(join(root, path), "utf8").split("\n");
-    lines.forEach((line, idx) => {
-      const m = line.match(DECL_LINE_RE);
-      if (!m) return;
-      const name = m[1];
-      if (!BOUND_NAME_RE.test(name)) return;
-      const declaresKind = KIND_TAG_RE.test(line) || KIND_TAG_RE.test(precedingCommentBlock(lines, idx));
-      found.push({ path, name, line: idx + 1, declaresKind });
-    });
+    found.push(...boundDeclarations(path, readFileSync(join(root, path), "utf8")));
   }
   return found;
 }
@@ -113,7 +76,7 @@ function boundKindViolations(root: string, baselineKeys: ReadonlySet<string>): B
 }
 
 function loadBaselineKeys(root: string): Set<string> {
-  const raw = JSON.parse(readFileSync(join(root, BASELINE_PATH), "utf8")) as { grandfathered: string[] };
+  const raw = JSON.parse(readFileSync(join(root, BOUND_KIND_BASELINE), "utf8")) as { grandfathered: string[] };
   return new Set(raw.grandfathered);
 }
 
