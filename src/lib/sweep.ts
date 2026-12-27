@@ -39388,6 +39388,38 @@ function arrivedReviewRowStandDown(arrived: ReadonlyArray<Record<string, unknown
   return held(newest) ? undefined : `review run ${newest.run_id} claimed this exact input during the evidence read`;
 }
 
+/** W1-T19231: which rejected posted reviews already have their ledger row, kept beside the ledger. The in-process
+ *  memory forgets on a daemon restart or in a separate `rmd sweep`, so it wrote the same row again; this file does not.
+ *  The ledger row stays the record. A missing, damaged or unwritable file remembers nothing, so the row is written
+ *  again, never lost. The newest REVIEW_EVIDENCE_REJECTIONS_KEPT entries are kept. */
+const REVIEW_EVIDENCE_REJECTIONS_KEPT = 200;
+const reviewEvidenceRejectionsPath = (ledgerPath: string): string =>
+  join(dirname(ledgerPath), "cache", "review-evidence-rejections.json");
+const reviewEvidenceRejectionKey = (pr: OpenPrView, reason: string): string => [pr.prUrl, pr.headSha, reason].join("|");
+
+function recordedReviewEvidenceRejections(ledgerPath: string): string[] {
+  try {
+    const parsed = JSON.parse(readFileSync(reviewEvidenceRejectionsPath(ledgerPath), "utf8")) as { recorded?: unknown } | null;
+    const recorded = parsed?.recorded;
+    return Array.isArray(recorded) ? recorded.filter((entry): entry is string => typeof entry === "string") : [];
+  } catch {
+    // A missing or damaged file remembers nothing: the rejection is recorded again rather than lost.
+    return [];
+  }
+}
+
+function rememberReviewEvidenceRejection(ledgerPath: string, rejectionKey: string): void {
+  // No ledger directory means no durable place to remember in; the in-process memory still holds it.
+  if (!existsSync(dirname(ledgerPath))) return;
+  const recorded = [...recordedReviewEvidenceRejections(ledgerPath).filter((entry) => entry !== rejectionKey), rejectionKey]
+    .slice(-REVIEW_EVIDENCE_REJECTIONS_KEPT);
+  try {
+    writeAtomic(reviewEvidenceRejectionsPath(ledgerPath), `${JSON.stringify({ schema: 1, recorded })}\n`, { mode: 0o600 });
+  } catch {
+    // An unwritable file costs one more row after the next restart, never a lost one.
+  }
+}
+
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
  *  reviewer. Returns what it did, or undefined when the head still needs the fleet's own review. */
 async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostGap: boolean, deps: SweepDeps,
@@ -39411,17 +39443,16 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
       unadoptedPostedReviews.set(memoryKey, { reading: postedReviewReading(pr), headSha: pr.headSha, reasons });
-      // The process-local set avoids repeated writes during one daemon lifetime. The ledger is
-      // the durable source of truth across restarts, so consult it before recording the same
-      // rejected evidence again.
-      const alreadyRecorded = rejection !== undefined && readLedger().some((row) =>
-        row.step === "sweep.review_evidence_recovery_failed" && row.pr_number === pr.prNumber &&
-        row.head_sha === pr.headSha && row.reason === rejection);
+      // W1-T19231: the process-local set avoids repeated writes during one daemon lifetime; the record beside the
+      // ledger carries them across a restart, so the same rejected comment is recorded once per head and reason.
       const alreadyKnown = rejection !== undefined && reasons.has(rejection);
       if (rejection !== undefined) reasons.add(rejection);
-      if (rejection !== undefined && !alreadyKnown && !alreadyRecorded) {
+      const rejectionKey = rejection === undefined ? undefined : reviewEvidenceRejectionKey(pr, rejection);
+      if (rejection !== undefined && rejectionKey !== undefined && !alreadyKnown &&
+          !recordedReviewEvidenceRejections(deps.ledgerPath).includes(rejectionKey)) {
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
           outcome: "rejected", pr_number: pr.prNumber, head_sha: pr.headSha, reason: rejection });
+        rememberReviewEvidenceRejection(deps.ledgerPath, rejectionKey);
       }
       return undefined;
     }
