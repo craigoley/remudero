@@ -307,6 +307,8 @@ export interface CiFrictionOwner {
 
 const OWNER_LIMIT = 2;
 const PREOPEN_GATE_SOURCE = "src/lib/preopen-gate.ts";
+/** Counts a build worker's saved edits before it finishes (`SAVED_EDITS_COUNTS_COMMAND` in compaction.ts). */
+const WORKER_COUNT_SOURCE = "scripts/census-precheck.mjs";
 
 function ciLogSignatures(check: string, detail: string): string[] {
   const own: string[] = [];
@@ -384,10 +386,15 @@ export function locateCiFrictionOwner(key: string, details: readonly string[], s
     return /^(src|scripts)\/[\w./-]+$/.test(file) && !file.split("/").includes("..") && search.fileExists(file)
       ? { files: [file], why: [`${file}: repaired by hand in multiple distinct merged PRs`] } : undefined;
   }
-  // The step's own checker is not at fault: what can prevent or heal the failure is the code that hands it back.
+  // The step's own checker is not at fault. A build worker counts its saved edits before it finishes (#24736), so a census
+  // that still fails here is one the count missed, and the count comes first. That includes a failure of the count itself
+  // (`census-precheck`, `census-precheck:counts`). Any other step is owned by the code that hands it back.
   if (isPreopenCause(key)) {
-    return search.fileExists(PREOPEN_GATE_SOURCE)
-      ? { files: [PREOPEN_GATE_SOURCE], why: [`${PREOPEN_GATE_SOURCE}: runs the check before the pull request opens and hands a failure back to the worker`] } : undefined;
+    const candidates = [
+      ...(/[:-]census(?:-|$)/.test(key) ? [[WORKER_COUNT_SOURCE, "the count a build worker runs on its saved edits; a census it misses fails only after the build is finished"]] : []),
+      [PREOPEN_GATE_SOURCE, "runs the check before the pull request opens and hands a failure back to the worker"],
+    ].filter(([file]) => search.fileExists(file!));
+    return candidates.length > 0 ? { files: candidates.map(([file]) => file!), why: candidates.map(([file, why]) => `${file}: ${why}`) } : undefined;
   }
   const logFamily = key.startsWith("check:ci-log:") ? key.split(":")[2] : undefined;
   const testPath = key.startsWith("check:")
