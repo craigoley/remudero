@@ -387,11 +387,11 @@ export function locateCiFrictionOwner(key: string, details: readonly string[], s
       ? { files: [file], why: [`${file}: repaired by hand in multiple distinct merged PRs`] } : undefined;
   }
   // The step's own checker is not at fault. A build worker counts its saved edits before it finishes (#24736), so a census
-  // that still fails here is one the count does not ask, and the count comes first. Any other step is owned by the code
-  // that hands it back.
+  // that still fails here is one the count missed, and the count comes first. That includes a failure of the count itself
+  // (`census-precheck`, `census-precheck:counts`). Any other step is owned by the code that hands it back.
   if (isPreopenCause(key)) {
     const candidates = [
-      ...(key.endsWith("-census") ? [[WORKER_COUNT_SOURCE, "the count a build worker runs on its saved edits; a census it does not ask fails only after the build is finished"]] : []),
+      ...(/[:-]census(?:-|$)/.test(key) ? [[WORKER_COUNT_SOURCE, "the count a build worker runs on its saved edits; a census it misses fails only after the build is finished"]] : []),
       [PREOPEN_GATE_SOURCE, "runs the check before the pull request opens and hands a failure back to the worker"],
     ].filter(([file]) => search.fileExists(file!));
     return candidates.length > 0 ? { files: candidates.map(([file]) => file!), why: candidates.map(([file, why]) => `${file}: ${why}`) } : undefined;

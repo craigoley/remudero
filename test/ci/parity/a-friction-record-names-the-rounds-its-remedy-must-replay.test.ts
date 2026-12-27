@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { ciFrictionLadder, ciFrictionRecordVerdict, ciFrictionShardStem, ciFrictionShardYaml, priceCiFrictionCauses, remedyRoundsOf, type CiFrictionRound } from "#src/lib/ci-friction-gardener.js";
+import { ciFrictionCauseKey, ciFrictionLadder, ciFrictionRecordVerdict, ciFrictionRoundsFromLedger, ciFrictionShardStem, ciFrictionShardYaml, priceCiFrictionCauses, remedyRoundsOf, type CiFrictionRound } from "#src/lib/ci-friction-gardener.js";
 import { locateCiFrictionOwner, type OwnerSearch } from "#src/lib/ci-friction-remedy.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { lintTask } from "#src/lib/task-linter.js";
@@ -53,10 +53,20 @@ test("a census that fails before the pull request opens is owned by the count a 
   assert.match(task.acceptance![0]!.claim, /replayed through the real code path in scripts\/census-precheck\.mjs/);
   assert.match(task.rationale!, /scripts\/census-precheck\.mjs: the count a build worker runs on its saved edits/);
   assert.match(task.rationale!, /src\/lib\/preopen-gate\.ts: runs the check before the pull request opens/, "the gate stays named as the other candidate");
+  // The gate's own name for that count, in both forms its rows carry, and a census whose name ends there.
+  for (const step of ["census-precheck:counts", "census-precheck", "bound-kind-census"]) {
+    const [round] = ciFrictionRoundsFromLedger([
+      { step: "implement.preopen_gate", run_id: "r", result: "fail", failed: [step], ts: "2026-12-27T10:00:00.000Z" },
+      { step: "implement.preopen_continued", run_id: "r", ts: "2026-12-27T10:06:00.000Z" },
+      { step: "pr.opened", run_id: "r", pr_url: "https://github.com/a/b/pull/7", ts: "2026-12-27T11:00:00.000Z" },
+    ]);
+    assert.ok(round, `${step} is priced`);
+    assert.deepEqual(locateCiFrictionOwner(ciFrictionCauseKey(round.cause), [], TREE)?.files, [COUNT, GATE], step);
+  }
 });
 
 test("a pre-open step that is no census, or a tree without the count, keeps the gate as its owner", () => {
-  for (const step of ["typecheck", "filed-proof", "lint-plan", "census-precheck-counts"]) {
+  for (const step of ["typecheck", "filed-proof", "lint-plan"]) {
     assert.deepEqual(locateCiFrictionOwner(`preopen:${step}`, [], TREE)?.files, [GATE], step);
   }
   const withoutCount: OwnerSearch = { ...TREE, fileExists: (file) => file !== COUNT };
