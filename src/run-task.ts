@@ -444,6 +444,7 @@ import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from ".
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, recordScopeVoidedApproval, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
+  riskStopDropsOf,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
@@ -1436,7 +1437,8 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { RISK_STOP_DROP_STEP } from "./lib/ledger-carry.js";
+import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -1661,11 +1663,13 @@ import {
   type RiskJudgeVerdict,
   type RiskPolicy,
   withoutRiskJudgePatches,
+  answeringModel,
 } from "./lib/risk-judge.js";
 import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
+import { modelCompany, secondOpinionProviders, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
@@ -1864,7 +1868,7 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
 import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
@@ -3011,6 +3015,68 @@ export function checkMergedRiskStops(
     },
     ...over.ports,
   }, over.lane ?? riskStopChecks, over.clock);
+}
+
+const standingStops = newRiskStopCheckLane();
+
+/**
+ * W1-T19179 — the sweep's settler of standing stops: the change and the head's files over GitHub, and a model of another
+ * company than the one that stopped the pull request. A provider that is off, has no room, or serves the first judge's
+ * company gives no answer; with none left, the stop is asked about again on a later pass. A test needs a `spawn` of its own.
+ */
+export function standingRiskStopSettler(
+  config: Config, plan: Plan, ledgerPath: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): NonNullable<SweepDeps["settleStandingStop"]> {
+  return (stop, hands) => {
+    if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+    startRiskStopCheck([stop], {
+      covers: () => true,
+      mainHoldsMerge: async () => true,
+      settle: async (_, signal) => {
+        const mounts = loadMounts(mountsPath(repoRoot));
+        const mount = mounts.risk_second_opinion ?? mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+        const install = resolveInstallRoot(config);
+        const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+          outPath: join(config.root, "tmp", `risk-second-opinion-settings-${runId}.json`) });
+        const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+        let spent = 0;
+        let answeredBy = "";
+        const said = await settleStandingStop(stop, {
+          view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
+          main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
+          ask: async (prompt) => {
+            const refused: string[] = [];
+            for (const mountProvider of secondOpinionProviders(stop.stoppedBy)) {
+              try {
+                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider, signal });
+                if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+                spent += result.costUsd ?? 0;
+                const model = answeringModel(result);
+                if (model === undefined) throw new Error("the answer names no model");
+                if (modelCompany(model) === modelCompany(stop.stoppedBy)) throw new Error(`${model} is of the company that stopped it`);
+                answeredBy = model;
+                return result.text;
+              } catch (error) {
+                if (signal.aborted) throw error;
+                refused.push(`${mountProvider}: ${String((error as Error)?.message ?? error)}`);
+              }
+            }
+            throw new Error(`no model of another company answered (${refused.join("; ")})`);
+          },
+          judgeModel: () => answeredBy, spentUsd: () => spent, log, ...hands,
+          task: (taskId) => {
+            const task = plan.byId.get(taskId);
+            return task === undefined ? undefined : { author: task.author_class === "machine" ? "machine" : "operator", retired: task.retirement !== undefined };
+          },
+          feedback: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+          ...(over.clock === undefined ? {} : { clock: over.clock }), ...over.ports,
+        });
+        console.log(`### rmd: ${stop.key}: ${said}`);
+      },
+    }, over.lane ?? standingStops, over.clock);
+  };
 }
 
 /**
@@ -20147,8 +20213,8 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   // W1-T15966: a repository with a registered fast profile (the sandbox) runs that profile, chosen by the identity resolved above.
   const fastProfile = core ? undefined : fastProfileFor(project.repository);
   const fast = fastProfile !== undefined && !rest.includes("--no-fast")
-    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository }))
-    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository, onPhase: reportPhase }))
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
@@ -21765,17 +21831,23 @@ export async function defaultVerifyHumanCadenceResult(
     const plan = source.plan;
     const ledgerPath = ledgerPathFor(config);
     const rows = await readLiveLedgerRowsOffLoop(ledgerPath);
+    // Each part is a step of the run, so its rows say which part the time goes to.
+    noteMeasurementCadencePhase("verify_human_verdicts");
     const judgedRows = await rowsWithArchivedVerifyHumanVerdictsAsync(ledgerPath, rows);
     const registryPath = join(config.root, "state", "inbox-proposals.json");
-    const credited = readMergeCreditedTaskIds(ledgerPath).credited;
+    noteMeasurementCadencePhase("verify_human_credit");
+    const { credited } = readMergeCreditedTaskIds(ledgerPath, { rotationRecords: creditScanDigests(dirname(ledgerPath)) });
+    noteMeasurementCadencePhase("verify_human_shards");
     const shards = withWhyMeJudgmentInput(await parkedVerifyHumanShardsAsync(plan, repoRoot, clock, credited, {}, source), join(config.root, "state"), readPersistedInbox(join(config.root, "state")), clock.now(), { repository: githubRepoSlugOfCheckout(repoRoot), instance: process.env.RMD_INSTANCE_NAME });
     const releasedIds = resolveReleasedIds(releaseReadersFor(ledgerPath), plan);
+    noteMeasurementCadencePhase("verify_human_rules");
     // W1-T10371: the operator's four rulings decide what they can; the machine-filing judge's landing owns the write.
     const ruledByRules = mechanicalDecisions({
       port: productionMechanicalPort({ repoRoot, stateDir: join(config.root, "state"), clock }), plan,
       candidates: shards.flatMap((shard) => plan.byId.get(shard.id) ?? []), released: releasedIds, isMerged: (id) => credited.has(id),
       log: (step, fields) => appendLedger(ledgerPath, { run_id: runId, step, ...fields } as LedgerLine),
     });
+    noteMeasurementCadencePhase("verify_human_judge");
     const result = await verifyHumanCadence({
       shards,
       decidedByRules: (shard) => ruledByRules.get(shard.id),
@@ -37737,7 +37809,10 @@ export function rowsWithArchivedVerifyHumanVerdicts(ledgerPath: string, live: re
 
 /** W1-T12753: {@link rowsWithArchivedVerifyHumanVerdicts} off the daemon loop, through the keyed async reader. */
 export async function rowsWithArchivedVerifyHumanVerdictsAsync(ledgerPath: string, live: readonly Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
-  const archived = await ledgerRowsFor(dirname(ledgerPath), { steps: [VERIFY_HUMAN_JUDGED_STEP] });
+  const stateDir = dirname(ledgerPath);
+  // The caller is a fresh process each time, so an archive's rows are kept on disk, never in memory only.
+  const archived = await ledgerRowsFor(stateDir, { steps: [VERIFY_HUMAN_JUDGED_STEP] }, {
+    rotationLines: ledgerLineDigests(stateDir, { holder: "verify-human-verdicts", version: "1", steps: [VERIFY_HUMAN_JUDGED_STEP] }) });
   return [...archived.rows, ...live];
 }
 
@@ -37998,6 +38073,7 @@ export function productionMachineFilingJudgePorts(opts: {
     gardenRecord: (family) => gardenFamilyRecord(opts.stateDir, family),
     operatorReleases: () => readOperatorReleaseRecords(opts.stateDir),
     releaseLedgerLines: () => readReleaseLedgerLines(join(opts.stateDir, LEDGER_FILENAME)),
+    riskStopDrops: async () => riskStopDropsOf((await ledgerRowsFor(opts.stateDir, { steps: [RISK_STOP_DROP_STEP] })).rows),
     // W1-T9043: a ledgered release, `rmd release`, or an `rmd note` on a parked escalation is a ruling that stops its withdrawal.
     operatorRulings: () => {
       // ledger-read-intent: live — `dispatch.breaker_released` is in the retention set, and `rmd approve` is durable in operator-releases.json.
@@ -45403,7 +45479,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge, checkMergedRiskStops,
+    handedOffHeadRiskJudge, checkMergedRiskStops, standingRiskStopSettler,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,
