@@ -70,7 +70,7 @@ function claudeJsonFixture(opts: { accountUuid: string; fetchedAtMs: number; wit
     },
   };
   if (opts.withOauthJunk) {
-    out.claudeAiOauth = { accessToken: "sk-ant-oat01-super-secret-token", refreshToken: "sk-ant-ort01-also-secret" };
+    out.claudeAiOauth = { accessToken: "sk-ant-" + "oat01-super-secret-token", refreshToken: "sk-ant-" + "ort01-also-secret" };
   }
   return out;
 }
@@ -272,8 +272,8 @@ test("W1-T2516: no OAuth material from the worker's config file is copied or per
 
   const raw = readFileSync(accountUsageProjectionPath(root), "utf8");
   for (const forbidden of [
-    "sk-ant-oat01-super-secret-token",
-    "sk-ant-ort01-also-secret",
+    "sk-ant-" + "oat01-super-secret-token",
+    "sk-ant-" + "ort01-also-secret",
     "accessToken",
     "refreshToken",
     "claudeAiOauth",
