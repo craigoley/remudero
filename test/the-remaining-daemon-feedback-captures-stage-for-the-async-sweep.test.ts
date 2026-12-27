@@ -10,7 +10,6 @@ import { runMeasurementCadenceReport } from "#src/lib/measurement-cadence.js";
 import { captureFeedbackReply } from "#src/lib/panel-graph.js";
 import { captureFeedback } from "#src/lib/feedback.js";
 import { injectCoverageImprovementTask } from "#src/lib/coverage-improvement.js";
-import { handRunCensus } from "#src/lib/hand-run-census.js";
 import { readQueuedFeedbackRecords, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
 import { readEscalationAnswers } from "#src/lib/escalation-answers.js";
 import { renderIssueBody } from "#src/lib/escalate.js";
@@ -58,8 +57,6 @@ async function observeLanding<T>(run: () => T | Promise<T>) {
 
 test("W1-T9734: the measurement cadence captures stage for the async sweep", async t => {
   const f = fixture(t);
-  const rows = ["2026-09-01", "2026-09-02"].flatMap((day, i) => ["status", "triage"].map((step, n) =>
-    JSON.stringify({ actor: "operator_human", actor_pid: i + 100, step, ts: `${day}T09:0${n}:00.000Z` })));
   let preflights = 0;
   const land = { planPrPreflight: () => { preflights++; throw new Error("inline preflight"); } };
   const opts = {
@@ -71,21 +68,14 @@ test("W1-T9734: the measurement cadence captures stage for the async sweep", asy
         workflowRunId: 1, headSha: "head", artifactId: 1, prNumber: 1 }),
       ledgerUnion: () => union(f.stateDir),
     },
-    handRunCensus: {
-      root: f.root, runId: "fixture", ledgerPath: f.ledgerPath, land,
-      ledgerUnion: (_dir: string, pattern: RegExp) => union(f.stateDir, String(pattern).includes("census_proposed") ? [] : rows),
-    },
   };
   const observed = await observeLanding(() => runMeasurementCadenceReport(opts));
   assert.equal(observed.result.coverageImprovement?.producerAction, "filed");
-  assert.equal(observed.result.handRunCensus?.status, "measured");
-  assert.equal(observed.result.handRunCensus?.status === "measured" && observed.result.handRunCensus.proposedSignatures.length, 1);
   assert.equal(preflights, 0);
   assert.deepEqual(observed.calls, []);
   const queued = readQueuedFeedbackRecords(f.stateRoot);
-  assert.equal(queued.size, 2);
+  assert.equal(queued.size, 1);
   assert.ok([...queued.values()].some(entry => String(entry.raw).includes("src/debt.ts")));
-  assert.ok([...queued.values()].some(entry => String(entry.raw).includes("status → triage")));
   for (const rel of queued.keys()) assert.equal(existsSync(join(f.root, rel)), false);
 });
 
@@ -202,19 +192,14 @@ test("W1-T9734: daemon dependency migration captures use the wired state root an
   });
 });
 
-test("W1-T9734: operator coverage and hand-run verbs keep inline capture", async t => {
+test("W1-T9734: the operator coverage verb keeps inline capture", async t => {
   const f = fixture(t);
-  const rows = ["2026-09-01", "2026-09-02"].flatMap((day, i) => ["status", "triage"].map((step, n) =>
-    JSON.stringify({ actor: "operator_human", actor_pid: i + 100, step, ts: `${day}T09:0${n}:00.000Z` })));
   const observed = await observeLanding(() => {
     const coverage = injectCoverageImprovementTask({ ...f, runId: "cli",
       lcovText: "SF:src/debt.ts\nBRF:100\nBRH:85\nend_of_record\n", ledgerUnion: () => union(f.stateDir) });
-    const census = handRunCensus({ ...f, runId: "cli",
-      ledgerUnion: (_dir, pattern) => union(f.stateDir, String(pattern).includes("census_proposed") ? [] : rows) });
-    return { coverage, census };
+    return { coverage };
   });
   assert.equal(observed.result.coverage.action, "filed");
-  assert.equal(observed.result.census.status, "measured");
-  assert.equal(observed.calls.length, 2, "both CLI producers attempt inline landing");
+  assert.equal(observed.calls.length, 1, "the CLI producer attempts inline landing");
   assert.equal(readQueuedFeedbackRecords(f.stateRoot).size, 0);
 });

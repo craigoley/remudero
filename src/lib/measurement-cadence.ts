@@ -35,7 +35,7 @@ import {
 } from "./verdict-calibration.js";
 import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
+import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, fixLineageSample } from "./fix-lineage-replay.js";
 import { readGoldenReplayLedger } from "./replay-harness.js";
 import { appendLedger } from "./ledger.js";
 import { WorkerNotStartedError } from "./worker.js";
@@ -116,7 +116,6 @@ import {
   type InjectCoverageImprovementDeps,
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
-import { HAND_RUN_OPERATOR_LEDGER_PATTERN, handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
 import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
@@ -1495,13 +1494,24 @@ const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
 const FIX_LINEAGE_PHASE = "fix_lineage_replay";
 
 export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
+  /** The cases the replay could take when it began (W1-T19364: within its sample). */
   pendingCases: number;
+  /** W1-T19364: the sample when it ended. Without these a refused replay could not read its rows. */
+  sample?: {
+    /** Recent cases not replayed yet: they wait for a later run, or stay out once the sample is complete. */
+    waitingCases: number;
+    /** Cases not replayed because their failed review is older than the window. */
+    tooOldCases: number;
+    startedCases: number;
+    fullSets: number;
+  };
   mintedProposalIds: string[];
   supersededProposalIds: string[];
 }
 
 export interface FixLineageCadencePorts {
   stateDir: string;
+  clock?: Clock;
   /** The `rmd fix-lineage-replay` entry over its production ports. */
   replay: (argv: string[]) => number | Promise<number>;
 }
@@ -1556,23 +1566,27 @@ function mintFixLineageProposals(rows: readonly Record<string, unknown>[], state
   return { mintedProposalIds, supersededProposalIds };
 }
 
-/** Replay every case with no case row, then file what the readout over all case rows supports. Never throws: a failure
+/** Replay the sample's next cases, then file what the readout over all case rows supports. Never throws: a failure
  *  is named on this member, so the fire's other measurements still reach their row. */
 export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promise<FixLineageCadenceResult> {
   const read = () => readGoldenReplayLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP]);
   let pendingCases = 0;
   try {
+    const now = (ports.clock ?? systemClock).now();
     let rows = await read();
-    pendingCases = pendingFixLineageCases(rows, 0, []).length;
+    let sample = fixLineageSample(rows, now);
+    pendingCases = sample.cases.length;
     let code = 0;
     if (pendingCases > 0) {
       // The cadence is the opt-in: it sets the flag a hand run must pass.
-      code = await ports.replay(["--since", "1970-01-01", "--confirm-spend"]);
+      code = await ports.replay(["--sample", "--confirm-spend"]);
       rows = await read();
+      sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
       ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
-      pendingCases, ...mintFixLineageProposals(rows, ports.stateDir) };
+      pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
+        fullSets: sample.fullSets }, ...mintFixLineageProposals(rows, ports.stateDir) };
   } catch (error) {
     return { status: "refused", refusedReason: String((error as Error)?.message ?? error), pendingCases,
       mintedProposalIds: [], supersededProposalIds: [] };
@@ -2154,9 +2168,6 @@ export interface MeasurementCadenceRunResult {
   wipeTest?: WipeTestCadenceReportResult;
   /** The coverage-improvement rung, set when the daemon supplies the repo/artifact reader input. */
   coverageImprovement?: CoverageImprovementCadenceResult;
-  /** The hand-run census (W1-T2697), set when `opts.handRunCensus` is supplied — see
-   *  {@link handRunCensus}. */
-  handRunCensus?: HandRunCensusCadenceResult;
   /** The verify-human backlog's judged cadence, set when the daemon supplies its async result. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
@@ -2241,8 +2252,6 @@ export interface MeasurementCadenceReportOpts {
   /** coverage-improvement's CI artifact reader + producer input. Optional for old tests; the
    *  daemon hook supplies it in production. */
   coverageImprovement?: Omit<CoverageImprovementCadenceOpts, "stateDir">;
-  /** W1-T2697: opt-in census writer; like `coverageImprovement`, needs a caller-supplied run id. */
-  handRunCensus?: Omit<HandRunCensusCadenceOpts, "stateDir">;
   /** W1-T3271's async verify-human cadence result. Optional: omitted skips the row member. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T3082: `classifyVerdictDrift`'s per-class rate ceilings; production uses policy's
@@ -3028,14 +3037,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     ? runCoverageImprovementCadence({ ...opts.coverageImprovement, stateDir: opts.stateDir, landingStateRoot: opts.landingStateRoot })
     : undefined;
 
-  // ── hand-run census (W1-T2697): census the operator's own ledger rows, propose a routine for
-  // each verb sequence that recurs across the policy floor of distinct days — see
-  // hand-run-census.ts's module doc for the full design. Opt-in like coverageImprovement above,
-  // for the same reason: its own ledger marker needs a caller-supplied run_id.
-  noteMeasurementCadencePhase("hand_run_census");
-  const handRunCensusResult = opts.handRunCensus ? handRunCensus({ ...opts.handRunCensus, stateDir: opts.stateDir,
-    landingStateRoot: opts.landingStateRoot }) : undefined;
-
   // ── the adoption report's mint — gated on `opts.escalate` like rule-efficacy's write above;
   // off, it reports the measured status without touching the registry.
   const adoptionMint: AdoptionMintCadenceResult = opts.escalate
@@ -3148,7 +3149,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     wipeTest,
     ...(coverageImprovement ? { coverageImprovement } : {}),
     verbCensus,
-    ...(handRunCensusResult ? { handRunCensus: handRunCensusResult } : {}),
     ...(planReconcile ? { planReconcile } : {}),
     ...(opts.verifyHuman ? { verifyHuman: opts.verifyHuman } : {}),
     ...(knowledge ? { knowledge } : {}),
@@ -3263,7 +3263,6 @@ const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
 // W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
 const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
-const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
 export type MeasurementCadenceLedgerUnion = (
@@ -3311,9 +3310,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   const groups: DigestGroup[] = [
     group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
       ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
-    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern(),
-      HAND_RUN_OPERATOR_LEDGER_PATTERN]),
+      COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern()]),
   ];
   let fallbacks = 0;
   const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
@@ -3387,7 +3385,6 @@ function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: Measurem
     ledgerUnion: union,
     ...(opts.knowledge ? { knowledge: { ...opts.knowledge,
       ledgerUnion: opts.knowledge.ledgerUnion ?? ((dir, pattern, o) => union(dir, pattern, undefined, o)) } } : {}),
-    ...(opts.handRunCensus ? { handRunCensus: { ...opts.handRunCensus, ledgerUnion: opts.handRunCensus.ledgerUnion ?? union } } : {}),
     ...(opts.coverageImprovement
       ? { coverageImprovement: { ...opts.coverageImprovement, ledgerUnion: opts.coverageImprovement.ledgerUnion ?? union } } : {}),
   };
