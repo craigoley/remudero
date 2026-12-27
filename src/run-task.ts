@@ -18649,9 +18649,9 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
 }
 
 /** Match ops core-lint on the pinned record after applying its status flip. */
-function opsPlanReconcileCandidateLintRules(task: Task): string[] {
+function opsPlanReconcileCandidateLintRules(task: Task, opts: LintOpts): string[] {
   if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
-  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
+  return lintTask({ ...task, status: "merged" }, opts).violations
     .filter(violation => violation.severity === "block")
     .map(violation => violation.check);
 }
@@ -18659,8 +18659,8 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
 /** W1-T15962: the ops gate's core lint (lintTask, proofResolvability warn) holds a record it already blocked at the pinned
  *  base, whatever its repo or source file, when the same rule still blocks after the status flip. A rule only the queued
  *  status trips (an open record's sizing) is gone after the flip and does not hold it. */
-function opsPlanReconcileBaseLintRules(task: Task): string[] {
-  const blocking = (candidate: Task) => new Set(lintTask(candidate, { proofResolvability: "warn" }).violations
+function opsPlanReconcileBaseLintRules(task: Task, opts: LintOpts): string[] {
+  const blocking = (candidate: Task) => new Set(lintTask(candidate, opts).violations
     .filter(violation => violation.severity === "block").map(violation => violation.check));
   const atBase = blocking(task);
   return [...blocking({ ...task, status: "merged" })].filter(rule => atBase.has(rule));
@@ -18755,7 +18755,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
             const record = opsById.get(write.taskId)!;
-            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record), ...opsPlanReconcileBaseLintRules(record), ...gained]);
+            const opts: LintOpts = { proofResolvability: "warn", requireDesignInvariantDeclaration: declaresDesignInvariant(record) };
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record, opts), ...opsPlanReconcileBaseLintRules(record, opts), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
