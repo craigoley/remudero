@@ -438,6 +438,7 @@ import {
   escalationJudgeReceiptFields,
   type AsyncIssueGateway,
   type IssueGateway,
+  type EscalationDedupKey,
   type OpenIssue,
   operatorNotifyLogins,
   escalationDestinationAt,
@@ -4153,10 +4154,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const readFreshTaskContractRevision = async (taskId: string): Promise<FreshTaskContractRevision> => {
     const publicTask = (reloadPlanForFix() ?? plan).byId.get(taskId);
     if (publicTask !== undefined) return { outcome: "revision", revision: taskContractRevision(publicTask) };
-    if (opsCatalogForContract === undefined) return { outcome: "absent" };
-    if (opsCatalogForContract.repository === undefined) return { outcome: "unreadable", code: "source_absent" };
-    freshOpsRead ??= readOpsCatalogSnapshotAsync({ repository: opsCatalogForContract.repository }, undefined,
-      { stateDir: join(config.root, "state") });
+    const stateDir = join(config.root, "state");
+    // A standalone sweep has no daemon view (`opsCatalogForContract`), so the host's plan destination names the catalog.
+    let repository = opsCatalogForContract?.repository;
+    if (opsCatalogForContract === undefined) {
+      const destination = planDestinationRepository(stateDir);
+      if (destination.outcome === "off") return { outcome: "absent" };
+      if (destination.outcome !== "named") return { outcome: "unreadable", code: "unreadable" };
+      repository = `${destination.owner}/${destination.repo}`;
+    }
+    if (repository === undefined) return { outcome: "unreadable", code: "source_absent" };
+    freshOpsRead ??= readOpsCatalogSnapshotAsync({ repository }, undefined, { stateDir });
     const snapshot = await freshOpsRead;
     if (snapshot.outcome !== "ok") return { outcome: "unreadable", code: snapshot.outcome };
     const opsTask = snapshot.plan?.byId.get(taskId);
@@ -29350,21 +29358,30 @@ async function runSweepPinned(
     }
     return read;
   };
-  /** The revision `openEscalationStandDownReason` compares an open escalation's recorded one with, past the SLO. An issue
-   *  recording none skips the read; an unreadable or absent fresh read gives none, keeping the head-only stand-down. */
-  const recheckHeldEscalationRevision = async (pr: OpenPrView, openIssue: OpenIssue | undefined): Promise<string | undefined> => {
-    if (openIssue === undefined) return undefined;
+  /** The issue and revision `openEscalationStandDownReason` judges an open escalation by, past the SLO. The issue is the one
+   *  this pass's own revision selects (as before), else any that matches without a contract; an issue recording none skips
+   *  the fresh read. Once read, an open issue recording exactly the fresh revision is the one judged, so an older issue of a
+   *  contract that was amended and reverted still holds. An unreadable or absent fresh read gives no revision. */
+  const recheckHeldEscalationRevision = async (pr: OpenPrView, issues: OpenIssue[], keyFor: (revision?: string) => EscalationDedupKey,
+    passRevision: string | undefined): Promise<{ issue: OpenIssue | undefined; current: string | undefined }> => {
+    let issue = matchDuplicateEscalation(keyFor(passRevision), issues) ?? matchDuplicateEscalation(keyFor(undefined), issues);
+    if (issue === undefined) return { issue, current: undefined };
     const taskId = escalationTaskIdFor(pr);
-    const recorded = escalationContractRevision(openIssue.body);
+    const recorded = escalationContractRevision(issue.body);
     let fresh: FreshTaskContractRevision | undefined;
     if (recorded !== undefined) fresh = await readFreshContract(taskId);
+    if (fresh?.outcome === "revision" && fresh.revision !== recorded) {
+      const agreeing = matchDuplicateEscalation(keyFor(fresh.revision), issues);
+      if (agreeing !== undefined && escalationContractRevision(agreeing.body) === fresh.revision) issue = agreeing;
+    }
+    const kept = escalationContractRevision(issue.body);
     const outcome = fresh === undefined ? "skipped" : fresh.outcome === "revision"
-      ? (fresh.revision === recorded ? "equal" : "changed") : fresh.outcome;
+      ? (fresh.revision === kept ? "equal" : "changed") : fresh.outcome;
     appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId, task_id: taskId,
       step: "sweep.held_escalation.recheck", pr_number: pr.prNumber, head_sha: pr.headSha,
       recorded: recorded === undefined ? "missing" : "present", outcome,
       ...(fresh?.outcome === "unreadable" ? { outcome_code: fresh.code } : {}) });
-    return fresh?.outcome === "revision" ? fresh.revision : undefined;
+    return { issue, current: fresh?.outcome === "revision" ? fresh.revision : undefined };
   };
   let contractHoldRefreshSpent = false;
   // W1-T10608: at most one design-hold main adoption per pass, so a main fix never fans out update-branch.
@@ -33603,13 +33620,15 @@ async function runSweepPinned(
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
-        // W1-T16018: with the fresh read wired, the issue is matched on everything but its contract, whose recorded revision
-        // is then compared with a fresh catalog read instead of this pass's own (possibly stale) one.
-        const freshWired = deps.readFreshTaskContractRevision !== undefined;
-        const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
-          pr.mergeConflict !== undefined, isBlockedCi(pr), freshWired ? undefined : readRevisionForConflict());
-        const openIssue = matchDuplicateEscalation(key, issues);
-        const currentRevision = freshWired ? await recheckHeldEscalationRevision(pr, openIssue) : key.contractRevision;
+        // W1-T16018: with the fresh read wired, the recorded contract revision is compared with a fresh catalog read
+        // instead of this pass's own (possibly stale) one.
+        const keyFor = (revision?: string) => fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
+          pr.mergeConflict !== undefined, isBlockedCi(pr), revision);
+        const passRevision = readRevisionForConflict();
+        const rechecked = deps.readFreshTaskContractRevision === undefined ? undefined
+          : await recheckHeldEscalationRevision(pr, issues, keyFor, passRevision);
+        const openIssue = rechecked === undefined ? matchDuplicateEscalation(keyFor(passRevision), issues) : rechecked.issue;
+        const currentRevision = rechecked === undefined ? passRevision : rechecked.current;
         const stillOpen = openEscalationStandDownReason(pr.headSha, openIssue,
           currentRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
             ...(conflictAsked ? { conflictRound: true as const } : {}) },

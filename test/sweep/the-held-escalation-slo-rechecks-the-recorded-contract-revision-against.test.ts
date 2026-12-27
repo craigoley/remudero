@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import type { OpenIssue } from "#src/lib/escalate.js";
+import { OPS_CATALOG_OUTCOMES } from "#src/lib/ops-catalog-source.js";
 import type { Plan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { allowGhRefusals } from "#test/setup/tmp-hygiene.js";
 import {
   buildSweepEffects, HELD_ESCALATION_SLO_MS, runSweep, type FreshTaskContractRevision, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
@@ -35,7 +37,7 @@ interface Fixture {
 /** `recorded: null` is an issue with no Contract line; `heldForMs` is how long the escalation has stood. */
 function fixture(t: { after: (fn: () => void) => void }, opts: {
   recorded: string | null; heldForMs?: number; fresh?: (taskId: string) => Promise<FreshTaskContractRevision>;
-  seam?: boolean; pass?: string; prNumbers?: number[]; taskIds?: string[];
+  seam?: boolean; pass?: string; alsoOpen?: string[]; prNumbers?: number[]; taskIds?: string[];
 }): Fixture {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}held-recheck-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -60,6 +62,12 @@ function fixture(t: { after: (fn: () => void) => void }, opts: {
       priorStrikes: 1, autoMergeArmed: false, lastActivityAt: stamp(-heldForMs), body: `Builds it.\n\nRemudero-Task: ${taskId}\n`,
     } as OpenPrView;
   });
+  // Further open issues of the same question, each recording its own revision (a contract amended and reverted).
+  for (const [i, revision] of (opts.alsoOpen ?? []).entries()) {
+    const base = open[0]!;
+    open.push({ ...base, number: 200 + i, url: `https://github.com/acme/remudero/issues/${200 + i}`,
+      body: base.body!.replace(/\*\*Contract:\*\* \S+/, `**Contract:** ${revision}`) });
+  }
   const fresh: string[] = [];
   const effects = buildSweepEffects({
     owner: "acme", repo: "remudero", repoRoot: root, config: { root, claudeBin: "/bin/true" } as Config,
@@ -200,4 +208,44 @@ test("W1-T16018: the production default names the closed outcome code when the d
     readJsonImpl: async () => ({ user: { login: "remudero-fleet[bot]" } }),
   });
   assert.deepEqual(await effects.readFreshTaskContractRevision!(TASK), { outcome: "unreadable", code: "source_absent" });
+});
+
+// A standalone `rmd sweep` wires no `opsCatalogForContract`: the host's plan destination names the catalog it rechecks against.
+function standaloneEffects(t: { after: (fn: () => void) => void }, destination: string | undefined) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}held-recheck-standalone-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "state"));
+  if (destination !== undefined) writeFileSync(join(root, "state", "plan-destination.json"), destination);
+  return buildSweepEffects({
+    owner: "acme", repo: "remudero", repoRoot: root, config: { root, claudeBin: "/bin/true" } as Config,
+    plan: { tasks: [], byId: new Map() } as unknown as Plan, ledgerPath: join(root, "ledger.ndjson"), runId: RUN,
+    log: () => undefined, ghRunImpl: () => undefined, nowMsImpl: () => NOW, reloadPlanForFixImpl: () => undefined,
+    readJsonImpl: async () => ({ user: { login: "remudero-fleet[bot]" } }),
+  });
+}
+
+test("W1-T16018 criterion 4: a standalone sweep whose plan destination file is unreadable reads unreadable, never absent", async (t) => {
+  const effects = standaloneEffects(t, "{ not json");
+  assert.deepEqual(await effects.readFreshTaskContractRevision!(TASK), { outcome: "unreadable", code: "unreadable" });
+});
+
+test("W1-T16018 criterion 2: a standalone sweep with a named plan destination reads that catalog, not nothing", async (t) => {
+  // The production default reads the catalog through the real api: the shared stub refuses its gh call, which is the unreadable arm.
+  allowGhRefusals("the production default's catalog read shells out to gh; its refusal is the unreadable outcome under test");
+  const effects = standaloneEffects(t, JSON.stringify({ repository: "acme/remudero-ops-nonexistent", kinds: ["task"] }));
+  const read = await effects.readFreshTaskContractRevision!(TASK);
+  // The destination is read through the default catalog api; with no reachable catalog it is a closed outcome code.
+  assert.notDeepEqual(read, { outcome: "absent" }, "the destination catalog is consulted");
+  if (read.outcome === "unreadable") assert.ok(OPS_CATALOG_OUTCOMES.includes(read.code as never), `closed outcome code: ${read.code}`);
+});
+
+test("W1-T16018 criterion 1: an older open issue of the reverted contract keeps the hold when the newer one is of another", async (t) => {
+  // Issue A (listed first) was asked under contract-A; B under contract-B. The task is now back at B, and the pass has not seen it.
+  for (const pass of ["contract-A", "contract-B"]) {
+    const f = fixture(t, { recorded: "contract-A", alsoOpen: ["contract-B"], pass,
+      fresh: async () => ({ outcome: "revision", revision: "contract-B" }) });
+    await f.sweep();
+    assert.equal(f.recheck()[0]!.outcome, "equal", `pass revision ${pass}`);
+    assert.ok(heldPast(f, 15404), `the still-open B issue holds (pass revision ${pass})`);
+  }
 });
