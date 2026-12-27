@@ -32,6 +32,7 @@ import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
 import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
+import { AFTER_CHECK_STATE_FILE, afterCheckDigestValue } from "./after-check.js";
 
 /**
  * The daily digest (W1-T8): interrupts collapse into one daily message (MASTER-PLAN §4) instead
@@ -1458,11 +1459,14 @@ export function runDigestCadenceReport(opts: {
   const lines = readLedgerLines(opts.ledgerPath);
   const summary = summarize(lines, opts.sinceIso);
   const retros = citeRetrosInWindow(lines, opts.sinceIso);
-  const deterministicItems = digestSummaryToDeterministicItems(summary, opts.sinceIso);
+  const now = systemClock.date();
+  // W1-T19273: read from the pass's own state file beside the ledger, never from ledger rows or archives. Report only.
+  const afterCheck: DeterministicDigestItem = { kind: "deterministic", label: "after-checks", value: afterCheckDigestValue(dirname(opts.ledgerPath), now.getTime()),
+    query: `read ${AFTER_CHECK_STATE_FILE} beside the ledger: scorecard.named of scorecard.merged, and judged[*] with verdict=="did_not_fall" and day>=yesterday` };
+  const deterministicItems = [...digestSummaryToDeterministicItems(summary, opts.sinceIso), afterCheck];
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
-  const now = systemClock.date();
   const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
   const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();
