@@ -1756,7 +1756,9 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
   { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
     trigger: ({ changed, readHead, readBase }) => {
-      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[2]));
+      // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
+      // installation requirements even though the package name stays the same.
+      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[0]));
       return changed.some((p) => {
         if (p === "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts" ||
             /^\.github\/workflows\/.*\.yml$/.test(p)) return true;

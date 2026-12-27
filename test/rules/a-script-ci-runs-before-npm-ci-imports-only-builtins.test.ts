@@ -299,3 +299,21 @@ test("W1-T11255 criterion 2: a lazy package load passes and the #16275 fixture f
   assert.ok(refused[0].startsWith(`census-suite: ${SUITE} fails`), "the regression must reach the precheck refusal");
   assert.deepEqual(throughPrecheck(readSource), [], "the current lazy implementation passes the same census");
 });
+
+test("precheck asks the census when a lazy package import becomes static", () => {
+  const script = "scripts/mutation-ratchet.mjs";
+  const lazy = "export async function load() { return await import('@swc/core'); }";
+  for (const eager of [importFrom("@swc/core"), "import { parseSync } from '@swc/core';",
+    exportFrom("@swc/core")]) {
+    const asked: string[] = [];
+    const result = precheck.evaluateAdmittedCensusSuites({
+      changed: [script], loadMembers: () => [],
+      readBase: (path: string) => path === script ? lazy : null,
+      readHead: (path: string) => path === SUITE ? "" : path === script ? eager : null,
+      runSuites: (files: string[]) => { asked.push(...files); return []; },
+    });
+    assert.equal(result.unmeasured, null);
+    assert.ok(asked.includes(SUITE), "a human edit hoisting a package load must ask the census");
+    assert.deepEqual(packageChains(script, memory({ [script]: eager })), [[script, "@swc/core"]]);
+  }
+});
