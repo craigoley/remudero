@@ -3989,12 +3989,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
     ownScratch = grantOwnTmpdirUnixSockets(undefined, childEnv, platform); // W1-T16452
-    spawnSettingsFile = platform === "darwin"
-      ? renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "", outPath: `${args.settingsFile}.${randomUUID()}.json`,
-        workerTmpdir: claudeScratchRoot({ env: childEnv, platform })!, platform })
-      : args.settingsFile;
-    validateWorkerSettingsFile(spawnSettingsFile);
-    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(spawnSettingsFile, "utf8")),
+    // W1-T16452: the caller's file is a per-run template. A darwin spawn renders its own copy carrying its own TMPDIR grant,
+    // and from here `args.settingsFile` names that copy, so the policy below is read from the file this spawn runs under.
+    if (platform === "darwin" && privateSettings === undefined) {
+      spawnSettingsFile = renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "",
+        outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: claudeScratchRoot({ env: childEnv, platform })!, platform });
+      args = { ...args, settingsFile: spawnSettingsFile };
+    }
+    validateWorkerSettingsFile(args.settingsFile);
+    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
     const options: Options = {
       cwd: args.cwd,
@@ -4267,9 +4270,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // discarded until `logHomeReap` surfaced it. Capture the usage cache BEFORE the reap deletes it — see {@link
     // captureWorkerUsageProjection} (W1-T170, W1-T2441, W1-T2463, W1-T2516).
     captureWorkerUsageProjection(config.root, workerHome);
-    if (spawnSettingsFile !== undefined && spawnSettingsFile !== args.settingsFile) {
-      try { unlinkSync(spawnSettingsFile); } catch { /* a missing ephemeral settings file is already retired */ }
-    }
+    // Set only when this spawn rendered its own copy; never the caller's file. Never throws; a missing copy is already retired.
+    if (spawnSettingsFile !== undefined) removeOwnedTree(spawnSettingsFile);
     // The logger is wrapped so a caller-supplied `logHomeReap` can never turn this previously-bulletproof teardown into a new
     // failure mode.
     const homeReapResult = reapWorkerHome(workerHomeRoot, workerHome);
