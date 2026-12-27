@@ -14,7 +14,7 @@ import fs from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
-import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
+import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, loadPlan, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
@@ -4987,7 +4987,28 @@ export function fileRatificationDraft(
   factsRoot = worktreePath,
 ): string[] {
   assertRatificationDraftFileable(payload.fragmentYaml, payload.proposalId, payload.stampLine, knownRepos, factsRoot);
-  const written = writeRatificationShards(worktreePath, payload.fragmentYaml, payload.proposalId, fs, joinPath, payload.proposal, payload.stampLine);
+  let fragmentYaml = payload.fragmentYaml;
+  if (factsRoot !== worktreePath) {
+    const localIds = new Set(loadPlan(joinPath(worktreePath, "plan", "tasks.yaml")).byId.keys());
+    const doc = parseDocument(fragmentYaml);
+    if (isSeq(doc.contents)) {
+      for (const record of doc.contents.items) {
+        if (isMap(record)) localIds.add(String(record.get("id")));
+      }
+      for (const record of doc.contents.items) {
+        if (!isMap(record)) continue;
+        const deps = record.get("depends_on");
+        if (!isSeq(deps)) continue;
+        const external = deps.items.map(dep => String(dep)).filter(id => !localIds.has(id));
+        if (external.length === 0) continue;
+        const refs = record.get("plan_refs");
+        record.set("plan_refs", [...new Set([...(isSeq(refs) ? refs.items.map(ref => String(ref)) : []), ...external])]);
+        record.set("depends_on", deps.items.filter(dep => localIds.has(String(dep))));
+      }
+    }
+    fragmentYaml = doc.toString({ lineWidth: 0 });
+  }
+  const written = writeRatificationShards(worktreePath, fragmentYaml, payload.proposalId, fs, joinPath, payload.proposal, payload.stampLine);
   const masterPlanPath = joinPath(worktreePath, "MASTER-PLAN.md");
   const before = fs.readFileSync(masterPlanPath, "utf8");
   const after = applyStampToMasterPlan(before, payload.proposalId, payload.stampLine);
