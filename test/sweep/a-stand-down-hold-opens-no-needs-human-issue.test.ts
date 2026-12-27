@@ -27,7 +27,7 @@ const SITE = "rung.strike";
 const HOLD_REASON = "the same evidence would strike again at this head";
 
 function fixture(t: { after: (fn: () => void) => void }, opts: { heldForMs?: number; parked?: boolean;
-  judge?: SweepDeps["fixProgressJudge"] } = {}) {
+  judge?: SweepDeps["fixProgressJudge"]; standDownReason?: string } = {}) {
   const heldForMs = opts.heldForMs ?? 30 * MIN;
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}stand-down-hold-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -36,7 +36,7 @@ function fixture(t: { after: (fn: () => void) => void }, opts: { heldForMs?: num
     { step: "sweep.disposed", pr_number: PR, head_sha: HEAD, task_id: TASK, run_id: RUN, disposition: "blocked-fixable",
       acted: true, ts: stamp(-heldForMs - 20 * MIN) },
     { step: "fix.dispatch", task_id: TASK, head_sha: HEAD, run_id: RUN, mode: "reviewer-unmet", strike: 1, ts: stamp(-heldForMs - 19 * MIN) },
-    { step: "fix.stood_down", task_id: TASK, head_sha: HEAD, run_id: RUN, site: SITE, reason: HOLD_REASON,
+    { step: "fix.stood_down", task_id: TASK, head_sha: HEAD, run_id: RUN, site: SITE, reason: opts.standDownReason ?? HOLD_REASON,
       read_head_sha: HEAD, read_contract_revision: "contract-A", ts: stamp(-heldForMs) },
   ];
   const calls: string[] = [];
@@ -112,6 +112,27 @@ test("W1-T13045 criterion 1: a stand-down hold with the production parkedPr effe
   assert.match(String(held[0]!.stand_down_reason), /parked-pr remedy fix-on-pr \(W1-T13045\).*no needs-human issue is opened/);
   assert.deepEqual(f.remedies().map(r => [r.pr_number, r.head_sha, r.remedy, r.cause, r.outcome, r.text]),
     [[PR, HEAD, "fix-on-pr", `stand-down:${SITE}`, "taken", HOLD_REASON]]);
+});
+
+test("a final-strike assertion stand-down takes the parked-pr remedy and does not escalate", async (t) => {
+  let exhausted = true;
+  const f = fixture(t, { standDownReason: "assertion-removed",
+    judge: async () => exhausted
+      ? { verdict: "escalate", loop: "no-progress", reason: "the final strike removed a proof assertion" }
+      : { verdict: "continue", reason: "the changed input can be repaired" } });
+  for (let pass = 0; pass < 2; pass++) await f.sweep({ ...f.pr, priorStrikes: 3 });
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.remedies().map(row => [row.head_sha, row.remedy, row.cause, row.outcome, row.text]),
+    [[HEAD, "fix-on-pr", "stand-down:rung.strike", "taken", "assertion-removed"]]);
+  assert.equal(f.holds().length, 2);
+  assert.equal(f.holds()[0]!.stand_down_site, "rung.strike");
+  assert.deepEqual(issueOutcomes(f.holds()), []);
+  exhausted = false;
+  await f.sweep({ ...f.pr, headSha: NEW_HEAD });
+  assert.deepEqual(f.calls, ["fix"], "a new head releases the assertion-refusal hold");
+  f.contract.revision = "contract-B";
+  await f.sweep();
+  assert.deepEqual(f.calls, ["fix", "fix"], "a changed contract releases the assertion-refusal hold");
 });
 
 test("W1-T13045 criterion 2: invariant:no-stand-down-issue, no hold row written with parkedPr wired carries an issue outcome", async (t) => {
