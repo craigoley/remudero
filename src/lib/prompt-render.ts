@@ -18,6 +18,7 @@ import type { FixReproductionDecision } from "./fix-reproduction-check.js";
 import { renderDoctrinePreamble } from "./learnings.js";
 import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
+import { filedTextProofLines } from "./preopen-gate.js";
 import { taskSemanticRevision } from "./escalate.js";
 import { citation } from "./provenance.js";
 import { renderTaskRecordContext, type TaskRecordContract } from "./task-record-context.js";
@@ -1630,6 +1631,7 @@ export function renderImplementPromptWithParts(
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
     ...outputContractLines(task.id, harnessCommits, recordDelivery),
+    ...(harnessCommits ? filedTextProofLines(visibleCriteria(task.acceptance ?? [])) : []),
   ].join("\n");
   return { prompt, parts };
 }
