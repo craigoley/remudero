@@ -86,26 +86,30 @@ test("W1-T19335: a fix round's tests start with main's compiled sources, which t
 });
 
 test("W1-T19335: a round gets the same verdict with the store as without it, and a file it changed is compiled fresh", async (t) => {
+  // Four rounds, each with its own repository, so those that need the same store run side by side. The tests before and
+  // after this one hold the passing round with the store and without it.
   const f = await instance(t);
-  const verdicts = async (): Promise<unknown[]> => {
-    const good = await runRound(t, [(fx) => fx.writeSource("stored", 1)]);
-    const bad = await runRound(t, [(fx) => fx.writeSource("lost", 1)]);
-    const refusal = bad.rows.find((row) => row.step === "fix.commit_refused");
-    return [good.preflightRows[0]?.outcome, good.preflightRows[0]?.suites, good.pushes.length, refusal?.reason, refusal?.detail, bad.pushes.length];
+  const off = join(dirname(f.store), FIX_LANE_STORE_OFF_NAME);
+  const refusalOf = (run: Awaited<ReturnType<typeof runRound>>): unknown[] => {
+    const row = run.rows.find((entry) => entry.step === "fix.commit_refused");
+    return [row?.reason, row?.detail, run.pushes.length];
   };
-  const withStore = await verdicts();
-  assert.ok(f.calls().some((call) => reads(call, f.store)));
-  writeFileSync(join(dirname(f.store), FIX_LANE_STORE_OFF_NAME), "");
-  assert.deepEqual(withStore, await verdicts());
-  assert.deepEqual(withStore, ["passed", 1, 1, "affected-suite-red", `${sibling} :: adoption scan > ${passingTitle}`, 0]);
+  const refused = ["affected-suite-red", `${sibling} :: adoption scan > ${passingTitle}`, 0];
+  assert.deepEqual(refusalOf(await runRound(t, [(fx) => fx.writeSource("lost", 1)])), refused);
+  assert.ok(f.calls().some((call) => reads(call, f.store)), "control: that round had the store");
+  writeFileSync(off, "");
+  assert.deepEqual(refusalOf(await runRound(t, [(fx) => fx.writeSource("lost", 1)])), refused);
+  rmSync(off);
 
   // The proof that entries are used at all, and only for a file as main has it: with main's entry changed, the round's own
   // edit still passes, and the comparison with the round's start, whose file is main's, now reads the changed entry.
-  rmSync(join(dirname(f.store), FIX_LANE_STORE_OFF_NAME));
   forgeSource(f.store);
-  assert.equal((await runRound(t, [(fx) => fx.writeSource("stored", 1)])).preflightRows[0]?.outcome, "passed");
-  const alreadyRed = await runRound(t, [(fx) => fx.writeSource("lost", 1)]);
-  assert.equal(alreadyRed.rows.some((row) => row.step === "fix.commit_refused"), false, "the start read main's entry and was red as well");
+  const [edited, alreadyRed] = await Promise.all([
+    runRound(t, [(fx) => fx.writeSource("stored", 1)]),
+    runRound(t, [(fx) => fx.writeSource("lost", 1)]),
+  ]);
+  assert.deepEqual([edited.preflightRows[0]?.outcome, edited.pushes.length], ["passed", 1]);
+  assert.deepEqual(refusalOf(alreadyRed).slice(0, 2), [undefined, undefined], "the start read main's entry and was red as well");
 });
 
 test("W1-T19335: the fix lane has its own switch, and without a sandbox or a filled store its tests compile as before", async (t) => {
