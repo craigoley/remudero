@@ -46,6 +46,13 @@ export const TASK_ID_SHAPE = /^[A-Za-z]+\d*-T\d+[A-Za-z]*$/;
  *  `run-PR-pending-<epoch>` head it is reviewed like a trailerless PR instead of refusing setup every pass. */
 export const PR_PENDING_PLACEHOLDER = { taskId: "PR-pending", branch: /^run-PR-pending-\d+$/, rule: "W1-T11258" } as const;
 
+/** Every task id a pull request names: its run branch's, then each exact `Remudero-Task: <id>` line's, once each. */
+export function taskIdsNamedByPull(head: string, body: string): string[] {
+  const branch = taskIdFromRunBranch(head);
+  const lines = body.split(/\r?\n/).filter((line) => line.startsWith("Remudero-Task: ")).map((line) => line.slice("Remudero-Task: ".length));
+  return [...new Set([...(branch === undefined ? [] : [branch]), ...lines])];
+}
+
 /** Generated lanes have correlation ids, not filed task records; keep their bounded semantic review.
  *  A synthetic `PR-<n>` id (a hand-fix PR's trailer) names no shard either: it gets the defaults a trailerless PR
  *  gets, on any branch, so the trailer can never cost a review (#13305: refused on every pass for 4.5 h). */
