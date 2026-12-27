@@ -1358,6 +1358,11 @@ function* affectedSelectionJob(changed: readonly string[], input: AffectedSuites
     pathReaders.push(mkdtempCensus);
   }
   const changedSrcTypeScript = files.some((f) => f.startsWith("src/") && f.endsWith(".ts"));
+  // The daemon-loop census walks all tracked src TypeScript through its shared helper.
+  const daemonLoopCensus = suitePath("test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts");
+  if (input.files.has(daemonLoopCensus) && (changedSrcTypeScript || changedSet.has("test/helpers/daemon-loop-walk.ts"))) {
+    pathReaders.push(daemonLoopCensus);
+  }
   const declaredSenderCensus = suitePath("test/every-message-names-one-declared-sender.test.ts");
   if (input.files.has(declaredSenderCensus) && changedSrcTypeScript) {
     pathReaders.push(declaredSenderCensus);
