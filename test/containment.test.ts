@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import {
   ContainmentError,
   EGRESS_ALLOWED_HOST_FALLBACK,
@@ -38,6 +39,17 @@ import {
 import type { Config } from "#src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+
+// W1-T14116: tests that use the default executor must not resolve the operator config.
+const originalHome = process.env.HOME;
+const suiteHome = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}containment-home-`));
+process.env.HOME = suiteHome;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(suiteHome, { recursive: true, force: true });
+});
 
 function settingsFile(t: TestContext, contents: unknown): string {
   const { dir } = ownedFixtureDir(t, "containment-test");
