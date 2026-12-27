@@ -1811,6 +1811,13 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
     remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
+  // W1-T19438: the suite walks every tracked Python file, so any branch that changes one can turn it red.
+  { testFile: "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".py")
+      || p === "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts")
+      && readHead?.("test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts") != null,
+    remedy: "open the file in a with statement, and say beside an ignored error why that is safe" },
   // W1-T17161: the locked-minimatch rule suite reads package-lock.json; run it when the lock, the manifest or it changes.
   { testFile: "test/rules/the-open-dependency-alerts-stay-cleared.test.ts", gitFree: true,
     // A fixture tree that never had the suite starts no child.
