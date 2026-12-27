@@ -149,7 +149,7 @@ function scriptedRunbook(calls: string[]): SreRunbook {
 
 test("W1-T18029 criterion 1: fingerprint survives conversion and matching fingerprints participate in loop detection", () => {
   const actAt = NOW - 30 * MIN;
-  const row = {
+  const row: Record<string, unknown> = {
     ...invariantFindingLedgerLine({ ruleId: "serve-cpu-budget", message: "cpu budget exceeded", longMs: HOUR, shortMs: 5 * MIN }, actAt + 10 * MIN),
     ts: new Date(actAt + 10 * MIN).toISOString(),
   };
