@@ -83,7 +83,7 @@ const RAW_LINES: LineReader<string> = {
   unfinished: () => undefined,
 };
 
-function takeLines<T>(path: string, text: string, out: T[], reader: LineReader<T>, keepLine?: (line: string) => boolean): void {
+function takeLines<T>(path: string, text: string, out: T[], reader: LineReader<T>, keepLine?: (line: string) => boolean, onTorn?: () => void): void {
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
@@ -92,6 +92,7 @@ function takeLines<T>(path: string, text: string, out: T[], reader: LineReader<T
     try {
       out.push(reader.complete(line));
     } catch {
+      onTorn?.();
       console.error(`ledger: dropping unparseable line in ${path}: ${line}`);
     }
   }
@@ -108,7 +109,7 @@ function tentative<T>(text: string, reader: LineReader<T>, keepLine?: (line: str
   return !line || (keepLine && !keepLine(line)) ? undefined : reader.unfinished(line);
 }
 
-interface TailOptions<T> { keepUntimed?: boolean; keepLine?: RegExp; onKeep?: (rows: readonly T[] | undefined) => void }
+interface TailOptions<T> { keepUntimed?: boolean; keepLine?: RegExp; onTorn?: () => void; onKeep?: (rows: readonly T[] | undefined) => void }
 
 export function createLiveLedgerTail(path: string, retainMs: number, opts: TailOptions<Record<string, unknown>> = {}): LiveLedgerTail {
   return createTail(path, retainMs, opts, PARSED_ROWS);
@@ -208,7 +209,7 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
         appended.push(pendingRow);
         start = pendingBytes.length + 1;
       }
-      takeLines(path, chunk.subarray(start, end).toString("utf8"), appended, reader, keepLine);
+      takeLines(path, chunk.subarray(start, end).toString("utf8"), appended, reader, keepLine, opts.onTorn);
       offset += end;
       if (appended.length > 0) opts.onKeep?.(appended);
       const cutoff = nowMs - retainMs;
@@ -240,20 +241,20 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
 }
 
 /** W1-T11260: one tail per live ledger path, so a pass parses only bytes appended since the last read. */
-const shared = new Map<string, { read: LiveLedgerTail; size: () => { entries: number; approx_bytes: number } }>();
+const shared = new Map<string, { read: LiveLedgerTail; torn: () => number; size: () => { entries: number; approx_bytes: number } }>();
 
 function createSharedTail(path: string) {
-  let texts = createKeptTexts(), entries = 0, bytes = 0;
-  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onKeep: (rows) => {
+  let texts = createKeptTexts(), entries = 0, bytes = 0, torn = 0;
+  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onTorn: () => { torn++; }, onKeep: (rows) => {
     if (rows === undefined) {
       texts = createKeptTexts();
-      entries = bytes = 0;
+      entries = bytes = torn = 0;
     } else {
       bytes += texts.share(rows);
       entries += rows.length;
     }
   } });
-  return { read, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
+  return { read, torn: () => torn, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
 }
 
 /**
@@ -277,6 +278,12 @@ export function readLiveLedgerRows(path: string): ReadonlyArray<Readonly<Record<
 export function liveLedgerRowsNow(path: string): ReadonlyArray<Readonly<Record<string, unknown>>> {
   return shared.has(path) ? readLiveLedgerRows(path)
     : createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
+}
+
+/** The shared rows and the torn lines dropped among them, where this process already keeps them; undefined where it does not. */
+export function keptLiveLedgerRows(path: string): { rows: ReadonlyArray<Record<string, unknown>>; torn: number } | undefined {
+  const tail = shared.get(path);
+  return tail && { rows: tail.read(0), torn: tail.torn() };
 }
 
 /** What the shared rows take in the heap, over every file, for the memory census. */

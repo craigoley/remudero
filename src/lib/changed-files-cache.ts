@@ -278,3 +278,21 @@ export function createChangedFilesCache(
     },
   };
 }
+
+/** A saved-lists-only provider for a one-shot report: it never asks GitHub, and `unread` names each pull request
+ *  whose list was asked for and not held, so the report can say what it did not see. */
+export function savedChangedFiles(root: string, owner: string, repo: string): { cache: ChangedFilesCache; unread: ReadonlySet<string> } {
+  const saved = createChangedFilesCache(root, owner, repo, { readOnly: true });
+  const unread = new Set<string>();
+  return {
+    unread,
+    cache: {
+      ...saved,
+      lookup(prUrl, state, headRefOid) {
+        const files = saved.lookup(prUrl, state, headRefOid);
+        if (files === undefined) unread.add(prUrl);
+        return files;
+      },
+    },
+  };
+}
