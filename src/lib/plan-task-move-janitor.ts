@@ -140,12 +140,13 @@ export function pullsUnchanged(listing: unknown, restsOn: Pick<AnswerRestsOn, "p
   if (!Array.isArray(listing) || listing.length >= OPEN_PULLS_PAGE) return false;
   const open = new Map<number, OwningPull>();
   for (const row of listing as Array<{ number?: unknown; body?: unknown; head?: { ref?: unknown; sha?: unknown } } | null>) {
-    if (!Number.isSafeInteger(row?.number) || typeof row?.head?.ref !== "string" || typeof row.head.sha !== "string") return false;
-    open.set(row.number as number, { number: row.number as number, head: row.head.sha, names: taskIdsNamedByPull(row.head.ref, text(row.body) ?? "") });
+    const at = row?.head;
+    if (!row || !Number.isSafeInteger(row.number) || !at || typeof at.ref !== "string" || typeof at.sha !== "string") return false;
+    open.set(row.number as number, { number: row.number as number, head: at.sha, names: taskIdsNamedByPull(at.ref, text(row.body) ?? "") });
   }
   for (const was of restsOn.pulls) {
     const now = open.get(was.number);
-    if (now?.head !== was.head || now.names.join() !== was.names.join()) return false;
+    if (now === undefined || now.head !== was.head || now.names.join() !== was.names.join()) return false;
     open.delete(was.number);
   }
   const records = new Set(restsOn.openIds);
