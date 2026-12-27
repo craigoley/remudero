@@ -4114,6 +4114,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const committed = await commitGeneratorOutputViaGit({
         cwd: worktreePath,
         message: `chore(ci): record baseline ratchet for #${pr.prNumber}`,
+        paths: after.changedPaths,
       }) as { sha?: unknown; changed?: unknown };
       if (committed.changed !== true || typeof committed.sha !== "string" || committed.sha.length === 0) {
         return decline("generator_commit_empty", { scripts: ratchetScripts });
@@ -12678,12 +12679,12 @@ export interface BaselineRatchetWorktreeState {
   changedPaths: string[];
 }
 
-/** Read the materialized fix worktree without writing. `git diff HEAD` sees staged and unstaged tracked changes and `ls-files --others` untracked adds, so a dirty
- * checkout is refused rather than letting `git add -A` below commit someone else's work. Unreadable git state is `undefined`, never clean. */
+/** Read the materialized fix worktree without writing. `git diff HEAD` sees staged and unstaged tracked changes, with each rename counted as a deletion
+ * and an addition. `ls-files --others` contributes untracked adds. Unreadable git state is `undefined`, never clean. */
 export function readBaselineRatchetWorktreeState(worktreePath: string): BaselineRatchetWorktreeState | undefined {
   try {
     const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
-    const tracked = hostWorktreeGit(worktreePath, ["diff", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean);
+    const tracked = hostWorktreeGit(worktreePath, ["diff", "--no-renames", "--name-only", "-z", "HEAD"]).split("\0").filter(Boolean);
     const untracked = hostWorktreeGit(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
     if (headSha.length === 0) return undefined;
     return { headSha, changedPaths: [...new Set([...tracked, ...untracked])].sort() };
