@@ -2157,6 +2157,10 @@ function resumeRefusal(prior: AnalyticsResumePoint | undefined, current: Analyti
     (state.judgeCalibrationFold === undefined && !Array.isArray(state.judgeCalibrationRows)) ||
     (state.judgeCalibrationFold !== undefined && !Array.isArray(state.judgeCalibrationFold.typedAnswers)) ||
     (state.judgeCalibrationFold !== undefined && !Array.isArray(state.judgeCalibrationFold.outcomes))) return "checkpoint-incomplete";
+  const terminals = state.breakdowns?.terminals;
+  if (Array.isArray(terminals) && terminals.some((entry) => Array.isArray(entry) && typeof entry[1]?.endedBeforeWorker !== "boolean")) {
+    return "checkpoint-predates-ended-before-worker";
+  }
   if (current === undefined) return "source-unreadable";
   const last = prior.source.lastArchive;
   const liveMalformed = state.routingTelemetry.malformedSources.some(([, finding]) => finding.form === "live");
@@ -2279,7 +2283,7 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.usage = JSON.parse(JSON.stringify(state.usage ?? usageTelemetryState())) as UsageTelemetryState;
   acc.checkpointBreakdowns.starts = new Set(state.breakdowns.starts);
   acc.checkpointBreakdowns.terminals = new Map(state.breakdowns.terminals.map(([key, value]) => [
-    key, { ...value, endedBeforeWorker: value.endedBeforeWorker ?? false },
+    key, { ...value, endedBeforeWorker: value.endedBeforeWorker! },
   ]));
   acc.checkpointBreakdowns.startsWithoutRunId = state.breakdowns.startsWithoutRunId;
   acc.checkpointBreakdowns.terminalsWithoutRunId = state.breakdowns.terminalsWithoutRunId;
