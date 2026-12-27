@@ -360,7 +360,7 @@ test("runPreflightFast: mocked, the seven pre-existing steps behave exactly as b
 
 test("package.json: the seven pre-existing FAST_GATE_STEPS commands retain their declared implementations", () => {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { scripts: Record<string, string> };
-  assert.equal(pkg.scripts["cli-reference:check"], "tsx scripts/generate-cli-reference.mjs --check");
+  assert.equal(pkg.scripts["cli-reference:check"], "node --import tsx scripts/generate-cli-reference.mjs --check");
   assert.equal(pkg.scripts["claims"], "node scripts/claims-check.mjs");
   assert.equal(pkg.scripts["learnings-budget-ratchet"], "node scripts/learnings-budget-ratchet.mjs");
   // W1-T2907 widened the duplication gate to read scripts/ as well as src/ — that is the task's

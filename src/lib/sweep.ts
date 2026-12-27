@@ -9732,6 +9732,10 @@ export const COMMAND_REGISTRY = Object.freeze({ path: "src/run-task.ts", literal
 export const VERB_REGISTRATION_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
   .filter((row) => "prVerbsOnly" in row).map((row) => row.path);
 
+/** The lists of old exceptions a pull request may take rows out of, and never add to or edit ({@link isAdditiveRegistrationChange}). */
+export const SHRINKING_LIST_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
+  .filter((row) => "shrinkOnly" in row).map((row) => row.path);
+
 /** `prAddedVerbs` is set only by {@link withPrAddedVerbs} from git, never from a worker's report. */
 export type RegistrationChange = { path: string; before?: string; after?: string; error?: string; prAddedVerbs?: readonly string[] };
 
@@ -32426,13 +32430,24 @@ async function runSweepPinned(
         from_head: pr.headRefName, head_sha: pr.headSha };
       const otherReds = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
         .filter(name => name !== "head-identity-gate" && name !== "ci-gate");
+      // W1-T19149: a hold is recorded when its kind starts or changes on this head, not once per sweep pass.
+      // The kind drops the detail after the colon (judge scores, pending check names), which differs between passes.
+      const holdKind = (reason: string): string =>
+        reason.split(":", reason.startsWith("quietness not established:") ? 2 : 1).join(":");
+      const recordHold = (reason: string): void => {
+        const last = readLedger(deps.ledgerPath).findLast(r => r.step === "pr.identity_trailer.refused" &&
+          r.from_pr === pr.prNumber && r.head_sha === pr.headSha);
+        if (holdKind(String(last?.reason)) !== holdKind(reason)) {
+          appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason });
+        }
+      };
       const acceptanceGate = "acceptance-author-gate";
       const pairedRed = otherReds.length > 0 && otherReds.every(name => name === acceptanceGate) &&
         derived.blocker === "own-red" && disposition === "blocked-fixable" && deps.repairMetadata !== undefined &&
         (pr.ciFailures ?? []).every(f => f.outsidePrRange !== true && (f.sha === undefined || f.sha === pr.headSha)) &&
         metadataOnlyRed({ ...pr, redRequiredChecks: otherReds, ciFailures: pr.ciFailures?.filter(f => f.name === acceptanceGate) }) !== undefined;
       if ((otherReds.length && !pairedRed) || pr.reviewState === "failure") {
-        if (!deps.dryRun) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: "other reds present" });
+        if (!deps.dryRun) recordHold("other reds present");
       } else {
         const key = `${pr.prUrl}@${pr.headSha}`;
         let trailered = false;
@@ -32480,7 +32495,7 @@ async function runSweepPinned(
               } else if (plan.action !== "trailer") {
                 trailerReason = plan.reason;
                 waitForGate = !pairedRed;
-                appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: plan.reason });
+                recordHold(plan.reason);
               } else if (liveAcceptanceRed) {
                 const job = pr.ciFailures?.find(f => f.name === acceptanceGate)?.jobId ?? null;
                 if (priorEdit) {
@@ -32495,7 +32510,7 @@ async function runSweepPinned(
                   trailerReason = repair.repaired ? `${repair.reason}; awaiting the edited body gate verdict before repairing head identity`
                     : `acceptance body repair did not take: ${repair.reason}`;
                 }
-                if (!waitForGate) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: trailerReason });
+                if (!waitForGate) recordHold(trailerReason);
               } else {
                 if (await ports.readHead(pr) !== pr.headSha) throw new Error("head moved before identity commit");
                 const started = history.findLast(r => r.step === "pr.identity_trailer.started" && sameHead(r));
