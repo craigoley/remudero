@@ -6,6 +6,7 @@
  * Preparing one fetches main only, checks out its newest sha, and makes the slot's `node_modules`
  * match its lockfile BEFORE any swap:
  *   - the slot already matches its lockfile hash: reused as is;
+ *   - W1-T19328: only scripts changed that an install never runs: reused as is, and marked with the new hash;
  *   - the active slot has the same hash: hard-linked from it in seconds (a real tree, never a symlink,
  *     which `ensureInstallFresh` refuses);
  *   - otherwise: `npm ci` in the inactive slot, while the active generation serves.
@@ -24,7 +25,7 @@ import { join, resolve } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { reclaimStaleGitLocks, type StaleLockReclaimOptions } from "./git-lock-reclaim.js";
-import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { hashInstallEffect, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import type { PreparedSlot, ServeSupervisorOptions } from "./serve-supervisor.js";
 
 export const SLOT_NAMES = ["a", "b"] as const;
@@ -55,11 +56,28 @@ function readMarker(dir: string): string | undefined {
   }
 }
 
+function replaceFile(path: string, text: string): void {
+  const staged = `${path}.${process.pid}.tmp`;
+  writeFileSync(staged, text);
+  renameSync(staged, path);
+}
+
+/** W1-T19328: beside the marker, `<marker hash> <hashInstallEffect at that moment>`: what the marked install depended on. */
+const effectPath = (dir: string): string => `${installHashMarkerPath(dir)}-effect`;
+
+/** Marks `dir`'s node_modules as the install of its present package files. */
 function writeMarker(dir: string, hash: string): void {
-  const marker = installHashMarkerPath(dir);
-  const staged = `${marker}.${process.pid}.tmp`;
-  writeFileSync(staged, hash);
-  renameSync(staged, marker);
+  replaceFile(installHashMarkerPath(dir), hash);
+  replaceFile(effectPath(dir), `${hash} ${hashInstallEffect(dir)}`);
+}
+
+/**
+ * Whether `dir`'s marked install is also the one its package files ask for now. An install that another program marked since
+ * has another marker, and proves nothing.
+ */
+function sameInstall(dir: string): boolean {
+  const marker = readMarker(dir);
+  return marker !== undefined && existsSync(effectPath(dir)) && readFileSync(effectPath(dir), "utf8") === `${marker} ${hashInstallEffect(dir)}`;
 }
 
 /** Recreate `from` at `to` with every file hard-linked and every symlink copied as a link. */
@@ -77,7 +95,14 @@ export function linkTree(from: string, to: string): void {
 /** Make `dir`'s node_modules match its own lockfile; returns how. */
 export async function prepareSlotDeps(dir: string, activeDir: string, run: RunCommand = runCommand, link: (from: string, to: string) => void = linkTree): Promise<"reused" | "linked" | "installed"> {
   const want = hashInstallInputs(dir);
-  if (readMarker(dir) === want) return "reused";
+  if (readMarker(dir) === want) {
+    if (!sameInstall(dir)) writeMarker(dir, want);
+    return "reused";
+  }
+  if (sameInstall(dir)) {
+    writeMarker(dir, want);
+    return "reused";
+  }
   const modules = join(dir, "node_modules");
   await run("rm", ["-rf", modules], dir);
   if (resolve(activeDir) !== resolve(dir) && hashInstallInputs(activeDir) === want && readMarker(activeDir) === want) {
