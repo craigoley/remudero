@@ -1469,7 +1469,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { closingStepOnce, decideMeasurementCadence, measurementCadenceCheck, measurementReportOnce, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
@@ -22123,12 +22123,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         now: deps.now?.(),
       });
     });
-  const run =
-    deps.run ??
-    (async () => {
-      const config = configFor();
+  const measureAndReport = async (config: Config, cadenceClock: Clock) => {
       const root = config.root;
-      const cadenceClock = clockFromDateFn(deps.now);
       // RECORD THE FIRE FIRST, deliberately — the SAME crash-safety discipline
       // `buildAutoTriageDaemonHooks`'s `runAutoTriage` uses: if the report run throws or the
       // process dies mid-run, the marker has already advanced and the interval/cap bounds still
@@ -22270,18 +22266,27 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       await planReconcile?.settled();
       noteMeasurementCadencePhase("risk_replay");
       await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
+      return { ...report, successorWatch: successorWatchReading };
+  };
+  const run =
+    deps.run ??
+    (async () => {
+      const config = configFor();
+      const cadenceClock = clockFromDateFn(deps.now);
+      // W1-T19261: a second attempt keeps the first one's report and starts at the closing step that was cut off.
+      const result = await measurementReportOnce(() => measureAndReport(config, cadenceClock));
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
-      noteMeasurementCadencePhase("reviewer_calibration");
-      await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
+      await closingStepOnce("reviewer_calibration", () =>
+        scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock)));
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
-      noteMeasurementCadencePhase("shadow_pairs");
-      await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
+      await closingStepOnce("shadow_pairs", () =>
+        (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock));
       // W1-T19189: last, because a pass of the risk judge's exam can take 20 minutes. It changes no live judge.
-      noteMeasurementCadencePhase("risk_judge_exam");
-      await examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
-        spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) });
-      return { ...report, successorWatch: successorWatchReading };
+      await closingStepOnce("risk_judge_exam", () =>
+        examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
+          spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) }));
+      return result;
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
 }
