@@ -39,7 +39,7 @@ const MOVED_SOURCE = fileURLToPath(new URL("../src/lib/tick-read-worker.ts", imp
 const DAEMON_MODULE = fileURLToPath(new URL("../src/cli/commands/daemon.ts", import.meta.url));
 
 /** A raw git spawn, or a `-C` argv element, wherever it sits. */
-const RAW_GIT = /"-C",|\b(?:execFileSync|execFile|execFilePromise|spawnSync|spawn|exec|baseReproductionExecFile)\(\s*"git"/g;
+const RAW_GIT = /"-C",|\b(?:execFileSync|execFile|execFilePromise|execFileRouted|spawnSync|spawn|exec|baseReproductionExecFile)\(\s*"git"/g;
 const LEAF_CALL = /\bhostWorktreeGit(?:Async|Result)?\b/;
 const DECL = /^(?:export )?(?:declare )?(?:async )?(?:function\*? |const |let |class |interface |type |enum )([A-Za-z_$][\w$]*)/;
 
