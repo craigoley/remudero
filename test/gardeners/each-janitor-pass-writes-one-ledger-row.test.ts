@@ -43,6 +43,30 @@ function fixture(t: TestContext) {
 const phases = (payload: Record<string, string>) => Object.entries(payload)
   .filter(([key]) => key.startsWith("janitor_phase_")).map(([, value]) => value);
 
+test("W1-T18585 criterion 3: the janitor_pass row carries fleet_mode and fleet_devices only when the beat published them", async (t) => {
+  const f = fixture(t);
+  const pass = [
+    "rmd-host-cleanup: / 77% -> 71% (38 MB reclaimed this pass)",
+    "rmd-host-cleanup: reclaim-total claude-fleet-archive /store/projects: reclaimed 0 MB (123 bytes) in 2 entries",
+    "rmd-host-cleanup: decision-report /var/log/receipt",
+  ];
+  const annotated = f.beat({ RMD_JANITOR_LOGS: f.log("annotated.log", [
+    "rmd-host-cleanup: retention idle 6 h, scratch 6 h, tsx 6 h (tiered)",
+    "rmd-host-cleanup: fleet-transcripts mode=archive transcript_days=7 store_dev=8:1 archive_dev=8:2 state_dev=8:3 scratch_dev=unknown",
+    ...pass,
+  ]) });
+  const legacy = f.beat({ RMD_JANITOR_LOGS: f.log("legacy.log", pass) });
+  await f.run({ host: "annotated", fields: annotated }, { host: "legacy", fields: legacy });
+  const original = {
+    janitor_ts: firstTs, freed_bytes: 123, entries_removed: 2,
+    phases: [{ phase: "claude-fleet-archive", root: "/store/projects", entries_removed: 2, freed_bytes: 123 }],
+  };
+  assert.deepEqual(f.rows, [
+    { host: "annotated", ...original, fleet_mode: "archive", fleet_devices: { store: "8:1", archive: "8:2", state: "8:3", scratch: "unknown" } },
+    { host: "legacy", ...original },
+  ]);
+});
+
 test("W1-T12261 criterion 1: publish the latest Azure pass by phase and root, largest eight first", (t) => {
   const f = fixture(t);
   const path = f.log("host-cleanup.log", [
