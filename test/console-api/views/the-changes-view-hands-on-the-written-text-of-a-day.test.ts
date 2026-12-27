@@ -7,17 +7,18 @@ import { createBoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
 import { changesDayKey, createChangesView, summaryDayPath, summaryDirectory, writtenDay, type ChangesDay, type ChangesOverview } from "#src/lib/changes-view.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
-import { summaryInput } from "#src/lib/changes-summary.js";
+import { summaryInput, writeDaySummary, type SummarySettings } from "#src/lib/changes-summary.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
 const NOW = Date.parse("2026-12-26T17:40:00.000Z");
 const THEME = { title: "Speed", what: "It opens faster.", prs: [1, 2], impact: "noticeable" };
 const TEXT = { headline: "It opens faster now", themes: [THEME], check: [{ do: "Open it", why: "It should be quick", prs: [2] }], dropped: { statements: 0, unknownPrs: [] } };
+const SETTINGS: SummarySettings = { state: "trial", model: "small-model", provider: "claude", effort: "medium", dailyCostLimitUsd: 0.5, repositories: 10, costShareUsd: {}, inputKb: { default: 40 } };
 
-function pr(number: number, day: number): BoardPrRest {
+function pr(number: number, day: number, over: Partial<BoardPrRest> = {}): BoardPrRest {
   const at = `2026-12-${day}T12:00:00.000Z`;
   return { number, url: `https://github.com/o/r/pull/${number}`, state: "MERGED", headRefName: "b", headRefOid: "a".repeat(40), body: "", title: `feat: change ${number}`,
-    autoMergeRequest: null, updatedAt: at, mergedAt: at, authorLogin: "someone" };
+    autoMergeRequest: null, updatedAt: at, mergedAt: at, authorLogin: "someone", ...over };
 }
 
 function setup(t: TestContext, rows: BoardPrRest[]) {
@@ -35,7 +36,7 @@ function setup(t: TestContext, rows: BoardPrRest[]) {
     assert.ok(core.state === "ok");
     return { written: core.written, day: (day: number) => bodies.find(({ key }) => key === changesDayKey("core", `2026-12-${day}`))?.data as ChangesDay };
   };
-  return { stateDir, store, view, read };
+  return { root, stateDir, store, view, read };
 }
 
 test("W1-T19254 criterion 1: a finished day's stored text is served with its citations and how many changes it names", (t) => {
@@ -48,7 +49,7 @@ test("W1-T19254 criterion 1: a finished day's stored text is served with its cit
   assert.equal("written" in day(26), false, "today has no text until it ends");
 });
 
-test("W1-T19254 criterion 2: a day without a text says whether it waits, has nothing to write about, failed or cannot be read", (t) => {
+test("W1-T19254 criterion 2: a day without a text says whether it waits, has nothing to write about, failed or cannot be read", async (t) => {
   const { stateDir, store, read } = setup(t, [pr(5, 25), pr(4, 24), pr(3, 23), pr(2, 22), pr(1, 21)]);
   store(24, { state: "not_ready" });
   store(23, { state: "no_changes" });
@@ -73,6 +74,14 @@ test("W1-T19254 criterion 2: a day without a text says whether it waits, has not
   rmSync(summaryDayPath(stateDir, "2026-12-25"));
   mkdirSync(summaryDayPath(stateDir, "2026-12-25"));
   assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text cannot be read (EISDIR)"));
+  // The same words from the writer itself: a day of dependency updates, of upkeep or of plan records asks no model.
+  const real = setup(t, [pr(9, 25, { title: "chore(deps): bump a package", authorLogin: "dependabot[bot]" }), pr(8, 24, { title: "ci: quicker" }), pr(7, 23, { title: "chore(plan): file a task" }), pr(6, 22)]);
+  const asked: string[] = [];
+  const job = { root: real.root, repository: "o/r", readSettings: () => SETTINGS };
+  while (await writeDaySummary(job, async ({ day }) => { asked.push(day); throw new Error("no answer"); }, fixedClock(NOW)) === "wrote");
+  assert.deepEqual([...new Set(asked)], ["2026-12-22"]);
+  assert.deepEqual(real.read().written, [["25", "nothing"], ["24", "nothing"], ["23", "nothing"], ["22", "failed"]].map(([day, state]) => ({ day: `2026-12-${day}`, state })));
+  assert.deepEqual(real.read().day(25).written, { state: "nothing" });
 });
 
 test("W1-T19254 criterion 3: a new text moves the view without reading the saved pull requests again", (t) => {

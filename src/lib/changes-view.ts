@@ -80,7 +80,7 @@ export type RepositoryChanges = { instance: string; repository: string } & (
 export interface SummaryTheme { title: string; what: string; prs: number[]; impact: "noticeable" | "internal" }
 export interface SummaryCheck { do: string; why: string; prs: number[] }
 
-/** What is stored for one finished day. `waiting`: nothing yet. `nothing`: only upkeep and plan records merged. `failed`: the calls
+/** What is stored for one finished day. `waiting`: nothing yet. `nothing`: only upkeep, dependency updates or plan records merged. `failed`: the calls
  *  gave no usable text, or cost too much. `unreadable`: a file is there and does not hold a whole text, for the reason named. */
 export type WrittenDay =
   | { state: "waiting" | "nothing" | "failed" }
