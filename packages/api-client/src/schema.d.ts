@@ -4209,6 +4209,64 @@ export interface components {
       repairedPrs: number | null;
       repairRounds: number | null;
     };
+    /** PRs created within the window, including open PRs. Counts require publication-head evidence. */
+    RepositoryFlowFirstPass: {
+      reason: "missing_initial_head_evidence";
+      cohort: number;
+      open: number;
+      coverage: "complete" | "observed" | "unknown";
+      eligible: number;
+      passing: number;
+      unknown: number;
+    };
+    /** Milliseconds from an observed required failure to verified green. Unresolved observations are censored. */
+    RepositoryFlowRepairLatency: {
+      reason: "missing_source" | "invalid_source" | "over_budget" | "write_failed" | null | null;
+      observedAt: string | null;
+      samples: number;
+      censored: number;
+      openCensored: number;
+      p50Ms: number | null;
+      p90Ms: number | null;
+      withExactRound: number;
+    };
+    /** One complete observed open inventory. Reasons can overlap. A null reason count means coverage was unavailable. */
+    RepositoryFlowBacklogSample: {
+      observedAt: string;
+      coveredFrom: string;
+      open: number;
+      oldestMs: number | null;
+      missingCreatedAt: number;
+      awaitingReview: number | null;
+      requiredRed: number | null;
+      conflict: number | null;
+      blocked: number | null;
+    };
+    /** Retained daily open inventories. A null sample is a gap. */
+    RepositoryFlowBacklog: {
+      reason: "missing_source" | "invalid_source" | "over_budget" | "write_failed" | null | null;
+      days: ({
+        date: string;
+        sample: (RepositoryFlowBacklogSample) | (null);
+      })[];
+    };
+    /** Observed build-producer coverage by delivered PR merge window. Money figures are separate known-priced subtotals. */
+    RepositoryFlowEfficiency: {
+      reason: "missing_source" | "partial_source" | "over_budget" | null | null;
+      receiptsFrom: string;
+      deliveredPrs: number | null;
+      linkedPrs: number | null;
+      unlinkedPrs: number | null;
+      linkedReceipts: number | null;
+      unlinkedReceipts: number | null;
+      pricedReceipts: number | null;
+      unpricedReceipts: number | null;
+      providerCashUsd: number | null;
+      modeledUsd: number | null;
+      inputTokens: number | null;
+      outputTokens: number | null;
+      tokenReceipts: number | null;
+    };
     /** Optional cached repository-flow-v1. PR events use GitHub clocks and native structured delivery credit, never worker verdicts. Repair counts are observed retained receipts, not verified historical absence or proof of recovery. Null is unknown, not zero. Source observation clocks are independent of materialization; absent on older producers. */
     RepositoryFlow: {
       version: "repository-flow-v1";
@@ -4252,6 +4310,10 @@ export interface components {
           repairs: "observed" | "unknown";
           partialCounts: "observed lower bounds; not complete historical totals";
         };
+        firstPass?: RepositoryFlowFirstPass;
+        repairLatency?: RepositoryFlowRepairLatency;
+        backlog?: RepositoryFlowBacklog;
+        efficiency?: RepositoryFlowEfficiency;
         buckets: (RepositoryFlowBucket)[];
         summary: {
           opened: number | null;

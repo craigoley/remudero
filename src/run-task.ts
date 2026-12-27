@@ -735,6 +735,7 @@ import {
   type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret, operatorNotifyLogins, issueUrlRepository, escalationIssueRepositories,} from "./lib/escalate.js";
 import {
   boardPrsRestArgs,
+  checkRunListingAsync,
   checkRunsRestArgs,
   combinedStatusRestArgs,
   createGhCallPacer,
@@ -1389,7 +1390,7 @@ import { DRAIN_READ_STOP_AFTER_MS, ledgerStepPattern, readProgressWatchdogDrain,
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader, unreportedAttemptCounts } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -3307,7 +3308,7 @@ import {
   assertClaimRefPushAllowed,
   isTestRunner,
 } from "./lib/live-write-guard.js";
-import { checkSharedPause, disposeSharedPauseRefresh, prepareSharedPause, requestKick, consumeStop, isQuietHours, pauseHoldSummary, readSharedPause, requestFleetPause, requestPause, requestStop, restartInPlaceVerb, resumeFleet, resumeFleetWide, sharedPauseRef, stopDetail, type SharedPauseGitDeps } from "./lib/fleet-control.js";
+import { checkSharedPause, disposeSharedPauseRefresh, fleetAdmissionHold, prepareSharedPause, requestKick, consumeStop, isQuietHours, pauseHoldSummary, readSharedPause, requestFleetPause, requestPause, requestStop, restartInPlaceVerb, resumeFleet, resumeFleetWide, sharedPauseRef, stopDetail, type SharedPauseGitDeps } from "./lib/fleet-control.js";
 import { resolvePauseTarget, type PauseTarget } from "./lib/pause-target.js";
 import { parseInstanceRegistry } from "./lib/instance-registry.js";
 import { openPlannerGitCredential, plannerHostGitCredential, plannerPrWriteToken } from "./lib/secret-boundary.js";
@@ -9907,7 +9908,13 @@ export function benchmarkRunLedgerLogger(write: (step: string, fields: Record<st
   const ownRows = workerAssignmentTracker(); // W1-T12154: a verdict with no worker assigned says so, and where
   let work = initialWork;
   return (step: string, rawExtra: Record<string, unknown> = {}): void => {
-    const extra = step === "verdict" ? { ...rawExtra, ...ownRows.verdictFields(rawExtra) } : rawExtra;
+    let extra = rawExtra;
+    if (step === "verdict") {
+      extra = { ...rawExtra, ...ownRows.verdictFields(rawExtra) };
+    } else if (step === "worker.attempt" && rawExtra.served_model_reason === "worker-result-not-reported") {
+      const reason = rawExtra.served_model_reason;
+      extra = { ...rawExtra, ...unreportedAttemptCounts(reason), model_steps: null, model_steps_unreported_reason: reason };
+    }
     work = observeBenchmarkWork(work, step, extra);
     let fields: Record<string, unknown>;
     let durableAssignmentId: string | undefined;
@@ -14624,7 +14631,7 @@ export async function loadCiFailureWindowAsync(
           const commit: CorpusPr["commits"][number] = { sha };
           try {
             const responses = [
-              await reader.read(checkRunsRestArgs(self.owner, self.repo, sha)),
+              await checkRunListingAsync(self.owner, self.repo, sha, reader.read),
               await reader.read(combinedStatusRestArgs(self.owner, self.repo, sha)),
             ];
             let response = 0;
@@ -14867,7 +14874,10 @@ export function censusMembershipCommand(
   }
 
   const report = censusSuiteMembershipFor(changed, root, deps.spawn ?? defaultPreflightSpawn, deps.readFile);
-  const joinedReaders = (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
+  // The report above includes repository-wide candidates even on a clean diff. Readers only join changed paths.
+  const joinedReaders = changed.length === 0
+    ? []
+    : (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
   const censusReaders = joinedReaders.filter((r) => r.censusShaped).map((r) => r.testFile);
   const textReaders = joinedReaders.filter((r) => !r.censusShaped).map((r) => r.testFile);
   const full = rest.includes("--full");
@@ -21361,6 +21371,23 @@ export function buildSuccessorAlertHandler(opts: {
   };
 }
 
+export function buildRoutingTableCopyAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]):
+  NonNullable<import("./lib/routing-table-copies.js").RoutingTableCopiesOptions["alert"]> {
+  return (alert) => {
+    const { owner, repo } = (opts.resolveOwnerRepo ?? resolveOwnerRepo)();
+    const detail = alert.differences.map((difference) =>
+      `${difference.capability}: ${alert.repository} leads with ${difference.repositoryModel ?? "no model"}; core leads with ${difference.coreModel}.`).join("\n");
+    return (opts.successorEscalate ?? tryEscalate)({
+      class: "MANUAL", taskId: "MODEL-CATALOG",
+      summary: `${alert.repository}'s routing table hides core's leads (${alert.key})`,
+      detail,
+      options: [{ label: "Review repository routing", detail: "The repository may pin these models on purpose. Review the difference." }],
+      recommendation: "Review repository routing",
+      consequence: "The daily watch reports the difference and leaves both routing tables unchanged.",
+    }, { issues: (opts.issueGateway ?? ghIssueGateway)(owner, repo), ledgerPath: opts.ledgerPath, runId: opts.runId });
+  };
+}
+
 /** Tell a person that the model `task` waits for can be used now. The text names the task only: the model can be private. */
 export function buildWantedModelAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]): (task: string) => string | null {
   return (task) => {
@@ -21533,6 +21560,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         alertWanted: successorAlerts && buildWantedModelAlertHandler(successorAlerts) });
       const successorWatchReading = await successorWatch({
         config: configFor(),
+        routingTables: { checkoutRoot: repoRoot, stateDir: join(root, "state"),
+          alert: successorAlerts && buildRoutingTableCopyAlertHandler(successorAlerts) },
         routedModels: routedModelIdsFromCheckout(repoRoot),
         statePath: join(root, "state", "model-successor-watch.json"),
         now: () => cadenceClock.date(),
@@ -40293,6 +40322,7 @@ export function mainRepairLaneFor(
         throw error;
       }
     },
+    startHold: () => fleetAdmissionHold(config.root)?.detail,
     openRevertPr: (request) =>
       openRevert(owner, repo, config, request, ledgerPath, runId, undefined, testFilesBySha.get(request.offendingSha) ?? []),
     recordRatchet: (request) => openMainRatchetRecordPr(owner, repo, config, request, ledgerPath, runId),
@@ -42261,9 +42291,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "field-trials",
-    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
+    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
-    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
+    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it derives the day's aggregates and, only with --daily-field-note (W1-T19424: the owner dropped the daily note on 2026-12-27), exports the field-note candidate and runs the site's own --daily-stage importer, in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
   {
     name: "ci-failures",

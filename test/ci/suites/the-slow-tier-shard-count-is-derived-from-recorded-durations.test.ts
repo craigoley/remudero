@@ -27,20 +27,30 @@ function uniform(n: number, minutes: number): Manifest {
 
 test("W1-T11206: the slow-tier shard count is never below 2, and rises when recorded durations grow", () => {
   assert.equal(count({ thresholdMs: 5000, files: { "test/a.test.ts": 6000, "test/b.test.ts": 6000 } }), 2);
-  // 12 files on 3 workers against a 21-minute budget (0.6 x 35): 10-minute files fit two shards
-  // (6 files, two rounds, 20 min); 12-minute files need four (3 files, one round, 12 min).
-  assert.equal(count(uniform(12, 10)), 2);
+  // 12 files on 3 workers against a 14-minute budget (0.4 x 35): 7-minute files fit two shards
+  // (6 files, two rounds, 14 min); 12-minute files need four (3 files, one round, 12 min).
+  assert.equal(count(uniform(12, 7)), 2);
   const grown = plan(uniform(12, 12));
   assert.equal(grown.count, 4);
   assert.equal(grown.makespanMs, 12 * MIN);
   assert.ok(grown.makespanMs <= grown.budgetMs && grown.fits);
-  assert.ok(plan(uniform(12, 12), { ceilingMs: 35 * MIN }).count > count(uniform(12, 10)));
+  assert.ok(plan(uniform(12, 12), { ceilingMs: 35 * MIN }).count > count(uniform(12, 7)));
 });
 
 test("W1-T11206: a slow file longer than the budget by itself is reported as not fitting, never looped on", () => {
   const result = plan({ thresholdMs: 5000, files: { "test/huge.test.ts": 30 * MIN, "test/small.test.ts": 6000 } });
   assert.equal(result.fits, false);
   assert.equal(result.count, 2);
+});
+
+test("on the shipped manifest no slow shard is planned longer than two fifths of its job's ceiling", () => {
+  const manifest = tier.loadManifest(join(REPO_ROOT, "scripts/test-tier-manifest.json")) as Manifest;
+  const { slow } = tier.tierFiles(tier.listTestFiles(REPO_ROOT), manifest) as { slow: string[] };
+  const derived = plan(manifest, { testFiles: slow });
+  const shards = tier.balanceSlowFilesByDuration(slow, manifest, derived.count) as string[][];
+  const walls = shards.map((files) => tier.predictMakespanMs(files, manifest, tier.SLOW_TIER_WORKERS) as number);
+  assert.ok(Math.max(...walls) <= 14 * MIN, `slowest shard ${(Math.max(...walls) / MIN).toFixed(1)} min of ${derived.count}`);
+  assert.deepEqual(shards.flat().sort(), [...slow].sort(), "every slow file still runs, once");
 });
 
 test("W1-T11206: on the shipped manifest at test-slow-shard's own 35-minute ceiling the count is the smallest that fits, and more than 2", () => {

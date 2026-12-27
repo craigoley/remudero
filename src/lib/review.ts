@@ -1450,14 +1450,19 @@ export function grepProofTargetKindAt(cwd: string, path: string): GrepProofTarge
   }
 }
 
-/** Why a `grep:` body failed to parse, for `rmd check-proof` (R-12); `undefined` when it parses or isn't grep. */
+/** Why a `grep:` or `grep-absent:` body failed to parse, for `rmd check-proof` and review. */
 export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProofTargetReader): string | undefined {
   const source = proof.trim();
-  const m = (matchesDialectPrefix(source) ? source : stripCodeSpan(source)).match(/^grep(?:-absent)?:\s*([\s\S]*)$/i);
+  const m = (matchesDialectPrefix(source) ? source : stripCodeSpan(source)).match(/^grep(-absent)?:\s*([\s\S]*)$/i);
   if (!m) return undefined;
-  const trimmed = m[1].trim();
+  const [, absent, body] = m;
+  const trimmed = body.trim();
   if (!trimmed) return "empty `grep:` body — nothing to search for";
   const minimum = GREP_MIN_MATCHES_RE.exec(trimmed);
+  if (absent && minimum) {
+    return "a `grep-absent:` proof passes only on zero matches. A `>= N` minimum is a presence claim. " +
+      "Drop the clause or write `grep:`";
+  }
   if (minimum && Number(minimum[1]) === 0) return "the minimum match count must be a positive integer";
   const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
   if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";

@@ -10,7 +10,13 @@
 import { beforeEach } from "node:test";
 import { isMainThread } from "node:worker_threads";
 
-export const SHARED_STATE_RESETS = [["src/lib/review-precedence.ts", "resetPrecedenceReadings"]];
+export const SHARED_STATE_RESETS = [
+  ["src/lib/review-precedence.ts", "resetPrecedenceReadings"],
+  // 2026-12-27: a server that a test had closed still held "backstop-only", so the next file's ledger never rotated.
+  ["src/lib/ledger.ts", "resetLedgerRotationRole"],
+  // 2026-12-27: an action that one file finished gave the next file's daemon a measured length to hand over by.
+  ["src/lib/sweep.ts", "resetLightPassActionLengths"],
+];
 
 // Main thread only: `--import` also loads in every worker thread a test starts, and a worker has its own state.
 if (isMainThread) {

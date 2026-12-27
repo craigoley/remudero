@@ -2,10 +2,35 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { PlanError, readWholeFile } from "./plan.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { isDemonstrationProof, isDialectPrefixed, parseWhitelistedProof } from "./review.js";
 
 export const PROPOSAL_STATUSES = ["open", "adopted", "refuted", "superseded"] as const;
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+const MASTER_PLAN_FILE = resolveRepoLayout("", () => undefined).masterPlan;
+
+/** Proposal entries changed by a unified diff, excluding unchanged context and prose references. */
+export function touchedProposalIds(diffText: string): Set<string> {
+  const touched = new Set<string>();
+  let masterPlan = false;
+  for (const line of diffText.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) masterPlan = false;
+    const entry = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+    const header = /^(?:--- a\/|\+\+\+ b\/)(.+)$/.exec(line);
+    const paths = entry ? entry.slice(1) : header ? [header[1]] : [];
+    for (const path of paths) {
+      const record = /^plan\/proposals\.d\/(P[1-9][0-9]*)-[^/]+\.yaml$/.exec(path);
+      if (record) touched.add(record[1]);
+    }
+    if (line.startsWith("+++ ")) {
+      masterPlan = line === `+++ b/${MASTER_PLAN_FILE}`;
+    } else if (masterPlan) {
+      const bullet = /^\+- \*\*(P[1-9][0-9]*)\*\*/.exec(line);
+      if (bullet) touched.add(bullet[1]);
+    }
+  }
+  return touched;
+}
 
 export interface ProposalRecord {
   id: string;
@@ -14,6 +39,32 @@ export interface ProposalRecord {
   falsifier: string;
   rank?: number;
   source?: string;
+}
+
+/** Compare canonical bullets with records only for proposals touched by the current change. */
+export function proposalParityViolations(
+  masterPlan: string,
+  records: readonly ProposalRecord[],
+  recordFileNames: readonly string[],
+  touched: ReadonlySet<string>,
+): string[] {
+  const violations: string[] = [];
+  const byId = new Map(records.map((record) => [record.id, record]));
+  const files = new Set(recordFileNames);
+  for (const line of masterPlan.split(/\r?\n/)) {
+    const bullet = /^- \*\*(P[1-9][0-9]*)\*\*\s+`([^`]+)`/.exec(line);
+    if (!bullet || !touched.has(bullet[1]) || !PROPOSAL_STATUSES.includes(bullet[2] as ProposalStatus)) continue;
+    const [, id, status] = bullet;
+    const record = byId.get(id);
+    if (record && status !== record.status) {
+      violations.push(`${id}: ${MASTER_PLAN_FILE} status '${status}' differs from record status '${record.status}'`);
+    }
+    const citation = /(?:->|→)\s+`?plan\/proposals\.d\/([^/\s`]+\.yaml)(?=`|\s|$)/.exec(line);
+    if (citation && !files.has(citation[1])) {
+      violations.push(`${id}: ${MASTER_PLAN_FILE} cites missing record file plan/proposals.d/${citation[1]}`);
+    }
+  }
+  return violations;
 }
 
 export class ProposalRecordError extends PlanError {

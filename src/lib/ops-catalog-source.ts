@@ -188,6 +188,12 @@ export interface OpsCatalogShadowInput {
   /** W1-T14564: with `lastGood`, the refusal exactly as it would have been answered, so its row reads as before. */
   readonly refused?: OpsCatalogShadowInput;
 }
+
+export interface OpsCatalogShadowSource {
+  /** A full read calls the observer before each closing ref GET. On success, the last GET confirmed the snapshot. */
+  refresh(onFinalRefStart?: () => void): Promise<OpsCatalogShadowInput>;
+}
+
 /** W1-T14564: the refusal a kept snapshot answered for, and how old that snapshot is. Closed labels and numbers only. */
 export interface OpsCatalogLastGoodServed {
   refusal: OpsCatalogOutcome;
@@ -734,7 +740,7 @@ const CONTENT_REFUSALS: ReadonlySet<OpsCatalogOutcome> = new Set(["malformed", "
 async function read(
   target: OpsCatalogTarget, api: OpsCatalogApi, counts: OpsCatalogCounts, store: PlanRevisionStore,
   atStage: (stage: OpsCatalogRefusalStage) => void, treeCache?: ShadowTreeCache, stateDir?: string, io: OpsCatalogBoundsIo = {},
-  blobsOnly = false,
+  blobsOnly = false, onFinalRefStart?: () => void,
 ): Promise<OpsCatalogSnapshot> {
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
@@ -768,6 +774,7 @@ async function read(
       found = await readPass(api, repo, commit, pass, atStage);
       // The ref must still name the commit every read above was bound to.
       atStage("final_ref");
+      onFinalRefStart?.();
       named = await readBranchSha(api, repo, branch);
     } catch (error) {
       // A later pass exists only because the ref moved. A transport failure, or a commit it could not read, says
@@ -923,8 +930,7 @@ export async function readOpsCatalogSnapshotAsync(
   const shared = reads.get(key);
   if (shared !== undefined) return shared;
   const close = (): void => { if (reads.get(key) === own) reads.delete(key); };
-  const own: Promise<OpsCatalogSnapshot> = readSnapshot(target, api, snapshotStore, undefined, stateDir, undefined, false,
-    (stage) => { if (stage === "final_ref") close(); }).finally(close);
+  const own: Promise<OpsCatalogSnapshot> = readSnapshot(target, api, snapshotStore, undefined, stateDir, undefined, false, close).finally(close);
   reads.set(key, own);
   return own;
 }
@@ -950,12 +956,13 @@ function blobStateDir(api: OpsCatalogApi, opts: OpsCatalogReadOptions): string |
 
 async function readSnapshot(
   target: OpsCatalogTarget, api: OpsCatalogApi, store: PlanRevisionStore, treeCache?: ShadowTreeCache, stateDir?: string,
-  io?: OpsCatalogBoundsIo, blobsOnly = false, onStage: (stage: OpsCatalogRefusalStage) => void = () => {},
+  io?: OpsCatalogBoundsIo, blobsOnly = false, onFinalRefStart?: () => void,
 ): Promise<OpsCatalogSnapshot> {
   const counts: OpsCatalogCounts = { treeEntries: 0, shards: 0, bytes: 0, passes: 0, fetchedObjects: [], cachedObjects: 0 };
   let refusalStage: OpsCatalogRefusalStage = "repository_identity";
   try {
-    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; onStage(stage); }, treeCache, stateDir, io, blobsOnly);
+    const snapshot = await read(target, api, counts, store, stage => { refusalStage = stage; }, treeCache, stateDir, io,
+      blobsOnly, onFinalRefStart);
     // W1-T14564: an accepted binding is what a later refused read falls back to. Writing it never throws.
     if (stateDir !== undefined && !blobsOnly && snapshot.outcome === "ok" && snapshot.binding) {
       writeLastGoodBinding(stateDir, target.repository, snapshot.binding, (io?.clock ?? systemClock).now());
@@ -982,7 +989,7 @@ export function createOpsCatalogShadowSource(
   target: OpsCatalogTarget,
   api: OpsCatalogApi = sharedDefaultOpsCatalogApi(),
   opts: OpsCatalogReadOptions = {},
-): { refresh(): Promise<OpsCatalogShadowInput> } {
+): OpsCatalogShadowSource {
   let everOk = false;
   const clock = opts.bounds?.clock ?? systemClock;
   /** W1-T14564: the newest snapshot this source accepted or confirmed, and when; a failed refresh answers it. */
@@ -1026,14 +1033,15 @@ export function createOpsCatalogShadowSource(
     }
   };
   return {
-    async refresh() {
+    async refresh(onFinalRefStart) {
       const check = kept ? await revalidate(kept) : "moved";
       if (check === "same" && kept) return accepted(kept, "revalidate");
       kept = undefined;
       if (check === "failed") {
         return lastGoodOr(withDiagnostics({ outcome: "stale", refusalStage: "branch_ref" }, "revalidate", revalidateClass), "revalidate");
       }
-      const snap = await readSnapshot(target, api, store, treeCache, blobStateDir(api, opts), opts.bounds, opts.blobsOnly === true);
+      const snap = await readSnapshot(target, api, store, treeCache, blobStateDir(api, opts), opts.bounds,
+        opts.blobsOnly === true, onFinalRefStart);
       if (snap.outcome === "ok" && snap.binding) {
         everOk = true;
         kept = { plan: snap.plan, binding: snap.binding, identityDigest: snap.identityDigest, counts: { shards: snap.counts.shards, bytes: snap.counts.bytes } };
