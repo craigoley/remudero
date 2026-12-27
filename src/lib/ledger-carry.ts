@@ -116,6 +116,13 @@ export function isOutsideRunStop(row: Readonly<Record<string, unknown>>): boolea
 /** W1-T19073 — one row per stop on a merged pull request that was checked against main. Its `label` settles the stop. */
 export const RISK_STOP_CHECKED_STEP = "risk_judge.stop_checked";
 
+/** W1-T19179 — a task whose stopped build two judges found at fault: its pull request closed for a rebuild, or, after the last
+ *  rebuild, its record to be withdrawn. The machine-filing judge withdraws it; the daily summary names both. */
+export const RISK_STOP_REBUILT_STEP = "risk_stop.rebuilt";
+export const RISK_STOP_DROP_STEP = "risk_stop.drop_asked";
+/** W1-T19179 — a stop that has held its pull request for two hours: a fault of the flow, named in the daily summary. */
+export const RISK_STOP_OVERDUE_STEP = "risk_stop.overdue";
+
 /** What the risk judge objected to, for a row that stops a pull request; undefined for any other row. */
 export function riskStopFindings(row: Readonly<Record<string, unknown>>): string[] | undefined {
   if ((row.step !== "risk_judge.decision" && row.step !== RISK_RECORDED_STEP) || row.action !== "escalate" || row.availability === "unavailable") return undefined;

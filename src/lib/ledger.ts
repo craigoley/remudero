@@ -875,6 +875,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.usage_reset_unrecognised",
   // impl-EV: ops.ts's `priorReconciledAlertFeedbackIds` dedups closed alert-feedback entries.
   "ops.feedback_reconciled",
+  // W1-T16429: the same reader; without it an archived recapture reads as still retired.
+  "ops.feedback_recaptured",
   "ops.alert_escalation_retired",
   "ops.alert_poll",
   "ops.alert_inbox",
@@ -1045,6 +1047,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "risk_judge.recorded",
   "risk_judge.stop_outcome",
   "risk_judge.stop_checked", // W1-T19073: a labelled stop is not checked again
+  "risk_stop.drop_asked", // W1-T19179: the machine-filing judge withdraws the tasks these name
+  "risk_stop.overdue", // W1-T19179: named once per head
   // W1-T186: `priorActionsFromLedger` counts these to enforce ABSENT_REPUSH_CAP.
   "sweep.absent_repush",
   // `escalatePostReviewStall` (run-task.ts) episode key; archived, it pages every sweep tick.

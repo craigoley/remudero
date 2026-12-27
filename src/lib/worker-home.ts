@@ -26,6 +26,7 @@ import {
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, reclaimStaleLock } from "./fs-race-safe.js";
@@ -36,8 +37,8 @@ import { systemClock, type Clock } from "./clock.js";
 
 /**
  * Isolate worker shells with a scratch HOME, blank user rc files, and a generated login profile that
- * clears host-profile aliases and functions (W1-T18, W1-T11693). Bash startup order puts /etc/profile
- * before ~/.bash_profile, so a blank profile leaks host functions (GNU Bash: https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html).
+ * clears host-profile aliases and functions (W1-T18, W1-T11693) and puts `rmd` back on PATH.
+ * Bash startup order puts /etc/profile before ~/.bash_profile, so a blank profile leaks host functions (GNU Bash: https://www.gnu.org/software/bash/manual/html_node/Bash-Startup-Files.html).
  * gawk.sh is installed by GNU Gawk, documented at
  * https://www.gnu.org/software/gawk/manual/html_node/Shell-Startup-Files.html.
  *
@@ -67,6 +68,9 @@ export const WORKER_HOME_RC_FILES: readonly string[] = [
 /** Bash reads this user login profile after /etc/profile and before the worker command. */
 export const WORKER_HOME_LOGIN_PROFILE = ".bash_profile";
 
+/** The running harness's `bin/`, which holds `rmd`. Debian's /etc/profile overwrites the inherited PATH. */
+const HARNESS_BIN_DIR = fileURLToPath(new URL("../../bin", import.meta.url));
+
 /** Clear every alias and function inherited from the host's /etc/profile before worker code runs.
  * Keep this Bash 3.2-compatible: no arrays, namerefs, or non-POSIX shell extensions beyond Bash's
  * process substitution and function enumeration. The helper removes itself as part of the sweep. */
@@ -80,6 +84,7 @@ export const WORKER_HOME_LOGIN_PROFILE_SCRIPT = [
   "  done < <(compgen -A function)",
   "}",
   "_rmd_clear_host_profile_functions",
+  `export PATH='${HARNESS_BIN_DIR.replaceAll("'", "'\\''")}':"$PATH"`,
   "",
 ].join("\n");
 

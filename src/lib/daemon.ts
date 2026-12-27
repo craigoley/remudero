@@ -44,6 +44,7 @@ import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js"
 import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
 import { daemonChildNiceness } from "./daemon-child-priority.js";
+import { sampledSpawnCaller } from "./spawn-caller.js";
 import { bootSpawnHelper, SPAWN_HELPER_SWITCH, startSpawnHelper } from "./spawn-helper.js";
 
 
@@ -4823,7 +4824,7 @@ export async function daemonBoot(
     sweepMarkMs = atMs;
   };
   // W1-T9754/W1-T13437: the helper starts while this process is small, unless the switch is "off"; one row either way.
-  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) => startSpawnHelper({ ...options, niceness: daemonChildNiceness }));
+  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) => startSpawnHelper({ ...options, niceness: daemonChildNiceness, caller: sampledSpawnCaller() }));
   sweepDone("spawn_helper");
   // The boot-rate invariant: the shape-not-cause check. Logged either way, so the invariant's own
   // pass or fail is part of the boot record, not only its breaches (W1-T215).
