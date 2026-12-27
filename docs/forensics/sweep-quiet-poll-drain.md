@@ -2,7 +2,7 @@
 
 Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.
 
-At `f597358c169779210fcc07224ed7c6b15d346f51`, each loop samples the shim's child start/end events every 50 ms. Any change in event count or any unmatched start resets the quiet count. Teardown restores `PATH` after 20 quiet rounds for the restart and views-timing loops, after 40 for the other three, or after 600 total rounds. A pending read before spawn has no event. [Shim event recording](../../test/helpers/gh-shim.ts#L126)
+At `f597358c169779210fcc07224ed7c6b15d346f51`, each loop samples the shim's child start/end events every 50 ms. Any change in event count or any unmatched start resets the quiet count. Teardown restores `PATH` after 20 quiet rounds for the restart and views-timing loops, after 40 for the other three, or after 600 total rounds. In short, the restart and views-timing loops wait 20 quiet rounds, and the other three still wait 40. A pending read before spawn has no event. [Shim event recording](../../test/helpers/gh-shim.ts#L126)
 
 With exact 50 ms steps, an in-memory replay caught a start at 1,950 ms and an end at 2,050 ms, then exited at 4,050 ms. With the first start at 2,050 ms, it exited at 2,000 ms. With a call open from 100 ms through 31,000 ms, it exited at the 30,000 ms cap. The replay used simulated events only.
 
