@@ -70,7 +70,7 @@ test("a failed read and a name that can move are read again", async () => {
 });
 
 test("a comment opened on an edge line hides none of the imports below it in a test's import graph", async () => {
-  for (const [digit, opener] of [["e", '/** Reads the words "src/gone.ts" holds,'], ["f", 'import "./a.js"; /* the words "src/gone.ts" holds,']] as const) {
+  for (const [digit, opener] of [["e", '/** Reads the words "src/gone.ts" holds,'], ["f", `${importLine("a", "./a.js")} /* the words "src/gone.ts" holds,`]] as const) {
     const git = fakeGit();
     const commented = async (args: string[]): Promise<string> =>
       (await git.text(args)).replace(/^([^:\n]+:src\/a\.ts:)/m, `$1${opener}\n$1`);
