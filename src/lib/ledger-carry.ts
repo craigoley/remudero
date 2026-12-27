@@ -323,21 +323,11 @@ const prNumberOf = (url: string): number | undefined => {
   return Number.isSafeInteger(n) ? n : undefined;
 };
 
-function rowIsFor(row: LapRow, prUrl: string): boolean {
-  if (row.pr_url === prUrl) return true;
-  return row.pr_url === undefined && typeof row.pr_number === "number" && row.pr_number === prNumberOf(prUrl);
-}
-
-/** W1-T17010: the first later row that ends a merge-preflight refresh's lap (own-files-hold.ts), or undefined while unsettled. */
-function refreshLapSettledAt(rows: readonly LapRow[], from: number, prUrl: string, priorHeadSha: unknown): string | undefined {
-  for (let i = from + 1; i < rows.length; i++) {
-    const row = rows[i]!;
-    if (!rowIsFor(row, prUrl) || typeof row.ts !== "string") continue;
-    if (SETTLING_STEPS.has(String(row.step)) || isMergedLedgerRow(row)) return row.ts; // any merge the prune counts
-    if (row.step === "sweep.disposed" && row.head_sha !== priorHeadSha && typeof row.blocker === "string" &&
-      !PROGRESS_BLOCKERS.has(row.blocker)) return row.ts;
-  }
-  return undefined;
+/** Does this row end the lap of a refresh that left `priorHeadSha`? */
+function endsRefreshLap(row: LapRow, priorHeadSha: unknown): boolean {
+  if (SETTLING_STEPS.has(String(row.step)) || isMergedLedgerRow(row)) return true; // any merge the prune counts
+  return row.step === "sweep.disposed" && row.head_sha !== priorHeadSha && typeof row.blocker === "string" &&
+    !PROGRESS_BLOCKERS.has(row.blocker);
 }
 
 /**
@@ -360,16 +350,38 @@ export interface SettledRefreshLap {
 
 const lapKey = (lap: SettledRefreshLap): string => `${lap.pr_url}\u0000${lap.refreshed_at}`;
 
-/** Settled laps derived from the raw refresh rows the rows hold, any reason. */
+/**
+ * W1-T17010: settled laps derived from the raw refresh rows the rows hold, any reason. A lap ends at the first later
+ * row about its PR that ends it (own-files-hold.ts). One walk, because rotation runs this on the daemon's main loop: a
+ * scan from each refresh to its end read the rest of the file again for every refresh still waiting. A PR has at most
+ * one refresh waiting, since its next one ends the lap before it.
+ */
 function rawSettledLaps(rows: readonly LapRow[]): SettledRefreshLap[] {
-  const laps: SettledRefreshLap[] = [];
-  rows.forEach((row, i) => {
-    if (row.step !== OWN_FILE_REFRESH_STEP || typeof row.pr_url !== "string" || typeof row.ts !== "string") return;
-    const end = refreshLapSettledAt(rows, i, row.pr_url, row.prior_head_sha);
-    const ms = end === undefined ? NaN : Date.parse(end) - Date.parse(row.ts);
-    if (Number.isFinite(ms) && ms >= 0) laps.push({ pr_url: row.pr_url, refreshed_at: row.ts, lap_ms: ms });
+  const openedLaps: Array<{ url: string; at: string; priorHeadSha: unknown; end?: string }> = [];
+  const waiting = new Map<string, (typeof openedLaps)[number]>();
+  // A row that carries only a number is about every waiting PR with that number, whichever repository it is in.
+  const urlsByNumber = new Map<number, Set<string>>();
+  for (const row of rows) {
+    if (typeof row.ts !== "string") continue;
+    const urls = typeof row.pr_url === "string" ? [row.pr_url]
+      : row.pr_url === undefined && typeof row.pr_number === "number" ? urlsByNumber.get(row.pr_number) ?? [] : [];
+    for (const url of urls) {
+      const openLap = waiting.get(url);
+      if (openLap === undefined || !endsRefreshLap(row, openLap.priorHeadSha)) continue;
+      openLap.end = row.ts;
+      waiting.delete(url);
+    }
+    if (row.step !== OWN_FILE_REFRESH_STEP || typeof row.pr_url !== "string") continue;
+    const openLap = { url: row.pr_url, at: row.ts, priorHeadSha: row.prior_head_sha };
+    openedLaps.push(openLap);
+    waiting.set(openLap.url, openLap);
+    const number = prNumberOf(openLap.url);
+    if (number !== undefined) urlsByNumber.set(number, (urlsByNumber.get(number) ?? new Set()).add(openLap.url));
+  }
+  return openedLaps.flatMap(({ url, at, end }) => {
+    const ms = end === undefined ? NaN : Date.parse(end) - Date.parse(at);
+    return Number.isFinite(ms) && ms >= 0 ? [{ pr_url: url, refreshed_at: at, lap_ms: ms }] : [];
   });
-  return laps;
 }
 
 /** Every settled lap the rows hold: derived from raw refresh rows, or carried by a rotation's lap row. One per refresh. */

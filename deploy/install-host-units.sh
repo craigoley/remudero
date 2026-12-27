@@ -596,6 +596,7 @@ deploy_code_busy_handoff() {
   local container="${1:-}" code install_head daemon_head rc=0
   daemon_code_resolve 2>/dev/null || :
   code="${DAEMON_CODE:-$STATE_DIR/remudero}"
+  DEPLOY_CODE_LAGS=0
   [ "${DEPLOY_CODE_BUSY:-0}" = 1 ] || return 1
   deploy_code_clean || return 1
   if ! install_head="$(GIT_OPTIONAL_LOCKS=0 git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null)" || [ -z "$install_head" ] ||
@@ -618,6 +619,7 @@ deploy_code_busy_handoff() {
       return 0
     fi
     echo "rmd-relaunch: deploy code -- busy, and daemon tree ${daemon_head} lacks install head ${install_head}'s deploy logic (${DEPLOY_LOGIC_PATHS[*]}); deferring." >&2
+    DEPLOY_CODE_LAGS=1
     deploy_logic_lag_pressure "$container" "$daemon_head"
     return 1
   fi
@@ -888,6 +890,7 @@ watchdog_recycle() {
   # STAMPED BEFORE THE ATTEMPT: a refusal is retried on a later tick, never in this one. W1-T6598:
   # and STAMPED AGAIN WHEN IT ENDS, ok or refused, so the gap runs from the end -- a drain wait
   # longer than WATCHDOG_RECYCLE_GAP_S must not leave the just-booted generation unprotected.
+  WATCHDOG_RECYCLE_RAN=1
   mkdir -p "$STATE_DIR/state" 2>/dev/null || true
   printf '%s\n' "$now" > "$WATCHDOG_RECYCLE_AT" 2>/dev/null || true
   [ -n "$INSTANCE_NAME" ] && args=(--instance "$INSTANCE_NAME")
@@ -1378,6 +1381,27 @@ trap edge_heal_on_exit EXIT
 EDGE_HEAL
 }
 
+# W1-T19292 -- A TICK THAT PUTS OFF deploy-run STILL LOOKS AFTER serve. The serve step is a part of deploy-run, which a busy
+# tick skips while the daemon's tree lacks the newest deploy code. On 2026-12-27 a failed serve replace was due again at
+# 01:07Z, and the nine ticks up to 01:52Z ended before they asked. serve waits for no worker, so its step runs alone, from
+# the install checkout: that tree has the newest deploy code. After a recycle this tick has no time left for it.
+render_serve_step() {
+  case "${INSTANCE_NAME:-core}" in core) : ;; *) printf '%s\n' 'watchdog_serve_step() { :; }'; return 0 ;; esac
+  cat <<'SERVE_STEP'
+WATCHDOG_RECYCLE_RAN=0
+watchdog_serve_step() {
+  local out rc=0
+  [ "${DEPLOY_CODE_LAGS:-0}" = 1 ] && [ "$WATCHDOG_RECYCLE_RAN" = 0 ] && [ -x "$CHECKOUT/bin/rmd" ] || return 0
+  out="$(cd "$CHECKOUT" && RMD_SELF_SYNC_DONE=1 RMD_RESOURCE_POLICY_REGISTRY="$INSTANCE_REGISTRY" \
+    watchdog_deploy_run "$CHECKOUT/bin/rmd" deploy-run --serve-only --state-root "$STATE_DIR")" || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  [ "$rc" -ne 0 ] || return 0
+  echo "rmd-relaunch: the serve step failed (exit ${rc}); the next tick asks again." >&2
+  host_alert_raise deploy-run-problem "rmd deploy-run --serve-only exited ${rc}: $(host_alert_last_line "$out")"
+}
+SERVE_STEP
+}
+
 # Serve has no daemon watchdog of its own. Give its existing guarded controller one
 # owner: the core watchdog, including legacy core installs. Satellites must not race
 # the same sample/learned ceiling. This runs inside the normal non-boot tuning guard.
@@ -1572,6 +1596,7 @@ if [ "\${1:-}" = "--check-crash-loop" ]; then
 fi
 
 $(render_edge_heal)
+$(render_serve_step)
 
 $(render_host_alerts)
 
@@ -1858,7 +1883,7 @@ $(render_serve_memory_tuning)
     # Refresh the source CLI before loading it; standalone executable entrypoints own their
     # runtime and retain the supervisor invocation without requiring a source checkout.
     if [ -f "\$DAEMON_CODE/src/run-task.ts" ]; then
-      refresh_deploy_code '${CONTAINER_NAME}' || deploy_code_busy_handoff '${CONTAINER_NAME}' || exit 0
+      refresh_deploy_code '${CONTAINER_NAME}' || deploy_code_busy_handoff '${CONTAINER_NAME}' || { watchdog_serve_step; exit 0; }
     fi
     if watchdog_healthy; then
       if watchdog_disk_inside_marks; then

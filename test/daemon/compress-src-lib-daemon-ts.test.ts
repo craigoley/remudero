@@ -199,3 +199,21 @@ test("W1-T19043: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
     assert.AssertionError);
 });
+
+test("W1-T19283: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+  const previous = countCommentLines(before, "src/lib/daemon.ts").comments;
+  const comments = countCommentLines(source, "src/lib/daemon.ts").comments;
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+  assert.ok(comments > 0 && comments < previous, `comment lines decrease: ${comments} >= ${previous}`);
+});
+
+test("W1-T19283: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "a changed statement fails the shared comparator");
+});

@@ -90,7 +90,7 @@ test("W1-T3308 criterion 2: a credential config-write failure propagates to the 
   assert.deepEqual(attempted, [["credential.helper", ""]], "the first failed write is not swallowed or retried invisibly");
 });
 
-test("W1-T3308 criterion 3: the cadence reclaims a stale config lock without a dispatch and leaves a young one", () => {
+test("W1-T3308 criterion 3: the cadence reclaims a stale config lock without a dispatch and leaves a young one", async () => {
   const root = tmp("rmd-config-lock-cadence-");
   const repo = join(root, "repos", "remudero");
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
@@ -98,7 +98,7 @@ test("W1-T3308 criterion 3: the cadence reclaims a stale config lock without a d
   try {
     seedClone(repo);
     const stale = writeConfigLock(repo, DEFAULT_CONFIG_LOCK_GRACE_MS + 10_000);
-    runWorktreeReapRung(config, (step, extra) => logs.push({ step, extra }), {
+    await runWorktreeReapRung(config, (step, extra) => logs.push({ step, extra }), {
       configLockRepoDir: repo,
       configLock: { probeLiveGitProcess: () => ({ ran: true, alive: false }) },
     });
@@ -107,7 +107,7 @@ test("W1-T3308 criterion 3: the cadence reclaims a stale config lock without a d
 
     const young = writeConfigLock(repo);
     const before = logs.length;
-    runWorktreeReapRung(config, (step, extra) => logs.push({ step, extra }), {
+    await runWorktreeReapRung(config, (step, extra) => logs.push({ step, extra }), {
       configLockRepoDir: repo,
       configLock: { probeLiveGitProcess: () => ({ ran: true, alive: false }) },
     });
@@ -118,7 +118,7 @@ test("W1-T3308 criterion 3: the cadence reclaims a stale config lock without a d
   }
 });
 
-test("W1-T3308 criterion 4: the cadence preserves a live or uncheckable config lock", () => {
+test("W1-T3308 criterion 4: the cadence preserves a live or uncheckable config lock", async () => {
   const root = tmp("rmd-config-lock-cadence-guard-");
   const repo = join(root, "repos", "remudero");
   const config = { root, claudeBin: "/bin/true" } as Config;
@@ -129,7 +129,7 @@ test("W1-T3308 criterion 4: the cadence preserves a live or uncheckable config l
       () => ({ ran: false, alive: false }),
     ]) {
       const lock = writeConfigLock(repo, DEFAULT_CONFIG_LOCK_GRACE_MS + 10_000);
-      runWorktreeReapRung(config, () => undefined, {
+      await runWorktreeReapRung(config, () => undefined, {
         configLockRepoDir: repo,
         configLock: { probeLiveGitProcess: probe },
       });

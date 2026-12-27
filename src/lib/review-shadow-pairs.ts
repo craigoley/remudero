@@ -12,7 +12,8 @@
  * ADMISSION is the shadow provider's measured headroom alone ({@link comparisonEligibility}, which stops before live work does):
  * no count, share or percent bound. A pair without headroom is skipped, and its row names the short resource.
  * W1-T17811: a pair also gives way while another green pull request waits for its review ({@link comparisonReviewHold}),
- * and never starts on a pull request that is no longer open.
+ * and never starts on a pull request that is no longer open. W1-T19296: nor while a container restart waits, and a running
+ * one ends itself then (`comparisonRestartSignal` in review.ts); either way its row is `skipped` with `restart`.
  *
  * This module never changes which verdict gates a merge: the shadow publishes nothing, and nothing here reads a pair
  * back into a live decision (W1-T15449 will read the scores).
@@ -26,6 +27,7 @@ import { appendLedger } from "./ledger.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { recyclePauseDetail } from "./recycle-yield.js";
 import { comparisonReviewHold } from "./review-precedence.js";
 import {
   CALIBRATION_HEAD_FLAG, calibrationCaseResult, readCalibrationAttemptRows, REVIEWER_MODEL_PIN_FLAG, reviewedByModel, scoreCalibrationModel,
@@ -125,7 +127,7 @@ export function latestModelOf(provider: WorkerProviderId, rows: readonly Row[]):
 export type ShadowPairAdmission =
   | { admitted: true; provider: WorkerProviderId; model: string; headroomPercent: number | null }
   | { admitted: false; provider?: WorkerProviderId; short: "no-paired-provider" | "no-shadow-model" | "capacity-unread" | "headroom" | "no-pr-number" |
-    "reviews-waiting" | "pull-request-not-open";
+    "reviews-waiting" | "pull-request-not-open" | "restart";
     reason: string; headroomPercent: number | null };
 
 /**
@@ -429,6 +431,8 @@ export interface ShadowPairPorts {
   attemptId?: (prNumber: number) => string;
   /** W1-T17811: GitHub's state of the pull request now (`open` or `closed`); a throw or undefined is unread, and starts none. */
   prState: (prNumber: number) => Promise<string | undefined>;
+  /** W1-T19296: the pause of a container restart that waits now, or undefined. An operator's own pause is not one. */
+  restartWaiting?: () => string | undefined;
 }
 
 export type ShadowPairResult = "paired" | "skipped" | "no-live-review" | "already-paired" | "in-flight";
@@ -470,6 +474,8 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   };
   const held = comparisonReviewHold(prNumberOf(live.prUrl), ports.clock.now());
   if (held !== undefined) return skip("reviews-waiting", held);
+  const restart = ports.restartWaiting?.();
+  if (restart !== undefined) return skip("restart", restart);
   const model = provider === undefined ? undefined : latestModelOf(provider, rows);
   let capacity: ProviderCapacity | undefined;
   try {
@@ -505,6 +511,12 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   } catch (error) {
     // A shadow that could not run gave no verdict: the pair row records why and the pair is never scored.
     outcome = { verdict: null, criteria: null, costUsd: null, reason: `the shadow review could not run: ${String((error as Error)?.message ?? error)}` };
+  }
+  const gaveWay = outcome.verdict === null ? ports.restartWaiting?.() : undefined;
+  if (gaveWay !== undefined) {
+    ports.log({ ...skippedPairRow(live, { admitted: false, provider: admission.provider, short: "restart", reason: gaveWay,
+      headroomPercent: admission.headroomPercent }, ports.clock.iso()), started_at: startedAt, review_attempt_id: attemptId, cost_usd: outcome.costUsd });
+    return "skipped";
   }
   ports.log(shadowPairRow(live, admission, outcome, attemptId, ports.clock.iso(), startedAt));
   return "paired";
@@ -588,6 +600,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; own
     capacity: (provider) => provider === "codex" ? readCodexCapacity(w.config, { reservePercent })
       : provider === "claude" ? readClaudeProviderCapacity(w.config) : Promise.resolve(undefined),
     reservePercent,
+    restartWaiting: () => recyclePauseDetail(w.config.root),
     prState: async (prNumber) => {
       const pull = await (w.readPull ?? ((args) => ghJsonAsync(args)))(["api", `repos/${w.owner}/${w.repo}/pulls/${prNumber}`]) as { state?: unknown } | undefined;
       return typeof pull?.state === "string" ? pull.state : undefined;

@@ -12,6 +12,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readd
 import { homedir, hostname as osHostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
+import { savedChangedFiles } from "./changed-files-cache.js";
 import {
   consoleAppUrl,
   enabledWorkerProviders,
@@ -695,7 +696,7 @@ function readSupervisorCheckout(output: string, indent: string): string | null {
   if (args?.[1] !== "deploy-run") return null;
   const rest = args.slice(2);
   if (unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"],
-    ["--dry-run", "--image-drift-only"])) return null;
+    ["--dry-run", "--image-drift-only", "--serve-only"])) return null;
   if (rest.includes("--state-root")) {
     const root = flagValue(rest, "--state-root") ?? "";
     return validateDeployStateRoot(root).ok ? resolveInstallRoot({ root }) : null;
@@ -1240,9 +1241,18 @@ export async function statusCommand(rest: string[], deps: StatusDeps = {}): Prom
   // fail (no `git` remote, no network) — caught here so a status read NEVER throws on a bad
   // network day; the board degrades the rows that needed it to a stated unknown instead.
   let github: GitHub | undefined;
+  let unreadFileLists: ReadonlySet<string> = new Set();
   if (deps.github === undefined) {
     try {
       const { owner, repo } = reportOwnerRepo(deps, repoDir);
+      // W1-T19304: a merged pull request's file list never changes and is saved on disk. Asked of GitHub here it was one
+      // call a pull request, one at a time: `rmd status` printed nothing in 540 s and spent the fleet's allowance.
+      const textGateway = (o: string, r: string): GitHub => {
+        const saved = savedChangedFiles(config.root, o, r);
+        unreadFileLists = saved.unread;
+        return (deps.buildBatchedGithub ?? buildBatchedGithub)(o, r, {
+          snapshotCache: createBoardSnapshotCache(config.root, o, r), changedFilesCache: saved.cache });
+      };
       // A 60-second timeout PER request allowed several sequential GitHub reads to park a JSON
       // health probe for minutes. Give the entire remote walk one shared budget. The gateway's
       // existing failure flag then turns timed-out reads into queue/inbox unknowns, never zeroes.
@@ -1269,7 +1279,7 @@ export async function statusCommand(rest: string[], deps: StatusDeps = {}): Prom
               });
             },
           })
-        : (deps.buildBatchedGithub ?? buildBatchedGithub)(owner, repo);
+        : textGateway(owner, repo);
     } catch {
       // Deliberate degrade, documented above the try: no git remote / no network reads exactly
       // like an unreachable gateway would, never a thrown status read.
@@ -1310,7 +1320,9 @@ export async function statusCommand(rest: string[], deps: StatusDeps = {}): Prom
       [name, { status: "unavailable", reason }]));
     out(JSON.stringify({ ...model, queueHead, inbox, ghBucketRefusals, externalReads }, null, 2));
   } else {
-    out(`${render(model)}\n\n${renderGhBucketsSection(ghBucketRefusals)}`);
+    const unread = unreadFileLists.size === 0 ? "" :
+      `\n\nFILE LISTS NOT READ: ${unreadFileLists.size} pull request(s) have no saved file list, so their merge credit was not checked against their files`;
+    out(`${render(model)}\n\n${renderGhBucketsSection(ghBucketRefusals)}${unread}`);
   }
   return 0;
 }

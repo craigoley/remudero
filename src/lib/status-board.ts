@@ -110,6 +110,7 @@ import {
   SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP,
   STATUS_BOARD_WINDOW_MS,
   type SelectorShadowUnreplayable,
+  SERVE_KEEPS_CREDITS_IN_MEMORY,
 } from "./status.js";
 import { taskCardRuns } from "./task-card.js";
 import { latestSpendPerMergedRow, renderSpendPerMergedLine, SPEND_PER_MERGED_DAILY_STEP, type LatestSpendPerMerged } from "./spend-per-merged.js";
@@ -1484,7 +1485,9 @@ function projectPlanOnce(
 ): { projections?: Map<string, StatusProjection>; unknownReason?: string } {
   if (!plan) return { unknownReason: "plan/tasks.yaml is unreadable — dispatch eligibility cannot be resolved" };
   if (!github) return { unknownReason: "no GitHub gateway configured for this read" };
-  const deriveDeps: DeriveDeps = { ledgerPath, github, readLedger: () => lines, now, ...(ledgerIndex ? { ledgerIndex } : {}) };
+  const deriveDeps: DeriveDeps = { ledgerPath, github, readLedger: () => lines, now,
+    // W1-T19304: a report never saves a merge credit: it can rest on a file list the report did not read.
+    writeCreditStore: SERVE_KEEPS_CREDITS_IN_MEMORY, ...(ledgerIndex ? { ledgerIndex } : {}) };
   let projections: Map<string, StatusProjection> | undefined;
   try {
     projections = projectPlan(plan, deriveDeps);
