@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 
 // @ts-ignore the executable .mjs module has no declaration file.
-import { keepPassingRecords, main, passingSuites } from "#scripts/build-read-map.mjs";
+import suiteResults, { keepPassingRecords, main, passingSuites } from "#scripts/build-read-map.mjs";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -73,6 +73,29 @@ test("read map records criterion 1: a failing suite's record is dropped and the 
   assert.equal(kept, 2);
   assert.deepEqual(dropped, ["test/red-at-load.test.ts", "test/red-in-helper.test.ts", "test/red.test.ts"]);
   assert.deepEqual(recorded(root), ["test__first-pass.test.ts.json", "test__second-pass.test.ts.json"]);
+});
+
+test("the reporter writes one row for each test file and one for the closing summary, and a half-written record is dropped by name", async (t) => {
+  const file = (name: string) => join(process.cwd(), name);
+  const events = [
+    { type: "test:complete", data: { file: file("test/a.test.ts"), name: "a test", nesting: 0, details: { error: new Error("red") } } },
+    { type: "test:summary", data: { file: file("test/a.test.ts"), success: false } },
+    { type: "test:complete", data: { file: file("test/a.test.ts"), name: "test/a.test.ts", nesting: 0, details: { error: new Error("red") } } },
+    { type: "test:complete", data: { file: file("test/b.test.ts"), name: "test/b.test.ts", nesting: 0, details: {} } },
+    { type: "test:diagnostic", data: undefined },
+    { type: "test:summary", data: { file: undefined, success: false } },
+  ];
+  let written = "";
+  for await (const row of suiteResults((async function* () { yield* events; })())) written += row;
+  assert.deepEqual(written.trim().split("\n").map((row) => JSON.parse(row)), [
+    { suite: "test/a.test.ts", passed: false }, { suite: "test/b.test.ts", passed: true }, { finished: true, success: false },
+  ]);
+  const root = ownedFixtureDir(t, "read-map-half-written").dir;
+  mkdirSync(join(root, "records"));
+  writeFileSync(join(root, "records", "b.json"), JSON.stringify({ suite: "test/b.test.ts" }));
+  writeFileSync(join(root, "records", "half-written.json"), '{"suite":"test/b');
+  writeFileSync(join(root, "results"), written);
+  assert.deepEqual(keepPassingRecords(join(root, "records"), join(root, "results")), { kept: 1, dropped: ["half-written.json"] });
 });
 
 test("read map records criterion 2: a red shard uploads what it kept and names what it dropped", (t) => {
