@@ -108,7 +108,7 @@ import { fleetRuntimeHealthTelemetry, readFleetRuntimeHealth, type FleetRuntimeH
 import { buildInstanceGatewayRoutes, CORE_INSTANCE, DEFAULT_INSTANCE_STATE_BASE, instanceStateRoot, livenessInstances, watchInstanceLiveness, type InstanceGatewayOptions } from "./instance-gateway.js";
 import { createReadModelWorker, READ_MODEL_VIEWS, readModelStatusView, versionsReadViews, type ReadModelInstance, type ReadModelWorkerHandle, type ReadModelWorkerOptions } from "./read-model-worker.js";
 import { createRetirementReadTracker, CONSOLE_CACHED_READ_PATHS, ROUTE_READS_STEP, buildRouteReadsRoute, createRouteReadRollup, type RouteReadRollup } from "./route-read-rollup.js";
-import { startViewRetirementGate } from "./view-retirement-gate.js";
+import { startViewRetirementGate, VIEW_RETIREMENT_GATE_STEP } from "./view-retirement-gate.js";
 import { buildOperatorAgentAnswer, buildOperatorAgentAnswerRoute, readInboxAnswerEvidence } from "./operator-agent-answer.js";
 import { buildOperatorAgentActionHandoffRoutes } from "./operator-agent-action-handoff.js";
 import {
@@ -3761,7 +3761,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   server.once("listening", () => {
     stopRouteReads = routeReads.start();
     const retirement = startViewRetirementGate({ ledgerPath: deps.ledgerPath, routeReadsDir: join(deps.fleetControlRoot, "state"), routeReads,
-      modeOf: (view) => viewMode(readModel, view) });
+      modeOf: (view) => viewMode(readModel, view), write: (row) => deps.log?.(VIEW_RETIREMENT_GATE_STEP, { ...row }) });
     const stops = [readDeadline.start(), demand.start(), retirement.stop];
     stopDemand = () => { for (const stop of stops) stop(); };
   });

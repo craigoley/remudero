@@ -48,6 +48,8 @@ interface GateOptions {
   clock?: Clock;
   every?: (fn: () => void, ms: number) => () => void;
   readLedger?: typeof readLedgerUnionRecords;
+  /** Records one report row. Serve passes its own log, like its other periodic reports. */
+  write?: (row: ViewRetirementReport) => void;
 }
 
 const stamp = (value: unknown): number => typeof value === "string" ? Date.parse(value) : NaN;
@@ -179,7 +181,8 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
       }
       const key = answerKey(next), prior = previous.get(retirement.task);
       if (prior?.day === day && prior.key === key) continue;
-      appendLedger(opts.ledgerPath, { ts: asOf, run_id: "serve", task_id: "SERVE", step: VIEW_RETIREMENT_GATE_STEP, ...next });
+      if (opts.write) opts.write(next);
+      else appendLedger(opts.ledgerPath, { ts: asOf, run_id: "serve", task_id: "SERVE", step: VIEW_RETIREMENT_GATE_STEP, ...next });
       previous.set(retirement.task, { day, key });
     }
   };

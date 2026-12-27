@@ -4,12 +4,15 @@ import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { clockFromMillisFn } from "#src/lib/clock.js";
+import { buildServeServer } from "#src/lib/serve.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { createRetirementReadTracker, createRouteReadRollup, ROUTE_READS_FILE, ROUTE_READS_STEP } from "#src/lib/route-read-rollup.js";
 import { startViewRetirementGate, VIEW_RETIREMENTS, VIEW_RETIREMENT_GATE_STEP, type ViewRetirementReport } from "#src/lib/view-retirement-gate.js";
 import { buildReadModelViewRoutes, type ViewBodyEntry } from "#src/lib/views.js";
+import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -210,4 +213,25 @@ test("W1-T18500 criterion 4: report daily and on changed answers, including afte
   h.advance(DAY);
   await restarted.tick();
   assert.equal(h.reports().length, 10, "closing Serve ends the report");
+});
+
+test("a listening serve records each retirement through its own log and writes nothing else to the ledger", async (t) => {
+  const { dir: root, onClose } = readModelFixtureDir(t, "view-retirement-serve");
+  const ledgerPath = join(root, "state", "ledger.ndjson"), planPath = join(root, "plan", "tasks.yaml");
+  for (const folder of ["state", "plan"]) mkdirSync(join(root, folder), { recursive: true });
+  writeFileSync(ledgerPath, "");
+  writeFileSync(planPath, "[]\n");
+  const reported: Record<string, unknown>[] = [];
+  const server = buildServeServer({
+    board: { plan: { tasks: [], byId: new Map() }, ledgerPath, github: fakeGitHub() },
+    panelGraph: { root, planPath, ledgerPath, github: { prView: () => null }, statusGithub: fakeGitHub(), ratify: { approve: () => {}, reframe: () => {} } },
+    ledgerPath, issues: { close: () => {} }, fleetControlRoot: root, questionsRoot: root,
+    tokens: { read: "read", write: "write" }, pollMs: 50,
+    log: (step, extra) => { if (step === VIEW_RETIREMENT_GATE_STEP) reported.push(extra ?? {}); },
+  });
+  onClose(() => { server.close(); });
+  await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+  for (let waited = 0; reported.length < VIEW_RETIREMENTS.length && waited < 10_000; waited += 20) await delay(20);
+  assert.deepEqual(reported.map((row) => [row.retirement_task, row.answer]), VIEW_RETIREMENTS.map((r) => [r.task, "unknown"]));
+  assert.equal(readFileSync(ledgerPath, "utf8"), "");
 });
