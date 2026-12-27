@@ -31941,6 +31941,8 @@ async function runSweepPinned(
   const rederivedPrs = new Set<number>();
   const admissionFinalizations: Array<() => Promise<void>> = [];
   let walkEndedAt: number | undefined;
+  /** W1-T19179 — the stops an operator's own arm released during this pass, which `ledgerLines` does not show yet. */
+  const overriddenStops = new Set<number>();
   for (let walkStep = 0; walkStep < walkOrder.length; walkStep++) {
     const prIndex = walkOrder[walkStep];
     if (walkOrder[walkStep - 1] !== prIndex && endsForRestart("walk", walkOrder.length - walkStep)) {
@@ -33681,6 +33683,7 @@ async function runSweepPinned(
                 pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, by: seen.by, reason: seen.reason,
                 ...(issueUrl ? { issue_url: issueUrl } : {}) });
               refused = false;
+              overriddenStops.add(pr.prNumber);
             } catch (e) {
               // Refused still: a release the ledger cannot hold would not survive the next pass.
               handArmStands = `override row not written: ${String((e as Error)?.message ?? e)}`;
@@ -33759,7 +33762,6 @@ async function runSweepPinned(
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
           (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
-        if (refused && !armedByGitHub && !deps.dryRun) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
@@ -37408,6 +37410,11 @@ async function runSweepPinned(
   // W1-T520 — the stall report. One line PER STALLED PR naming both facts, and NOTHING when the
   // set is empty. Emitted through `appendLine`, the durable sink, because `log` is an optional hook
   // a caller may leave unwired. This REPORTS the whole set; the lane below ACTS, on one of them.
+  // W1-T19179: every open PR, not the mergeable ones alone — a red or conflicting head can hold a stop as well.
+  for (const pr of deps.dryRun ? [] : openPrs) {
+    if (pr.autoMergeArmed !== true && !overriddenStops.has(pr.prNumber) &&
+      riskRefusalStands(ledgerLines, prior.riskRefused, pr, deps.planContextDigestFor?.(pr))) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
+  }
   for (const stalled of armedButStalled(openPrs)) {
     appendLine(deps.ledgerPath, {
       run_id: deps.runId,

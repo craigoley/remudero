@@ -254,6 +254,14 @@ test("W1-T19179 criterion 8: the daily summary names each settled stop and each 
   const held = harness(t, [...stopped(5), { ts: iso(AT), run_id: "R", task_id: TASK, step: "automerge.hold_engaged", pr_number: 5, reason: "wait", authority: "interactive-cli", by: "operator" }], []);
   await held.pass(5, AT + 3 * 3_600_000);
   assert.deepEqual([held.asked.length, held.rows("risk_stop.overdue").length], [0, 1], "an operator's hold does not hide it");
+  for (const blocked of [{ checksState: "red" }, { checksState: "pending" }, { mergeable: "CONFLICTING", mergeState: "dirty" }, { reviewState: "failure" }] as Partial<OpenPrView>[]) {
+    const h6 = harness(t, stopped(6), []);
+    for (const hours of [1, 3]) await h6.pass(6, AT + hours * 3_600_000, view(6, blocked));
+    assert.deepEqual(h6.rows("risk_stop.overdue").map((row) => row.held_ms), [3 * 3_600_000], JSON.stringify(blocked));
+  }
+  const armed = harness(t, stopped(7), []);
+  await armed.pass(7, AT + 3 * 3_600_000, view(7, { autoMergeArmed: true }));
+  assert.deepEqual(armed.rows("risk_stop.overdue"), [], "an operator's own arm released it");
   const drop = { ts: iso(AT), step: "risk_stop.drop_asked", task_id: TASK, pr_url: urlOf(3), rebuilds: 2, faults: ["src/a.ts:2: it retries\nfor good"], successor_origin: "feedback#x" };
   const text = renderDigest(summarize([...h.lines, drop] as unknown as LedgerLine[], iso(AT - 1000)));
   assert.match(text, /safety stops: .*pull\/1 still held after 3 hours; .*pull\/1 lifted, no real fault/);
