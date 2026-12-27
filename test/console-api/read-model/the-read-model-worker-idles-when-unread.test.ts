@@ -93,9 +93,9 @@ test("W1-T15003 criterion 1: an unread worker stops rebuilding and the next read
   await sleep(50);
   assert.equal(r.heavyBuilds(), built, "an unread, ended lane builds nothing more");
 
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "restarted" }, "the next read restarts the lane");
+  assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "restarted" }, "the next read restarts the lane");
   await until(() => r.heavyBuilds() === built + 1, "the restarted lane rebuilds the unit it holds");
-  await until(() => r.said("fixture.read").some((row) => row.lane === "heavy" && row.path === "/v1/now"), "the read is answered by the restarted lane");
+  await until(() => r.said("fixture.read").some((row) => row.lane === "heavy" && row.path === "/v1/views/now"), "the read is answered by the restarted lane");
   await until(() => r.rows("read_model.view_lane_restarted").length === 1, "the restart's first paint is logged");
 });
 
@@ -104,7 +104,7 @@ test("W1-T15003 criterion 2: a read view rebuilds at today's pace", async (t) =>
   await r.moved();
   for (let i = 0; i < 3; i++) {
     r.advance(READ_MODEL_HEAVY_IDLE_MS - 1);
-    assert.deepEqual(r.lanes.read("/v1/now"), { woke: "none" }, "a read of a running lane restarts nothing");
+    assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "none" }, "a read of a running lane restarts nothing");
     r.check();
   }
   assert.deepEqual(r.rows("read_model.view_lane_idle_ended"), [], "a lane read inside each window keeps running");
@@ -120,7 +120,7 @@ test("W1-T18574 criterion 4: a lane that ends because nobody reads is told to sa
   r.check();
   await until(() => r.said("fixture.stopped").length === 1, "the idle lane was asked to stop");
   assert.deepEqual(r.said("fixture.stopped"), [{ lane: "heavy", save: true }]);
-  r.lanes.read("/v1/now");
+  r.lanes.read("/v1/views/now");
   await until(() => r.heavyBuilds() === 2, "the next read started the lane again");
   r.lanes.close();
   await until(() => r.said("fixture.stopped").length === 3, "both lanes were asked to stop");

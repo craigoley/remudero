@@ -35,6 +35,7 @@ import { pathToFileURL } from "node:url";
 import { systemClock, type Clock } from "./clock.js";
 import type { GithubHookListenerHandle } from "./github-hook-listener.js";
 import type { ServeOnlyVerdict } from "./serve-own-code.js";
+import type { ServeCpuLevel } from "./serve-cpu-level.js";
 import { GENERATION_MESSAGES, SERVE_READY_PATH, SERVE_READY_SOCKET_ENV, SERVE_ROLE_ENV, isGithubHookConfig, type GenerationMessage, type GithubHookConfig, type SwapProbeTrigger } from "./serve-generation.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 
@@ -394,6 +395,8 @@ export interface ServeCpuBudgetOptions {
   /** Run `fn` every `ms`; returns a cancel. Defaults to an unref'd setInterval. */
   every?: (ms: number, fn: () => void) => () => void;
   intervalMs?: number;
+  /** Serve's own level from the daily CPU loop; unknown when absent. */
+  level?: (now: number) => ServeCpuLevel | undefined;
 }
 
 export interface GenerationCommand {
@@ -1866,11 +1869,12 @@ function createCpuBudgetTracker(opts: ServeSupervisorOptions, overBudget: (stead
     const ranked = [...nextConsumers].map(([name, seconds]) => ({ name, cores: Number((Math.max(0, seconds - (lastConsumers.get(name) ?? 0)) / (windowMs / 1000)).toFixed(3)) }))
       .sort((a, b) => b.cores - a.cores);
     const top = ranked.slice(0, 3);
+    const level = seams.level?.(now);
     // W1-T13441: every named thread over the floor, not only three: a named worker below the top three still answers for its cores.
     const threads = ranked.filter((consumer) => consumer.cores >= SERVE_CPU_BUDGET_THREAD_FLOOR_CORES);
     opts.log("serve.cpu_budget", {
       window_ms: windowMs, usage_usec: usageUsec ?? null, boot_ms: window.bootMs, boot_usage_usec: window.bootUnread ? null : window.bootUsec,
-      steady_cores: steady, prev_steady_cores: prevSteady, top, threads,
+      steady_cores: steady, prev_steady_cores: prevSteady, own_level_cores: level?.cores ?? null, grew: level?.grew ?? null, top, threads,
     });
     prevSteady = steady;
     lastConsumers = nextConsumers;

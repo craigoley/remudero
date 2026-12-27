@@ -366,7 +366,7 @@ async function fixLaneCall(marker: string): Promise<SpawnWorkerArgs> {
     await runFixRung({
       taskId: "W1-T99124", runId: "DAEMON-12152",
       task: { id: "W1-T99124", title: `fix ${marker}`, files: ["src/run-task.ts"], acceptance: [{ claim: criterion.claim, proof: criterion.proof }] },
-      prUrl: "https://github.com/acme/remudero/pull/12152", branch: "run-W1-T99124-1", worktreePath: process.cwd(),
+      prUrl: "https://github.com/acme/remudero/pull/12152", branch: "run-W1-T99124-1", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
       initialSessionId: "initial-session", mount: LANE_MOUNT, settingsFile: join(root, "settings.json"),
       config: { root } as Config, budgetUsd: 10, strikeCap: 1, initialReview: failed(),
       reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: LANE_MOUNT },
