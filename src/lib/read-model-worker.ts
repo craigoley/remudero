@@ -2342,10 +2342,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const entry = latest.get(`${request.view}\u0000${request.key}`);
     return carriesIdleSource(entry?.body) ? undefined : entry;
   };
-  const shadowFailed = (request: ShadowRequest, error: unknown): undefined => {
-    log("view.shadow_failed", { view: request.view, key: request.key, error: (error as Error).message });
-    return undefined;
-  };
+  const shadowFailure = (request: ShadowRequest, error: unknown) => ({ view: request.view, key: request.key, error: (error as Error).message });
   /** `request` with `entry`'s body and the old side computed for it. */
   function pairShadow(request: ShadowRequest, entry: ReturnType<typeof comparableEntry>): ShadowRequest | undefined {
     try {
@@ -2353,7 +2350,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       const legacy = body ? legacyOf(request.view, request.key, clock.now(), body.data) : undefined;
       return body && legacy ? { ...request, paired: { body, legacy, ...(entry?.qualificationGeneration === undefined ? {} : { qualificationGeneration: entry.qualificationGeneration }) } } : undefined;
     } catch (error) {
-      return shadowFailed(request, error);
+      log("view.shadow_failed", shadowFailure(request, error));
+      return undefined;
     }
   }
   function reportHolds(lane: "fast" | "heavy"): void {
@@ -2563,7 +2561,10 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       if (!entry) return undefined;
       let loading: Promise<void> | undefined;
       for (const view of madeViews(request.view)) loading ??= view.loadLegacy?.(request.key, entry.body.data);
-      return loading?.then(() => pairShadow(request, entry), (error: unknown) => shadowFailed(request, error));
+      return loading?.then(() => pairShadow(request, entry), (error: unknown) => {
+        log("view.shadow_failed", shadowFailure(request, error));
+        return undefined;
+      });
     },
     buildNow(view: string, key?: string): void {
       const now = clock.now();
