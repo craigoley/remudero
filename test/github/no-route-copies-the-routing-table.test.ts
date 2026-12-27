@@ -15,6 +15,8 @@ import { SPEC } from "#test/helpers/openapi-strict.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+// @source-text-subject: this suite asserts the generated client contract itself.
+
 const retiredPaths = ["/v1/products/runner-config-preview", "/v1/products/runner-config-proposal"];
 
 test("no product route or contract path offers a copy of core's routing table", (t) => {
@@ -67,7 +69,7 @@ test("retiring the proposal keeps the plan path's reader of a target's own table
     const head = repo.git("rev-parse", "HEAD");
     const actor = "clerk:alice";
     const repository = { provider: "github", id: 42, owner: "fixture", name: "target", defaultBranch: "main",
-      visibility: "private", verifiedAt: new Date().toISOString() };
+      visibility: "private" as const, verifiedAt: new Date().toISOString() };
     const store = new ProductIntentStore({ root });
     const saved = store.write(actor, { version: "product-intent-v1", requestId: "routing-copy-product-01", expectedRevision: 0,
       brief: { idea: "plan a repository using its own configuration",
