@@ -2576,6 +2576,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "escalateCancelledCheck",
   "escalateInfrastructureCheck",
   "readCiGateRollup",
+  "readCheckAttempts", // W1-T19416
   "readCiGateRequired", // W1-T5979
   "readRequiredCheckCompletions",
   "readAmendmentMergedAt",
@@ -3365,6 +3366,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
   | "readCiGateRollup"
+  | "readCheckAttempts"
   | "readCiGateRequired"
   | "readRequiredCheckCompletions"
   | "readAmendmentMergedAt"
@@ -5158,6 +5160,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readCiGateRequired: () => requiredChecks,
 
     readCiGateRollup,
+    // W1-T19416: asked of GitHub itself, never answered from the read broker's stored copy.
+    readCheckAttempts: (pr) => readCiGateRollup(pr, { allAttempts: true }, args => readJsonImpl(args, { fresh: true })),
     readRequiredCheckCompletions,
     readAmendmentMergedAt,
 
@@ -11539,10 +11543,71 @@ export const CHECK_REQUEUE_DEFERRED_STEP = "sweep.check_requeue.deferred";
 /** W1-T5920 — BACKSTOP: in-flight refusals of one (head, check) requeue before escalating once. */
 export const CHECK_REQUEUE_DEFERRAL_BACKSTOP = 5;
 
+/** W1-T19416 — BACKSTOP, no measured threshold: how long after a re-run was asked for its result may stay unseen before a person
+ *  is asked. GitHub listed the seven second attempts the fix was written for within seconds of the request. */
+export const RERUN_RESULT_WAIT_MS = 30 * 60_000;
+
+/** The newest {@link CHECK_REQUEUE_STEP} row of one (head, check): when its re-run was asked for, and of which job. */
+export function checkRequeueRequest(lines: ReadonlyArray<Record<string, unknown>>, headSha: string, checkName: string):
+  { atMs?: number; jobId?: string } | undefined {
+  const row = lines.filter((l) => l.step === CHECK_REQUEUE_STEP && l.head_sha === headSha && l.check_name === checkName).at(-1);
+  if (row === undefined) return undefined;
+  const atMs = Date.parse(String(row.ts));
+  return { ...(Number.isFinite(atMs) ? { atMs } : {}), ...(typeof row.job_id === "string" ? { jobId: row.job_id } : {}) };
+}
+
+/** What a fresh read of the attempts says of a presumed second cancellation: open the alarm of `kind`, or leave it for a later pass. */
+export type SecondCancellationFinding =
+  | { alarm: true; kind: Extract<CancelledCheckEscalationKind, "cancelled-twice" | "rerun-unconfirmed">; reason: string }
+  | { alarm: false; reason: string };
+
+/** W1-T19416 — "a re-run was asked for" and "the newest result read is CANCELLED" are not two cancellations: the result may be the
+ *  one the re-run answered. `attempts` is every attempt on the head, undefined when unreadable. A newest attempt that is not cancelled
+ *  opens nothing. A cancelled attempt later than the job the re-run was asked for alarms at once: a second cancellation when an earlier
+ *  attempt of the same producer was cancelled too, else a re-run that ended without a result. Anything else waits
+ *  {@link RERUN_RESULT_WAIT_MS} from the request, then alarms and says what is missing; no readable request time is a wait that is over.
+ *  Two entries that started at the same instant are one attempt, listed again under a new job id. */
+export function secondCancellationFinding(
+  checkName: string,
+  attempts: readonly RollupCheckEntry[] | undefined,
+  request: { atMs?: number; jobId?: string } | undefined,
+  nowMs: number,
+): SecondCancellationFinding {
+  const own = attempts?.filter((c) => (c.name ?? c.context) === checkName) ?? [];
+  const newest = dedupeRollupByLatestAttempt(own);
+  const cancelled = newest.filter((c) => rollupState(c) === "CANCELLED");
+  if (newest.length > 0 && cancelled.length === 0) {
+    const state = [...new Set(newest.map((c) => rollupState(c) || "UNKNOWN"))].join(", ");
+    return { alarm: false, reason: `its newest attempt is ${state}, not cancelled` };
+  }
+  const requested = request?.jobId === undefined ? undefined : own.find((c) => checkJobId(c) === request.jobId);
+  const sameAttempt = (a: RollupCheckEntry, b: RollupCheckEntry) => a === b || (a.startedAt !== undefined && a.startedAt === b.startedAt);
+  const job = (c: RollupCheckEntry) => `job ${checkJobId(c) ?? c.checkRunId ?? "unknown"}`;
+  for (const last of cancelled) {
+    if (requested !== undefined && sameAttempt(last, requested)) continue; // the cancellation the re-run was asked for
+    const { key } = rollupProducerKey(last);
+    const earlier = own.filter((c) => rollupProducerKey(c).key === key && !sameAttempt(c, last));
+    const before = earlier.filter((c) => rollupState(c) === "CANCELLED");
+    if (before.length > 0) {
+      return { alarm: true, kind: "cancelled-twice", reason: `cancelled attempts: ${[...before, last].map(job).join(", ")}` };
+    }
+    if (earlier.length > 0) {
+      return { alarm: true, kind: "rerun-unconfirmed",
+        reason: `the re-run, ${job(last)}, was cancelled; before it, ${earlier.map((c) => `${job(c)} was ${rollupState(c)}`).join(", ")}` };
+    }
+  }
+  const missing = attempts === undefined ? "the check's attempts could not be read"
+    : own.length === 0 ? "the head lists no attempt of this check" : "a second attempt never started";
+  const waitedMs = request?.atMs === undefined ? RERUN_RESULT_WAIT_MS : nowMs - request.atMs;
+  return waitedMs >= RERUN_RESULT_WAIT_MS ? { alarm: true, kind: "rerun-unconfirmed", reason: missing }
+    : { alarm: false, reason: `${missing} yet; asked again until ${RERUN_RESULT_WAIT_MS / 60_000} minutes after the re-run was asked for` };
+}
+
 /** W1-T5942 — why `escalateCancelledCheck` fired; its issue title names it. */
-export type CancelledCheckEscalationKind = "cancelled-twice" | "requeue-deferral-backstop";
+export type CancelledCheckEscalationKind = "cancelled-twice" | "rerun-unconfirmed" | "requeue-deferral-backstop";
 const CANCELLED_CHECK_ESCALATION_SUMMARY: Record<CancelledCheckEscalationKind, string> = {
   "cancelled-twice": "cancelled twice on the same head",
+  "rerun-unconfirmed": "cancelled, and its one re-run shows no result",
   "requeue-deferral-backstop": `requeue refused ${CHECK_REQUEUE_DEFERRAL_BACKSTOP} times while its run was in flight`,
 };
 const CANCELLED_CHECK_ESCALATION_DETAIL: Record<CancelledCheckEscalationKind,
@@ -11552,6 +11617,9 @@ const CANCELLED_CHECK_ESCALATION_DETAIL: Record<CancelledCheckEscalationKind,
     `on head ${pr.headSha}, and it was reported CANCELLED again on that SAME head — ${reason}. ` +
     `A concurrency group cancelling it, a capacity fault, or a workflow-level cancel are all beyond ` +
     `what a second re-queue could fix; nothing in this PR's own diff caused this.`,
+  "rerun-unconfirmed": (pr, check, reason) =>
+    `Required check "${check.name}" was cancelled on head ${pr.headSha} and its one re-run was spent, but the re-run ` +
+    `shows no result — ${reason}.`,
   "requeue-deferral-backstop": (pr, check, reason) =>
     `GitHub refused ${CHECK_REQUEUE_DEFERRAL_BACKSTOP} times to requeue required check "${check.name}"'s job ` +
     `on head ${pr.headSha} while its run was still in flight — ${reason}.`,
@@ -21167,6 +21235,9 @@ export interface SweepDeps {
    *  field on `OpenPrView`, whose producer literal would be wrong for a freshly-read value. */
   readCiGateRollup?: (pr: OpenPrView, opts?: CiGateRollupReadOptions) =>
     (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
+  /** W1-T19416: a fresh read of every attempt of every check on the PR's head, which a second-cancellation alarm is
+   *  confirmed against ({@link secondCancellationFinding}). Omitted, the alarm opens unconfirmed, as before. */
+  readCheckAttempts?: (pr: OpenPrView) => Promise<RollupCheckEntry[] | undefined>;
   /** W1-T5979: ci-gate's REQUIRED list, which a timeout's rollup-sourced not-ready list is filtered
    *  to; `[]` is the reader's unreadable answer. Omitted, that list is the unfiltered rollup. */
   readCiGateRequired?: () => readonly string[];
@@ -30065,7 +30136,29 @@ async function runSweepPinned(
   const repairAdmissionTelemetry = deps.repairAdmissionTelemetry ?? fullRepairAdmission?.snapshot;
   // W1-T1223 (design ii) — read fresh every pass, off the SAME ledger read above; never held in memory across passes. See `requeuedCheckKeysFromLedger`'s own doc.
   const requeuedCheckKeys = requeuedCheckKeysFromLedger(ledgerLines);
+  const requeuedBeforePass: ReadonlySet<string> = new Set(requeuedCheckKeys);
   const checkDeferrals = checkRequeueDeferralsFromLedger(ledgerLines); // W1-T5920
+  // W1-T19416: one attempts read per PR head for this pass, whatever number of its checks read as cancelled again.
+  const attemptsByHead = new Map<string, Promise<RollupCheckEntry[] | undefined>>();
+  /** Opens the alarm for a check whose one re-run is spent, once its attempts confirm it. Answers whether it opened, and what the pass says. */
+  const alarmSecondCancellation = async (pr: OpenPrView, check: CancelledRequiredCheck, reason: string): Promise<{ opened: boolean; note: string }> => {
+    let kind: CancelledCheckEscalationKind = "cancelled-twice";
+    let detail = reason;
+    if (deps.readCheckAttempts) {
+      const key = `${pr.prNumber}@${pr.headSha}`;
+      if (!attemptsByHead.has(key)) attemptsByHead.set(key, (async () => deps.readCheckAttempts!(pr))().catch(() => undefined));
+      // A re-run this pass asked for is not in the ledger rows it started from. One nobody recorded has no request.
+      const checkKey = `${pr.headSha}@${check.name}`;
+      const request = requeuedBeforePass.has(checkKey) ? checkRequeueRequest(ledgerLines, pr.headSha, check.name)
+        : requeuedCheckKeys.has(checkKey) ? { atMs: now } : undefined;
+      const finding = secondCancellationFinding(check.name, await attemptsByHead.get(key), request, now);
+      if (!finding.alarm) return { opened: false, note: `no second cancellation of "${check.name}": ${finding.reason}` };
+      kind = finding.kind;
+      detail = kind === "cancelled-twice" ? `${reason} (${finding.reason})` : finding.reason;
+    }
+    await deps.escalateCancelledCheck?.(pr, check, detail, kind);
+    return { opened: deps.escalateCancelledCheck !== undefined, note: `escalated "${check.name}" (${detail})` };
+  };
   const restartedRuns = new Set<string>(); // W1-T17350: `${headSha}@${runId}` this pass restarted, across its re-queue loops
   // W1-T3194: one bounded job re-run per `<head>@<check>`, else escalation; the plan-only route shares it (W1-T9932).
   const requeueInfrastructureFailures = async (
@@ -32812,11 +32905,9 @@ async function runSweepPinned(
           outcomes.push(result.note ?? `re-queued "${check.name}"`);
         } else {
           const reason = signature === undefined ? decision.reason : `${decision.reason} — its log names: ${signature}`;
-          if (deps.escalateCancelledCheck) {
-            await deps.escalateCancelledCheck(pr, check, reason, "cancelled-twice");
-            escalated = true;
-          }
-          outcomes.push(`escalated "${check.name}" (${reason})`);
+          const alarm = await alarmSecondCancellation(pr, check, reason);
+          escalated ||= alarm.opened;
+          outcomes.push(alarm.note);
         }
       }
       // Only ci and ci-gate downstream of this cancelled shard are explained by cancellation.
@@ -35556,8 +35647,7 @@ async function runSweepPinned(
                   } else {
                     // W1-T8040: a second cancellation whose log still names the failure says so.
                     const reason = timeoutSignature === undefined ? decision.reason : `${decision.reason} — its log names: ${timeoutSignature}`;
-                    if (deps.escalateCancelledCheck) await deps.escalateCancelledCheck(pr, check, reason, "cancelled-twice");
-                    outcomes.push(`escalated "${check.name}" (${reason})`);
+                    outcomes.push((await alarmSecondCancellation(pr, check, reason)).note);
                   }
                 }
                 // A cancelled check carries no diff defect — when EVERY red required check named this pass is a cancellation, stand down rather than burning a strike on nothing.
