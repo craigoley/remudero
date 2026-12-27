@@ -38,7 +38,7 @@ case "$1" in
   merge-base|merge) exit 1 ;;
   symbolic-ref) echo main ;;
   rev-parse) if [ "$2" = --show-toplevel ]; then echo "$tree"; elif [ "$tree" = '${daemon}' ]; then printf '%040d\\n' 1; else printf '%040d\\n' 2; fi ;;
-  diff) case "$*" in *' -- deploy/recycle-container.sh '*) printf '%s\\n' "\${@:6}" > '${compared}'; exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
+  diff) case "$*" in *' -- deploy/recycle-container.sh '*|*' -- deploy/runtime-env-vars.sh '*) printf '%s\\n' "\${@:6}" > '${compared}'; exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
   *) exit 2 ;;
 esac`);
   executable(join(stubs, "docker"), `case "$1" in
@@ -122,7 +122,10 @@ test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an 
 
 test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", (t) => {
   const recycle = readFileSync(join(REPO_ROOT, "deploy/recycle-container.sh"), "utf8");
-  const expected = [...new Set([...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`))].sort();
+  const expected = [...new Set([
+    "deploy/runtime-env-vars.sh",
+    ...[...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`),
+  ])].sort();
   assert.ok(expected.includes("deploy/resource-policy.sh") && expected.length > 5, "the scripts it loads were found");
 
   const host = laggingHost(t, { launcher: recycle });

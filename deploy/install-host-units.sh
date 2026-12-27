@@ -728,7 +728,12 @@ deploy_launch_paths() {
   local script="$CHECKOUT/deploy/recycle-container.sh" loaded
   loaded="$(grep -oE '\$\{SCRIPT_DIR\}/[A-Za-z0-9_-]+\.sh' "$script" 2>/dev/null | sed 's|^.*/|deploy/|' | sort -u)" || return 1
   [ -n "$loaded" ] || return 1
-  printf 'deploy/recycle-container.sh\n%s\n' "$loaded"
+  # runtime-env-vars.sh is sourced through RUNTIME_ENV_VARS_FILE, not SCRIPT_DIR.
+  # It still changes the arguments carried by a replacement container.
+  printf '%s\ndeploy/runtime-env-vars.sh\n' "$loaded" | sort -u | {
+    printf 'deploy/recycle-container.sh\n'
+    cat
+  }
 }
 
 # Returns 0 when this tick leaves the lag to a restart in place: one was asked for now, or is still inside its wait.
