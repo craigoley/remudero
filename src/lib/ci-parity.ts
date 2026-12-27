@@ -3765,6 +3765,8 @@ export interface PreflightFastDeps {
   stepLog?: PreflightStepLog;
   /** W1-T11818: the light job set. `rule-checks` is not run and `census-precheck` answers its cheap counts only; both stay required in hosted CI. */
   light?: boolean;
+  /** Only the commands are wanted (`rmd preflight --ahead`): the report-only rule-suite line is left to the run itself. */
+  commandsOnly?: true;
   spawn?: PreflightSpawn;
   /** Test seam — production reads the repo's real package.json. */
   packageJsonText?: string;
@@ -4076,7 +4078,7 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
       });
     }
   }
-  if (!consumer && !deps.light && (authorStatic || gateSteps.some(({ runner }) => runner === "rule-checks"))) {
+  if (!consumer && !deps.light && !deps.commandsOnly && (authorStatic || gateSteps.some(({ runner }) => runner === "rule-checks"))) {
     const base = (authorStatic ? flagValue(process.argv.slice(2), "--from") : undefined) ?? "origin/main";
     try {
       const { ruleSuiteShadowLine } = require("../../scripts/record-rule-suite-reads.mjs") as {
