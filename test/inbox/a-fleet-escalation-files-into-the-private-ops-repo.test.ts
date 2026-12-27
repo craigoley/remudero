@@ -221,7 +221,7 @@ test("W1-T18170 criterion 3: public and unreadable routed destinations file nowh
     assert.deepEqual(gh.calls, [visibilityRead]);
 
     const asyncIssues = ghIssueGatewayAsync(CODE.owner, CODE.repo, { ...route, exec: async (args) => gh.exec(args) });
-    await assert.rejects(() => withLiveWritesAllowed(() => asyncIssues.create("title", "body", [])), {
+    await assert.rejects(async () => withLiveWritesAllowed(() => asyncIssues.create("title", "body", [])), {
       message: `no escalation issue is filed: ${reason}`,
     });
     assert.deepEqual(gh.calls, [visibilityRead, visibilityRead]);
