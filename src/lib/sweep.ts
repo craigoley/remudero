@@ -39411,8 +39411,15 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
       unadoptedPostedReviews.set(memoryKey, { reading: postedReviewReading(pr), headSha: pr.headSha, reasons });
-      if (rejection !== undefined && !reasons.has(rejection)) {
-        reasons.add(rejection);
+      // The process-local set avoids repeated writes during one daemon lifetime. The ledger is
+      // the durable source of truth across restarts, so consult it before recording the same
+      // rejected evidence again.
+      const alreadyRecorded = rejection !== undefined && readLedger().some((row) =>
+        row.step === "sweep.review_evidence_recovery_failed" && row.pr_number === pr.prNumber &&
+        row.head_sha === pr.headSha && row.reason === rejection);
+      const alreadyKnown = rejection !== undefined && reasons.has(rejection);
+      if (rejection !== undefined) reasons.add(rejection);
+      if (rejection !== undefined && !alreadyKnown && !alreadyRecorded) {
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
           outcome: "rejected", pr_number: pr.prNumber, head_sha: pr.headSha, reason: rejection });
       }
