@@ -596,6 +596,7 @@ deploy_code_busy_handoff() {
   local container="${1:-}" code install_head daemon_head rc=0
   daemon_code_resolve 2>/dev/null || :
   code="${DAEMON_CODE:-$STATE_DIR/remudero}"
+  DEPLOY_CODE_LAGS=0
   [ "${DEPLOY_CODE_BUSY:-0}" = 1 ] || return 1
   deploy_code_clean || return 1
   if ! install_head="$(GIT_OPTIONAL_LOCKS=0 git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null)" || [ -z "$install_head" ] ||
@@ -618,6 +619,7 @@ deploy_code_busy_handoff() {
       return 0
     fi
     echo "rmd-relaunch: deploy code -- busy, and daemon tree ${daemon_head} lacks install head ${install_head}'s deploy logic (${DEPLOY_LOGIC_PATHS[*]}); deferring." >&2
+    DEPLOY_CODE_LAGS=1
     deploy_logic_lag_pressure "$container" "$daemon_head"
     return 1
   fi
@@ -1379,9 +1381,6 @@ trap edge_heal_on_exit EXIT
 EDGE_HEAL
 }
 
-# Serve has no daemon watchdog of its own. Give its existing guarded controller one
-# owner: the core watchdog, including legacy core installs. Satellites must not race
-# the same sample/learned ceiling. This runs inside the normal non-boot tuning guard.
 # W1-T19292 -- A TICK THAT PUTS OFF deploy-run STILL LOOKS AFTER serve. The serve step is a part of deploy-run, which a busy
 # tick skips while the daemon's tree lacks the newest deploy code. On 2026-12-27 a failed serve replace was due again at
 # 01:07Z, and the nine ticks up to 01:52Z ended before they asked. serve waits for no worker, so its step runs alone, from
@@ -1392,7 +1391,7 @@ render_serve_step() {
 WATCHDOG_RECYCLE_RAN=0
 watchdog_serve_step() {
   local out rc=0
-  [ "$WATCHDOG_RECYCLE_RAN" = 0 ] && [ -x "$CHECKOUT/bin/rmd" ] || return 0
+  [ "${DEPLOY_CODE_LAGS:-0}" = 1 ] && [ "$WATCHDOG_RECYCLE_RAN" = 0 ] && [ -x "$CHECKOUT/bin/rmd" ] || return 0
   out="$(cd "$CHECKOUT" && RMD_SELF_SYNC_DONE=1 RMD_RESOURCE_POLICY_REGISTRY="$INSTANCE_REGISTRY" \
     watchdog_deploy_run "$CHECKOUT/bin/rmd" deploy-run --serve-only --state-root "$STATE_DIR")" || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
@@ -1403,6 +1402,9 @@ watchdog_serve_step() {
 SERVE_STEP
 }
 
+# Serve has no daemon watchdog of its own. Give its existing guarded controller one
+# owner: the core watchdog, including legacy core installs. Satellites must not race
+# the same sample/learned ceiling. This runs inside the normal non-boot tuning guard.
 render_serve_memory_tuning() {
   case "${INSTANCE_NAME:-core}" in core) : ;; *) return 0 ;; esac
   cat <<'SERVE_MEMORY_TUNING'
