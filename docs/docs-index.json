@@ -722,6 +722,12 @@
       "grepHint": "dispatch-overlap.ts forensics"
     },
     {
+      "path": "docs/forensics/docs-cost-anomaly-recurrence.md",
+      "title": "Docs cost anomaly recurrence",
+      "summary": "Docs-class cost anomalies recur: four distinct runs produced six findings in the",
+      "grepHint": "Docs cost anomaly recurrence"
+    },
+    {
       "path": "docs/forensics/doctor.md",
       "title": "doctor.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/doctor.ts`",
@@ -1796,6 +1802,12 @@
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
     },
     {
+      "path": "docs/recon/expedite-yield-filing-fallback.md",
+      "title": "Measure how often the expedite yield fires with both ready waits unknown, and whether a filing-date fallback would flip the pick",
+      "summary": "Both dependency-ready waits were unknown in 12 of 88 one-lane yields (13.6%). A filing-date fallback would have kept the ordinary head first in all 12 cases.",
+      "grepHint": "Measure how often the expedite yield fires with both ready waits unknown, and whether a filing-date fallback would flip the pick"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -1824,6 +1836,12 @@
       "title": "Fix round: security-policy verdict and no-log cause — sites on main",
       "summary": "Read-only recon (W1-T18690). Lines are as of this worktree's HEAD (94c935cc51) and drift; every site below still holds.",
       "grepHint": "Fix round: security-policy verdict and no-log cause — sites on main"
+    },
+    {
+      "path": "docs/recon/fix-round-task-trailer-source-and-pr-body-fallback.md",
+      "title": "Trace fix-round task-trailer sourcing and the PR-body fallback point",
+      "summary": "Fix-round task attribution belongs in harness commit-message construction.",
+      "grepHint": "Trace fix-round task-trailer sourcing and the PR-body fallback point"
     },
     {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",

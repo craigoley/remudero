@@ -68,8 +68,9 @@ int main(int argc, char **argv)
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof addr.sun_path) return USAGE;
-    strcpy(addr.sun_path, path);
+    const size_t path_bytes = strlen(path) + 1;
+    if (path_bytes > sizeof addr.sun_path) return USAGE;
+    memcpy(addr.sun_path, path, path_bytes);
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return refuse("no socket");

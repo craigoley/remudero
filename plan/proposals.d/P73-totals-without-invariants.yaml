@@ -36,6 +36,8 @@
 # R152: the class table holds 39 runs against the type table's 40 at the same $24.401 and 60 turns, so one zero-cost
 # run reaches one table only; closure prints docs as 2 merged of 1 attempt. The 37 union ships price $34.492 / 54 turns
 # against the window's $24.401.
+# R153: closure prints src 23 merges of 22 attempts (a merge rate of 1.045) and plan-lint 1 merge of 0 attempts: a
+# published rate whose numerator exceeds its own denominator, printed with no invariant check.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

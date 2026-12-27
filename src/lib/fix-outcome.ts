@@ -102,12 +102,14 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   outsideRoundContract?: readonly string[];
   hasInScopeEdits?: boolean;
   hasWorktreeEdits?: boolean;
+  /** W1-T19460: this round merges main into a conflicted head. A red that is not the round's own never answers the conflict. */
+  mergesMain?: boolean;
 }): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
     case "FIXED": return { kind: "commit" };
-    case "BASE_RED": return { kind: "verify-base" };
-    case "FLAKE": return { kind: "rerun-once" };
+    case "BASE_RED": return { kind: facts.mergesMain ? "commit" : "verify-base" };
+    case "FLAKE": return { kind: facts.mergesMain ? "commit" : "rerun-once" };
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/") && facts.refusedTests?.includes(path) !== true) : [];
