@@ -10808,7 +10808,7 @@ export async function coveragePrecheck(wt: string, ports: CoveragePrecheckPorts 
     const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
     if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
     return await judgeCoverage({
-      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran,
+      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran, onlyGaps: site === COVERAGE_BUILD_PUSH_SITE,
       head: () => (ports.head ?? ((w) => hostWorktreeGitAsync(w, ["rev-parse", "HEAD"]).then((t) => t.trim())))(wt),
       isUncovered: (output) => COVERAGE_UNCOVERED_HEADLINE.test(output),
       refusalText: coverageRefusalText,

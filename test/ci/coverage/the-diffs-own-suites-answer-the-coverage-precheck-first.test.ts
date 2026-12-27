@@ -19,8 +19,8 @@ const cut = run(null, "", { timedOut: true });
 const TAP = `not ok 1 - adds two numbers\n  ---\n  location: '/w/${OWN}:3:1'\n  ...`;
 const testFailed = run(1, `${TAP}\ndiff-coverage-local: the instrumented suite exited 1 -- this is a real test failure`);
 
-/** The build's push of a diff of one file with `importers` other direct importers and its own test. Its reach is always too wide. */
-async function precheck(t: TestContext, importers: number, results: CoverageRun[], rerun?: (at: string) => SuiteRerun) {
+/** The build's push of a diff of one file with `importers` other direct importers and its own test. Its reach is too wide unless one is given. */
+async function precheck(t: TestContext, importers: number, results: CoverageRun[], rerun?: (at: string) => SuiteRerun, reach = suites(2000)) {
   const { dir } = ownedFixtureDir(t, "own-suites");
   mkdirSync(join(dir, "test"));
   writeFileSync(join(dir, OWN), "");
@@ -29,7 +29,7 @@ async function precheck(t: TestContext, importers: number, results: CoverageRun[
   const verdict = await coveragePrecheck(dir, {
     changedFiles: () => [HUB, OWN, "test/removed.test.ts"],
     narrow: () => { did.push("listed"); return narrowListing({ own: [OWN], importers: new Map([[HUB, [OWN, ...suites(importers)]]]) }); },
-    select: () => { did.push("selected"); return { suites: suites(2000), fullRun: false, reasons: [], recentOnly: { floor: [] } }; },
+    select: () => { did.push("selected"); return { suites: reach, fullRun: false, reasons: [], recentOnly: { floor: [] } }; },
     manifest: () => ({ thresholdMs: 5000, files: {} }),
     head: () => "abc123",
     run: (_wt, asked) => { did.push("ran"); ran.push(asked); return results.shift() ?? assert.fail("no more runs expected"); },
@@ -70,7 +70,7 @@ test("the diff's own test failing at its head is found although its file has too
 });
 
 test("a narrow run that was cut off says so", async (t) => {
-  assert.match((await precheck(t, 3, [cut, cut])).reason, /too wide to precheck quickly.*; the 4 own and direct-importer suite\(s\) timed out over its 200000ms bound$/);
+  assert.match((await precheck(t, 3, [gap, cut])).reason, /too wide to precheck quickly.*; the 4 own and direct-importer suite\(s\) timed out over its 200000ms bound$/);
   const refused = run(null, "", { spawnError: "no sandbox" });
   assert.match((await precheck(t, 3, [refused, refused])).reason, /own and direct-importer suite\(s\) spawn failed: no sandbox$/);
 });
@@ -79,4 +79,54 @@ test("a scoped run may take the time its suite ceiling admits, and longer only w
   assert.equal(scopedCoverageBoundMs(36_596, 2, 5000), 200_000, "24 suites were killed at 73,192 ms while they wrote their report");
   assert.equal(scopedCoverageBoundMs(0, 2, 5000), 200_000, "a new suite has no measured time");
   assert.equal(scopedCoverageBoundMs(150_000, 2, 5000), 300_000);
+});
+
+test("a build's wider run leaves out the importers of a file that its own tests already covered", async (t) => {
+  const { dir } = ownedFixtureDir(t, "only-gaps");
+  mkdirSync(join(dir, "test"));
+  writeFileSync(join(dir, OWN), "");
+  const DONE = "src/done.ts";
+  const precheckAt = async (site: string, reach: number, results: CoverageRun[]) => {
+    const ran: string[][] = [];
+    const verdict = await coveragePrecheck(dir, {
+      changedFiles: () => [HUB, DONE, OWN],
+      narrow: () => narrowListing({ own: [OWN], importers: new Map([[HUB, ["test/hub.test.ts"]], [DONE, ["test/done.test.ts"]]]),
+        readers: new Map([[HUB, ["test/reads-hub.test.ts"]], [DONE, ["test/reads-done.test.ts"]]]) }),
+      select: () => ({ suites: suites(reach), fullRun: false, reasons: [], recentOnly: { floor: [] } }),
+      manifest: () => ({ thresholdMs: 5000, files: {} }),
+      head: () => "abc123",
+      run: (_wt, asked) => { ran.push(asked); return results.shift() ?? assert.fail("no more runs expected"); },
+    }, site);
+    return { verdict, wider: ran[1], runs: ran.length };
+  };
+  const all = ["test/done.test.ts", "test/hub.test.ts", OWN, "test/reads-done.test.ts", "test/reads-hub.test.ts"];
+  const build = await precheckAt("fallback_push", 2000, [gap, gap]);
+  assert.deepEqual(build.wider, ["test/hub.test.ts", OWN, "test/reads-hub.test.ts"]);
+  assert.equal(build.verdict.outcome, "uncovered-narrow", "the gap is still reported");
+  assert.deepEqual((await precheckAt("fallback_push", 3, [gap, covered])).wider, all, "a reach that fits decides, so nothing is left out");
+  assert.deepEqual((await precheckAt("rung.fix_push", 2000, [gap, gap])).wider, all, "a fix round's push refuses on a failing importer, so it runs them all");
+  assert.deepEqual((await precheckAt("fallback_push", 2000, [run(1, "no report"), covered])).wider, all, "a run that names no gap settles nothing");
+});
+
+test("a diff's own tests that ran out of time are not run again inside a wider run", async (t) => {
+  const why = /; the diff's 1 own suite\(s\) timed out over its 200000ms bound: test\/own\.test\.ts$/;
+  const tooWide = await precheck(t, 3, [cut]);
+  assert.deepEqual(tooWide.ran, [[OWN]]);
+  assert.equal(tooWide.verdict.outcome, "unavailable");
+  assert.match(tooWide.reason, why);
+
+  const fits = [OWN, ...suites(3)];
+  const others = await precheck(t, 3, [cut, covered], undefined, fits);
+  assert.deepEqual(others.ran, [[OWN], suites(3)], "a reach that fits runs without them");
+  assert.equal(others.verdict.outcome, "covered");
+  assert.match(others.reason, why, "and a pass still names them");
+  const left = await precheck(t, 3, [cut, gap], undefined, fits);
+  assert.equal(left.verdict.outcome, "unavailable", "they may cover the lines that the others leave");
+  assert.match(left.reason, /^3 other scoped suite\(s\) leave added src lines uncovered; /);
+  const alone = await precheck(t, 0, [cut], undefined, [OWN]);
+  assert.deepEqual(alone.ran, [[OWN]]);
+  assert.match(alone.reason, /^no other scoped suite gave an answer; /);
+
+  const control = await precheck(t, 3, [gap, gap, gap], undefined, [...fits, "test/older.test.ts"]);
+  assert.ok(control.ran[2]!.includes(OWN), "suites that ended in time stay in the reach");
 });
