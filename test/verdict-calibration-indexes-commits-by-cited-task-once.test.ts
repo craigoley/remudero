@@ -15,6 +15,9 @@ import {
   CITATION_LEFT_RE,
   CITATION_RIGHT_RE,
   CITATION_RUN_RE,
+  FIX_TYPE_RE,
+  REVERT_TYPE_RE,
+  REVERTED_SHA_RE,
   parseGitEventDump,
   verdictCalibrationReport,
   type GitCommitEvent,
@@ -287,4 +290,35 @@ test("W1-T6301: indexed merge, revert and follow-up answers match the per-commit
       armsClassified: measured.length,
     },
   );
+});
+
+test("W1-T19452 criterion 1: commit texts are matched once per report, not once for every verdict", () => {
+  const day = (n: number) => new Date(Date.UTC(2026, 6, 1) + n * 3_600_000).toISOString();
+  const commits = Array.from({ length: 60 }, (_, i): FixtureCommit => ({ sha: String(i).padStart(40, "0"), ts: day(i),
+    subject: `feat: change ${i} (W1-T${i})`, body: "plain", files: [`src/${i}.ts`] }));
+  const dump = dumpOf(commits);
+  // `RegExp.prototype.test` runs through `exec`, so one counter sees every match.
+  const matchesFor = (verdicts: number): number => {
+    const exec = RegExp.prototype.exec;
+    let calls = 0;
+    RegExp.prototype.exec = function (this: RegExp, text: string) { calls++; return exec.call(this, text); };
+    try {
+      verdictCalibrationReport(Array.from({ length: verdicts }, (_, i) => row(`W1-T${i}`, day(i))), dump);
+    } finally {
+      RegExp.prototype.exec = exec;
+    }
+    return calls;
+  };
+  const extra = matchesFor(40) - matchesFor(20);
+  assert.ok(extra < 20 * 10, `20 more verdicts cost ${extra} more matches; a scan of all commits for each costs over ${20 * 20}`);
+});
+
+test("the revert and fix patterns accept their own commit texts and reject near misses", () => {
+  const sha = "a".repeat(40);
+  assert.equal(REVERTED_SHA_RE.exec(`This reverts commit ${sha}.`)?.[1], sha);
+  assert.equal(REVERTED_SHA_RE.test("This reverts commit abc12."), false, "too short to name a commit");
+  assert.equal(REVERT_TYPE_RE.test('Revert "feat: x (W1-T1)"'), true);
+  assert.equal(REVERT_TYPE_RE.test("feat: reverted rows are shown"), false);
+  assert.equal(FIX_TYPE_RE.test("fix(review): x"), true);
+  assert.equal(FIX_TYPE_RE.test("fixture: x"), false);
 });

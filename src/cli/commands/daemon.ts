@@ -491,7 +491,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
   if (foundryEndpoint || foundryKey) {
     if (!foundryEndpoint || !foundryKey) {
       for (const name of Object.keys(FOUNDRY_CLAUDE_PRICES)) unreadableDeployments.add(name);
-      errors.add(`Foundry Claude cash requires both ${FOUNDRY_CLAUDE_ENDPOINT_ENV} and ${FOUNDRY_CLAUDE_API_KEY_ENV}`);
+      errors.add(`Foundry Claude cash requires both ${FOUNDRY_CLAUDE_ENDPOINT_ENV} and RMD_FOUNDRY_CLAUDE_API_KEY`);
     } else {
       try {
         const base = new URL(foundryEndpoint);

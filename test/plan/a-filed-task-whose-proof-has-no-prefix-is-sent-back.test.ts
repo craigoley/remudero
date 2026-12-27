@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parse as parseYaml } from "yaml";
 
 import * as inbox from "#src/lib/inbox.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
@@ -55,6 +56,28 @@ const filedRefusals = (t: Parameters<typeof ownedFixtureDir>[0], proof: string):
   writeFileSync(join(root, "plan", "tasks.d", "W1-T910-filed.yaml"), record("W1-T910", proof));
   return lintFiledTasks(root, ["W1-T910"]).filter((v) => v.check === "proof-dialect" && v.severity === "block").map((v) => v.message);
 };
+
+test("plan gate grep-absent criterion 1: a removal proof that names its file is accepted by every pre-PR check", (t) => {
+  const proof = "grep-absent: obsolete counter in test/serve-orphan-teardown.test.ts";
+  assert.deepEqual(inbox.lintDraftedFragment(record("NEW-1", proof), "P1").filter((v) => v.check === "proof-dialect"), []);
+  assert.deepEqual(filedRefusals(t, proof), []);
+  const [task] = parseYaml(record("W1-T910", proof), { version: "1.1" }) as Record<string, unknown>[];
+  assert.deepEqual(opsGateShapeProblems(task!), []);
+});
+
+test("plan gate grep-absent criterion 2: a removal proof that names no file is refused by every pre-PR check", (t) => {
+  for (const proof of ["grep-absent: obsolete counter", "grep-absent: obsolete counter in", "grep-absent: obsolete counter in src/hud.ts extra", "grep-absent: in src/hud.ts"]) {
+    const drafted = inbox.lintDraftedFragment(record("NEW-1", proof), "P1").filter((v) => v.check === "proof-dialect");
+    assert.equal(drafted.length, 1, `draft: ${proof}`);
+    assert.equal(drafted[0]!.severity, "block");
+    assert.match(drafted[0]!.message, /needs an explicit `in <path>` clause/, proof);
+    const filed = filedRefusals(t, proof);
+    assert.equal(filed.length, 1, `filed: ${proof}`);
+    assert.match(filed[0]!, /needs an explicit `in <path>` clause/, proof);
+    const [task] = parseYaml(record("W1-T910", proof), { version: "1.1" }) as Record<string, unknown>[];
+    assert.deepEqual(opsGateShapeProblems(task!), ["acceptance item 1 has a 'grep-absent:' proof that names no file"], proof);
+  }
+});
 
 test("W1-T18828 criterion 1: a proof without a prefix is refused before its plan PR opens", (t) => {
   assert.ok(parseWhitelistedProof(BARE), "setup: core's own linter can run this proof, so nothing else refuses it");

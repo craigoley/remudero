@@ -60,6 +60,7 @@ import {
   type LedgerUnionRecordReadOptions,
   ledgerStepsSeen,
   type LedgerStepsSeen,
+  ledgerLineDigests,
 } from "./ledger-union.js";
 import { noteLedgerColdReach } from "./ledger-cold-index.js";
 import {
@@ -1510,8 +1511,8 @@ export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
 export interface FixLineageCadencePorts {
   stateDir: string;
   clock?: Clock;
-  /** The `rmd fix-lineage-replay` entry over its production ports. */
-  replay: (argv: string[]) => number | Promise<number>;
+  /** The `rmd fix-lineage-replay` entry over its production ports. It tells `onStopped` which hold stopped it. */
+  replay: (argv: string[], onStopped: (reason: string) => void) => number | Promise<number>;
 }
 
 function mintFixLineageProposals(rows: readonly Record<string, unknown>[], stateDir: string) {
@@ -1575,14 +1576,16 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
     let sample = fixLineageSample(rows, now);
     pendingCases = sample.cases.length;
     let code = 0;
+    let stopped: string | undefined;
     if (pendingCases > 0) {
       // The cadence is the opt-in: it sets the flag a hand run must pass.
-      code = await ports.replay(["--sample", "--confirm-spend"]);
+      code = await ports.replay(["--sample", "--confirm-spend"], reason => { stopped = reason; });
       rows = await read();
       sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
-      ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
+      ...(code === 0 ? {} : { refusedReason: stopped !== undefined ? `the replay stopped because no worker may start: ${stopped}; a later run goes on`
+        : `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
       pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
         fullSets: sample.fullSets, buildNotReadCases: sample.buildNotRead }, ...mintFixLineageProposals(rows, ports.stateDir) };
   } catch (error) {
@@ -2804,8 +2807,15 @@ export async function writeSpendPerMergedDays(opts: MeasurementCadenceReportOpts
   const days = finishedUtcDays(now.getTime(), SPEND_PER_MERGED_DAYS);
   const sinceTs = `${days.at(-1)!}T00:00:00.000Z`;
   let unread = 0;
-  const read = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, where: isSpendPerMergedInput,
-    onUnreadArchive: () => { unread++; }, onUnreadLive: () => { unread++; } });
+  const onUnread = { onUnreadArchive: () => { unread++; }, onUnreadLive: () => { unread++; } };
+  // OBSERVED 2026-12-27: each of four runs a day read seven days of archives for 384 to 627 s, also when every finished
+  // day had its row. So only the days' own rows are read first, and each archive keeps them.
+  const steps = [SPEND_PER_MERGED_DAILY_STEP];
+  const daily = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, step: steps, ...onUnread,
+    rotationLines: ledgerLineDigests(opts.stateDir, { holder: "spend-per-merged-days", version: "1", steps }) });
+  const have = new Set(daily.filter(row => typeof row.ts === "string" && row.ts >= sinceTs).map(row => row.day));
+  if (unread > 0 || days.every(day => have.has(day))) return [];
+  const read = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, where: isSpendPerMergedInput, ...onUnread });
   if (unread > 0) return [];
   const rows = read.filter(row => typeof row.ts === "string" && row.ts >= sinceTs);
   const recorded = new Set(rows.filter(row => row.step === SPEND_PER_MERGED_DAILY_STEP).map(row => row.day));

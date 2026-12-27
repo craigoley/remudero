@@ -23,6 +23,7 @@
  * decomposition step that lifts those shared REST readings into their own lib module could then
  * have both run-task.ts and this file import the ONE copy; noted as a follow-up, not done here.
  */
+import { logText } from "./log-text.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { systemClock, type Clock } from "./clock.js";
 import { RmdError } from "./errors.js";
@@ -522,7 +523,7 @@ function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof o
     const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
     return modeOf(prUrl, row.user?.login);
   } catch (error) {
-    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`.replace(/[\r\n]+/g, " "));
+    console.error(`### rmd: the author of ${logText(prUrl)} cannot be read (${logText((error as Error)?.message ?? error)}) — its merge waits for the risk judge`);
     return "block";
   }
 }
@@ -532,7 +533,7 @@ export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) =
   try {
     return mapRestPr((await fetch(headShaRestArgs(prUrl))) as RestPullRow).authorLogin;
   } catch (error) {
-    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`.replace(/[\r\n]+/g, " "));
+    console.error(`### rmd: the author of ${logText(prUrl)} cannot be read (${logText((error as Error)?.message ?? error)}) — its ruling waits for the next pass`);
     return undefined;
   }
 }
