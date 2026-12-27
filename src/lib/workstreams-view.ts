@@ -33,6 +33,7 @@ import { buildOperatorActivityProjection, OPERATOR_ACTIVITY_CONTRACT_VERSION, OP
 import type { Plan } from "./plan.js";
 import type { ReadModelDb } from "./read-model-db.js";
 import { defaultCreditOverridePath, defaultCreditStorePath, projectPlan, readLedgerLines, readLedgerUnionBounded, SERVE_KEEPS_CREDITS_IN_MEMORY, STATUS_BOARD_MIN_ROTATIONS, STATUS_BOARD_WINDOW_MS, type LedgerFsDeps, type LedgerLines, type StatusProjection } from "./status.js";
+import { serveBoardCatalogs, type BoardCatalogClient } from "./serve-plan-reload.js";
 import { threadPlan, threadPlanPin } from "./thread-plan.js";
 import { judgeSource } from "./view-freshness.js";
 import type { ShadowLegacy } from "./view-shadow.js";
@@ -65,6 +66,7 @@ export interface WorkstreamsViewOptions<S extends { instance: string; newestTs: 
   builtRowWindowMs?: number;
   /** Seams; production reads the checkout's plan, the persisted GitHub snapshot, the live ledger and git. */
   readPlan?: (instance: NowInstance) => Plan;
+  catalogs?: BoardCatalogClient;
   github?: (instance: NowInstance) => Gateway;
   planBehind?: (instance: NowInstance) => PlanBehind;
 }
@@ -305,15 +307,23 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     const [owner, repo] = (instance.repo ?? "/").split("/");
     return [owner ?? "", repo ?? ""];
   };
+  const publicPlans = new Map<string, Plan>();
   const readPlan = opts.readPlan ?? ((instance: NowInstance): Plan => {
     const path = nowPlanPath(instance);
     if (!path) throw new Error(`instance ${instance.name} names no repository, so it has no plan`);
-    return threadPlan(path);
+    const plan = threadPlan(path);
+    publicPlans.set(instance.name, plan);
+    const catalog = opts.catalogs ? opts.catalogs.current(plan, instance.ledgerDir)
+      : serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, "ledger.ndjson") });
+    return catalog?.outcome === "ok" ? catalog.plan ?? plan : plan;
   });
   const planKey = (instance: NowInstance): string => {
     if (opts.readPlan) return "injected";
     const path = nowPlanPath(instance);
-    return path ? planStamp(path) + threadPlanPin(path) : "none";
+    const plan = publicPlans.get(instance.name);
+    const revision = opts.catalogs?.revision(instance.ledgerDir)
+      ?? (plan ? serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, "ledger.ndjson") })?.observedAt : undefined);
+    return path ? `${planStamp(path)}${threadPlanPin(path)}:${revision ?? "off"}` : "none";
   };
   const github = opts.github ?? ((instance: NowInstance): Gateway => snapshotGithub(dirname(instance.ledgerDir), ...ownerRepo(instance)));
   const githubKey = (instance: NowInstance): string => (opts.github ? "injected" : snapshotGeneration(dirname(instance.ledgerDir), ...ownerRepo(instance)));

@@ -282,7 +282,8 @@ function coreUnits(config: NonNullable<SlowLaneConfig["inbox"]>, clock: Clock, l
         const refused = outcomes.filter(outcome => outcome.outcome === "refused");
         if (proposed.length || unknown.length || refused.length) log("feedback.hand_route_reconciled", { proposed, unknown: unknown.length, refused: refused.length, reasons: [...new Set([...unknown, ...refused].map(outcome => outcome.reason))] });
       }
-      return { views: [{ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: withSource(materializeFeedbackView({ root: deps.root, planPath: deps.planPath, stateRoot: deps.inboxRoot }, deps.statusGithub, clock), github) }] };
+      await catalog?.settle(catalogRoot);
+      return { views: [{ view: FEEDBACK_VIEW_NAME, version: FEEDBACK_VIEW_VERSION, bodies: withSource(materializeFeedbackView({ root: deps.root, planPath: deps.planPath, stateRoot: deps.inboxRoot, ledgerPath: deps.ledgerPath }, deps.statusGithub, clock, plan => catalog?.referentPlan(plan, catalogRoot) ?? plan), github) }] };
     },
   };
   return [inbox, feedback];
