@@ -44,6 +44,15 @@ function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
   return violations;
 }
 
+function workerPushExample(): { marker: string; call: string } {
+  const path = "src/cli/commands/run-task-verb.ts";
+  const lines = readFileSync(join(REPO_ROOT, path), "utf8").split(/\r?\n/);
+  const index = lines.findIndex((line) => line.trim() === "await gitPushRunBranchAsync(cwd);");
+  assert.ok(index > 0, `expected to find the worker push in ${path}`);
+  const previous = lines[index - 1].trim();
+  return { marker: previous.startsWith("//") ? previous : "", call: lines[index].trim() };
+}
+
 test("every live push call site under src declares its head post-condition or a named exemption", () => {
   const paths = globSync("src/**/*", { cwd: REPO_ROOT }).filter((path) => /\.[cm]?[jt]sx?$/.test(path)).sort();
   assert.ok(paths.includes("src/run-task.ts"), "the census must read the repository's src tree");
@@ -53,25 +62,35 @@ test("every live push call site under src declares its head post-condition or a 
 });
 
 test("an exemption marker with no reason or an unknown reason fails the census", () => {
+  const { marker, call } = workerPushExample();
   const sources = new Map([
+    ["src/worker-push.ts", `${marker}\n${call}`],
+    ["src/missing.ts", `${marker.replace(/:.*/, ":")}\n${call}`],
+    ["src/unknown.ts", `${marker.replace(/:.*/, ": retry")}\n${call}`],
     ["src/bare.ts", "gitPushRunBranch(tree);"],
-    ["src/missing.ts", "// head-postcondition-exempt:\nawait gitPushRunBranchAsync(tree);"],
-    ["src/unknown.ts", "// head-postcondition-exempt: retry\nawait (deps.push ?? gitPushRunBranchAsync)(tree);"],
     ["src/guarded-with-invalid-marker.ts", "// head-postcondition-exempt: retry\ngitPushRunBranch(tree, { expectedHeadSha });"],
     ["src/separated.ts", "// head-postcondition-exempt: filing\n\ngitPushRunBranch(tree);"],
     ["src/valid.ts", "// head-postcondition-exempt: publication\nawait (deps.push ?? gitPushRunBranchAsync)(tree);"],
     ["src/multiline.ts", "// head-postcondition-exempt: worker-commit\nawait (\n  deps.push ?? gitPushRunBranchAsync\n)(tree);"],
   ]);
   assert.deepEqual(unguardedPushes(sources), [
-    "src/bare.ts:1: gitPushRunBranch",
     "src/missing.ts:2: gitPushRunBranchAsync",
     "src/unknown.ts:2: gitPushRunBranchAsync",
+    "src/bare.ts:1: gitPushRunBranch",
     "src/guarded-with-invalid-marker.ts:2: gitPushRunBranch",
     "src/separated.ts:3: gitPushRunBranch",
   ]);
 });
 
 test("a push call that passes expectedHeadSha needs no exemption marker", () => {
+  const { marker, call } = workerPushExample();
+  const guardedCall = call.replace("(cwd)", "(cwd, { expectedHeadSha })");
+  assert.deepEqual(unguardedPushes(new Map([
+    ["src/exempt-worker-push.ts", `${marker}\n${call}`],
+    ["src/guarded-worker-push.ts", guardedCall],
+    ["src/undeclared-worker-push.ts", call],
+  ])), ["src/undeclared-worker-push.ts:1: gitPushRunBranchAsync"]);
+
   const source = [
     'import { gitPushRunBranch, gitPushRunBranchAsync } from "#src/lib/git-push.js";',
     "function checkpoint(push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync) { return push(tree); }",
