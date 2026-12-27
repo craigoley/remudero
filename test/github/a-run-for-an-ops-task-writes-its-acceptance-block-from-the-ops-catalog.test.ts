@@ -44,7 +44,7 @@ const result = (text: string): WorkerResult => ({
   tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false,
 });
 
-async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mode: "reported" | "created" = "reported", acceptance: readonly AcceptanceCriterion[] = criteria, refusal?: "ownership" | "normalization" | "slow-write" | "target" | "body" | "race" | keyof typeof CORE_REFUSALS) {
+async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mode: "reported" | "created" = "reported", acceptance: readonly AcceptanceCriterion[] = criteria, refusal?: "ownership" | "normalization" | "slow-write" | "target" | "body" | "race" | "graphql-limit" | "empty-body" | keyof typeof CORE_REFUSALS) {
   const root = gitRepo({ scope: t }), origin = gitRepo({ bare: true, scope: t }), seed = gitRepo({ scope: t });
   const targetRepo = catalog === "core" ? CORE_TARGET : "remudero";
   mkdirSync(join(seed.dir, "plan")); writeFileSync(join(seed.dir, "plan", "tasks.yaml"), catalog === "public" ? yaml(acceptance) : "[]\n");
@@ -73,7 +73,9 @@ async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mo
     ? `https://github.com/different-owner/${targetRepo}/pull/7` : `https://github.com/craigoley/${targetRepo}/pull/7`;
   const body = `Worker prose to preserve for a public task. ${PRIVATE.join(" ")}\n\nAcceptance:\n- old criterion | grep: old in src/fixture.ts\n\nRemudero-Task: ${ID}`;
   const bodyFile = join(root.dir, "public-pr-body.json");
-  writeFileSync(bodyFile, JSON.stringify({ body }));
+  const pull = (over: Record<string, unknown> = {}): string =>
+    JSON.stringify({ number: 7, state: "open", merged: false, head: { sha: "c".repeat(40), ref: branch }, body, ...over });
+  writeFileSync(bodyFile, pull());
   const text = yaml(acceptance), hash = (s: string) => createHash("sha1").update(s).digest("hex");
   const commit = hash(text), tree = hash(commit + "root"), plan = hash(commit + "plan"), blob = hash(`blob ${Buffer.byteLength(text)}\0${text}`);
   const base = "repos/fixture-private/ops";
@@ -92,10 +94,10 @@ async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mo
     { when: "pulls?", stdout: "[]" },
     { when: "--method POST repos/", stdout: JSON.stringify({ html_url: url, number: 7 }) },
     { when: "PATCH repos/", stdout: "{}", delaySeconds: refusal === "slow-write" ? 1 : 0, exit: refusal === "normalization" ? 1 : 0, stderr: refusal === "normalization" ? "fixture normalization refused" : "" },
-    { when: "--json body", ...(refusal === "race"
-      ? { stdoutFile: bodyFile, delaySeconds: 1 } : { stdout: JSON.stringify({ body: refusal === "body" ? null : body }) }) },
+    ...(refusal === "graphql-limit" ? ["pr view", "pr list", "graphql"].map((when) => ({ when, exit: 1, stderr: "GraphQL: API rate limit already exceeded" })) : []),
     { when: "pr view", stdout: JSON.stringify({ headRefName: refusal === "ownership" ? "run-W1-T900009-other" : branch, body, number: 7 }) },
-    { when: "/pulls/7", stdout: JSON.stringify({ number: 7, state: "open", merged: false, head: { sha: "c".repeat(40) } }) },
+    { when: "/pulls/7", ...(refusal === "race" ? { stdoutFile: bodyFile, delaySeconds: 1 }
+      : { stdout: pull(refusal === "body" ? { body: undefined } : refusal === "empty-body" ? { body: null } : {}) }) },
     { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "queued" }] }) },
     { when: "/status", stdout: JSON.stringify({ statuses: [] }) },
     { when: "pr edit", stdout: "" },
@@ -109,10 +111,10 @@ async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mo
   }, 5) : undefined;
   let raceChanged = false;
   const raceTimer = refusal === "race" ? setInterval(() => {
-    const completedReads = gh.events().filter(event => event.phase === "end" && event.args.includes("--json") && event.args.includes("body"));
+    const completedReads = gh.events().filter(event => event.phase === "end" && event.args.at(-1)?.endsWith("/pulls/7"));
     if (completedReads.length >= 1 && !raceChanged) {
       const replacement = `${bodyFile}.replacement`;
-      writeFileSync(replacement, JSON.stringify({ body: "another owner changed this body" }));
+      writeFileSync(replacement, pull({ body: "another owner changed this body" }));
       renameSync(replacement, bodyFile);
       raceChanged = true;
     }
@@ -122,7 +124,7 @@ async function runFixture(t: TestContext, catalog: "ops" | "public" | "core", mo
   t.after(() => {
     try {
       if (refusal?.startsWith("core-")) assert.equal(workers, 0, "the refused source never starts a worker");
-      if (refusal !== undefined) {
+      if (refusal !== undefined && refusal !== "graphql-limit" && refusal !== "empty-body") {
         const writes = gh.events().filter(event => event.phase === "start" && event.args[0] === "api"
           && event.args.some(arg => ["POST", "PATCH", "PUT", "DELETE"].includes(arg)));
         assert.equal(writes.some(event => event.args.includes("POST") || event.args.includes("DELETE")), false);
@@ -344,6 +346,17 @@ test("a reported ops PR with a different owning branch refuses before a public w
 });
 test("a refused ops body normalization ends the real run before another public publication", async t => {
   await assert.rejects(runFixture(t, "ops", "reported", criteria, "normalization"), /ops public PR normalization refused/);
+});
+
+test("a build publishes its ops pull request body while the GraphQL limit is used up", async t => {
+  const f = await runFixture(t, "ops", "reported", criteria, "graphql-limit");
+  assert.ok(f.calls.some(args => args.includes("view")), "positive control: the run met the refused GraphQL reads");
+  assert.deepEqual(parseAcceptanceBlock(f.bodies.at(-1)!), criteria);
+  assert.equal(f.rows.some(row => row.step === "pr.body_normalize.error"), false);
+});
+test("a build publishes its ops pull request body over the null that REST answers for an empty one", async t => {
+  const f = await runFixture(t, "ops", "reported", criteria, "empty-body");
+  assert.deepEqual(parseAcceptanceBlock(f.bodies.at(-1)!), criteria);
 });
 
 test("the real ops publication write keeps the event loop responsive while its child is in flight", async t => {
