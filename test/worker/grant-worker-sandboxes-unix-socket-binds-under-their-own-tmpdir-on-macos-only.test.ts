@@ -1,7 +1,7 @@
 /** W1-T16452 — on macOS a worker's sandbox may bind unix sockets under its own TMPDIR, and nowhere else. */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { WorkerSettingsError, validateWorkerSettings } from "#src/lib/settings.js";
@@ -22,13 +22,13 @@ function scratch(t: TestContext): string {
   return dir;
 }
 
-function render(dir: string, name: string, templatePath = TEMPLATE): string {
-  return renderWorkerSettings({ templatePath, hooksDir: HOOKS, outPath: join(dir, name) });
+function render(dir: string, name: string, templatePath = TEMPLATE, workerTmpdir?: string, platform?: NodeJS.Platform): string {
+  return renderWorkerSettings({ templatePath, hooksDir: HOOKS, outPath: join(dir, name), workerTmpdir, platform });
 }
 
 const withNetwork = (network: unknown) => ({ sandbox: { ...BASE, network } });
 
-interface Spawned { settings: Rendered; tmpBase: string | undefined; tmpBaseLived: boolean }
+interface Spawned { settings: Rendered; fileSettings: Rendered; tmpBase: string | undefined; tmpBaseLived: boolean }
 
 /** What a real `spawnWorker` hands the CLI for the committed template's render, with a fake SDK and no keychain read. */
 async function spawned(dir: string, platform: NodeJS.Platform, env: Record<string, string> = {}): Promise<Spawned> {
@@ -48,7 +48,10 @@ async function spawned(dir: string, platform: NodeJS.Platform, env: Record<strin
       },
       queryFn: ((params: { options: { settings: Rendered; env: NodeJS.ProcessEnv } }) => {
         const tmpBase = params.options.env.CLAUDE_CODE_TMPDIR;
-        seen = { settings: params.options.settings, tmpBase, tmpBaseLived: tmpBase !== undefined && existsSync(tmpBase) };
+        const spawnFile = readdirSync(dir).find((name) => name.startsWith("rendered.json.") && name.endsWith(".json"));
+        const fileSettings = spawnFile === undefined ? JSON.parse(readFileSync(join(dir, "rendered.json"), "utf8")) as Rendered
+          : JSON.parse(readFileSync(join(dir, spawnFile), "utf8")) as Rendered;
+        seen = { settings: params.options.settings, fileSettings, tmpBase, tmpBaseLived: tmpBase !== undefined && existsSync(tmpBase) };
         return (async function* () {
           yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "fixture", total_cost_usd: 0, num_turns: 1 };
         })();
@@ -69,10 +72,11 @@ test("a darwin render grants unix-socket binds under the worker TMPDIR only", as
   const two = await spawned(dir, "darwin");
   const shared = claudeScratchRoot({ env: {}, platform: "darwin" })!;
 
-  for (const { settings, tmpBase, tmpBaseLived } of [one, two]) {
+  for (const { settings, fileSettings, tmpBase, tmpBaseLived } of [one, two]) {
     assert.ok(tmpBase !== undefined && tmpBaseLived, "the spawn's own temp base exists while the worker runs");
     assert.equal(dirname(tmpBase), shared);
     assert.deepEqual(settings.sandbox.network.allowUnixSockets, [sandboxTmpdir(tmpBase)]);
+    assert.deepEqual(fileSettings.sandbox.network.allowUnixSockets, [sandboxTmpdir(tmpBase)]);
     assert.equal("allowAllUnixSockets" in settings.sandbox.network, false);
     assert.doesNotThrow(() => validateWorkerSettings(settings));
     assert.equal(existsSync(tmpBase), false, "reaped with the spawn");
@@ -82,14 +86,16 @@ test("a darwin render grants unix-socket binds under the worker TMPDIR only", as
   const linux = await spawned(dir, "linux");
   assert.equal(linux.tmpBase, undefined, "linux keeps the CLI's default temp base");
   assert.equal("allowUnixSockets" in linux.settings.sandbox.network, false);
+  assert.equal("allowUnixSockets" in linux.fileSettings.sandbox.network, false);
 });
 
 test("a darwin spawn whose caller set CLAUDE_CODE_TMPDIR is granted that one and it is left in place", async (t) => {
   const dir = scratch(t);
   const own = scratch(t);
-  const { settings, tmpBase } = await spawned(dir, "darwin", { CLAUDE_CODE_TMPDIR: own });
+  const { settings, fileSettings, tmpBase } = await spawned(dir, "darwin", { CLAUDE_CODE_TMPDIR: own });
   assert.equal(tmpBase, own);
   assert.deepEqual(settings.sandbox.network.allowUnixSockets, [sandboxTmpdir(own)]);
+  assert.deepEqual(fileSettings.sandbox.network.allowUnixSockets, [sandboxTmpdir(own)]);
   assert.equal(existsSync(own), true, "the caller's directory is the caller's to remove");
 });
 
@@ -114,6 +120,15 @@ test("no worker settings render carries allowAllUnixSockets true", (t) => {
   writeFileSync(templatePath, JSON.stringify(withNetwork({ allowAllUnixSockets: true })));
   assert.throws(() => render(dir, "open.json", templatePath), WorkerSettingsError);
   assert.equal(existsSync(join(dir, "open.json")), false, "a refused template leaves no settings file behind");
+});
+
+test("a render grants only its explicit darwin worker TMPDIR", (t) => {
+  const dir = scratch(t);
+  const own = join(dir, "own");
+  const rendered = JSON.parse(readFileSync(render(dir, "darwin.json", TEMPLATE, own, "darwin"), "utf8")) as Rendered;
+  assert.deepEqual(rendered.sandbox.network.allowUnixSockets, [own]);
+  const linux = JSON.parse(readFileSync(render(dir, "linux.json", TEMPLATE, own, "linux"), "utf8")) as Rendered;
+  assert.equal("allowUnixSockets" in linux.sandbox.network, false);
 });
 
 test("validateWorkerSettings still refuses every sandbox input it refused before", () => {

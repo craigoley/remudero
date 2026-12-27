@@ -3872,6 +3872,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   // under a live sibling. runId stays the FIRST path component, so reclamation is unaffected, and only THIS call site opts in
   // (W1-T18, W1-T170, W1-T2463, W1-T2800).
   let ownScratch: string | undefined; // this spawn's darwin temp base, reaped beside its home
+  let spawnSettingsFile: string | undefined;
   try {
     // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
     // the redirected HOME's slot at it, so a LOCKED login keychain can no longer kill the spawn "Not logged in" at $0. A
@@ -3987,9 +3988,14 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
-    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
+    ownScratch = grantOwnTmpdirUnixSockets(undefined, childEnv, platform); // W1-T16452
+    spawnSettingsFile = platform === "darwin"
+      ? renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "", outPath: `${args.settingsFile}.${randomUUID()}.json`,
+        workerTmpdir: claudeScratchRoot({ env: childEnv, platform })!, platform })
+      : args.settingsFile;
+    validateWorkerSettingsFile(spawnSettingsFile);
+    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(spawnSettingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
-    ownScratch = grantOwnTmpdirUnixSockets(workerPolicy, childEnv, platform); // W1-T16452
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -4261,6 +4267,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // discarded until `logHomeReap` surfaced it. Capture the usage cache BEFORE the reap deletes it — see {@link
     // captureWorkerUsageProjection} (W1-T170, W1-T2441, W1-T2463, W1-T2516).
     captureWorkerUsageProjection(config.root, workerHome);
+    if (spawnSettingsFile !== undefined && spawnSettingsFile !== args.settingsFile) {
+      try { unlinkSync(spawnSettingsFile); } catch { /* a missing ephemeral settings file is already retired */ }
+    }
     // The logger is wrapped so a caller-supplied `logHomeReap` can never turn this previously-bulletproof teardown into a new
     // failure mode.
     const homeReapResult = reapWorkerHome(workerHomeRoot, workerHome);
@@ -5399,9 +5408,19 @@ export function renderWorkerSettings(opts: {
   templatePath: string;
   hooksDir: string;
   outPath: string;
+  workerTmpdir?: string;
+  platform?: NodeJS.Platform;
 }): string {
   const template = readFileSync(opts.templatePath, "utf8");
-  const rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  const source = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  const platform = opts.platform ?? process.platform;
+  let rendered = source;
+  if (platform === "darwin" && opts.workerTmpdir !== undefined) {
+    const parsed: unknown = JSON.parse(source);
+    const settings = parsed as { sandbox?: { network?: Record<string, unknown> } };
+    if (settings.sandbox) settings.sandbox.network = { ...settings.sandbox.network, allowUnixSockets: [opts.workerTmpdir] };
+    rendered = JSON.stringify(parsed, null, 2) + "\n";
+  }
   // Validate JSON before writing so a bad substitution fails loud. TRAP: a settings file that fails validation is SILENTLY
   // ignored by `claude -p`.
   try {
