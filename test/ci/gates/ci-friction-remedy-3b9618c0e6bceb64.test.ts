@@ -189,7 +189,7 @@ test("a count of saved edits puts the caller's index back, and is asked of the c
 
 test("a count of saved edits asks the worker only for the ledger steps its own edits left unread", (t) => {
   const repo = gitRepo({ scope: t });
-  const emits = (step: string) => `import { appendLedger } from "./ledger.js";\nexport const say = (p: string) => appendLedger(p, { step: "${step}", run_id: "r" });\n`;
+  const emits = (step: string) => `log("${step}", {});\n`;
   write(repo.dir, { ...CAPPED, "src/old.ts": emits("main.left_unread"),
     "scripts/write-only-ledger-step-baseline.json": `${JSON.stringify({ _comment: "", writeOnly: [], recordOnly: {} }, null, 2)}\n` });
   repo.git("add", "-A");
