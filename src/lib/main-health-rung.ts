@@ -1522,6 +1522,12 @@ interface RepairContext {
   readonly red: MainRedSignature;
   readonly evidence?: RepairEvidence;
   readonly lines: readonly Record<string, unknown>[];
+  /** The commit whose completed run, or failed guard, decided this red: main's head, or a commit below it. */
+  readonly decidedBySha: string;
+  /** The commit this red was last shown at: the head once its failing tests failed there, else the commit whose run decided it. */
+  readonly redAtSha: string;
+  /** The red was decided below the head, and its failing tests have not yet answered at the head. */
+  readonly headUnanswered: boolean;
 }
 
 type CulpritProof =
@@ -2320,15 +2326,16 @@ export function buildMainHealthRung(
     if (record.fixPrUrl) {
       const fix = await readRepairPr(record.fixPrUrl);
       if (!fix) return true;
-      const landed = fix.state === "merged" ? await fixLandedUnder(record, fix, ctx.observation.sha) : undefined;
+      const landed = fix.state === "merged" ? await fixLandedUnder(record, fix, ctx.redAtSha) : undefined;
       if (landed === false) return true;
       attemptEnded = fix.state === "closed" || landed === true;
       stalled =
         fix.state === "closed"
           ? `fix PR ${record.fixPrUrl} closed unmerged while main stayed red`
           : landed === true
-            ? `fix PR ${record.fixPrUrl} merged as ${fix.mergeCommitSha!.slice(0, 12)}, and main's completed run of ` +
-              `${ctx.observation.sha.slice(0, 12)}, which contains it, is still red`
+            ? `fix PR ${record.fixPrUrl} merged as ${fix.mergeCommitSha!.slice(0, 12)}, and ` +
+              (ctx.redAtSha === ctx.decidedBySha ? "main's completed run of " : "the red's own tests, run at ") +
+              `${ctx.redAtSha.slice(0, 12)}, which contains it, ${ctx.redAtSha === ctx.decidedBySha ? "is still red" : "still fail"}`
             : stallOf(record.offendingSha, `${fix.state}:${fix.headSha ?? ""}`, atMs, `fix PR ${record.fixPrUrl}`);
     } else if (record.fixRefused) {
       attemptEnded = true;
@@ -2338,6 +2345,7 @@ export function buildMainHealthRung(
       // daemon run that never reported was lost with that process: record it, and dispatch it again.
       const last = record.attempts.at(-1);
       if (last && last.outcome === undefined && last.runId !== undefined && last.runId !== deps.runId) {
+        if (ctx.headUnanswered) return true; // the same wait as below, before the lost run is repeated
         const reason = `the fix run was lost: daemon run ${last.runId} ended before it reported`;
         repairRow("main.repair.fix_refused", {
           offending_sha: record.offendingSha, offending_pr: record.offendingPr, head_sha: sha, lost: true, reason,
@@ -2363,6 +2371,9 @@ export function buildMainHealthRung(
       );
     }
     if (!stalled) return true;
+    // Another merge may already have repaired this red above the run that showed it, so a new attempt or a revert
+    // waits for the red's own tests to answer at the head. A red that passes there never reaches this lane.
+    if (ctx.headUnanswered) return true;
     // An attempt that ended without a fix is not re-dispatched by rote, and not reverted over by rote:
     // the fix-progress judge rules whether another attempt at this same red is warranted.
     if ((attemptEnded || record.redAtParent) && deps.judgeRepairProgress) {
@@ -2676,10 +2687,12 @@ export function buildMainHealthRung(
     atMs: number,
     decidedBySha: string,
     waiting: ReadonlySet<string>,
+    headReproduction: "pending" | "cleared" | "held" | "unrunnable" | undefined,
   ): Promise<boolean> => {
     const red = currentRed ?? mainRedSignature(observation.failingChecks, failures);
     const repairLines = readLedgerLines(deps.ledgerPath);
-    const ctx: RepairContext = { observation, sha, branch, failures, atMs, red, evidence: repairEvidence, lines: repairLines };
+    const ctx: RepairContext = { observation, sha, branch, failures, atMs, red, evidence: repairEvidence, lines: repairLines,
+      decidedBySha, redAtSha: headReproduction === "held" ? sha : decidedBySha, headUnanswered: headReproduction === "pending" };
     const records = mainRepairRecordsFromLedger(repairLines);
     const first = observation.firstRedCommit;
     const active = [...records.values()].filter((record) => !record.resolved);
@@ -3394,7 +3407,7 @@ export function buildMainHealthRung(
         }
         // W1-T6403: the same red the lane already owns re-reads no CI log; it only advances the repair.
         if (signature === repairedSignature && deps.repair) {
-          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs, decidedBySha, inheritedRepairs!.waiting)) {
+          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
             lastSuccessfulObservationAtMs = startedAtMs;
             return;
           }
@@ -3508,7 +3521,7 @@ export function buildMainHealthRung(
         }
         if (headReproduction === "pending") reproduceRedAtHead(sha, decidedBySha, baseReproductionFiles(repairFailures));
         answerHints(sha, "red", { signature: mainRedSignature([...observation.failingChecks], repairFailures), failures: repairFailures });
-        if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting))) {
+        if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction))) {
           repairedSignature = signature;
           lastSuccessfulObservationAtMs = startedAtMs;
           return;
