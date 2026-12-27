@@ -728,8 +728,14 @@ const CHECKPOINT_HISTORY_BUCKETS = 30;
 const CHECKPOINT_DAY_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_SUCCESS_VERDICTS = new Set(["merged", "already_satisfied"]);
 
+/** Eight bytes end a gzip file: CRC-32 and content length. */
+const GZIP_TRAILER_BYTES = 8;
+
+/** One rotation as a checkpoint saw it. `contentCheck` is absent for a plain file and in checkpoints from before it. */
+interface AnalyticsArchiveIdentity { name: string; size: number; mtimeMs: number; contentCheck?: string }
+
 type AnalyticsCheckpointSource = {
-  archives: Array<{ name: string; size: number; mtimeMs: number }>;
+  archives: AnalyticsArchiveIdentity[];
   live: { size: number; mtimeMs: number; ino?: number } | null;
   lastArchive: string | null;
   liveOffset: number;
@@ -1766,6 +1772,8 @@ export interface AnalyticsDeriveOptions {
   judgeLabels?: JudgeLabelsInput;
   judgeLabelStore?: JudgeLabelStore;
   progress?: AnalyticsResumePoint;
+  /** Asked only when the given checkpoint is refused: the one on disk, when it is another. */
+  savedCheckpoint?: () => AnalyticsCheckpoint | undefined;
   /** On the scan's clock: past this, stop at the next rotation boundary and return the progress. */
   yieldAtMs?: number;
 }
@@ -1956,12 +1964,25 @@ function checkpointPath(stateDir: string): string {
   return join(stateDir, CHECKPOINT_FILENAME);
 }
 
+/** The last eight bytes of a gzip file: its own CRC-32 of the content and the content's length. */
+function gzipContentCheck(path: string, size: number): string | undefined {
+  if (!path.includes(".gz") || size < GZIP_TRAILER_BYTES) return undefined;
+  const fd = openSync(path, "r");
+  try {
+    const trailer = Buffer.alloc(GZIP_TRAILER_BYTES);
+    return readSync(fd, trailer, 0, GZIP_TRAILER_BYTES, size - GZIP_TRAILER_BYTES) === GZIP_TRAILER_BYTES ? trailer.toString("hex") : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function checkpointSource(stateDir: string): AnalyticsCheckpointSource | undefined {
   try {
     const rotations = ledgerRotationEntries(readdirSync(stateDir), stateDir);
     const archives = rotations.map((entry) => {
       const stat = statSync(entry.path);
-      return { name: basename(entry.path), size: stat.size, mtimeMs: stat.mtimeMs };
+      const contentCheck = gzipContentCheck(entry.path, stat.size);
+      return { name: basename(entry.path), size: stat.size, mtimeMs: stat.mtimeMs, ...(contentCheck !== undefined ? { contentCheck } : {}) };
     });
     const livePath = join(stateDir, LEDGER_FILENAME);
     const live = existsSync(livePath) ? statSync(livePath) : null;
@@ -1989,6 +2010,26 @@ function supersededArchiveNames(stateDir: string): Set<string> | undefined {
   }
 }
 
+/**
+ * A merge may write its output over a source's own name, and copies that source into the cold store first. True when
+ * such a copy is the very file `prior` describes: same name, size and content check. Its rows were read, and stay in
+ * the merged files. A checkpoint from before the content check proves nothing, so it is refused as before.
+ */
+function mergeKeptCopyOf(stateDir: string, prior: AnalyticsArchiveIdentity, superseded: ReadonlySet<string>): boolean {
+  if (prior.contentCheck === undefined) return false;
+  for (let copy = 0, name = prior.name; superseded.has(name); copy += 1, name = `${prior.name}.${copy}`) {
+    try {
+      const path = join(stateDir, LEDGER_COLD_STORE_DIRNAME, name);
+      const { size } = statSync(path);
+      if (size === prior.size && gzipContentCheck(path, size) === prior.contentCheck) return true;
+    } catch {
+      // Reason: a copy that has left this host proves nothing here; the next copy, or the refusal, decides.
+      continue;
+    }
+  }
+  return false;
+}
+
 /** Why `previous` cannot resume against `current`. Compaction MOVES folded rotations to the cold store and
  *  names its output no later than its newest source, so `afterRotation` skips it; refusing that rescanned
  *  the whole corpus on every refresh, and each one timed out (2026-10-06). */
@@ -2006,16 +2047,19 @@ function checkpointSourceResumeRefusal(previous: AnalyticsCheckpointSource, curr
   if (previous.live !== null && current.live.size < previous.liveOffset && !rotated) return "live-truncated";
   const byName = new Map(current.archives.map((entry) => [entry.name, entry]));
   const missing: string[] = [];
+  const rewritten: AnalyticsArchiveIdentity[] = [];
   for (const prior of previous.archives) {
     const entry = byName.get(prior.name);
     if (entry === undefined) missing.push(prior.name);
-    else if (entry.size !== prior.size || entry.mtimeMs !== prior.mtimeMs) return "archive-rewritten";
+    else if (entry.size !== prior.size || entry.mtimeMs !== prior.mtimeMs) rewritten.push(prior);
   }
-  if (missing.length === 0) return undefined;
+  if (missing.length === 0 && rewritten.length === 0) return undefined;
   const superseded = supersededArchiveNames(stateDir);
+  if (rewritten.length > 0 && (superseded === undefined || !rewritten.every((prior) => mergeKeptCopyOf(stateDir, prior, superseded)))) return "archive-rewritten";
   if (superseded === undefined || !missing.every((name) => superseded.has(name))) return "archive-missing";
   // A compaction that consumed a rotation this fold never read put unread rows behind `afterRotation`.
-  if ([...superseded].some(unread)) return "compaction-consumed-unread";
+  // A second copy of one name carries `.1`; it is the same archive, not a later one.
+  if ([...superseded].some((name) => unread(name.replace(/\.gz\.\d+$/, ".gz")))) return "compaction-consumed-unread";
   return undefined;
 }
 
@@ -2295,9 +2339,13 @@ export function readAnalyticsCheckpoint(stateDir: string): AnalyticsCheckpoint |
   return carried;
 }
 
+function temporaryPath(target: string): string {
+  return `${target}.tmp-${process.pid}`;
+}
+
 /** True once `target` holds `value`. */
 function writeJsonAtomic(target: string, value: unknown): boolean {
-  const temporary = `${target}.tmp-${process.pid}`;
+  const temporary = temporaryPath(target);
   try {
     writeFileSync(temporary, JSON.stringify(value));
     renameSync(temporary, target);
@@ -2409,7 +2457,13 @@ export async function deriveAnalyticsSnapshotFromCheckpointedLedger(
   return await scanAnalyticsLedger(stateDir, clock, signal, priorCheckpoint, { ...options, yieldAtMs: undefined }) as AnalyticsSnapshotReadResult;
 }
 
-/** Fold the union from a persisted progress, else the checkpoint, else the first rotation. Past `yieldAtMs`
+/** Archive names sort by their cut time; no archive read yet sorts last. */
+function newestFirst(a: string | null, b: string | null): number {
+  const left = a ?? "", right = b ?? "";
+  return left === right ? 0 : left > right ? -1 : 1;
+}
+
+/** Fold the union from the persisted progress or checkpoint that has read furthest, else from the first rotation. Past `yieldAtMs`
  *  it stops on a rotation boundary and returns the partial fold, so a corpus too large for one refresh
  *  is folded across several instead of restarted by each. */
 export async function scanAnalyticsLedger(
@@ -2428,9 +2482,16 @@ export async function scanAnalyticsLedger(
   const checkpointPosition = await positionOf(priorCheckpoint);
   const progressRefused = typeof progressPosition === "string" ? progressPosition : undefined;
   const checkpointRefused = typeof checkpointPosition === "string" ? checkpointPosition : undefined;
+  const saved = checkpointRefused === undefined ? undefined : options.savedCheckpoint?.();
+  const savedPosition = saved === undefined ? undefined : await positionOf(saved);
   const candidates: Array<{ point: AnalyticsResumePoint; mode: "continue" | "resume"; position: LivePosition }> = [];
-  if (options.progress !== undefined && typeof progressPosition === "object") candidates.push({ point: options.progress, mode: "continue", position: progressPosition });
   if (priorCheckpoint !== undefined && typeof checkpointPosition === "object") candidates.push({ point: priorCheckpoint, mode: "resume", position: checkpointPosition });
+  if (saved !== undefined && typeof savedPosition === "object") candidates.push({ point: saved, mode: "resume", position: savedPosition });
+  if (options.progress !== undefined && typeof progressPosition === "object") candidates.push({ point: options.progress, mode: "continue", position: progressPosition });
+  // The one with the least left to read first. MEASURED 2026-12-27 on core: an unfinished read always went first, so two
+  // servers read some 560 archives again beside a checkpoint that lacked about fifteen. At one archive a checkpoint
+  // wins: it has read the live file too.
+  candidates.sort((a, b) => newestFirst(a.point.source.lastArchive, b.point.source.lastArchive));
   let hydrated: AnalyticsAccumulator | undefined;
   let resumePoint: AnalyticsResumePoint | undefined;
   let position: LivePosition = { liveStartOffset: 0 };
@@ -2451,7 +2512,7 @@ export async function scanAnalyticsLedger(
     }
   }
   const acc = hydrated ?? analyticsAccumulator();
-  const reason = mode === "resume" ? undefined : checkpointRefused ?? (corrupt ? "checkpoint-corrupt" : undefined);
+  const reason = mode === "resume" && resumePoint !== saved ? undefined : checkpointRefused ?? (corrupt ? "checkpoint-corrupt" : undefined);
   if (currentSource === undefined || (currentSource.archives.length === 0 && currentSource.live === null)) {
     acc.routingTelemetry.sourceUnavailableReason = "ledger-source-missing";
   }
@@ -2557,7 +2618,7 @@ export type AnalyticsSnapshotReader = (
   clock: Clock,
   signal: AbortSignal,
   priorCheckpoint?: AnalyticsCheckpoint,
-  scan?: Pick<AnalyticsDeriveOptions, "progress" | "yieldAtMs">,
+  scan?: Pick<AnalyticsDeriveOptions, "progress" | "yieldAtMs" | "savedCheckpoint">,
 ) => AnalyticsReaderResult | Promise<AnalyticsReaderResult>;
 
 type AnalyticsReaderResult = AnalyticsSnapshot | AnalyticsSnapshotReadResult | AnalyticsPartialReadResult;
@@ -2833,6 +2894,12 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
   let progress: AnalyticsResumePoint | undefined;
   let checkpointWrittenAt: number | undefined;
   let unwritten: AnalyticsCheckpoint | undefined;
+  /** The held checkpoint is the one on disk, so a refusal of it leaves nothing else to try there. */
+  let heldIsSaved = false;
+  const readSaved = (): AnalyticsCheckpoint | undefined => {
+    heldIsSaved = true;
+    return checkpoint = readAnalyticsCheckpoint(stateDir);
+  };
   // W1-T13483: a partial fold's resume point (about 80 MB of JSON on the Azure host) was written synchronously on serve's
   // request loop after every partial refresh, several times an hour, each a 10 to 27 s stall. It is now written at most
   // once per ANALYTICS_CHECKPOINT_WRITE_INTERVAL_MS (the first at once), and any unwritten one when serve stops; between
@@ -2858,14 +2925,21 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
     writeAnalyticsCheckpoint(stateDir, next);
     checkpointWrittenAt = nowMs;
     unwritten = undefined;
+    heldIsSaved = next === checkpoint;
   };
 
   return {
-    boot: () => bootSnapshot(checkpoint = readAnalyticsCheckpoint(stateDir)),
+    boot: () => bootSnapshot(readSaved()),
     async refresh(signal, yieldAtMs) {
-      const result = await readSnapshot(stateDir, clock, signal, (checkpoint ??= readAnalyticsCheckpoint(stateDir)), {
+      const result = await readSnapshot(stateDir, clock, signal, checkpoint ?? readSaved(), {
         progress: (progress ??= readAnalyticsProgress(stateDir)),
         yieldAtMs,
+        savedCheckpoint: () => {
+          if (heldIsSaved) return undefined;
+          // The held one is refused for good: writing it later would replace the usable one on disk.
+          unwritten = undefined;
+          return readSaved();
+        },
       });
       signal.throwIfAborted();
       if ("progress" in result) {
@@ -2886,7 +2960,10 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
           && result.checkpoint.source.liveAnchor === undefined;
         const keepAnchored = unanchored && checkpoint?.source.liveAnchor !== undefined;
         if (keepAnchored) anchorKept = { keptAsOf: checkpoint!.snapshot?.asOf ?? null };
-        if (sourceReadable && !keepAnchored) checkpoint = result.checkpoint;
+        if (sourceReadable && !keepAnchored) {
+          checkpoint = result.checkpoint;
+          heldIsSaved = false;
+        }
         const hasRetainedEvidence = result.checkpoint.source.archives.length > 0 ||
           (result.checkpoint.source.live?.size ?? 0) > 0;
         if (hasRetainedEvidence && sourceReadable && !keepAnchored) persistCheckpoint(result.checkpoint, false);
@@ -2975,18 +3052,33 @@ export function serveAnalyticsRefresh(
 
 if (!isMainThread && (workerData as { kind?: unknown } | undefined)?.kind === ANALYTICS_REFRESH_WORKER_KIND) serveAnalyticsRefresh(parentPort);
 
-type AnalyticsWorkerCall = (
-  request: { op: "flush" | "shed"; stateDir: string } | { op: "refresh"; stateDir: string; yieldAtMs: number },
-  signal?: AbortSignal,
-) => Promise<AnalyticsWorkerResult>;
+interface AnalyticsWorkerHandle {
+  run(
+    request: { op: "flush" | "shed"; stateDir: string } | { op: "refresh"; stateDir: string; yieldAtMs: number },
+    signal?: AbortSignal,
+  ): Promise<AnalyticsWorkerResult>;
+  running(): boolean;
+  /** Ends the thread, and with it every checkpoint and fold it holds; the next refresh starts one from disk. */
+  end(): Promise<void>;
+}
 
 /** One PERSISTENT worker per module URL for every cache in this process. It respawns after it dies; every pending call
  *  settles exactly once, and the worker holds the process open only while a call is pending. */
-const analyticsWorkers = new Map<string, AnalyticsWorkerCall>();
+const analyticsWorkers = new Map<string, AnalyticsWorkerHandle>();
 
-function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
+/**
+ * Ends every analytics thread of this process and resolves once each has exited. MEASURED 2026-12-27 on core: a shed
+ * freed the 3 MiB snapshot while the thread kept a median of 601 MiB. Pause the caches first: a refresh that is still
+ * running fails. A save cut short leaves the saved file whole (it is renamed into place), and its temporary is removed.
+ */
+export async function endAnalyticsWorkers(): Promise<void> {
+  await Promise.all([...analyticsWorkers.values()].map((worker) => worker.end()));
+}
+
+function startAnalyticsWorker(url: URL): AnalyticsWorkerHandle {
   let worker: Worker | undefined;
   let nextId = 1;
+  const stateDirs = new Set<string>();
   const pending = new Map<number, { resolve: (result: AnalyticsWorkerResult) => void; reject: (error: Error) => void }>();
   const track = (): void => void (pending.size > 0 ? worker?.ref() : worker?.unref());
   const failAll = (from: Worker, reason: string): void => {
@@ -3009,7 +3101,14 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
     worker = spawned;
     return spawned;
   };
-  return (request, signal) => new Promise<AnalyticsWorkerResult>((resolve, reject) => {
+  const end = async (): Promise<void> => {
+    const ending = worker;
+    if (ending === undefined) return;
+    failAll(ending, "analytics worker ended");
+    await ending.terminate();
+    for (const stateDir of stateDirs) for (const target of [checkpointPath(stateDir), join(stateDir, BOOT_FILENAME), progressPath(stateDir)]) rmSync(temporaryPath(target), { force: true });
+  };
+  const run: AnalyticsWorkerHandle["run"] = (request, signal) => new Promise<AnalyticsWorkerResult>((resolve, reject) => {
     let target: Worker;
     try {
       target = worker ?? spawn();
@@ -3018,6 +3117,7 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
       return;
     }
     const id = nextId++;
+    stateDirs.add(request.stateDir);
     const onAbort = (): void => {
       if (!pending.delete(id)) return;
       track();
@@ -3033,18 +3133,21 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
   });
+  return { run, running: () => worker !== undefined, end };
 }
 
 /** W1-T13685: the refresh engine on the shared analytics worker. This thread holds no checkpoint and no fold. */
 export function createWorkerAnalyticsRefreshEngine(stateDir: string, workerUrl?: URL): AnalyticsRefreshEngine {
   const url = workerUrl ?? bundledWorkerUrl(import.meta.url);
-  let call = analyticsWorkers.get(url.href);
-  if (call === undefined) analyticsWorkers.set(url.href, (call = startAnalyticsWorker(url)));
-  const run = call;
+  let started = analyticsWorkers.get(url.href);
+  if (started === undefined) analyticsWorkers.set(url.href, (started = startAnalyticsWorker(url)));
+  const thread = started;
+  // No thread holds nothing to write or drop: neither ask starts one.
+  const ask = (op: "flush" | "shed"): Promise<unknown> => thread.running() ? thread.run({ op, stateDir }) : Promise.resolve();
   return {
     // The worker reads its own copy at its first refresh; this thread keeps only the snapshot, not the checkpoint.
     boot: () => readBootSnapshot(stateDir),
-    refresh: (signal, yieldAtMs) => run({ op: "refresh", stateDir, yieldAtMs }, signal).then((result): AnalyticsRefreshOutcome => {
+    refresh: (signal, yieldAtMs) => thread.run({ op: "refresh", stateDir, yieldAtMs }, signal).then((result): AnalyticsRefreshOutcome => {
       if (result.kind === "partial") return result;
       if (result.kind !== "snapshot") throw new Error(`analytics worker answered a refresh with ${result.kind}`);
       return {
@@ -3054,11 +3157,11 @@ export function createWorkerAnalyticsRefreshEngine(stateDir: string, workerUrl?:
         ...(result.anchorKept !== undefined ? { anchorKept: result.anchorKept } : {}),
       };
     }),
-    flush: () => void run({ op: "flush", stateDir }).catch((error: unknown) => {
+    flush: () => void ask("flush").catch((error: unknown) => {
       // Reason: a stop cannot wait; a lost flush leaves the older checkpoint, which the next boot resumes from.
       void error;
     }),
-    shed: () => void run({ op: "shed", stateDir }).catch((error: unknown) => {
+    shed: () => void ask("shed").catch((error: unknown) => {
       // Reason: a dead worker holds nothing to shed; the next refresh respawns it and reads from disk.
       void error;
     }),

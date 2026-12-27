@@ -21,7 +21,7 @@
  * the gate is unmeasured with the reason, never run with the daemon's environment.
  * A typecheck blocked by a build-info write can recover when the compiler exits successfully in the same sandbox.
  */
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
@@ -53,6 +53,7 @@ import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGa
 import { HOSTED_LIMITS, type FailingSuite } from "./nearby-suites.js";
 import { worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
 import { WORKTREE_BUILDINFO_NAME } from "./typecheck-run.js";
+import { readWorktreeBase } from "./worker.js";
 
 export const PREOPEN_GATE_STEP = "implement.preopen_gate";
 export const PREOPEN_UNMEASURED_ALERT_AT = 3;
@@ -189,7 +190,7 @@ export const PREOPEN_GATE_MODE_ENV = "RMD_PREOPEN_GATE";
  * ({@link gateDetailTail}); `environmentSteps` are the failed steps the gate's own sandbox broke ({@link gateStepIsEnvironment}),
  * judged on the FULL detail before it is cut; `offlineSteps` are those that need the network it does not have ({@link gateStepNeedsNetwork}).
  */
-export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[] } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
+export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[]; lintPlanMergeBase?: string } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
 
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
@@ -809,6 +810,43 @@ const result = typecheckStep(process.cwd(), (file, args, options) =>
 process.exitCode = result.ok ? 0 : 1;
 `;
 
+const LINT_PLAN_STEP = "lint-plan";
+const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
+const LINT_PLAN_SCRIPT = ["node", ...LINT_PLAN_ARGS, "--base", "origin/main", "--merge-base"].join(" ");
+
+/** The worktree cut records its main SHA before the worker runs. Use it only to move a stale comparison forward. */
+async function lintPlanRecheckBase(cwd: string, compared: string, signal?: AbortSignal): Promise<string | undefined> {
+  const cut = readWorktreeBase(cwd);
+  if (!cut || !/^[a-f0-9]{40}$/.test(cut) || cut.startsWith(compared)) return undefined;
+  const git = (args: string[]) => hostWorktreeGitAsync(cwd, args, { signal, timeout: 2_000, configReadTimeoutMs: 2_000 });
+  try {
+    const previousFork = await git(["merge-base", compared, cut]);
+    if (!previousFork.trim().startsWith(compared)) return undefined;
+    const cutFork = await git(["merge-base", cut, "HEAD"]);
+    if (cutFork.trim() !== cut) return undefined;
+    const manifest = JSON.parse(await git(["show", "HEAD:package.json"]));
+    if (manifest?.scripts?.["lint-plan:fast"] === LINT_PLAN_SCRIPT) return cut;
+  } catch (error) {
+    // An unreadable base or manifest leaves the original lint verdict in force.
+    process.stderr.write(`preopen gate: could not verify the lint-plan recheck base (${(error as Error).name})\n`);
+  }
+  return undefined;
+}
+
+function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+  const otherSteps = (steps: string[]) => steps.filter((step) => step !== LINT_PLAN_STEP);
+  const failedSteps = otherSteps(summary.failedSteps);
+  const failedDetail = { ...summary.failedDetail };
+  delete failedDetail[LINT_PLAN_STEP];
+  return {
+    ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
+    summary: { ...summary, failedSteps, failedDetail,
+      environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
+    stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => record.job === LINT_PLAN_STEP && record.ok === false
+      ? { ...record, ok: true } : record) : run.stepLog,
+  };
+}
+
 /**
  * `harnessRmd` given means the caller chose the launcher (tests): it is run as given and no bundle is considered.
  *
@@ -856,14 +894,23 @@ export function defaultRunGate(
       const sandboxMetrics = read.sandboxMetrics ?? { sandbox_unmeasured: "unreadable" in read ? read.unreadable : "the child wrote no sandbox measurement" };
       // W1-T11105: read on every exit, so a gate the backstop ended still says which units finished.
       const stepLog = harnessRmd === undefined ? readPreflightStepLog(stepLogFile, containment.readFile) : undefined;
-      const result: GateRun = { ...exited, containment: "sandboxed", sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" } : {}) };
-      if (!summary || "unreadable" in summary || deadline.signal?.aborted) return result;
+      let result: GateRun = { ...exited, containment: "sandboxed", sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" } : {}) };
+      const stopped = () => deadline.signal?.aborted === true;
+      if (!summary || "unreadable" in summary || stopped()) return result;
+      if (summary.lintPlanMergeBase && harnessRmd === undefined) {
+        const base = await lintPlanRecheckBase(cwd, summary.lintPlanMergeBase, deadline.signal);
+        if (base && !stopped()) {
+          const passed = await launch(process.execPath, [...LINT_PLAN_ARGS, "--base", base])
+            .then(() => true, () => false);
+          if (passed && !stopped()) result = applyLintPlanRecheck(result, summary);
+        }
+      }
       const paths = summary.unwritableTypecheckBuildInfo;
       if (paths === undefined || paths.some((path) => !isOwnTypecheckBuildInfo(cwd, path))) return result;
       const rechecked = await launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
         "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
         .then(() => true, () => false); // A refused or interrupted recheck leaves the original failure intact.
-      return rechecked && deadline.signal?.aborted !== true ? { ...result, typecheckRecovered: true } : result;
+      return rechecked && !stopped() ? { ...result, typecheckRecovered: true } : result;
     });
   };
   let env: NodeJS.ProcessEnv = {};
@@ -905,14 +952,19 @@ export function readGateSummary(
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
   const offlineSteps: string[] = [];
+  let lintPlanMergeBase: string | undefined;
   const typechecks = failed.filter((step) => step.name === "typecheck");
   const typecheckDetail = typechecks.length === 1 ? typechecks[0]?.detail : undefined;
   const unwritableBuildInfo = typeof typecheckDetail === "string" ? unwritableTypecheckBuildInfo(typecheckDetail) : undefined;
   const failedSteps = failed.map((s) => {
     const name = typeof s.name === "string" && s.name ? s.name : "(unnamed step)";
+    if (name === "project:unavailable") environmentSteps.push(name);
     if (typeof s.detail === "string" && s.detail.trim() !== "") {
+      if (name === LINT_PLAN_STEP && s.detail.startsWith("lint-plan: FAIL — npm run --silent lint-plan:fast\n")) {
+        lintPlanMergeBase = /^rmd lint-plan: \d+ task\(s\) checked \(\d+ new\/changed vs origin\/main at merge-base ([a-f0-9]{12})\)/m.exec(s.detail)?.[1];
+      }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
+      else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
       let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
       if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
       failedDetail[name] = gateDetailTail(detail);
@@ -925,6 +977,7 @@ export function readGateSummary(
     ...(environmentSteps.length > 0 ? { environmentSteps } : {}),
     ...(offlineSteps.length > 0 ? { offlineSteps } : {}),
     ...(unwritableBuildInfo ? { unwritableTypecheckBuildInfo: unwritableBuildInfo } : {}),
+    ...(lintPlanMergeBase ? { lintPlanMergeBase } : {}),
     ...(parsed.sandboxMetrics === undefined ? {} : { sandboxMetrics: parseGateSandboxMeasurement(parsed.sandboxMetrics) }),
   };
 }

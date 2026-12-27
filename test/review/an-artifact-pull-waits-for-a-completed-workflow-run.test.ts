@@ -84,7 +84,6 @@ async function pass(root: string, nowMs: number, reads: string[], opts: { listTh
     policy: DEFAULT_SWEEP_POLICY,
     repoRoot: root,
     ghJsonImpl: readJson,
-    ghBufferImpl: () => Buffer.alloc(0),
     readJsonImpl: async (args: string[]) => readJson(args),
     readBufferImpl: async () => Buffer.alloc(0),
     nowMsImpl: () => nowMs,

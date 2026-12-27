@@ -8,7 +8,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 type Crossing = { file: string; line: number; field: string; stamp: string; daysLeft: number; expiresAt: number; inherited?: boolean };
 type Census = {
   population: number; populationByFile: Record<string, number>;
-  reported: Crossing[]; exempt: Crossing[]; alreadyExpired: Crossing[];
+  reported: Crossing[]; exempt: Crossing[]; unread: Crossing[]; alreadyExpired: Crossing[];
 };
 type SuiteRunner = (files: string[], days: number) => Map<string, { passed: boolean; pass: number; tests: number }>;
 // @ts-expect-error The executable JavaScript gate has no declaration file.
@@ -61,6 +61,84 @@ async function cli(tree: Record<string, string>, now = NOW, runSuites?: SuiteRun
   });
   return { code, report: output.join("\n") };
 }
+
+test("W1-T19077 criterion 1: a JSON fixture no suite reads is reported as unread, not as an exemption", () => {
+  const tree = {
+    [FIXTURE]: JSON.stringify({
+      updated_at: freshStamp(2), updatedAt: freshStamp(3), lastActivityAt: freshStamp(4),
+      settled: { updated_at: freshStamp(-1) }, later: { updated_at: freshStamp(8) },
+    }, null, 2),
+    [READER]: 'readFileSync("test/fixtures/other.json", "utf8");',
+  };
+  const result = census(tree);
+  assert.equal(result.population, 5, "all stamps remain in the population");
+  assert.deepEqual(result.populationByFile, { [FIXTURE]: 5 });
+  assert.deepEqual(result.unread.map(({ file, line, field, stamp, expiresAt }) => ({ file, line, field, stamp, expiresAt })), [
+    { file: FIXTURE, line: 2, field: "updated_at", stamp: freshStamp(2), expiresAt: NOW + 2 * DAY },
+    { file: FIXTURE, line: 3, field: "updatedAt", stamp: freshStamp(3), expiresAt: NOW + 3 * DAY },
+    { file: FIXTURE, line: 4, field: "lastActivityAt", stamp: freshStamp(4), expiresAt: NOW + 4 * DAY },
+  ]);
+  assert.deepEqual(result.exempt, []);
+  assert.deepEqual(result.reported, []);
+  assert.equal(result.alreadyExpired.length, 1, "settled unread stamps stay alreadyExpired");
+  assert.equal(result.alreadyExpired[0].stamp, freshStamp(-1));
+});
+
+test("W1-T19077 criterion 2: the report names each unread JSON stamp with its file, line and red date", () => {
+  const result = census({
+    [FIXTURE]: JSON.stringify({ updated_at: freshStamp(2), updatedAt: freshStamp(3) }, null, 2),
+    [READER]: `// ${EXEMPT_MARKER} -- shape only\nconst row = { updated_at: "${freshStamp(2)}" };`,
+  });
+  const report = formatReport(result);
+  assert.ok(report.startsWith("expiring-fixture-census: OK -- 3 fixture stamp(s) measured, none crossing within 7 day(s)."));
+  assert.ok(report.includes("2 fixture stamp(s) unread:"));
+  assert.ok(report.includes(`${FIXTURE}:2  updated_at="${freshStamp(2)}"  --  goes red 2026-08-12`));
+  assert.ok(report.includes(`${FIXTURE}:3  updatedAt="${freshStamp(3)}"  --  goes red 2026-08-13`));
+  assert.equal(report.split("no suite reads this file -- delete it, or read it from a suite.").length - 1, 2);
+  assert.ok(report.indexOf("exempted by marker") < report.indexOf("fixture stamp(s) unread:"));
+});
+
+test("W1-T19077 criterion 3: an unread JSON stamp alone does not block the census run", async () => {
+  const tree = { [FIXTURE]: JSON.stringify({ updated_at: freshStamp(0.25) }) };
+  let suiteRuns = 0;
+  const result = await cli(tree, NOW, () => { suiteRuns++; return new Map(); });
+  assert.equal(result.code, 0);
+  assert.equal(suiteRuns, 0, "unread JSON never enters a shifted suite batch");
+  assert.ok(result.report.includes("1 fixture stamp(s) unread:"));
+  assert.doesNotMatch(result.report, /exempted by marker|BLOCKED/);
+});
+
+test("W1-T19077 criterion 4: a JSON stamp whose only reader carries the marker stays exempt, not unread", async () => {
+  const tree = {
+    [FIXTURE]: JSON.stringify({ updated_at: freshStamp(0.25) }),
+    [READER]: `// ${EXEMPT_MARKER} -- shape only\nreadFileSync("${FIXTURE}", "utf8");`,
+  };
+  const result = census(tree);
+  assert.deepEqual(result.unread, []);
+  assert.equal(result.exempt.length, 1);
+  assert.equal(result.exempt[0].file, FIXTURE);
+  assert.deepEqual(result.reported, []);
+  const output = await cli(tree);
+  assert.equal(output.code, 0);
+  assert.match(output.report, /1 fixture\(s\) exempted by marker/);
+  assert.doesNotMatch(output.report, /unread:|no suite reads/);
+});
+
+test("W1-T19077 criterion 5: a JSON stamp read by an unmarked suite still blocks the run", async () => {
+  const tree = {
+    [FIXTURE]: JSON.stringify({ updated_at: freshStamp(0.25) }),
+    [READER]: `readFileSync("${FIXTURE}", "utf8");`,
+  };
+  const result = census(tree);
+  assert.deepEqual(result.unread, []);
+  assert.deepEqual(result.exempt, []);
+  assert.equal(result.reported.length, 1);
+  assert.equal(result.reported[0].file, FIXTURE);
+  const output = await cli(tree);
+  assert.equal(output.code, 1);
+  assert.match(output.report, /BLOCKED/);
+  assert.doesNotMatch(output.report, /unread:|no suite reads/);
+});
 
 test("the census measures a dated updated_at stamp inside a JSON fixture", async () => {
   const tree: Record<string, string> = {

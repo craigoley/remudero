@@ -56,6 +56,34 @@ test("W1-T17923 criterion 1: a file in a shared process does not read the state 
   assert.match(output, /# pass 2/);
 });
 
+const LEDGER = JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/ledger.ts")).href);
+const ROLE = `import { test } from "node:test"; import assert from "node:assert/strict";
+import { holdLedgerRotationBackstop, ledgerRotationRole } from ${LEDGER};\n`;
+
+test("a file in a shared process rotates its ledger as usual after an earlier file left a server closing", () => {
+  // The first file's server lets go of the role only while the second file runs, after that file took it for its own.
+  const leaves = `${ROLE}test("leaves a server closing", () => { globalThis.releaseEarlier = holdLedgerRotationBackstop(); assert.equal(ledgerRotationRole(), "backstop-only"); });\n`;
+  const reads = `${ROLE}test("starts with the default role, and an earlier server's late release leaves its own", () => {
+  assert.equal(ledgerRotationRole(), "rotator"); const release = holdLedgerRotationBackstop(); globalThis.releaseEarlier();
+  assert.equal(ledgerRotationRole(), "backstop-only"); release(); assert.equal(ledgerRotationRole(), "rotator"); });\n`;
+  const { status, output } = pooled({ "a.test.mts": leaves, "b.test.mts": reads });
+  assert.equal(status, 0, output);
+  assert.match(output, /# pass 2/);
+});
+
+const SWEEP = JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/sweep.ts")).href);
+const LENGTHS = `import { test } from "node:test"; import assert from "node:assert/strict"; import { setImmediate } from "node:timers/promises";
+import { detachSweepAction, lightPassActionLengthsMs } from ${SWEEP};\n`;
+
+test("a file in a shared process sees no light-pass action that an earlier file finished", () => {
+  const leaves = `${LENGTHS}test("finishes an action", async () => { detachSweepAction(Promise.resolve(), { actionKind: "light-pass-action", taskId: "PR-1" });
+  await setImmediate(); assert.equal(lightPassActionLengthsMs().length, 1); });\n`;
+  const reads = `${LENGTHS}test("has measured none", () => { assert.deepEqual(lightPassActionLengthsMs(), []); });\n`;
+  const { status, output } = pooled({ "a.test.mts": leaves, "b.test.mts": reads });
+  assert.equal(status, 0, output);
+  assert.match(output, /# pass 2/);
+});
+
 test("W1-T17923 criterion 2: state set by a file's first test is still there for its second", () => {
   const keeps = `${WAITING}test("starts clean, then sets it", () => { assert.equal(greenHeadsWaitingForReview(1_000, 60_000), undefined);
   recordChildAdmissionReading(1_000, [], []); });

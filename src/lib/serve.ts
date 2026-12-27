@@ -189,7 +189,7 @@ import {
   writeProviderRoutingPolicyOverride,
   type ProviderRoutingPolicyOverrideInput,
 } from "./provider-routing-policy.js";
-import { appendLedger, setLedgerRotationRole, type LedgerRotationRole } from "./ledger.js";
+import { appendLedger, holdLedgerRotationBackstop } from "./ledger.js";
 import { createServeDemand, recordServeRequest, type ServeDemandOptions } from "./serve-demand.js";
 import { committedViewBody, createReadDeadline, readDeadlineConfig, withReadDeadline } from "./serve-read-deadline.js";
 import { startServeThreadLoad, type ServeThreadLoadOptions } from "./serve-thread-load.js";
@@ -197,6 +197,7 @@ import {
   buildAnalyticsRoute,
   coldAnalyticsSnapshot,
   createAnalyticsSnapshotCache,
+  endAnalyticsWorkers,
   type AnalyticsSnapshot,
   type AnalyticsSnapshotCache,
   type AnalyticsSnapshotCacheDeps,
@@ -3529,15 +3530,9 @@ export function startIncidentInvariantsMonitor(
   }, { stallProfiler });
 }
 
-let activeServeAssemblies = 0;
-let priorRotationRole: LedgerRotationRole;
-
 function assembleServeServer(deps: ServeDeps): ServeServerAssembly {
   // W1-T13236: standby can append during assembly, before the main listener starts.
-  if (activeServeAssemblies++ === 0) priorRotationRole = setLedgerRotationRole("backstop-only");
-  const releaseRotationRole = (): void => {
-    if (--activeServeAssemblies === 0) setLedgerRotationRole(priorRotationRole);
-  };
+  const releaseRotationRole = holdLedgerRotationBackstop();
   try {
     return wireServeServer(deps, releaseRotationRole);
   } catch (error) {
@@ -3833,7 +3828,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
     const heaps = await Promise.all(before.map((worker) => readWorkerHeaps([worker], WORKER_SHED_HEAP_READ_MS)));
-    await Promise.all([readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
+    await Promise.all([endAnalyticsWorkers(), readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
     const left = new Set(liveThreads().map((worker) => worker.thread));
     const shed = heaps.filter((_, i) => !left.has(before[i]!.thread)).flat();
     const outcome = { workers: shed.reduce((n, reading) => n + reading.entries, 0), heapBytes: shed.reduce((n, reading) => n + reading.bytes, 0) };

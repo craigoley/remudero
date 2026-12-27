@@ -501,7 +501,7 @@ import {
   type MainRunGapDispatch,
   type MainRunGapHistory,
 } from "./main-run-gaps.js";
-import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts, readMutationVerdictZip } from "./mutation-verdict-pull.js";
+import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts } from "./mutation-verdict-pull.js";
 import { readWorkflowRunCompleted, workflowRunCompletedPath } from "./github-event-wake.js";
 import { artifactListingDue, FOLD_DEBT_PULL_ERROR_STEP, foldDebtRunIdsFromLedger, landFoldDebt, pullFoldDebtEntries, type ArtifactListingKind, type ArtifactListingState } from "./fold-debt-pull.js";
 import { ingestWorkflowAlerts } from "./workflow-alert-intake.js";
@@ -1822,7 +1822,6 @@ export interface BuildSweepEffectsDeps {
    *  `ghJson` already satisfies `GhApiFetcher`; a test swaps this for a fixture that never
    *  spawns `gh`. */
   ghJsonImpl?: GhApiFetcher;
-  ghBufferImpl?: (args: string[]) => Buffer;
   fixBranchClaimKeyImpl?: SweepRuntimeFn;
   boundedWorktreeOwnerPathImpl?: SweepRuntimeFn;
   decideRegisteredFixOwnerRecoveryImpl?: SweepRuntimeFn;
@@ -3503,7 +3502,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     worktreeAddImpl: worktreeAddForBuild = worktreeAdd,
     gitPushRunBranchImpl: gitPushRunBranchForBuild = gitPushRunBranchAsync,
     ghJsonImpl: ghJsonForBuild = ghJson,
-    ghBufferImpl: ghBufferForBuild = readMutationVerdictZip,
     fixBranchClaimKeyImpl: fixBranchClaimKey = requiredSweepRuntime("fixBranchClaimKeyImpl"),
     boundedWorktreeOwnerPathImpl: boundedWorktreeOwnerPath = requiredSweepRuntime("boundedWorktreeOwnerPathImpl"),
     decideRegisteredFixOwnerRecoveryImpl: decideRegisteredFixOwnerRecovery = requiredSweepRuntime("decideRegisteredFixOwnerRecoveryImpl"),
@@ -7410,13 +7408,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     pullMutationVerdicts: async (recorded) => {
       try {
-        const { rows, unread } = pullMutationVerdicts({
+        const { rows, unread } = await pullMutationVerdicts({
           owner,
           repo,
           recorded,
           settled: settledMutationVerdictArtifacts,
-          readJson: (args) => paceGhEntry(pacer, isGhRateLimitError, () => ghJsonForBuild(args)),
-          readZip: (args) => paceGhEntry(pacer, isGhRateLimitError, () => ghBufferForBuild(args)),
+          // Awaited, like the fold-debt pull below: one download here held the daemon's loop for 9.5 seconds.
+          readJson: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readJsonImpl(args)),
+          readZip: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args)),
         });
         for (const u of unread) log("sweep.mutation_verdict_pull.error", { phase: "artifact", ...u });
         return rows;
@@ -12359,9 +12358,14 @@ export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): S
   if (failed.length === 0 || failed.some((c) => !c.startedAt)) return undefined;
   const gate = failed.reduce((newest, c) => (c.startedAt! > newest.startedAt! ? c : newest));
 
+  const gateRuns = new Set(failed.map(rollupRunId));
   let latest: RollupCheckEntry | undefined;
   for (const c of deduped) {
     if ((c.name ?? c.context ?? "") === CI_GATE_CHECK_NAME) continue;
+    // W1-T19418: a job of the gate's own run never outdates it, for GitHub re-runs the gate with any job it `needs:`. After a
+    // gate re-run GitHub stamps that run's posted green checks anew, so counting one makes the next re-run due, for ever.
+    const run = rollupRunId(c);
+    if (run !== undefined && gateRuns.has(run)) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
     if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
@@ -25118,6 +25122,8 @@ const lightPassActionLengths: number[] = [];
 /** W1-T17813: how long each light-pass action this process finished took, one number per action. The restart drain predicts
  *  the actions in flight from them; with none finished, or one older than all of them, the wait stays unmeasured. */
 export function lightPassActionLengthsMs(): readonly number[] { return lightPassActionLengths; }
+/** Forgets every measured light-pass action, as a fresh process has none. For tests. */
+export function resetLightPassActionLengths(): void { lightPassActionLengths.length = 0; }
 const detachedPhaseListeners = new Set<() => void>();
 const detachedDescriptors = new WeakMap<DetachedSweepActionDescriptor, Promise<void>>();
 const fixAdmissionSince = new Map<string, number>();

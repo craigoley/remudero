@@ -702,3 +702,100 @@ evaluation rather than granting an equality-based exemption. Assess plan-data re
 Any class-wide implementation requires its own reviewed proposal after this observation.
 This packet changes no runtime, automatic refresh, judging, budget, check or assertion,
 and authorizes no worker, claim, service, model-routing or main-protection action.
+
+## PR #22760 proof timeout census observation
+
+The December 18, 2026 `pr.opened` row at `11:28:48.148Z` ties
+[PR #22760](https://github.com/craigoley/remudero/pull/22760) at head
+`8cdbf46eee6dd866cfb9927c6c0a8617f7700690` to run
+`W1-T14469-1797589032253`. The same run's `fallback_push.cause` row at
+`11:22:19.367Z` preserves the worker's census result of **1,104 passed and 4 failed**.
+The worker reported three socket `EPERM` failures and one timeout that repeated on
+retry. The execution tool rejected the outside-sandbox retry with `approval request failed`.
+
+The extract records `node` with argv `--test test/check-proof-executor-parity.test.ts`
+starting at `11:04:10.367Z`. That invocation's exit, elapsed time, and relationship
+to the census retry are **UNKNOWN**. The harness's `implement.self_check` row records
+4/4 criteria clear in 665,172 ms and names the PR head's parent
+`5b32a8e08c7e04d69e07698ae09b476df144d9b4`. The earlier passing light pre-open gate
+explicitly skipped `census-precheck`. The five `pr_open.check_proof_child` rows record
+`bundle` / `source-hash-match` for the originating run. Three `plan_pr.check_proof_child`
+rows belong to the later follow-up approval, with one `store-hit` and two
+`source-hash-match` reasons. Those steps record launcher selection. The original census
+and retry argv and TAP, the failing assertion, the proof child's argv and deadline,
+its elapsed time, error code, exit status and signal, and per-proof verdicts for the
+census and retry are **UNKNOWN** from the extract.
+
+### executor timeout distinguished from test runner timeout
+
+- **Proof executor.** [`review.ts`](../src/lib/review.ts) resolves candidate files
+  for a Node title proof, narrows the argv, and adds the judge and runner flags.
+  `execWhitelistedProof` takes a caller-supplied timeout or reads `proofTimeoutMs`
+  through `defaultProofTimeoutMs` (currently 180,000 ms in
+  [`plan/policy.yaml`](../plan/policy.yaml)). `defaultProofSpawner` prepares the child
+  and `spawnPreparedProofSync` passes that timeout to `execFileSync` with `SIGKILL`.
+  The async path uses `spawnPreparedProofAsync` and a per-child limit when timing
+  data is available. The shared classifier rethrows `ETIMEDOUT` before grading a
+  numeric exit, so an interrupted run supplies no assertion verdict. `proofFailureTail`
+  calls `formatTail` in [`proofExecutor.ts`](../src/lib/proofExecutor.ts) to bound and
+  redact captured output. The formatter sets no deadline.
+- **Node test runner.** `withProofJudge` calls `proofTestRunnerArgs` in
+  [`test-run-timeout.ts`](../src/lib/test-run-timeout.ts), which uses the tier manifest
+  and [`test-tier-manifest.mjs`](../scripts/test-tier-manifest.mjs) to supply a
+  separate `--test-timeout` for test execution inside Node. `nodeTestTimedOutOnly`
+  reads completed TAP with `# fail 0` and timeout cancellations such as
+  `testTimeoutFailure`. A truncated name-filtered run can also lack its final
+  summary without a recorded executor timeout.
+- **Census.** [`census-precheck.mjs`](../scripts/census-precheck.mjs) can bound the
+  enclosing census suite child via `runCensusSuitesViaChild` and `runCensusChild`.
+  It can supply both the outer capture deadline and Node's own `--test-timeout`.
+  `censusSuiteChildBound` uses runtime history when usable, with a 120,000 ms
+  backstop. A separate 60,000 ms bound applies to the instrument derivation child.
+  The current settings identify possible timeout sources. The historical launcher
+  and which deadline fired remain **UNKNOWN**.
+
+The [W1-T227 rationale](../plan/tasks.yaml) measured about 22 seconds to load the
+whole glob against a then-30-second cap and 0.2 seconds for one narrowed proof.
+On both the recorded parent and PR head, the
+[`check-proof` parity baseline](../test/check-proof-executor-parity.test.ts) passed
+a literal 60,000 ms to `execWhitelistedProof`. The later focused reproductions
+already narrowed the same fixture to two files and still hit that literal deadline.
+That makes the baseline a plausible lead for December 18. The original child argv
+and termination data are needed to attribute the census failure or establish a
+whole-glob load in that run.
+
+### proof timeout positive control and implementation decision
+
+Parsing the supplied run-filtered census evidence yielded 654 rows and exactly
+matched the extraction summary's step counts. In the same query, the known
+`pr.opened` row matched both the exact head and run ID and the `fallback_push.cause`
+row returned the reported census totals. The extract spans December 18
+`10:17:33.820Z` through December 21 `00:53:07.931Z`, including the December 18 event.
+The extraction summary lists one live source, 385 gzip archives, zero plain
+archives and zero unread archives. These controls establish visibility of the
+worker report and launch records in the selected ledger corpus. The extract
+contains no original TAP capture, so it cannot resolve the timeout by assertion.
+
+The [isolated parity experiments](forensics/check-proof-executor-parity-timeout.md#focused-rerun-disposition-baseline-deadline-reproduced-under-bounded-contention)
+timed the actual proof children on December 20 at
+`82da797eabf72478048515c116a5af49ae127443`. Each pair used the same narrowed argv,
+including Node's `--test-timeout=480000`.
+
+| Focused run | Baseline child at 60,000 ms | CLI control child at 180,000 ms |
+| --- | --- | --- |
+| F1, no added load | 60,090 ms, `ETIMEDOUT`, `SIGKILL`, null status, no final TAP | 89,668 ms, exit 0, full TAP, proof `no-match` |
+| F2, three CPU workers | 60,202 ms, `ETIMEDOUT`, `SIGKILL`, null status, no final TAP | 165,489 ms, exit 0, full TAP, proof `no-match` |
+
+Each outer runner exited 1 with two tests, one pass and one fail. The controls
+completed above 60 seconds and their expected `no-match` verdicts passed the CLI
+assertions. Commit `e646a9430cd45569f1744fb62d5b8c9bb2977184` (#24707) then switched
+the parity baseline to `checkProofTimeoutMs()`, which reads the review policy.
+The [five standalone runs after that change](forensics/check-proof-executor-parity-timeout.md#five-run-timing)
+each completed 12/12 with zero timeouts. The existing
+[`a-proof-timeout-is-not-a-failed-proof` tests](../test/a-proof-timeout-is-not-a-failed-proof.test.ts)
+also distinguish a simulated executor timeout from a genuine nonzero test exit.
+
+**A new implementation task is unwarranted on this evidence.** The observed
+baseline defect already has a targeted fix. Whether that defect caused the
+December 18 timeout, and whether a full census is clean on current code, remain
+**UNKNOWN**.
