@@ -2497,7 +2497,8 @@ export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet })
   const { status, stdout } = runRatchet();
   if (status === 0) return [];
   if (status !== 1) throw new Error(`write-only-ledger-step could not measure (exit ${status}): ${String(stdout).trim().split("\n").pop()}`);
-  const lines = String(stdout).split("\n");
+  // The report's FELL and INHERITED sections refuse nothing, and a worker told a step from them repairs what it did not break.
+  const lines = String(stdout).split(/^(?:FELL|INHERITED) — /m)[0].split("\n");
   const headline = lines.find((l) => l.includes("BLOCKED")) ?? "write-only-ledger-step: BLOCKED";
   return [`${headline.trim()} — run \`npm run write-only-ledger-step\`; steps: ${lines.filter((l) => /^ {2}\S/.test(l)).map((l) => l.trim()).join(", ")}`];
 }

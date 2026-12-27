@@ -664,8 +664,10 @@ export function main(argv, { log = console.log } = {}) {
     let verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline });
     const head = gitText(root, ["rev-parse", "HEAD"], "cannot resolve HEAD").trim();
     // A first landing always reads the base tree: its debt list has no list at the merge base to shrink against.
-    // Otherwise a refusal only: a clean run never reads it, and at HEAD == base nothing can be inherited.
-    if (baseBaseline === null || (verdict.unrecorded.length + verdict.stale.length > 0 && mergeBase !== head)) {
+    // Otherwise a refusal only: a clean run never reads it, and the base's own tree has nothing to inherit. W1-T19382:
+    // edits not committed yet leave HEAD at the base, so they are asked for too; the scan above already read them.
+    const beyondBase = () => mergeBase !== head || git(["diff", "--quiet", "HEAD", "--", "src", values.baseline], { cwd: root }).status !== 0;
+    if (baseBaseline === null || (verdict.unrecorded.length + verdict.stale.length > 0 && beyondBase())) {
       const baseWriteOnly = scanLedgerSteps(readTreeSources(root, mergeBase)).writeOnly;
       verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
     }

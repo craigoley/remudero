@@ -15,6 +15,8 @@ import { readGateSummary, runPreopenGate } from "#src/lib/preopen-gate.js";
 import type { spawnWorker, WorkerResult } from "#src/lib/worker.js";
 // @ts-ignore the executable .mjs module has no declaration file.
 import { main } from "#scripts/census-precheck.mjs";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { main as ledgerSteps } from "#scripts/write-only-ledger-step-ratchet.mjs";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -183,4 +185,27 @@ test("a count of saved edits puts the caller's index back, and is asked of the c
   const whole = counts(t, repo, "--uncommitted");
   assert.equal(whole.status, 2);
   assert.match(whole.output, /could not measure — --uncommitted needs --counts-only/);
+});
+
+test("a count of saved edits asks the worker only for the ledger steps its own edits left unread", (t) => {
+  const repo = gitRepo({ scope: t });
+  const emits = (step: string) => `import { appendLedger } from "./ledger.js";\nexport const say = (p: string) => appendLedger(p, { step: "${step}", run_id: "r" });\n`;
+  write(repo.dir, { ...CAPPED, "src/old.ts": emits("main.left_unread"),
+    "scripts/write-only-ledger-step-baseline.json": `${JSON.stringify({ _comment: "", writeOnly: [], recordOnly: {} }, null, 2)}\n` });
+  repo.git("add", "-A");
+  repo.git("commit", "--quiet", "-m", "main left a step unread");
+  const asked = () => {
+    const lines: string[] = [];
+    return { status: ledgerSteps(["--root", repo.dir, "--base", "main"], { log: (line: string) => lines.push(line) }), output: lines.join("\n") };
+  };
+  assert.equal(asked().status, 1, "main's own tree is still refused for its step");
+
+  write(repo.dir, { "src/a.ts": "export const a = 2;\n" });
+  assert.equal(asked().status, 0, asked().output);
+  assert.equal(counts(t, repo, "--counts-only", "--uncommitted").status, 0, "main's step is not the worker's to settle");
+
+  write(repo.dir, { "src/new.ts": emits("build.left_unread") });
+  const seen = counts(t, repo, "--counts-only", "--uncommitted");
+  assert.equal(seen.status, 1, seen.output);
+  assert.match(seen.output, /write-only-ledger-step: BLOCKED — 1 unrecorded.*steps: build\.left_unread$/m);
 });
