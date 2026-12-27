@@ -908,10 +908,11 @@ interface RoutingTelemetryAccumulator {
     duplicateTerminalRows: number;
     latestSourceAt: string | null;
   };
-  assignmentsById: Map<string, RoutingAssignment>;
-  attemptsByAssignmentId: Map<string, RoutingTerminalReceipt>;
-  terminalsByAssignmentId: Map<string, RoutingTerminalReceipt>;
-  pendingTerminalsByAssignmentId: Map<string, RoutingTerminalReceipt>;
+  // Written once and never changed, so a checkpoint and the fold that resumes from it share these records.
+  assignmentsById: Map<string, Readonly<RoutingAssignment>>;
+  attemptsByAssignmentId: Map<string, Readonly<RoutingTerminalReceipt>>;
+  terminalsByAssignmentId: Map<string, Readonly<RoutingTerminalReceipt>>;
+  pendingTerminalsByAssignmentId: Map<string, Readonly<RoutingTerminalReceipt>>;
   bucketsByKey: Map<string, RoutingTelemetryBucketState>;
   daysByDay: Map<string, RoutingTelemetryDay>;
   stepUpsByKey: Map<string, { step: "implement.step_up" | "fix.step_up"; model: string; count: number }>;
@@ -2192,10 +2193,10 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
       taskTypesByRun: [...acc.routingTelemetry.taskTypesByRun.entries()],
       taskClassesByRun: [...acc.routingTelemetry.taskClassesByRun.entries()],
       risksByRun: [...acc.routingTelemetry.risksByRun.entries()],
-      assignmentsById: [...acc.routingTelemetry.assignmentsById.entries()].map(([key, value]) => [key, { ...value }]),
-      attemptsByAssignmentId: [...acc.routingTelemetry.attemptsByAssignmentId.entries()].map(([key, value]) => [key, { ...value }]),
-      terminalsByAssignmentId: [...acc.routingTelemetry.terminalsByAssignmentId.entries()].map(([key, value]) => [key, { ...value }]),
-      pendingTerminalsByAssignmentId: [...acc.routingTelemetry.pendingTerminalsByAssignmentId.entries()].map(([key, value]) => [key, { ...value }]),
+      assignmentsById: [...acc.routingTelemetry.assignmentsById],
+      attemptsByAssignmentId: [...acc.routingTelemetry.attemptsByAssignmentId],
+      terminalsByAssignmentId: [...acc.routingTelemetry.terminalsByAssignmentId],
+      pendingTerminalsByAssignmentId: [...acc.routingTelemetry.pendingTerminalsByAssignmentId],
       buckets: [...acc.routingTelemetry.bucketsByKey.values()].map((bucket) => ({
         ...bucket,
         fallbackReasons: [...bucket.fallbackReasons.entries()],
@@ -2245,10 +2246,10 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.routingTelemetry.risksByRun = new Map(state.routingTelemetry.risksByRun ?? []);
   acc.routingTelemetry.benchmarkCounters = { ...acc.routingTelemetry.benchmarkCounters, ...state.routingTelemetry.benchmarkCounters };
   acc.routingTelemetry.malformedSources = new Map((state.routingTelemetry.malformedSources ?? []).map(([path, finding]) => [path, { ...finding }]));
-  acc.routingTelemetry.assignmentsById = new Map(state.routingTelemetry.assignmentsById.map(([key, value]) => [key, { ...value }]));
-  acc.routingTelemetry.attemptsByAssignmentId = new Map((state.routingTelemetry.attemptsByAssignmentId ?? []).map(([key, value]) => [key, { ...value }]));
-  acc.routingTelemetry.terminalsByAssignmentId = new Map(state.routingTelemetry.terminalsByAssignmentId.map(([key, value]) => [key, { ...value }]));
-  acc.routingTelemetry.pendingTerminalsByAssignmentId = new Map(state.routingTelemetry.pendingTerminalsByAssignmentId.map(([key, value]) => [key, { ...value }]));
+  acc.routingTelemetry.assignmentsById = new Map(state.routingTelemetry.assignmentsById);
+  acc.routingTelemetry.attemptsByAssignmentId = new Map(state.routingTelemetry.attemptsByAssignmentId ?? []);
+  acc.routingTelemetry.terminalsByAssignmentId = new Map(state.routingTelemetry.terminalsByAssignmentId);
+  acc.routingTelemetry.pendingTerminalsByAssignmentId = new Map(state.routingTelemetry.pendingTerminalsByAssignmentId);
   for (const bucket of state.routingTelemetry.buckets) {
     const restored = { ...bucket, fallbackReasons: new Map(bucket.fallbackReasons) };
     restoreRoutingNotional(restored);
@@ -2347,11 +2348,54 @@ function temporaryPath(target: string): string {
   return `${target}.tmp-${process.pid}`;
 }
 
+/**
+ * How many list entries one part of a saved file holds, and how many characters are gathered before a write.
+ * W1-T19470: MEASURED 2026-12-27 on core: the last three seconds of a new server's first refresh added 679 MiB, while the
+ * 213 MiB checkpoint was made as one text and then copied to bytes. The file is the same to the byte.
+ */
+const JSON_PART_ENTRIES = 2_000;
+const JSON_PART_CHARS = 1 << 20;
+
+/** The text of `JSON.stringify(value)` for plain data, in parts: long lists and the objects around them are never one string. */
+function* jsonParts(value: unknown): Generator<string> {
+  if (Array.isArray(value) && value.length > JSON_PART_ENTRIES) {
+    for (let at = 0; at < value.length; at += JSON_PART_ENTRIES) {
+      yield (at === 0 ? "[" : ",") + JSON.stringify(value.slice(at, at + JSON_PART_ENTRIES)).slice(1, -1);
+    }
+    yield "]";
+  } else if (typeof value === "object" && value !== null && !Array.isArray(value) && typeof (value as { toJSON?: unknown }).toJSON !== "function") {
+    let open = "{";
+    for (const [key, field] of Object.entries(value)) {
+      if (field === undefined || typeof field === "function" || typeof field === "symbol") continue;
+      yield `${open}${JSON.stringify(key)}:`;
+      yield* jsonParts(field);
+      open = ",";
+    }
+    yield open === "{" ? "{}" : "}";
+  } else yield JSON.stringify(value);
+}
+
+function writeJsonInParts(path: string, value: unknown): void {
+  const file = openSync(path, "w");
+  try {
+    let gathered = "";
+    for (const part of jsonParts(value)) {
+      gathered += part;
+      if (gathered.length < JSON_PART_CHARS) continue;
+      writeFileSync(file, gathered);
+      gathered = "";
+    }
+    writeFileSync(file, gathered);
+  } finally {
+    closeSync(file);
+  }
+}
+
 /** True once `target` holds `value`. */
 function writeJsonAtomic(target: string, value: unknown): boolean {
   const temporary = temporaryPath(target);
   try {
-    writeFileSync(temporary, JSON.stringify(value));
+    writeJsonInParts(temporary, value);
     renameSync(temporary, target);
     return true;
   } catch {
