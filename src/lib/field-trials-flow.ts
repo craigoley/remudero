@@ -1,4 +1,4 @@
-import { deriveFixLineageInput, readFixLineageLines } from "./field-trials-fix-lineage.js";
+import { deriveFixLineageInput } from "./field-trials-fix-lineage.js";
 import type { SiteFixLineageSource } from "./field-trials-site-import.js";
 /**
  * lib/field-trials-flow.ts — W1-T4574: FIELD TRIALS FROM OUR OWN FLOW.
@@ -1976,7 +1976,7 @@ export async function fixLineageSource(args: { sources: readonly { label: string
   consent: FieldTrialsConsent }): Promise<SiteFixLineageSource> {
   const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
   const core = args.sources.find(source => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
-  const lines = receipts.length > 0 && core?.dir !== undefined ? await readFixLineageLines(core.dir) : [];
+  const lines = receipts.length > 0 && core?.dir !== undefined ? await readControlledLedgerRows(core.dir) : [];
   return { receipts, derivation: deriveFixLineageInput(lines) };
 }
 

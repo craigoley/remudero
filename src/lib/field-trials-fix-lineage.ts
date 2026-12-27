@@ -1,7 +1,6 @@
 import { fixedClock } from "./clock.js";
 import { completedFixLineageRows, fixLineagePairs } from "./fix-lineage-replay.js";
 import { decisionModelsSiteId } from "./field-trials-decision-models.js";
-import { fingerprintLedgerLine, openLedgerUnion } from "./ledger-union.js";
 import { namesWithheldModel } from "./withheld-models.js";
 
 type Row = Record<string, unknown>;
@@ -80,16 +79,3 @@ export function deriveFixLineageInput(lines: readonly Row[]) {
   return { state: "derived" as const, input: { asOf: times.at(-1)!, windowStart: times[0]!, rows, pairs, skipped }, withheldRows };
 }
 export type FixLineageDerivation = ReturnType<typeof deriveFixLineageInput>;
-
-export async function readFixLineageLines(stateDir: string): Promise<Row[]> {
-  const rows: Row[] = [], seen = new Set<string>();
-  let digest = "";
-  const fields = ["step", "ts", "run_id", "case_key", "arm", "fixer_model", "skipped_reason", "shadow_verdict", "regressed_criteria", "tokens", "wall_ms"];
-  for await (const row of openLedgerUnion(stateDir, { step: STEPS, dedupe: false,
-    onAcceptedRecord: (_row, raw) => { digest = fingerprintLedgerLine(raw); } })) {
-    if (seen.has(digest)) continue;
-    seen.add(digest);
-    rows.push(Object.fromEntries(fields.filter(f => row[f] !== undefined).map(f => [f, row[f]])));
-  }
-  return rows;
-}
