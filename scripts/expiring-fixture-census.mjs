@@ -1527,6 +1527,56 @@ export function listJsonFixtureFiles(root = "test/fixtures") {
     .sort();
 }
 
+/** Tracked ISO-bearing JSON population checked against the classification manifest. */
+export function readTrackedJsonFixtureIsoCounts({ execFile, readFile }) {
+  const files = execFile("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
+    encoding: "utf8",
+    stdio: "pipe",
+  });
+  const counts = new Map();
+  for (const file of files.split("\0").filter(Boolean)) {
+    const count = readFile(file).match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g)?.length ?? 0;
+    if (count > 0) counts.set(file, count);
+  }
+  return counts;
+}
+
+function formatJsonFixtureIsoReport({ execFile, readFile }) {
+  const prefix = "expiring-fixture-census: JSON ISO report (report-only)";
+  try {
+    const flagged = readTrackedJsonFixtureIsoCounts({ execFile, readFile });
+    const manifest = JSON.parse(readFile("scripts/json-fixture-iso-classification.json"));
+    const byFile = new Map(manifest.map((row) => [row.file, row]));
+    const actionablePositives = [];
+    const falsePositives = [];
+    const unclassified = [];
+    // The scan decides which files are flagged. Classified totals use the manifest's counts.
+    for (const [file, observedCount] of flagged) {
+      const row = byFile.get(file);
+      if (!row) {
+        unclassified.push({ file, observedCount });
+        continue;
+      }
+      const group = row.classification === "threshold-live" ? actionablePositives : falsePositives;
+      group.push({ file, count: row.count, classification: row.classification });
+    }
+    const countOccurrences = (rows) => rows.reduce((total, row) => total + row.count, 0);
+    const actionablePositiveOccurrences = countOccurrences(actionablePositives);
+    const falsePositiveOccurrences = countOccurrences(falsePositives);
+    return `${prefix} ${JSON.stringify({
+      flaggedFiles: flagged.size,
+      classifiedOccurrences: actionablePositiveOccurrences + falsePositiveOccurrences,
+      actionablePositiveOccurrences,
+      falsePositiveOccurrences,
+      actionablePositives,
+      falsePositives,
+      unclassified,
+    })}`;
+  } catch (error) {
+    return `${prefix} unavailable: ${JSON.stringify(String(error))}`;
+  }
+}
+
 let gateGardener;
 
 /** W1-T9565: the gardener loads as ESM, lazily and once. tsx/cjs/api's require compiled it and its src graph
@@ -1542,8 +1592,8 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
-  // Read from disk, not `git ls-files`: a gitFree suite runs main with git absent, and every command main runs
-  // goes through `execFile`, whose exact calls W1-T3272 pins.
+  // The aging scan keeps its filesystem population. The separate ISO report reads tracked paths
+  // through execFile, whose exact calls W1-T3272 pins.
   listJsonFixtures = () => listJsonFixtureFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
@@ -1609,6 +1659,7 @@ export async function main({
   const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
   const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
+  log(formatJsonFixtureIsoReport({ execFile, readFile }));
   return blocked ? 1 : 0;
 }
 
