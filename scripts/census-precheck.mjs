@@ -1754,6 +1754,20 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => {
+      // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
+      // installation requirements even though the package name stays the same.
+      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[0]));
+      return changed.some((p) => {
+        if (p === "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts" ||
+            /^\.github\/workflows\/.*\.yml$/.test(p)) return true;
+        if (!/^(?:scripts|src|packages)\//.test(p)) return false;
+        const head = specifiers(readHead?.(p)), base = specifiers(readBase?.(p));
+        return head.size !== base.size || [...head].some((spec) => !base.has(spec));
+      }) && readHead?.("test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts") != null;
+    },
+    remedy: "load packages lazily inside functions in CI scripts that can run before installation" },
   // A changed test file with an await can put it below its first test; ask the rule suite before the push.
   { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2497,7 +2511,8 @@ export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet })
   const { status, stdout } = runRatchet();
   if (status === 0) return [];
   if (status !== 1) throw new Error(`write-only-ledger-step could not measure (exit ${status}): ${String(stdout).trim().split("\n").pop()}`);
-  const lines = String(stdout).split("\n");
+  // The report's FELL and INHERITED sections refuse nothing, and a worker told a step from them repairs what it did not break.
+  const lines = String(stdout).split(/^(?:FELL|INHERITED) — /m)[0].split("\n");
   const headline = lines.find((l) => l.includes("BLOCKED")) ?? "write-only-ledger-step: BLOCKED";
   return [`${headline.trim()} — run \`npm run write-only-ledger-step\`; steps: ${lines.filter((l) => /^ {2}\S/.test(l)).map((l) => l.trim()).join(", ")}`];
 }
@@ -3010,6 +3025,37 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
   }
 }
 
+/**
+ * W1-T19382: runs `count` while git also lists the tree's new files, which `git diff` and `git ls-files` leave out until they
+ * are added. A build worker saves its edits and the harness commits them later, so without this a count over them reads OK.
+ * The names go into a copy of the index that this process and its children read. The checkout's own index is not written, nor
+ * any object: each entry names the empty blob, and every counter reads the file itself.
+ *
+ * @template T
+ * @param {string} root
+ * @param {() => T} count
+ * @returns {T}
+ */
+export function withNewFilesListed(root, count) {
+  const added = gitOut(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")
+    .filter((p) => p && lstatSync(join(root, p)).isFile());
+  if (added.length === 0) return count();
+  const dir = mkdtempSync(join(tmpdir(), "rmd-census-index-"));
+  const before = process.env.GIT_INDEX_FILE;
+  try {
+    const index = join(dir, "index");
+    writeFileSync(index, readFileSync(resolve(root, gitOut(root, ["rev-parse", "--git-path", "index"]).trim())));
+    process.env.GIT_INDEX_FILE = index;
+    const empty = gitOut(root, ["hash-object", "--stdin"], { input: "" }).trim();
+    gitOut(root, ["update-index", "-z", "--index-info"], { input: added.map((p) => `100644 ${empty}\t${p}\0`).join("") });
+    return count();
+  } finally {
+    if (before === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** W1-T11940: the line census-precheck prints when --skip-when-unread skips the full pass. */
 export const CENSUS_FULL_PASS_SKIPPED_LABEL = "census-precheck: full pass SKIPPED (no census-read file changed)";
 
@@ -3036,8 +3082,16 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     ({ values } = parseArgs({
       args: argv,
       options: { root: { type: "string", default: "." }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
-        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false } },
+        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false },
+        uncommitted: { type: "boolean", default: false } },
     }));
+    // The suites run on what git holds, so only the counts can be asked of files it does not hold yet.
+    if (values.uncommitted && !values["counts-only"]) throw new Error("--uncommitted needs --counts-only");
+    // A snapshot already names the tree's new files.
+    if (values.uncommitted && !process.env[CENSUS_SNAPSHOT_ENV]) {
+      return withNewFilesListed(resolve(values.root), () => main(argv.filter((arg) => arg !== "--uncommitted"),
+        { measure, admitted, runSuites, suiteHistoryPath, platform }));
+    }
   } catch (e) {
     console.error(`census-precheck: could not measure — ${String(e.message ?? e)}`);
     return 2;

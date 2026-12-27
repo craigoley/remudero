@@ -112,3 +112,101 @@ test("W1-T12506 criterion 4: openapi, packages and unmodelled root changes still
   }
   for (const contract of ["openapi/daemon.yaml", "packages/api-client/src/schema.d.ts"]) assert.equal(fullRunTrigger([contract]), undefined);
 });
+
+const daemonLoopCensus = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts";
+const daemonLoopWalk = "test/helpers/daemon-loop-walk.ts";
+const daemonLoopEdges = [
+  "docs/cli-reference.md",
+  "docs/operator-guide.md",
+  "src/lib/bakeoff-trigger.ts",
+  "src/lib/cash-invoice-reconcile.ts",
+  "src/cli/commands/review.ts",
+  "src/cli/commands/run-task-verb.ts",
+  "src/lib/arm-auto-merge.ts",
+  "src/lib/gh-read-broker.ts",
+  "src/lib/review.ts",
+  "src/lib/status.ts",
+  "src/lib/task-dispatch-hold.ts",
+  "src/lib/tick-read-worker.ts",
+  "src/lib/untasked-review.ts",
+  "test/arm-outcome-five-sites.test.ts",
+  "test/github/a-held-tasks-pr-is-not-mergeable-until-the-operator-releases-it.test.ts",
+  "test/github/every-arm-lane-reads-the-task-hold-before-it-arms.test.ts",
+  "test/retro-prepublish-validation.test.ts",
+  "test/review.test.ts",
+  "test/verdict-calibration-join-fraction.test.ts",
+  "scripts/write-only-ledger-step-baseline.json",
+  "src/lib/redesign-gardener.ts",
+  "test/gardeners/the-redesign-architect-reads-ops-catalog-refusal-holds.test.ts",
+  "src/lib/drain.ts",
+  "src/lib/sweep.ts",
+  "test/dispatch/an-expedited-task-is-admitted-past-the-wip-hold.test.ts",
+  "src/cli/commands/fix.ts",
+  "src/lib/fix-round-rename-dodge.ts",
+  "src/lib/gate-gardener.ts",
+  "test/fix-lane/a-fix-round-that-renames-a-regex-matched-symbol-is-refused-before-push.test.ts",
+  "src/lib/refusal-amendment.ts",
+  "test/fix-lane/a-new-path-scope-refusal-becomes-a-plan-amendment.test.ts",
+  "src/lib/inbox-bakeoff.ts",
+  "src/lib/worker-provider.ts",
+  "test/routing/an-interrupted-bakeoff-that-spent-nothing-is-requeued.test.ts",
+  "test/routing/the-deployment-bake-off-runs-from-the-cadence.test.ts",
+  "src/lib/compaction.ts",
+  "src/lib/garden-registry.ts",
+  "src/lib/papercuts.ts",
+  "src/lib/plan.ts",
+  "src/lib/worker.ts",
+  "test/gardeners/a-gardener-that-files-a-new-task-reserves-its-id-for-the-sealed-landing.test.ts",
+  "test/gardeners/every-machine-shard-generator-passes-the-changed-task-plan-lint.test.ts",
+  "test/ledger/a-worker-reports-the-tool-friction-it-hit.test.ts",
+  "test/fix-lane/a-fix-round-refreshes-when-main-already-fixes-the-red.test.ts",
+  "src/run-task.ts",
+  "test/help-renders-a-summary-not-a-paragraph.test.ts",
+  "test/routing/an-open-weight-lead-waits-for-a-reconciled-invoice.test.ts",
+] as const;
+
+// Opaque suite text isolates the structural rule from import, symbol and source-read discovery.
+function daemonLoopInput(): AffectedSuitesInput {
+  const files = new Map([...daemonLoopEdges, daemonLoopCensus, daemonLoopWalk,
+    "src/spike.ts", "src/lib/affected-suites.ts", "plan/tasks-999.yaml", "docs/unrelated.md",
+  ].map((path) => [path, "export {};\n"]));
+  files.set("test/walk-reader.test.ts", 'import "#test/helpers/daemon-loop-walk.js";\n');
+  return { files, pathReaders: [], symbolSuites: [] };
+}
+
+function assertDaemonLoopSelected(path: string): void {
+  const selected = selectAffectedSuites([path], daemonLoopInput());
+  assert.equal(selected.fullRun, false, `${path}: ${selected.reasons.join("\n")}`);
+  assert.ok(selected.suites.includes(daemonLoopCensus), `${path}: floor`);
+  assert.ok(selected.narrow?.includes(daemonLoopCensus), `${path}: narrow`);
+}
+
+test("unit test: a change to any src TypeScript file selects the daemon-loop synchronous-spawn census", () => {
+  for (const path of ["src/spike.ts", "src/lib/affected-suites.ts"]) {
+    assertDaemonLoopSelected(path);
+  }
+  const withoutCensus = daemonLoopInput();
+  const files = new Map(withoutCensus.files);
+  files.delete(daemonLoopCensus);
+  const selected = selectAffectedSuites(["src/spike.ts"], { ...withoutCensus, files });
+  assert.equal(selected.fullRun, false);
+  assert.ok(!selected.suites.includes(daemonLoopCensus), "absent suites are never selected");
+});
+
+test("unit test: a change to the daemon-loop walk helper selects the daemon-loop synchronous-spawn census", () => {
+  assertDaemonLoopSelected(daemonLoopWalk);
+});
+
+test("unit test: each hand-listed daemon-loop census edge still selects the census", () => {
+  for (const edge of daemonLoopEdges) assertDaemonLoopSelected(edge);
+});
+
+test("unit test: a plan shard change outside the census edges does not select the census", () => {
+  assertDaemonLoopSelected("docs/cli-reference.md");
+  for (const path of ["plan/tasks-999.yaml", "docs/unrelated.md"]) {
+    const selected = selectAffectedSuites([path], daemonLoopInput());
+    assert.equal(selected.fullRun, false, path);
+    assert.ok(!selected.suites.includes(daemonLoopCensus), `${path}: floor`);
+    assert.ok(!selected.narrow?.includes(daemonLoopCensus), `${path}: narrow`);
+  }
+});
