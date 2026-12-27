@@ -322,8 +322,9 @@ const WRAPPER_COMPILER_OPTIONS = {
 };
 
 /** Where one probe's checks keep their incremental state: the canonical checkout's buildinfo (lib/typecheck-buildinfo.ts)
- *  seeds the first, each check seeds the next, and the first completed check is published back as the canonical seed. */
-export type ProbeBuildInfo = { canonical?: { root: string; buildInfo: string }; tsVersion: string };
+ *  seeds the first, each check seeds the next, and the first completed check is published back as the canonical seed,
+ *  unless `publish` is false. */
+export type ProbeBuildInfo = { canonical?: { root: string; buildInfo: string }; tsVersion: string; publish?: boolean };
 
 /** The argv of one probe check. The buildinfo is the scratch dir's, so the compiler still writes nothing outside it. */
 export function mergedTypecheckArgv(tsc: string, buildInfo: string, config: string): string[] {
@@ -412,7 +413,7 @@ export function harnessTypecheck(
         parts.length > 1 ? "" : run.output, slot.waitedMs, parts.length);
       if (run.status !== null && !run.timedOut) {
         previous = self;
-        if (!published && state.canonical !== undefined) {
+        if (!published && state.canonical !== undefined && state.publish !== false) {
           published = true;
           for (const part of parts) publishBuildInfo(at(self, part), at(state.canonical, part), state.tsVersion);
         }
@@ -455,11 +456,11 @@ function typecheckInputs(wt: string): { reason: string } | { realModules: string
 
 function materializedTypecheck(
   wt: string, inputs: { realModules: string; harness: ReturnType<typeof harnessTypescript> },
-  git: MergeProbeGit, root: string, ports: MergedTypecheckPorts, useCanonicalBuildInfo: boolean,
+  git: MergeProbeGit, root: string, ports: MergedTypecheckPorts, publish: boolean,
 ) {
   const { realModules, harness } = inputs;
   const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
-    canonical: useCanonicalBuildInfo ? canonicalBuildInfo(wt) : undefined, tsVersion: harness.version,
+    canonical: canonicalBuildInfo(wt), tsVersion: harness.version, publish,
   }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot, undefined, ports.place);
   const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
     const tar = join(root, `${name}.tar`);
@@ -507,6 +508,8 @@ export async function typecheckPartialRepair(
     if ("reason" in inputs) return { outcome: "skipped", reason: inputs.reason };
     scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}partial-typecheck-`));
     const git = ports.git ?? defaultMergeProbeGit(wt);
+    // Seeded from the canonical checkout's result, so the check runs warm and waits for memory, not for a test slot. The
+    // tree is one repair's candidate, not main merged with it, so its own result is not kept for later checks.
     const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, scratch, ports, false);
     const dir = await materialise(tree, "partial");
     if (dir === undefined) return { outcome: "skipped", reason: "git archive of the partial tree failed" };
