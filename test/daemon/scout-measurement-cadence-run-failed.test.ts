@@ -94,7 +94,8 @@ test("W1-T18732: measurement_cadence.run_failed no longer recurs", async (t) => 
 
   const rows = await daemonRows(stateDir, async () => {
     await recordRoutingExperimentResults({ stateDir, today, experiments: [experiment] });
-    // Compaction comes round again while the next pass is reading.
+    // Compaction comes round again while the next pass is reading. Without the lines the first pass kept, it opens the archives (W1-T19333).
+    rmSync(join(stateDir, "cache"), { recursive: true });
     during[FIRST_MERGE] = () => compact([FIRST_MERGE, NAMES[4]!], SECOND_MERGE);
     await recordRoutingPolicyEstimates({ stateDir, today });
   });

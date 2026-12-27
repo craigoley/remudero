@@ -116,7 +116,6 @@ import {
   type InjectCoverageImprovementDeps,
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
-import { HAND_RUN_OPERATOR_LEDGER_PATTERN, handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
 import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
@@ -2154,9 +2153,6 @@ export interface MeasurementCadenceRunResult {
   wipeTest?: WipeTestCadenceReportResult;
   /** The coverage-improvement rung, set when the daemon supplies the repo/artifact reader input. */
   coverageImprovement?: CoverageImprovementCadenceResult;
-  /** The hand-run census (W1-T2697), set when `opts.handRunCensus` is supplied — see
-   *  {@link handRunCensus}. */
-  handRunCensus?: HandRunCensusCadenceResult;
   /** The verify-human backlog's judged cadence, set when the daemon supplies its async result. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
@@ -2241,8 +2237,6 @@ export interface MeasurementCadenceReportOpts {
   /** coverage-improvement's CI artifact reader + producer input. Optional for old tests; the
    *  daemon hook supplies it in production. */
   coverageImprovement?: Omit<CoverageImprovementCadenceOpts, "stateDir">;
-  /** W1-T2697: opt-in census writer; like `coverageImprovement`, needs a caller-supplied run id. */
-  handRunCensus?: Omit<HandRunCensusCadenceOpts, "stateDir">;
   /** W1-T3271's async verify-human cadence result. Optional: omitted skips the row member. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T3082: `classifyVerdictDrift`'s per-class rate ceilings; production uses policy's
@@ -3028,14 +3022,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     ? runCoverageImprovementCadence({ ...opts.coverageImprovement, stateDir: opts.stateDir, landingStateRoot: opts.landingStateRoot })
     : undefined;
 
-  // ── hand-run census (W1-T2697): census the operator's own ledger rows, propose a routine for
-  // each verb sequence that recurs across the policy floor of distinct days — see
-  // hand-run-census.ts's module doc for the full design. Opt-in like coverageImprovement above,
-  // for the same reason: its own ledger marker needs a caller-supplied run_id.
-  noteMeasurementCadencePhase("hand_run_census");
-  const handRunCensusResult = opts.handRunCensus ? handRunCensus({ ...opts.handRunCensus, stateDir: opts.stateDir,
-    landingStateRoot: opts.landingStateRoot }) : undefined;
-
   // ── the adoption report's mint — gated on `opts.escalate` like rule-efficacy's write above;
   // off, it reports the measured status without touching the registry.
   const adoptionMint: AdoptionMintCadenceResult = opts.escalate
@@ -3148,7 +3134,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     wipeTest,
     ...(coverageImprovement ? { coverageImprovement } : {}),
     verbCensus,
-    ...(handRunCensusResult ? { handRunCensus: handRunCensusResult } : {}),
     ...(planReconcile ? { planReconcile } : {}),
     ...(opts.verifyHuman ? { verifyHuman: opts.verifyHuman } : {}),
     ...(knowledge ? { knowledge } : {}),
@@ -3263,7 +3248,6 @@ const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
 // W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
 const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
-const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
 export type MeasurementCadenceLedgerUnion = (
@@ -3311,9 +3295,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   const groups: DigestGroup[] = [
     group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
       ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
-    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern(),
-      HAND_RUN_OPERATOR_LEDGER_PATTERN]),
+      COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern()]),
   ];
   let fallbacks = 0;
   const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
@@ -3387,7 +3370,6 @@ function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: Measurem
     ledgerUnion: union,
     ...(opts.knowledge ? { knowledge: { ...opts.knowledge,
       ledgerUnion: opts.knowledge.ledgerUnion ?? ((dir, pattern, o) => union(dir, pattern, undefined, o)) } } : {}),
-    ...(opts.handRunCensus ? { handRunCensus: { ...opts.handRunCensus, ledgerUnion: opts.handRunCensus.ledgerUnion ?? union } } : {}),
     ...(opts.coverageImprovement
       ? { coverageImprovement: { ...opts.coverageImprovement, ledgerUnion: opts.coverageImprovement.ledgerUnion ?? union } } : {}),
   };
@@ -4584,6 +4566,17 @@ interface CadenceChildState<Result, Input = undefined> {
   finishedAt?: string;
   history?: MeasurementRunHistory;
   firstDeath?: CadenceChildDeath;
+  /** W1-T19261: the measurement run's complete report, kept for the attempt after this one. */
+  kept?: KeptReport;
+}
+
+/** W1-T19261: OBSERVED 2026-12-27: a restart 2 h 46 min into a run came when only the last closing step was left, and the
+ *  second attempt began at the first step. The report is therefore kept as soon as it is complete, with the attempt that made
+ *  it and each closing step that has ended since. */
+interface KeptReport extends Pick<CadenceChildState<unknown>, "pid" | "attempt" | "startedAt" | "phase" | "peakHeapCommittedMb"> {
+  result: MeasurementCadenceRunResult;
+  at: string;
+  closed: string[];
 }
 
 interface CadenceChildDeath { cause: "recycled" | "unexplained"; detail: string }
@@ -4612,6 +4605,26 @@ export function noteMeasurementCadencePhase(verb: string): void {
   cadencePhaseSink?.(verb);
 }
 
+let keptReport: { read: () => KeptReport | undefined; write: (result: MeasurementCadenceRunResult, closed: string[]) => void } | undefined;
+
+/** W1-T19261: the run's report: the one an earlier attempt of the same run completed, else a new one, kept at once. */
+export async function measurementReportOnce(build: () => Promise<MeasurementCadenceRunResult>): Promise<MeasurementCadenceRunResult> {
+  const before = keptReport?.read();
+  if (before) return before.result;
+  const result = await build();
+  keptReport?.write(result, []);
+  return result;
+}
+
+/** W1-T19261: a step after the report, whose result is its own ledger rows. One that ended in an earlier attempt of the run is not run again. */
+export async function closingStepOnce(verb: string, work: () => Promise<unknown>): Promise<void> {
+  if (keptReport?.read()?.closed.includes(verb)) return;
+  noteMeasurementCadencePhase(verb);
+  await work();
+  const kept = keptReport?.read();
+  if (kept) keptReport!.write(kept.result, [...kept.closed, verb]);
+}
+
 function phaseAccount(phase: MeasurementCadencePhase | undefined): string {
   return phase === undefined
     ? "it died before the report's first verb"
@@ -4629,7 +4642,8 @@ export type MeasurementCadenceChildSpawn = (runId: string, statePath: string) =>
 type CadenceChildOutcome<Result> =
   | { kind: "none" }
   | {
-      kind: "started" | "adopted" | "restarted" | "discarded";
+      /** W1-T19261, `kept_report`: the last attempt died after its report was complete, and that report is the run's result. */
+      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report";
       runId: string;
       pid: number;
       attempt: number;
@@ -4692,7 +4706,9 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
   return { runId, pid, attempt, startedAt, reportedAt };
 }
 
-function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+function doneMeasurementCompletion(finished: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+  // W1-T19261: the attempt that made the report is the one that completed it, whichever attempt ended the run.
+  const state = finished.kept === undefined ? finished : { ...finished, ...finished.kept };
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
   // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
   // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
@@ -4800,7 +4816,7 @@ function cadenceChildRunner<Result, Input = undefined>(
       look();
     });
 
-  type Carried = Pick<CadenceChildState<Result, Input>, "previousMeasurementCompletion" | "history" | "firstDeath">;
+  type Carried = Pick<CadenceChildState<Result, Input>, "previousMeasurementCompletion" | "history" | "firstDeath" | "kept">;
   const launch = (runId: string, attempt: number, input: Input | undefined, carried: Carried): { pid: number; settled: Promise<Result> } => {
     const pid = opts.spawn(runId, opts.statePath, input, attempt);
     writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input, ...carried });
@@ -4839,9 +4855,15 @@ function cadenceChildRunner<Result, Input = undefined>(
         const attempt = state.attempt + 1;
         const { pid, settled } = launch(state.runId, attempt, state.input, {
           previousMeasurementCompletion: previousMeasurementCompletion(state), history: state.history,
-          firstDeath: { cause, detail: accountOf(state, cause, detail) },
+          firstDeath: { cause, detail: accountOf(state, cause, detail) }, kept: state.kept,
         });
         return { kind: "restarted", runId: state.runId, pid, attempt, settled, previous: { runId: state.runId, pid: state.pid, rule: "restart_once", cause, detail } };
+      }
+      if (state.kept) {
+        // W1-T19261: the report is complete, so the run counts. The closing steps it did not reach wait for the next run.
+        const { result, at, peakHeapCommittedMb } = state.kept;
+        writeChildState(opts.statePath, { ...state, status: "done", result: result as Result, finishedAt: at, peakHeapCommittedMb });
+        return { kind: "kept_report", runId: state.runId, pid: state.pid, attempt: state.attempt, settled: Promise.resolve(result as Result) };
       }
       const history = withUnfinishedRun(state.history ?? {}, deadRun(state, { cause, detail: accountOf(state, cause, detail) }));
       writeChildState(opts.statePath, { ...state, status: "discarded", history, error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
@@ -4865,7 +4887,7 @@ export async function measurementCadenceChildMain(
   // does not shrink between collections, so its max bounds the live peak from above; a tighter limit makes V8 commit
   // less, so the derived limit descends run by run instead of aborting.
   const committedBytes = heap.committedBytes ?? (() => process.memoryUsage().heapTotal);
-  let peakHeapCommittedMb = 0;
+  let peakHeapCommittedMb = recordedChildState(statePath, runId).kept?.peakHeapCommittedMb ?? 0; // the run's, over its attempts
   let step: string | undefined;
   const stepPeaksMb: Record<string, number> = {};
   const stepStartedAt: Record<string, string> = {};
@@ -4898,12 +4920,23 @@ export async function measurementCadenceChildMain(
     const stats = getHeapStatistics();
     writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: stepStartedAt[verb]!, stepPeaksMb, stepStartedAt } });
   };
+  const withPeaks = (result: MeasurementCadenceRunResult): MeasurementCadenceRunResult =>
+    ({ ...result, stepHeapPeakMb: { ...result.stepHeapPeakMb, ...stepPeaksMb } });
+  keptReport = {
+    read: () => recordedChildState(statePath, runId).kept,
+    write: (result, closed) => {
+      sampleCommitted();
+      const state = recordedChildState(statePath, runId);
+      const { pid, attempt, startedAt, phase, at } = state.kept ?? { ...state, at: systemClock.iso() };
+      writeChildState(statePath, { ...state, kept: { result: withPeaks(result), at, closed, pid, attempt, startedAt, phase, peakHeapCommittedMb } });
+    },
+  };
   const measured = async (): Promise<MeasurementCadenceRunResult> => {
     try {
       const result = await run();
       sampleCommitted();
       recordStepEnd("ended");
-      return { ...result, stepHeapPeakMb: stepPeaksMb };
+      return withPeaks(result);
     } catch (e) {
       sampleCommitted();
       recordStepEnd("failed");
@@ -4918,6 +4951,7 @@ export async function measurementCadenceChildMain(
   } finally {
     clearInterval(sampler);
     cadencePhaseSink = undefined;
+    keptReport = undefined;
   }
 }
 

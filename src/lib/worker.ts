@@ -7778,13 +7778,13 @@ export async function worktreeRemoveAsync(repoDir: string, worktreePath: string)
  *  loop: on 2026-11-20 one sync `git worktree remove` there held the daemon loop for 253,258 ms (00:46:28Z, pid 1098566).
  *  `prepare` cuts or proves `<worktreeRoot>/<prefix>-<sha12>`; when it refuses, a tree left at that path by an earlier
  *  process (its memo gone) is removed, then cut again. */
-export function healedReviewerTreeTools(repoDir: string, worktreeRoot: string, prepare: (prefix: string, sha: string) => string): {
+export function healedReviewerTreeTools(repoDir: string, worktreeRoot: string, prepare: (prefix: string, sha: string) => string | Promise<string>): {
   cut: (prefix: string, sha: string) => Promise<string>;
   remove: (dir: string) => Promise<void>;
 } {
   const cut = async (prefix: string, sha: string): Promise<string> => {
     try {
-      return prepare(prefix, sha);
+      return await prepare(prefix, sha);
     } catch (error) {
       try {
         await worktreeRemoveAsync(repoDir, `${worktreeRoot}/${prefix}-${sha.slice(0, 12)}`);

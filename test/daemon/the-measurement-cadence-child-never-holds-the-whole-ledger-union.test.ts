@@ -8,13 +8,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { getHeapStatistics } from "node:v8";
 import { gzipSync } from "node:zlib";
-import { censusHandRuns, mineHandRunRecurrences, parseOperatorLedgerRows, type HandRunUnionOptions } from "#src/lib/hand-run-census.js";
-import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionResult } from "#src/lib/ledger-grep.js";
+import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionOptions, type LedgerUnionResult } from "#src/lib/ledger-grep.js";
 // Namespace import: a name this build adds reads undefined at base, so the test fails on its own assertion.
 import * as cadence from "#src/lib/measurement-cadence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
-type UnionCall = (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps, opts?: HandRunUnionOptions) => LedgerUnionResult;
+type UnionCall = (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps, opts?: LedgerUnionOptions & { keep?: (line: string) => boolean }) => LedgerUnionResult;
 
 function scratch(label: string): string {
   return mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t11178-${label}-`));
@@ -48,44 +47,6 @@ function recordingUnion(): { read: UnionCall; returned: string[] } {
   return { read, returned };
 }
 
-const isOperatorRow = (line: string): boolean => {
-  try {
-    const actor = (JSON.parse(line) as { actor?: unknown }).actor;
-    return actor === "operator_human" || actor === "operator_ai";
-  } catch {
-    return false; // the torn line: never an operator row
-  }
-};
-
-test("W1-T11178 criterion 1: the hand-run census's union reads return only operator rows, and its result is the one base computed", () => {
-  const dir = scratch("census");
-  try {
-    const operators = [
-      operatorLine("2026-09-01T09:00:00.000Z", 100, "status"),
-      operatorLine("2026-09-01T09:01:00.000Z", 100, "triage"),
-      operatorLine("2026-09-02T09:00:00.000Z", 200, "status"),
-      operatorLine("2026-09-02T09:01:00.000Z", 200, "triage"),
-    ];
-    const daemon = Array.from({ length: 24 }, (_, i) => daemonLine(`2026-09-01T10:${String(i).padStart(2, "0")}:00.000Z`, `daemon.tick${i % 5}`));
-    writeUnion(join(dir, "mostly-daemon"), operators, daemon);
-    const { read, returned } = recordingUnion();
-    const result = censusHandRuns(join(dir, "mostly-daemon"), read);
-    assert.ok(returned.length > 0, "the census read the fixture union");
-    assert.deepEqual(returned.filter((line) => !isOperatorRow(line)), [], "a union read kept a line that is not an operator row");
-    assert.deepEqual(result, { status: "refused", refusedReason: "mostly non-human ledger input: 4 operator rows of at least 14" });
-    assert.deepEqual(result, censusHandRuns(join(dir, "mostly-daemon"), ignoringKeep), "the same answer as base's whole-union read");
-
-    writeUnion(join(dir, "mostly-operator"), operators, daemon.slice(0, 3));
-    const measured = recordingUnion();
-    const mined = censusHandRuns(join(dir, "mostly-operator"), measured.read);
-    assert.deepEqual(measured.returned.filter((line) => !isOperatorRow(line)), []);
-    assert.deepEqual(mined, { status: "measured", recurrences: mineHandRunRecurrences(parseOperatorLedgerRows(operators)), operatorRowCount: 4 });
-    assert.deepEqual(mined, censusHandRuns(join(dir, "mostly-operator"), ignoringKeep));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("W1-T11178 criterion 2: the verb census's union reads return no line, and its verb lists and counts are the ones base computed", () => {
   const dir = scratch("verbs");
   try {
@@ -110,7 +71,7 @@ test("W1-T11178 criterion 2: the verb census's union reads return no line, and i
 test("W1-T11178 criterion 3: a child that exits without a result names the last verb it entered and its heap, or that it entered none", async () => {
   const dir = scratch("child");
   try {
-    for (const verb of ["hand_run_census", undefined]) {
+    for (const verb of ["verb_census", undefined]) {
       const statePath = join(dir, `child-${verb ?? "none"}.json`);
       let alive = true;
       const runner = cadence.measurementCadenceChildRunner({ statePath, spawn: () => 424242, isAlive: () => alive, pollMs: 5 });
@@ -136,69 +97,6 @@ test("W1-T11178 criterion 3: a child that exits without a result names the last 
         assert.match(error.message, /exited without a result; stderr: [\s\S]*; it died before the report's first verb$/);
       }
     }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-/** The census's reads of the whole population, by the bound each one took. */
-function populationBounds(): { read: UnionCall; bounds: Array<string | undefined> } {
-  const bounds: Array<string | undefined> = [];
-  const read: UnionCall = (stateDir, pattern, fsDeps, opts) => {
-    if (pattern.test('{"step":"daemon.tick"}')) bounds.push(opts?.sinceTs);
-    return resolveLedgerUnion(stateDir, pattern, fsDeps, opts);
-  };
-  return { read, bounds };
-}
-
-const NEWEST = "2026-09-02T00:00:00.000Z";
-const fourOperatorRows = [
-  operatorLine("2026-09-01T09:00:00.000Z", 100, "status"),
-  operatorLine("2026-09-01T09:01:00.000Z", 100, "triage"),
-  operatorLine("2026-09-02T09:00:00.000Z", 200, "status"),
-  operatorLine("2026-09-02T09:01:00.000Z", 200, "triage"),
-];
-const daemonRows = (count: number): string[] =>
-  Array.from({ length: count }, (_, i) => daemonLine(`2026-09-01T10:${String(i).padStart(2, "0")}:00.000Z`, "daemon.tick"));
-
-test("W1-T19260: the hand-run count opens no older archive for the population once the newest rows make the refusal certain", () => {
-  const dir = scratch("early");
-  try {
-    writeUnion(dir, fourOperatorRows, daemonRows(24));
-    const { read, bounds } = populationBounds();
-    const result = censusHandRuns(dir, read);
-    assert.equal(result.status, "refused");
-    assert.deepEqual(bounds, [NEWEST], "one read, bounded to the newest archive and the live file");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("W1-T19260: the hand-run count reads the whole population when the newest rows cannot settle it, and answers as before", () => {
-  const dir = scratch("whole");
-  try {
-    // The newest archive and the live file hold too few other rows to settle it; the older archives hold the majority.
-    const older = join(dir, "older");
-    writeUnion(older, fourOperatorRows, daemonRows(1));
-    writeFileSync(join(older, "ledger.2026-08-31T00-00-00-000Z.ndjson.gz"), gzipSync(Buffer.from(daemonRows(20).join("\n") + "\n", "utf8")));
-    const outnumbered = populationBounds();
-    assert.deepEqual(censusHandRuns(older, outnumbered.read), { status: "refused", refusedReason: "mostly non-human ledger input: 4 operator rows of 24" });
-    assert.deepEqual(outnumbered.bounds, [NEWEST, undefined]);
-
-    const mostly = join(dir, "mostly-operator");
-    writeUnion(mostly, fourOperatorRows, daemonRows(3));
-    const measured = populationBounds();
-    assert.deepEqual(censusHandRuns(mostly, measured.read),
-      { status: "measured", recurrences: mineHandRunRecurrences(parseOperatorLedgerRows(fourOperatorRows)), operatorRowCount: 4 });
-    assert.deepEqual(measured.bounds, [NEWEST, undefined]);
-
-    // An archive that turns unreadable after the operator rows were read refuses the whole read.
-    const torn: UnionCall = (stateDir, pattern, fsDeps, opts) => {
-      const union = resolveLedgerUnion(stateDir, pattern, fsDeps, opts);
-      return opts?.keep ? { ...union, ok: false, unread: ["ledger.gone"], matches: [] } : union;
-    };
-    const refused = censusHandRuns(mostly, torn);
-    assert.match(refused.status === "refused" ? refused.refusedReason : "", /ledger corpus incomplete .* 1 unread/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

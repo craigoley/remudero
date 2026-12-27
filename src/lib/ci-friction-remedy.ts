@@ -63,6 +63,9 @@ export function parseCiFrictionOrigin(origin: string): { key: string; rung: numb
   return m ? { key: m[1]!, rung: m[2] === undefined ? 1 : Number(m[2]) } : undefined;
 }
 
+/** Whether a cause is a check that failed before the pull request opened, priced by the model round that repaired it. */
+export const isPreopenCause = (key: string): boolean => key.startsWith("preopen:");
+
 /** The origin a draft at `rung` carries — rung 1 keeps the original, unsuffixed spelling. */
 export function ciFrictionRungOrigin(key: string, rung: number): string {
   return rung <= 1 ? `ci-friction:${key}` : `ci-friction:${key}#r${rung}`;
@@ -156,13 +159,15 @@ export function ciFrictionRemedyEffect(rounds: readonly RemedyRound[], causeKey:
   for (const r of rounds) {
     const t = r.at === undefined ? NaN : Date.parse(r.at);
     if (!Number.isFinite(t)) continue;
+    // Pre-open rounds and fix rounds are two populations: a busy day of one must not move a cause's share of the other.
+    if (isPreopenCause(r.causeKey) !== isPreopenCause(causeKey)) continue;
     const side = t >= nowMs - span && t <= nowMs ? after : t < mergedAtMs && t >= mergedAtMs - span ? before : undefined;
     if (!side) continue;
     side.n += 1;
     if (r.causeKey === causeKey) side.k += 1;
   }
   const windowDays = Math.round((span / 86_400_000) * 10) / 10;
-  return judgeShareWindows(before, after, windowDays, causeKey, { noun: "round", share: "share of fix rounds", sampleUnit: "count" });
+  return judgeShareWindows(before, after, windowDays, causeKey, { noun: "round", share: `share of ${isPreopenCause(causeKey) ? "pre-open" : "fix"} rounds`, sampleUnit: "count" });
 }
 
 /**
@@ -301,6 +306,7 @@ export interface CiFrictionOwner {
 }
 
 const OWNER_LIMIT = 2;
+const PREOPEN_GATE_SOURCE = "src/lib/preopen-gate.ts";
 
 function ciLogSignatures(check: string, detail: string): string[] {
   const own: string[] = [];
@@ -377,6 +383,11 @@ export function locateCiFrictionOwner(key: string, details: readonly string[], s
     if (file === CI_FRICTION_REMEDY_SOURCE) return undefined;
     return /^(src|scripts)\/[\w./-]+$/.test(file) && !file.split("/").includes("..") && search.fileExists(file)
       ? { files: [file], why: [`${file}: repaired by hand in multiple distinct merged PRs`] } : undefined;
+  }
+  // The step's own checker is not at fault: what can prevent or heal the failure is the code that hands it back.
+  if (isPreopenCause(key)) {
+    return search.fileExists(PREOPEN_GATE_SOURCE)
+      ? { files: [PREOPEN_GATE_SOURCE], why: [`${PREOPEN_GATE_SOURCE}: runs the check before the pull request opens and hands a failure back to the worker`] } : undefined;
   }
   const logFamily = key.startsWith("check:ci-log:") ? key.split(":")[2] : undefined;
   const testPath = key.startsWith("check:")
@@ -474,7 +485,7 @@ export function ciFrictionRemedyRationale(input: {
 }): string[] {
   const { key, owner, prior } = input;
   return [
-    `MEASURED by the ci-friction gardener: ${key} cost ${input.minutes} PR minute(s) (seven-day half-life) across ${input.rounds} fix round(s) on ${input.prs} pull request(s).`,
+    `MEASURED by the ci-friction gardener: ${key} cost ${input.minutes} PR minute(s) (seven-day half-life) across ${input.rounds} ${isPreopenCause(key) ? "pre-open" : "fix"} round(s) on ${input.prs} pull request(s).`,
     "",
     "WHERE IT COMES FROM:",
     ...owner.why.map((w) => `- ${w}`),
@@ -492,8 +503,8 @@ export function ciFrictionRemedyRationale(input: {
       : []),
     "",
     "WHAT COUNTS AS A REMEDY: a change to the code path above so that this round is never dispatched, or is self-healed",
-    "without spending a fix round. A paragraph in docs is not a remedy. After merge the gardener measures this cause's",
-    "share of all fix rounds in equal windows before and after; if it does not fall, the cause reopens one rung up.",
+    `without spending ${isPreopenCause(key) ? "another model round before the pull request opens" : "a fix round"}. A paragraph in docs is not a remedy. After merge the gardener measures this cause's`,
+    `share of all ${isPreopenCause(key) ? "pre-open" : "fix"} rounds in equal windows before and after; if it does not fall, the cause reopens one rung up.`,
   ];
 }
 

@@ -1,0 +1,13 @@
+violation: none
+rule: >
+  W1-T9960: the source-map coverage and explicit staging lessons are active in the testing
+  learning shard and their acceptance proofs pass.
+verdict:
+  state: success
+  capped: false
+  testTheater: false
+  criteriaTampered: false
+arm: true
+criteria:
+  - met: true
+  - met: true

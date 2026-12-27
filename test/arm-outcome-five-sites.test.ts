@@ -727,6 +727,25 @@ test("impl-FR: a successful arm emits NO detector signal — the notifier must s
   rmSync(r.tmp, { recursive: true, force: true });
 });
 
+test("a dependency bump whose branch was just updated opens no page", async () => {
+  const bump = "build(deps): bump left-pad from 1.0.0 to 1.0.1 in the npm-minor-and-patch group";
+  const pages = async (outcome: string) => {
+    const rec = issueRecorder();
+    const r = await driveDepReview({ title: bump, arm: () => outcome, issues: rec.gateway });
+    rmSync(r.tmp, { recursive: true, force: true });
+    assert.equal(r.armCalls.length, 1);
+    assert.equal(r.code, 0);
+    return { issues: rec.created.length, rows: r.steps.filter((s) => s.step === "dep-review.arm_unreachable").length, printed: r.printed.join("\n") };
+  };
+  const updated = await pages("direct-merge-updated");
+  assert.deepEqual([updated.issues, updated.rows], [0, 0]);
+  assert.match(updated.printed, /the new head is reviewed next/);
+  for (const unchanged of ["direct-merge-update-failed", "direct-merge-preflight-refused"]) {
+    const stuck = await pages(unchanged);
+    assert.deepEqual([stuck.issues, stuck.rows], [1, 1], `${unchanged} left the head as it was, so nothing else will merge it`);
+  }
+});
+
 // ── THE SAFETY LOCK. The most important test here. ──────────────────────────────────
 test("impl-FR SAFETY: a MAJOR bump migrates and still never arms or reaches the detector", async (t) => {
   const rec = issueRecorder();
