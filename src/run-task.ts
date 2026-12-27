@@ -15185,8 +15185,17 @@ export function boardCommand(rest: string[], deps: BoardCommandOptions = {}): nu
   return 0;
 }
 
+/** W1-T19193: how many names `rmd census-membership` prints per list before it counts the rest; `--full` lifts it. */
+const CENSUS_NAMES_SHOWN = 10;
+
+function sayCensusList<T>(items: readonly T[], full: boolean, say: (item: T) => void, note: (line: string) => void = console.log): void {
+  const shown = full ? items : items.slice(0, CENSUS_NAMES_SHOWN);
+  shown.forEach(say);
+  if (shown.length < items.length) note(`    … and ${items.length - shown.length} more (\`--full\` names them)`);
+}
+
 /**
- * `rmd census-membership [--base <ref>] [--files]` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
+ * `rmd census-membership [--base <ref>] [--files] [--full]` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
  * that since W1-T2523 and nothing could ask it. MEASURED 2026-09-06: four census-baseline CI failures across #4283/#4290, none naming a symbol either diff
  * touched, so the mandated caller sweep was blind to all four with the rule in context throughout — CLAUDE.md's own header says prose-only rules are
  * "violated silently and repeatedly". REPORT-ONLY: names suites, runs none, gates nothing, exits 0 whatever it finds.
@@ -15201,7 +15210,7 @@ export function censusMembershipCommand(
     readers?: () => readonly SourceTextReader[];
   } = {},
 ): number {
-  const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files"]);
+  const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files", "--full"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("census-membership"));
     return 2;
@@ -15241,6 +15250,7 @@ export function censusMembershipCommand(
   const joinedReaders = (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
   const censusReaders = joinedReaders.filter((r) => r.censusShaped).map((r) => r.testFile);
   const textReaders = joinedReaders.filter((r) => !r.censusShaped).map((r) => r.testFile);
+  const full = rest.includes("--full");
   if (rest.includes("--files")) {
     // W1-T3059 — ONE PREDICATE, NEVER TWO. The pre-push hook that RUNS these suites reads this
     // list; it does not carry its own copy of the table. A second copy is the drift this repo has
@@ -15259,20 +15269,19 @@ export function censusMembershipCommand(
     }
     for (const file of censusReaders) files.add(file);
     for (const file of [...files].sort()) console.log(file);
-    for (const file of textReaders) if (!files.has(file)) console.error(`reads-as-text: ${file}`);
+    sayCensusList(textReaders.filter((f) => !files.has(f)), full, (file) => console.error(`reads-as-text: ${file}`), console.error);
     // STDOUT stays a clean file list a caller can splice; INCOMPLETENESS goes to stderr, so a
     // partial enumeration cannot be mistaken for a complete one. An unmodelled census is a suite
     // this diff may join and this cannot run — the caller must say so rather than imply coverage.
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
-    for (const candidate of report.candidateCoverage) {
+    sayCensusList(report.candidateCoverage, full, (candidate) => {
       // Preserve the established incompleteness sentinel for callers while adding the new
       // population-walk evidence on its own line.
       console.error(`unmodelled: ${candidate.testFile}`);
       console.error(`candidate: ${candidate.testFile} walks ${candidate.walks.join(", ")}`);
-    }
-    for (const unknown of report.unknownCoverage) {
-      if (!candidates.has(unknown)) console.error(`unmodelled: ${unknown}`);
-    }
+    }, console.error);
+    const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
+    sayCensusList(unmodelled, full, (unknown) => console.error(`unmodelled: ${unknown}`), console.error);
     return 0;
   }
   console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
@@ -15281,16 +15290,25 @@ export function censusMembershipCommand(
     // A MEASURED ABSENCE, not a bare zero: say which corpus was read (P48).
     console.log(`  joins no known census (${CENSUS_MEMBERSHIP_SUITES.length} modelled)`);
   }
+  // Paths that join the same suites share one block: repeating the suites under every path was most of the report.
+  const blocks = new Map<string, { suites: readonly string[]; paths: string[] }>();
   for (const e of joining) {
-    console.log(`  ${e.path}`);
-    for (const s of e.suites) console.log(`    -> ${s}`);
+    const key = e.suites.join("\n");
+    const block = blocks.get(key) ?? { suites: e.suites, paths: [] };
+    block.paths.push(e.path);
+    blocks.set(key, block);
+  }
+  for (const block of blocks.values()) {
+    sayCensusList(block.paths, full, (path) => console.log(`  ${path}`));
+    for (const s of block.suites) console.log(`    -> ${s}`);
   }
   if (censusReaders.length > 0) {
     console.log(`  SOURCE-TEXT census suite(s) that read a changed path (${censusReaders.length}):`);
-    for (const file of censusReaders) console.log(`    -> ${file}`);
+    sayCensusList(censusReaders, full, (file) => console.log(`    -> ${file}`));
   }
   if (textReaders.length > 0) {
-    console.log(`  also reads a changed path as text (${textReaders.length}): ${textReaders.join(" ")}`);
+    console.log(`  also reads a changed path as text (${textReaders.length}):`);
+    sayCensusList(textReaders, full, (file) => console.log(`    ${file}`));
   }
   if (report.unknownCoverage.length > 0) {
     // NAMED, never dropped: a suite the model cannot place is the difference between "joins
@@ -15298,14 +15316,16 @@ export function censusMembershipCommand(
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
       console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
-      for (const c of report.candidateCoverage) console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`);
+      sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
     if (unmodelled.length > 0) {
       console.log("  UNMODELLED census suite(s), which this cannot place and will not guess:");
-      for (const u of unmodelled) console.log(`    ? ${u}`);
+      sayCensusList(unmodelled, full, (u) => console.log(`    ? ${u}`));
     }
   }
+  // The pointer to the runnable list: a capped report must not be read as the whole set to run.
+  if (!full && censusReaders.length > CENSUS_NAMES_SHOWN) console.log("  `--files` prints every suite to run, one path per line");
   return 0;
 }
 
@@ -43143,9 +43163,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "census-membership",
-    syntax: "rmd census-membership [--base <ref>] [--files]",
+    syntax: "rmd census-membership [--base <ref>] [--files] [--full]",
     summary: "List census suites affected by this diff.",
-    detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set.",
+    detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set. W1-T19193: each list stops at ten names and counts the rest, and paths that join the same suites are listed together; `--full` prints every name. The `--files` stdout list is never cut.",
   },
   {
     name: "caller-sweep",
