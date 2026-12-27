@@ -765,9 +765,9 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "actions_minutes.notice",
     meaning: "The one notice that the included GitHub Actions minutes run out was raised, with the run-out day, or closed because the " +
-      "month recovered or a new one began.",
+      "month recovered or a new one began. `undelivered`: the open notices could not be read, so the next pass raises it.",
     writer: ["settleNotice"],
-    outcomes: ["raised", "closed"],
+    outcomes: ["raised", "closed", "undelivered"],
   },
   {
     step: "actions_minutes.unread",
