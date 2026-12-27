@@ -110,7 +110,7 @@ test("W1-T9872: a test listing only the top level of test/ is refused", () => {
 });
 
 test("W1-T9872: the guard goes red on a planted top-level-only walk and stays quiet on the safe shapes", () => {
-  const dir = mkdtempSync(join(tmpdir(), "walk-guard-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-walk-guard-"));
   try {
     const plant = (name: string, body: string): string[] => {
       const path = join(dir, name);

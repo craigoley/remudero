@@ -1150,6 +1150,7 @@ import {
   type SkillLifecycleAction,
   fileRatificationBatch,
   fileRatificationDraft,
+  RatificationDraftRefusedError,
   stampDraftedPriority,
   hostInboxDraftIndexMode,
   joinedRatificationPrBody,
@@ -1430,7 +1431,8 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { RISK_STOP_DROP_STEP } from "./lib/ledger-carry.js";
+import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
+import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
 import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
@@ -1561,7 +1563,7 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageWorkerArgs, withLineageWorktree,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -3168,6 +3170,7 @@ export function handedOffHeadRiskJudge(
           inputBudgetChars: (tier1Chars) =>
             riskJudgeDiffInputBudget(resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))))(tier1Chars),
         },
+        wholeChange: readViewOnce, // W1-T19380
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
@@ -12860,16 +12863,7 @@ function fixLineageProductionInput(): FixLineagePorts {
   }>();
   // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
   const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
-  const spawnPinned: typeof spawnWorker = (args) => {
-    const activeConfig = args.config ?? config();
-    return receiptedSpawn({
-      ...args, workerClass: args.workerClass ?? "fix",
-      env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
-      config: args.mountProvider === "codex"
-        ? { ...activeConfig, workerProviders: { ...activeConfig.workerProviders, codexModel: args.model } }
-        : activeConfig,
-    });
-  };
+  const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
     readRows: steps => readGoldenReplayLedger(stateDir(), steps),
     writeRow: row => {
@@ -12881,7 +12875,6 @@ function fixLineageProductionInput(): FixLineagePorts {
       rows.filter(row => row.review_decision_digest === trial.review.review_decision_digest),
       trial.taskId, trial.prUrl, trial.failedHead),
     reservePercent,
-    timing: () => workerHeadroomTiming(systemClock.now()),
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
     otherModel: (provider, prepared) => {
@@ -27897,7 +27890,17 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
   tickRead?: Pick<TickReadFacts, "closedPrs">): PrTerminalReconcileSummary {
   const lookup = tickRead?.closedPrs ? closedPrLookup(tickRead.closedPrs) : (url: string) => closedPrFromRef(github.prByRef(url));
-  return runPrTerminalReconcile(lookup, { ledgerPath, runId });
+  return runPrTerminalReconcile(lookup, { ledgerPath, runId, appendLine: (path, row) => {
+    appendLedger(path, row);
+    const end = row.state === "merged" ? row.merged_at : row.closed_at;
+    if (row.step !== PR_TERMINAL_STEP || typeof row.pr_number !== "number" || typeof end !== "string") return;
+    const lines = readLiveLedgerRows(path).filter(line => line.pr_url === row.pr_url || // ledger-read-intent: live
+      (line.pr_url === undefined && line.pr_number === row.pr_number));
+    const { cleared } = blockerEpisodes(lines);
+    for (const episode of terminalBlockerHistory(cleared.values(), row.pr_number, Date.parse(end))) {
+      appendLedger(path, { ...blockerClearedRow(episode), run_id: row.run_id, task_id: row.task_id });
+    }
+  } });
 }
 
 export function applyTickCreditUpdates(facts: Pick<TickReadFacts, "creditUpdates">, ledgerPath: string,
@@ -38728,6 +38731,8 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
   }
   const ledgerPath = ledgerPathFor(deps.config ?? loadConfig());
   const startedAt = (deps.clock ?? systemClock).iso();
+  const eachRunId = `APPROVE-EACH-${startedAt}`;
+  const refused = new Set<string>();
   const shared = { ...deps, proofAnswers: new Map() satisfies ProofAnswers };
   return approveEach(ids, {
     approve: async (group) => {
@@ -38736,15 +38741,22 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
         const code = group.length === 1 ? await approveCommand([...group], shared) : await approveBatchCommand([...group], { ...shared, progress });
         return { code, pushed: progress.pushed };
       } catch (error) {
-        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
+        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts. A group's
+        // error row is no one draft's answer, so each draft it names gets its own, as an approve of that draft alone writes.
+        if (group.length > 1 && error instanceof RatificationDraftRefusedError) {
+          for (const [id, reason] of error.refusals) {
+            refused.add(id);
+            appendLedger(ledgerPath, { run_id: eachRunId, task_id: id, step: "approve.error", lane: "approve", error: reason });
+          }
+        }
         console.error(`rmd approve --each: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
         return { code: 1, pushed: progress.pushed };
       }
     },
-    settled: (group) => new Set(readLedgerLines(ledgerPath).flatMap((row) =>
+    settled: (group) => new Set([...group.filter((id) => refused.has(id)), ...readLedgerLines(ledgerPath).flatMap((row) =>
       (row.step === "ratify.approved" || row.step === "ratify.approve_refused") && typeof row.ts === "string" && row.ts >= startedAt &&
-        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])),
-    note: (step, extra) => appendLedger(ledgerPath, { run_id: `APPROVE-EACH-${startedAt}`, task_id: "BATCH", step, lane: "approve", ...extra }),
+        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])]),
+    note: (step, extra) => appendLedger(ledgerPath, { run_id: eachRunId, task_id: "BATCH", step, lane: "approve", ...extra }),
   });
 }
 
@@ -42251,7 +42263,7 @@ const COMMANDS: readonly CommandSpec[] = [
     name: "field-trials",
     syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
-    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-touch counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
+    detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it exports the field-note candidate and runs the site's own --daily-stage importer in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
   {
     name: "ci-failures",
@@ -42321,9 +42333,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "fix-lineage-replay",
-    syntax: "rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout",
+    syntax: "rmd fix-lineage-replay (--since <iso> [--task <id>]... | --sample) --confirm-spend | --readout",
     summary: "Compare first-strike fix lineages.",
-    detail: "Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.",
+    detail: "Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --sample is what the measurement run passes: at most three cases a run, with a failed review from the last seven days, partly run cases first and then the newest, until 120 cases have a full set of verdicts or 180 have been started. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.",
   },
   {
     name: "replay-goldens",

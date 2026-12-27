@@ -85,9 +85,8 @@ import { adjudicateReservationChain, parseReservationHolderLine, parseReservatio
 import { extractTaskTrailerId, UNFILED_RUN_SENTINEL } from "./untasked-review.js";
 import { ACCEPTANCE_BULLET_RE, type ProofSpan, type ReadCriterion } from "./body-repair.js";
 
-/** JUDGE (MASTER-PLAN §12 rules 4/3B; W1-T1C): after green CI, a fresh read-only REVIEW session judges each proof
- * and posts `remudero-review`. {@link judgeReview} is pure; semantics may only downgrade its mechanical floor.
- * No code edits or write path. History: docs/forensics/review.md#second-pass-2026-09-06. */
+/** After green CI, a fresh read-only session judges proofs and posts `remudero-review` (MASTER-PLAN §12 rules 4/3B).
+ * Semantics may only downgrade the pure {@link judgeReview} floor. See docs/forensics/review.md#second-pass-2026-09-06. */
 
 /** The commit-status context string the merge gate keys on. Never change casually. */
 export const REVIEW_CONTEXT = "remudero-review";
@@ -98,13 +97,10 @@ export type ReviewState = "success" | "failure" | "pending";
 /** States the commit-status poster accepts. */
 export type PostableReviewState = ReviewState;
 
-/** W1-T15559: every state the raw poster writes. `error` is no verdict: it only supersedes ({@link
- * retireSupersededReview}) or gives back ({@link releaseWithheldReviewClaim}) a run's own pending. The sweep
- * reads it as not yet reviewed. */
+/** The sweep treats `error` as unreviewed. Only {@link retireSupersededReview} and {@link releaseWithheldReviewClaim} use it to end their own pending claims. */
 export type ReviewStatusWriteState = PostableReviewState | "error";
 
-/** Identity binds head/diff and exact body/claims: only commit/body edits renew retries, never metadata churn.
- * W1-T3580's v2 stops W1-T3564's registry change replaying cached v1 terminals. */
+/** Only commit or body edits renew retries. Bump this revision when semantics change so cached verdicts cannot replay. */
 export const REVIEW_ENGINE_REVISION = "trusted-proof-receipts-v1";
 /** Changes both exact-head identities when the proof loader's verdict semantics change. */
 const PROOF_LOAD_REVISION = "cannot-load-v1";
@@ -455,8 +451,7 @@ async function planLintRetryRefusal(
     const rows = await readPlanLintRetryRows(opts.ledgerPath);
     const spends = (row: Record<string, unknown>) => row.pr_url === opts.prUrl && row.head_sha === retry.headSha &&
       row.review_decision_digest === opts.digest;
-    // W1-T14902: an attempt a task hold held published no verdict, so it spent nothing: once the operator releases the
-    // hold, a new attempt may still publish the success its lint earns.
+    // A task hold publishes no verdict and spends no attempt, so lint may still publish success after release.
     const held = new Set(rows.filter((row) => row.outcome === "held" && spends(row)).map((row) => row.attempt_id));
     const consumed = rows.some((row) => row.outcome === "admitted" && spends(row) && row.merge_base_sha === retry.mergeBaseSha &&
       !held.has(row.attempt_id));
@@ -536,10 +531,8 @@ export async function claimReviewDecision(opts: {
   return { kind: "owned", release: () => handle.release() };
 }
 
-/** W1-T305 diagnostics only: never change met/state, keyword floor or capping. Cases: W1-T161/#349
- * prose-no-match, W1-T1077 runtime-broken, W1-T2740 incomplete-run, W1-T7822 cwd-missing, W1-T17454
- * node-refused. Forward references are head-absent shard declarations ({@link shardDeclaredFilesInDiff}) or
- * unchanged filing targets ({@link FILING_FORWARD_ADVISORY}). */
+/** Diagnostic only (W1-T305). Forward references are head-absent shard declarations or unchanged filing targets.
+ * See {@link shardDeclaredFilesInDiff} and {@link FILING_FORWARD_ADVISORY}. */
 export type ProofSkipReason =
   | "no-dialect"
   | "dialect-parse-error"
@@ -555,13 +548,9 @@ export type ProofSkipReason =
   | "forward-reference"
   | "proof-form";
 
-/** Head-proof outcomes (W1-T65/P15) on {@link CriterionVerdict}. Only executed_fail and stale_self_path worsen
- * the floor; executed_pass overrides report prose. executed_stale also passes at base (W1-T273/W1-T362);
- * base_unreadable differs from base_unknown (W1-T460); not_yet_built is a declared head-absent path
- * (W1-T456/W1-T2737). stale_self_path refuses when {@link ProofExecContext.forwardReferenceFiles} names another
- * path (W1-T1071). inconclusive_load (W1-T11132) and sandbox_start_failed (W1-T15100) are neither met nor unmet.
- * TRAP W1-T267: unrelated pre-work hits falsely substantiated a claim. See
- * docs/forensics/review.md#second-pass-2026-09-06. */
+/** Only executed_fail and stale_self_path lower the floor. executed_pass overrides prose and executed_stale also passes at base.
+ * not_yet_built requires a declared head-absent path. stale_self_path refuses a self-hit when the context declares another target.
+ * base_unreadable marks a failed blob read. Load and sandbox startup failures are inconclusive. See docs/forensics/review.md. */
 export type ProofExecOutcome =
   | "executed_pass"
   | "executed_fail"
@@ -575,8 +564,7 @@ export type ProofExecOutcome =
   | "not_yet_built"
   | "stale_self_path";
 
-/** W1-T11132: 1-minute load and CPU PSI some avg10. Unexposed fields are absent, never measured-idle 0;
- * unreadable sources carry reasons. */
+/** One-minute load and CPU PSI some avg10. Missing readings stay absent and unreadable sources carry reasons. */
 export interface HostLoadSample {
   load1?: number;
   cpuPsiSomeAvg10Pct?: number;
@@ -636,11 +624,10 @@ function runHitItsLimit(err: { code?: unknown; killed?: unknown }, elapsedMs: nu
 /** Bytes of a run's stderr an interrupted proof's reason keeps (W1-T15626). */
 export const PROOF_RUN_END_STDERR_BYTES = 500;
 
-/** W1-T15626: cause text of a test proof ended by timeout, signal or spawn error: first message line, how it
- * ended, elapsed vs limit, and redacted last {@link PROOF_RUN_END_STDERR_BYTES} of stderr. Reason text only. */
+/** Diagnostic for timeout, signal or spawn failure, with elapsed time, applied limit and redacted stderr tail. */
 export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "executionDurationMs">, fixedLimitMs: number): string {
   if (e === null || typeof e !== "object") return "exec error";
-  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown } & ProofRunEndCarrier;
+  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown; stdout?: unknown } & ProofRunEndCarrier;
   const first = typeof err.message === "string" ? err.message.split("\n")[0].slice(0, 120) : "exec error";
   if (e instanceof ProofPerTestTimeoutError) return first;
   const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
@@ -657,13 +644,22 @@ export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "exec
   const tail = bytes.length > PROOF_RUN_END_STDERR_BYTES
     ? `…${bytes.subarray(bytes.length - PROOF_RUN_END_STDERR_BYTES).toString("utf8")}`
     : bytes.toString("utf8");
+  const stdout = typeof err.stdout === "string" ? err.stdout : Buffer.isBuffer(err.stdout) ? err.stdout.toString("utf8") : "";
+  const completed = [...stdout.matchAll(/^[ \t]*ok[ \t]+\d+\b(?:[ \t]+-[ \t]*(.*))?[ \t]*\r?$/gm)];
+  const last = completed.at(-1);
+  // Cut at a UTF-8 boundary so decoding cannot expand a partial character beyond 200 bytes.
+  let title = "";
+  for (const char of last === undefined ? "" : redactProofOutput(last[1] ?? "")) {
+    if (Buffer.byteLength(title + char, "utf8") > 200) break;
+    title += char;
+  }
+  const progress = last === undefined ? "unrecorded" : `${completed.length} completed subtests; last: ${title}`;
   return `${first}; ended by ${ended.join(", ") || "an unmarked error"}; ` +
     `${elapsedMs === undefined ? "elapsed ms unrecorded" : `ran ${elapsedMs} ms`} of the ${limitMs} ms limit; ` +
-    `stderr tail: ${tail === "" ? "(empty)" : tail}`;
+    `stderr tail: ${tail === "" ? "(empty)" : tail}; TAP progress: ${progress}`;
 }
 
-/** Interrupted-run markers: timeout (ETIMEDOUT, checked first by {@link execWhitelistedProof}), kill signal,
- * or spawn code (e.g. ENOENT/EACCES from bwrap). Unmarked errors stay exec_error. */
+/** Interrupted runs carry a timeout, kill signal or spawn code. Unmarked errors stay exec_error. */
 function endedByTimeoutSignalOrSpawnError(e: unknown): boolean {
   if (e === null || typeof e !== "object") return false;
   const err = e as { code?: unknown; signal?: unknown; killed?: unknown };
@@ -676,8 +672,7 @@ export function recordedLoad1(load: ProofLoadRecord | undefined): number | undef
   return readings.length > 0 ? Math.max(...readings) : undefined;
 }
 
-/** The closed vocabulary a worker may use to decline a criterion; free prose containing "refused" is never a
- * decision input. */
+/** Closed refusal vocabulary. Free prose containing "refused" has no effect. */
 export const REFUSAL_REASON_CLASSES = [
   "premise-rotted",
   "outside-declared-files",
@@ -706,8 +701,7 @@ export function isCriterionRefusal(value: unknown): value is CriterionRefusal {
   );
 }
 
-/** Parse the report's one explicit block: `REFUSED:` then `<criterion index>. [<closed class>] <detail>`.
- * Malformed, duplicate or out-of-range lines are ignored, never guessed. */
+/** Read `REFUSED:` entries as `<criterion index>. [<closed class>] <detail>`, ignoring malformed, duplicate or out-of-range lines. */
 export function parseCriterionRefusals(report: string, criterionCount: number): Array<CriterionRefusal | undefined> {
   const refusals: Array<CriterionRefusal | undefined> = Array.from({ length: criterionCount });
   const lines = report.split(/\r?\n/);
@@ -747,8 +741,7 @@ function refusalContradictionsInReport(
   return contradictions;
 }
 
-/** W1-T12146: the reviewer's own verdict on a criterion, as given BEFORE any proof ran — its `REVIEW_VERDICT <n>:`
- *  PASS (`met`) or FAIL (`unmet`), or `none` when it gave neither (no line, an UNABLE line, or no reviewer at all). */
+/** Reviewer verdict before proof execution. PASS is `met`, FAIL is `unmet`, and all other inputs yield `none`. */
 export type PreProofVerdict = "met" | "unmet" | "none";
 
 /** One criterion's verdict against its stated proof. */
@@ -757,8 +750,7 @@ export interface CriterionVerdict {
   proof: string;
   met: boolean;
   reason: string;
-  /** See {@link ProofExecOutcome}. Always present — `not_executable` is the safe
-   * default when the proof is prose, or no PR-head checkout was supplied. */
+  /** Always present. Prose or a missing head checkout defaults to `not_executable`. */
   proof_exec: ProofExecOutcome;
   /** Merge-base comparison outcome; absent when no base comparison was attempted. */
   base_outcome?: "stale" | "discriminates" | "could_not_link" | "could_not_execute" | "base_unreadable";
@@ -773,8 +765,7 @@ export interface CriterionVerdict {
   /** W1-T18020: how long the proof waited for a test slot it never got. It did not run, so its `load` judges nothing. */
   slotWaitMs?: number;
   cause?: "promise-harvest-incomplete" | "task-shard-absent-at-base";
-  /** The reviewer sandbox's own output for an `executed_fail` proof ({@link proofFailureExcerpt}): command, exit
-   *  status and output tail. #10555's fix rounds saw only `reason` and could not reproduce a reviewer-only red. */
+  /** Sandbox command, exit status and output tail let fix rounds reproduce an `executed_fail` proof (#10555). */
   proofFailureOutput?: string;
   /** The redacted output tail of an executed failure or unevaluable proof; absent for a pass. */
   failureTail?: string;
@@ -782,17 +773,13 @@ export interface CriterionVerdict {
   proof_skip?: ProofSkipReason;
   /** A filed task's build proof is outside the filing review when the proof is still to be built. */
   notApplicableToFiling?: true;
-  /** `met` before any semantic downgrade (W1-T178). Optional for ledger-reconstructed placeholders; {@link
-   * applyVerdictStability} falls back to `met`. */
+  /** `met` before semantic downgrade. {@link applyVerdictStability} falls back to `met` if absent. */
   floorMet?: boolean;
-  /** W1-T15607: reviewer judged unmet and the proof concluded nothing under load; {@link unmetReviewCriteria}
-   * counts it unmet so the fix lane starts (#21425). */
+  /** Reviewer judged unmet and load made the proof inconclusive. {@link unmetReviewCriteria} counts it for the fix lane. */
   reviewerUnmet?: true;
-  /** W1-T12146: what the reviewer said before the proof overrode it; a RECORD only, never read by any verdict. Optional
-   *  so older rows and the ledger-rebuilt criteria in run-task.ts/sweep.ts need no update. */
+  /** Records the pre-proof reviewer verdict for diagnostics. Older or reconstructed rows may omit it. */
   preProofVerdict?: PreProofVerdict;
-  /** Copied verbatim from {@link AcceptanceCriterion.holdout} (W1-T166). The verdict folds a holdout criterion in like
-   *  any other; this flag exists only so {@link visibleCriteria} keeps its text off worker-facing surfaces. */
+  /** Holdouts count toward the verdict, and {@link visibleCriteria} hides their text from workers. */
   holdout?: boolean;
   /** The worker's explicit refusal, if this criterion was declined under the closed grammar above. */
   refusal?: CriterionRefusal;
@@ -802,8 +789,7 @@ export interface CriterionVerdict {
   downgrade_class?: DowngradeClass;
   /** W1-T13849: a (b) clause, beyond the claim: recorded as a follow-up finding, never a verdict. */
   followUp?: string;
-  /** W1-T16350 (SHADOW): on a reviewer FAIL over an observed executed_pass, whether its clause named a production
-   *  PRODUCER at the PR head and an OCCURS ({@link producerAnchorOf}). Recorded only; the verdict is unchanged. */
+  /** Diagnostic only. For reviewer FAIL over executed_pass, records whether the clause named a head producer and an occurrence. */
   producer_anchor?: { anchored: true; path: string } | { anchored: false; why: string };
 }
 
@@ -827,19 +813,15 @@ export interface ReviewEvidence {
   criteriaFromTaskRecord?: boolean;
   /** The filed repository owns build proofs even when the filing itself is in the ops catalog. */
   filingTaskRepo?: string;
-  /** W1-T14195: the verified mover removal (one or more receipts) this pull request is, read by the caller from both repositories. Present and
-   *  `verified`, with a diff that is exactly the receipt's one deletion, an empty criteria list is not a refusal. */
+  /** Verified mover receipts from both repositories allow empty criteria when the diff is exactly the one receipted deletion. */
   moverRemoval?: MoverRemovalVerdict;
-  /** W1-T11132 arm (b), filled by W1-T11200: per `unit test:` proof file, whether hosted CI concluded `passed` or
-   *  `failed` at THIS head. ABSENT (the field, or a file) switches the arm off: a proof that fails stays `executed_fail`. */
+  /** Hosted CI result per `unit test:` file at this head. A missing map or entry leaves the proof failure conclusive. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
-  /** W1-T17819: reads that map from hosted CI's job logs. {@link judgeReviewAsync} calls it only once a failed or timed-out
-   *  proof asks for the map, so a review whose proofs pass downloads no log. */
+  /** {@link judgeReviewAsync} downloads hosted logs only when a failed or timed-out proof asks for CI results. */
   readHostedCiFiles?: () => Promise<ReadonlyMap<string, "passed" | "failed"> | undefined>;
   /** W1-T17819: the fold sets this to learn that the judge asked for a map it does not hold yet. */
   hostedCiFilesAsked?: () => void;
-  /** W1-T11132: the recorded load of a prior `inconclusive_load` review of this head. A failure that reproduces while the
-   *  proof starts BELOW it is conclusive (`executed_fail`) rather than load-attributed again. */
+  /** A failure reproduced with starting load below this prior inconclusive load is conclusive. */
   priorInconclusiveLoad1?: number;
   /** Exact-proof prior loads recovered for this head by the production decision preparation. */
   priorInconclusiveLoads?: ReadonlyMap<string, number>;
@@ -853,8 +835,7 @@ export interface ReviewEvidence {
   /** W1-T18395: the review these proofs run for. Their wait, run and phase rows carry its run id and pull request. */
   proofReview?: ProofReview;
   signal?: AbortSignal;
-  /** W1-T3525: reuse caller-resolved owner/repo (e.g. resolveDaemonTarget, W1-T1062), never re-derive.
-   * Absent retains the legacy unconditional two local suite roots. */
+  /** Reuse the caller's resolved repo. Omission retains the two legacy local suite roots. */
   target?: SuiteRegistryTarget;
   /** The unified PR diff, as `gh pr diff` / `git diff` would produce. */
   diff: string;
@@ -864,76 +845,57 @@ export interface ReviewEvidence {
   headRefName?: string;
   /** The reservation read that keyed this decision, so the judge never races a second remote read. */
   reservationOwnership?: TaskIdOwnershipFinding[];
-  /** origin/main's task-id declarations, read AWAITED by runReview ({@link reviewTaskIdEvidenceAsync}); present, the
-   *  judge's collision check uses it instead of a second, synchronous `ls-tree` + `cat-file --batch`. */
+  /** Task IDs awaited by {@link reviewTaskIdEvidenceAsync} for collision checks without a second Git read. */
   baseTaskIdDeclarations?: TaskIdDeclaration[];
-  /** The worker's full report, only for the strict `REFUSED:` grammar; the PR body stays authoritative for
-   * prose/diff checks. */
+  /** Full worker report for strict `REFUSED:` parsing. Prose/diff checks use the PR body. */
   implementationReport?: string;
   /** One awaited, exact-head/base observation, also included in the review decision identity. */
   promisedFollowUpObservation?: PromisedFollowUpObservation;
-  /** W1-T1100: runTaskBody substituted worker chat for the PR body. TRAP #2395: without this marker,
-   * {@link bodyContradictsDiff} invented a contradiction while keywords overcredited the narrative. */
+  /** Marks worker chat substituted for the PR body so prose/diff and keyword checks can account for it (#2395). */
   reportIsSubstitute?: boolean;
-  /** Substitution cause; absent means silence, never a guess. TRAP: a refusal once claimed fetch failure with no
-   * review.body_fetch_error (2026-08-25; docs/forensics/review.md#second-pass-2026-09-06). */
+  /** Observed substitution cause. Leave absent when no cause was recorded. */
   reportSubstituteCause?: ReportSubstituteCause;
-  /** Optional per-criterion semantic verdicts from the fresh LLM reviewer, index-aligned to the criteria list. `false`
-   *  FORCES that criterion to fail; `true`/`undefined` defer to the mechanical floor. Semantic only downgrades. */
+  /** Indexed semantic verdicts. `false` forces failure while `true` and `undefined` defer to the floor. */
   semantic?: (boolean | undefined)[];
-  /** Per-criterion clause attached to a FAIL line (W1-T2263, {@link parseReviewerVerdictClauses}). Index-aligned,
-   * read only where `semantic[i] === false`; same transcript, no second reviewer call. */
+  /** Indexed FAIL clauses from the same transcript, read only where `semantic[i] === false`. */
   semanticClauses?: (string | undefined)[];
-  /** W1-T16350: the production review sets this, so each FAIL over an observed executed_pass records whether it named
-   *  a PRODUCER at the PR head and an OCCURS ({@link producerAnchorOf}). Shadow only: no verdict changes. */
+  /** Enables diagnostic {@link producerAnchorOf} readings for reviewer FAILs over observed proof passes. */
   producerAnchor?: boolean;
   reviewerUnable?: (string | undefined)[];
-  /** The checkout whitelisted proofs execute in — MUST be the PR HEAD sha, NEVER the operator's working checkout (HEAD
-   *  DISCIPLINE, W1-T65). Absent ⇒ execution is skipped and the keyword floor is byte-identical to pre-W1-T65. */
+  /** Proofs require the PR-head checkout. If omitted, the legacy keyword floor decides. */
   headCheckoutDir?: string;
-  /** W1-T273: independent merge-base checkout, resolved locally for discrimination only.
-   * Absent leaves a passing head proof executed_pass. */
+  /** Independent merge-base checkout for discrimination. Omission leaves a passing head proof executed_pass. */
   baseCheckoutDir?: string;
-  /** W1-T460: repo-relative unreadable base blobs exempt only those proofs, not siblings. Distinct from
-   * healthy base-absent forward references and from an entirely absent baseCheckoutDir. */
+  /** Unreadable repo-relative base blobs exempt only their own proofs. Absent blobs and missing checkouts are separate cases. */
   baseUnreadablePaths?: ReadonlySet<string>;
-  /** Real buildBaseProofDir checkout, not the blob-only fallback; absent fails closed to base_unknown. TRAP: node
-   * --test exit 1 in a blob directory falsely certified discrimination. */
+  /** Only a full checkout can discriminate test proofs. Blob-only fallback leaves base_unknown. */
   baseIsCheckout?: boolean;
-  /** (W1-T3190) mirrors {@link BaseProofDir.addedTestFiles} — the `test/**` paths copied INTO the
-   *  base worktree for `unit test:` re-runs, which a `grep:` proof must not mistake for base content. */
+  /** Test files copied into the base for reruns. Grep proofs must exclude them from base evidence. */
   addedTestFiles?: ReadonlySet<string>;
-  /** Injected proof executor (default {@link execWhitelistedProof}); also reused by {@link preexistingProofHits}
-   * on the base checkout. */
+  /** Head and base share this injected executor, defaulting to {@link execWhitelistedProof}. */
   execProof?: ProofExecutor;
   /** Async runner used by the daemon's review path. Audit callers can keep the synchronous seam. */
   asyncExecProof?: AsyncProofExecutor;
   /** Already-observed form corrections only. The synchronous fold never spawns a file reader. */
   proofFormCorrections?: ReadonlyMap<string, string | undefined>;
   missingExportNotes?: ReadonlyMap<string, string | undefined>;
-  /** W1-T322: inverse-scope advisory flags declared files untouched by the diff; absent disables it.
-   * Complements {@link "../run-task.js".scopeGuardOutOfScopeFiles}'s undeclared-file guard. */
+  /** Enables the inverse-scope advisory for declared files the diff leaves untouched. */
   taskDeclaredFiles?: string[];
-  /** W1-T14974: the hosted gate's `canonicalScopeRefusal` for an ops-catalog task it cannot read. Present, it is
-   * one unmet criterion; absent judges as before. */
+  /** A hosted gate's unreadable ops scope contributes one unmet criterion. */
   canonicalScopeRefusal?: { defect: string; message: string };
-  /** Task ids currently OPEN in the loaded plan (W1-T322), consulted only to check a report's `SHIPS-UNWIRED: <id>`
-   *  marker names a real, still-open task. FAIL-CLOSED: absent ⇒ no marker is honoured. */
+  /** A `SHIPS-UNWIRED: <id>` marker requires its ID in this open-task set. */
   openTaskIds?: ReadonlySet<string>;
-  /** W1-T458: open-task scopes identify unresolved-diff overlaps; absent disables. Unresolved means
-   * empty {@link taskDeclaredFiles}, never a missing trailer (TRAP #1731). */
+  /** Open scopes identify overlaps for empty {@link taskDeclaredFiles}. A missing trailer is a separate case (#1731). */
   openTaskDeclaredFiles?: ReadonlyMap<string, readonly string[]>;
   planLint?: PlanLintOutcome; // W1-T4423: lint-plan over the TARGET plan at the head; absent withholds a plan-only PASS
 }
 
 export type PlanLintOutcome =
   | { ran: true; label: string; checked: number; violations: string[]; skipped?: string }
-  // W1-T13151: `aborted` marks a lint the lane's own signal stopped. That lint judged nothing, so the review posts no
-  // verdict on it; every other `ran: false` is a lint that could not run and still withholds a plan-only PASS.
+  // An aborted lint yields no verdict. Other `ran: false` results still withhold a plan-only PASS.
   | { ran: false; reason: string; aborted?: true };
 
-/** See {@link ReviewVerdict.unwiredAdvisories}'s doc for what each code means and why
- *  `net_state_claim` never appears here (retro-time only). */
+/** See {@link ReviewVerdict.unwiredAdvisories}. `net_state_claim` belongs to retro only. */
 export type UnwiredReasonCode =
   | "unwired_export"
   | "inverse_scope"
@@ -944,8 +906,7 @@ export type UnwiredReasonCode =
 /** One SHIPS-UNWIRED advisory line (W1-T322) — see {@link ReviewVerdict.unwiredAdvisories}. */
 export interface UnwiredAdvisory {
   reasonCode: UnwiredReasonCode;
-  /** The offending symbol(s)/path(s), rendered `file::symbol` for `unwired_export` and bare repo paths for
-   *  `inverse_scope`/`scope_violation` — never a bare "flagged" with nothing named (W1-T186 emitter discipline). */
+  /** Names `file::symbol` for unwired exports and repo paths for scope findings. */
   symbols: string[];
   /** Human-readable detail — the exact text the ledger line and any console annotation render. */
   detail: string;
@@ -958,80 +919,60 @@ export interface ReviewVerdict {
   promisedFollowUpObservation?: PromisedFollowUpObservation;
   /** A proof runner could not load files even after its bounded refresh and retry. */
   cannotEvaluate?: boolean;
-  /** W1-T6124: present when this review started a proof child WITHOUT the bwrap sandbox, naming why ({@link
-   *  ProofSandboxStatus}). It rides `review.posted`'s `decision_verdict`, so a degraded review is on the record. */
+  /** Ledgered reason why a proof child started without bwrap. */
   proofSandboxDegraded?: string;
   /** W1-T15002: milliseconds this review's proof children waited for host CPU pressure to leave a free core. */
   proofCpuWaitMs?: number;
   criteria: CriterionVerdict[];
   /** True when the diff adds tests that assert nothing (a global fail signal). */
   testTheater: boolean;
-  /** Present when this review failed for a missing acceptance contract. `alone`: nothing else failed, so its comment names
-   *  the failed input and an edited body settles it. `with_other_findings`: its comment names no input, so none does. */
+  /** Missing acceptance contract. Only `alone` names the failed input and can be settled by a body edit. */
   noCriteriaFailure?: "alone" | "with_other_findings";
   /** One-line human summary, safe to use as the commit-status description. */
   summary: string;
-  /** Nothing observed on head although a dialect proof ({@link isDialectPrefixed}) was written. Legibility only
-   * (W1-T72). */
+  /** Diagnostic only. A dialect proof was written but nothing was observed on head. */
   floorDegraded: boolean;
-  /** Distinct (checkout, command, argv) runs, head and base separate; reuses counted (W1-T2743). `undefined`, not
-   * `0`, without a head checkout. */
+  /** Distinct (checkout, command, argv) runs. Absent without a head checkout. */
   proofUniqueRuns?: number;
   proofReuses?: number;
-  /** W1-T12146: criteria the reviewer called `met` whose proof executed and FAILED, and criteria it called `unmet`
-   *  whose proof executed and PASSED — the two directions, counted apart. Counts only, over every criterion. */
+  /** Counts executed proofs that overturned the reviewer's verdict, separately by direction. */
   overturnedToUnmet?: number;
   overturnedToMet?: number;
-  /** `state` as if no semantic verdict existed (W1-T178): the deterministic anchor {@link applyVerdictStability}
-   * consults. */
+  /** State before semantic judgement, used by {@link applyVerdictStability}. */
   floorState?: ReviewState;
-  /** Every executable criterion was `not_executable`/`exec_error` (W1-T185): nothing observed. Capped is not
-   * fail; it changes rendering and makes {@link decideAutoMergeArm} refuse without a ledgered {@link
-   * CappedOverride}. */
+  /** No executable criterion was observed. This affects rendering and requires a ledgered {@link CappedOverride} for auto-merge. */
   capped: boolean;
   /** Judged with no `headCheckoutDir`, so `state` rests on the keyword floor (W1-T185); legibility only. */
   keywordOnly: boolean;
-  /** Diff touches only plan-scope files ({@link isInPlanScope}), at least one (W1-T205): structurally capped.
-   * Fails closed: one src/test file disqualifies. {@link decideAutoMergeArm} arms it without override, exempt
-   * from proof execution and (W1-T2221) semantic downgrade, never from `state`. */
+  /** Nonempty diff entirely in plan scope. Proof execution, semantic downgrade and cap override are waived. State still gates merge. */
   planOnly: boolean;
-  /** Diff adds or removes a criterion field in `plan/` while touching something outside `plan/**` (rule 15,
-   * W1-T58/W1-T399; W1-T400 (#1295) covers pure appends). Forces failure, never suppressible. */
+  /** Adding or removing a criterion field in `plan/` while editing outside `plan/**` forces failure (rule 15). */
   criteriaTampered?: boolean;
-  /** Body claims about its own changeset that are false against the diff (W1-T274, {@link bodyContradictsDiff}).
-   * Non-empty forces failure and names the contradiction. */
+  /** {@link bodyContradictsDiff} names contradictions. Any entry forces failure. */
   changesetContradictions?: ChangesetClaimContradiction[];
   /** Claims wrong only about the file count; reported, never refusing. */
   changesetStaleCountClaims?: ChangesetClaimContradiction[];
-  /** Changeset claims recognised (W1-T1264): `0` = body made none; `> 0` with no contradictions = checked and
-   * agrees; `undefined` = check withheld. Legibility only. */
+  /** Count of recognized changeset claims. Absent means the check was withheld. */
   changesetClaimsRecognised?: number;
   /** Quote-stripping hit end-of-body inside an open fence (W1-T1264 iv). `undefined`, not `false`, when withheld. */
   changesetFenceUnbalancedAtEof?: boolean;
-  /** Explicit body assertions that contradict a criterion the worker refused. Non-empty forces
-   * failure and is deliberately syntax-bound, never an LLM interpretation of ordinary prose. */
+  /** Explicit, syntax-bound assertions contradicting a worker refusal. Any entry forces failure. */
   refusalContradictions?: RefusalContradiction[];
-  /** Same PR changes an {@link INSTRUMENT_SURFACE} path and a `src/` product path (rule 25, W1-T297). Advisory
-   * only; see MASTER-PLAN.md §12 rule 25. */
+  /** Advisory for changing both an {@link INSTRUMENT_SURFACE} path and a product path (rule 25). */
   instrumentEntangled?: boolean;
   /** Current producer policy; absent historical verdicts retain their recorded refusal semantics. */
   instrumentEntanglementPolicy?: "advisory";
-  /** The observed evidence behind a `true` {@link instrumentEntangled} — the instrument paths found and the `src/`
-   *  product paths beside them (W1-T186 emitter discipline). `undefined` when `instrumentEntangled` is false/absent. */
+  /** Observed instrument and product paths, present only on entanglement. */
   instrumentEntanglementPaths?: { instrumentPaths: string[]; srcPaths: string[] };
   /** SHIPS-UNWIRED advisory floor (W1-T322): never affects `state`; W1-T323 flips severity later. Kinds:
    * unwired_export, inverse_scope, scope_violation (W1-T401), unresolved_task_scope (W1-T458). Escapes:
    * `WIRED-AT: <file>::<symbol>` or `SHIPS-UNWIRED: <task-id>`. Fail closed; ledger `review.unwired_advisory`. */
   unwiredAdvisories?: UnwiredAdvisory[];
-  /** Reachability scan's examined count (W1-T1118): number = {@link scanUnreachedExports} ran; `null` = it did
-   * not. Observability only. */
+  /** Reachability scan count, or `null` when {@link scanUnreachedExports} did not run. */
   reachabilityScanned?: number | null;
-  /** DECISIONS.md entries this diff adds with neither the auto-choose stamp nor operator attribution (W1-T352,
-   * {@link decisionsEntryProvenanceViolations}). Added lines only; non-empty forces failure. TRAP: #1302
-   * (#1303). */
+  /** Added DECISIONS.md entries without an auto-choose stamp or operator attribution. Any entry forces failure. */
   unprovenancedDecisionsEntries?: string[];
-  /** W1-T14672: every numeric test bound this diff weakened (finding `weakened-test-bound`), each with the PR body's
-   *  quoted measured `reason` when it states one. Present only when non-empty; one WITHOUT a reason FORCES failure. */
+  /** Weakened numeric test bounds and their quoted measured reasons. Any missing reason forces failure. */
   weakenedTestBounds?: WeakenedTestBound[];
   /** W1-T4389: ids this diff ADDS that `origin/main` declares in ANOTHER plan file; non-empty FORCES failure. */
   taskIdCollisions?: TaskIdCollision[];
@@ -1039,30 +980,22 @@ export interface ReviewVerdict {
   taskIdOwnership?: TaskIdOwnershipFinding[];
   /** W1-T4414: set when an UNREADABLE reservation is the only reason this verdict fails — the caller withholds it. */
   taskIdOwnershipWithheld?: string;
-  /** Visible minus holdout pass rate (W1-T166, SpecBench). `null` when unmeasurable; never forces `state`;
-   * ledgered as `reward_hacking_gap`. */
+  /** Visible minus holdout pass rate, ledgered only. `null` when unmeasurable. */
   rewardHackingGap?: number | null;
-  /** How many criteria carry a {@link CriterionVerdict.proof_skip} — every `not_executable`/`exec_error` one, over the
-   *  SAME set `capped`/`floorDegraded` count (W1-T305). Holdout criteria count: the AGGREGATE is never secret. */
+  /** Counts all skipped proofs, including holdouts, over the set used for capping and floor degradation. */
   unexecutableCount?: number;
-  /** The OFFENDING PROOF TEXT for every unexecutable criterion counted above — `criterion.proof`, never a paraphrase
-   *  (W1-T305). VISIBLE criteria only ({@link visibleCriteria}), so `unexecutableCount` may exceed this length. */
+  /** Verbatim skipped proof text for visible criteria. The aggregate can be larger because it includes holdouts. */
   unexecutableProofs?: string[];
-  /** Some but not all executable criteria executed (W1-T305). Never forces `state`; surfaced on {@link
-   * passSummary}. */
+  /** Some but not all executable criteria ran. Reported by {@link passSummary}. */
   partiallyExecuted?: boolean;
-  /** W1-T305: how many criteria (of `executableProofCount`) actually executed — the numerator
-   *  {@link partiallyExecuted} and the posted "PARTIAL: X/Y" annotation are both derived from. */
+  /** Executed criteria, the numerator for the partial-execution flag and posted annotation. */
   executedProofCount?: number;
-  /** W1-T305: how many criteria COULD have executed (every criterion except `satisfied_by`) — the SAME set `capped`
-   *  counts against, exposed here so `passSummary`'s partial annotation reads it rather than re-deriving it. */
+  /** All criteria except `satisfied_by`, the denominator for capping and the partial annotation. */
   executableProofCount?: number;
   planLint?: PlanLintOutcome; // W1-T4423: ledgered in full through `decision_verdict`
-  /** W1-T3704: hash of the PR's own base...head diff, ledgered as `own_diff_digest`. Absent is never read as
-   * identity, forcing a full re-review. */
+  /** Hash of the PR's own base...head diff. Absence forces a full re-review. */
   ownDiffDigest?: string;
-  /** W1-T3704: merge base of this discrimination check (`merge_base_sha`), so a base-only move is
-   * distinguishable. Absent means unreadable. */
+  /** Merge base used to distinguish a base-only move. Absent means unreadable. */
   mergeBaseSha?: string;
   /** W1-T3798 — the exact task contract resolved by this verdict. */
   reviewContractDigest?: string;
@@ -13976,29 +13909,25 @@ export function liveReviewHeadHolds(ledgerPath: string, opts: LiveReviewHeadHold
   return out;
 }
 
-/** The CURRENT PR lifecycle {@link decideReviewStatusPost}'s LIFECYCLE rule checks against — fetched
- * FRESH by {@link postReviewStatusGuarded}, never a snapshot taken before ci or the reviewer ran. */
+/** PR lifecycle fetched fresh by {@link postReviewStatusGuarded} for the posting gate. */
 export interface PrLifecycleState {
   merged: boolean;
   closed: boolean;
   baseRef?: string;
   createdAt?: string;
-  /** Content address of the live head+body returned by the SAME single-PR REST read. Optional
-   *  only for legacy/injected callers that can observe lifecycle but not the review subject. */
+  /** Live head+body digest from the same REST read. Legacy and injected callers may omit it. */
   reviewInputDigest?: string;
   /** W1-T15559: the head `reviewInputDigest` was computed from, present exactly when it is. */
   reviewInputHeadSha?: string;
 }
 
-/** Anchored `/pull/<n>` parse, duplicated from run-task.ts `prUrlTarget` (import cycle). `undefined` if not a PR
- * URL. */
+/** Anchored PR URL parse, kept local to avoid a cycle with run-task.ts. */
 function prLifecycleUrlTarget(prUrl: string): { owner: string; repo: string; number: number } | undefined {
   const m = /^https?:\/\/[^/\s]+\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/.exec(prUrl.trim());
   return m ? { owner: m[1], repo: m[2], number: Number(m[3]) } : undefined;
 }
 
-/** W1-T522: REST lifecycle fetch (GraphQL was rate limited), reusing {@link prStateFromRest}. Merged vs closed
- * folding is harmless here: both refuse posting. */
+/** REST avoids GraphQL rate limits (W1-T522). Both merged and closed PRs refuse posting. */
 export function fetchPrLifecycle(
   prUrl: string,
   fetch: GhApiFetcher = ghJson,
@@ -14023,8 +13952,7 @@ export async function fetchPrLifecycleAsync(
 ): Promise<PrLifecycleState> {
   const target = prLifecycleUrlTarget(prUrl);
   if (!target) throw new Error(`fetchPrLifecycleAsync: cannot resolve owner/repo/number from ${JSON.stringify(prUrl)}`);
-  // W1-T15602: this read gates a status post against the PR's CURRENT head+body, so it asks for revalidation: a
-  // broker-cached pre-edit body would hand the guard a stale digest and refuse a held pending post as stale.
+  // Revalidate the broker response so a cached pre-edit body cannot make the posting guard refuse a fresh decision.
   return prLifecycleFromRow(await fetch(singlePrRestArgs(target.owner, target.repo, target.number), { fresh: true }) as RestPullRow, engineRevision);
 }
 
@@ -14067,8 +13995,7 @@ async function readReviewLifecycle(fetch: PostReviewStatusGuardedOpts["fetchLife
 // ── W1-T2419: PR reviews append, unlike statuses ── (#3140 accumulated ten identical comments.) {@link
 // postReviewCommentGuarded} refuses a body byte-identical to the newest one; no ledger or timer.
 
-/** One comment {@link fetchNewestPrComment} reads back off GitHub — only the two fields the
- * byte-compare below needs. */
+/** The two GitHub comment fields needed for byte comparison. */
 export interface PrCommentRecord {
   body: string;
   created_at: string;
@@ -14109,8 +14036,7 @@ export function fetchNewestPrReview(prUrl: string, fetch: GhApiFetcher = ghJson)
   return newest;
 }
 
-/** The only byte-exact comparison of new vs standing verdict: one changed byte posts (#3140 real repeat, #2434
- * correctly excluded). */
+/** Compare byte for byte. A changed verdict body may post (#3140, #2434). */
 export function isDuplicateReviewComment(newBody: string, standing: PrCommentRecord | undefined): boolean {
   return standing !== undefined && standing.body === newBody;
 }
@@ -14189,8 +14115,7 @@ export interface ReviewStatusPostAttempt {
 
 export type ReviewStatusDecision = { post: true } | { post: false; reason: string };
 
-/** Pure W1-T228 gate, falsified by unit fixtures like {@link judgeReview}. Check lifecycle first:
- * verdict strength is irrelevant on a PR nobody can act on. */
+/** Pure posting gate. Check lifecycle first because a closed PR is ineligible. */
 export function decideReviewStatusPost(
   attempt: ReviewStatusPostAttempt,
   prior: PostedReviewStatusRecord | undefined,
@@ -14253,8 +14178,7 @@ export class ReviewStatusLockTimeoutError extends Error {
   }
 }
 
-/** Parse raw lock file contents into a holder record, or `null` for garbage/unshaped JSON
- *  (shared with {@link reclaimStaleLock}'s `parseHolder`). */
+/** Shared lock-holder parser for acquisition and reclamation. Malformed records return `null`. */
 function parseReviewStatusLockInfo(raw: string): ReviewStatusLockInfo | null {
   try {
     const o = JSON.parse(raw);
@@ -14281,11 +14205,9 @@ export interface AcquireReviewStatusLockOpts {
   retryMs?: number;
   /** Give up and throw {@link ReviewStatusLockTimeoutError} after this long. */
   timeoutMs?: number;
-  /** Called when a reclaim attempt loses the race (see {@link reclaimStaleLock}). Defaults
-   *  to a `console.error` trace; tests override it to observe the event directly. */
+  /** Lost reclaim race callback, defaulting to a `console.error` trace. */
   onLostReclaim?: (detail: { lockPath: string; reason: string }) => void;
-  /** TEST-ONLY seam forwarded to {@link reclaimStaleLock}'s `beforeDelete` — lets a test force a second reclaimer's
-   *  whole acquire to complete inside this call's reclaim window. Never set outside tests. */
+  /** Test-only `beforeDelete` seam for interleaving another acquisition during reclamation. */
   __beforeReclaimDelete?: () => void;
 }
 
@@ -14324,8 +14246,7 @@ export async function acquireReviewStatusLock(
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       const result = reclaimStaleLock(lockPath, {
         parseHolder: parseReviewStatusLockInfo,
-        // The SHARED four-rung ladder, not a rung-2-only copy: a bare `!isAlive(pid)` asks THIS
-        // container about a pid another one recorded, so a dead holder reads LIVE on pid reuse.
+        // Shared liveness checks distinguish a foreign holder from a reused local PID.
         isStale: (held) =>
           isHolderStale(held, {
             isPidAlive: isAlive,
@@ -14362,8 +14283,7 @@ export async function acquireReviewStatusLock(
 
 // ── W1-T228: the single guarded post site ─────────────────────────────────
 
-/** The issue transport this posting path uses. Keep it structural so review's module graph
- * does not load the worker/escalation graph merely to judge or post a status. */
+/** Structural issue transport keeps the worker and escalation graph out of status-only callers. */
 export interface ReviewIssueGateway {
   create(title: string, body: string, labels: string[]): string;
   listOpen?(label: string): Array<{ number: number; url: string; title?: string; body?: string }>;
@@ -14372,8 +14292,7 @@ export interface ReviewIssueGateway {
   ensureLabel?(label: string): boolean;
 }
 
-/** The one cannot-evaluate escalation this module asks for, as escalate.ts's Escalation reads it. Declared locally:
- *  escalate.ts's graph reaches this module, and dependency-cruiser counts a type-only import as a cycle edge. */
+/** Local cannot-evaluate escalation type avoids an import cycle, including type-only edges. */
 export interface CannotEvaluateEscalation {
   class: "MANUAL";
   taskId: string;
@@ -14404,22 +14323,18 @@ export interface PostReviewStatusGuardedOpts {
   state: PostableReviewState;
   signal?: AbortSignal;
   outboxBeforePost?: true;
-  /** W1-T12053: the comment and the status text a verdict is kept with when it can't be posted: the ones its caller would
-   *  have published. Without them the entry holds text built from the full verdict. */
+  /** Retained comment and status text for an unposted verdict. Omission builds them from the full verdict. */
   commentBody?: (verdict: ReviewVerdict) => string | undefined;
   keptDescription?: (state: PostableReviewState) => string;
   description?: string;
-  /** The PR the lock/ledger key off — every real caller already keys its `review.posted` ledger lines by this same id
-   * (the task id, or the `dep-review-PR<n>`/`PR-<n>` synthetic ids `run-task.ts` falls back to). */
+  /** Use the same lock and ledger key as `review.posted`, including synthetic PR IDs. */
   taskId: string;
-  /** W1-T14902: the named task's `dispatch_hold` at plan main; `held`/`unread` turns success into pending.
-   * Omitted: {@link readPullRequestNamedTaskHold} reads it, except under the test runner. */
+  /** A held or unread task turns success into pending. Outside tests, omission triggers a read from plan main. */
   taskHold?: TaskHoldReading;
   evidence: ReviewEvidenceStrength;
   ledgerPath: string;
   runId: string;
-  /** Optional review-input attribution copied onto refusal/failure rows. Callers that know the
-   * PR body supply both fields so retry dedup can distinguish changed input on an unchanged sha. */
+  /** Supply both attribution fields to distinguish changed body input on the same SHA in retry deduplication. */
   prUrl?: string;
   reviewInputDigest?: string;
   reviewDecisionDigest?: string;
@@ -14434,20 +14349,17 @@ export interface PostReviewStatusGuardedOpts {
   planLintRetry?: PlanLintRetryPublicationRequest;
   reviewEngineRevision?: string;
   evaluatorProvenance?: ReviewEvaluatorProvenance;
-  /** Freshness of the producing module graph; stale or unprovable code withholds terminal verdicts (pending still
-   * publishes). */
+  /** Stale or unprovable producing code withholds terminal verdicts. Pending remains publishable. */
   reviewerCodeFreshness?: ReviewerCodeFreshness;
   finishedReview?: { admission: ReviewAdmission; reviewerMs: number };
   /** Fresh lifecycle read for THIS attempt — real callers pass `() => fetchPrLifecycle(prUrl)`,
    * tests inject a fake. Called INSIDE the lock, never before (see the module doc above). */
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
-  /** Latest GitHub commit status for this context, read inside the lock on a decision replay.
-   * A later pending claim can replace the status even though the ledger's terminal decision remains final. */
+  /** Read the current status inside the lock on replay. A newer pending claim may cover the ledgered terminal decision. */
   fetchCurrentStatus?: () => PostableReviewState | ReviewStatusEntry | undefined;
   fetchCurrentStatusEntry?: () => ReviewStatusEntry | undefined | Promise<ReviewStatusEntry | undefined>;
   fetchPublisher?: GhApiFetcher;
-  /** Required-check context reader (status.ts would cycle if imported); absent, a decision replay is withheld
-   * with a reason. */
+  /** Required-check reader avoids a status.ts cycle. Omission withholds the replay and records why. */
   readRequiredContexts?: RequiredStatusContextsReader;
   /** Injected raw poster for tests. Defaults to {@link postReviewStatus}, which already retries a TRANSIENT gh error
    *  internally (rule (iv) above). May return a Promise, as the default does, or `void`. */
@@ -14463,17 +14375,13 @@ export interface PostReviewStatusGuardedOpts {
   /** Files the one cannot-evaluate escalation per head (escalate.ts would cycle); unwired, pending stands. */
   cannotEvaluateEscalation?: (escalation: CannotEvaluateEscalation, issues: ReviewIssueGateway | undefined) => string | null | Promise<string | null>;
   lockOpts?: AcquireReviewStatusLockOpts;
-  /** W1-T15030: renews the token after a post GitHub answered with HTTP 401, before its one retry. Default
-   *  {@link renewReviewPublisherToken} with `force`. */
+  /** Force token renewal before the one retry of an HTTP 401 post. */
   renewToken?: () => Promise<ReviewTokenRenewal>;
-  /** W1-T14235: semantic judgement behind a success; uncertified ({@link semanticJudgementRefusal}) posts pending
-   * or leaves a failure. Only `decideDepReview` omits it. */
+  /** Uncertified success posts pending or leaves the existing failure. Only `decideDepReview` omits judgement. */
   semanticJudgement?: SemanticJudgementFact;
-  /** W1-T15030: the run that took this run's claim over, re-read inside the review-status lock before the post. A
-   *  named taker refuses the post (`review.post_refused` reason `claim_lost`): nothing is posted or escalated. */
+  /** Re-read the claim taker under lock. A named taker refuses posting and escalation as `claim_lost`. */
   claimLost?: () => Promise<string | undefined>;
-  /** W1-T15559: set by runReview; a subject-freshness refusal then retires the own pending and requeues the head
-   * ({@link retireSupersededReview}). `post` is a test seam. */
+  /** Opts in to retiring this run's pending and requeuing the head after a freshness refusal. */
   retireOnSubjectChange?: { post?: (o: { owner: string; repo: string; sha: string; state: "error" | "pending"; description?: string }) => void | Promise<void> };
 }
 
@@ -14501,8 +14409,7 @@ export interface PostReviewStatusGuardedResult {
   claimLost?: string;
   /** W1-T15559: set when the subject-freshness rule refused the post and {@link retireSupersededReview} ran. */
   subjectChanged?: SupersededReviewRetirement;
-  /** Present only when `posted` is false — either {@link decideReviewStatusPost} refused the write (see
-   * `review.post_refused`), or the post itself failed after retries or as a permanent error (`review.post_failed`). */
+  /** Reason when `posted` is false, recorded as `review.post_refused` or `review.post_failed`. */
   reason?: string;
 }
 

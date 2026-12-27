@@ -4,16 +4,18 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, lineageWorkerArgs, withLineageWorktree, withStagedFork,
+  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, lineageSpawn, lineageWorkerArgs, withLineageWorktree, withStagedFork,
   type FixLineagePorts, type LineageArmRequest,
 } from "#src/lib/fix-lineage-replay.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
+import { HOST_MEMORY_PRIORITY_PROPOSAL } from "#src/lib/host-memory-priority.js";
 import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
+type Row = Record<string, unknown>;
 const taskId = "W1-T42";
 const sessionId = "3eca7fc1-6834-44a2-a69e-1d9195e158cc";
 const failedHead = "f".repeat(40);
@@ -266,4 +268,34 @@ test("fix-lineage-replay: a skipped arm is named with its reason and never subst
   ]);
   assert.deepEqual(f.rows[4]?.arms_run, []);
   assert.deepEqual(f.requests, []);
+});
+
+test("W1-T19364 criterion 3: a replay stops before live work does and never spends Codex credits", async () => {
+  // The reserve is 10%: live work still starts at 88% used, a comparison stopped at 85%.
+  const used = (claude: number, codex: number, credits?: { hasCredits: boolean; unlimited: boolean; balance: number }) => fixture({
+    capacity: async provider => ({ provider, readable: true, model: provider, windows: [{ name: "weekly",
+      usedPercent: provider === "codex" ? codex : claude }], ...(provider === "codex" && credits ? { credits } : {}) }) as never });
+  const claudeShort = used(88, 10);
+  assert.equal(await claudeShort.run(), 0);
+  assert.deepEqual(claudeShort.requests.map(r => r.arm), ["D"]);
+  assert.equal(claudeShort.rows[0]?.skipped_reason, "claude:below-reserve");
+  const onCredits = used(10, 99, { hasCredits: true, unlimited: false, balance: 50 });
+  assert.equal(await onCredits.run(), 0);
+  assert.deepEqual(onCredits.requests, [], "codex reviews every arm of this case");
+  assert.equal(onCredits.rows[0]?.skipped_reason, "codex:below-reserve");
+  assert.equal(onCredits.rows.at(-1)?.step, "fix.lineage_replay.held", "a later run finishes the case");
+});
+
+test("W1-T19364 criterion 4: every worker of a replay waits for memory behind live work, charged as its own class", async () => {
+  const seen: Record<string, unknown>[] = [];
+  const config = { claudeBin: "claude", root: "/root-of-host" } as never;
+  const spawn = lineageSpawn((async (args: Record<string, unknown>) => { seen.push(args); return {}; }) as never, () => config);
+  await spawn({ prompt: "fix", model: "claude-fix", mountProvider: "claude" } as never);
+  await spawn({ prompt: "review", model: "gpt-review", mountProvider: "codex", workerClass: "review", env: { GH_TOKEN: "t", KEEP: "1" } } as never);
+  assert.deepEqual(seen.map(args => [args.workerClass, args.memoryRankAs]), [["fix", "garden"], ["review", "garden"]]);
+  assert.deepEqual([(seen[1]!.env as Row).GH_TOKEN, (seen[1]!.env as Row).KEEP], ["", "1"]);
+  assert.equal((seen[1]!.config as { workerProviders: { codexModel: string } }).workerProviders.codexModel, "gpt-review");
+  assert.equal(seen[0]!.config, config);
+  const weights = HOST_MEMORY_PRIORITY_PROPOSAL.classWeight;
+  assert.ok(weights.garden < Math.min(weights.review, weights.fix, weights.implement));
 });

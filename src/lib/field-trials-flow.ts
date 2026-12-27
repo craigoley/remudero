@@ -495,7 +495,7 @@ export interface FieldTrialsSource {
 }
 
 type StageState =
-  | { state: "reached"; at: string | null; humanTouched: boolean }
+  | { state: "reached"; at: string | null; humanReviewed: boolean }
   | { state: "missing-join"; reason: string }
   | { state: "censored" }
   | { state: "not-reached" };
@@ -527,7 +527,11 @@ export interface FunnelStageCell {
   reached: number;
   missingJoin: number;
   censored: number;
-  humanTouched: number;
+  /** Reached tasks whose pull request a person reviewed on GitHub, as far as its reviews were read. */
+  humanReviewed: number;
+  /** Always null, which means not recorded. No ledger row says that a person ran a command: hand commands and host jobs
+   *  both log the actor `unknown`, so a count would read as 0 for a task that a person did touch. */
+  humanTouched: null;
   missingReasons: Record<string, number>;
 }
 
@@ -542,10 +546,10 @@ function funnelCells(units: FunnelUnit[]): { tasks: number; stages: Record<strin
   for (const stage of STAGES) {
     const follows = STAGE_FOLLOWS[stage];
     const entering = follows === null ? units : units.filter((unit) => unit.stages[follows].state === "reached");
-    const cell: FunnelStageCell = { denominator: entering.length, reached: 0, missingJoin: 0, censored: 0, humanTouched: 0, missingReasons: {} };
+    const cell: FunnelStageCell = { denominator: entering.length, reached: 0, missingJoin: 0, censored: 0, humanReviewed: 0, humanTouched: null, missingReasons: {} };
     for (const unit of entering) {
       const state = unit.stages[stage];
-      if (state.state === "reached") { cell.reached += 1; if (state.humanTouched) cell.humanTouched += 1; }
+      if (state.state === "reached") { cell.reached += 1; if (state.humanReviewed) cell.humanReviewed += 1; }
       else if (state.state === "missing-join") { cell.missingJoin += 1; cell.missingReasons[state.reason] = (cell.missingReasons[state.reason] ?? 0) + 1; }
       else if (state.state === "censored") cell.censored += 1;
     }
@@ -815,11 +819,7 @@ function deploymentOf(ctx: SourceContext, pull: GithubPull): StageState {
       && boot.ts >= pull.mergedAt!).map((boot) => boot.ts),
   ];
   const at = earliest(times);
-  return at === null ? { state: "censored" } : { state: "reached", at, humanTouched: false };
-}
-
-function touchedBy(operatorTimes: string[], at: string | null): boolean {
-  return operatorTimes.some((ts) => at === null || ts <= at);
+  return at === null ? { state: "censored" } : { state: "reached", at, humanReviewed: false };
 }
 
 function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls: GithubPull[],
@@ -827,9 +827,8 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
   const at = (step: string) => earliest(rows.filter((row) => row.step === step).map((row) => row.ts));
   const start = earliest(rows.filter((row) => row.step === "run.start" || row.step === "worker.assignment").map((row) => row.ts))
     ?? earliest(rows.map((row) => row.ts));
-  const operatorTimes = rows.filter((row) => row.actor === "operator" && row.ts !== null).map((row) => row.ts!);
   const humanReviewed = pulls.some((pull) => pull.detail.state === "observed" && pull.detail.reviews.human > 0);
-  const reached = (when: string | null, human = false): StageState => ({ state: "reached", at: when, humanTouched: human || touchedBy(operatorTimes, when) });
+  const reached = (when: string | null, reviewed = false): StageState => ({ state: "reached", at: when, humanReviewed: reviewed });
   const assignments = rows.filter((row) => row.step === "worker.assignment");
   const calls = rows.filter((row) => (row.step === "worker.attempt" || row.step === "verdict") && row.success !== null);
   const githubRead = ctx.store !== undefined && ctx.store.cursors.pulls.state !== "never-read" && ctx.store.cursors.pulls.state !== "unavailable";
@@ -853,7 +852,7 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
   stages.merge = merged.length > 0 ? reached(merged[0]!.mergedAt, humanReviewed) : open ? { state: "censored" } : { state: "not-reached" };
   const deployed = merged.length > 0 ? deploymentOf(ctx, merged[0]!) : { state: "not-reached" as const };
   stages.deployment = deployed.state === "reached" ? reached(deployed.at, humanReviewed) : deployed;
-  stages.verified = verifiedStage(taskId, rows, caseFiles, ctx.asOf, humanReviewed, operatorTimes);
+  stages.verified = verifiedStage(taskId, rows, caseFiles, ctx.asOf, humanReviewed);
   const duration = (state: StageState, from: string | null): Duration => {
     if (from === null) return { excluded: "no-start" };
     if (state.state === "reached") return state.at === null ? { excluded: "missing-join" } : { ms: spanMs(from, state.at) ?? 0, observed: true };
@@ -873,13 +872,13 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
 
 /** Verification is W1-T4608's join over a case-file snapshot. No merge, check or deployment awards it. */
 function verifiedStage(taskId: string, rows: FlowRow[], caseFiles: readonly TaskCaseFile[] | undefined, asOf: string,
-  humanReviewed: boolean, operatorTimes: string[]): StageState {
+  humanReviewed: boolean): StageState {
   if (caseFiles === undefined) return { state: "missing-join", reason: "no-case-file-snapshot" };
   const assignments: VerifiedAssignment[] = rows.filter((row) => row.step === "worker.assignment" && row.assignmentId !== null)
     .map((row) => ({ assignmentId: row.assignmentId!, taskId, runId: row.runId, assignedAt: row.ts, taskClass: row.taskClass,
       selectedModel: row.selectedModel, servedModel: null, billingMode: null, costUsd: null, attempted: true }));
   const { coverage } = joinVerifiedTaskOutcomes(assignments, caseFiles.filter((file) => file.taskId === taskId), asOf);
-  if (coverage.completed > 0) return { state: "reached", at: null, humanTouched: humanReviewed || operatorTimes.length > 0 };
+  if (coverage.completed > 0) return { state: "reached", at: null, humanReviewed };
   if (coverage.censored > 0) return { state: "censored" };
   if (coverage.reasons["closed-unmerged-unadjudicated"]) return { state: "not-reached" };
   return { state: "missing-join", reason: Object.keys(coverage.reasons)[0] ?? "no-assignment-to-verify" };
@@ -1496,7 +1495,7 @@ function releaseCells(snapshot: FieldTrialsFlowSnapshot, included: Set<string>, 
     // A stage's denominator IS the reached count of the stage it follows, so releasing it would
     // reveal a withheld count; readers take it from `funnelStageFollows` instead.
     for (const [stage, stageCell] of Object.entries(value.stages)) {
-      for (const field of ["reached", "missingJoin", "censored", "humanTouched"] as const) counts[`${stage}.${field}`] = stageCell[field];
+      for (const field of ["reached", "missingJoin", "censored", "humanReviewed"] as const) counts[`${stage}.${field}`] = stageCell[field];
       for (const reason of Object.keys(stageCell.missingReasons)) reasons.add(`${stage}:${reason}`);
     }
     add({ family: "funnel", source: pseudonym(label!), stratum: { period: period!, taskClass: safeLabel(taskClass!) }, n: value.tasks,

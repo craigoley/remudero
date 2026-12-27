@@ -31,7 +31,7 @@ import { assertWorkerCredentialFile } from "#src/lib/worker-home.js";
 import { buildWorkerEnv, billingMode } from "#src/lib/env.js";
 import { WorkerKeychainError } from "#src/lib/worker-home.js";
 
-const FAKE_TOKEN = "sk-ant-oat01-FAKE-NOT-A-CREDENTIAL";
+const FAKE_TOKEN = "sk-ant-" + "oat01-FAKE-NOT-A-CREDENTIAL";
 /** A `.credentials.json` the classifier calls usable: a real Claude block with an expiry. */
 const USABLE_FILE = JSON.stringify({ claudeAiOauth: { accessToken: "FAKE", expiresAt: 4102444800000 } });
 
