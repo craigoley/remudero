@@ -54,7 +54,7 @@ for (const entries of [0, 1, 1_999, 2_000, 2_001, 4_000, 5_003]) {
     }));
 }
 
-test("W1-T19470: no text is as long as the saved file", (t) =>
+test("W1-T19470: no text is as long as the saved file, which is the same to the byte", (t) =>
   withTempDir("analytics-parts-short", async (dir) => {
     const checkpoint = await largeCheckpoint(dir, 20_000);
     const real = JSON.stringify;
@@ -65,9 +65,12 @@ test("W1-T19470: no text is as long as the saved file", (t) =>
       return text;
     });
     analytics.writeAnalyticsCheckpoint(dir, checkpoint);
-    const size = readFileSync(join(dir, CHECKPOINT)).length;
+    const file = readFileSync(join(dir, CHECKPOINT), "utf8");
+    const size = file.length;
     assert.ok(size > 12_000_000, `positive control: the file is large (${size})`);
     assert.ok(longest < size / 8, `the longest text is one part of it (${longest} of ${size})`);
+    const { snapshotHidden } = JSON.parse(file) as { snapshotHidden: unknown };
+    assert.ok(file === real({ ...checkpoint, snapshotHidden }), "the file is what one text would have been");
   }));
 
 test("W1-T19470: a save that fails halfway leaves the last checkpoint whole", () =>
