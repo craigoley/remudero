@@ -128,10 +128,10 @@ test("a final-strike assertion stand-down takes the parked-pr remedy and does no
   assert.equal(f.holds()[0]!.stand_down_site, "rung.strike");
   assert.deepEqual(issueOutcomes(f.holds()), []);
   exhausted = false;
-  await f.sweep({ ...f.pr, headSha: NEW_HEAD });
+  await f.sweep({ ...f.pr, headSha: NEW_HEAD, priorStrikes: 3 });
   assert.deepEqual(f.calls, ["fix"], "a new head releases the assertion-refusal hold");
   f.contract.revision = "contract-B";
-  await f.sweep();
+  await f.sweep({ ...f.pr, priorStrikes: 3 });
   assert.deepEqual(f.calls, ["fix", "fix"], "a changed contract releases the assertion-refusal hold");
 });
 

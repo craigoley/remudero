@@ -113,6 +113,13 @@ async function rung(t: TestContext, edits: readonly string[], { strikeCap, prior
 }
 
 test("W1-T16626 criterion 1: a removed proof assertion spends the strike, pushes nothing, and the rung goes on; a removed proof assertion spends a strike and lets the next strike repair it", async (t) => {
+  const final = await rung(t, [weakened], { strikeCap: 1 });
+  assert.equal(final.result.outcome, "stood_down");
+  assert.equal(final.result.reason, "assertion-removed");
+  assert.deepEqual(final.pushed, []);
+  assert.equal(final.remote, final.start);
+  assert.deepEqual(final.issues, []);
+
   const run = await rung(t, [weakened, restored], { strikeCap: 2 });
   assert.equal(run.prompts.length, 2, JSON.stringify(run.rows));
   assert.equal(run.rows.some((row) => row.step === "fix.stood_down"), false);
@@ -129,21 +136,25 @@ test("W1-T16626 criterion 1: a removed proof assertion spends the strike, pushes
 });
 
 test("a final-strike proof-assertion refusal parks the pull request without opening a needs-human issue", async (t) => {
-  const run = await rung(t, [weakened], { strikeCap: 1 });
+  const run = await rung(t, [weakened, weakened + "// reworded\n"], { strikeCap: 2 });
   assert.deepEqual(run.pushed, []);
   assert.equal(run.remote, run.start);
-  assert.equal(run.prompts.length, 1);
+  assert.equal(run.prompts.length, 2);
   assert.deepEqual(run.issues, []);
   assert.equal(run.result.outcome, "stood_down");
   assert.equal(run.result.reason, "assertion-removed");
-  assert.equal(run.result.strikes, 1);
+  assert.equal(run.result.strikes, 2);
+  assert.equal(run.rows.filter(row => row.step === "fix.stood_down").length, 1);
   const hold = run.rows.find(row => row.step === "fix.stood_down");
   assert.deepEqual([hold?.site, hold?.reason, hold?.strike, hold?.head_sha, hold?.read_head_sha],
-    ["rung.strike", "assertion-removed", 1, run.start, run.start]);
+    ["rung.strike", "assertion-removed", 2, run.start, run.start]);
   assert.equal(typeof hold?.read_contract_revision, "string");
-  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.deepEqual(run.rows.filter(row => row.step === "fix.commit_refused").map(row => row.strike), [1, 2]);
+  const refusal = run.rows.findLast(row => row.step === "fix.commit_refused");
   assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
     ["assertion-removed", path, title, 1]);
+  assert.deepEqual([hold?.round_id, hold?.round, hold?.mode],
+    [refusal?.round_id, refusal?.round, refusal?.mode]);
   assert.equal(run.rows.find(row => row.step === "fix.done")?.subtype, "commit_refused");
   assert.equal(run.rows.some(row => row.step === "fix.exhausted"), false);
 });

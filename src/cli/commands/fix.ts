@@ -7809,7 +7809,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       logFixDone(undefined, "commit_refused");
       if (attempt >= opts.strikeCap) {
         const reason = ASSERTION_REMOVED_REASON;
-        deps.log("fix.stood_down", { site: "rung.strike", round_id: roundId, head_sha: priorHeadSha, strike: attempt, reason });
+        deps.log("fix.stood_down", { site: "rung.strike", round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode, reason });
         preflightStandDown = finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
       }
       return true;
