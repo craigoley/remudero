@@ -2,6 +2,8 @@
 // @census-reads: .github/semgrep/**/*.py deploy/**/*.py scripts/lib/**/*.py
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -184,6 +186,33 @@ test("W1-T19438 criterion 1: every tracked Python file closes what it opens and 
 });
 
 test("W1-T19438 criterion 2: the check names an unclosed file and a silent except, and accepts the repaired forms", () => {
+  const path = "deploy/mac/preserve-retire.py";
+  const source = readFileSync(join(REPO_ROOT, path), "utf8");
+  const args = ["--source", path];
+  assert.deepEqual(check(args, source), []);
+
+  const lines = source.split("\n");
+  const configOpen = lines.indexOf('        with open(path) as stream:');
+  const missingConfig = lines.findIndex((line, index) =>
+    line === "    except FileNotFoundError:" && lines[index - 1] === "        st = os.lstat(path)");
+  const missingConfigReturn = lines.indexOf("        return None", missingConfig + 1);
+  assert.ok(configOpen >= 0 && missingConfig >= 0 && missingConfigReturn > missingConfig + 1,
+    "locate the repaired config read and missing-config handler");
+
+  const unmanaged = [...lines];
+  unmanaged.splice(configOpen, 2, "        raw = json.load(open(path))");
+  assert.deepEqual(check(args, unmanaged.join("\n")), [
+    `${path}:${configOpen + 1}: unclosed file: use with or ExitStack`,
+  ]);
+
+  const unexplained = [...lines];
+  unexplained.splice(missingConfig + 1, missingConfigReturn - missingConfig - 1);
+  assert.deepEqual(check(args, unexplained.join("\n")), [
+    `${path}:${missingConfig + 1}: silent except: explain why the error can be ignored`,
+  ]);
+});
+
+test("the Python check handles descriptor ownership, ExitStack and suppression directives", () => {
   assert.deepEqual(check(["--source", "bad.py"], `file = open("manifest.json")
 fd = os.open("directory", os.O_RDONLY)
 try:
