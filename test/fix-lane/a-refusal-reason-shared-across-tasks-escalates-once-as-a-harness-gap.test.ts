@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { clusterRefusalReasons, measureHoldAges, refusalClusterPorts, type RefusalCluster, type RefusalClusterPorts,
   type RefusalShard } from "#src/lib/refusal-clusters.js";
 import { buildMeasurementCadenceRow, runMeasurementCadenceReportAsync } from "#src/lib/measurement-cadence.js";
@@ -253,4 +254,52 @@ test("the pass watermark excludes already measured reports while retaining new r
   const next = await f.run();
   assert.equal(next.taskCount, 3);
   assert.equal(f.prompts.length, 1);
+});
+
+const holdRows: Row[] = [
+  { step: "dispatch.circuit_broken", task_id: "W1-T7", run_id: "r-1", ts: iso(-9000) },
+  { step: "run.start", task_id: "W1-T7", run_id: "r-2", ts: iso(-8000) },
+  { step: "verdict", task_id: "W1-T7", verdict: "no_pr", ts: iso(-86_400_001) },
+  { step: "daemon.tick", task_id: "DAEMON", ts: iso(-7000) },
+];
+/** One gzip archive and a live file, in the shape the rotator leaves them. */
+function archived(stateDir: string): string {
+  mkdirSync(stateDir, { recursive: true });
+  const path = join(stateDir, "ledger.2026-12-20T11-59-55-000Z.ndjson.gz");
+  writeFileSync(path, gzipSync(`${holdRows.map((row) => JSON.stringify(row)).join("\n")}\n`));
+  writeFileSync(join(stateDir, "ledger.ndjson"), `${refusals().map((row) => JSON.stringify(row)).join("\n")}\n`);
+  return path;
+}
+
+test("W1-T19267: a second refusal pass takes an unchanged archive's rows from the kept lines, with the same rows", async t => {
+  const root = scratch(t);
+  const path = archived(join(root, "state"));
+  utimesSync(path, now, now);
+  const read = () => refusalClusterPorts(root, join(root, "state"), now.getTime() - windowMs).rows();
+  const first = await read();
+  assert.deepEqual(first, [holdRows[0], holdRows[1], ...refusals()], "the rows the pass acts on, and no other");
+  // Same size and time, no longer readable as an archive: only the kept lines can answer for it now.
+  writeFileSync(path, Buffer.alloc(statSync(path).size));
+  utimesSync(path, now, now);
+  assert.deepEqual(await read(), first);
+});
+
+test("W1-T19267: an archive that changed and cannot be read still refuses the pass", async t => {
+  const root = scratch(t);
+  const path = archived(join(root, "state"));
+  const ports = refusalClusterPorts(root, join(root, "state"), now.getTime() - windowMs);
+  await ports.rows();
+  writeFileSync(path, "not an archive");
+  await assert.rejects(ports.rows(), /unreadable hold history/);
+});
+
+test("W1-T19267: a refusal pass names each input as it starts to wait for it", async () => {
+  const parts: string[] = [];
+  const f = fixture();
+  await clusterRefusalReasons({ cwd: "/unused", stateDir: "/unused", now, windowMs, ports: f.ports, onPart: (part) => void parts.push(part) });
+  assert.deepEqual(parts, ["rows", "plan_records", "open_issues", "judge", "escalations"]);
+
+  const quiet: string[] = [];
+  await clusterRefusalReasons({ cwd: "/unused", stateDir: "/unused", now, windowMs, ports: fixture([]).ports, onPart: (part) => void quiet.push(part) });
+  assert.deepEqual(quiet, ["rows", "plan_records"], "with nothing to group, no issue is read and no model asked");
 });
