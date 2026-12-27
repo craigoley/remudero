@@ -6,6 +6,7 @@ import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
+import { routingLedgerLines } from "./routing-experiment-result.js";
 import { ROUTING_DRAW_METHOD } from "./worker-provider.js";
 
 /**
@@ -523,6 +524,7 @@ export async function recordRoutingPolicyEstimates(opts: { stateDir: string; tod
   // the pass: an estimate from part of the log would read as a smaller, different experiment.
   const unread: string[] = [];
   const rows: Row[] = await readLedgerUnionRecords(opts.stateDir, { step: [...ROUTING_POLICY_SOURCE_STEPS, ROUTING_POLICY_ESTIMATE_STEP],
+    rotationLines: routingLedgerLines(opts.stateDir),
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path),
     onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`routing policy ledger unreadable: ${unread.join(", ")}`);

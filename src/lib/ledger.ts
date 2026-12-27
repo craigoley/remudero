@@ -178,7 +178,7 @@ export function deriveLedgerActor(
 export type LedgerRowActor = LedgerActor;
 
 /** Missing/malformed actor is unknown, never inferred from other fields.
- * Falsifier: test/hand-run-census.test.ts. */
+ * Falsifier: test/the-operator-is-a-positive-signal.test.ts. */
 export function ledgerRowActor(line: { actor?: unknown }): LedgerRowActor {
   switch (line.actor) {
     case "daemon": case "worker": case "service": case "host_automation": case "test":
@@ -658,7 +658,7 @@ export function isDispatchPickWait(value: unknown): value is number {
 /** W1-T15362: the once-per-dispatch row saying no task record path resolved; it names the task and the resolver, never a path. */
 export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
 
-export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed"]);
+export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed"]);
 
 /** Deciding readers' steps: retained through rotation, bounded by MAX_RETAINED_LINES_PER_STEP. Losing them resets
  * breakers and dedup. Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* also have
@@ -1068,8 +1068,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "coverage.improvement.filed",
   // W1-T2862: the source-size follow-up consumer dedups filings by this signature.
   "source_size.followup.filed",
-  // W1-T2697: `handRunCensus`'s dedup marker, lest a routine be re-proposed after every rotation.
-  "hand_run.census_proposed",
   // W1-T949: the reservation-refusal record per id-filing lane; a human reads it, so the
   // derived-from-consumers test never sees these.
   "triage.id_reservation_failed",
