@@ -9,6 +9,7 @@ import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import { gitPushRunBranchAsync } from "#src/lib/git-push.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { MergedTypecheckPorts } from "#src/lib/merge-probe.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -61,7 +62,7 @@ describe("adoption scan", () => {
 
 export async function runRound(t: TestContext, edits: Array<(repo: ReturnType<typeof fixture>) => void>,
   options: { redAtStart?: boolean; hookFailsAfterStart?: boolean; budgetMs?: number; workerOwned?: boolean; outcome?: string;
-    staged?: string[]; seed?: Record<string, string> } = {}) {
+    staged?: string[]; seed?: Record<string, string>; typecheck?: MergedTypecheckPorts["typecheck"] } = {}) {
   const fx = fixture(t, options.redAtStart, options.hookFailsAfterStart, options.seed);
   const rows: Array<Record<string, unknown> & { step: string }> = [];
   const pushes: string[] = [];
@@ -77,7 +78,7 @@ export async function runRound(t: TestContext, edits: Array<(repo: ReturnType<ty
     prUrl, branch, worktreePath: fx.repo.dir, initialSessionId: "initial", mount, settingsFile: join(fx.repo.dir, "settings.json"),
     config: { root: fx.repo.dir, ...(options.workerOwned ? {} : { workerProviders: { harnessCommitsFix: true } }) } as Config,
     budgetUsd: 10, strikeCap: edits.length, guardRoundHead: true, initialReview: review, fixPreflightBudgetMs: options.budgetMs,
-    partialRepairTypecheck: { testSlot: { dir: join(fx.repo.dir, "state", "slots"), slots: 1, waitBoundMs: 1000,
+    partialRepairTypecheck: { typecheck: options.typecheck, testSlot: { dir: join(fx.repo.dir, "state", "slots"), slots: 1, waitBoundMs: 1000,
       load: () => ({ cores: 4, load1: 0 }), memoryHeadroom: () => undefined } },
     ciFailures: [{ name: "initial-check", logTail: "Error: earlier failure" }],
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: fx.repo.dir, reviewerMount: mount },
