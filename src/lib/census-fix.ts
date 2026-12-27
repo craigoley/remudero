@@ -70,7 +70,7 @@ export interface CensusFixResult {
   readonly outcomes: readonly CensusFixRemedyOutcome[];
   /** True when at least one remedy actually rewrote its baseline file. */
   readonly changed: boolean;
-  /** Repo-relative baseline paths a remedy actually rewrote — exactly the paths
+  /** Repo-relative paths a remedy actually rewrote: a source file the branch changed (W1-T19441), or a baseline — the paths
    *  `REGENERABLE_ARTIFACT_GENERATORS` (lib/sweep.ts) already declares regenerable, so a caller
    *  staging them alongside a worker's declared files needs no further lookup. */
   readonly changedFiles: readonly string[];
@@ -200,6 +200,20 @@ function applyCensusFixRemedy(repoRoot: string, remedy: CensusFixRemedy, spawn: 
   };
 }
 
+const UNUSED_IMPORTS_SCRIPT = "unused-imports.mjs";
+
+/**
+ * W1-T19441: remove the unused imports from the source files this branch changed. It writes source, not a baseline, so each
+ * file it rewrote is one outcome under its own path. Only a tree that carries the check is asked: another repository has
+ * no such rule. An unused local stays, because removing one can change what the code does.
+ */
+function removeUnusedImports(repoRoot: string, spawn: CensusFixSpawn): CensusFixRemedyOutcome[] {
+  if (!existsSync(join(repoRoot, "scripts", UNUSED_IMPORTS_SCRIPT))) return [];
+  const run = spawn(process.execPath, [join(OWN_SCRIPTS_DIR, UNUSED_IMPORTS_SCRIPT), "--root", repoRoot, "--fix"], repoRoot);
+  return [...run.stdout.matchAll(/^fixed (.+)$/gm)].map(([, file]) => (
+    { remedy: "unused-imports", baselinePath: file!, applied: true, added: [], detail: "removed the imports nothing uses" }));
+}
+
 /**
  * Run every registered mechanical remedy against `repoRoot`, in order, and report what each one
  * did. Safe to call on a clean tree (every outcome reports `applied: false`) or against a `repoRoot`
@@ -208,7 +222,9 @@ function applyCensusFixRemedy(repoRoot: string, remedy: CensusFixRemedy, spawn: 
  * must special-case.
  */
 export function runCensusFix(repoRoot: string, spawn: CensusFixSpawn = defaultCensusFixSpawn): CensusFixResult {
-  const outcomes = CENSUS_FIX_REMEDIES.map((remedy) => applyCensusFixRemedy(repoRoot, remedy, spawn));
+  // The imports go first: the ratchets then record the file as it will be committed.
+  const outcomes = [...removeUnusedImports(repoRoot, spawn),
+    ...CENSUS_FIX_REMEDIES.map((remedy) => applyCensusFixRemedy(repoRoot, remedy, spawn))];
   const applied = outcomes.filter((outcome) => outcome.applied);
   return {
     outcomes,
