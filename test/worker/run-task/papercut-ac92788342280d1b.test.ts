@@ -2,6 +2,7 @@
  * W1-T19192: `rmd census-membership` counted sandbox placeholders (char devices, fifos) as changes the builder made.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -17,6 +18,7 @@ function put(repo: GitRepo, path: string, text: string): void {
 function base(t: TestContext): GitRepo {
   const repo = gitRepo({ scope: t, seedCommit: false, kind: "census-placeholder" });
   put(repo, "src/lib/kept.ts", "export const kept = 1;\n");
+  put(repo, "src/lib/masked.ts", "export const masked = 1;\n");
   put(repo, "test/kept.test.ts", "export {};\n");
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "base");
@@ -37,14 +39,16 @@ function ask(repo: GitRepo): string {
 }
 
 test("W1-T19192: reproduces and resolves the recurring rmd census-membership problem (missing)", (t) => {
-  // git never lists a fifo, so the placeholder is a real character device: /dev/null, which the sandbox mounts over missing names.
-  assert.equal(isDeviceEntry("/", "dev/null"), true, "a char-device placeholder is no change a builder made");
   const repo = base(t);
   put(repo, "src/lib/kept.ts", "export const kept = 2;\n");
-  assert.equal(isDeviceEntry(repo.dir, "src/lib/kept.ts"), false, "an edited regular file is kept");
   rmSync(join(repo.dir, "test/kept.test.ts"));
-  assert.equal(isDeviceEntry(repo.dir, "test/kept.test.ts"), false, "a deleted path has no entry and is kept");
+  // The sandbox mounts /dev/null over a tracked file. Without root a fifo stands in for it: git lists either as changed.
+  rmSync(join(repo.dir, "src/lib/masked.ts"));
+  execFileSync("mkfifo", [join(repo.dir, "src/lib/masked.ts")]);
+  assert.match(repo.git("diff", "--name-only", "HEAD"), /^src\/lib\/masked\.ts$/m, "git reports the placeholder as a change");
+  // The edit and the deletion are the builder's; the placeholder is not.
   assert.match(ask(repo), /^rmd census-membership — 2 changed path\(s\) against base, 2 of them not committed$/m);
+  assert.equal(isDeviceEntry("/", "dev/null"), true, "the mount the sandbox really uses is a placeholder too");
 });
 
 test("W1-T19192: existing successful use of rmd census-membership is preserved", (t) => {
