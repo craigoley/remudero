@@ -20,6 +20,8 @@ export interface ProcessCwdCensusDeps {
   readCmdline?: (pid: string) => string;
   /** W1-T11659: a pid's `/proc/<pid>/cgroup` text. Same default rule as `readStatus`. */
   readCgroup?: (pid: string) => string;
+  /** A pid's `/proc/<pid>/comm` text. Defaults to a proc read only for a pid table from /proc. */
+  readComm?: (pid: string) => string;
   /** The namespace from the owner's sibling run lock. A supplied process table reads locks only through this port. */
   readOwnerPidNs?: (ownerPath: string) => OwnerPidNsRead;
   /** Defaults to the kernel's `/proc/self/ns/pid` link. */
@@ -45,6 +47,7 @@ export interface UnreadableCwdDetail {
   pid: number;
   errno: string;
   uid: CwdOwnerUid;
+  comm?: string;
   walk?: "ppid_unreadable" | "cycle" | "reached_init" | "ancestor_exited" | "ancestor_error";
   ancestorPid?: number;
   ancestorErrno?: string;
@@ -202,6 +205,9 @@ export function readBoundedProcessCwdCensus(
     const readCgroup = deps.readCgroup ?? (pidsFromProc
       ? (pid: string) => readFileSync(join("/proc", pid, "cgroup"), "utf8")
       : noReader("cgroup"));
+    const readComm = deps.readComm ?? (pidsFromProc
+      ? (pid: string) => readFileSync(join("/proc", pid, "comm"), "utf8")
+      : undefined);
     const ownUid = deps.ownUid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
     let scanned = 0;
     // W1-T10389 design 6: ancestor reads count against the same entry bound as the pids they explain.
@@ -216,6 +222,15 @@ export function readBoundedProcessCwdCensus(
       ...(attributedVia.length > 0 ? { attributed: attributedVia.length, attributedVia } : {}),
     });
     const unreadable = (detail: UnreadableCwdDetail): ProcessCwdCensus => {
+      if (readComm && deps.onUnreadable) {
+        try {
+          const comm = readComm(String(detail.pid));
+          detail.comm = comm.endsWith("\n") ? comm.slice(0, -1) : comm;
+        } catch (commError) {
+          // A failed name lookup leaves the original cwd error as the diagnostic.
+          void commError;
+        }
+      }
       deps.onUnreadable?.(detail);
       return finish({ state: "unknown", scanned, reason: "cwd_unreadable" });
     };
@@ -336,6 +351,7 @@ export function describeProcessCwdProbe(census: ProcessCwdCensus, detail?: Unrea
     const walk = detail.walk ? ` walk=${detail.walk}` : "";
     const ancestor = detail.ancestorPid !== undefined
       ? ` ancestor_pid=${detail.ancestorPid} ancestor_errno=${detail.ancestorErrno}` : "";
+    if (detail.comm !== undefined) counts.push(`comm=${detail.comm}`);
     return [`cwd_unreadable pid=${detail.pid} errno=${detail.errno} uid=${detail.uid}${walk}${ancestor}`, ...counts].join(" ");
   }
   if (census.state === "occupied" && census.via !== undefined) {
