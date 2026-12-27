@@ -12,12 +12,51 @@ import * as precheck from "#scripts/census-precheck.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 
-type Step = { name?: string; if?: unknown; run?: string };
+type Step = { id?: string; name?: string; if?: unknown; run?: string };
 type Run = { workflow: string; job: string; step: string; script: string };
 type Reader = (path: string) => string | null;
+type Gate = { ref: string; value: string; equal: boolean };
 const SUITE = "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts";
 const BUILTINS = new Set(builtinModules);
 const INSTALL = ["npm", "ci"].join(" ");
+
+function condition(value: unknown): Gate | null {
+  const text = String(value ?? "").trim().replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, "$1").trim();
+  const match = /^(steps\.[\w-]+\.outputs\.[\w-]+)\s*(==|!=)\s*(['"])([^'"]+)\3$/.exec(text);
+  return match ? { ref: match[1], value: match[4], equal: match[2] === "==" } : null;
+}
+
+// Recognize simple shell equality guards and the early-exit fast lane used by CI. Unknown
+// guards contribute no guarantee; they never exempt a script from the import census.
+function shellLines(text: string): { text: string; gates: Gate[] }[] {
+  const bindings = new Map<string, string>();
+  const stack: { gate: Gate | null; exits: boolean }[] = [];
+  const required: Gate[] = [];
+  return text.split("\n").map((text) => {
+    const line = text.trim();
+    const assignment = /^(\w+)=/.exec(line);
+    if (assignment) {
+      bindings.delete(assignment[1]);
+      const binding = /^\w+="\$\{\{\s*(steps\.[\w-]+\.outputs\.[\w-]+)\s*\}\}"$/.exec(line);
+      if (binding && stack.length === 0) bindings.set(assignment[1], binding[1]);
+    }
+    if (/^if\b/.test(line)) {
+      const match = /^if \[ "([^"]+)" (=|==|!=) "([^"]+)" \]; then$/.exec(line);
+      const ref = match && (bindings.get(match[1].replace(/^\$/, ""))
+        ?? /^\$\{\{\s*(steps\.[\w-]+\.outputs\.[\w-]+)\s*\}\}$/.exec(match[1])?.[1]);
+      stack.push({ gate: ref && match ? { ref, value: match[3], equal: match[2] !== "!=" } : null, exits: false });
+    } else if (/^(?:else|elif)\b/.test(line)) {
+      // Keep both branches in the census unless their own conditions prove installation.
+      if (stack.length) stack[stack.length - 1] = { gate: null, exits: false };
+    } else if (line === "exit 0" && stack.length === 1) {
+      stack[0].exits = true;
+    } else if (line === "fi") {
+      const closed = stack.pop();
+      if (closed?.exits && closed.gate) required.push({ ...closed.gate, equal: !closed.gate.equal });
+    }
+    return { text, gates: [...required, ...stack.flatMap(({ gate }) => gate ? [gate] : [])] };
+  });
+}
 
 function preInstallRuns(workflow: string, text: string): Run[] {
   const jobs = (parseYaml(text) as { jobs?: Record<string, { steps?: Step[] }> } | null)?.jobs ?? {};
@@ -27,14 +66,41 @@ function preInstallRuns(workflow: string, text: string): Run[] {
     // Match the command, not a comment or an echo describing a skipped install.
     const install = steps.findIndex((s) => /^\s*npm\s+ci\b/m.test(s.run ?? ""));
     const installText = steps[install]?.run ?? "";
+    const beforeInstall = installText.slice(0, installText.search(/^\s*npm\s+ci\b/m));
     const canSkip = install >= 0 && (steps[install].if !== undefined
-      || /\bexit\s+0\b/.test(installText.slice(0, installText.search(/^\s*npm\s+ci\b/m))));
-    steps.forEach((step, i) => {
-      if (install >= 0 && i >= install && !canSkip) return;
-      for (const match of (step.run ?? "").matchAll(/(?<![\w.-])node\s+((?:--[\w-]+\s+)*)scripts\/([\w./-]+\.mjs)\b/g)) {
-        if (/--(?:import|loader|experimental-loader)\b/.test(match[1])) continue;
-        runs.push({ workflow, job, step: step.name ?? `step ${i + 1}`, script: `scripts/${match[2]}` });
+      || /\bexit\s+0\b/.test(beforeInstall));
+    const installLines = shellLines(installText);
+    const installLine = installLines.findIndex((line) => /^\s*npm\s+ci\b/.test(line.text));
+    const installIf = condition(steps[install]?.if);
+    const shellGates = installLines[installLine]?.gates ?? [];
+    const installGates = [...(installIf ? [installIf] : []), ...shellGates];
+    const modeled = (steps[install]?.if === undefined || installIf !== null)
+      && (beforeInstall.match(/\bexit\s+0\b/g) ?? []).length === shellGates.length;
+    const impliesInstall = (gates: Gate[], index: number, seen = new Set<number>()): boolean => {
+      const implied = [...gates];
+      for (const gate of implied) {
+        // A nonempty output requires its earlier producer to have run. Follow that producer's
+        // if: as well, so trigger.matched implies the classify guard without naming either job.
+        if (!gate.equal || !gate.value) continue;
+        const producer = steps.findIndex((step) => step.id === gate.ref.split(".")[1]);
+        if (producer < 0 || producer >= index || seen.has(producer)) continue;
+        seen.add(producer);
+        const producerIf = condition(steps[producer].if);
+        if (producerIf) implied.push(producerIf);
       }
+      return modeled && installGates.length > 0 && installGates.every((needed) => implied.some((gate) =>
+        gate.ref === needed.ref && gate.value === needed.value && gate.equal === needed.equal));
+    };
+    steps.forEach((step, i) => {
+      const stepIf = condition(step.if);
+      shellLines(step.run ?? "").forEach((line, n) => {
+        const afterInstall = install >= 0 && (i > install || (i === install && n > installLine));
+        if (afterInstall && (!canSkip || impliesInstall([...(stepIf ? [stepIf] : []), ...line.gates], i))) return;
+        for (const match of line.text.matchAll(/(?<![\w.-])node\s+((?:--[\w-]+\s+)*)scripts\/([\w./-]+\.mjs)\b/g)) {
+          if (/--(?:import|loader|experimental-loader)\b/.test(match[1])) continue;
+          runs.push({ workflow, job, step: step.name ?? `step ${i + 1}`, script: `scripts/${match[2]}` });
+        }
+      });
     });
   }
   return runs;
@@ -85,8 +151,8 @@ test("W1-T11255 criterion 1: a pre-install CI script loads only built-ins and re
   const workflows = realWorkflows();
   const runs = Object.entries(workflows).flatMap(([name, text]) => preInstallRuns(name, text));
   assert.ok(runs.length > 0, "the census must read workflow commands");
-  assert.ok(runs.some((r) => r.job === "mutation-ratchet" && r.script === "scripts/mutation-ratchet.mjs"),
-    "the shell fast lane must include the script that regressed in #16275");
+  assert.ok(runs.some((r) => r.job === "mutation-ratchet" && r.script === "scripts/diff-class.mjs"),
+    "the census must include the classifier before the shell fast lane");
   assert.deepEqual(precheck.PRECHECK_PARITY[SUITE], { modeled: precheck.evaluateAdmittedCensusSuites });
   for (const changed of [SUITE, ".github/workflows/ci.yml", "scripts/lib/leaf.mjs", "src/lib/leaf.ts"]) {
     const asked: string[] = [];
@@ -114,6 +180,67 @@ test("pre-install selection covers absent, unconditional, conditional and shell-
   assert.deepEqual(preInstallRuns("w.yml", stringify({ jobs: { reusable: { uses: "./reusable.yml" } } })), []);
 });
 
+test("matching step and shell guards require installation; missing and different guards stay in the census", () => {
+  const gate = "steps.diff.outputs.changed == 'true'";
+  const scripts = (...steps: Step[]) => preInstallRuns("w.yml", workflow(...steps)).map((run) => run.script);
+  const install = { run: INSTALL, if: `\${{ ${gate} }}` };
+  assert.deepEqual(scripts({ ...command("before"), if: gate }, install,
+    { ...command("installed"), if: gate }, command("unguarded"),
+    { ...command("different"), if: "steps.other.outputs.changed == 'true'" },
+    { ...command("opposite"), if: "steps.diff.outputs.changed != 'true'" },
+    { ...command("unknown"), if: "always()" }),
+  ["scripts/before.mjs", "scripts/unguarded.mjs", "scripts/different.mjs", "scripts/opposite.mjs", "scripts/unknown.mjs"]);
+  assert.deepEqual(scripts(install, { run: [
+    'if [ "${{ steps.diff.outputs.changed }}" = "true" ]; then',
+    "  node scripts/installed.mjs", "else", "  node scripts/unguarded.mjs", "fi",
+    'if [ "${{ steps.other.outputs.changed }}" = "true" ]; then',
+    "  node scripts/different.mjs", "fi",
+  ].join("\n") }), ["scripts/unguarded.mjs", "scripts/different.mjs"]);
+  assert.deepEqual(scripts({ run: INSTALL, if: "always() && " + gate }, { ...command("unknown-install"), if: gate }),
+    ["scripts/unknown-install.mjs"], "a partially understood install condition grants no exemption");
+  assert.deepEqual(scripts({ run: `node scripts/before.mjs\n${INSTALL}\nnode scripts/after.mjs` }),
+    ["scripts/before.mjs"], "commands before installation in the install step are also checked");
+});
+
+test("a nonempty output follows its producer's install guard, while unguarded producers and empty outputs do not", () => {
+  const install = { run: [
+    'CLASS="${{ steps.classify.outputs.class }}"',
+    'if [ "$CLASS" != "SOURCE" ]; then', "  exit 0", "fi", INSTALL,
+  ].join("\n") };
+  const trigger = { id: "trigger", if: "steps.classify.outputs.class == 'SOURCE'", run: "echo matched=true >> $GITHUB_OUTPUT" };
+  const consumer = { ...command("package"), if: "steps.trigger.outputs.matched == 'true'" };
+  const check = (producer: Step, step: Step) => violations({ "w.yml": workflow(install, producer, step) },
+    memory({ "scripts/package.mjs": importFrom("installed-package") }));
+  assert.deepEqual(check(trigger, consumer), []);
+  for (const [producer, step] of [
+    [{ ...trigger, if: undefined }, consumer],
+    [{ ...trigger, if: "steps.other.outputs.class == 'SOURCE'" }, consumer],
+    [trigger, { ...consumer, if: undefined }],
+    [trigger, { ...consumer, if: "steps.trigger.outputs.matched == ''" }],
+    [trigger, { ...consumer, if: "steps.trigger.outputs.matched != 'false'" }],
+  ] as [Step, Step][]) {
+    assert.deepEqual(check(producer, step), [
+      'w.yml job gate step "package" script scripts/package.mjs: scripts/package.mjs -> installed-package',
+    ]);
+  }
+});
+
+test("real workflow guards are load-bearing for the post-install package scripts", () => {
+  const path = ".github/workflows/ci.yml";
+  const doc = parseYaml(readSource(path)!) as { jobs: Record<string, { steps: Step[] }> };
+  for (const job of ["mutation-ratchet", "mutation-ratchet-shard"]) {
+    const trigger = doc.jobs[job].steps.find((step) => step.id === "trigger")!;
+    assert.ok(trigger.if);
+    trigger.if = undefined;
+  }
+  const guard = doc.jobs["workflow-guard-mutation"].steps.find((step) => step.run?.includes("node scripts/workflow-guard-mutation-ratchet.mjs"))!;
+  guard.run = guard.run!.replace('if [ "${{ steps.diff.outputs.changed }}" = "true" ]; then', 'if [ "unguarded" = "unguarded" ]; then');
+  const found = violations({ [path]: stringify(doc) }, readSource);
+  assert.equal(found.length, 10, "removing the runtime gates must restore all ten package violations");
+  assert.ok(found.some((line) => line.includes("workflow-guard-mutation-ratchet.mjs -> @swc/core")));
+  assert.ok(found.some((line) => line.includes("mutation-split.mjs -> @stryker-mutator/instrumenter")));
+});
+
 test("static relative imports, side effects, re-exports and cycles report a complete package chain", () => {
   const read = memory({
     "scripts/a.mjs": `${importFrom("./lib/b.mjs")}\nimport 'fs'; import 'node:test'; import 'path/posix';`,
@@ -134,21 +261,41 @@ test("static relative imports, side effects, re-exports and cycles report a comp
 });
 
 test("W1-T11255 criterion 2: a lazy package load passes and the #16275 fixture fails", () => {
-  assert.deepEqual(violations({ "w.yml": workflow(command("lazy")) }, memory({ "scripts/lazy.mjs": [
+  const script = "scripts/mutation-ratchet.mjs";
+  const workflows = { "ci.yml": workflow(command("mutation-ratchet")) };
+  const throughPrecheck = (read: Reader) => {
+    let asked = false;
+    const result = precheck.evaluateAdmittedCensusSuites({
+      changed: [script], loadMembers: () => [], readBase: () => null,
+      readHead: (path: string) => path === SUITE ? "" : read(path),
+      runSuites: (files: string[]) => {
+        if (!files.includes(SUITE)) return [];
+        asked = true;
+        return violations(workflows, read).length > 0 ? [SUITE] : [];
+      },
+    });
+    assert.equal(result.unmeasured, null);
+    assert.equal(asked, true, "an import edit must run this census before the push");
+    return result.violations;
+  };
+  const lazy = memory({ [script]: [
     "import { createRequire } from 'node:module';",
     "export function f() { return createRequire(import.meta.url)('@swc/core'); }",
     "export async function g() { return await import('@swc/core'); }",
-  ].join("\n") })), []);
-  const original = readSource("scripts/mutation-ratchet.mjs");
+  ].join("\n") });
+  assert.deepEqual(throughPrecheck(lazy), []);
+  const original = readSource(script);
   assert.ok(original !== null);
   // #16275 (ed34493940) had this static import. Imports hoist, so append it to a fixture
   // copy without moving the current script's shebang or depending on CI's shallow Git history.
   const at16275 = `${original}\nimport { parseSync } from '@swc/core';\n`;
-  const read: Reader = (path) => path === "scripts/mutation-ratchet.mjs" ? at16275 : readSource(path);
-  const workflows = { "ci.yml": workflow(command("mutation-ratchet")) };
+  const read: Reader = (path) => path === script ? at16275 : readSource(path);
   const found = violations(workflows, read);
   assert.deepEqual(found, [
     'ci.yml job gate step "mutation-ratchet" script scripts/mutation-ratchet.mjs: scripts/mutation-ratchet.mjs -> @swc/core',
   ]);
-  assert.deepEqual(violations(workflows, readSource), [], "the current lazy implementation passes the same census");
+  const refused = throughPrecheck(read);
+  assert.equal(refused.length, 1);
+  assert.ok(refused[0].startsWith(`census-suite: ${SUITE} fails`), "the regression must reach the precheck refusal");
+  assert.deepEqual(throughPrecheck(readSource), [], "the current lazy implementation passes the same census");
 });
