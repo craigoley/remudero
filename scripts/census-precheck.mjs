@@ -66,6 +66,7 @@ import {
   listMeasuredFiles,
 } from "./comment-load-ratchet.mjs";
 import { DEPS_INTERFACE_BASELINE, DEPS_INTERFACE_CEILING_KEYS, depsInterfaceCounts } from "./deps-interface-census.mjs";
+import { BOUND_KIND_BASELINE, boundDeclarations } from "./bound-kind.mjs";
 import { HOUSE_LITERALS, houseLiteralCounts, listHouseLayoutSrcFiles, qualifiedRunTaskLayoutSplit } from "./house-layout-census.mjs";
 import {
   FIXTURE_COPY_CENSUS_FILENAME,
@@ -314,8 +315,35 @@ export function evaluateCensusPrecheck(input) {
     ...depsInterfaceViolations(input),
     ...scriptRatchetViolations(input),
     ...testRepoRootViolations(input),
+    ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
+}
+
+/** W1-T19397: a changed source file's bound-shaped constants, and the baseline rows that name it, as the bound-kind census
+ *  reads them (test/bound-kind-declared.test.ts). A finding the merge base already had is main's. */
+function boundKindViolations({ changed, readHead, readBase }) {
+  const listed = (read) => {
+    const rows = parseOr(read(BOUND_KIND_BASELINE), JSON.parse, null)?.grandfathered;
+    return Array.isArray(rows) ? rows.map(String) : null;
+  };
+  const head = listed(readHead);
+  if (head === null) return [];
+  const base = listed(readBase) ?? [];
+  const files = new Set(changed.filter((p) => p.startsWith("src/") && p.endsWith(".ts")));
+  if (changed.includes(BOUND_KIND_BASELINE)) for (const row of [...head, ...base]) files.add(row.split(":")[0]);
+  const findings = (read, rows) => [...files].flatMap((path) => {
+    const declared = new Map(boundDeclarations(path, read(path) ?? "").map((d) => [`${path}:${d.name}`, d.declaresKind]));
+    return [
+      ...[...declared].filter(([key, kind]) => !kind && !rows.includes(key)).map(([key]) =>
+        `bound-kind: ${key} does not say which kind of bound it is — write BACKSTOP or PRIMARY CONTROL in the comment directly above it, ` +
+        "or, if it bounds nothing, drop its export or rename it"),
+      ...rows.filter((key) => key.startsWith(`${path}:`) && declared.get(key) !== false).map((key) =>
+        `bound-kind: ${BOUND_KIND_BASELINE} lists ${key}, which ${declared.has(key) ? "now says its kind" : "is gone"} — remove that row`),
+    ];
+  });
+  const inherited = new Set(findings(readBase, base));
+  return findings(readHead, head).filter((finding) => !inherited.has(finding));
 }
 
 const CI_YAML_PATH = ".github/workflows/ci.yml";
