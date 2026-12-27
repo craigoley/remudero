@@ -1972,7 +1972,7 @@ export function buildSweepLightHook(
           measuredReadyPrs = readyPrs.filter((pr) => facts.behindMainByPr.has(pr.prNumber));
           if (reviewOnly) {
             // The refresh admission's waiters are refreshed by the ordinary pass's admission, which this pass skips.
-            const { selected, waiting } = selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
+            const { selected, waiting } = await selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
             refreshHeld = new Set([...selected.map((c) => c.prNumber),
               ...readyPrs.filter((pr) => waiting.has(`${pr.prNumber}@${pr.headSha}`)).map((pr) => pr.prNumber)]);
           } else {
