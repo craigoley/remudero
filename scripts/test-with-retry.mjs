@@ -61,7 +61,7 @@ import { closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedR
 import { signalGroup } from "./run-with-deadline.mjs";
 import {
   boundedNodeTestArgs, COVERAGE_HANG_MANIFEST_ENV, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS,
-  reportTierDeadline, tierDeadlineMs, withCoverageHangBound,
+  coverageShardDeadlineMs, reportTierDeadline, withCoverageHangBound,
 } from "./test-tier-manifest.mjs";
 
 /**
@@ -929,8 +929,8 @@ export async function main(argv) {
   }
   // CI runs the manifest-bound shard at the workspace root. A nested fixture can set its own
   // manifest, and the nightly run has a different job ceiling.
-  const deadlineMs = hangManifest && process.env.GITHUB_WORKSPACE === process.cwd() && isNodeTestRun(cmd, args)
-    ? tierDeadlineMs("coverage", process.env, console.error)
+  const deadlineMs = hangManifest && isNodeTestRun(cmd, args)
+    ? coverageShardDeadlineMs(process.env, process.cwd(), console.error)
     : undefined;
   if (deadlineMs === undefined) return runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir);
   const deadline = {

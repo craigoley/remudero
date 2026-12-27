@@ -247,6 +247,12 @@ export function tierDeadlineMs(tier, env, log) {
   }
 }
 
+/** Only the manifest-bound run at the Actions workspace root owns the coverage job ceiling. */
+export function coverageShardDeadlineMs(env, cwd, log) {
+  if (!env.RMD_COVERAGE_HANG_MANIFEST || env.GITHUB_WORKSPACE !== cwd) return undefined;
+  return tierDeadlineMs("coverage", env, log);
+}
+
 export function reportTierDeadline(tier, files, deadlineMs, log) {
   log(deadlineMs > 0
     ? `test-tier-manifest: ${tier} shard ended at its ${deadlineMs} ms deadline`
