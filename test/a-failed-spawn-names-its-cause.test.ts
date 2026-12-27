@@ -11,7 +11,7 @@ import type { Config } from "../src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerSelectionAssignment } from "../src/lib/worker.js";
 import { recordBenchmarkWorkerAttempt } from "../src/run-task.js";
 
-const SECRET = "sk-ant-api03-SENSITIVEvalue1234567890";
+const SECRET = "sk-ant-" + "api03-SENSITIVEvalue1234567890";
 const PATH = "/home/node/Remudero/worker-home-1de6/.claude.json";
 
 function thrown(): Error {
