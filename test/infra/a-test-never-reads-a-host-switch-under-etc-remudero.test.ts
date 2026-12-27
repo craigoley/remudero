@@ -1,7 +1,7 @@
 /**
  * W1-T14646 — A TEST THAT RUNS A DEPLOY SCRIPT WITH ITS OWN ENV NEVER READS A HOST SWITCH UNDER /etc/remudero.
  *
- * deploy/*.sh reads four host files through `${RMD_<NAME>:-/etc/remudero/<file>}` seams. W1-T5631 pointed
+ * deploy/*.sh reads host files through `${RMD_<NAME>:-/etc/remudero/<file>}` seams. W1-T5631 pointed
  * one of them, RMD_SCRATCH_SWITCH, at a dead path in test/setup/no-live-remote.ts, but that only reaches a
  * child that spreads process.env. A fixture that builds its child's env by hand drops the pin and
  * NODE_TEST_CONTEXT with it, so the script read the host's real switch: on a host holding
@@ -23,10 +23,11 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -151,10 +152,20 @@ function readTree(root: string, dir: string, keep: (name: string) => boolean): {
   return out;
 }
 
+function deployScripts(root: string) {
+  const deploy = join(root, "deploy");
+  return readdirSync(deploy, { withFileTypes: true })
+    .filter((entry) => !entry.isDirectory() && entry.name.endsWith(".sh"))
+    .map(({ name }) => ({ path: `deploy/${name}`, text: readFileSync(join(deploy, name), "utf8") }));
+}
+
+function expectedSeamsFromDeploy(root: string): string[] {
+  return [...new Set(hostSwitchDefaults(deployScripts(root)).map((d) => d.seam))].sort();
+}
+
 /** The whole census over a tree: its deploy/*.sh and every .ts file under its test/. */
 export function hostSwitchCensus(root: string, known: readonly string[] = HOST_SWITCH_SEAMS) {
-  const scripts = readdirSync(join(root, "deploy")).filter((n) => n.endsWith(".sh"))
-    .map((n) => ({ path: `deploy/${n}`, text: readFileSync(join(root, "deploy", n), "utf8") }));
+  const scripts = deployScripts(root);
   const defaults = hostSwitchDefaults(scripts);
   const reads = seamsReadByScript(scripts);
   const tests = hostSwitchOffenders(readTree(root, "test", (n) => n.endsWith(".ts")), reads);
@@ -168,11 +179,7 @@ function tmpRoot(t: { after: (fn: () => void) => void }, name: string): string {
 }
 
 test("W1-T14646 criterion 1: the shared setup exports every host switch seam with a dead path and installs each one", (t) => {
-  const scanned = hostSwitchDefaults(readdirSync(join(REPO_ROOT, "deploy")).filter((n) => n.endsWith(".sh"))
-    .map((n) => ({ path: `deploy/${n}`, text: readFileSync(join(REPO_ROOT, "deploy", n), "utf8") })));
-  assert.deepEqual([...HOST_SWITCH_SEAMS].sort(), [...new Set(scanned.map((d) => d.seam))].sort(), "one entry per deploy/*.sh default");
-  assert.deepEqual([...HOST_SWITCH_SEAMS].sort(),
-    ["RMD_CLOUDFLARED_TOKEN_FILE", "RMD_SCRATCH_CHECKOUTS_SWITCH", "RMD_SCRATCH_SWITCH", "RMD_SERVE_BLUE_GREEN_SWITCH"]);
+  assert.deepEqual([...HOST_SWITCH_SEAMS].sort(), expectedSeamsFromDeploy(REPO_ROOT));
 
   const dead = deadHostSwitchEnv();
   assert.deepEqual(Object.keys(dead).sort(), [...HOST_SWITCH_SEAMS].sort());
@@ -205,12 +212,49 @@ test("W1-T14646 criterion 1: the shared setup exports every host switch seam wit
   }
 });
 
+function setupWithNewDeployDefault(t: { after: (fn: () => void) => void }) {
+  const root = tmpRoot(t, "host-switch-derived");
+  mkdirSync(join(root, "deploy"));
+  mkdirSync(join(root, "test", "setup"), { recursive: true });
+  const script = join(root, "deploy", "new-switch.sh");
+  writeFileSync(script, 'test -e "${RMD_NEW_SWITCH:-/etc/remudero/new.on}"\n');
+
+  // Load the actual preload beside the fixture deploy directory, keeping the shared checkout read-only.
+  const setup = "test/setup/no-live-remote.ts";
+  copyFileSync(join(REPO_ROOT, setup), join(root, setup));
+  copyFileSync(join(REPO_ROOT, "package.json"), join(root, "package.json"));
+  symlinkSync(join(REPO_ROOT, "src"), join(root, "src"), "dir");
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { HOST_SWITCH_SEAMS, deadHostSwitchEnv } from ${JSON.stringify(pathToFileURL(join(root, setup)).href)};
+    console.log(JSON.stringify({ seams: HOST_SWITCH_SEAMS, dead: deadHostSwitchEnv(), installed: process.env.RMD_NEW_SWITCH }));
+  `], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    env: { ...process.env, NODE_TEST_CONTEXT: "child-v8", NODE_V8_COVERAGE: "" },
+  });
+  assert.equal(child.status, 0, child.stderr);
+  const result = JSON.parse(child.stdout) as { seams: string[]; dead: Record<string, string>; installed: string };
+  return { root, script, ...result };
+}
+
+test("W1-T17865 criterion 1: the derived seam list and dead-path environment cover every deploy/*.sh host default", (t) => {
+  const fixture = setupWithNewDeployDefault(t);
+  const expected = expectedSeamsFromDeploy(fixture.root);
+  assert.deepEqual(expected, ["RMD_NEW_SWITCH"]);
+  assert.deepEqual(fixture.seams, expected);
+  assert.deepEqual(Object.keys(fixture.dead), expected);
+  const dead = fixture.dead.RMD_NEW_SWITCH!;
+  assert.match(dead, /^\/nonexistent\//);
+  assert.equal(existsSync(dead), false);
+  assert.equal(fixture.installed, dead);
+});
+
 // The fixture texts below are assembled, so this file's own source never holds the shape it refuses.
 const PASS_PATH = ["PATH", "process.env.PATH"].join(": ");
-const fixtureTest = (envBody: string): string => [
+const fixtureTest = (envBody: string, script = "serve-container.sh"): string => [
   `import { spawnSync } from "node:child_process";`,
-  `const SERVE = "deploy/serve-container.sh";`,
-  `spawnSync("bash", [SERVE, "--dry-run"], { env: { ${envBody} } });`,
+  `const SCRIPT = "deploy/${script}";`,
+  `spawnSync("bash", [SCRIPT, "--dry-run"], { env: { ${envBody} } });`,
   "",
 ].join("\n");
 
@@ -265,6 +309,31 @@ test("W1-T14646 criterion 2: the census names a deploy seam missing from HOST_SW
     writeFileSync(file, fixtureTest(body));
     assert.deepEqual(hostSwitchCensus(root).offenders, [], body);
   }
+});
+
+test("W1-T17865 criterion 3: a hand-built env leaving a newly derived seam at its host default is refused, and passes once pinned", (t) => {
+  const fixture = setupWithNewDeployDefault(t);
+  const file = join(fixture.root, "test", "launch.test.ts");
+  writeFileSync(file, fixtureTest(PASS_PATH, basename(fixture.script)));
+  const refused = hostSwitchCensus(fixture.root, fixture.seams);
+  assert.deepEqual(refused.missing, []);
+  assert.equal(refused.offenders.length, 1);
+  assert.match(refused.offenders[0]!, /leaves RMD_NEW_SWITCH at the host default/);
+
+  const pins = Object.entries(fixture.dead).map(([seam, path]) => `${seam}: ${JSON.stringify(path)}`);
+  writeFileSync(file, fixtureTest([PASS_PATH, ...pins].join(", "), basename(fixture.script)));
+  assert.deepEqual(hostSwitchCensus(fixture.root, fixture.seams).offenders, []);
+});
+
+test("W1-T17865 criterion 4: an explicit fixture seam value overrides the derived dead path", (t) => {
+  const { root, script, dead } = setupWithNewDeployDefault(t);
+  assert.match(dead.RMD_NEW_SWITCH!, /^\/nonexistent\//);
+  const own = join(root, "fixture.on");
+  writeFileSync(own, "");
+  const enabled = (env: NodeJS.ProcessEnv) =>
+    spawnSync("bash", [script], { env: { ...env, NODE_V8_COVERAGE: "" } }).status;
+  assert.equal(enabled(dead), 1);
+  assert.equal(enabled({ ...dead, RMD_NEW_SWITCH: own }), 0);
 });
 
 /** A primary install with the REAL serve-container.sh and scratch-mounts.sh, a mounted fixture scratch root,

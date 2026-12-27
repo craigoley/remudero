@@ -28,7 +28,7 @@
  *
  * Imported FIRST by test/setup/tmp-hygiene.ts, which every runner invocation already `--import`s.
  */
-import { lstatSync, mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isMainThread } from "node:worker_threads";
@@ -42,15 +42,23 @@ export const DEAD_PUSH_ROOT = "file:///nonexistent/W1-T4805-live-github-push-blo
 /** W1-T5631: the scratch switch every test process reads. It does not exist; its NAME is the message. */
 export const DEAD_SCRATCH_SWITCH = "/nonexistent/W1-T5631-scratch-switch-blocked-by-the-test-suite";
 
-/** W1-T14646: each `${RMD_<NAME>:-/etc/remudero/<file>}` default in deploy/*.sh, mapped to a path that
- *  does not exist and whose NAME says why. test/infra/a-test-never-reads-a-host-switch-under-etc-remudero.test.ts
- *  fails when a script grows a seam this map lacks. */
-const DEAD_HOST_SWITCHES: Readonly<Record<string, string>> = {
-  RMD_SCRATCH_SWITCH: DEAD_SCRATCH_SWITCH,
-  RMD_SCRATCH_CHECKOUTS_SWITCH: "/nonexistent/W1-T14646-scratch-checkouts-switch-blocked-by-the-test-suite",
-  RMD_SERVE_BLUE_GREEN_SWITCH: "/nonexistent/W1-T14646-serve-blue-green-switch-blocked-by-the-test-suite",
-  RMD_CLOUDFLARED_TOKEN_FILE: "/nonexistent/W1-T14646-cloudflared-token-blocked-by-the-test-suite",
-};
+/** Pin the host defaults declared by deploy/*.sh in this checkout. */
+function deriveDeadHostSwitches(): Record<string, string> {
+  const deploy = join(import.meta.dirname, "..", "..", "deploy");
+  const dead: Record<string, string> = {};
+  for (const entry of readdirSync(deploy, { withFileTypes: true })) {
+    if (entry.isDirectory() || !entry.name.endsWith(".sh")) continue;
+    const script = readFileSync(join(deploy, entry.name), "utf8");
+    for (const match of script.matchAll(/\$\{(RMD_[A-Z0-9_]+):-\/etc\/remudero\/[^}]*\}/g)) {
+      const seam = match[1]!;
+      dead[seam] = seam === "RMD_SCRATCH_SWITCH" ? DEAD_SCRATCH_SWITCH
+        : `/nonexistent/W1-T14646-${seam.slice(4).toLowerCase().replaceAll("_", "-")}-blocked-by-the-test-suite`;
+    }
+  }
+  return dead;
+}
+
+const DEAD_HOST_SWITCHES: Readonly<Record<string, string>> = deriveDeadHostSwitches();
 
 /** W1-T14646: the env names of every host switch seam under /etc/remudero in deploy/*.sh. */
 export const HOST_SWITCH_SEAMS: readonly string[] = Object.keys(DEAD_HOST_SWITCHES);
