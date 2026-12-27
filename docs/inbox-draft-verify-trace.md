@@ -9,10 +9,9 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
 ## Draft producer and extraction
 
 1. `inboxDraftPrompt` is the prompt-side writer of the inbox draft's verification policy:
-   `src/lib/inbox.ts:2034` instructs the Architect to emit `verify: auto`, except for a task
-   declaring a `.github/workflows/` path (`src/lib/inbox.ts:2036`). Its worked example writes
-   `verify: auto` at `src/lib/inbox.ts:1978`. Correction: `src/lib/inbox.ts:2098` is a type
-   field (`reason?: string`), not the prompt's workflow-path exception, which is at `:2034-2036`. The material producer of the fragment is the
+   `src/lib/inbox.ts:1963` instructs the Architect to emit `verify: auto`, except for a task
+   whose `files:` names a `.github/workflows/` path (`src/lib/inbox.ts:1964-1965`). Its worked example writes
+   `verify: auto` at `src/lib/inbox.ts:1978`. The material producer of the fragment is the
    drafting model's answer: `runDraftRung` builds this prompt at `src/lib/inbox.ts:3127` and
    parses the worker transcript at `src/lib/inbox.ts:3106`. The prompt directs the value;
    it does not itself insert the key into an arbitrary returned fragment.
@@ -62,10 +61,8 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    `draft-human-ask-repeated` (`src/lib/inbox.ts:2850`). Its exception is the workflow-path
    predicate `workflowPaths`, defined at `src/lib/task-linter.ts:1642` (a file's trimmed path,
    with a leading `./` removed, starts with `.github/workflows/`). `src/lib/inbox.ts:19`
-   imports it (the task-linter import block spans `src/lib/inbox.ts:18-19`; line 18 carries
-   the other task-linter names), and the check tests `workflowPaths(task).length === 0`.
-   Correction: `src/lib/inbox.ts:3029` is not this check. That line is the `inboxDraftPrompt`
-   call inside `runDraftRung`, not the draft-human-ask-repeated exception. Inbox keeps no local
+   imports it (`src/lib/inbox.ts:19`), and the check at `src/lib/inbox.ts:2850` tests
+   `workflowPaths(task).length === 0`. Inbox keeps no local
    copy of the predicate; the inbox-side pin is
    `test/inbox/inbox-reuses-the-workflowpaths-export-from-drain-without-an-import-cycle.test.ts`.
    This exception permits human verification; it does not itself rewrite the value.
