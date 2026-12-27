@@ -5002,8 +5002,8 @@ export function fileRatificationDraft(
         const external = deps.items.map(dep => String(dep)).filter(id => !localIds.has(id));
         if (external.length === 0) continue;
         const refs = record.get("plan_refs");
-        record.set("plan_refs", [...new Set([...(isSeq(refs) ? refs.items.map(ref => String(ref)) : []), ...external])]);
-        record.set("depends_on", deps.items.filter(dep => localIds.has(String(dep))));
+        record.setIn(["plan_refs"], [...new Set([...(isSeq(refs) ? refs.items.map(ref => String(ref)) : []), ...external])]);
+        record.setIn(["depends_on"], deps.items.filter(dep => localIds.has(String(dep))));
       }
     }
     fragmentYaml = doc.toString({ lineWidth: 0 });
