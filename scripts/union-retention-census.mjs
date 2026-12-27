@@ -140,6 +140,11 @@ export function assertRetentionSetsResolved(sets) {
 
 const UNION_CALL_RE =
   /resolveLedgerUnion(?:Async)?\(\s*[^,]+,\s*(new RegExp\([\s\S]{0,300}?\)|[A-Za-z_][A-Za-z0-9_]*|'[^']*'|"[^"]*")/g;
+/** Readers that take the union read as a `ledgerUnion` parameter, so a caller can answer from kept digests. It is
+ *  the same read under another name. `src/lib/measurement-cadence.ts` also has such reads, which this census has
+ *  never seen; watching it means deciding first whether two of its steps are retained or projected. */
+export const HANDED_UNION_READERS = new Set(["src/lib/autonomy.ts", "src/lib/rule-efficacy.ts", "src/lib/verdict-calibration.ts"]);
+const HANDED_UNION_CALL_RE = new RegExp(UNION_CALL_RE.source.replace("resolveLedgerUnion(?:Async)?", "(?<![A-Za-z0-9_$.])ledgerUnion"), "g");
 const TRIAGE_SLICE_CALL_RE = /createEscalationTriageHistoryReader\(\s*\{\s*slice:\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** Every `"step":"…"` occurrence in a pattern, INCLUDING an alternation group.
@@ -253,9 +258,9 @@ export function censusFindings(files, readFile, retention) {
   const sourceText = sources.map(([, source]) => source);
   for (const [file, source] of sources) {
     if (!source.includes("resolveLedgerUnion") && !source.includes("createEscalationTriageHistoryReader")) continue;
-    UNION_CALL_RE.lastIndex = 0;
     let call;
-    while ((call = UNION_CALL_RE.exec(source))) {
+    const unionCalls = [...source.matchAll(UNION_CALL_RE), ...(HANDED_UNION_READERS.has(file) ? source.matchAll(HANDED_UNION_CALL_RE) : [])];
+    for (call of unionCalls) {
       const arg = call[1];
       const patternText = resolvePatternText(source, arg);
       if (patternText === undefined) {

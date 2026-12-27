@@ -99,6 +99,21 @@ test("W1-T3360: it SEES the corpus — the real tree yields step-keyed union rea
   );
 });
 
+test("the census sees a union read handed in as a ledgerUnion parameter", () => {
+  const source = String.raw`export const SAMPLE_PATTERN = /"step":"(?:sample\.first|sample\.second)"/;
+export function mine(stateDir: string, ledgerUnion: UnionRead = resolveLedgerUnion) {
+  return ledgerUnion(stateDir, SAMPLE_PATTERN, undefined);
+}
+`;
+  const findings = censusFindings(["src/lib/autonomy.ts"], () => source, new Map());
+  assert.deepEqual(findings.map((finding) => finding.steps.map((step) => step.step)), [["sample.first", "sample.second"]]);
+  // The real readers W1-T19259 moved behind the parameter stay watched.
+  const real = censusFindings(trackedSourceFiles(REPO_ROOT).filter((f) => f !== "src/lib/ledger-union.ts"), readReal, RETENTION());
+  for (const file of ["src/lib/autonomy.ts", "src/lib/verdict-calibration.ts", "src/lib/rule-efficacy.ts"]) {
+    assert.ok(real.some((finding) => finding.file === file), `the census lost sight of ${file}`);
+  }
+});
+
 test("the census follows a named raw-pattern slice through the incremental union reader", () => {
   const source = String.raw`const SAMPLE_SLICE: EscalationTriageSlice = {
   rawPattern: /"step":"sample.uncreditable"|"step":"sample.escalated"/,
