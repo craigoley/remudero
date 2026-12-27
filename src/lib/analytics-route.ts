@@ -1766,6 +1766,8 @@ export interface AnalyticsDeriveOptions {
   judgeLabels?: JudgeLabelsInput;
   judgeLabelStore?: JudgeLabelStore;
   progress?: AnalyticsResumePoint;
+  /** Asked only when the given checkpoint is refused: the one on disk, when it is another. */
+  savedCheckpoint?: () => AnalyticsCheckpoint | undefined;
   /** On the scan's clock: past this, stop at the next rotation boundary and return the progress. */
   yieldAtMs?: number;
 }
@@ -2409,7 +2411,13 @@ export async function deriveAnalyticsSnapshotFromCheckpointedLedger(
   return await scanAnalyticsLedger(stateDir, clock, signal, priorCheckpoint, { ...options, yieldAtMs: undefined }) as AnalyticsSnapshotReadResult;
 }
 
-/** Fold the union from a persisted progress, else the checkpoint, else the first rotation. Past `yieldAtMs`
+/** Archive names sort by their cut time; no archive read yet sorts last. */
+function newestFirst(a: string | null, b: string | null): number {
+  const left = a ?? "", right = b ?? "";
+  return left === right ? 0 : left > right ? -1 : 1;
+}
+
+/** Fold the union from the persisted progress or checkpoint that has read furthest, else from the first rotation. Past `yieldAtMs`
  *  it stops on a rotation boundary and returns the partial fold, so a corpus too large for one refresh
  *  is folded across several instead of restarted by each. */
 export async function scanAnalyticsLedger(
@@ -2428,9 +2436,16 @@ export async function scanAnalyticsLedger(
   const checkpointPosition = await positionOf(priorCheckpoint);
   const progressRefused = typeof progressPosition === "string" ? progressPosition : undefined;
   const checkpointRefused = typeof checkpointPosition === "string" ? checkpointPosition : undefined;
+  const saved = checkpointRefused === undefined ? undefined : options.savedCheckpoint?.();
+  const savedPosition = saved === undefined ? undefined : await positionOf(saved);
   const candidates: Array<{ point: AnalyticsResumePoint; mode: "continue" | "resume"; position: LivePosition }> = [];
-  if (options.progress !== undefined && typeof progressPosition === "object") candidates.push({ point: options.progress, mode: "continue", position: progressPosition });
   if (priorCheckpoint !== undefined && typeof checkpointPosition === "object") candidates.push({ point: priorCheckpoint, mode: "resume", position: checkpointPosition });
+  if (saved !== undefined && typeof savedPosition === "object") candidates.push({ point: saved, mode: "resume", position: savedPosition });
+  if (options.progress !== undefined && typeof progressPosition === "object") candidates.push({ point: options.progress, mode: "continue", position: progressPosition });
+  // The one with the least left to read first. MEASURED 2026-12-27 on core: an unfinished read always went first, so two
+  // servers read some 560 archives again beside a checkpoint that lacked about fifteen. At one archive a checkpoint
+  // wins: it has read the live file too.
+  candidates.sort((a, b) => newestFirst(a.point.source.lastArchive, b.point.source.lastArchive));
   let hydrated: AnalyticsAccumulator | undefined;
   let resumePoint: AnalyticsResumePoint | undefined;
   let position: LivePosition = { liveStartOffset: 0 };
@@ -2451,7 +2466,7 @@ export async function scanAnalyticsLedger(
     }
   }
   const acc = hydrated ?? analyticsAccumulator();
-  const reason = mode === "resume" ? undefined : checkpointRefused ?? (corrupt ? "checkpoint-corrupt" : undefined);
+  const reason = mode === "resume" && resumePoint !== saved ? undefined : checkpointRefused ?? (corrupt ? "checkpoint-corrupt" : undefined);
   if (currentSource === undefined || (currentSource.archives.length === 0 && currentSource.live === null)) {
     acc.routingTelemetry.sourceUnavailableReason = "ledger-source-missing";
   }
@@ -2557,7 +2572,7 @@ export type AnalyticsSnapshotReader = (
   clock: Clock,
   signal: AbortSignal,
   priorCheckpoint?: AnalyticsCheckpoint,
-  scan?: Pick<AnalyticsDeriveOptions, "progress" | "yieldAtMs">,
+  scan?: Pick<AnalyticsDeriveOptions, "progress" | "yieldAtMs" | "savedCheckpoint">,
 ) => AnalyticsReaderResult | Promise<AnalyticsReaderResult>;
 
 type AnalyticsReaderResult = AnalyticsSnapshot | AnalyticsSnapshotReadResult | AnalyticsPartialReadResult;
@@ -2833,6 +2848,12 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
   let progress: AnalyticsResumePoint | undefined;
   let checkpointWrittenAt: number | undefined;
   let unwritten: AnalyticsCheckpoint | undefined;
+  /** The held checkpoint is the one on disk, so a refusal of it leaves nothing else to try there. */
+  let heldIsSaved = false;
+  const readSaved = (): AnalyticsCheckpoint | undefined => {
+    heldIsSaved = true;
+    return checkpoint = readAnalyticsCheckpoint(stateDir);
+  };
   // W1-T13483: a partial fold's resume point (about 80 MB of JSON on the Azure host) was written synchronously on serve's
   // request loop after every partial refresh, several times an hour, each a 10 to 27 s stall. It is now written at most
   // once per ANALYTICS_CHECKPOINT_WRITE_INTERVAL_MS (the first at once), and any unwritten one when serve stops; between
@@ -2858,14 +2879,21 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
     writeAnalyticsCheckpoint(stateDir, next);
     checkpointWrittenAt = nowMs;
     unwritten = undefined;
+    heldIsSaved = next === checkpoint;
   };
 
   return {
-    boot: () => bootSnapshot(checkpoint = readAnalyticsCheckpoint(stateDir)),
+    boot: () => bootSnapshot(readSaved()),
     async refresh(signal, yieldAtMs) {
-      const result = await readSnapshot(stateDir, clock, signal, (checkpoint ??= readAnalyticsCheckpoint(stateDir)), {
+      const result = await readSnapshot(stateDir, clock, signal, checkpoint ?? readSaved(), {
         progress: (progress ??= readAnalyticsProgress(stateDir)),
         yieldAtMs,
+        savedCheckpoint: () => {
+          if (heldIsSaved) return undefined;
+          // The held one is refused for good: writing it later would replace the usable one on disk.
+          unwritten = undefined;
+          return readSaved();
+        },
       });
       signal.throwIfAborted();
       if ("progress" in result) {
@@ -2886,7 +2914,10 @@ export function createAnalyticsRefreshEngine(stateDir: string, clock: Clock, rea
           && result.checkpoint.source.liveAnchor === undefined;
         const keepAnchored = unanchored && checkpoint?.source.liveAnchor !== undefined;
         if (keepAnchored) anchorKept = { keptAsOf: checkpoint!.snapshot?.asOf ?? null };
-        if (sourceReadable && !keepAnchored) checkpoint = result.checkpoint;
+        if (sourceReadable && !keepAnchored) {
+          checkpoint = result.checkpoint;
+          heldIsSaved = false;
+        }
         const hasRetainedEvidence = result.checkpoint.source.archives.length > 0 ||
           (result.checkpoint.source.live?.size ?? 0) > 0;
         if (hasRetainedEvidence && sourceReadable && !keepAnchored) persistCheckpoint(result.checkpoint, false);
