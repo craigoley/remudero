@@ -1804,7 +1804,7 @@ test("W1-T1069: MUTANT: dropping a passthrough line from host-update.sh's printe
   const src = readFileSync(HOST_UPDATE_SCRIPT, "utf8");
   const line = '    -e GH_APP_ID="\\${GH_APP_ID:-}" \\\\\n';
   assert.equal(src.split(line).length - 1, 1, "the mutation target must be unique");
-  const dir = mkdtempSync(join(tmpdir(), "host-update-mutant-appid-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-mutant-appid-"));
   const mutant = join(dir, "host-update.sh");
   writeFileSync(mutant, src.replace(line, ""), { mode: 0o755 });
   chmodSync(mutant, 0o755);
