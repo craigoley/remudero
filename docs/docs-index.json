@@ -278,6 +278,12 @@
       "grepHint": "W1-T12826 authoritative task record and recovered scope"
     },
     {
+      "path": "docs/audits/w1-t13212-ops-record-live-verification.md",
+      "title": "W1-T13212 ops record: live verification before restoration",
+      "summary": "record-verdict: FOUND",
+      "grepHint": "W1-T13212 ops record: live verification before restoration"
+    },
+    {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
       "title": "W1-T13212 task record and the merge base for run 1795056386606",
       "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
