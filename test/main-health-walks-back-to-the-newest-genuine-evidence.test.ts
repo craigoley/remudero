@@ -61,6 +61,10 @@ interface World {
   runs: Run[];
   jobs: Record<number, Check[]>;
   commits: ReadonlyArray<[string, number]>;
+  /** Each red shard's log; a shard left out could not be read. */
+  logs?: Record<string, string>;
+  /** Set when the read of the shard logs throws. */
+  logReadError?: string;
 }
 
 function harness(world: World) {
@@ -91,6 +95,12 @@ function harness(world: World) {
       rows.push({ step, ...extra });
     },
     readRequiredChecks: () => REQUIRED,
+    ...(world.logs ? { readCiFailures: (rollup: readonly { name?: string; conclusion?: string }[] | undefined) => {
+      if (world.logReadError !== undefined) throw new Error(world.logReadError);
+      return (rollup ?? []).flatMap(({ name = "" }) => world.logs![name] === undefined ? [] : [{ name, conclusion: "FAILURE", logTail: world.logs![name]!,
+        // The production reader never throws: a log it could not read comes back as an empty tail with its cause.
+        ...(world.logs![name] === "" ? { logUnavailable: { kind: "fetch-failed" as const, detail: "HTTP 502" } } : {}) }]);
+    } } : {}),
   });
   return {
     rows,
@@ -266,3 +276,65 @@ test("base red reads the deciding sha: a PR failing the check main fails at that
   }
 });
 
+const STALLED = ["The action 'Run actions/checkout@3d3c42e' has timed out after 3 minutes.",
+  "The action 'Retry the checkout once after a stalled fetch (W1-T13825)' has timed out after 5 minutes."].join("\n");
+/** Today's shape: one shard's checkout stalled twice, so the gate that waits for it is red and no test failed. */
+const STALLED_CI = [check("ci", "success"), check("test-slow", "success"), check("coverage-ratchet", "failure"), check("coverage-shard (7/24)", "failure")];
+const stalledWorld = (over: Partial<World> = {}): World => ({
+  head: HEAD, headChecks: STALLED_CI,
+  runs: [run(3, "CI", HEAD, "failure"), run(2, "CI", PARENT, "failure"), run(1, "CI", GRANDPARENT, "success")],
+  jobs: { 3: STALLED_CI, 2: STALLED_CI, 1: GREEN_CI },
+  commits: [[HEAD, 2], [PARENT, 4], [GRANDPARENT, 6], [ELDER, 8]],
+  logs: { "coverage-shard (7/24)": STALLED }, ...over,
+});
+const observeOnce = async (world: World) => { const h = harness(world); try { return await h.observe(); } finally { h.cleanup(); } };
+
+test("main stalled checkout criterion 1: a main run red only because a shard's checkout stalled is walked past and older evidence decides", async () => {
+  const observed = await observeOnce(stalledWorld());
+  assert.deepEqual([observed.state, observed.decided_by_sha, observed.failing_checks], ["green", GRANDPARENT, []]);
+  assert.equal(observed.stalled_checkout_runs, 2, "the head's run and its parent's are both counted");
+});
+
+test("main stalled checkout criterion 2: an older real red still stands behind a stalled run", async () => {
+  const observed = await observeOnce(stalledWorld({ jobs: { 3: STALLED_CI, 2: RED_CI, 1: GREEN_CI } }));
+  assert.deepEqual([observed.state, observed.decided_by_sha, observed.failing_checks], ["red", PARENT, ["test-slow"]]);
+});
+
+test("main stalled checkout criterion 3: a run with any other cause or an unread shard log is red as before", async () => {
+  const second = [...STALLED_CI, check("coverage-shard (9/24)", "failure")];
+  for (const [why, over] of [
+    ["another shard failed a test", { headChecks: second, logs: { "coverage-shard (7/24)": STALLED, "coverage-shard (9/24)": "not ok 1 - real" } }],
+    ["another shard's log could not be read", { headChecks: second, logs: { "coverage-shard (7/24)": STALLED } }],
+    ["another gate is red", { headChecks: [...STALLED_CI, check("lint-plan", "failure")] }],
+    ["another shard timed out", { headChecks: [...STALLED_CI, check("coverage-shard (9/24)", "timed_out")] }],
+    ["no shard is named", { headChecks: STALLED_CI.slice(0, 3) }],
+  ] as Array<[string, Partial<World>]>) {
+    const observed = await observeOnce(stalledWorld(over));
+    assert.deepEqual([observed.state, observed.decided_by_sha], ["red", HEAD], why);
+  }
+});
+
+test("main stalled checkout criterion 3: a stalled shard whose log could not be read is red only until the log is read", async () => {
+  const world = stalledWorld({ logs: { "coverage-shard (7/24)": "" } });
+  const h = harness(world);
+  try {
+    const unread = await h.observe();
+    assert.deepEqual([unread.state, unread.decided_by_sha], ["red", HEAD], "an unread log is never taken for a stall");
+    world.logs = { "coverage-shard (7/24)": STALLED };
+    const read = await h.observe();
+    assert.deepEqual([read.state, read.decided_by_sha], ["green", GRANDPARENT], "one failed read does not decide the later passes");
+  } finally {
+    h.cleanup();
+  }
+});
+test("main stalled checkout criterion 3: a shard log read that throws is logged and leaves the run red", async () => {
+  const h = harness(stalledWorld({ logReadError: "gh: HTTP 502" }));
+  try {
+    const observed = await h.observe();
+    assert.deepEqual([observed.state, observed.decided_by_sha], ["red", HEAD]);
+    const unread = h.rows.filter((row) => row.step === "main.health.ci_evidence_unreadable" && row.sha === HEAD);
+    assert.ok(unread.length > 0 && unread.every((row) => String(row.error).includes("gh: HTTP 502")), "the unread log is named");
+  } finally {
+    h.cleanup();
+  }
+});
