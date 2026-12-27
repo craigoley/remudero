@@ -253,7 +253,6 @@ import {
   createConsoleWriteGeneration,
   invalidateSnapshotsOnWrite,
   RouteResponseBuffer,
-  sendStaleJson,
   snapshotEtag,
   writeBufferedResponse,
   type ConsoleResponseStaleness,
@@ -2038,7 +2037,7 @@ export function buildOnboardingReadinessRoute(deps: OnboardingReadinessRouteInpu
       }
       return snapshot;
     } finally {
-      if (inflight.get(key) === request) inflight.delete(key);
+      inflight.delete(key); // a caller meanwhile waits for this request, so the entry is still ours
     }
   }
   return {

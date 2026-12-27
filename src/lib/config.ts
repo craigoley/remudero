@@ -475,9 +475,8 @@ export function findFixtureConfigPathViolations(
 
     const varTails = collectJoinVarTails(content);
     const joinCallRe = /\bjoin\(/g;
-    let m: RegExpExecArray | null;
     const seenFound = new Set<string>();
-    while ((m = joinCallRe.exec(content))) {
+    while (joinCallRe.test(content)) {
       const openParen = joinCallRe.lastIndex - 1;
       const { args } = matchingParenArgs(content, openParen);
       const tail = literalJoinTail(args, varTails);

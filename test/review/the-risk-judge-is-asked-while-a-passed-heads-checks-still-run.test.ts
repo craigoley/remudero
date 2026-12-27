@@ -6,15 +6,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate as flush } from "node:timers/promises";
-import type { SweepCommandHost } from "#src/cli/commands/sweep.js";
-import { parseTasksFromYaml, type Plan } from "#src/lib/plan.js";
+import { setImmediate as flush, setTimeout as sleep } from "node:timers/promises";
+import type { Plan } from "#src/lib/plan.js";
 import type { RiskJudgeVerdict } from "#src/lib/risk-judge.js";
-import type { TickReadFacts } from "#src/lib/tick-read-worker.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { runDaemonSweep } from "#test/helpers/daemon-sweeps.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { handedOffHeadRiskJudge, sweepCommandHost } from "#test/helpers/run-task-test.js";
+import { handedOffHeadRiskJudge } from "#test/helpers/run-task-test.js";
 import { handedOffHeadJudgmentPool, riskJudgeHandedOffHead, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
 type Row = Record<string, unknown>;
@@ -126,49 +125,20 @@ test("the judge is told that the checks still run and that the head merges only 
 });
 
 test("both of the daemon's sweeps ask the judge early", async (t) => {
-  const argvLength = process.argv.length;
-  process.argv.push("--repo-root", REPO_ROOT);
-  const { buildSweepHook, buildSweepLightHook } = await import("#src/cli/commands/sweep.js");
-  process.argv.length = argvLength;
-  const root = ownedFixtureDir(t, "early-judge").dir;
-  const tasks = parseTasksFromYaml(JSON.stringify([]), "fixture.yaml");
-  const plan: Plan = { tasks, byId: new Map() };
   for (const [name, n] of [["full", 7031], ["light", 7032]] as const) {
-    const rows: Row[] = passedReview(n);
+    const root = ownedFixtureDir(t, "early-judge").dir;
     const asked: number[] = [];
     const judge: JudgeStub = async (pr) => { asked.push(pr.prNumber); return { action: "proceed", reason: "narrow" }; };
-    const prs = [{ ...running(n, { lastActivityAt: new Date().toISOString() }), headRefName: `run-W1-T${n}-1798039664548`, mergeState: "clean", planFilingSource: "not-plan-only" }] as OpenPrView[];
-    const effects = {
-      readLiveState: (pr: OpenPrView) => ({ ok: true, state: "OPEN", headSha: pr.headSha }), readLedger: () => rows,
-      readLedgerUnion: () => ({ complete: true, lines: rows }), appendLine: (_path: string, row: Row) => { rows.push(row); },
-      arm: () => assert.fail("nothing is armed while checks run"), close: () => assert.fail("closed"), dispatchFix: () => assert.fail("fixed"),
-      escalate: () => assert.fail("escalated"), reviewerCodeStaleThisPass: () => undefined,
-    };
-    const nothing = () => {};
-    const host = {
-      ...sweepCommandHost(), buildSweepEffects: () => effects, buildInboxDraftHook: () => nothing, createPlanFilingClassificationTelemetry: () => nothing,
-      buildEscalationTriageRuntime: nothing, sweepPostFixReverification: () => ({ results: [] }), tickReadReverificationDeps: () => ({}),
-      updatedForWorkflowFromLedger: () => () => false, buildRereadPrAtAct: nothing, handedOffHeadRiskJudge: () => judge,
-      checkMergedRiskStops: nothing, codeScanningJudgeDeps: () => ({}), sweepEscalationReconcile: nothing, sweepPrTerminalRung: nothing,
-      runTmpSweepRung: nothing, runWorkerTailSweepRung: nothing, runInflightLockSweepRung: nothing, runWorkerStallDetectorRung: nothing,
-      runMountRecommenderRung: nothing,
-    } as unknown as SweepCommandHost;
-    const log = (step: string, fields?: Row): void => { rows.push({ step, ...fields }); };
-    const config = { root, claudeBin: "/bin/true" };
-    const ledgerPath = join(root, `${name}.ndjson`);
-    if (name === "full") {
-      const facts = { plan, openPrViews: prs, openPrRows: [], openBranches: [], projection: [], openPrError: undefined, escalationIntake: undefined,
-        projectionPhases: undefined, creditUpdates: [], creditCandidates: [], escalationCandidates: [], boardItems: [], readStageMs: {},
-        staleGateWorkflowsByPr: new Map(), behindMainByPr: new Map(), baseChangedFilesByPr: new Map(), mergedFixPrNumbers: [],
-        postFixCiFailuresByPr: new Map(), closedPrs: [], servedPublishedAtMs: Date.now() } as unknown as TickReadFacts;
-      const tickRead = Object.assign(async () => facts, { lastServe: () => ({ source: "served" as const, publishedAtMs: Date.now() }) });
-      await buildSweepHook(host, "o", "r", config, ledgerPath, "SWEEP", plan, log, undefined, {} as never, undefined, undefined, undefined, undefined,
-        undefined, undefined, undefined, undefined, () => plan, undefined, undefined, tickRead as never)();
-    } else {
-      await buildSweepLightHook(host, "o", "r", config, ledgerPath, "SWEEP", plan, log, undefined, undefined, undefined, undefined, undefined,
-        { openPrViews: () => Promise.resolve(prs), effects: () => effects as never, readCompare: async () => ({ ahead_by: 0, files: [] }) })();
-    }
-    for (let i = 0; i < 20; i++) await flush();
+    // The same pass starts the head's merge check and waits for neither. This pull read names no base, so the check ends in one line.
+    const errors = t.mock.method(console, "error", () => {});
+    const ended = (): boolean => errors.mock.calls.some((call) => String(call.arguments[0]).includes(`merge check beside CI: PR #${n}`));
+    await withGhShim([{ when: `/pulls/${n}`, stdout: JSON.stringify({ number: n, state: "open" }) }], async () => {
+      await runDaemonSweep(name, { root, rows: passedReview(n), judge, prs: [{ ...running(n, { lastActivityAt: new Date().toISOString() }),
+        headRefName: `run-W1-T${n}-1798039664548`, mergeState: "clean", planFilingSource: "not-plan-only" }] });
+      for (const deadline = Date.now() + 20_000; !ended() && Date.now() < deadline;) await sleep(5);
+    });
+    errors.mock.restore();
+    assert.ok(ended(), `the ${name} sweep's merge check ended while its gh answered`);
     assert.deepEqual(asked, [n], `the ${name} sweep`);
   }
 });
