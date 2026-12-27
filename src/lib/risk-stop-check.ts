@@ -13,7 +13,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { evidenceAsks, evidenceBlock, lineOf, records, text, type EvidenceAsk } from "./judge-evidence.js";
 import { RISK_STOP_CHECKED_STEP } from "./ledger-carry.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
-import { boundRiskJudgeDiff, type RiskJudgeChangeView } from "./risk-judge.js";
+import { boundRiskJudgeDiff, OPERATOR_RULING_NOTE, type RiskJudgeChangeView } from "./risk-judge.js";
 import type { OriginMainReader } from "./risk-judge-facts.js";
 
 /** A merged pull request that the risk judge stopped, as its newest stop row states it. */
@@ -26,6 +26,8 @@ export interface MergedRiskStop {
   findings: readonly string[];
   /** W1-T19178 — the digest its judge's prompt is kept under, for a replay. */
   inputDigest?: string;
+  /** The operator's approval in the task's merged record. */
+  operatorRuling?: string;
 }
 
 /** `confirmed`: main holds the fault. `false_alarm`: no finding holds. `unproven`: the judge never showed a place that
@@ -104,7 +106,9 @@ export function buildRiskStopPrompt(stop: MergedRiskStop, change: string, sha: s
     "- A worry without a fault is not real: missing evidence, an unusual shape, a sensitive area, or a file you were not shown.",
     "- If you need to see code to decide, ask for it with \"need\" before you answer.",
     "",
+    ...(stop.operatorRuling === undefined ? [] : [`The operator approved this task, and the approval is quoted below. ${OPERATOR_RULING_NOTE} A finding that only misses that approval is not real.`, ""]),
     "---",
+    ...(stop.operatorRuling === undefined ? [] : ["## The operator's recorded approval", stop.operatorRuling, ""]),
     "## Findings",
     ...stop.findings.map((f, i) => `${i + 1}. ${f}`),
     "",
