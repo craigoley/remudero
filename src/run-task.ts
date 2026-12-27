@@ -1439,7 +1439,8 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { RISK_STOP_DROP_STEP } from "./lib/ledger-carry.js";
+import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
+import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
 import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
@@ -28601,7 +28602,17 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
   tickRead?: Pick<TickReadFacts, "closedPrs">): PrTerminalReconcileSummary {
   const lookup = tickRead?.closedPrs ? closedPrLookup(tickRead.closedPrs) : (url: string) => closedPrFromRef(github.prByRef(url));
-  return runPrTerminalReconcile(lookup, { ledgerPath, runId });
+  return runPrTerminalReconcile(lookup, { ledgerPath, runId, appendLine: (path, row) => {
+    appendLedger(path, row);
+    const end = row.state === "merged" ? row.merged_at : row.closed_at;
+    if (row.step !== PR_TERMINAL_STEP || typeof row.pr_number !== "number" || typeof end !== "string") return;
+    const lines = readLiveLedgerRows(path).filter(line => line.pr_url === row.pr_url || // ledger-read-intent: live
+      (line.pr_url === undefined && line.pr_number === row.pr_number));
+    const { cleared } = blockerEpisodes(lines);
+    for (const episode of terminalBlockerHistory(cleared.values(), row.pr_number, Date.parse(end))) {
+      appendLedger(path, { ...blockerClearedRow(episode), run_id: row.run_id, task_id: row.task_id });
+    }
+  } });
 }
 
 export function applyTickCreditUpdates(facts: Pick<TickReadFacts, "creditUpdates">, ledgerPath: string,
