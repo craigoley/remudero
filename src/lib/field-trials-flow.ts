@@ -1561,6 +1561,22 @@ function releaseStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/** Index each distinct text once; matching end runs only admit a key to the full substring check. */
+export function findPrivateReleaseKey(keys: readonly string[], texts: readonly string[]): string | undefined {
+  const uniqueTexts = new Set(texts);
+  const runs = new Set<string>();
+  for (const value of uniqueTexts) {
+    for (let i = 0; i <= value.length - 6; i += 1) runs.add(value.slice(i, i + 6));
+  }
+  for (const key of keys) {
+    if (key.length < 6) continue;
+    if (uniqueTexts.has(key)) return key;
+    if (!runs.has(key.slice(0, 6)) || !runs.has(key.slice(-6))) continue;
+    for (const value of uniqueTexts) if (value.length >= key.length && value.includes(key)) return key;
+  }
+  return undefined;
+}
+
 /**
  * The only export path. Includes a source only while its repository carries a live aggregate or
  * public-benchmark consent; pseudonymises sources and instances with the local salt; withholds small
@@ -1619,7 +1635,7 @@ export function buildFieldTrialsRelease(snapshot: FieldTrialsFlowSnapshot, conse
       causalEffect: "observational-only-no-randomized-allocation" } };
   body.releaseId = sha256(JSON.stringify(body)).slice(0, 16);
   const strings = releaseStrings({ ...body, sources: body.sources.map(({ publicSourceUrl, ...scanned }) => (void publicSourceUrl, scanned)) });
-  const leak = snapshot.privateKeys.find((key) => key.length >= 6 && strings.some((value) => value.includes(key)));
+  const leak = findPrivateReleaseKey(snapshot.privateKeys, strings);
   if (leak !== undefined) return { state: "refused", reason: "private-join-key-in-release" };
   return { state: "candidate", release: body, consentReceipts: receipts };
 }
