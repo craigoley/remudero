@@ -1,15 +1,15 @@
 // W1-T8396: what a test file reaches through imports, read from git at one commit instead of from a checkout.
-import { buildAffectedSuitesGraphInTurns } from "./affected-suites.js";
+import { buildAffectedSuitesGraphInTurns, stripComments } from "./affected-suites.js";
 
 /** The lines of a tree that can name a module: an import, a re-export, a require, or a repo path literal. One `git grep`
  *  per tree instead of a read per file. POSIX ERE: no `\s` here. */
 const MODULE_EDGE_LINE = "(from[[:space:]]*['\"]|import[[:space:]]*\\(|import[[:space:]]+['\"]|require[[:space:]]*\\(|['\"`](src|scripts|bin|test)/)";
 const CLOSURE_ROOTS = ["src", "scripts", "bin", "test"];
 
-/** Whether a line opens a block comment and leaves it open. A `git grep` for edge lines hands over that line without the
- *  ones that close the comment, so joined with the rest it would hide every import below it (#24696). */
-export function onlyOpensAComment(line: string): boolean {
-  return /^\s*\/\*(?!.*\*\/)/.test(line);
+/** One edge line without its comments. A `git grep` for edge lines hands over a line that opens a block comment without the
+ *  one that closes it, so joined with the rest it would hide every import below it (#24696). */
+export function edgeLineCode(line: string): string {
+  return line.includes("/*") ? stripComments(line) : line;
 }
 
 type GitText = (args: string[]) => Promise<string>;
@@ -32,8 +32,7 @@ async function readImportGraph(gitText: GitText, rev: string): Promise<ImportGra
     const rest = line.startsWith(`${rev}:`) ? line.slice(rev.length + 1) : undefined;
     const at = rest?.indexOf(":") ?? -1;
     if (rest === undefined || at < 0) continue;
-    const text = rest.slice(at + 1);
-    if (onlyOpensAComment(text)) continue;
+    const text = edgeLineCode(rest.slice(at + 1));
     const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
     files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
   }
