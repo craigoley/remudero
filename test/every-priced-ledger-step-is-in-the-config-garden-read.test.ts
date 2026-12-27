@@ -50,6 +50,9 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "isolation.probe": DONE_STEPS_PRICE_THE_RUN,
   "risk_judge.decision": DONE_STEPS_PRICE_THE_RUN,
   "risk_judge.stop_checked": A_LANE_RUN_ID, // W1-T19073: a stop checked after its merge, under the sweep's run_id
+  "risk_stop.rebuilt": A_LANE_RUN_ID, // W1-T19179: a confirmed stop sent back to be built again, under the sweep's run_id
+  "risk_stop.drop_asked": A_LANE_RUN_ID, // W1-T19179: a task to withdraw after two rebuilds, under the sweep's run_id
+  "risk_stop.overdue": A_LANE_RUN_ID, // W1-T19179: a stop that stood for two hours, under the sweep's run_id
   "ci_judge.spend": DONE_STEPS_PRICE_THE_RUN,
   "budget.warning": DONE_STEPS_PRICE_THE_RUN,
   "pr.open_deferred_to_existing": DONE_STEPS_PRICE_THE_RUN, // W1-T5520: the run's restated total, its verdict row follows

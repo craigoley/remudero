@@ -44,14 +44,14 @@ test('native low-footprint command runs the exact committed files and reports sc
     const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
     const f = makeRuntimeFixture(); t.after(() => f.cleanup());
     const authorPath = '#scripts/preflight-author.mjs';
-    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorEnvironment: Function; completeTestResult: Function};
+    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
     const low = await import(subject) as {runLowFootprintAuthor: (args: string[], deps: object) => Promise<number>};
     const status = await low.runLowFootprintAuthor(['--low-footprint', '--scratch-mib', '64', '--timeout-ms', '30000',
       '--head-ref', 'run-unfiled-1234567890123', '--test', 'test/a.test.ts'], {root: f.dir, ...author,
       // This native test qualifies containment and execution, not the fluctuating host.
       // Real default admission has its own native-probe and fail-closed controls.
       admit: () => ({state: 'admitted', fixtureOnly: true}),
-      publicationIdentity: author.authorPublicationIdentity});
+      publicationIdentity: author.authorPublicationIdentity, commitTrailers: author.authorCommitTrailers});
     assert.equal(status, 0);
     const dirs = readdirSync(join(f.dir, 'coverage')).filter(name => name.startsWith('author-low-footprint-'));
     assert.equal(dirs.length, 1);
@@ -70,14 +70,14 @@ test('native low-footprint command refuses failing and ghost suites without fall
     const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
     const f = makeRuntimeFixture(true); t.after(() => f.cleanup());
     const authorPath = '#scripts/preflight-author.mjs';
-    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorEnvironment: Function; completeTestResult: Function};
+    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
     const low = await import(subject) as {runLowFootprintAuthor: (args: string[], deps: object) => Promise<number>};
     const base = ['--low-footprint', '--scratch-mib', '64', '--timeout-ms', '30000',
       '--head-ref', 'run-unfiled-1234567890123', '--test'];
     for (const file of ['test/ghost.test.ts', 'test/b.test.ts']) {
       assert.equal(await low.runLowFootprintAuthor([...base, file], {root: f.dir, ...author,
         admit: () => ({state: 'admitted', fixtureOnly: true}),
-        publicationIdentity: author.authorPublicationIdentity}), 3);
+        publicationIdentity: author.authorPublicationIdentity, commitTrailers: author.authorCommitTrailers}), 3);
     }
     const dirs = readdirSync(join(f.dir, 'coverage')).filter(name => name.startsWith('author-low-footprint-'));
     assert.equal(dirs.length, 1, 'the missing physical file must refuse before starting work');
@@ -91,14 +91,14 @@ test('native low-footprint default admission observes the host or records an exp
     const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
     const f = makeRuntimeFixture(); t.after(() => f.cleanup());
     const authorPath = '#scripts/preflight-author.mjs';
-    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorEnvironment: Function; completeTestResult: Function};
+    const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
     const low = await import(subject) as {runLowFootprintAuthor: (args: string[], deps: object) => Promise<number>};
     const reports: string[] = [];
     t.mock.method(console, 'log', (value: string) => {reports.push(value);});
     // No fake admission: the actual sysctl/vm_stat and disk probes execute.
     const status = await low.runLowFootprintAuthor(['--low-footprint', '--scratch-mib', '64', '--timeout-ms', '30000',
       '--head-ref', 'run-unfiled-1234567890123', '--test', 'test/a.test.ts'], {root: f.dir, ...author,
-      publicationIdentity: author.authorPublicationIdentity});
+      publicationIdentity: author.authorPublicationIdentity, commitTrailers: author.authorCommitTrailers});
     const row = JSON.parse(reports.at(-1)!);
     assert.equal(row.fullAuthorValidation, 'not-run');
     if (status === 0) {

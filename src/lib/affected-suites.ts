@@ -36,6 +36,7 @@ import {
   type ImpactArmInput,
 } from "./test-impact-map.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
+import { declaredReadWalks, readerJoins } from "./source-text-readers.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { isBasenameEligibleTestPath, resolveTestPath, sameTestFile, type ResolveTestPathOptions } from "./test-path-resolver.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
@@ -1282,6 +1283,16 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     pathReaders.push(suite);
     pick(suite, `follows imports to ${hit}`);
   }
+  // A suite that declares what it reads as text joins every change to it. The author's check before a push obeys the
+  // declaration; this selector did not, so #24555 passed a short run without the census it broke, and main went red.
+  for (const [suite, text] of input.files) {
+    if (!SUITE.test(suite)) continue;
+    const walks = declaredReadWalks(text);
+    const hit = files.find((f) => readerJoins({ walks }, f));
+    if (hit === undefined) continue;
+    pathReaders.push(suite);
+    pick(suite, `declares that it reads ${hit}`);
+  }
   const closureCensus = trackedSuite(CLOSURE_CENSUS_SUITE);
   if (closureCensus !== undefined && files.some((f) => SUITE.test(f) && followsImportsUndeclared(input.files.get(f)!))) {
     pathReaders.push(closureCensus);
@@ -2387,6 +2398,9 @@ interface ListingChild {
 
 function listingLines(r: ListingChild, what: string): string[] {
   if (r.status !== 0) throw new Error(`${what} exited ${r.status}: ${(r.error?.message ?? r.stderr ?? "").trim().slice(0, 200)}`);
+  // The selector's own count of the imports it could not follow belongs in the job log, not in a dropped pipe.
+  const count = /^diff-class: census unresolved_imports=.*$/m.exec(r.stderr ?? "");
+  if (count !== null) console.error(count[0]);
   return r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
 }
 

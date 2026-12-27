@@ -47,6 +47,7 @@ function fakeHost(files: Record<string, string | Error> = {}, extra: Partial<Res
   };
   return {
     platform: "linux", bootId: "boot", list: () => ["self", "1", "42", "43"],
+    mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n",
     read: path => {
       const value = proc[path];
       if (value instanceof Error) throw value;

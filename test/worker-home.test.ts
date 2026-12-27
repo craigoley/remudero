@@ -20,6 +20,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { test } from "node:test";
 
 import { workerHomeDir, type Config } from "#src/lib/config.js";
+import { buildWorkerEnv } from "#src/lib/env.js";
 import { spawnWorker } from "#src/lib/worker.js";
 import {
   CLAUDE_CONFIG_BACKUP_PREFIX,
@@ -45,6 +46,7 @@ import {
   workerKeychainPaths,
   workerClaudeStoreEnv,
 } from "#src/lib/worker-home.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function tmp(): string {
@@ -167,6 +169,33 @@ test("W1-T11693: login startup removes host-profile aliases and functions, but p
     rmSync(generatedHome, { recursive: true, force: true });
     rmSync(blankProfileHome, { recursive: true, force: true });
     rmSync(realHome, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17174 criterion 1: a fresh worker login shell resolves rmd and reports census membership for changed paths", () => {
+  const root = tmp();
+  const checkout = gitRepo();
+  try {
+    const workerHome = join(root, "worker-home");
+    materializeWorkerHome({ workerHome, realHome: join(root, "real-home") });
+    checkout.addRemote("origin", checkout.dir); // rmd fetches origin/main at start
+    mkdirSync(join(checkout.dir, "src", "lib"), { recursive: true });
+    writeFileSync(join(checkout.dir, "src", "lib", "changed.ts"), "export const changed = 1;\n");
+
+    // The parent PATH carries node and the system tools, never this repository's bin/.
+    const parent = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin` };
+    const output = execFileSync("bash", ["-lc", "command -v rmd && rmd census-membership --base HEAD"], {
+      cwd: checkout.dir,
+      encoding: "utf8",
+      env: buildWorkerEnv({}, parent, { home: workerHome }),
+    });
+
+    assert.equal(output.split("\n")[0], join(REPO_ROOT, "bin", "rmd"));
+    assert.match(output, /1 changed path\(s\) against HEAD, 1 of them not committed/);
+    assert.match(output, /^ {2}src\/lib\/changed\.ts\n {4}-> \S/m);
+  } finally {
+    checkout.cleanup();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

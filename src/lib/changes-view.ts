@@ -8,6 +8,10 @@
  *
  * SORTED BY RULE, from the pull request's own title and text ({@link changeKind}): no model, no GitHub read, no ledger
  * read. `summary` quotes the author's first sentences, or else the first promise the pull request made; `from` says which.
+ * WRITTEN TEXT (W1-T19254): a small model writes one short text per finished day and repository (changes-summary.ts, stored by
+ * that repository's own daemon). This view hands on the stored text and calls no model. A finished day with merges and no
+ * usable text says why, so a reader can tell "not written yet" from "nothing to write about".
+ *
  * MERGED ONLY: the view does not know whether a change is live or works, and says neither.
  *
  * SMALL AT ITS PEAK. The saved board file is passed over in chunks and only the rows of the kept days are parsed
@@ -15,9 +19,12 @@
  *
  * IMPORTS NO VIEW MODULE: serve reads this file, so a type taken from views.ts would add it to serve's import cycle.
  *
- * INVARIANT inputs-not-clock: a body is rebuilt when a repository's saved rows change or the UTC day turns. The time the
+ * INVARIANT inputs-not-clock: a body is rebuilt when a repository's saved rows change or the UTC day turns, or a
+ * stored text changes. A new text reads its own file again, never the saved rows. The time the
  * rows were last seen is each source's `asOf`, judged by serve per request, so an old or missing file shows as such.
  */
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { readRecentMergedRows, recentMergedRowsIdentity, recentMergedRowsObservedAt, type RecentMergedRows } from "./board-snapshot-cache.js";
 import { fixedClock } from "./clock.js";
 
@@ -67,11 +74,71 @@ export interface ChangeHour {
 export type PlainChange = Required<Pick<ChangeRow, "number" | "plainTitle" | "mergedAt">> & Pick<ChangeRow, "area">;
 
 export type RepositoryChanges = { instance: string; repository: string } & (
-  | { state: "ok"; hours: ChangeHour[]; plain: PlainChange[]; repairs: ChangeRow[]; unchecked: ChangeRow[] }
+  | { state: "ok"; hours: ChangeHour[]; plain: PlainChange[]; repairs: ChangeRow[]; unchecked: ChangeRow[]; written?: WrittenHeadline[] }
   | { state: "unavailable"; reason: string });
 
+export interface SummaryTheme { title: string; what: string; prs: number[]; impact: "noticeable" | "internal" }
+export interface SummaryCheck { do: string; why: string; prs: number[] }
+
+/** What is stored for one finished day. `waiting`: nothing yet. `nothing`: only upkeep and plan records merged. `failed`: the calls
+ *  gave no usable text, or cost too much. `unreadable`: a file is there and does not hold a whole text, for the reason named. */
+export type WrittenDay =
+  | { state: "waiting" | "nothing" | "failed" }
+  | { state: "unreadable"; reason: string }
+  | { state: "written"; headline: string; themes: SummaryTheme[]; check: SummaryCheck[]; cited: number; changes: number };
+/** The overview's part of a day's text. `cited` of the day's `changes` are named by the text. */
+export type WrittenHeadline = { day: string } & (
+  | Exclude<WrittenDay, { state: "written" }>
+  | { state: "written"; headline: string; cited: number; changes: number });
+
+export const summaryDirectory = (stateDir: string): string => join(stateDir, "changes-summary");
+export const summaryDayPath = (stateDir: string, day: string): string => join(summaryDirectory(stateDir), `${day}.json`);
+
+const NOT_WRITTEN: Readonly<Record<string, "waiting" | "nothing" | "failed">> = { not_ready: "waiting", trying: "waiting", no_changes: "nothing", failed: "failed", over_limit: "failed" };
+
+const NOT_WHOLE = { state: "unreadable", reason: "the stored text is not whole" } as const;
+
+/** The stored text of `day`, for a reader. A text whose shape is not whole is `unreadable`, never shown in part. */
+export function writtenDay(stateDir: string, day: string): WrittenDay {
+  let text: string;
+  try {
+    text = readFileSync(summaryDayPath(stateDir, day), "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? { state: "waiting" } : { state: "unreadable", reason: `the stored text cannot be read (${code})` };
+  }
+  try {
+    const { day: about, state, summary, input } = JSON.parse(text);
+    if (about !== day) return { state: "unreadable", reason: "the stored text is about another day" };
+    if (state !== "written") return NOT_WRITTEN[state] ? { state: NOT_WRITTEN[state] } : { state: "unreadable", reason: "the stored state is not known" };
+    const said = (value: unknown): value is string => typeof value === "string" && value !== "";
+    const cites = (prs: unknown): prs is number[] => Array.isArray(prs) && prs.length > 0 && prs.every((number) => Number.isSafeInteger(number) && number > 0);
+    const themes: SummaryTheme[] = summary.themes.map(({ title, what, prs, impact }: SummaryTheme) => ({ title, what, prs, impact }));
+    const check: SummaryCheck[] = summary.check.map(({ do: act, why, prs }: SummaryCheck) => ({ do: act, why, prs }));
+    const whole = said(summary.headline) && themes.length > 0 && themes.every((t) => said(t.title) && said(t.what) && cites(t.prs) && (t.impact === "noticeable" || t.impact === "internal"))
+      && check.every((c) => said(c.do) && said(c.why) && cites(c.prs));
+    const changes = input.listed.length + input.leftOut;
+    if (!whole || !Number.isSafeInteger(changes)) return NOT_WHOLE;
+    return { state: "written", headline: summary.headline, themes, check, cited: new Set([...themes, ...check].flatMap(({ prs }) => prs)).size, changes };
+  } catch {
+    // Text that is no JSON and a missing part are one case to a reader: the writer stores each file in one step.
+    return NOT_WHOLE;
+  }
+}
+
+/** Changes when a stored day does; `0` is no file, and a file that cannot be looked at is asked for again by the reader. */
+function writtenIdentity(stateDir: string, day: string): string {
+  try {
+    const file = statSync(summaryDayPath(stateDir, day), { throwIfNoEntry: false });
+    return file ? `${file.mtimeMs}:${file.size}` : "0";
+  } catch (error) {
+    // The code differs from every file's identity, so the reader looks again and names the reason itself.
+    return String((error as NodeJS.ErrnoException).code);
+  }
+}
+
 export interface ChangesOverview { from: string; repositories: RepositoryChanges[] }
-export interface ChangesDay { instance: string; repository: string; day: string; changes: ChangeRow[] }
+export interface ChangesDay { instance: string; repository: string; day: string; changes: ChangeRow[]; written?: WrittenDay }
 export type ChangesViewData = ChangesOverview | ChangesDay;
 
 /** The conventional head of a title: `type(scope)!: rest`. */
@@ -197,11 +264,12 @@ function plainOf(changes: readonly ChangeRow[]): PlainChange[] {
   });
 }
 
-export interface ChangesInstance { name: string; boardRoot?: string; repo?: string }
+/** `ledgerDir` is the instance's state directory, where its daemon stores the written days. */
+export interface ChangesInstance { name: string; boardRoot?: string; repo?: string; ledgerDir?: string }
 /** A source as this view posts it; serve adds the kind, the instance and the bound when it judges it per request. */
 export interface ChangesSource { name: string; asOf: string | null; state: "fresh" | "unavailable"; reason?: string }
 type Bodies = Array<{ key: string; data: ChangesViewData; sources: ChangesSource[] }>;
-interface Held { identity: string; content?: Extract<RecentMergedRows, { ok: true }>["content"]; savedAt?: string; entry: RepositoryChanges; days: ChangesDay[] }
+interface Held { identity: string; content?: Extract<RecentMergedRows, { ok: true }>["content"]; savedAt?: string; entry: RepositoryChanges; days: ChangesDay[]; texts?: { identity: string; entry: RepositoryChanges; days: ChangesDay[] } }
 
 export const changesDayKey = (instance: string, day: string): string => `day=${encodeURIComponent(day)}&instance=${encodeURIComponent(instance)}`;
 
@@ -213,9 +281,9 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
   /** Test seam: how many saved files were passed over. */
   reads(): number;
 } {
-  const targets = opts.instances.flatMap(({ name, boardRoot, repo }) => {
+  const targets = opts.instances.flatMap(({ name, boardRoot, repo, ledgerDir }) => {
     const [owner, short] = repo?.split("/") ?? [];
-    return boardRoot && owner && short ? [{ instance: name, root: boardRoot, owner, short, repository: repo! }] : [];
+    return boardRoot && owner && short ? [{ instance: name, root: boardRoot, owner, short, repository: repo!, stateDir: ledgerDir }] : [];
   });
   const held = new Map<string, Held>();
   let reads = 0;
@@ -240,11 +308,24 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
     };
   };
 
+  const finishedDays = (now: number): string[] => Array.from({ length: CHANGES_DAYS_BACK }, (_, at) => fixedClock(now - (at + 1) * DAY_MS).iso().slice(0, 10));
+  const textsIdentity = (stateDir: string | undefined, now: number): string => (stateDir ? finishedDays(now).map((day) => `${day}=${writtenIdentity(stateDir, day)}`).join(" ") : "");
+
+  /** The slot's bodies with the stored text of each finished day that has a merge. */
+  const withTexts = ({ entry, days }: Held, stateDir: string | undefined, now: number, identity: string): NonNullable<Held["texts"]> => {
+    if (!stateDir || entry.state !== "ok") return { identity, entry, days };
+    const finished = new Set(finishedDays(now));
+    const made = days.map((day) => (finished.has(day.day) ? { ...day, written: writtenDay(stateDir, day.day) } : day));
+    const written = made.flatMap(({ day, written: text }): WrittenHeadline[] => !text ? []
+      : [text.state === "written" ? { day, state: text.state, headline: text.headline, cited: text.cited, changes: text.changes } : { day, ...text }]);
+    return { identity, entry: { ...entry, written }, days: made };
+  };
+
   return {
     name: CHANGES_VIEW_NAME,
     version: CHANGES_VIEW_VERSION,
     reads: () => reads,
-    inputsFingerprint: ({ now }) => JSON.stringify([fromOf(now), targets.map((t) => recentMergedRowsIdentity(t.root, t.owner, t.short))]),
+    inputsFingerprint: ({ now }) => JSON.stringify([fromOf(now), targets.map((t) => [recentMergedRowsIdentity(t.root, t.owner, t.short), textsIdentity(t.stateDir, now)])]),
     materialize: ({ now }) => {
       const from = fromOf(now);
       let moved = overview?.from !== from;
@@ -255,15 +336,20 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
           held.set(target.instance, (slot = read(target, from, identity)));
           moved = true;
         }
+        const written = textsIdentity(target.stateDir, now);
+        if (slot.texts?.identity !== written) {
+          slot.texts = withTexts(slot, target.stateDir, now, written);
+          moved = true;
+        }
         const asOf = slot.content ? recentMergedRowsObservedAt(target.root, target.owner, target.short, slot.content) ?? slot.savedAt ?? null : null;
         const source: ChangesSource = { name: `github:${target.instance}`, asOf,
           ...(slot.entry.state === "ok" ? { state: "fresh" as const } : { state: "unavailable" as const, reason: slot.entry.reason }) };
-        return { slot, source };
+        return { shown: slot.texts, source };
       });
-      if (moved || !overview) overview = { from, repositories: slots.map(({ slot }) => slot.entry) };
+      if (moved || !overview) overview = { from, repositories: slots.map(({ shown }) => shown.entry) };
       return [
         { key: "", data: overview, sources: slots.map(({ source }) => source) },
-        ...slots.flatMap(({ slot, source }) => slot.days.map((day) => ({ key: changesDayKey(day.instance, day.day), data: day, sources: [source] }))),
+        ...slots.flatMap(({ shown, source }) => shown.days.map((day) => ({ key: changesDayKey(day.instance, day.day), data: day, sources: [source] }))),
       ];
     },
   };
