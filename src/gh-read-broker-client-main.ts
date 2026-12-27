@@ -19,11 +19,14 @@ function reportClientStartupFailure(err: unknown): never {
 }
 
 const client = await import("./lib/gh-read-broker-client.js").catch(reportClientStartupFailure);
-const { brokerGhRead, isGhBrokerClass } = client;
+const { brokerGhRead, isGhBrokerClass, GH_BROKER_FRESH_FLAG } = client;
 
-const [socketPath, cls, ...args] = process.argv.slice(2);
+const [socketPath, cls, ...rest] = process.argv.slice(2);
+// W1-T15876: a leading marker asks the broker to revalidate instead of serving a cached read.
+const fresh = rest[0] === GH_BROKER_FRESH_FLAG;
+const args = fresh ? rest.slice(1) : rest;
 try {
-  const result = await brokerGhRead(socketPath ?? "", args, { class: isGhBrokerClass(cls) ? cls : "background" });
+  const result = await brokerGhRead(socketPath ?? "", args, { class: isGhBrokerClass(cls) ? cls : "background", ...(fresh ? { fresh: true } : {}) });
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);
   process.exitCode = result.exitCode;

@@ -159,7 +159,8 @@ test("W1-T15650 criterion 1: W1-T15179 criterion 3: with no live static record t
   });
   const contained = ports(0, { readStaticWork: () => readNamespaceFixture(() => readLiveStaticWork({ dir: containedDir, hostname: () => hostname(),
     bootId: () => "same-boot", pidNamespace: () => "ns-daemon",
-    processStartScan: () => scanProcessStarts({ platform: "linux", read: () => "pid:[4026532999]" }) })) }, false, root);
+    processStartScan: () => scanProcessStarts({ platform: "linux", read: () => "pid:[4026532999]",
+      mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n" }) })) }, false, root);
   const uncharged = projected(contained, root);
   assert.equal(uncharged.projectedAvailableMib, baseline.projectedAvailableMib);
   assert.equal(uncharged.staticWorkChargeMib, 0);

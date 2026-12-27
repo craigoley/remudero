@@ -37,6 +37,7 @@ function reEsc(s: string): string { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$
 
 const REASON = "codeql-configuration-not-found";
 const UNRECOGNIZED = "security-analysis-failed-or-unrecognized";
+const UNREAD = "codeql-summary-wording-unrecognized";
 const CAPTURED = "security.codeql_configuration_warning_captured";
 const ESCALATED = "security.codeql_configuration_warning_escalated";
 const HEAD = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b";
@@ -355,9 +356,11 @@ test("W1-T13470 criterion 4: no new success path — every input keeps origin/ma
       const positive = /^\s*\* (\d+) (high|critical)\s*$/m.exec(summary) !== null && !/^\s*\* 0 /m.test(summary);
       const base = status !== "completed" ? "security-analysis-pending" : positive ? "new-high-or-critical-security-alert"
         : conclusion === "success" && title === "No new alerts in code changed by this pull request" && summary === LINK
-          ? "trusted-complete-exact-head-no-new-alerts" : UNRECOGNIZED;
+          ? "trusted-complete-exact-head-no-new-alerts"
+          // W1-T14224: a finished analysis whose title counts alerts, over a summary in no known layout.
+          : ["success", "failure"].includes(conclusion ?? "") && title === "1 new alert" ? UNREAD : UNRECOGNIZED;
       const shape = status === "completed" && conclusion === "neutral" && /^[1-9][0-9]* configurations? not found$/.test(title) && !positive;
-      const state = base === "security-analysis-pending" || base === UNRECOGNIZED ? "unknown" : base.startsWith("new-") ? "blocked" : "safe";
+      const state = base === "security-analysis-pending" || base === UNRECOGNIZED || base === UNREAD ? "unknown" : base.startsWith("new-") ? "blocked" : "safe";
       assert.deepEqual(got, { state, mergeAllowed: state === "safe", reason: shape ? REASON : base }, `${status}/${conclusion}/${title}/${JSON.stringify(summary)}`);
       total++; if (shape) moved++;
     }

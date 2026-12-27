@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
 import { MountsError } from "./mounts.js";
+import { releasePinMatches } from "./operator-release.js";
+import type { Task, TaskRiskRuling } from "./plan.js";
 import { capStderrExcerpt, REPORT_EXCERPT_CAP, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { benchmarkNonDispatchSpawn, withGuardrailAttempt } from "./benchmark-run.js";
@@ -58,6 +60,13 @@ export interface RiskJudgeVerdict {
   fault?: RiskJudgeFault;
   /** W1-T19178 — the parts of the judged head an objection rests on and was not shown. */
   needs?: EvidenceAsk[];
+  /** W1-T19179 — the model that gave this answer, which is not the mount's own when routing sent the judge elsewhere. */
+  servedModel?: string;
+}
+
+/** W1-T19179 — what answered a spawn, as exactly as it is known: the served model, the routed one, or only the provider. */
+export function answeringModel(result: Pick<WorkerResult, "servedModel" | "routedModel" | "provider">): string | undefined {
+  return result.servedModel ?? result.routedModel ?? result.provider;
 }
 
 export interface RiskJudgeFault { path: string; line: string; breaks: string }
@@ -340,7 +349,9 @@ export interface RiskJudgeInput {
   computedFacts?: RiskJudgeComputedFacts;
 }
 
-export const RISK_JUDGE_INPUT_VERSION = 3;
+/** 4 (W1-T19179): the decision names the model that answered. A stop from before is judged once more, since nobody can say which
+ *  company's model a second opinion must not come from. */
+export const RISK_JUDGE_INPUT_VERSION = 4;
 
 export interface RiskJudgeLinkFact {
   from: string;
@@ -376,7 +387,26 @@ export interface RiskJudgeShard {
   rationale?: string;
   design?: string;
   plan_refs?: readonly string[];
+  risk_ruling?: Pick<TaskRiskRuling, "verdict" | "action" | "reasons" | "operator_release_pin">;
 }
+
+/**
+ * The operator's approval that the task's merged record carries, or undefined. It is read from the plan alone, never from the pull
+ * request, whose builder could write one, and it counts only while its pin still covers the record it approved.
+ * #24606 was stopped for a missing approval that its record held.
+ */
+export function recordedOperatorRuling(shard: RiskJudgeShard | undefined): string | undefined {
+  const ruling = shard?.risk_ruling;
+  if (ruling === undefined || ruling.verdict !== "operator" || ruling.action !== "proceed") return undefined;
+  if (!releasePinMatches(shard as Task, ruling.operator_release_pin)) return undefined;
+  return ruling.reasons.join("\n");
+}
+
+/** What a recorded approval does and does not settle, told to each judge that is shown one. */
+export const OPERATOR_RULING_NOTE =
+  "It was read from the task's merged record, not from this change. It settles whether what the task describes may be done, removing " +
+  "something included, also where the plan text still says that it waits for a ruling. It does not settle whether the change is built right, " +
+  "nor anything that the task does not describe.";
 
 /** W1-T9799 — the plan text fields, in the order a bound keeps them: the origin whole, then the design, then the rationale. */
 const PLAN_TEXT_FIELDS = ["origin", "design", "rationale"] as const;
@@ -391,13 +421,18 @@ export function riskJudgePlanContext(taskId: string | undefined, shard: RiskJudg
     return { taskId, taskType: undefined, plan_text: `unavailable: ${taskId === undefined ? "the change names no task" : `the plan has no ${taskId}`}` };
   }
   const text = Object.fromEntries(PLAN_TEXT_FIELDS.flatMap((field) => (typeof shard[field] === "string" ? [[field, shard[field]]] : [])));
-  return { taskId, taskType: shard.type, ...(shard.plan_refs?.length ? { planRefs: [...shard.plan_refs] } : {}), ...text };
+  const ruling = recordedOperatorRuling(shard);
+  return { taskId, taskType: shard.type, ...(shard.plan_refs?.length ? { planRefs: [...shard.plan_refs] } : {}), ...text,
+    ...(ruling === undefined ? {} : { operator_ruling: ruling }) };
 }
 
 /** W1-T9799 — sha256 of the shard fields the judge is shown, unbounded, so a cut never reads as a change. */
 export function riskJudgePlanContextDigest(shard: RiskJudgeShard | undefined): string | undefined {
   if (shard === undefined) return undefined;
   const fields = { type: shard.type, origin: shard.origin, rationale: shard.rationale, design: shard.design, plan_refs: shard.plan_refs };
+  // Left out when there is none, so that no other record's digest moves and no other head is judged again.
+  const ruling = recordedOperatorRuling(shard);
+  if (ruling !== undefined) Object.assign(fields, { operator_ruling: ruling });
   return createHash("sha256").update(stableStringify(fields)).digest("hex");
 }
 
@@ -674,9 +709,11 @@ function riskJudgeGateConsequenceLines(input: RiskJudgeInput): string[] {
 
 /** W1-T9799 — what the PLAN CONTEXT's shard text is, and what was cut from it. */
 function planTextNote(context: RiskJudgePlanContext): string[] {
-  if (!PLAN_TEXT_FIELDS.some((field) => typeof context[field] === "string")) return [];
+  const ruling = typeof context.operator_ruling === "string" ? [``, `THE PLAN CONTEXT'S operator_ruling IS THE OPERATOR'S OWN APPROVAL. ${OPERATOR_RULING_NOTE}`] : [];
+  if (!PLAN_TEXT_FIELDS.some((field) => typeof context[field] === "string")) return ruling;
   const cut = context.plan_text_cut;
   return [
+    ...ruling,
     ``,
     `THE PLAN CONTEXT CARRIES THE SHARD'S OWN TEXT (W1-T9799): its origin, design and rationale as filed.`,
     `Judge whether the CHANGE implements that design. An origin naming an operator approval`,
@@ -1670,6 +1707,7 @@ export async function runRiskJudge(
     ...(verdict.availability === undefined ? {} : { availability: verdict.availability }),
     reasons: verdict.reasons,
     confidence: verdict.confidence,
+    ...(verdict.servedModel === undefined ? {} : { served_model: verdict.servedModel }),
     ...(verdict.gateConsequence === undefined ? {} : { gate_consequence: verdict.gateConsequence }),
     ...(verdict.unparseableExcerpt === undefined ? {} : { unparseable_excerpt: verdict.unparseableExcerpt }),
     action: action.kind,
@@ -1999,7 +2037,8 @@ export function realRiskJudge(opts: {
             spawn, log: opts.shadowLog, ...(opts.shadowDecisions === undefined ? {} : { decisions: opts.shadowDecisions }),
           });
         }
-        return outcome.verdict;
+        const servedModel = answeringModel(result);
+        return servedModel === undefined ? outcome.verdict : { ...outcome.verdict, servedModel };
       }
       if (attempt === maxAttempts) {
         // W1-T478: keep the LAST attempt's raw text (the one that actually exhausted the

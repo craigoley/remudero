@@ -7,7 +7,7 @@ import { closeRepairTurn, openRepeatReviewHold, repeatReviewEndedRow, repeatRevi
   type RepairLaneView } from "./repeat-review-hold.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
-import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
+import { readOpsCatalogSnapshotAsync, type OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { isUnreadHoldRefusal } from "./task-dispatch-hold.js";
 import { forgetTaskHold, setHoldRetryView, startTaskHoldReads, taskHoldWait, type TaskHoldWatch } from "./held-task-comment.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
@@ -189,9 +189,10 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_OUTCOME_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
   riskStopFindings,
 } from "./ledger-carry.js";
+import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
 import type { MergedRiskStop } from "./risk-stop-check.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
@@ -326,6 +327,7 @@ import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
+import { targetProfileFor, type SuiteRoot } from "./target-profiles.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -409,6 +411,7 @@ import {
   editEscalationMachineFields,
   escalationBodyInLegacyOrder,
   escalationCause,
+  escalationContractRevision,
   escalationHeadSha,
   escalationIssueCause,
   fixEscalationDedupKey,
@@ -436,6 +439,7 @@ import {
   escalationJudgeReceiptFields,
   type AsyncIssueGateway,
   type IssueGateway,
+  type EscalationDedupKey,
   type OpenIssue,
   operatorNotifyLogins,
   escalationDestinationAt,
@@ -2663,6 +2667,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readTaskContractRevision",
   "readTaskContractAtHead",
   "readTaskSemanticRevision",
+  "readFreshTaskContractRevision", // W1-T16018
   "readMergedRatchets", // W1-T9962
   "readMainChangedPaths",
   "readOpenEscalations",
@@ -3430,6 +3435,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readTaskContractRevision"
   | "readTaskContractAtHead"
   | "readTaskSemanticRevision"
+  | "readFreshTaskContractRevision"
   | "readMergedRatchets"
   | "readMainChangedPaths"
   | "readOpenEscalations"
@@ -3662,6 +3668,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
   };
+  /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
+  const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
   const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
     Promise<RollupCheckEntry[] | undefined> => {
     try {
@@ -3999,7 +4007,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // operation so a contributor push becomes a harmless ordinary-fix fallback, never a write to an obsolete head.
     let live: { headRefName?: unknown; headRefOid?: unknown; body?: unknown };
     try {
-      live = ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
+      live = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
         headRefName?: unknown;
         headRefOid?: unknown;
         body?: unknown;
@@ -4142,6 +4150,28 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const readTaskSemanticRevision = (taskId: string): string | undefined => {
     const task = readContractTask(taskId);
     return task === undefined ? undefined : taskSemanticRevision(task);
+  };
+  // W1-T16018: the held-escalation SLO's recheck. The reloaded public plan answers first; only a task it lacks reads the
+  // destination ops catalog, once per effects instance (rebuilt every poll). Any outcome but ok is unreadable, code only.
+  let freshOpsRead: ReturnType<typeof readOpsCatalogSnapshotAsync> | undefined;
+  const readFreshTaskContractRevision = async (taskId: string): Promise<FreshTaskContractRevision> => {
+    const publicTask = (reloadPlanForFix() ?? plan).byId.get(taskId);
+    if (publicTask !== undefined) return { outcome: "revision", revision: taskContractRevision(publicTask) };
+    const stateDir = join(config.root, "state");
+    // A standalone sweep has no daemon view (`opsCatalogForContract`), so the host's plan destination names the catalog.
+    let repository = opsCatalogForContract?.repository;
+    if (opsCatalogForContract === undefined) {
+      const destination = planDestinationRepository(stateDir);
+      if (destination.outcome === "off") return { outcome: "absent" };
+      if (destination.outcome !== "named") return { outcome: "unreadable", code: "unreadable" };
+      repository = `${destination.owner}/${destination.repo}`;
+    }
+    if (repository === undefined) return { outcome: "unreadable", code: "source_absent" };
+    freshOpsRead ??= readOpsCatalogSnapshotAsync({ repository }, undefined, { stateDir });
+    const snapshot = await freshOpsRead;
+    if (snapshot.outcome !== "ok") return { outcome: "unreadable", code: snapshot.outcome };
+    const opsTask = snapshot.plan?.byId.get(taskId);
+    return opsTask === undefined ? { outcome: "absent" } : { outcome: "revision", revision: taskContractRevision(opsTask) };
   };
   // The `**Contract:**` line every escalation this sweep opens about a PR carries: the revision of
   // the task contract the question was asked under. The fix rung's open-escalation probe compares
@@ -4289,6 +4319,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readTaskContractAtHead: readTaskContractAdvanceAtHeadImpl ??
       (async () => ({ unreadable: "task contract head reader unavailable" })),
     readTaskSemanticRevision,
+    readFreshTaskContractRevision,
     // W1-T3618: the entrypoint's freshness gate, surfaced so the lib-built and entrypoint-built effect surfaces stay key-identical (W1-T2890).
     reviewerCodeStaleThisPass: reviewerCodeStaleThisPassImpl,
     reviewerCodeAdvance: reviewerCodeAdvanceImpl,
@@ -5466,7 +5497,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return { outcome: "refused", reason: "the filing is terminal" };
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login)) {
@@ -5531,7 +5562,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
           updateMetadata: async (metadata: { title: string; body: string }) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the metadata write");
             ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
@@ -5571,7 +5602,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const lint = lintPlanForReview;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
@@ -5602,7 +5633,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return (await git(["rev-parse", "HEAD"])).trim();
           },
           push: async (sha) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
             await gitPushRunBranchForBuild(root, {
               expectedHeadSha: sha,
@@ -5707,9 +5738,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const headReadStarted = performance.now();
         let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
         try {
-          headRef = await (deps.ghJsonImpl
-            ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
-            : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as typeof headRef;
+          headRef = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
         } catch (error) {
           if (reviewHoldApplies() && deferForLiveReview()) return false;
           throw error;
@@ -5730,8 +5759,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
-            readPr: async () => deps.ghJsonImpl ? ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`])
-              : readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
+            readPr: () => readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
             readRollup: (sha) => restRollupFor(owner, repo, sha, readJsonImpl),
             readRequiredContexts: () => (deps.readRequiredContextsImpl ?? ghRequiredStatusCheckContexts)(owner, repo),
             requiredQualityChecks: requiredChecks,
@@ -6813,6 +6841,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readReviewReuseReach: reviewReuseReachReader({
       plan,
       repoRoot,
+      target: { owner, repo },
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntryAsync(pacer, isGhRateLimitError, () => runStepsAsync(reviewReuseReachFactsSteps(
           owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, (args) => readJsonImpl(args)))),
@@ -6872,16 +6901,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       : undefined,
 
     // W1-T6022 — a source at one head never changes, so a read is kept; a failed one is not.
-    readPrFileSource: (pr, path) => {
+    readPrFileSource: async (pr, path) => {
       const key = `${owner}/${repo}@${pr.headSha}:${path}`;
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
-        const file = ghJsonForBuild(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
-          { content?: unknown; encoding?: unknown } | undefined;
+        const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
+        const file = await readOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
-        prFileSources.set(key, Buffer.from(file.content, "base64").toString("utf8"));
-        return prFileSources.get(key);
+        const source = Buffer.from(file.content, "base64").toString("utf8");
+        prFileSources.set(key, source);
+        return source;
       } catch {
         return undefined; // unread: the ready arm names it ready-unknown, never "no overlap"
       }
@@ -7677,7 +7707,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (!isMachineLanePlanHead(pr.headRefName) && !filedTaskPlanRepairCandidate(pr)) return facts;
       }
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
-      const row = ghJsonForBuild(["api", pulls]) as {
+      const row = await readOffLoop(["api", pulls]) as {
         user?: { login?: string }; title?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
       };
       facts.authorLogin = row?.user?.login;
@@ -7692,18 +7722,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         facts.filedTaskRepairReady = filedPlanTaskReady(plan.tasks.find(task => task.id === pr.taskId));
       }
       if (!gardenRecordRefusalCandidate(pr) || row?.head?.sha !== pr.headSha || row.head.ref !== pr.headRefName) return facts;
-      const files = ghJsonForBuild(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
+      const files = await readOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
       if (!Array.isArray(files) || files.length !== 1 || files[0]?.status !== "added" ||
           !/^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(files[0].filename)) return facts;
       const path = files[0].filename;
-      const source = ghJsonForBuild(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
+      const source = await readOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
         { content?: string; encoding?: string };
       if (source?.encoding !== "base64" || typeof source.content !== "string") return facts;
       facts.gardenRecordRefusal = gardenRecordRefusalFromSource(pr, Buffer.from(source.content, "base64").toString("utf8"));
       return facts;
     },
-    readPrFileStatuses: (pr) => prFileStatusesFromPullFiles(
-      ghJsonForBuild(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
+    readPrFileStatuses: async (pr) => prFileStatusesFromPullFiles(
+      await readOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
     repairPlanPr: async (pr, decision) => {
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
       if (decision.action === "retitle") {
@@ -8205,6 +8235,59 @@ export function riskHoldAtHead(lines: ReadonlyArray<Record<string, unknown>>,
   const issue = typeof latest.row.issue_url === "string" && latest.row.issue_url !== "" ? ` in ${latest.row.issue_url}` : "";
   return `held by the risk judge${escalatedAt === undefined ? "" : ` since ${escalatedAt}`}${issue}, ` +
     `not armed until an operator arms it or a re-judgment proceeds: ${said}`;
+}
+
+/** W1-T19179 — the stop a second company's model may settle, or undefined: none stands, its reasons are unreadable, nothing says
+ *  which model gave it, or it is a person's to answer: a STOP verdict, or a branch that no task run owns. `escalated` rows older than the newest one belong to a settled stop. */
+function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): StandingRiskStop | undefined {
+  const latest = latestEscalation(lines, pr);
+  const decision = latest?.decidedSince === undefined && latest !== undefined ? escalatingDecision(lines, pr, latest.row) : undefined;
+  const findings = decision === undefined ? undefined : riskStopFindings(decision);
+  const key = prUrlKey(pr.prUrl);
+  const { taskId } = pr;
+  if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP" ||
+    typeof decision.served_model !== "string" || taskId === undefined || !fixHeadAcceptable(pr.headRefName, taskId, false)) return undefined;
+  const since = String(latest!.row.ts);
+  const said = lines.findLast((line) => line.step === RISK_STOP_CHECKED_STEP && line.decided_by === "second_opinion" &&
+    line.pr_number === pr.prNumber && line.head_sha === pr.headSha && String(line.ts) >= since);
+  return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
+    ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
+    taskId, stoppedBy: decision.served_model,
+    ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
+    dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
+}
+
+/** W1-T19179 — how long a stop may hold a pull request before the daily summary names it as a fault of the flow. */
+export const RISK_STOP_OVERDUE_MS = 2 * 60 * 60 * 1000;
+/** Said again once a day while it stands, so a stop that only a person may end is not forgotten. */
+const RISK_STOP_REMINDER_MS = 24 * 60 * 60 * 1000;
+
+/** W1-T19179 — name a stop that has held too long for the daily summary, whoever may end it and whatever else holds the head. */
+function nameOverdueStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, now: number,
+  appendLine: NonNullable<SweepDeps["appendLine"]>): void {
+  const since = Date.parse(String(latestEscalation(lines, pr)?.row.ts));
+  if (now - since >= RISK_STOP_OVERDUE_MS && !rowsAtHead(lines, RISK_STOP_OVERDUE_STEP, pr).some((row) => now - Date.parse(String(row.ts)) < RISK_STOP_REMINDER_MS)) {
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: RISK_STOP_OVERDUE_STEP, pr_number: pr.prNumber,
+      pr_url: pr.prUrl, head_sha: pr.headSha, held_ms: now - since });
+  }
+}
+
+/** W1-T19179 — start the settlement of this head's standing stop beside the pass. */
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): string {
+  const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
+  if (stop === undefined) return "";
+  const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
+  deps.settleStandingStop!(stop, {
+    readNotes: (taskId) => {
+      if (notes === undefined) throw new Error("the task notes are not wired");
+      return notes.readNotes(taskId);
+    },
+    appendNote: (entry) => notes?.appendNote(entry) ?? false,
+    close: async (why, before) => fence === undefined ? { closed: false, reason: "the close fence is not wired" }
+      : fence(pr, pr.headSha, before, async () => { await deps.close(pr, why); }),
+  });
+  return stop.opinion?.label === "confirmed" ? "; a second company's model confirms the fault, so the task is built again or dropped"
+    : "; a second company's model is asked whether the fault is real";
 }
 
 /** The share of a risk-judge reason the stall report repeats; the full text stays on its decision row. */
@@ -15839,9 +15922,12 @@ export function reviewModeAfterReach(
 }
 
 /** W1-T9047 — proof paths that are test suites, plus the PR's own suites (a `unit test:` title
- *  names no file). */
-export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[]): string[] {
-  const suite = (path: string): boolean => /^test\/.*\.test\.[cm]?[jt]sx?$/.test(path);
+ *  names no file). W1-T18323: a suite is a test file under one of the repository's registered suite roots, never under
+ *  `test/` by name, so a product's `tests/` or `__tests__/` file is read too. A node root takes `.test.` only (core's
+ *  own shape, unchanged); a vitest root also takes `.spec.`. */
+export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[], roots: readonly SuiteRoot[]): string[] {
+  const suite = (path: string): boolean => roots.some((root) =>
+    path.startsWith(root.root) && (root.runner === "node" ? /\.test\.[cm]?[jt]sx?$/ : /\.(?:test|spec)\.[cm]?[jt]sx?$/).test(path));
   return [...new Set([...proofTargets, ...prFiles].filter(suite))].sort();
 }
 
@@ -15850,11 +15936,17 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
 export function reviewReuseReachReader(input: {
   plan: Plan;
   repoRoot: string;
+  /** W1-T18323: the repository under review. Required: a proof parses and a test file is recognised by THIS repository's
+   *  registered suite roots, and a missing one reads as core's, so a product's `tests/` proof would be skipped. */
+  target: SuiteRegistryTarget;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts | Promise<ReviewReuseReachFacts>;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = await input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
+    // An unregistered repository names no suite root: each of its proofs parses to nothing below, so the reach is incomplete.
+    const suiteRoots = targetProfileFor(input.target.owner, input.target.repo)?.suiteRoots;
+    const coreSuite = suiteRoots?.length === 1 && suiteRoots[0]!.root === "test/" && suiteRoots[0]!.runner === "node";
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
@@ -15876,7 +15968,7 @@ export function reviewReuseReachReader(input: {
       for (const tree of [currentMergeBaseSha, undefined]) {
         let resolved: ReturnType<typeof resolveProofTestPath>;
         try {
-          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? { target: input.target } : { tree, target: input.target });
         } catch {
           // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
           continue;
@@ -15891,8 +15983,13 @@ export function reviewReuseReachReader(input: {
       }
       // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
       if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
-      const parsed = parseWhitelistedProof(resolvedProof);
-      if (parsed === null) continue;
+      const parsed = parseWhitelistedProof(resolvedProof, input.target);
+      if (parsed === null) {
+        // W1-T18323: for a product, a proof that parses to nothing names no path this reader can reach, so it never proves
+        // "unreached". Core keeps its own reading (a `./`-prefixed suite parses to nothing and still counts as a target).
+        if (!coreSuite && proof.trim() !== "") proofTestsComplete = false;
+        continue;
+      }
       if (parsed.kind === "grep") {
         // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
         // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
@@ -15904,12 +16001,17 @@ export function reviewReuseReachReader(input: {
         proofTargetSet.add(repoPath(parsed.label));
         continue;
       }
+      // The title search reads THIS checkout's `test/`, which is core's corpus: a product's title cannot be located in it.
+      if (parsed.runner === "vitest") {
+        proofTestsComplete = false;
+        continue;
+      }
       const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
       if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
       else proofTestsComplete = false;
     }
     const proofTargets = [...proofTargetSet].sort();
-    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles, suiteRoots ?? []);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);
@@ -17394,6 +17496,47 @@ export function openPrsBehindMain(
     });
   }
   return out;
+}
+
+/** PRIMARY CONTROL: how many changed-file sources one pass reads from GitHub at once. */
+const READY_SOURCE_READS_AT_ONCE = 4;
+
+/** `facts` with every source `select` asks for already read, off the loop. `select` runs on the sources read so far and the ones
+ *  it lacks are recorded; those are read, and it runs again for the PRs that asked, until none asks. `held` keeps the pass's
+ *  answers by `<head>:<path>`, a failed read as unread, so no path is asked for twice in a pass. */
+async function readySourcesRead(
+  prs: readonly OpenPrView[],
+  facts: ReadyRefreshFacts,
+  read: SweepDeps["readPrFileSource"],
+  select: (prs: readonly OpenPrView[], facts: ReadyRefreshFacts) => unknown,
+  held = new Map<string, string | undefined>(),
+): Promise<ReadyRefreshFacts> {
+  if (read === undefined) return facts;
+  const asked = new Map<string, { pr: OpenPrView; path: string }>();
+  const reaches = new Map<OpenPrView, boolean>(); // one ledger scan per PR, however often `select` runs
+  const settled: ReadyRefreshFacts = {
+    ...facts,
+    reachesMergeStep: (pr) => {
+      if (!reaches.has(pr)) reaches.set(pr, facts.reachesMergeStep?.(pr) === true);
+      return reaches.get(pr)!;
+    },
+    readSource: (pr, path) => {
+      const key = `${pr.headSha}:${path}`;
+      if (!held.has(key)) asked.set(key, { pr, path });
+      return held.get(key);
+    },
+  };
+  for (let asking = prs; asking.length > 0;) {
+    asked.clear();
+    select(asking, settled);
+    const missing = asked.entries(); // shared, so each worker takes the next one
+    await Promise.all(Array.from({ length: Math.min(READY_SOURCE_READS_AT_ONCE, asked.size) }, async () => {
+      for (const [key, { pr, path }] of missing) held.set(key, await read(pr, path));
+    }));
+    const heads = new Set([...asked.values()].map(({ pr }) => pr.headSha));
+    asking = asking.filter((pr) => heads.has(pr.headSha));
+  }
+  return settled;
 }
 
 /** W1-T3830 — a capped PR whose head carries an older task contract than main. Only update-branch brings the
@@ -20724,6 +20867,12 @@ export interface CiGateRollupReadOptions {
   allAttempts?: boolean;
 }
 
+/** W1-T16018: what a fresh ops catalog read said of a task's contract. `code` is a closed ops catalog outcome, never transport text. */
+export type FreshTaskContractRevision =
+  | { outcome: "revision"; revision: string }
+  | { outcome: "absent" }
+  | { outcome: "unreadable"; code: string };
+
 export interface SweepDeps {
   conflictGardenRepository?: {
     prPrefix: string;
@@ -20749,6 +20898,9 @@ export interface SweepDeps {
   /** W1-T3830: the task contract revision committed at a capped PR's head, or why it is unreadable. */
   readTaskContractAtHead?: (pr: OpenPrView) => Promise<{ revision: string } | { unreadable: string }>;
   readTaskSemanticRevision?: (taskId: string) => string | undefined;
+  /** W1-T16018: the task contract revision a fresh ops catalog read holds, asked only for an open escalation past
+   *  {@link HELD_ESCALATION_SLO_MS} whose issue recorded one. Omitted: the pass's own revision stands, as before. */
+  readFreshTaskContractRevision?: (taskId: string) => Promise<FreshTaskContractRevision>;
   headContractRefreshFor?: (pr: OpenPrView) => SweepDeps["updateBranch"];
   headContractOpsScopeRefreshFor?: (pr: OpenPrView) =>
     { revision: string; updateBranch: NonNullable<SweepDeps["updateBranch"]>; isCurrent: () => boolean } | undefined;
@@ -20798,6 +20950,8 @@ export interface SweepDeps {
   /** W1-T5403 — risk-judge a head whose run ended `handed_off`, once, before the `mergeable` arm.
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
+  /** W1-T19179 — settle a stop that holds this head after its fix round, beside the pass. Omitted, the stop stands. */
+  settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
    *  the judge about. Omitted, only the PRs a run handed off are asked about. */
   outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin">) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
@@ -20965,6 +21119,8 @@ export interface SweepDeps {
      *  W1-T15702: `childRunId` is the admission holder's `run_id` the child adopts, which identifies that entry. */
     | { admitted: true; release?: () => void; handOff?: (childRunId?: string) => void }
     | { admitted: false; reason: string };
+  /** W1-T15998: set only by a light pass, on a red or conflicting head ({@link fixClaimTurns}). */
+  fixClaimTurn?: FixClaimTurn;
   /** Shared by the sweep and its hosted children before either charges a fix admission. */
   fixAdmissionLockDir?: string;
   /** W1-T13991 — the live fix round already waiting on CI for this PR's head, which takes its new failure
@@ -21217,7 +21373,7 @@ export interface SweepDeps {
    *  `judge-unavailable`, a visible third value that never refreshes. */
   refreshJudge?: RefreshJudge;
   /** W1-T6022 — a changed file's source at the PR head, for the ready refresh's reach rule. */
-  readPrFileSource?: (pr: OpenPrView, path: string) => string | undefined;
+  readPrFileSource?: (pr: OpenPrView, path: string) => string | undefined | Promise<string | undefined>;
   /** W1-T2999 — before escalating a dirty PR on a fleet-owned `run-<id>-<epoch>` head, try the
    *  one safe mechanical repair: rebase that head onto current main and push it back with an explicit lease pinned to the observed head sha. A `"rebased"` result stands down the
    *  escalation for this pass so GitHub reruns checks on the new head. Every other outcome falls
@@ -22275,7 +22431,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true }
+export interface JudgmentAsked { handoff: string; record?: true; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22309,6 +22465,7 @@ export function riskJudgeHandedOffHead(
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
+          if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
           if (asked?.record !== true) log(step, row);
           else if (step === "risk_judge.decision" && row.availability !== "unavailable") log(RISK_RECORDED_STEP, row);
         },
@@ -22378,6 +22535,8 @@ export interface HandedOffHeadJudgmentPool {
   readonly schedule: (ms: number, fire: () => void) => () => void;
   readonly flights: Map<string, HandedOffHeadJudgmentFlight>;
   readonly settled: Map<string, Exclude<HandedOffHeadJudgment, { action: "unavailable" }>>;
+  /** W1-T19179 — when a head's judge first could not be asked, in this process; kept until it answers or the head is gone. */
+  readonly unaskedSince: Map<string, number>;
   openHeads?: ReadonlySet<string>;
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
@@ -22400,6 +22559,7 @@ export function handedOffHeadJudgmentPool(
     ...over,
     flights: new Map(),
     settled: new Map(),
+    unaskedSince: new Map(),
     goAheadListeners: new Set(),
   };
 }
@@ -22430,7 +22590,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), goAheadListeners: new Set() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), unaskedSince: new Map(), goAheadListeners: new Set() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22498,6 +22658,8 @@ function startHandedOffHeadJudgment(
     if (flight.settled !== undefined) return;
     flight.settled = judgment;
     pool.flights.delete(key);
+    if (judgment.action !== "unavailable") pool.unaskedSince.delete(key);
+    else if (!pool.unaskedSince.has(key)) pool.unaskedSince.set(key, systemClock.now());
     cancelBound();
     const open = pool.openHeads === undefined || pool.openHeads.has(key);
     if (judgment.action !== "unavailable" && open && record !== true) {
@@ -22523,7 +22685,8 @@ function startHandedOffHeadJudgment(
   };
   cancelBound = pool.schedule(pool.timeoutMs, flight.expire);
   try {
-    judge(pr, controller.signal, { handoff, ...(record === true ? { record } : {}) }).then(settle, threw);
+    const since = pool.unaskedSince.get(key);
+    judge(pr, controller.signal, { handoff, ...(record === true ? { record } : {}), ...(since === undefined ? {} : { waitedMs: systemClock.now() - since }) }).then(settle, threw);
   } catch (error) {
     threw(error); // a synchronous throw is ledgered unavailable exactly as a rejection is
   }
@@ -26658,6 +26821,18 @@ export function productionFixMemoryCalm(
   return memory.someAvg10 <= policy.psiSomeAvg10Max && (memory.fullAvg10 ?? 0) <= policy.psiFullAvg10Max;
 }
 
+/** The admission holder each kept run's contract names, or `null` for none, by runs folder and run. A contract is only ever
+ *  written again with another engine, so its holder does not change. */
+const runContractHolders = new Map<string, Map<string, string | null>>();
+
+/** The one holder a contract's text names, as JSON writes it; `null` for none, `undefined` when the text does not settle it. */
+function contractHolderIn(text: string): string | null | undefined {
+  if (!text.endsWith("}\n")) return undefined;
+  if (!text.includes("fixAdmissionOwner")) return null;
+  const named = [...text.matchAll(/"fixAdmissionOwner":\{"run_id":("(?:[^"\\]|\\.)*")/g)];
+  return named.length === 1 && text.split("fixAdmissionOwner").length === 2 ? named[0]![1]! : undefined;
+}
+
 /** W1-T15702: the memory entry id named by the run contract of the fix child that adopts admission `ownerRunId`: the
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
@@ -26670,10 +26845,19 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
     void error; // No readable run directory: the child is not identified, so its hand-off stays charged whole.
     return undefined;
   }
+  const kept = runContractHolders.get(runs) ?? new Map<string, string | null>();
+  runContractHolders.set(runs, kept);
+  const present = new Set(names);
+  for (const name of kept.keys()) if (!present.has(name)) kept.delete(name);
   for (const name of names) {
+    const known = kept.get(name);
+    if (known !== undefined && known !== holder) continue;
     try {
       const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
-      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      // Every kept run has a contract, and one names this holder. Reading them all for each lookup held core's loop 10.4 s
+      // in 2.4 h on 2026-12-27, so each is read until its holder is known.
+      const named = contractHolderIn(text);
+      if (named !== undefined) kept.set(name, named);
       if (!text.includes(holder)) continue;
       const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
@@ -28135,6 +28319,40 @@ export function sweepWalkOrder(prs: readonly Pick<OpenPrView, "createdAt" | "prN
   return orderPendingReviews(prs.map((pr, index) => ({ pr, index }))).map((job) => job.index);
 }
 
+/** One head's turn to claim fix capacity: `wait` resolves once every longer-waiting head of the same light pass has
+ *  given its turn up, and `done` gives up this one. */
+export interface FixClaimTurn { wait: () => Promise<void>; done: () => void }
+
+/** W1-T15998: a light pass runs one `runSweep` per pull request, so fix capacity went to whichever walk reached its
+ *  claim first, and a head that had waited an hour lost to one opened a minute ago. Each red (checks or review) or
+ *  conflicting head now claims after those waiting longer, counted from the later of its opening and its latest fix
+ *  round. Other heads get no turn. A turn only orders the claims: every refusal is still the claim's own. */
+export function fixClaimTurns(prs: readonly OpenPrView[], lines: ReadonlyArray<Record<string, unknown>>): Map<number, FixClaimTurn> {
+  const rounds = lines.filter((line) => line.step === "fix.dispatch" || line.step === "fix.done");
+  const waitingSince = (pr: OpenPrView): number => {
+    let since = Date.parse(pr.createdAt ?? "") || 0;
+    for (const row of rounds) {
+      // A fix round names its PR by `repair_pr_url` as often as by `pr_number`; a row naming none joins by task.
+      const prNumber = rowPrNumber(row);
+      const mine = prNumber === undefined ? pr.taskId !== undefined && row.task_id === pr.taskId : prNumber === pr.prNumber;
+      if (mine) since = Math.max(since, Date.parse(String(row.ts)) || 0);
+    }
+    return since || Number.MAX_SAFE_INTEGER;
+  };
+  const ordered = prs
+    .filter((pr) => pr.checksState === "red" || pr.reviewState === "failure" ||
+      withInheritedMergeState(pr, lines).pr.mergeState === "dirty")
+    .sort((a, b) => waitingSince(a) - waitingSince(b) || a.prNumber - b.prNumber);
+  let ahead: Promise<unknown> = Promise.resolve();
+  return new Map(ordered.map((pr) => {
+    const before = ahead;
+    let done!: () => void;
+    const own = new Promise<void>((resolve) => { done = resolve; });
+    ahead = Promise.all([before, own]);
+    return [pr.prNumber, { wait: async () => { await before; }, done }];
+  }));
+}
+
 function effectiveReviewWidth(
   deps: SweepDeps,
   policy: SweepPolicy,
@@ -29058,6 +29276,7 @@ async function runSweepPinned(
     const openHeads = new Set(openPrs.map(mergeBaseKey));
     judgmentPool.openHeads = openHeads;
     for (const key of judgmentPool.settled.keys()) if (!openHeads.has(key)) judgmentPool.settled.delete(key);
+    for (const key of judgmentPool.unaskedSince.keys()) if (!openHeads.has(key)) judgmentPool.unaskedSince.delete(key);
     for (const key of mergeBases.keys()) if (!openHeads.has(key)) mergeBases.delete(key);
     if (mergeBases.size === 0) strikeLadderMergeBases.delete(deps.ledgerPath);
   }
@@ -29145,6 +29364,43 @@ async function runSweepPinned(
       openEscalationHistory.set(key, history);
     }
     return openEscalationStandDownSince(history, taskId, pr.headSha, pr.prNumber);
+  };
+  // W1-T16018: the fresh catalog read the held-escalation SLO rechecks against, asked at most once per task in a pass.
+  const freshContractReads = new Map<string, Promise<FreshTaskContractRevision>>();
+  const readFreshContract = (taskId: string): Promise<FreshTaskContractRevision> => {
+    let read = freshContractReads.get(taskId);
+    if (read === undefined) {
+      // A throwing seam reads as unreadable: the stand-down is kept exactly as for an absent revision.
+      read = Promise.resolve().then(() => deps.readFreshTaskContractRevision!(taskId))
+        .catch((): FreshTaskContractRevision => ({ outcome: "unreadable", code: "read_failed" }));
+      freshContractReads.set(taskId, read);
+    }
+    return read;
+  };
+  /** The issue and revision `openEscalationStandDownReason` judges an open escalation by, past the SLO. The issue is the one
+   *  this pass's own revision selects (as before), else any that matches without a contract; an issue recording none skips
+   *  the fresh read. Once read, an open issue recording exactly the fresh revision is the one judged, so an older issue of a
+   *  contract that was amended and reverted still holds. An unreadable or absent fresh read gives no revision. */
+  const recheckHeldEscalationRevision = async (pr: OpenPrView, issues: OpenIssue[], keyFor: (revision?: string) => EscalationDedupKey,
+    passRevision: string | undefined): Promise<{ issue: OpenIssue | undefined; current: string | undefined }> => {
+    let issue = matchDuplicateEscalation(keyFor(passRevision), issues) ?? matchDuplicateEscalation(keyFor(undefined), issues);
+    if (issue === undefined) return { issue, current: undefined };
+    const taskId = escalationTaskIdFor(pr);
+    const recorded = escalationContractRevision(issue.body);
+    let fresh: FreshTaskContractRevision | undefined;
+    if (recorded !== undefined) fresh = await readFreshContract(taskId);
+    if (fresh?.outcome === "revision" && fresh.revision !== recorded) {
+      const agreeing = matchDuplicateEscalation(keyFor(fresh.revision), issues);
+      if (agreeing !== undefined && escalationContractRevision(agreeing.body) === fresh.revision) issue = agreeing;
+    }
+    const kept = escalationContractRevision(issue.body);
+    const outcome = fresh === undefined ? "skipped" : fresh.outcome === "revision"
+      ? (fresh.revision === kept ? "equal" : "changed") : fresh.outcome;
+    appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId, task_id: taskId,
+      step: "sweep.held_escalation.recheck", pr_number: pr.prNumber, head_sha: pr.headSha,
+      recorded: recorded === undefined ? "missing" : "present", outcome,
+      ...(fresh?.outcome === "unreadable" ? { outcome_code: fresh.code } : {}) });
+    return { issue, current: fresh?.outcome === "revision" ? fresh.revision : undefined };
   };
   let contractHoldRefreshSpent = false;
   // W1-T10608: at most one design-hold main adoption per pass, so a main fix never fans out update-branch.
@@ -31034,6 +31290,7 @@ async function runSweepPinned(
       return `fix context unbound (${unbound}) — re-derived next pass`;
     }
     const admission = claimFixAdmission?.(pr);
+    deps.fixClaimTurn?.done();
     if (admission?.admitted === false) {
       claim.release();
       return admission.reason;
@@ -31239,6 +31496,7 @@ async function runSweepPinned(
   }
 
   async function resumeHandedOffFix(pr: OpenPrView, handoff: FixCiWaitHandoff, state: "green" | "red"): Promise<string | undefined> {
+    if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
     const claim = claimFixDispatch(pr, false, true);
     if (!claim.ok) return claim.reason;
     try {
@@ -31877,6 +32135,8 @@ async function runSweepPinned(
   const rederivedPrs = new Set<number>();
   const admissionFinalizations: Array<() => Promise<void>> = [];
   let walkEndedAt: number | undefined;
+  /** W1-T19179 — the stops an operator's own arm released during this pass, which `ledgerLines` does not show yet. */
+  const overriddenStops = new Set<number>();
   for (let walkStep = 0; walkStep < walkOrder.length; walkStep++) {
     const prIndex = walkOrder[walkStep];
     if (walkOrder[walkStep - 1] !== prIndex && endsForRestart("walk", walkOrder.length - walkStep)) {
@@ -32932,6 +33192,7 @@ async function runSweepPinned(
             continue;
           }
           const mainRed = planConflictRound ? undefined : await planRoundHeldByMainRed(pr);
+          if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
           const claimed = mainRed === undefined ? claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) }) : undefined;
           if (claimed === undefined) {
             baseRedStandDownPrs.add(pr.prNumber);
@@ -33378,10 +33639,17 @@ async function runSweepPinned(
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
-        const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
-          pr.mergeConflict !== undefined, isBlockedCi(pr), readRevisionForConflict());
-        const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
-          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
+        // W1-T16018: with the fresh read wired, the recorded contract revision is compared with a fresh catalog read
+        // instead of this pass's own (possibly stale) one.
+        const keyFor = (revision?: string) => fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
+          pr.mergeConflict !== undefined, isBlockedCi(pr), revision);
+        const passRevision = readRevisionForConflict();
+        const rechecked = deps.readFreshTaskContractRevision === undefined ? undefined
+          : await recheckHeldEscalationRevision(pr, issues, keyFor, passRevision);
+        const openIssue = rechecked === undefined ? matchDuplicateEscalation(keyFor(passRevision), issues) : rechecked.issue;
+        const currentRevision = rechecked === undefined ? passRevision : rechecked.current;
+        const stillOpen = openEscalationStandDownReason(pr.headSha, openIssue,
+          currentRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
             ...(conflictAsked ? { conflictRound: true as const } : {}) },
           isBlockedCi(pr) ? redCheckNames(pr) : undefined, pr.pendingAnswer) !== undefined;
         if (stillOpen) {
@@ -33617,6 +33885,7 @@ async function runSweepPinned(
                 pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, by: seen.by, reason: seen.reason,
                 ...(issueUrl ? { issue_url: issueUrl } : {}) });
               refused = false;
+              overriddenStops.add(pr.prNumber);
             } catch (e) {
               // Refused still: a release the ledger cannot hold would not survive the next pass.
               handArmStands = `override row not written: ${String((e as Error)?.message ?? e)}`;
@@ -33691,6 +33960,10 @@ async function runSweepPinned(
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
         riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
+        const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
+          deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
+          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
@@ -33699,7 +33972,7 @@ async function runSweepPinned(
             ? `risk judge escalated this head, no operator override recorded — see ${issueUrl}`
             : "risk judge escalated this head, no operator override recorded") +
             (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`) +
-            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`));
+            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`) + settling);
         }
         if (riskStopFixDue) alreadyDone = false;
         const idleEligible = armedByGitHub && !refused && hold === undefined && stackParentWithdrawal === undefined;
@@ -34242,6 +34515,7 @@ async function runSweepPinned(
                   standDownReason = hold;
                   break;
                 }
+                if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
                 const fixClaim = claimFixDispatch(pr);
                 if (!fixClaim.ok) {
                   acted = false;
@@ -34765,6 +35039,7 @@ async function runSweepPinned(
                   break;
                 }
                 if (!await askProgress()) break;
+                if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
                 const codeqlClaim = claimFixDispatch(pr);
                 if (!codeqlClaim.ok) {
                   acted = false;
@@ -35768,6 +36043,7 @@ async function runSweepPinned(
               // W1-T2520 — THE FIX-DISPATCH CLAIM. See {@link claimFixDispatch} for why a claim alone, without the fresh re-read it also performs, would not have stopped the
               // observed race. A refusal spends nothing and stands down like any declined lane.
               if (standDownForNewPathRefusal()) break;
+              if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
               const fixClaim = claimFixDispatch(pr, proofRepairRoute !== undefined && !proofRepairActive);
               if (!fixClaim.ok) {
                 acted = false;
@@ -35975,6 +36251,7 @@ async function runSweepPinned(
                 standDownReason = conflictedDeclineHold.reason;
                 break;
               }
+              if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
               const conflictedFixClaim = admitConflictWorker(pr, ownedRound?.kind, true);
               if (!conflictedFixClaim.ok) {
                 acted = false;
@@ -37336,6 +37613,12 @@ async function runSweepPinned(
     // W1-T11171: only a gated (light) pass has conflict shares to report.
     ...(deps.actionable !== undefined ? { light_conflict_acted: lightConflictActed, light_conflict_deferred: lightConflictDeferred } : {}),
   });
+  // W1-T19179: every open PR, not the mergeable ones alone — a red or conflicting head can hold a stop as well.
+  for (const pr of deps.dryRun ? [] : openPrs) {
+    // Asked first, so a pass with no stop derives no plan digest here.
+    if (pr.autoMergeArmed === true || overriddenStops.has(pr.prNumber) || !prior.riskRefused.has(`${pr.prNumber}@${pr.headSha}`)) continue;
+    if (riskRefusalStands(ledgerLines, prior.riskRefused, pr, deps.planContextDigestFor?.(pr))) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
+  }
   // W1-T520 — the stall report. One line PER STALLED PR naming both facts, and NOTHING when the
   // set is empty. Emitted through `appendLine`, the durable sink, because `log` is an optional hook
   // a caller may leave unwired. This REPORTS the whole set; the lane below ACTS, on one of them.
@@ -37377,15 +37660,16 @@ async function runSweepPinned(
         && line.outcome === "guarded" && line.counterfactual_selected_without_pending_guard === true)
         recordedPendingGuards.add(JSON.stringify([line.pr_url, line.pr_number, line.head_sha]));
     }
-    const readyFacts: ReadyRefreshFacts = {
+    const unreadFacts: ReadyRefreshFacts = {
       incidentHold: readyCandidate && deps.readActionsStatusSummary !== undefined &&
         actionsIncidentHoldDecision(await readActionsIncident(), undefined, now) === "hold",
       spentHeads: spentRefreshHeads,
-      readSource: deps.readPrFileSource,
       ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
       reachesMergeStep: mergeStepReader(ledgerLines, policy, now),
     };
     const taskContractAdvance = await readTaskContractAdvance(refreshPrs, deps, spentRefreshHeads);
+    const readyFacts = await readySourcesRead(refreshPrs, unreadFacts, deps.readPrFileSource, (prs, facts) =>
+      openPrsBehindMain(prs, behindMainByPr, policy, new Set(), deps.baseChangedFilesByPr, facts));
     // W1-T5903: a behind-main candidate whose base requires a merge queue stands down; ONE
     // `sweep.update_branch.skipped_queue` row per PR and head names it. A queue read that throws reads as "no queue", so the pre-queue refresh is unchanged.
     const queuedPrNumbers = new Set<number>();
@@ -37921,17 +38205,20 @@ export class LightPassStageTiming {
 const liveLightPassBatches = new Map<string, { scope: string; tickId?: string; startedAtMs: number; peak: number }>();
 
 /** W1-T7214: the ready-overlap heads one light refresh chooses among, minus W1-T5921's spent (PR, head) keys. */
-function readyOverlapCandidates(
+async function readyOverlapCandidates(
   openPrs: readonly OpenPrView[],
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   deps: Pick<SweepDeps, "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy,
-): ArmedStalledPr[] {
+  held?: Map<string, string | undefined>,
+): Promise<ArmedStalledPr[]> {
   const spentHeads = refreshSpentHeads(ledgerLines);
-  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
+  const facts: ReadyRefreshFacts = { spentHeads, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
     reachesMergeStep: mergeStepReader(ledgerLines, policy, clockFromMillisFn(deps.now).now()) };
-  return openPrsBehindMain(openPrs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(),
-    deps.baseChangedFilesByPr, facts).filter((c) => c.updateReason === "ready-overlap");
+  const select = (prs: readonly OpenPrView[], ready: ReadyRefreshFacts) =>
+    openPrsBehindMain(prs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(), deps.baseChangedFilesByPr, ready);
+  return select(openPrs, await readySourcesRead(openPrs, facts, deps.readPrFileSource, select, held))
+    .filter((c) => c.updateReason === "ready-overlap");
 }
 
 /** W1-T9595: the `<pr>@<head>` keys the latest light-pass refresh admission left waiting for a refresh. */
@@ -37945,13 +38232,13 @@ export function refreshAdmissionWaiters(lines: ReadonlyArray<Record<string, unkn
 /** W1-T11510 — the select half of {@link runLightPassReadyRefresh}, for a pass that may arm but never refresh:
  *  every head the ordinary pass's refresh could pick, and the refresh admission's waiters, from ONE ledger read.
  *  It calls no update-branch. */
-export function selectLightPassReadyOverlap(
+export async function selectLightPassReadyOverlap(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
-): { selected: ArmedStalledPr[]; waiting: Set<string> } {
+): Promise<{ selected: ArmedStalledPr[]; waiting: Set<string> }> {
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-  return { selected: deps.baseChangedFilesByPr === undefined ? [] : readyOverlapCandidates(openPrs, lines, deps, policy),
+  return { selected: deps.baseChangedFilesByPr === undefined ? [] : await readyOverlapCandidates(openPrs, lines, deps, policy),
     waiting: refreshAdmissionWaiters(lines) };
 }
 
@@ -38129,14 +38416,15 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const now = clockFromMillisFn(deps.now).now();
     const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
     let ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
-    let candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+    const sources = new Map<string, string | undefined>();
+    let candidates = await readyOverlapCandidates(openPrs, ledgerLines, deps, policy, sources);
     if (candidates.length === 0) return undefined;
     const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const readPosted = () => recordPostedPassesBeforeRefresh(candidates, byNumber, deps, ledgerLines, postedPassReadMaxMs);
     const posted = await (timing ? timing.measure("ready_posted_pass", readPosted) : readPosted());
     if (posted.recorded) {
       ledgerLines = readLedger();
-      candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+      candidates = await readyOverlapCandidates(openPrs, ledgerLines, deps, policy, sources);
       if (candidates.length === 0) return undefined;
     }
     if (deps.readActionsStatusSummary !== undefined) {
@@ -39897,6 +40185,8 @@ async function runSweepLightPassCore(
       .map((pr) => pr.prNumber),
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
+  // A plan PR waits on its merge turn, so it takes no claim turn: the two orders could wait on each other.
+  const claimTurns = fixClaimTurns(openPrs.filter((pr) => !planMergeSequence.has(pr.prNumber)), selectionLedgerLines);
   stageTiming?.mark("fan_out_start");
   // Started here and awaited below, once this pass's refill is armed: a slot freed while a slow walk runs is refilled then.
   let fanOutRunning = true;
@@ -39972,6 +40262,8 @@ async function runSweepLightPassCore(
       }
       const startTimer = reviewStartTimers.get(pr.prNumber);
       if (startTimer !== undefined) Object.assign(scopedDeps, reviewStartSeams(startTimer, deps.markPrelude));
+      const fixClaimTurn = claimTurns.get(pr.prNumber);
+      scopedDeps.fixClaimTurn = fixClaimTurn;
       const planMergeTurn = planMergeSequence.get(pr.prNumber);
       if (planMergeTurn !== undefined) {
         // W1-T5901: the plan-merge owner preserves one-at-a-time merge-queue/safety behavior; a measured
@@ -40096,6 +40388,7 @@ async function runSweepLightPassCore(
         }
         return summary;
       }).finally(() => {
+        fixClaimTurn?.done();
         planMergeTurn?.finish();
         if (pr.prNumber === lastPlanMergeNumber) releasePlanMerge();
         if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
@@ -40108,6 +40401,7 @@ async function runSweepLightPassCore(
         const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
         lightPassMemoryWaits.set(key, hold);
         memoryDetachedNumbers.add(pr.prNumber);
+        fixClaimTurn?.done(); // a walk waiting on memory admission holds no other head's claim
         detachSweepAction(settled.finally(() => {
           if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
         }), { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}`, startedAtMs });
@@ -42467,7 +42761,8 @@ function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
   for (const row of rows) {
     if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
-    if (row.step === RISK_STOP_CHECKED_STEP) cursor.riskChecked.add(String(row.pull_request));
+    // W1-T19179: a stop the second model lifted is checked on main too, so a wrong lift shows up as a disagreement of two labels.
+    if (row.step === RISK_STOP_CHECKED_STEP && row.decided_by !== "second_opinion") cursor.riskChecked.add(String(row.pull_request));
     const key = prUrlKey(row.pr_url);
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
