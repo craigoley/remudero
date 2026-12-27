@@ -7712,8 +7712,14 @@ function ciEvidenceDisagreementObservation(args: {
  * task's rationale. `prUrlTarget` parses owner/repo/number from the URL every call site here already passes; a URL that fails to parse is treated exactly
  * like a failed fetch (`ok:false`), never a crash, mirroring the pre-existing catch-and-fail-open contract.
  */
-function ghLiveState(prUrl: string): LiveStateResult {
-  return runStepsSync(liveStateSteps(prUrl, ghJson));
+function ghLiveState(prUrl: string, fresh?: true): LiveStateResult {
+  // W1-T15876: `fresh` asks the broker to revalidate; absent, the read is the one it always was.
+  return runStepsSync(liveStateSteps(prUrl, args => ghJson(args, undefined, undefined, undefined, fresh === true ? { fresh: true } : {})));
+}
+
+/** W1-T15876: the fix-rung spend reader — {@link ghLiveState} with forced revalidation (W1-T177: a terminal state is re-read fresh). */
+export function ghLiveStateFresh(prUrl: string): LiveStateResult {
+  return ghLiveState(prUrl, true);
 }
 
 export function ghLiveStateAsync(prUrl: string, fresh?: true): Promise<LiveStateResult> {
@@ -8719,11 +8725,12 @@ export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskComman
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
   // Upgrade the extracted run verb's production readers while preserving injected readers.
-  const daemonReaders = opts.deps.readLiveState === ghLiveState;
+  const freshReaders = opts.deps.readLiveState === ghLiveStateFresh;
+  const daemonReaders = freshReaders || opts.deps.readLiveState === ghLiveState;
   const deps: typeof opts.deps = {
     ...opts.deps,
-    ...(daemonReaders ? { readLiveState: ghLiveStateAsync,
-      readPrerequisiteState: (n: number) => ghLiveStateAsync(new URL(String(n), opts.prUrl).href) } : {}),
+    ...(daemonReaders ? { readLiveState: (prUrl: string) => ghLiveStateAsync(prUrl, freshReaders ? true : undefined),
+      readPrerequisiteState: (n: number) => ghLiveStateAsync(new URL(String(n), opts.prUrl).href, freshReaders ? true : undefined) } : {}),
     ...(opts.deps.readRoundCommits === readFixRoundCommitsViaGit
       ? { readRoundCommits: (wt: string, since: string) => readFixRoundCommitsViaGitAsync(wt, since, git) } : {}),
   };
@@ -45275,6 +45282,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     waitForCiGreen,
     runReview,
     ghLiveState,
+    ghLiveStateFresh,
     ghLiveHead,
     captureWorktreeSnapshotViaGit,
     ghUpdateBranch,

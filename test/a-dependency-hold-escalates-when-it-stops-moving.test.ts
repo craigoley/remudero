@@ -11,7 +11,7 @@ function fixture(t: TestContext) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ledger = join(root, "state", "ledger.ndjson");
   const statePath = join(dirname(ledger), "dep-review-holds", "craigoley", "remudero", "PR9818.json");
-  let now = Date.now(), attempt = 1, head = "a".repeat(40), red = true;
+  let now = Date.now(), attempt = 1, head = "a".repeat(40), red = true, running = false;
   let prNumber = 9818;
   let taskPrState = "OPEN", taskAttempt = 1, refreshAllowed = true;
   const opened: string[] = [], closed: string[] = [], captured: string[] = [], updates: string[] = [];
@@ -37,8 +37,8 @@ function fixture(t: TestContext) {
     : ({ number: prNumber, url: `https://github.com/craigoley/remudero/pull/${prNumber}`,
     title: "build(deps): bump example from 1.0.0 to 1.0.1", body: "", headRefOid: head,
     author: { login: "app/dependabot" }, statusCheckRollup: [{ name: "ci-gate",
-      conclusion: red ? "FAILURE" : "SUCCESS", checkRunId: attempt,
-      externalId: `run:100:${attempt}:job:${attempt}`, completedAt: new Date(started + attempt).toISOString() }] });
+      status: running ? "IN_PROGRESS" : "COMPLETED", conclusion: running ? null : red ? "FAILURE" : "SUCCESS", checkRunId: attempt,
+      externalId: `run:100:${attempt}:job:${attempt}`, completedAt: running ? undefined : new Date(started + attempt).toISOString() }] });
   const state = (number = 9818) => JSON.parse(readFileSync(join(dirname(statePath), `PR${number}.json`), "utf8"));
   return { root, statePath, opened, closed, captured, updates, state,
     task: (feedbackId = "fb-repair") => {
@@ -56,7 +56,8 @@ function fixture(t: TestContext) {
     run: (...flags: string[]) => depReviewCommand(String(prNumber), ["--repo", "remudero", ...flags], deps),
     selectPr: (number: number) => { prNumber = number; },
     advance: (ms = 600_000) => { now += ms; }, retry: () => { attempt++; },
-    recover: () => { red = false; }, failChecks: () => { red = true; }, newHead: () => { head = "b".repeat(40); },
+    recover: () => { red = false; running = false; }, failChecks: () => { red = true; running = false; },
+    runChecks: () => { red = false; running = true; }, newHead: () => { head = "b".repeat(40); },
     patch: (extra: object) => writeFileSync(statePath, JSON.stringify({ ...state(), ...extra })),
     proposal: (status = "new") => {
       mkdirSync(join(root, "plan", "feedback"), { recursive: true });
@@ -68,6 +69,64 @@ function fixture(t: TestContext) {
     },
   };
 }
+
+test("a hold whose checks are still running opens no page on its second pass", async (t) => {
+  const f = fixture(t);
+  f.runChecks();
+  assert.equal(await f.run(), 1);
+  assert.equal(f.opened.length, 0);
+  f.advance();
+  assert.equal(await f.run(), 1);
+  assert.equal(f.opened.length, 0);
+  assert.equal(f.state().progress.remedies.checks.active, true);
+  assert.match(f.state().progress.remedies.checks.evidence, /selected check evidence is pending/);
+  f.advance(2 * 86_400_000);
+  await f.run();
+  assert.equal(f.opened.length, 0, "without a recovered wait there is no guessed timeout");
+
+  await t.test("state saved without a checks remedy is still readable", async (t) => {
+    const legacy = fixture(t);
+    await legacy.run();
+    assert.deepEqual(legacy.state().progress.remedies, {});
+    legacy.runChecks();
+    assert.equal(await legacy.run(), 1);
+    await legacy.run();
+    assert.equal(legacy.opened.length, 0);
+    assert.equal(legacy.state().progress.remedies.checks.active, true);
+  });
+});
+
+test("a hold with no failing check that outlasts its recovered wait names its reason", async (t) => {
+  const f = fixture(t);
+  for (const [number, wait] of [[1, 100], [2, 200]]) {
+    f.selectPr(number);
+    f.runChecks();
+    await f.run();
+    f.advance(wait);
+    f.recover();
+    assert.equal(await f.run(), 0);
+    assert.deepEqual(f.state(number).recoveredGaps, { checks: wait });
+  }
+  f.selectPr(9818);
+  f.runChecks();
+  await f.run();
+  f.advance(100);
+  await f.run();
+  assert.equal(f.opened.length, 0, "the longest recovered wait is used");
+  f.advance(100);
+  await f.run();
+  assert.equal(f.opened.length, 0, "the observed maximum is still allowed");
+  f.advance(1);
+  await f.run();
+  assert.equal(f.opened.length, 1);
+  assert.match(f.opened[0], /Blocker: selected check evidence is pending; no success or arm without current green evidence/);
+  assert.match(f.opened[0], /checks stalled.*200 ms/);
+  await f.run();
+  assert.equal(f.opened.length, 1, "the same head asks only once");
+  f.recover();
+  await f.run();
+  assert.equal(f.closed.length, 1);
+});
 
 test("W1-T9818: a dependency hold that stops moving asks at once", async (t) => {
   const f = fixture(t);
