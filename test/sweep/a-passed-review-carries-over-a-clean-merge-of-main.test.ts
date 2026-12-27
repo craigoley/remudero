@@ -87,6 +87,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   ].join("\n");
   const asked: string[][] = [];
   const read = reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan: { tasks: [] } as unknown as Plan,
     repoRoot: process.cwd(),
     readFacts: () => ({ mainChangedFiles: ["src/lib/review.ts"], prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
@@ -111,6 +112,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   // A proof may name its target `./src/...`; GitHub compare names `src/...`. A dot-prefixed grep target and suite path
   // still reach, so the proofs re-run instead of a plain reuse that skips them.
   const dotted = reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan: { tasks: [] } as unknown as Plan,
     repoRoot: process.cwd(),
     readFacts: () => ({ mainChangedFiles: ["src/lib/review.ts", "src/lib/target.ts"], prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
@@ -144,6 +146,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
     "  proof: \"`grep -rn needle src/cli/`\"",
   ].join("\n");
   const operandReach = (mainChangedFiles: string[]) => reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan: { tasks: [] } as unknown as Plan,
     repoRoot: process.cwd(),
     readFacts: () => ({ mainChangedFiles, prFiles: ["src/lib/feature.ts"], blobFallbackPaths: [] }),
@@ -156,6 +159,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   }
   assert.ok((await operandReach([]))!.proofTargetPaths.includes(movedSuite), "the cited path counts beside the resolved one");
   const unresolved = await reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan: { tasks: [] } as unknown as Plan,
     repoRoot: process.cwd(),
     readFacts: () => ({ mainChangedFiles: ["docs/unrelated.md"], prFiles: [], blobFallbackPaths: [] }),
@@ -165,6 +169,7 @@ test("W1-T15392 criterion 1: a judged path main reached keeps the passed verdict
   assert.deepEqual(mainDeltaReachingReview(unresolved!), { counted: [], complete: false },
     "a citation no tree resolves is incomplete, so the proofs still re-run");
   const ownSuite = await reviewReuseReachReader({
+    target: { owner: "craigoley", repo: "remudero" },
     plan: { tasks: [] } as unknown as Plan,
     repoRoot: process.cwd(),
     readFacts: () => ({ mainChangedFiles: ["docs/unrelated.md"], prFiles: ["test/nowhere/no-such-suite.test.ts"], blobFallbackPaths: [] }),
