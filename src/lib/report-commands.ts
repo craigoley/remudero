@@ -695,7 +695,7 @@ function readSupervisorCheckout(output: string, indent: string): string | null {
   if (args?.[1] !== "deploy-run") return null;
   const rest = args.slice(2);
   if (unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"],
-    ["--dry-run", "--image-drift-only"])) return null;
+    ["--dry-run", "--image-drift-only", "--serve-only"])) return null;
   if (rest.includes("--state-root")) {
     const root = flagValue(rest, "--state-root") ?? "";
     return validateDeployStateRoot(root).ok ? resolveInstallRoot({ root }) : null;
