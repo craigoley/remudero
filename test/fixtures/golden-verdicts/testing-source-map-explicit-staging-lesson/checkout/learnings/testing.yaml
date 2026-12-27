@@ -1,0 +1,16 @@
+- id: coverage-line-numbers-need-source-maps
+  subsystem: testing
+  lifecycle: active
+  files: [scripts/diff-coverage.mjs, scripts/coverage-ratchet.mjs]
+  fact: >-
+    Under tsx, coverage line numbers can misreport covered lines; measure coverage with --enable-source-maps and read the lcov only from the same committed tree that the diff was taken from.
+  src: feedback#fb-1789601878740-3711ab
+  cited: "2026-12-27"
+- id: worker-commits-stage-by-explicit-path
+  subsystem: testing
+  lifecycle: active
+  files: [src/run-task.ts]
+  fact: >-
+    Worker-owned commits stage by explicit path rather than git add -A, because a bare add sweeps in placeholders, other sessions' files and unpublished work; commitWorkerEdits passes only the declared paths.
+  src: feedback#fb-1789601878740-3711ab
+  cited: "2026-12-27"

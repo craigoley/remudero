@@ -139,3 +139,32 @@ export function riskStopWeekLine(rows: Iterable<Row>, sinceIso: string): string 
     (unclear === 0 ? "" : `, ${unclear} more could not be settled`) +
     (second.checked === 0 ? "" : `; main disagreed with the second model on ${second.overturned} of ${second.checked}`);
 }
+
+/** W1-T19189: the rows that say what became of the judge's exam. */
+const isRiskExamRow = (row: Row): boolean => row.step === "risk_judge.exam_result" || row.step === "risk_judge.exam_waits";
+
+/** One line on the newest of them: what the last round chose, also when nothing won, or what the next one waits for. */
+export function riskExamWeekLine(rows: Iterable<Row>): string | undefined {
+  let newest: Row | undefined;
+  for (const row of rows) if (isRiskExamRow(row) && (newest === undefined || String(row.ts) > String(newest.ts))) newest = row;
+  if (newest === undefined) return undefined;
+  if (newest.step === "risk_judge.exam_waits") return `safety judge exam: no round, since ${String(newest.reason)}`;
+  const outcome = newest.outcome === "won" ? `${String(newest.candidate)} won` : newest.outcome === "nothing-won" ? "nothing won" : "it decided nothing";
+  return `safety judge exam, round ${String(newest.round)}: ${outcome}, since ${String(newest.reason)}`;
+}
+
+const isLearnedChange = (row: Row): boolean => row.step === "risk_judge.learned_changed";
+
+/** W1-T19191: one line on the week's last change of a learned judge: it goes live, goes back or no longer fits. */
+export function riskLearnedWeekLine(rows: Iterable<Row>): string | undefined {
+  let newest: Row | undefined;
+  for (const row of rows) if (isLearnedChange(row) && (newest === undefined || String(row.ts) > String(newest.ts))) newest = row;
+  if (newest === undefined) return undefined;
+  const became = newest.to === "live" ? "passed its trial" : newest.to === "back" ? "went back" : "was switched off";
+  const rules = newest.now_rules === "policy" ? "the judge of plan/policy.yaml" : String(newest.now_rules);
+  return `safety judge, learned "${String(newest.learned)}" ${became}, since ${String(newest.reason)}; now ruling: ${rules}`;
+}
+
+/** The rows that the judge's weekly lines are made from. */
+export const isRiskWeekRow = (row: Row): boolean =>
+  row.step === RISK_STOP_LABEL_STEP || isRiskExamRow(row) || isLearnedChange(row) || isOwnRiskRuling(row);

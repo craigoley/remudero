@@ -140,7 +140,7 @@ test("W1-T14713 criterion 3: invariant:a-child-is-never-starved-below-its-own-pe
   assert.ok(diedUnder < PARENT_MB, `precondition: the run launched under a derived limit: ${diedUnder}`);
   writeState(statePath, {
     runId: `RUN-${LIVE_LIKE.length}`, pid: 4242, attempt: 1, startedAt: "2026-11-24T11:00:00.000Z", status: "running",
-    phase: { verb: "hand_run_census", heapUsedMb: 990, heapLimitMb: diedUnder + 60, at: "2026-11-24T11:20:00.000Z" },
+    phase: { verb: "verb_census", heapUsedMb: 990, heapLimitMb: diedUnder + 60, at: "2026-11-24T11:20:00.000Z" },
   });
   writeFileSync(
     measurementCadenceChildLogPath(statePath),
@@ -154,7 +154,7 @@ test("W1-T14713 criterion 3: invariant:a-child-is-never-starved-below-its-own-pe
   // A second abort, after a daemon restart (no exit line: the limit comes from the state's phase), rises again.
   writeState(statePath, {
     runId: `RUN-${LIVE_LIKE.length}`, pid: 4243, attempt: 2, startedAt: "2026-11-24T11:30:00.000Z", status: "running",
-    phase: { verb: "hand_run_census", heapUsedMb: 1010, heapLimitMb: restartLimit, at: "2026-11-24T11:50:00.000Z" },
+    phase: { verb: "verb_census", heapUsedMb: 1010, heapLimitMb: restartLimit, at: "2026-11-24T11:50:00.000Z" },
   });
   writeFileSync(measurementCadenceChildLogPath(statePath), "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\n");
   spawn.launch("RUN-NEXT");
@@ -162,7 +162,7 @@ test("W1-T14713 criterion 3: invariant:a-child-is-never-starved-below-its-own-pe
   // A third abort would double past the parent's limit: the parent's limit is the ceiling.
   writeState(statePath, {
     runId: "RUN-NEXT", pid: 4244, attempt: 1, startedAt: "2026-11-24T12:00:00.000Z", status: "running",
-    phase: { verb: "hand_run_census", heapUsedMb: 1020, heapLimitMb: 2 * restartLimit, at: "2026-11-24T12:20:00.000Z" },
+    phase: { verb: "verb_census", heapUsedMb: 1020, heapLimitMb: 2 * restartLimit, at: "2026-11-24T12:20:00.000Z" },
   });
   writeFileSync(measurementCadenceChildLogPath(statePath), "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n");
   spawn.launch("RUN-NEXT");

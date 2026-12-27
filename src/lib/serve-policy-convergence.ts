@@ -192,8 +192,10 @@ export function serveImageSwapFirstSeenMsFromLedger(stateDir: string, actual: st
   }
 }
 
-/** deploy/serve-container.sh's exit when fresh host pressure refuses the replace; nothing was changed. */
+/** deploy/serve-container.sh's exit when fresh host pressure or a daemon container's swap holds the replace; nothing was changed. */
 export const SERVE_REPLACE_HELD_EXIT = 75;
+/** W1-T19316: that script's name for a hold because another daemon's container was absent at one of its readings. */
+const INSTANCE_SWAP_HOLD = "instance_swap";
 
 /** The environment that makes the launcher admit the replace on fresh host pressure, from the budget's existing values. */
 export function serveReplaceAdmissionEnv(policy: HostMemoryBudgetPolicy): string[] {
@@ -526,7 +528,8 @@ export function runServePolicyCycle(
     const held = deps.replaceServe();
     if (held) {
       // W1-T8311: an admission refusal changed nothing; the next tick asks again with a fresh reading
-      const reason = `${decision.reason}, but fresh host pressure refused it (${held.held}: ${held.detail}) — the old console was kept`;
+      const why = held.held === INSTANCE_SWAP_HOLD ? "another daemon's container was being replaced" : "fresh host pressure refused it";
+      const reason = `${decision.reason}, but ${why} (${held.held}: ${held.detail}) — the old console was kept`;
       deps.log("deploy.serve_policy_held", { reason, hold: held.held, ...rows });
       return outcome(false, reason);
     }

@@ -16,7 +16,7 @@ import type { RundownLine } from "./drain.js";
 import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OVERDUE_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
 import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
-import { isOwnRiskRuling, RISK_STOP_LABEL_STEP, riskStopWeekLine } from "./risk-judge-week.js";
+import { isRiskWeekRow, riskExamWeekLine, riskLearnedWeekLine, riskStopWeekLine } from "./risk-judge-week.js";
 import type { LastSeenStore } from "./last-seen.js";
 import {
   decideMeasurementCadence,
@@ -32,6 +32,7 @@ import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
 import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
+import { AFTER_CHECK_STATE_FILE, afterCheckDigestValue } from "./after-check.js";
 
 /**
  * The daily digest (W1-T8): interrupts collapse into one daily message (MASTER-PLAN §4) instead
@@ -1391,16 +1392,15 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   if (!due.fire) return { lines: [], measured: false };
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const sessionIds = new Set<string>();
-  const isRiskRow = (row: LedgerLine): boolean => row.step === RISK_STOP_LABEL_STEP || isOwnRiskRuling(row);
   const read = readDigestWindow(ledgerPath, sinceIso, {
     keep: (row) => {
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
-      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskRow(row);
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskWeekRow(row);
     },
   });
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (isRiskRow(row) || typeof row.run_id !== "string") continue;
+    if (isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
     const runId = row.run_id;
     if (row.step === "fix.done") {
       const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
@@ -1414,8 +1414,10 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       runs.set(runId, { runId, taskClass: typeof row.task_class === "string" ? row.task_class : "unknown" });
     }
   }
-  if (runs.size === 0 && sessionIds.size === 0) return { lines: [], measured: false };
-  const riskLine = riskStopWeekLine(read.lines.filter(isRiskRow), sinceIso); // W1-T19187
+  const riskRows = read.lines.filter(isRiskWeekRow);
+  const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows), riskLearnedWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189, W1-T19191
+  // A week without a run or a session still says what the safety judge did.
+  if (runs.size === 0 && sessionIds.size === 0) return { lines: riskLines, measured: riskLines.length > 0 };
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
@@ -1423,7 +1425,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
-      ...(riskLine === undefined ? [] : [riskLine]),
+      ...riskLines,
     ],
     measured: true,
   };
@@ -1458,11 +1460,14 @@ export function runDigestCadenceReport(opts: {
   const lines = readLedgerLines(opts.ledgerPath);
   const summary = summarize(lines, opts.sinceIso);
   const retros = citeRetrosInWindow(lines, opts.sinceIso);
-  const deterministicItems = digestSummaryToDeterministicItems(summary, opts.sinceIso);
+  const now = systemClock.date();
+  // W1-T19273: read from the pass's own state file beside the ledger, never from ledger rows or archives. Report only.
+  const afterCheck: DeterministicDigestItem = { kind: "deterministic", label: "after-checks", value: afterCheckDigestValue(dirname(opts.ledgerPath), now.getTime()),
+    query: `read ${AFTER_CHECK_STATE_FILE} beside the ledger: scorecard.named of scorecard.merged, and judged[*] with verdict=="did_not_fall" and day>=yesterday` };
+  const deterministicItems = [...digestSummaryToDeterministicItems(summary, opts.sinceIso), afterCheck];
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
-  const now = systemClock.date();
   const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
   const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();

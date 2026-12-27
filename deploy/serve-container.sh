@@ -489,6 +489,11 @@ try {
 NODE
 }
 
+# W1-T19316 -- A DAEMON CONTAINER THAT IS BEING SWAPPED IS NOT A CHANGED PLACEMENT. A recycle leaves its container
+# absent for a few seconds. On 2026-12-27 one such swap between two readings failed a serve replace, and the failure held
+# the next one for an hour. Such a replace is now held, and the next tick asks again. A hold says that the old console was
+# left untouched, so it is given only while that is true: not once docker stop has run.
+SERVE_OLD_STOPPED=0
 foreign_repos_recheck() {
   local i current=""
   [ -n "$FOREIGN_REPOS_REGISTRY_ROWS" ] || return 0
@@ -499,6 +504,10 @@ foreign_repos_recheck() {
   for ((i=0; i<${#FOREIGN_REPOS_NAMES[@]}; i++)); do
     if ! current="$(foreign_repos_snapshot "${FOREIGN_REPOS_DIRS[i]}" "${FOREIGN_REPOS_CONTAINERS[i]}")" ||
        [ "$current" != "${FOREIGN_REPOS_SNAPSHOTS[i]}" ]; then
+      if { [ "$current" = unavailable ] || { [ -n "$current" ] && [ "${FOREIGN_REPOS_SNAPSHOTS[i]}" = unavailable ]; }; } &&
+         [ "${CONTAINER_EXISTS}" -eq 1 ] && [ "${SERVE_OLD_STOPPED}" -eq 0 ]; then
+        serve_replace_hold instance_swap "the ${FOREIGN_REPOS_NAMES[i]} daemon's container was absent at one of two readings, as it is while it is being swapped"
+      fi
       echo "serve-container: REFUSING — instance ${FOREIGN_REPOS_NAMES[i]} repos placement changed or became unavailable." >&2
       exit 1
     fi
@@ -1245,6 +1254,7 @@ serve_blue_green_swap() {
   fi
   echo "serve-container: docker stop ${CONTAINER_NAME} (the replacement already answers for it)"
   registry_shadow_observe serve "$INSTANCE_NAME" "${INSTANCE_GITHUB_REPO:-}" host "$STATE_DIR|$CONTAINER_NAME"
+  SERVE_OLD_STOPPED=1
   docker stop "${CONTAINER_NAME}" >/dev/null || echo "serve-container: WARNING — docker stop ${CONTAINER_NAME} failed; removing it anyway" >&2
   serve_phase_row stop
   docker rm -f "${CONTAINER_NAME}" >/dev/null
@@ -1285,6 +1295,7 @@ if [ "${CONTAINER_EXISTS}" -eq 1 ]; then
   echo "serve-container: docker stop ${CONTAINER_NAME}"
   registry_shadow_observe serve "$INSTANCE_NAME" "${INSTANCE_GITHUB_REPO:-}" host "$STATE_DIR|$CONTAINER_NAME"
   SERVE_PHASE_AT_S="${SECONDS}"
+  SERVE_OLD_STOPPED=1
   docker stop "${CONTAINER_NAME}" >/dev/null
   serve_phase_row stop
   echo "serve-container: docker rm ${CONTAINER_NAME}"

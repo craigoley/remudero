@@ -121,6 +121,41 @@ test("W1-T14968 criterion 1: a record blocked by core-lint at the pinned base is
   }
 });
 
+test("a record whose declared invariant has no claim is held while the other flips land", async t => {
+  const [legacyId, heldId, provedId] = ["W1-T900100", "W1-T900101", "W1-T900102"] as const;
+  const ids = [legacyId, heldId, provedId];
+  const design = "  design: |\n    INVARIANT preserve-value: the fixture keeps its exported value\n";
+  const shards = {
+    [shardPath(legacyId)]: queuedShard(legacyId),
+    [shardPath(heldId)]: queuedShard(heldId) + design,
+    [shardPath(provedId)]: queuedShard(provedId).replace("claim: the fixture", "claim: invariant:preserve-value, the fixture") + design,
+  };
+  const { ops, origin, stateDir, publicRepo } = reconcileFixture(t, shards);
+  const batches: Array<Array<{ relPath: string; content: string }>> = [];
+  const input = await buildPlanReconcileProductionInput({
+    checkoutRoot: publicRepo.dir,
+    stateDir,
+    opsApi: opsApi(origin),
+    readShards: () => [],
+    creditedMergedIds: () => new Set(ids),
+    land: (holdingRoot, writes) => {
+      assert.equal(holdingRoot, ops.dir);
+      batches.push(writes.map(({ relPath, content }) => ({ relPath, content })));
+      return { landed: true, files: writes.map(write => write.relPath) };
+    },
+  });
+  assert.equal(input?.catalogOutcome, "ok");
+  const row = planReconcileCadence(input);
+  await input.settled();
+  assert.deepEqual(row, {
+    drift: 3, taskIds: ids, status: "landed", threshold: 1,
+    held: [{ taskId: heldId, rule: "design-invariant-proof" }],
+  });
+  assert.deepEqual(batches, [[legacyId, provedId].map(id => ({
+    relPath: shardPath(id), content: shards[shardPath(id)]!.replace("status: 'queued'", "status: 'merged'"),
+  }))]);
+});
+
 test("W1-T14968 criterion 2: clean ops records land in the same ordered batches with identical status edits", async t => {
   const ids = Array.from({ length: 52 }, (_, i) => `W1-T${900100 + i}`);
   const sizingId = ids[49]!;
