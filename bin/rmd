@@ -155,4 +155,12 @@ catch (e) { process.stderr.write(String(e && e.message || e).split("\n")[0] + "\
 if [ "${1:-}" = "census-membership" ]; then
   export TSX_DISABLE_CACHE=1
 fi
+# W1-T18493: the same stop applies to any verb. Where the temp directory (os.tmpdir(): TMPDIR, TMP, TEMP, else /tmp) is
+# not a writable directory, the loader's cache mkdir throws ENOTDIR before run-task loads, so compile without the cache.
+# A usable temp directory keeps the cache, and a value the caller already set is left as it is.
+RMD_TMP_DIR="${TMPDIR:-${TMP:-${TEMP:-/tmp}}}"
+if [ -z "${TSX_DISABLE_CACHE:-}" ] && { [ ! -d "$RMD_TMP_DIR" ] || [ ! -w "$RMD_TMP_DIR" ]; }; then
+  export TSX_DISABLE_CACHE=1
+fi
+unset RMD_TMP_DIR
 exec node --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"

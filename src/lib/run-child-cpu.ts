@@ -50,7 +50,11 @@ export interface RunChildCpuPorts {
   profileMs?: number;
 }
 
-/** Names the module and the function of a bundled frame. A bundle that cannot be read names none, and `unreadable` says so. */
+/** The folder this child was started from, as a URL. Core starts from another folder after each update, so a row that kept
+ *  the full address would be read later as code outside this repository. */
+const OWN_ROOT = new URL("../../", import.meta.url).href;
+
+/** Names the module of a frame, and the function of a bundled one. A bundle that cannot be read names none, and `unreadable` says so. */
 function bundleSources(readText: (path: string | URL) => string, unreadable: (error: unknown) => void): {
   sourceOf: (url: string, line: number) => string | undefined; bundledNameAt: (url: string, line: number, column: number) => string | undefined } {
   const bundles = new Map<string, { modules: BundleSourceModules; names: Map<string, string> }>();
@@ -73,7 +77,8 @@ function bundleSources(readText: (path: string | URL) => string, unreadable: (er
   return {
     sourceOf: (url, line) => {
       const index = bundleOf(url);
-      return index && bundleModuleAt(index.modules, line);
+      if (index !== undefined) return bundleModuleAt(index.modules, line);
+      return url.startsWith(OWN_ROOT) ? url.slice(OWN_ROOT.length).split(/[?#]/, 1)[0] : undefined;
     },
     bundledNameAt: (url, line, column) => bundleOf(url)?.names.get(`${line}:${column}`),
   };

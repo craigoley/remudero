@@ -85,7 +85,9 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
     let waited = false;
     const noReviewWaits = async (): Promise<void> => {
       const sinceMs = ports.clock.now();
-      for (let held = comparisonReviewHold(prNumber, sinceMs); held !== undefined; held = comparisonReviewHold(prNumber, ports.clock.now())) {
+      // W1-T19296: a container restart that waits holds a comparison as a waiting review does.
+      const hold = (nowMs: number): string | undefined => comparisonReviewHold(prNumber, nowMs) ?? ports.restartWaiting?.();
+      for (let held = hold(sinceMs); held !== undefined; held = hold(ports.clock.now())) {
         // One row a pair, at its first wait: a restart that loses the pair leaves this row without a paired one.
         if (!waited) ports.log({ ...row, outcome: "waiting", at: ports.clock.iso(), reason: held });
         waited = true;
@@ -103,6 +105,7 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
     }
     const order = trialReviewOrder(trial.id, live.headSha);
     const arms: Partial<Record<ModelTrialArm, Record<string, unknown>>> = {};
+    let gaveWay: string | undefined;
     for (const arm of order) {
       await noReviewWaits();
       const model = trial.arms[arm].modelId;
@@ -111,6 +114,12 @@ export async function pairTrialReviews(pr: { prUrl: string; headSha: string }, p
         verdict: null, criteria: null, costUsd: null, reason: `the review could not run: ${String((error as Error)?.message ?? error)}` }));
       arms[arm] = { model, verdict: outcome.verdict, criteria: outcome.criteria, cost_usd: outcome.costUsd, review_attempt_id: attemptId,
         ...(outcome.reason === undefined ? {} : { reason: outcome.reason }), ...(outcome.headMoved ? { head_moved: true } : {}) };
+      gaveWay = outcome.verdict === null ? ports.restartWaiting?.() : undefined;
+      if (gaveWay !== undefined) break;
+    }
+    if (gaveWay !== undefined) {
+      ports.log({ ...row, outcome: "skipped", kind: "restart", at: ports.clock.iso(), waited_ms: waitedMs, reason: gaveWay, order, arms });
+      continue;
     }
     ports.log({ ...row, outcome: "paired", at: ports.clock.iso(), waited_ms: waitedMs, order, arms });
     taken += 1;

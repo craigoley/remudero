@@ -421,13 +421,17 @@ interface FileGraphFacts {
   walks?: SourceWalks;
 }
 
-/** The parse of each file text, by root then by {@link textKey}. A build reads what the build before it parsed or reused and
- *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
- *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by two
- *  trees' files. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
+/** File facts by root, then by {@link textKey}. */
+type GraphFactsByRoot = Map<string, Map<string, FileGraphFacts>>;
+
+/** The parse of each file text the last build to end used, builds of {@link GraphBuildOptions} `cutTexts` aside. A build reads this and what the builds under way have found,
+ *  and leaves here what it used itself; anything it did not use is dropped. Concurrent selections' trees share
+ *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by the trees
+ *  of the last build and of those under way. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
  *  are not kept: core's daemon held 210 MiB of them for each code version it had last read (W1-T18478). */
-let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
-let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
+let graphFactsBefore: GraphFactsByRoot = new Map();
+/** What each build under way has used so far: an awaited one gives up the loop, and another can begin or end meanwhile. */
+const graphFactsUnderWay = new Set<GraphFactsByRoot>();
 let graphFileParses = 0;
 let sourceWalkScans = 0;
 
@@ -467,10 +471,12 @@ export function affectedSourceWalkScans(): number {
   return sourceWalkScans;
 }
 
-function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileGraphFacts {
+/** One file's facts, kept in `used`. `start` is what the last build had left when this one began. */
+function fileGraphFacts(files: ReadonlyMap<string, string>, file: string, used: GraphFactsByRoot, start: GraphFactsByRoot): FileGraphFacts {
   const root = graphRoot(file);
   const key = textKey(files, file);
-  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key) ?? graphFactsHandedOn?.given.get(root)?.get(key);
+  let cached = start.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key) ?? graphFactsHandedOn?.given.get(root)?.get(key);
+  for (const found of graphFactsUnderWay) cached ??= found.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(files.get(file)!);
@@ -482,21 +488,12 @@ function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileG
       runsOrReads: root === "test" ? [...testFilesASuiteRunsOrReads(content), ...relativelyNamedPaths(content)] : [],
     })) as FileGraphFacts;
   })();
-  let bucket = graphFactsNow.get(root);
-  if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
-  bucket.set(key, facts);
-  if (graphFactsHandedOn !== undefined) {
-    let used = graphFactsHandedOn.used.get(root);
-    if (used === undefined) graphFactsHandedOn.used.set(root, used = new Map());
-    used.set(key, facts);
+  for (const kept of graphFactsHandedOn === undefined ? [used] : [used, graphFactsHandedOn.used]) {
+    let bucket = kept.get(root);
+    if (bucket === undefined) kept.set(root, bucket = new Map());
+    bucket.set(key, facts);
   }
   return facts;
-}
-
-/** Ends one build's use of the parse cache: the next build reads what this one used, and nothing older. */
-function retireGraphFacts(): void {
-  graphFactsBefore = graphFactsNow;
-  graphFactsNow = new Map();
 }
 
 /** W1-T19059: parsed facts as plain data, by root then by {@link textKey}. A thread that ends hands them to the next one. */
@@ -599,10 +596,47 @@ export interface AffectedSuitesGraph {
   namedDependencies: Map<string, Set<string>>;
 }
 
+/** Characters a graph build reads between two turns of the caller's loop: about 6 ms of parsing (MEASURED 2026-12-27:
+ *  137.5 million characters took 3.3 s). A pacing step, not a limit: one file is never split. */
+const GRAPH_CHARS_PER_TURN = 1 << 18;
+
+/** Runs a job that marks its turns with `yield`, all of it now. */
+function jobRunNow<T>(job: Generator<void, T>): T {
+  let step = job.next();
+  while (!step.done) step = job.next();
+  return step.value;
+}
+
+/** Runs the same job, but lets the caller's loop turn at each `yield`. */
+async function jobRunInTurns<T>(job: Generator<void, T>): Promise<T> {
+  let step = job.next();
+  for (; !step.done; step = job.next()) await new Promise<void>((resume) => setImmediate(resume));
+  return step.value;
+}
+
+export interface GraphBuildOptions {
+  /** `files` holds lines cut from each file, not its text. No selection can reuse the parse of such a text, so this
+   *  build leaves the whole files' parses in place. MEASURED 2026-12-27: replacing them cost the next selection 2.5 s of CPU. */
+  cutTexts?: boolean;
+}
+
 /** The selector's comment-free graph, shared with the reach census. Extra targets cover deletions. */
 export function buildAffectedSuitesGraph(
-  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource,
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource, opts: GraphBuildOptions = {},
 ): AffectedSuitesGraph {
+  return jobRunNow(affectedSuitesGraphJob(files, extraTargets, aliasSource, opts));
+}
+
+/** {@link buildAffectedSuitesGraph} for a caller on the daemon's loop: the same graph, with turns between its files. */
+export function buildAffectedSuitesGraphInTurns(
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource, opts: GraphBuildOptions = {},
+): Promise<AffectedSuitesGraph> {
+  return jobRunInTurns(affectedSuitesGraphJob(files, extraTargets, aliasSource, opts));
+}
+
+function* affectedSuitesGraphJob(
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[], aliasSource: AliasSource | undefined, opts: GraphBuildOptions = {},
+): Generator<void, AffectedSuitesGraph> {
   // The alias map is read on the first `#` specifier only: a tree that names none never needs it, and a map
   // this resolver cannot model THROWS there (callers turn that into a named full run).
   let rules: AliasRule[] | undefined;
@@ -615,9 +649,13 @@ export function buildAffectedSuitesGraph(
   const importers = new Map<string, Set<string>>();
   const directImports = new Map<string, Set<string>>();
   const namedDependencies = new Map<string, Set<string>>();
+  const start = graphFactsBefore;
+  const used: GraphFactsByRoot = new Map();
+  graphFactsUnderWay.add(used);
+  let unyielded = 0;
   try {
     for (const file of all) {
-      const facts = fileGraphFacts(files, file);
+      const facts = fileGraphFacts(files, file, used, start);
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
@@ -632,9 +670,15 @@ export function buildAffectedSuitesGraph(
         if (!importers.has(dep)) importers.set(dep, new Set());
         importers.get(dep)!.add(file);
       }
+      unyielded += files.get(file)!.length;
+      if (unyielded < GRAPH_CHARS_PER_TURN) continue;
+      unyielded = 0;
+      yield;
     }
   } finally {
-    retireGraphFacts();
+    // The next build reads what this one used, and nothing older.
+    graphFactsUnderWay.delete(used);
+    if (!opts.cutTexts) graphFactsBefore = used;
   }
   return { dependencies, importers, directImports, namedDependencies };
 }
@@ -1124,6 +1168,15 @@ export function sourceFilesATestReads(
 
 /** THE SELECTOR — see the file header. Pure: it decides from `input` alone. */
 export function selectAffectedSuites(changed: readonly string[], input: AffectedSuitesInput): AffectedSelection {
+  return jobRunNow(affectedSelectionJob(changed, input));
+}
+
+/** {@link selectAffectedSuites} for a caller on the daemon's loop: the same selection, which turns while it builds its graph. */
+export function selectAffectedSuitesInTurns(changed: readonly string[], input: AffectedSuitesInput): Promise<AffectedSelection> {
+  return jobRunInTurns(affectedSelectionJob(changed, input));
+}
+
+function* affectedSelectionJob(changed: readonly string[], input: AffectedSuitesInput): Generator<void, AffectedSelection> {
   const files = changed.filter((f) => f.length > 0);
   const mapProblem = readMapProblem(input.readMap);
   const map = mapProblem === undefined ? input.readMap!.map! : undefined;
@@ -1174,7 +1227,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   for (const f of files) if (SUITE.test(f)) pick(f, "changed test");
 
   // The reverse import graph, walked breadth-first from every changed module or contract.
-  const { importers, namedDependencies, directImports } = buildAffectedSuitesGraph(input.files, files, input.packageRoot === undefined ? undefined : { root: input.packageRoot });
+  const { importers, namedDependencies, directImports } = yield* affectedSuitesGraphJob(input.files, files, input.packageRoot === undefined ? undefined : { root: input.packageRoot });
   // Resolve against this input's tree, keeping the selector independent of the checkout and git.
   const suitePathOptions: ResolveTestPathOptions = {
     root: "", tree: "input", cache: new Map(),
@@ -1263,6 +1316,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // Standalone tsc probes run a compiler child whose diagnostics and timeouts aren't tracked by
   // runtime coverage. Keep them in every selection arm for TypeScript changes, including tests.
   if (files.some((f) => /^(?:src|scripts|bin|test)\/.*\.(?:[cm]?ts|tsx)$/.test(f))) {
+    yield; // This search and the next each read every suite's text, about 60 ms.
     for (const [suite, text] of input.files) {
       if (!SUITE.test(suite) || !text.includes("typescript/package.json") || !text.includes("--ignoreConfig")) continue;
       const code = stripComments(text);
@@ -1273,6 +1327,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     }
   }
   // W1-T18572: a suite that follows a file's imports reads every file it reaches, and no arm above sees that (#23595).
+  yield;
   for (const [suite, text] of input.files) {
     const seeds = SUITE.test(suite) && text.includes("@census-closure:") ? closureSeeds(text) : undefined;
     if (seeds === undefined) continue;
@@ -2418,10 +2473,7 @@ export function readAffectedSuitesInput(
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const reading = trackedCodeFiles(repoRoot, tracked);
-  let step = reading.next();
-  while (!step.done) step = reading.next();
-  return { ...step.value, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  return { ...jobRunNow(trackedCodeFiles(repoRoot, tracked)), pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -2432,10 +2484,7 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const reading = trackedCodeFiles(repoRoot, tracked);
-  let step = reading.next();
-  for (; !step.done; step = reading.next()) await new Promise<void>((resume) => setImmediate(resume));
-  return { ...step.value, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  return { ...await jobRunInTurns(trackedCodeFiles(repoRoot, tracked)), pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
@@ -2606,19 +2655,24 @@ export function planOnlySelectionOrFull(changed: readonly string[], readListing:
   }
 }
 
-/** W1-T7744 — {@link affectedSelectionOrFull} over an awaited read: a rejected read is the same named FULL run. */
+/** W1-T7744 — {@link affectedSelectionOrFull} over an awaited read, turning as {@link selectAffectedSuitesInTurns} does:
+ *  a rejected read is the same named FULL run. */
 export async function affectedSelectionOrFullAsync(
   changed: readonly string[],
   readInput: () => Promise<AffectedSuitesInput>,
 ): Promise<AffectedSelection> {
   const read = await readInput().then((input) => () => input, (err: unknown) => (): AffectedSuitesInput => { throw err; });
-  return affectedSelectionOrFull(changed, read);
+  return jobRunInTurns(affectedSelectionOrFullJob(changed, read));
 }
 
 /** The selection, or a FULL run naming why its input could not be read — never a narrower guess. */
 export function affectedSelectionOrFull(changed: readonly string[], readInput: () => AffectedSuitesInput): AffectedSelection {
+  return jobRunNow(affectedSelectionOrFullJob(changed, readInput));
+}
+
+function* affectedSelectionOrFullJob(changed: readonly string[], readInput: () => AffectedSuitesInput): Generator<void, AffectedSelection> {
   try {
-    return selectAffectedSuites(changed, readInput());
+    return yield* affectedSelectionJob(changed, readInput());
   } catch (err) {
     // A failed read is a FULL run that names its cause — never an empty selection.
     return {

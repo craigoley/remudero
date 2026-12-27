@@ -139,3 +139,19 @@ export function riskStopWeekLine(rows: Iterable<Row>, sinceIso: string): string 
     (unclear === 0 ? "" : `, ${unclear} more could not be settled`) +
     (second.checked === 0 ? "" : `; main disagreed with the second model on ${second.overturned} of ${second.checked}`);
 }
+
+/** W1-T19189: the rows that say what became of the judge's exam. */
+const isRiskExamRow = (row: Row): boolean => row.step === "risk_judge.exam_result" || row.step === "risk_judge.exam_waits";
+
+/** One line on the newest of them: what the last round chose, also when nothing won, or what the next one waits for. */
+export function riskExamWeekLine(rows: Iterable<Row>): string | undefined {
+  let newest: Row | undefined;
+  for (const row of rows) if (isRiskExamRow(row) && (newest === undefined || String(row.ts) > String(newest.ts))) newest = row;
+  if (newest === undefined) return undefined;
+  if (newest.step === "risk_judge.exam_waits") return `safety judge exam: no round, since ${String(newest.reason)}`;
+  const outcome = newest.outcome === "won" ? `${String(newest.candidate)} won` : newest.outcome === "nothing-won" ? "nothing won" : "it decided nothing";
+  return `safety judge exam, round ${String(newest.round)}: ${outcome}, since ${String(newest.reason)}`;
+}
+
+/** The rows that the judge's weekly lines are made from. */
+export const isRiskWeekRow = (row: Row): boolean => row.step === RISK_STOP_LABEL_STEP || isRiskExamRow(row) || isOwnRiskRuling(row);

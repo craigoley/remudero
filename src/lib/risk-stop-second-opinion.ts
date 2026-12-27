@@ -9,6 +9,7 @@
  */
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
+import { subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import type { OperatorNoteEntry } from "./operator-notes.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
 import { checkRiskStop, type MergedRiskStop, type RiskStopJudge } from "./risk-stop-check.js";
@@ -40,9 +41,22 @@ export function modelCompany(model: string): ModelCompany {
   return /gpt|codex|^o\d/i.test(model) ? "openai" : "other";
 }
 
-/** The providers to ask, in order: none runs the company of the model that stopped the pull request. */
-export function secondOpinionProviders(stoppedBy: string): readonly ("claude" | "codex" | "cash")[] {
-  return modelCompany(stoppedBy) === "anthropic" ? ["codex", "cash"] : ["claude"];
+/** One start of the second model: a provider and a model that this provider may run. */
+export interface SecondOpinionCall { provider: "claude" | "codex" | "cash"; model: string }
+
+/**
+ * The starts to try, in order; none runs the company of the model that stopped the pull request. The mount names a Claude model,
+ * which only Claude runs under that name, so another provider's models are read from the table at the mount's capability and
+ * effort. A subscription-only model stays off cash.
+ */
+export function secondOpinionCalls(stoppedBy: string, mount: Pick<Mount, "model" | "effort">, table: CapabilityLadder | undefined): SecondOpinionCall[] {
+  if (modelCompany(stoppedBy) !== "anthropic") return [{ provider: "claude", model: mount.model }];
+  const capability = table?.claude[mount.model];
+  const row = (models: Record<string, Record<string, string[]>> | undefined): string[] => (capability === undefined ? undefined : models?.[capability]?.[mount.effort]) ?? [];
+  return [
+    ...row(table?.codex).map((model) => ({ provider: "codex" as const, model })),
+    ...row(table?.cash).filter((model) => !subscriptionOnlyModel(table, model)).map((model) => ({ provider: "cash" as const, model })),
+  ].filter(({ model }) => modelCompany(model) !== modelCompany(stoppedBy));
 }
 
 export interface SecondOpinionPorts extends RiskStopJudge {
