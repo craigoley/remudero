@@ -2332,15 +2332,27 @@ const logLine = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "").re
  *  text never passes through here. */
 const quotedLogLine = (text: string): string => logLine(text).replace(/\bW(\d+)-T\d+\b/g, "W$1-T<n>");
 
-/** The RECENT ROUNDS block of a drafted rationale: newest first, one per pull request, each with its
- *  PR link, failing test titles and a log excerpt where the `fix.dispatch` row carried them. */
-export function ciFrictionRoundLines(rounds: readonly GardenRemedyRound[], key: string, limit = 5): string[] {
+/** The rounds a drafted record lists: newest first, one per pull request. */
+function listedCiFrictionRounds(rounds: readonly GardenRemedyRound[], key: string, limit = 5): GardenRemedyRound[] {
   const seen = new Set<number>();
-  const picked = rounds
+  return rounds
     .filter((r) => r.at !== undefined && ciFrictionRoundMatchesCause(r, key))
     .sort((a, b) => b.at!.localeCompare(a.at!))
     .filter((r) => (seen.has(r.pr) ? false : (seen.add(r.pr), true)))
     .slice(0, limit);
+}
+
+/** The round a remedy must replay, for its claim. It names the listed pull requests: "a recorded round" let the remedy for
+ *  102 type-error rounds (W1-T19389) replay one old cache-write failure that its record did not list, and pass review. */
+function replayedRoundClaim(rounds: readonly GardenRemedyRound[], key: string): string {
+  const listed = listedCiFrictionRounds(rounds, key).map((r) => `#${r.pr}`);
+  return listed.length === 0 ? `a recorded ${key} round` : `the ${key} round of pull request ${listed.join(" or ")}, as recorded in the rationale`;
+}
+
+/** The RECENT ROUNDS block of a drafted rationale: newest first, one per pull request, each with its
+ *  PR link, failing test titles and a log excerpt where the `fix.dispatch` row carried them. */
+export function ciFrictionRoundLines(rounds: readonly GardenRemedyRound[], key: string, limit = 5): string[] {
+  const picked = listedCiFrictionRounds(rounds, key, limit);
   if (picked.length === 0) return ["- (none recorded)"];
   return picked.flatMap((r) => {
     const link = r.prUrl !== undefined ? `PR #${r.pr} (${r.prUrl})` : `PR #${r.pr}`;
@@ -2413,7 +2425,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       // judged every proof of it non-responsive and the fleet parked the PR on a design question.
       { claim: census
         ? `the diagnosed census runner failure owned by ${owner.files[0]!} is prevented or self-healed while healthy branch findings still refuse publication`
-        : `a recorded ${key} round, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without ${spending}`,
+        : `${replayedRoundClaim(draft.rounds, key)}, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without ${spending}`,
         proof: `unit test: ${ciFrictionRemedyTestTitle(taskId, key)}` },
     ],
     invariants: { declared: [census ? {

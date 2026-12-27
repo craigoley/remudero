@@ -501,7 +501,7 @@ import {
   type MainRunGapDispatch,
   type MainRunGapHistory,
 } from "./main-run-gaps.js";
-import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts, readMutationVerdictZip } from "./mutation-verdict-pull.js";
+import { mutationVerdictRunIdsFromLedger, pullMutationVerdicts } from "./mutation-verdict-pull.js";
 import { readWorkflowRunCompleted, workflowRunCompletedPath } from "./github-event-wake.js";
 import { artifactListingDue, FOLD_DEBT_PULL_ERROR_STEP, foldDebtRunIdsFromLedger, landFoldDebt, pullFoldDebtEntries, type ArtifactListingKind, type ArtifactListingState } from "./fold-debt-pull.js";
 import { ingestWorkflowAlerts } from "./workflow-alert-intake.js";
@@ -1822,7 +1822,6 @@ export interface BuildSweepEffectsDeps {
    *  `ghJson` already satisfies `GhApiFetcher`; a test swaps this for a fixture that never
    *  spawns `gh`. */
   ghJsonImpl?: GhApiFetcher;
-  ghBufferImpl?: (args: string[]) => Buffer;
   fixBranchClaimKeyImpl?: SweepRuntimeFn;
   boundedWorktreeOwnerPathImpl?: SweepRuntimeFn;
   decideRegisteredFixOwnerRecoveryImpl?: SweepRuntimeFn;
@@ -3503,7 +3502,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     worktreeAddImpl: worktreeAddForBuild = worktreeAdd,
     gitPushRunBranchImpl: gitPushRunBranchForBuild = gitPushRunBranchAsync,
     ghJsonImpl: ghJsonForBuild = ghJson,
-    ghBufferImpl: ghBufferForBuild = readMutationVerdictZip,
     fixBranchClaimKeyImpl: fixBranchClaimKey = requiredSweepRuntime("fixBranchClaimKeyImpl"),
     boundedWorktreeOwnerPathImpl: boundedWorktreeOwnerPath = requiredSweepRuntime("boundedWorktreeOwnerPathImpl"),
     decideRegisteredFixOwnerRecoveryImpl: decideRegisteredFixOwnerRecovery = requiredSweepRuntime("decideRegisteredFixOwnerRecoveryImpl"),
@@ -7410,13 +7408,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     pullMutationVerdicts: async (recorded) => {
       try {
-        const { rows, unread } = pullMutationVerdicts({
+        const { rows, unread } = await pullMutationVerdicts({
           owner,
           repo,
           recorded,
           settled: settledMutationVerdictArtifacts,
-          readJson: (args) => paceGhEntry(pacer, isGhRateLimitError, () => ghJsonForBuild(args)),
-          readZip: (args) => paceGhEntry(pacer, isGhRateLimitError, () => ghBufferForBuild(args)),
+          // Awaited, like the fold-debt pull below: one download here held the daemon's loop for 9.5 seconds.
+          readJson: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readJsonImpl(args)),
+          readZip: (args) => paceGhEntryAsync(pacer, isGhRateLimitError, () => readBufferImpl(args)),
         });
         for (const u of unread) log("sweep.mutation_verdict_pull.error", { phase: "artifact", ...u });
         return rows;
