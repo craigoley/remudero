@@ -63,13 +63,19 @@ test("an unopenable record pointer is replaced by the task's own contract inline
 
 test("a task with no resolvable record path is inlined, never rendered empty", (t) => {
   const { dir } = ownedFixtureDir(t, "unresolved-task-record");
-  const { sourcePath, ...task } = parseTasksFromYaml(summary, "fixture.yaml")[0]!;
-  assert.ok(sourcePath);
-  const { recordPath, workerContract } = dispatchTaskRecord(task, join(dir, "plan", "tasks.yaml"), dir);
+  const planPath = join(dir, "planner", "plan", "tasks.yaml");
+  fs.mkdirSync(dirname(planPath), { recursive: true });
+  fs.writeFileSync(planPath, summary);
+  const worktree = join(dir, "worker");
+  fs.mkdirSync(join(worktree, "plan"), { recursive: true });
+  fs.writeFileSync(join(worktree, "plan", "tasks.yaml"), "[]\n");
+  const task = loadPlan(planPath).byId.get(taskId)!;
+  const { recordPath, recordAbsent, workerContract } = dispatchTaskRecord(task, planPath, worktree);
   assert.equal(recordPath, undefined);
   assert.equal(workerContract?.pointerUnopenable, true);
-  const context = renderTaskRecordContext({ taskId, recordPath, recordAbsent: false, contract: workerContract });
+  const context = renderTaskRecordContext({ taskId, recordPath, recordAbsent, contract: workerContract });
   assert.match(context, /Title:\n {6}\| deliver the loaded task record/);
+  assert.doesNotMatch(context, /OWN RECORD IS AT/);
 });
 
 test("an unopenable public record is reported as inline delivery", async (t) => {
