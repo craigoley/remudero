@@ -735,6 +735,7 @@ import {
   type PresenceMode, prReferentFromIssueText, loadEscalationLinkSecret, operatorNotifyLogins, issueUrlRepository, escalationIssueRepositories,} from "./lib/escalate.js";
 import {
   boardPrsRestArgs,
+  checkRunListingAsync,
   checkRunsRestArgs,
   combinedStatusRestArgs,
   createGhCallPacer,
@@ -14624,7 +14625,7 @@ export async function loadCiFailureWindowAsync(
           const commit: CorpusPr["commits"][number] = { sha };
           try {
             const responses = [
-              await reader.read(checkRunsRestArgs(self.owner, self.repo, sha)),
+              await checkRunListingAsync(self.owner, self.repo, sha, reader.read),
               await reader.read(combinedStatusRestArgs(self.owner, self.repo, sha)),
             ];
             let response = 0;
