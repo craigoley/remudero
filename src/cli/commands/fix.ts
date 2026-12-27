@@ -1,6 +1,7 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
 import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
+import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, resolveVitestLeafCandidates, type BaseProofDir } from "../../lib/check-proof.js";
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
@@ -677,11 +678,35 @@ export interface GeneratorFixResult {
    * `applied` is false with no `escalate`: the caller records the overlap and takes the ordinary strike.
    */
   carriedOverlap?: string[];
+  /** The pre-commit scope judgment refused the staged output. */
+  scopeRefusal?: string;
   /**
    * Set only when a generator ran clean but its own `--check` still failed: a real failure. Nothing is committed, and the
    * caller falls through to the ordinary fix rung rather than retry this short-circuit forever.
    */
   escalate?: { generator: string; detail: string };
+}
+
+export class GeneratorScopeRefusedError extends RmdError {
+  constructor(paths: readonly string[]) {
+    super("git", GENERIC_EXIT_CODE, `generator commit refused: staged paths outside the declared scope: ${paths.join(", ")}`, { paths: [...paths] });
+    this.name = "GeneratorScopeRefusedError";
+  }
+}
+
+/** Use the PR's merge base and the staged registry to judge which verb rows the commit can add. */
+function generatorRegistrationChanges(changes: readonly RegistrationChange[], git: GitRunner): readonly RegistrationChange[] {
+  if (!changes.some((change) => isVerbRegistrationPath(change.path) && change.before !== change.after)) return changes;
+  let evidence: Pick<RegistrationChange, "prAddedVerbs" | "error">;
+  try {
+    const base = git(["merge-base", "origin/main", "HEAD"]).trim();
+    const { path } = COMMAND_REGISTRY;
+    const prAddedVerbs = commandVerbsAddedByDiff(git(["show", `${base}:${path}`]), git(["show", `HEAD:${path}`]));
+    evidence = prAddedVerbs === undefined ? { error: "staged command registry has a row with no name" } : { prAddedVerbs };
+  } catch (error) {
+    evidence = { error: `staged PR verb evidence unreadable: ${String(error)}` };
+  }
+  return changes.map((change) => isVerbRegistrationPath(change.path) ? { ...change, ...evidence } : change);
 }
 
 /**
@@ -1255,7 +1280,7 @@ async function runGeneratorFixForCiFailures(opts: {
   branch: string;
   deps: {
     runScript: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
-    commit: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => Promise<{ sha: string; changed: boolean }> | { sha: string; changed: boolean };
+    commit: NonNullable<FixRungOptions["deps"]["commitGeneratorOutput"]>;
     /** W1-T15825: digests of every dirty path before the first generator runs; the commit leaves those paths out and refuses a rewritten one. */
     carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string> | Promise<ReadonlyMap<string, string>>;
     // W1-T2610: `expectedHeadSha` is the sha `commit` just returned, so `gitPushRunBranch` can confirm the push
@@ -1313,6 +1338,9 @@ async function runGeneratorFixForCiFailures(opts: {
       ...(carried !== undefined && carried.size > 0 ? { carried } : {}),
     });
   } catch (error) {
+    if (error instanceof GeneratorScopeRefusedError) {
+      return { applied: false, generators, scopeRefusal: error.message };
+    }
     // W1-T15825: the commit found the generator's output on a path the worker left dirty — it cannot say whose bytes those are, so nothing is published.
     const paths = (error as { paths?: unknown } | null)?.paths;
     if ((error as Error | null)?.name === "GeneratorRecoveryOverlapError" && Array.isArray(paths)) {
@@ -4081,6 +4109,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const unfiledScope = opts.taskId === `PR-${prNumber}` && (branchTaskId === undefined || branchTaskId === UNFILED_RUN_SENTINEL);
   const unfiledGrantNow = async () => unfiledScope && prNumber !== undefined
     ? unfiledScopeGrant(deps.ledgerLines ? deps.ledgerLines() : await readFixScopeHistory(deps.ledgerPath, prNumber), { prNumber }) : undefined;
+  const roundScopeFiles = (paths: readonly string[], granted: readonly string[]) => {
+    const declared = roundDeclaredFiles();
+    return admitFixTests && declared
+      ? [...declared, ...granted, "test/", ...admittedFixTestPaths(paths, declared.length > 0)]
+      : declared;
+  };
+  const scopePlacement = (root: string) => ({ root, proofs: (opts.task.acceptance ?? []).map((c) => c.proof) });
+  let generatorScopeRefused = false;
   let gateRoundStartSha: string | undefined;
   // W1-T10598: the protected paths this round's harness merge staged from main, for the gate guard to tell apart.
   let gateMainCarried: { main: string; paths: ReadonlySet<string> } | undefined;
@@ -5500,6 +5536,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       noReviewYet &&
       currentCiFailures !== undefined &&
       currentCiFailures.length > 0 &&
+      !generatorScopeRefused &&
       generatorFixAttempts < GENERATOR_FIX_ATTEMPT_CAP &&
       deps.runGeneratorScript &&
       deps.commitGeneratorOutput &&
@@ -5530,7 +5567,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // The sweep's fix caller wires only the script and the commit, so the rung snapshots for it: no caller's generator round
           // commits a dirty worker edit unsnapshotted.
           carriedSourceEditDigests: deps.carriedSourceEditDigests ?? dirtyPathDigests,
-          commit: (o) => commitGeneratorOutput(o),
+          commit: async (o) => {
+            // Both production fix callers wire the PR diff reader that activates scope judgment.
+            if (baselineDiffFiles === undefined) return commitGeneratorOutput(o);
+            const grant = await unfiledGrantNow();
+            const granted = (grant?.paths ?? []).map(gateGrantFile);
+            return commitGeneratorOutput({
+              ...o,
+              scopeJudge: (staged, readStagedGit) => {
+                const declared = roundScopeFiles(staged, granted);
+                const registrations = generatorRegistrationChanges(
+                  host.readRegistrationChanges(o.cwd, staged, "origin/main", readStagedGit), readStagedGit,
+                );
+                const placement = observeComputedPlacement({
+                  ...scopePlacement(o.cwd), declaredFiles: declared, baseRev: "origin/main", candidates: staged,
+                }).admitted;
+                return outOfDeclaredScopeFiles(staged, declared, registrations, fixScopeRegime(declared, baselineDiffFiles), placement);
+              },
+            });
+          },
           push: async (o) => {
             const renamed = renameDodgeBaseSha === undefined ? undefined : await renameDodgeAt(renameDodgeBaseSha, "HEAD");
             if (renamed) {
@@ -5544,6 +5599,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           },
         },
       });
+      if (generatorResult.scopeRefusal !== undefined) {
+        // Preserve the refused output for inspection and let the next iteration take the ordinary rung.
+        generatorScopeRefused = true;
+        generatorPush = "refused";
+        deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: gateRoundStartSha, reason: generatorResult.scopeRefusal });
+        deps.log("fix.done", { site: "rung.generator_fix", head_sha: gateRoundStartSha, subtype: "commit_refused" });
+      }
       if (generatorPush === "refused") continue;
       if (generatorPush) return generatorPush;
       if (generatorResult.applied) {
@@ -5642,7 +5704,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
     const unfiledGrantedFiles = (unfiledGrant?.paths ?? []).map(gateGrantFile);
     if (deps.fetchPrDiffFiles && baselineDiffFiles !== undefined) {
-      const declaredFiles = roundDeclaredFiles();
       let currentDiffFiles: string[] | undefined;
       try {
         currentDiffFiles = await deps.fetchPrDiffFiles(opts.prUrl);
@@ -5657,13 +5718,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           ? fixRungScopeStandDownReason(
               currentDiffFiles,
               baselineDiffFiles,
-              admitFixTests && declaredFiles
-                ? [...declaredFiles, ...unfiledGrantedFiles, "test/", ...admittedFixTestPaths(currentDiffFiles, declaredFiles.length > 0)]
-                : declaredFiles,
+              roundScopeFiles(currentDiffFiles, unfiledGrantedFiles),
               reachableRemedyFiles,
               currentCiFailures ?? [],
               await withPrAddedVerbs(host.readRegistrationChanges(opts.worktreePath, currentDiffFiles, "origin/main", undefined, currentPinnedSha), prVerbGit, currentPinnedSha),
-              { root: opts.worktreePath, proofs: (opts.task.acceptance ?? []).map((c) => c.proof) },
+              scopePlacement(opts.worktreePath),
             )
           : undefined;
       if (scopeStandDown) {
