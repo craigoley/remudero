@@ -86,7 +86,7 @@ function requireAdmission(root, scratch, minimumFreeBytes, workload) {
   return admission;
 }
 
-export async function runLowFootprintAuthor(argv, {root, publicationIdentity, authorEnvironment, completeTestResult,
+export async function runLowFootprintAuthor(argv, {root, publicationIdentity, commitTrailers, authorEnvironment, completeTestResult,
   platform = process.platform, command = nativeAuthorCommand, makeScratch = createBoundedAuthorScratch,
   admit = requireAdmission, capture = captureStepSync, acquire = acquireTestSlot} = {}) {
   let scratch, slot, diagnostics, judged;
@@ -110,6 +110,10 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, au
     receipt.publicationIdentity = publicationIdentity({headRef: options.headRef, publicationSha: options.headSha,
       headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
     if (receipt.publicationIdentity.state !== 'passed') throw new Error('publication identity refused');
+    if (typeof commitTrailers !== 'function') throw new Error('commit trailers NOT judged: no commit-trailer judge supplied');
+    receipt.commitTrailers = commitTrailers({root, headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
+    if (receipt.commitTrailers?.state !== 'passed')
+      throw new Error(`commit trailers ${receipt.commitTrailers?.state ?? 'unjudged'}: ${receipt.commitTrailers?.message ?? 'no verdict'}`);
     const tracked = new Set(git(['ls-files', '-z']).split('\0'));
     receipt.files = options.files;
     for (const file of options.files) {

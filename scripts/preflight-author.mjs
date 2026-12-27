@@ -1742,7 +1742,7 @@ if (isMainModule(import.meta.url)) {
   else if (argv.includes('--low-footprint')) {
     const {runLowFootprintAuthor} = await import('./lib/author-low-footprint.mjs');
     process.exitCode = await runLowFootprintAuthor(argv, {
-      root: REPO_ROOT, publicationIdentity: authorPublicationIdentity, authorEnvironment, completeTestResult,
+      root: REPO_ROOT, publicationIdentity: authorPublicationIdentity, commitTrailers: authorCommitTrailers, authorEnvironment, completeTestResult,
     });
   } else process.exitCode = runGuardedAuthor(argv);
 }
