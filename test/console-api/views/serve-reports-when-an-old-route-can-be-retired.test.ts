@@ -162,6 +162,25 @@ test("W1-T18500 criterion 3: unreadable, missing, malformed or short evidence st
   }
 });
 
+test("W1-T18500 criterion 3: a rejected ledger read reports unknown with the failure reason", async (t) => {
+  const h = rig(t);
+  const healthy = h.start();
+  await healthy.ready;
+  assert.deepEqual(h.reports().map((r) => r.answer), VIEW_RETIREMENTS.map(() => "met"));
+  healthy.stop();
+  const gate = startViewRetirementGate({ ledgerPath: h.ledger.path, routeReadsDir: h.dir,
+    routeReads: h.routeReads, clock: h.clock, modeOf: () => "serve",
+    readLedger: async () => { throw new Error("retirement ledger read rejected"); } });
+  h.onClose(gate.stop);
+  await gate.ready;
+  assert.deepEqual(h.reports().slice(VIEW_RETIREMENTS.length).map((r) => ({
+    task: r.retirement_task, answer: r.answer, sources: r.missing.filter((m) => m.condition === "source"),
+  })), VIEW_RETIREMENTS.map((r) => ({ task: r.task, answer: "unknown", sources: [{
+    condition: "source", subject: "ledger", lastSeenAt: null,
+    reason: "ledger read failed: Error: retirement ledger read rejected",
+  }] })));
+});
+
 test("W1-T18500 criterion 4: report daily and on changed answers, including after restart", async (t) => {
   const h = rig(t);
   let scheduled: (() => void) | undefined, cancelled = 0;

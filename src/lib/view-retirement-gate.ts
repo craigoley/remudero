@@ -47,6 +47,7 @@ interface GateOptions {
   modeOf: (view: string) => string | undefined;
   clock?: Clock;
   every?: (fn: () => void, ms: number) => () => void;
+  readLedger?: typeof readLedgerUnionRecords;
 }
 
 const stamp = (value: unknown): number => typeof value === "string" ? Date.parse(value) : NaN;
@@ -124,7 +125,7 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
       sourceMissing.push({ condition: "source", subject, reason, lastSeenAt });
     };
     try {
-      rows = await readLedgerUnionRecords(dirname(opts.ledgerPath), {
+      rows = await (opts.readLedger ?? readLedgerUnionRecords)(dirname(opts.ledgerPath), {
         step: [...MODE_STEPS, ROUTE_READS_STEP, VIEW_RETIREMENT_GATE_STEP], signal: abort.signal,
         onUnreadArchive: (path) => source(path, "ledger source unreadable"),
         onUnreadLive: (path) => source(path, "ledger source unreadable"),
