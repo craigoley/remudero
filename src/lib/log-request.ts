@@ -34,6 +34,7 @@ export const LOG_REQUEST_TEXT_FIELDS: Readonly<Record<string, readonly string[]>
   head_sha: ["head_sha", "headSha"], lane: ["lane"], model: ["model"], provider: ["provider"], effort: ["effort"],
   outcome: ["outcome"], state: ["state"], status: ["status"], kind: ["kind"], signal: ["signal"],
   exit_code: ["exit_code", "exitCode"], pid: ["pid"], actor_pid: ["actor_pid"], code_sha: ["code_sha"],
+  asked_by: ["asked_by"],
   reason: ["reason"], error: ["error"],
 });
 const CLASS_FIELDS = new Set(["reason", "error"]);

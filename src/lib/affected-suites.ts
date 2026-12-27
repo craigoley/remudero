@@ -2387,6 +2387,9 @@ interface ListingChild {
 
 function listingLines(r: ListingChild, what: string): string[] {
   if (r.status !== 0) throw new Error(`${what} exited ${r.status}: ${(r.error?.message ?? r.stderr ?? "").trim().slice(0, 200)}`);
+  // The selector's own count of the imports it could not follow belongs in the job log, not in a dropped pipe.
+  const count = /^diff-class: census unresolved_imports=.*$/m.exec(r.stderr ?? "");
+  if (count !== null) console.error(count[0]);
   return r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
 }
 
