@@ -70,7 +70,7 @@ test("an exemption marker with no reason or an unknown reason fails the census",
 
 test("a push call that passes expectedHeadSha needs no exemption marker", () => {
   const source = [
-    'import { gitPushRunBranch, gitPushRunBranchAsync } from "./git-push.js";',
+    'import { gitPushRunBranch, gitPushRunBranchAsync } from "#src/lib/git-push.js";',
     "function checkpoint(push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync) { return push(tree); }",
     "// gitPushRunBranch(tree);",
     "/*",
