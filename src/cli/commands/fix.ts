@@ -1,6 +1,7 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
 import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
+import { isOpsCatalogSourceLabel } from "../../lib/task-record-context.js";
 import type { RunTaskCommandHost, GitRunner, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, CensusPushRefusal, FixRoundPushReceipt } from "./run-task-verb.js";
 import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolveProofPathsAtTree, resolveVitestLeafCandidates, type BaseProofDir } from "../../lib/check-proof.js";
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
@@ -2773,11 +2774,8 @@ async function adoptableEvidenceHead(prUrl: string, head: string, readHead: () =
   }
 }
 
-/** W1-T13958: the ops catalog's blob labels ("tasks.yaml", "tasks.d/<file>") — never a core path. */
-const OPS_CATALOG_SOURCE_LABEL = /^tasks(?:\.yaml|\.d\/[^/]+)$/;
-
 function isOpsCatalogTask({ catalog, sourcePath }: { catalog?: unknown; sourcePath?: unknown }): boolean {
-  return catalog === "ops" || (typeof sourcePath === "string" && OPS_CATALOG_SOURCE_LABEL.test(sourcePath));
+  return catalog === "ops" || (typeof sourcePath === "string" && isOpsCatalogSourceLabel(sourcePath));
 }
 
 /** W1-T13958: `task` without a `sourcePath` the core head cannot hold. A core-catalog task's

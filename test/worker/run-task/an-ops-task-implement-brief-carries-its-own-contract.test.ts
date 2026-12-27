@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import { outputContractLines, renderAnchorBlock } from "#src/lib/compaction.js";
-import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { loadPlan, parseTasksFromYaml } from "#src/lib/plan.js";
+import { renderImplementPromptWithParts, renderReconPrompt } from "#src/lib/prompt-render.js";
 import { lintPrompt } from "#src/lib/provenance.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { composeSecondaryPlan, findTaskInCatalogs } from "#src/lib/task-lookup.js";
 import {
   absentPublicTaskRecordContract, opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery,
 } from "#src/lib/task-record-context.js";
+import { fakeGitHub } from "#test/helpers/fake-github.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { runTask } from "#test/helpers/run-task-test.js";
 
 // An ops-catalog record as the private reader hands it over: its sourcePath is the blob label
 // "tasks.d/<file>", relative to the ops repo's plan/, so it names no file in the worker's tree.
@@ -20,12 +31,13 @@ const OPS_YAML = `- id: ${OPS_ID}
   risk: low
   status: queued
   attempts: 0
+  origin: architect
   files:
     - src/lib/fixture-one.ts
-    - test/worker/run-task/fixture-two.test.ts
+    - test/worker/run-task/fixture.test.ts
   acceptance:
     - claim: "the first fixture claim holds"
-      proof: "grep: ${OPS_ID} criterion 1 in test/worker/run-task/fixture-two.test.ts"
+      proof: "grep: ${OPS_ID} criterion 1 in test/worker/run-task/fixture.test.ts"
     - claim: "the second fixture claim holds"
       proof: "unit test: fixture-two second case"
   design: |
@@ -37,13 +49,110 @@ const OPS_YAML = `- id: ${OPS_ID}
     Remove the fixture module and criterion 1 goes red.
 `;
 
-// The plan loader does not keep `falsifier:` yet, so the renderer is handed it beside the lookup's contract.
 const FALSIFIER = "Remove the fixture module and criterion 1 goes red.\n";
 
 function opsLookup() {
   const [task] = parseTasksFromYaml(OPS_YAML, OPS_LABEL, undefined, {}, "preserve-external");
   return { outcome: "found" as const, task: { ...task!, catalog: "ops" as const }, catalog: "ops" as const, commit: "a".repeat(40) };
 }
+
+// Re-indexing the composed tasks, as the run child does, keeps the record label.
+async function publicHit() {
+  const empty = { tasks: [], byId: new Map() };
+  const [task] = parseTasksFromYaml(OPS_YAML, OPS_LABEL);
+  assert.ok(task);
+  const composition = composeSecondaryPlan(empty, { tasks: [task], byId: new Map([[OPS_ID, task]]) });
+  assert.equal(composition.outcome, "ok");
+  const lookup = await findTaskInCatalogs(OPS_ID, { byId: new Map(composition.plan.byId) });
+  assert.equal(lookup.outcome, "found");
+  assert.equal(lookup.catalog, "public");
+  assert.equal(lookup.task.sourcePath, OPS_LABEL);
+  return lookup;
+}
+
+async function capturePublicHitImplement(t: TestContext) {
+  const root = ownedFixtureDir(t, "ops-label-dispatch").dir;
+  const repoDir = join(root, "repos", "remudero");
+  mkdirSync(dirname(repoDir), { recursive: true });
+  originWithClone(repoDir, { scope: t, seed: { "plan/tasks.yaml": "[]\n" } });
+  // The local-plan entry point returns a public hit. A shard beside this monolith is
+  // parsed under the same relative label that the ops blob reader supplies.
+  const planPath = "tasks.yaml";
+  mkdirSync(join(root, "tasks.d"));
+  writeFileSync(join(root, planPath), "[]\n");
+  writeFileSync(join(root, OPS_LABEL), OPS_YAML);
+  const originalCwd = process.cwd();
+  const stop = new Error("implement prompt captured");
+  let prompt = "";
+  process.chdir(root);
+  try {
+    assert.equal(loadPlan(planPath).byId.get(OPS_ID)?.sourcePath, OPS_LABEL);
+    await assert.rejects(withLiveWritesAllowed(() => runTask(OPS_ID, {
+      config: { root, claudeBin: "/bin/true", installRoot: REPO_ROOT },
+      owner: "fixture",
+      planPath,
+      skipGitSync: true,
+      maskRecon: true,
+      maskLearnings: true,
+      workerRuleHeadlinesEnabled: false,
+      github: fakeGitHub(),
+      containmentExec: async token => ({
+        transcript: `touch ../${token}.txt: Operation not permitted`,
+        outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0,
+      }),
+      isolationExec: async () => ({
+        transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -",
+        aliasCount: 0, functionCount: 0, aliasNames: "-", costUsd: 0,
+      }),
+      spawn: async options => {
+        prompt = String(options.prompt);
+        throw stop;
+      },
+    })), error => error === stop);
+  } finally {
+    process.chdir(originalCwd);
+  }
+  return { prompt, rows: readLedgerLines(join(root, "state", "ledger.ndjson")) };
+}
+
+test("an ops-labelled task found in the composed plan renders its inline contract and records delivery inline", async t => {
+  const lookup = await publicHit();
+  const { prompt, rows } = await capturePublicHitImplement(t);
+  assert.match(prompt, /YOUR TASK'S OWN CONTRACT, verbatim from its ops-catalog record/);
+  assert.ok(prompt.includes(lookup.task.title));
+  assert.ok(prompt.includes("Build the fixture module."));
+  assert.ok(prompt.includes(FALSIFIER.trim()));
+  assert.ok(prompt.includes("proof: unit test: fixture-two second case"));
+  assert.deepEqual(rows.filter(row => row.step === "prompt.linted").map(row => row.record_delivery), ["inline"]);
+  assert.ok(!rows.some(row => row.step === "task_record.unresolved"), "ops labels are resolved before probing for a file");
+});
+
+test("no recon or implement prompt for an ops-labelled task names a tasks.d/ path", async t => {
+  const worktree = ownedFixtureDir(t, "ops-label-prompts").dir;
+  const planPath = join(worktree, "plan", "tasks.yaml");
+  for (const lookup of [await publicHit(), opsLookup()]) {
+    const decision = dispatchTaskRecord(lookup.task, planPath, worktree, opsTaskRecordContract(lookup));
+    assert.equal(decision.recordPath, undefined);
+    const context = renderTaskRecordContext({ taskId: OPS_ID, ...decision, contract: decision.recordContract });
+    const recon = renderReconPrompt("", "", lookup.task, decision.recordPath, decision.opsContract);
+    const { prompt } = renderImplementPromptWithParts(decision.promptTask, context, "RUN-1");
+    for (const workerPrompt of [recon, prompt]) {
+      assert.doesNotMatch(workerPrompt, /tasks\.d\/|OWN RECORD IS AT/);
+    }
+  }
+});
+
+test("an inline ops contract omits the text of a holdout criterion", () => {
+  const lookup = opsLookup();
+  const holdout = { claim: "private fixture claim", proof: "unit test: private fixture proof", holdout: true };
+  const task = { ...lookup.task, acceptance: [holdout, ...(lookup.task.acceptance ?? [])] };
+  const contract = opsTaskRecordContract({ ...lookup, task });
+  assert.equal(contract?.criteria[0], holdout);
+  const context = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL, contract });
+  assert.ok(!context.includes(holdout.claim));
+  assert.ok(!context.includes(holdout.proof));
+  assert.ok(context.includes("(a) the first fixture claim holds"));
+});
 
 test("W1-T14795 criterion 1: an ops task's rendered context carries its whole contract inline, never a tasks.d/ pointer", () => {
   const lookup = opsLookup();
@@ -132,6 +241,20 @@ test("W1-T14795 criterion 2: a public-catalog task's context is byte-identical t
   const publicContract = { ...opsTaskRecordContract(opsLookup())!, taskCatalog: "public" as const };
   assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: PUBLIC_PATH, criteria: PUBLIC_CRITERIA, contract: publicContract }),
     FROZEN_POINTER_WITH_CRITERIA);
+});
+
+test("a public task's in-tree record pointer renders byte-identical to before this change", t => {
+  const worktree = ownedFixtureDir(t, "public-record-pointer").dir;
+  const planPath = join(worktree, "plan", "tasks.yaml");
+  const shardPath = join(worktree, PUBLIC_PATH);
+  mkdirSync(dirname(shardPath), { recursive: true });
+  writeFileSync(planPath, "[]\n");
+  writeFileSync(shardPath, OPS_YAML.replaceAll(OPS_ID, PUBLIC_ID));
+  const task = loadPlan(planPath).byId.get(PUBLIC_ID);
+  assert.ok(task);
+  const decision = dispatchTaskRecord(task, planPath, worktree);
+  assert.equal(decision.recordPath, PUBLIC_PATH);
+  assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, ...decision, contract: decision.recordContract }), FROZEN_POINTER);
 });
 
 // origin/main's record sentence (77b6c1a979d), typed out, not imported.

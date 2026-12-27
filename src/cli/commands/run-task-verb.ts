@@ -19,8 +19,8 @@ import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
-import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { composeSecondaryPlan, findTaskInCatalogs, opsPlanForLookup } from "../../lib/task-lookup.js";
+import { absentPublicTaskRecordContract, isOpsCatalogSourceLabel, opsTaskRecordContract, opsTaskRecordContractFromTask, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -2705,10 +2705,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   worktreePath: string,
   opsLookupContract?: TaskRecordContract,
 ): DispatchTaskRecord<T> {
-  // An ops blob label marks an ops record even when the lookup did not.
-  const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
-    ? opsTaskRecordContract({ outcome: "found", catalog: "ops", task })
-    : undefined);
+  const ops = opsLookupContract ?? opsTaskRecordContractFromTask(task);
   const opsContract = ops && { ...ops, criteria: visibleCriteria(ops.criteria) };
 
   // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
@@ -4876,7 +4873,7 @@ export async function runTask(
       spawn,
       task,
       opsCriteriaAtOpen,
-      opsTaskContract: opsTaskRecordContract(lookup),
+      opsTaskContract: opsTaskRecordContract(lookup) ?? opsTaskRecordContractFromTask(task),
       coreCriteriaAtOpen,
       taskId,
       workerAbandonMs,

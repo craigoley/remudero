@@ -8,7 +8,9 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { citation } from "./provenance.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
+import { catalogTaskContract, isOpsCatalogSourceLabel, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
+
+export { isOpsCatalogSourceLabel };
 
 export function taskRecordInBase(worktreePath: string | undefined, recordPath: string | undefined): "present" | "absent" {
   if (!worktreePath || !recordPath) return "absent";
@@ -29,6 +31,14 @@ export type TaskRecordContract = CatalogTaskContract & {
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
   return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
+}
+
+/** The composed plan can identify an ops task only by its source label. */
+export function opsTaskRecordContractFromTask(
+  task: Task & { catalog?: "public" | "ops" },
+): TaskRecordContract | undefined {
+  if (task.catalog !== "ops" && !isOpsCatalogSourceLabel(task.sourcePath)) return undefined;
+  return opsTaskRecordContract({ outcome: "found", catalog: "ops", task });
 }
 
 export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
@@ -125,7 +135,7 @@ function inlineContract(taskId: string, contract: TaskRecordContract): string {
     "    Files:",
     ...(contract.taskDeclaredFiles ?? []).map((file) => `      | ${file}`),
     "    Acceptance criteria:",
-    ...contract.criteria.flatMap((c, i) => [
+    ...visibleCriteria(contract.criteria).flatMap((c, i) => [
       `    (${String.fromCharCode(97 + i)}) ${c.claim.replace(/\n/g, " ")}`,
       `        proof: ${c.proof.replace(/\n/g, " ")}`,
     ]),
