@@ -1438,9 +1438,14 @@ export function scanProcessStarts(host: ReservedTreeProbeHost = {}): ProcessStar
 /** W1-T15480 — the pid namespace of every process this scanner's own /proc lists, or why the listing proves nothing. */
 export type PidNamespaceListing = { complete: true; namespaces: ReadonlySet<string> } | { complete: false; reason: string };
 
-/** Complete only when /proc lists pid 1 and every listed process's namespace was read or the process is gone. */
+/**
+ * Complete only when /proc lists pid 1 and every listed process's namespace was read or the process is gone.
+ * W1-T19350: a Codex worker's launcher hides its /proc links from its own user, and one was enough to prove nothing. Its
+ * status stays readable: a single NSpid, in a listing that shows this scanner with a single one too, is this namespace.
+ */
 export function listPidNamespaces(host: ReservedTreeProbeHost = {}): PidNamespaceListing {
-  const read = host.read ?? ((path: string) => readlinkSync(path));
+  const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
+  const inThisNamespace = (pid: string): boolean => nsPids(read(`/proc/${pid}/status`))?.length === 1;
   try {
     const pids = (host.list ?? (() => readdirSync("/proc")))().filter(name => /^[0-9]+$/.test(name));
     // A hidepid mount hides other users' processes: an absence there proves nothing.
@@ -1450,6 +1455,12 @@ export function listPidNamespaces(host: ReservedTreeProbeHost = {}): PidNamespac
       try { namespaces.add(read(`/proc/${pid}/ns/pid`)); }
       catch (error) {
         if (goneProcess(error)) continue;
+        try {
+          if (inThisNamespace("self") && inThisNamespace(pid)) { namespaces.add(read("/proc/self/ns/pid")); continue; }
+        } catch (unread) {
+          if (goneProcess(unread)) continue;
+          // Neither its namespace nor its status was read: it may be in any namespace, so the listing proves nothing.
+        }
         return { complete: false, reason: `incomplete: /proc/${pid}/ns/pid unreadable: ${String(error)}` };
       }
     }
@@ -3877,8 +3888,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       if (ended && !testSlotHasAncestor(held.pid, pid) && removeDead(record, "own-namespace", ended)) continue;
       if (stale) continue;
       if (!slot && testSlotHasAncestor(held.pid, pid)) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
-      // Static stages go in arrival order: a later one still waiting is not counted against an earlier one.
-      if (!slot && !held.admittedAt && (held.startedAt > startedIso || (held.startedAt === startedIso && name > ownName))) continue;
+      // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
+      // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages
+      // that were only waiting too, 27,648 MiB in all on a 32 GiB host, and every passed pull request waited behind it.
+      const first = held.holdsMerge === true, later = held.startedAt > startedIso || (held.startedAt === startedIso && name > ownName);
+      if (!slot && !held.admittedAt && (first === (opts.holdsMerge === true) ? later : !first)) continue;
       // Another namespace on this boot: judged after every read, so the scan postdates each record it clears.
       if (!slot && linux && !ownNs && held.bootId !== undefined && held.bootId === bootId() &&
         /^proc:[0-9]+$/.test(held.processStart ?? "")) foreign.push(record);

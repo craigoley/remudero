@@ -19,7 +19,6 @@ import { realLedgerFs, resolveLedgerUnion, rotationStampIso, type LedgerGrepFsDe
 import * as cadence from "#src/lib/measurement-cadence.js";
 import type { MeasurementCadenceDigestUnion, MeasurementCadenceReportOpts, MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
 import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines } from "#src/lib/autonomy.js";
-import { HAND_RUN_OPERATOR_LEDGER_PATTERN } from "#src/lib/hand-run-census.js";
 import { ruleEfficacyLedgerPattern, ruleEfficacyReport } from "#src/lib/rule-efficacy.js";
 import { mineVerdictRows, VERDICT_MINING_LEDGER_PATTERN } from "#src/lib/verdict-calibration.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -31,7 +30,7 @@ type Row = Record<string, unknown>;
 const NOW = new Date("2026-12-13T12:00:00.000Z");
 const HOLDER_DIR = join("cache", "rotation-digests", "measurement-cadence-report");
 /** The served reads' own patterns, by source: previous metrics, blocked-CI verdicts, verdict outcomes, shape-4
- *  containment probes, wipe-test pairs, the knowledge window, hand-run proposals and coverage-improvement filings. */
+ *  containment probes, wipe-test pairs, the knowledge window and coverage-improvement filings. */
 const SERVED_SOURCES = [
   String.raw`"step":"measurement_cadence\.ran"`,
   String.raw`"step":"verdict"`,
@@ -39,15 +38,12 @@ const SERVED_SOURCES = [
   String.raw`"step"\s*:\s*"containment\.probe"`,
   String.raw`"step":"wipetest\.pair"`,
   String.raw`"step":"(?:learnings\.injected|verdict|fix\.dispatch)"`,
-  String.raw`"step":"hand_run\.census_proposed"`,
   String.raw`"step":"coverage\.improvement\.filed"`,
 ];
 const MERGE_HISTORY_DIR = join("cache", "rotation-digests", "measurement-cadence-merge-history");
 /** W1-T19259: rule efficacy, verdict calibration and autonomy rate, kept in a digest set of their own. */
 const MERGE_HISTORY_SOURCES = [ruleEfficacyLedgerPattern()!.source, VERDICT_MINING_LEDGER_PATTERN.source, AUTONOMY_LEDGER_PATTERN.source];
-/** W1-T19260: the hand-run count's operator rows, in the same set. */
-const HAND_RUN_SOURCE = HAND_RUN_OPERATOR_LEDGER_PATTERN.source;
-const ALL_SERVED_SOURCES = [...SERVED_SOURCES, ...MERGE_HISTORY_SOURCES, HAND_RUN_SOURCE];
+const ALL_SERVED_SOURCES = [...SERVED_SOURCES, ...MERGE_HISTORY_SOURCES];
 const ROTATIONS = {
   old: "ledger.2026-10-20T00-00-00-000Z.ndjson.gz",
   nov: "ledger.2026-11-20T06-00-00-000Z.ndjson.gz",
@@ -111,7 +107,7 @@ function ranRow(ts: string, repeatIncidentRate: number, blockedCiShare: number, 
     step: "measurement_cadence.ran", lane: "measurement-cadence", ...verbs, actor: "unknown" };
 }
 
-/** Two recurring operator sequences, one session a day, on the days of December before `until`. */
+/** Commands an operator ran, one session a day, on the days of December before `until`. */
 function operatorSessions(fromDay: number, toDay: number): Row[] {
   const rows: Row[] = [];
   for (let day = fromDay; day <= toDay; day++) {
@@ -133,20 +129,6 @@ const DUMP = [
 
 const ndjson = (rows: Array<Row | string>): string => rows.map((r) => (typeof r === "string" ? r : JSON.stringify(r))).join("\n") + "\n";
 
-/** The census_proposed rows the hand-run census writes for `operatorRows` alone, as the cadence writes them. */
-function recurringProposals(root: string, operatorRows: Row[]): Row[] {
-  const stateDir = join(root, "operator-only");
-  mkdirSync(stateDir, { recursive: true });
-  writeFileSync(join(stateDir, "ledger.2026-12-12T23-00-00-000Z.ndjson.gz"), gzipSync(ndjson(operatorRows)));
-  const proposed: Row[] = [];
-  cadence.runMeasurementCadenceReport({ stateDir, cwd: root, escalate: false, now: NOW, registryPath: join(stateDir, "inbox-proposals.json"),
-    gitLog: () => ({ dump: "", ref: "fixture" }),
-    handRunCensus: { root, ledgerPath: join(stateDir, "ledger.ndjson"), runId: "HAND-RUN-CENSUS-1796462400000",
-      capture: () => ({ id: "fb-operator-only" }) as never, writeLedgerLine: (_path, line) => void proposed.push({ ...line }) } });
-  rmSync(stateDir, { recursive: true, force: true });
-  return proposed;
-}
-
 interface Corpus {
   root: string;
   stateDir: string;
@@ -154,7 +136,6 @@ interface Corpus {
   replayed: string;
   torn: string;
   nested: string;
-  recurringSignatures: string[];
 }
 
 function corpus(t: TestContext, opts: { unreadable?: boolean } = {}): Corpus {
@@ -168,9 +149,6 @@ function corpus(t: TestContext, opts: { unreadable?: boolean } = {}): Corpus {
   // A served step named only inside a nested field: the raw pattern matches it, its own step is another.
   const nested = JSON.stringify(fleet("2026-11-19T21:00:00.000Z", "ESCALATE-1795640400000", "W1-T9106", "escalation.raised",
     { reason: "repeat red", prior: { step: "verdict", verdict: "blocked_ci", run_id: "W1-T9106-1795640000000" } }, "escalation"));
-  const proposals = recurringProposals(root, [...operatorSessions(1, 9), ...operatorSessions(10, 12)]);
-  assert.equal(proposals.length, 2, "positive control: the operator rows recur as two sequences");
-  const recurringSignatures = proposals.map((row) => String(row.signature)).sort();
 
   const old = [
     ...armed("W1-T9001", sha("a"), "2026-09-30T00:00:00.000Z", "full-pass"),
@@ -200,8 +178,6 @@ function corpus(t: TestContext, opts: { unreadable?: boolean } = {}): Corpus {
     ...taskRun("W1-T9202", "2026-12-03T10:00:00.000Z", "blocked_ci", 0, 1),
     fleet("2026-12-04T00:00:00.000Z", "VERDICT-OUTCOME-1796342400000", "W1-T9001", "verdict_calibration.outcome",
       { head_sha: sha("a"), merge_sha: sha("2"), outcome: "reverted", window_days: 30 }, "measurement-cadence"),
-    fleet("2026-12-05T09:30:00.000Z", "HAND-RUN-CENSUS-1796462400000", "hand-run-census", "hand_run.census_proposed",
-      { ...proposals.find((row) => row.signature === recurringSignatures[0]), feedback_id: "fb-2026-12-05-hand-run" }, "measurement-cadence"),
     wipePair("2026-12-06T03:00:00.000Z", "W1-T9206", "merged"),
   ];
   const late = [
@@ -223,7 +199,7 @@ function corpus(t: TestContext, opts: { unreadable?: boolean } = {}): Corpus {
     writeFileSync(join(stateDir, "ledger.2026-12-08T00-00-00-000Z.ndjson.gz"), whole.subarray(0, Math.floor(whole.length / 2)));
   }
   writeFileSync(join(stateDir, "ledger.ndjson"), ndjson(live));
-  return { root, stateDir, replayed, torn, nested, recurringSignatures };
+  return { root, stateDir, replayed, torn, nested };
 }
 
 interface Harness {
@@ -255,8 +231,6 @@ function harness(c: Corpus, t: TestContext, withCheckout: boolean): Harness {
     registryPath: join(c.root, "inbox-proposals.json"),
     gitLog: () => ({ dump: DUMP, ref: "fixture" }),
     writeLedgerLine: collect("cadence"),
-    handRunCensus: { root: c.root, ledgerPath, runId: "COVERAGE-RUN", capture: capture("hand-run"),
-      writeLedgerLine: (_path, line) => collect("hand-run")(line as Row) },
     coverageImprovement: { owner: "craigoley", repo: "remudero", root: c.root, ledgerPath, ledgerRunId: "COVERAGE-RUN",
       reader: () => ({ status: "read", lcovText: LCOV, workflowRunId: 501, headSha: "head-501", artifactId: 22, prNumber: 5 }),
       capture: capture("coverage"), writeLedgerLine: (_path, line) => collect("coverage")(line as Row) },
@@ -369,7 +343,7 @@ test("W1-T16867 criterion 1: a second cadence run answers every archived rotatio
   assert.equal(counted.gunzips(), 0);
   const served = calls.filter((call) => call.served && !call.keep);
   assert.deepEqual([...new Set(served.map((call) => call.source))].sort(), [...ALL_SERVED_SOURCES].sort(),
-    "every served read (previous metrics, blocked-CI verdicts, outcomes, shape 4, wipe test, knowledge, hand-run proposals, coverage filings) goes through the seam");
+    "every served read (previous metrics, blocked-CI verdicts, outcomes, shape 4, wipe test, knowledge, coverage filings) goes through the seam");
   const opened = (call: RecordedCall): number => rotations.filter((name) =>
     call.sinceTs === undefined || Date.parse(rotationStampIso(name)!) >= Date.parse(call.sinceTs)).length;
   const knowledge = served.find((call) => call.sinceTs !== undefined);
@@ -405,9 +379,8 @@ test("W1-T16867 criterion 2: plain reads, a digest-writing run and a digest-read
       assert.deepEqual(r.adoptionReport?.shape4Unmeasurable, []);
       assert.equal(r.knowledge?.status, "measured");
       assert.equal(r.knowledge?.gaps?.runs, 7, "the rotation before the window adds no run");
-      assert.deepEqual(r.handRunCensus?.status === "measured" && r.handRunCensus.skippedDuplicateSignatures, [c.recurringSignatures[0]]);
       assert.equal(r.coverageImprovement?.producerAction, "skipped-duplicate");
-      for (const step of ["verdict_calibration.outcome", "knowledge.measured", "measurement_cadence.ship_dates", "spend.per_merged_daily", "hand_run.census_proposed"]) {
+      for (const step of ["verdict_calibration.outcome", "knowledge.measured", "measurement_cadence.ship_dates", "spend.per_merged_daily"]) {
         assert.ok(steps.has(step), `positive control: the run writes ${step}`);
       }
       assert.ok(!plain.written.some((row) => row.step === "verdict_calibration.outcome" && row.task_id === "W1-T9001"),
@@ -486,14 +459,14 @@ test("W1-T16867 criterion 3: an unusable digest is parsed from its rotation, and
   const viaSeam = verbCensus(seam.ledgerUnion);
   assert.equal(viaSeam.status, "measured", "positive control: the verb census reads the corpus");
   assert.deepEqual(viaSeam, verbCensus(resolveLedgerUnion));
-  // The operator census's own call: every row, through a keep tally.
+  // A read of every row through a keep tally.
   const tally = () => {
     const seen: string[] = [];
     return { seen, keep: (line: string) => (seen.push(line), line.includes('"actor":"operator_')) };
   };
   const [viaSeamTally, plainTally] = [tally(), tally()];
   const operators = seam.ledgerUnion(c.stateDir, /"step"\s*:/, undefined, { keep: viaSeamTally.keep });
-  assert.ok(operators.ok && operators.matches.length === 48, "positive control: the operator census reads the corpus");
+  assert.ok(operators.ok && operators.matches.length === 48, "positive control: the keep tally reads the corpus");
   assert.deepEqual(operators, resolveLedgerUnion(c.stateDir, /"step"\s*:/, undefined, { keep: plainTally.keep } as LedgerUnionOptions));
   assert.deepEqual(viaSeamTally.seen, plainTally.seen, "the keep tally sees every row, as before");
   const unserved: Array<[string | RegExp, LedgerGrepFsDeps | undefined, (LedgerUnionOptions & { keep?: (line: string) => boolean }) | undefined]> = [
@@ -510,11 +483,11 @@ test("W1-T16867 criterion 3: an unusable digest is parsed from its rotation, and
   assert.deepEqual(seam.ledgerUnion(join(c.root, "elsewhere"), /"step":"verdict"/), resolveLedgerUnion(join(c.root, "elsewhere"), /"step":"verdict"/));
   assert.deepEqual(seam.counts(), before, "no unserved read consulted a digest");
 
-  // In a whole run, the only reads that reach the seam without being served are the keep-tally census reads.
+  // In a whole run, every read that reaches the seam is served.
   const { seam: recorded, calls } = recording(digestUnionBuilder()(c.stateDir));
   await h.run({ ledgerDigestUnion: recorded } as Partial<MeasurementCadenceReportOpts>);
-  assert.ok(calls.filter((call) => !call.served).every((call) => call.keep), JSON.stringify(calls.filter((call) => !call.served)));
-  assert.ok(calls.some((call) => call.keep), "positive control: the operator census read went through the seam");
+  assert.ok(calls.length > 0, "positive control: the run reads through the seam");
+  assert.deepEqual(calls.filter((call) => !call.served), []);
 });
 
 /** Rows the merge-history reads act on, added to an archived rotation before any run. */
@@ -575,4 +548,16 @@ test("W1-T19259: the narrow reads keep their own digests, without the merge-hist
     ((JSON.parse(readFileSync(join(c.stateDir, dir, name), "utf8")) as { read: { rows: Array<{ line: string }> } }).read.rows.map((row) => row.line)));
   assert.ok(rows(MERGE_HISTORY_DIR).some((line) => line.includes('"step":"review.posted"')), "positive control");
   assert.ok(!rows(HOLDER_DIR).some((line) => line.includes('"step":"review.posted"')));
+});
+
+test("W1-T19295: a measurement run no longer reads or writes the hand-run count", async (t) => {
+  const c = corpus(t);
+  const h = harness(c, t, true);
+  const { seam, calls } = recording(digestUnionBuilder()(c.stateDir));
+  const { result, written } = await h.run({ ledgerDigestUnion: seam,
+    handRunCensus: { root: c.root, ledgerPath: join(c.stateDir, "ledger.ndjson"), runId: "COVERAGE-RUN" } } as Partial<MeasurementCadenceReportOpts>);
+  assert.ok(calls.some((call) => call.served), "positive control: the run's reads are recorded");
+  assert.deepEqual(calls.filter((call) => /operator_\(\?:human|hand_run/.test(call.source)), []);
+  assert.ok(!("handRunCensus" in result));
+  assert.ok(!written.some((row) => row.step === "hand_run.census_proposed"));
 });

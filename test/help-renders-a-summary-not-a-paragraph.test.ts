@@ -167,7 +167,7 @@ const BASELINE_COMMAND_NAMES = [
   "alert-fix", "approve", "authority", "autonomy-rate", "away", "benchmark-aa", "benchmark-paid-pilot", "board", "bundle", "caller-sweep", "case-file", "check-acceptance", "check-proof",
   "census-membership", "ci-failures", "ci-learning", "ci-risk-readout", "claim", "correct", "coverage-improve", "daemon", "daemon-plist", "decisions", "decline", "dep-review",
   "deploy", "deploy-plist", "deploy-run", "digest", "digest-plist", "doctor", "down", "drain",
-  "emissions", "escalate", "feedback", "feedback-reconcile", "field-trials", "fix", "fix-lineage-replay", "hand-runs",
+  "emissions", "escalate", "feedback", "feedback-reconcile", "field-trials", "fix", "fix-lineage-replay",
   "hand-worktree",
   "host-alert",
   "impossible-canary", "improvement-action", "inbox", "inbox-bakeoff", "init", "inspect", "install-checkout", "issues",
@@ -197,7 +197,6 @@ const BASELINE_COMMAND_NAMES = [
 ].sort();
 
 // W1-T2580: `bundle` — the day-one knowledge bundle export verb — joins the registry.
-// W1-T2697: `hand-runs` — the operator hand-run mining verb — joins the registry.
 // W1-T2695: `authority` — the fleet-authority report verb — joins the registry.
 // W1-T2694: `ratify` — Law 5's signature, printing a gated rung's live operation-hash row for
 // the operator to commit — joins the registry.

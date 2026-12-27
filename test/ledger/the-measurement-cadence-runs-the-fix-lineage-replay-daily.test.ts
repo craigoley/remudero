@@ -1,4 +1,4 @@
-// W1-T16370: each measurement-cadence fire replays the failed-review fix cases that have no case row, and files a
+// W1-T16370, W1-T19364: each measurement-cadence fire replays a few recent failed-review cases with no case row, and files a
 // proposal when the paired readout is significant. The replay entry and the ledger are real; its workers are fakes.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -90,9 +90,9 @@ function proposals(dir: string): Proposal[] {
   return current;
 }
 
-test("fix-lineage cadence: a fire replays every new failed-review case with no case row, oldest first", async () => {
+test("fix-lineage cadence: a fire replays the recent failed-review cases with no case row, newest first", async () => {
   await withTempDir("t16370", async dir => {
-    // W1-T1's review is the oldest although its fix landed last; W1-T2 already has its case row.
+    // W1-T1's review is the oldest although its fix landed last, so it is replayed last; W1-T2 already has its case row.
     seed(dir, [...failedCase("W1-T3", 30), ...failedCase("W1-T2", 20), ...failedCase("W1-T1", 10, 50)]);
     const f = cadence(dir);
     seed(dir, [{ step: "fix.lineage_replay.case", run_id: "earlier",
@@ -101,9 +101,89 @@ test("fix-lineage cadence: a fire replays every new failed-review case with no c
     const result = await withFixLineageCadence({ runMeasurementCadence: async () => report },
       () => ({ stateDir: dir, replay: argv => fixLineageReplayCommand(argv, f.ports) })).runMeasurementCadence();
     assert.deepEqual(result.autonomyRate, report.autonomyRate, "the other measurements are carried through");
-    assert.deepEqual(result.fixLineage, { status: "measured", pendingCases: 2, mintedProposalIds: [], supersededProposalIds: [] });
-    assert.deepEqual(f.spawned, ["W1-T1:A", "W1-T1:B", "W1-T1:D", "W1-T3:A", "W1-T3:B", "W1-T3:D"]);
-    assert.deepEqual((await caseRows(dir)).slice(1).map(row => row.task_id), ["W1-T1", "W1-T3"]);
+    assert.deepEqual(result.fixLineage, { status: "measured", pendingCases: 2,
+      sample: { waitingCases: 0, tooOldCases: 0, startedCases: 2, fullSets: 0 }, mintedProposalIds: [], supersededProposalIds: [] });
+    assert.deepEqual(f.spawned, ["W1-T3:A", "W1-T3:B", "W1-T3:D", "W1-T1:A", "W1-T1:B", "W1-T1:D"]);
+    assert.deepEqual((await caseRows(dir)).slice(1).map(row => row.task_id), ["W1-T3", "W1-T1"]);
+  });
+});
+
+/** A case whose arms an earlier fire settled: `C` is skipped for `cReason`, or graded when it is absent. */
+const settledCase = (key: string, cReason?: string): Row[] => [
+  ...(["A", "B", "C", "D"] as const).map(arm => {
+    const skipped_reason = arm === "C" ? cReason ?? null : null;
+    return { step: "fix.lineage_replay", run_id: `r-${key}`, case_key: key, arm, skipped_reason,
+      arm_attempted: skipped_reason === null, shadow_verdict: skipped_reason === null ? "pass" : null };
+  }),
+  { step: "fix.lineage_replay.case", run_id: `r-${key}`, case_key: key },
+];
+
+test("W1-T19364 criterion 1: a run takes three recent cases, partly run ones first and then the newest", async () => {
+  await withTempDir("t19364", async dir => {
+    const old = failedCase("W1-T9", -8 * 24 * 60);
+    seed(dir, [...old, ...[1, 2, 3, 4, 5].flatMap(n => failedCase(`W1-T${n}`, n * 10))]);
+    // The oldest recent case already paid for arm A.
+    const key = JSON.stringify(["https://github.com/example/project/pull/1", "f".repeat(40), "W1-T1"]);
+    seed(dir, [{ step: "fix.lineage_replay", run_id: "earlier", case_key: key, arm: "A", skipped_reason: null, arm_attempted: true,
+      headroom_short: false, shadow_verdict: "pass" }]);
+    const f = cadence(dir);
+    const first = await f.fire();
+    assert.deepEqual((await caseRows(dir)).map(row => row.task_id), ["W1-T1", "W1-T5", "W1-T4"]);
+    assert.deepEqual(f.spawned.slice(0, 2), ["W1-T1:B", "W1-T1:D"], "the arm already paid for is kept");
+    assert.deepEqual([first.pendingCases, first.sample], [5, { waitingCases: 2, tooOldCases: 1, startedCases: 3, fullSets: 0 }]);
+    const second = await f.fire();
+    assert.deepEqual((await caseRows(dir)).slice(3).map(row => row.task_id), ["W1-T3", "W1-T2"]);
+    assert.deepEqual(second.sample, { waitingCases: 0, tooOldCases: 1, startedCases: 5, fullSets: 0 });
+    assert.equal((await f.fire()).pendingCases, 0, "a case older than the window is never replayed");
+    assert.equal(f.argvs.length, 2);
+  });
+});
+
+test("W1-T19364: a case that needs no worker takes no place in the run", async () => {
+  await withTempDir("t19364", async dir => {
+    const bare = [6, 7, 8].flatMap(n => failedCase(`W1-T${n}`, n * 10).map(row => row.step === "review.posted" ? { ...row, decision_verdict: null } : row));
+    seed(dir, [...failedCase("W1-T1", 10), ...bare]);
+    const f = cadence(dir);
+    await f.fire();
+    assert.deepEqual((await caseRows(dir)).map(row => row.task_id), ["W1-T8", "W1-T7", "W1-T6", "W1-T1"]);
+    assert.deepEqual(f.spawned, ["W1-T1:A", "W1-T1:B", "W1-T1:D"]);
+  });
+});
+
+test("W1-T19364 criterion 2: the replay stops at 120 full sets, and starts no case after 180", async () => {
+  await withTempDir("t19364", async dir => {
+    // 118 full sets, two of them as full as a Codex build allows, and one that lacks arm C for another reason.
+    for (let i = 0; i < 118; i++) seed(dir, settledCase(`k${i}`, i < 2 ? "builder-provider-is-not-claude" : undefined));
+    seed(dir, settledCase("short", "builder-transcript-absent"));
+    seed(dir, [1, 2, 3].flatMap(n => failedCase(`W1-T${n}`, n * 10)));
+    const f = cadence(dir);
+    f.ports.transcript = () => "/transcript";
+    const session = (row: Row) => row.step === "implement.done" ? { ...row, session_id: "s" } : row;
+    const readRows = f.ports.readRows;
+    f.ports.readRows = async steps => (await readRows(steps)).map(session);
+    f.ports.attempt = async (trial, request, _prepared, judge) => {
+      f.spawned.push(`${trial.taskId}:${request.arm}`);
+      await judge({ dir: "/sealed", sha: "a".repeat(40) }, {
+        provider: request.pin.provider, servedModel: request.pin.model, sessionId: "fresh", isError: false, apiError: false,
+        continuation: request.arm === "B" ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" }
+          : request.arm === "C" ? { mode: "resumed", reason: "same-provider", from: "claude", to: "claude" } : undefined,
+        tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed", notionalCostUsd: 0.1,
+      });
+    };
+    const last = await f.fire();
+    assert.deepEqual([...new Set(f.spawned.map(name => name.split(":")[0]))], ["W1-T3", "W1-T2"], "the 120th full set ends the run");
+    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 121, fullSets: 120 });
+    assert.equal((await f.fire()).pendingCases, 0);
+    assert.equal(f.argvs.length, 1);
+  });
+  await withTempDir("t19364", async dir => {
+    for (let i = 0; i < 179; i++) seed(dir, settledCase(`k${i}`, "builder-transcript-absent"));
+    seed(dir, [1, 2].flatMap(n => failedCase(`W1-T${n}`, n * 10)));
+    const f = cadence(dir);
+    const last = await f.fire();
+    assert.deepEqual([...new Set(f.spawned.map(name => name.split(":")[0]))], ["W1-T2"]);
+    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 180, fullSets: 0 });
+    assert.equal((await f.fire()).pendingCases, 0);
   });
 });
 
@@ -161,6 +241,7 @@ test("fix-lineage cadence: a case with a case row is never replayed again", asyn
     assert.equal((await f.fire()).pendingCases, 0);
     assert.equal(f.argvs.length, 1, "the entry is not run with nothing pending");
     assert.equal(await fixLineageReplayCommand(["--since", "1970-01-01", "--confirm-spend"], f.ports), 0);
+    assert.equal(await fixLineageReplayCommand(["--sample", "--since", "1970-01-01", "--confirm-spend"], f.ports), 2);
     assert.deepEqual(f.spawned, spawned, "a hand run does not replay it either");
     assert.equal((await caseRows(dir)).length, 1);
   });
