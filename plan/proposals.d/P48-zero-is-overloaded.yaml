@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Covers undercount-as-answer, self-hiding observability and absence-as-success. The gather's own replay and
 # closure lines now follow it ("NOT a confirmed 0%").
+# R153: the retro gather's goals heading ('Goals needing another remedy or measurement repair') prints with an empty
+# body, neither a goal nor a 'none' line, one cycle after it named three goals; an empty section is a naked zero.
 id: P48
 title: 'A boundary read''s empty answer must say which empty it is; no naked zero enters a decision without a positive control'
 status: open
