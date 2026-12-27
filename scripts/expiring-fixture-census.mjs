@@ -1191,6 +1191,7 @@ export const KNOWN_UNCOVERED_CLOCK_FIELDS = Object.freeze([
 export function censusExpiringFixtures({ files, readFile, now, thresholdDays, marginDays = MARGIN_DAYS, readBaseFile }) {
   const reported = [];
   const exempt = [];
+  const unread = [];
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
@@ -1206,7 +1207,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
     const readers = json ? jsonReaders.filter(([suite, source]) =>
       source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
-    const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
+    const jsonExempt = json && readers.length > 0 && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
     // A JSON fixture is measured against the same rows as a .ts one; a row scoped by `consumers`
@@ -1245,6 +1246,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
           alreadyExpired.push(record);
           continue;
         }
+        if (json && readers.length === 0) {
+          if (daysLeft <= marginDays) unread.push(record);
+          continue;
+        }
         if (jsonExempt) {
           exempt.push(record);
           continue;
@@ -1278,7 +1283,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   for (const r of reported) {
     r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.threshold}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
   }
-  return { population, populationByFile, reported, exempt, alreadyExpired };
+  return { population, populationByFile, reported, exempt, unread, alreadyExpired };
 }
 
 /** Refuse any file whose measured fixture population fell below the recorded ledger. */
@@ -1377,7 +1382,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, unread = [], alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -1439,6 +1444,13 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
     for (const e of exempt) {
       const measured = e.verification ? `  ${describeProof(e.verification).replace(/\s*\n\s*/g, " ")}` : "";
       out.push(`    - ${e.file}:${e.line}${measured}`);
+    }
+  }
+  if (unread.length > 0) {
+    out.push(`  ${unread.length} fixture stamp(s) unread:`);
+    for (const r of unread) {
+      out.push(`    - ${r.file}:${r.line}  ${r.field}="${r.stamp}"  --  goes red ${expiryDay(r.expiresAt)}`);
+      out.push(`      no suite reads this file -- delete it, or read it from a suite.`);
     }
   }
   return out.join("\n");
