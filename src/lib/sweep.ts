@@ -12415,9 +12415,14 @@ export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): S
   if (failed.length === 0 || failed.some((c) => !c.startedAt)) return undefined;
   const gate = failed.reduce((newest, c) => (c.startedAt! > newest.startedAt! ? c : newest));
 
+  const gateRuns = new Set(failed.map(rollupRunId));
   let latest: RollupCheckEntry | undefined;
   for (const c of deduped) {
     if ((c.name ?? c.context ?? "") === CI_GATE_CHECK_NAME) continue;
+    // W1-T19418: a job of the gate's own run never outdates it, for GitHub re-runs the gate with any job it `needs:`. After a
+    // gate re-run GitHub stamps that run's posted green checks anew, so counting one makes the next re-run due, for ever.
+    const run = rollupRunId(c);
+    if (run !== undefined && gateRuns.has(run)) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
     if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
@@ -25175,6 +25180,8 @@ const lightPassActionLengths: number[] = [];
 /** W1-T17813: how long each light-pass action this process finished took, one number per action. The restart drain predicts
  *  the actions in flight from them; with none finished, or one older than all of them, the wait stays unmeasured. */
 export function lightPassActionLengthsMs(): readonly number[] { return lightPassActionLengths; }
+/** Forgets every measured light-pass action, as a fresh process has none. For tests. */
+export function resetLightPassActionLengths(): void { lightPassActionLengths.length = 0; }
 const detachedPhaseListeners = new Set<() => void>();
 const detachedDescriptors = new WeakMap<DetachedSweepActionDescriptor, Promise<void>>();
 const fixAdmissionSince = new Map<string, number>();
