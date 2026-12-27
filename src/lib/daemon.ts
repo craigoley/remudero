@@ -11891,6 +11891,9 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         const disposition = reasonAboutApiWindow(phaseApiWindow, finished.id, outcome.value.verdict, pollIntervalMs, maxApiWindowHoldMs);
         phaseApiWindow = disposition.state;
         apiWindowHeldUntilMs = disposition.holdMs > 0 ? daemonClock.now() + disposition.holdMs : 0;
+        // An adopted lane may hold a run that yielded before this boot. It is no start of this phase, so its saved work is offered again.
+        if (occupiedChildren.has(finished) && outcome.value.verdict === "handed_off" && !outcome.value.prUrl &&
+          resumableHandoffs.has(finished.id)) passIds.delete(finished.id);
       }
       const decision = decideRefill(lane, finished);
       wakeParkedLanes();

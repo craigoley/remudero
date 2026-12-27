@@ -6873,16 +6873,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       : undefined,
 
     // W1-T6022 — a source at one head never changes, so a read is kept; a failed one is not.
-    readPrFileSource: (pr, path) => {
+    readPrFileSource: async (pr, path) => {
       const key = `${owner}/${repo}@${pr.headSha}:${path}`;
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
-        const file = ghJsonForBuild(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
-          { content?: unknown; encoding?: unknown } | undefined;
+        const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
+        // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
+        const file = (deps.ghJsonImpl ? ghJsonForBuild(args) : await readJsonImpl(args)) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
-        prFileSources.set(key, Buffer.from(file.content, "base64").toString("utf8"));
-        return prFileSources.get(key);
+        const source = Buffer.from(file.content, "base64").toString("utf8");
+        prFileSources.set(key, source);
+        return source;
       } catch {
         return undefined; // unread: the ready arm names it ready-unknown, never "no overlap"
       }
@@ -17450,6 +17452,47 @@ export function openPrsBehindMain(
   return out;
 }
 
+/** PRIMARY CONTROL: how many changed-file sources one pass reads from GitHub at once. */
+const READY_SOURCE_READS_AT_ONCE = 4;
+
+/** `facts` with every source `select` asks for already read, off the loop. `select` runs on the sources read so far and the ones
+ *  it lacks are recorded; those are read, and it runs again for the PRs that asked, until none asks. `held` keeps the pass's
+ *  answers by `<head>:<path>`, a failed read as unread, so no path is asked for twice in a pass. */
+async function readySourcesRead(
+  prs: readonly OpenPrView[],
+  facts: ReadyRefreshFacts,
+  read: SweepDeps["readPrFileSource"],
+  select: (prs: readonly OpenPrView[], facts: ReadyRefreshFacts) => unknown,
+  held = new Map<string, string | undefined>(),
+): Promise<ReadyRefreshFacts> {
+  if (read === undefined) return facts;
+  const asked = new Map<string, { pr: OpenPrView; path: string }>();
+  const reaches = new Map<OpenPrView, boolean>(); // one ledger scan per PR, however often `select` runs
+  const settled: ReadyRefreshFacts = {
+    ...facts,
+    reachesMergeStep: (pr) => {
+      if (!reaches.has(pr)) reaches.set(pr, facts.reachesMergeStep?.(pr) === true);
+      return reaches.get(pr)!;
+    },
+    readSource: (pr, path) => {
+      const key = `${pr.headSha}:${path}`;
+      if (!held.has(key)) asked.set(key, { pr, path });
+      return held.get(key);
+    },
+  };
+  for (let asking = prs; asking.length > 0;) {
+    asked.clear();
+    select(asking, settled);
+    const missing = asked.entries(); // shared, so each worker takes the next one
+    await Promise.all(Array.from({ length: Math.min(READY_SOURCE_READS_AT_ONCE, asked.size) }, async () => {
+      for (const [key, { pr, path }] of missing) held.set(key, await read(pr, path));
+    }));
+    const heads = new Set([...asked.values()].map(({ pr }) => pr.headSha));
+    asking = asking.filter((pr) => heads.has(pr.headSha));
+  }
+  return settled;
+}
+
 /** W1-T3830 — a capped PR whose head carries an older task contract than main. Only update-branch brings the
  *  corrected contract into the head. `advance` holds the `pr@head` keys {@link readTaskContractAdvance} found. */
 export function cappedTaskContractAdvance(prs: readonly OpenPrView[], advance: ReadonlySet<string>): ArmedStalledPr[] {
@@ -21275,7 +21318,7 @@ export interface SweepDeps {
    *  `judge-unavailable`, a visible third value that never refreshes. */
   refreshJudge?: RefreshJudge;
   /** W1-T6022 — a changed file's source at the PR head, for the ready refresh's reach rule. */
-  readPrFileSource?: (pr: OpenPrView, path: string) => string | undefined;
+  readPrFileSource?: (pr: OpenPrView, path: string) => string | undefined | Promise<string | undefined>;
   /** W1-T2999 — before escalating a dirty PR on a fleet-owned `run-<id>-<epoch>` head, try the
    *  one safe mechanical repair: rebase that head onto current main and push it back with an explicit lease pinned to the observed head sha. A `"rebased"` result stands down the
    *  escalation for this pass so GitHub reruns checks on the new head. Every other outcome falls
@@ -26723,6 +26766,18 @@ export function productionFixMemoryCalm(
   return memory.someAvg10 <= policy.psiSomeAvg10Max && (memory.fullAvg10 ?? 0) <= policy.psiFullAvg10Max;
 }
 
+/** The admission holder each kept run's contract names, or `null` for none, by runs folder and run. A contract is only ever
+ *  written again with another engine, so its holder does not change. */
+const runContractHolders = new Map<string, Map<string, string | null>>();
+
+/** The one holder a contract's text names, as JSON writes it; `null` for none, `undefined` when the text does not settle it. */
+function contractHolderIn(text: string): string | null | undefined {
+  if (!text.endsWith("}\n")) return undefined;
+  if (!text.includes("fixAdmissionOwner")) return null;
+  const named = [...text.matchAll(/"fixAdmissionOwner":\{"run_id":("(?:[^"\\]|\\.)*")/g)];
+  return named.length === 1 && text.split("fixAdmissionOwner").length === 2 ? named[0]![1]! : undefined;
+}
+
 /** W1-T15702: the memory entry id named by the run contract of the fix child that adopts admission `ownerRunId`: the
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
@@ -26735,10 +26790,19 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
     void error; // No readable run directory: the child is not identified, so its hand-off stays charged whole.
     return undefined;
   }
+  const kept = runContractHolders.get(runs) ?? new Map<string, string | null>();
+  runContractHolders.set(runs, kept);
+  const present = new Set(names);
+  for (const name of kept.keys()) if (!present.has(name)) kept.delete(name);
   for (const name of names) {
+    const known = kept.get(name);
+    if (known !== undefined && known !== holder) continue;
     try {
       const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
-      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      // Every kept run has a contract, and one names this holder. Reading them all for each lookup held core's loop 10.4 s
+      // in 2.4 h on 2026-12-27, so each is read until its holder is known.
+      const named = contractHolderIn(text);
+      if (named !== undefined) kept.set(name, named);
       if (!text.includes(holder)) continue;
       const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
@@ -37497,15 +37561,16 @@ async function runSweepPinned(
         && line.outcome === "guarded" && line.counterfactual_selected_without_pending_guard === true)
         recordedPendingGuards.add(JSON.stringify([line.pr_url, line.pr_number, line.head_sha]));
     }
-    const readyFacts: ReadyRefreshFacts = {
+    const unreadFacts: ReadyRefreshFacts = {
       incidentHold: readyCandidate && deps.readActionsStatusSummary !== undefined &&
         actionsIncidentHoldDecision(await readActionsIncident(), undefined, now) === "hold",
       spentHeads: spentRefreshHeads,
-      readSource: deps.readPrFileSource,
       ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
       reachesMergeStep: mergeStepReader(ledgerLines, policy, now),
     };
     const taskContractAdvance = await readTaskContractAdvance(refreshPrs, deps, spentRefreshHeads);
+    const readyFacts = await readySourcesRead(refreshPrs, unreadFacts, deps.readPrFileSource, (prs, facts) =>
+      openPrsBehindMain(prs, behindMainByPr, policy, new Set(), deps.baseChangedFilesByPr, facts));
     // W1-T5903: a behind-main candidate whose base requires a merge queue stands down; ONE
     // `sweep.update_branch.skipped_queue` row per PR and head names it. A queue read that throws reads as "no queue", so the pre-queue refresh is unchanged.
     const queuedPrNumbers = new Set<number>();
@@ -38041,17 +38106,20 @@ export class LightPassStageTiming {
 const liveLightPassBatches = new Map<string, { scope: string; tickId?: string; startedAtMs: number; peak: number }>();
 
 /** W1-T7214: the ready-overlap heads one light refresh chooses among, minus W1-T5921's spent (PR, head) keys. */
-function readyOverlapCandidates(
+async function readyOverlapCandidates(
   openPrs: readonly OpenPrView[],
   ledgerLines: ReadonlyArray<Record<string, unknown>>,
   deps: Pick<SweepDeps, "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy,
-): ArmedStalledPr[] {
+  held?: Map<string, string | undefined>,
+): Promise<ArmedStalledPr[]> {
   const spentHeads = refreshSpentHeads(ledgerLines);
-  const facts: ReadyRefreshFacts = { spentHeads, readSource: deps.readPrFileSource, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
+  const facts: ReadyRefreshFacts = { spentHeads, ownFilesRefreshes: ownFilesRefreshCounts(ledgerLines),
     reachesMergeStep: mergeStepReader(ledgerLines, policy, clockFromMillisFn(deps.now).now()) };
-  return openPrsBehindMain(openPrs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(),
-    deps.baseChangedFilesByPr, facts).filter((c) => c.updateReason === "ready-overlap");
+  const select = (prs: readonly OpenPrView[], ready: ReadyRefreshFacts) =>
+    openPrsBehindMain(prs, deps.behindMainByPr ?? new Map<number, number>(), policy, new Set(), deps.baseChangedFilesByPr, ready);
+  return select(openPrs, await readySourcesRead(openPrs, facts, deps.readPrFileSource, select, held))
+    .filter((c) => c.updateReason === "ready-overlap");
 }
 
 /** W1-T9595: the `<pr>@<head>` keys the latest light-pass refresh admission left waiting for a refresh. */
@@ -38065,13 +38133,13 @@ export function refreshAdmissionWaiters(lines: ReadonlyArray<Record<string, unkn
 /** W1-T11510 — the select half of {@link runLightPassReadyRefresh}, for a pass that may arm but never refresh:
  *  every head the ordinary pass's refresh could pick, and the refresh admission's waiters, from ONE ledger read.
  *  It calls no update-branch. */
-export function selectLightPassReadyOverlap(
+export async function selectLightPassReadyOverlap(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
-): { selected: ArmedStalledPr[]; waiting: Set<string> } {
+): Promise<{ selected: ArmedStalledPr[]; waiting: Set<string> }> {
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-  return { selected: deps.baseChangedFilesByPr === undefined ? [] : readyOverlapCandidates(openPrs, lines, deps, policy),
+  return { selected: deps.baseChangedFilesByPr === undefined ? [] : await readyOverlapCandidates(openPrs, lines, deps, policy),
     waiting: refreshAdmissionWaiters(lines) };
 }
 
@@ -38249,14 +38317,15 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     const now = clockFromMillisFn(deps.now).now();
     const readLedger = () => (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
     let ledgerLines = timing ? timing.sync("ready_ledger", readLedger) : readLedger();
-    let candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+    const sources = new Map<string, string | undefined>();
+    let candidates = await readyOverlapCandidates(openPrs, ledgerLines, deps, policy, sources);
     if (candidates.length === 0) return undefined;
     const byNumber = new Map(openPrs.map((pr) => [pr.prNumber, pr]));
     const readPosted = () => recordPostedPassesBeforeRefresh(candidates, byNumber, deps, ledgerLines, postedPassReadMaxMs);
     const posted = await (timing ? timing.measure("ready_posted_pass", readPosted) : readPosted());
     if (posted.recorded) {
       ledgerLines = readLedger();
-      candidates = readyOverlapCandidates(openPrs, ledgerLines, deps, policy);
+      candidates = await readyOverlapCandidates(openPrs, ledgerLines, deps, policy, sources);
       if (candidates.length === 0) return undefined;
     }
     if (deps.readActionsStatusSummary !== undefined) {
