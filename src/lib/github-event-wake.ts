@@ -500,6 +500,7 @@ export interface WakeCounters {
   accepted_coalesced: number;
   ignored: number;
   duplicate: number;
+  config_pending: number;
   by_event: Record<string, number>;
 }
 
@@ -509,7 +510,7 @@ export type WakeSummaryRow = { window_start: string; window_end: string } & Wake
 export const WAKE_SUMMARY_FLUSH_MS = 60_000;
 
 export function createWakeCounters(): WakeCounters {
-  return { accepted_coalesced: 0, ignored: 0, duplicate: 0, by_event: {} };
+  return { accepted_coalesced: 0, ignored: 0, duplicate: 0, config_pending: 0, by_event: {} };
 }
 
 export function countWake(counters: WakeCounters, kind: GithubDeliveryCount, event?: string, action?: string): void {
@@ -534,7 +535,7 @@ export function startWakeSummaryFlush(opts: {
   const flush = (): void => {
     const end = opts.clock.iso();
     const { counters } = opts;
-    if (counters.accepted_coalesced + counters.ignored + counters.duplicate > 0) {
+    if (counters.accepted_coalesced + counters.ignored + counters.duplicate + counters.config_pending > 0) {
       try {
         opts.write({ start, end });
       } catch (e) {
