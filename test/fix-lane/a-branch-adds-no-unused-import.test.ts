@@ -63,8 +63,9 @@ async function buildCommit(dir: string, declaredPaths: string[]) {
 
 test("W1-T19441 criterion 1: a build's own commit step takes out the unused imports it added", async (t) => {
   const repo = branch(t, { "src/new.ts": NEW_FILE });
-  const { count } = await buildCommit(repo.dir, ["src/new.ts"]);
+  const { count, said } = await buildCommit(repo.dir, ["src/new.ts"]);
   assert.equal(count, 1);
+  assert.match(said.join("\n"), /unused names left for the worker: src\/new\.ts:4 'dead' is declared/);
   assert.equal(fromDisk(repo.git("show", "HEAD:src/new.ts")).trimEnd(), [
     'import { used } from "@parts.js";',
     "/** Like {@link spare}, and see {@link old}. */",

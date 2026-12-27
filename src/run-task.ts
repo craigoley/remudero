@@ -31362,7 +31362,7 @@ const UNUSED_IMPORTS_SCRIPT = "scripts/unused-imports.mjs";
 
 /** W1-T19441, before the commit: take the unused imports out of the source files the worker changed, so no push is refused
  *  and no fix round spent on them. Only in a tree that carries the check: another repository has no such rule. An unused
- *  local stays for its author (exit 1), because removing one can change what the code does. A check that could not run is
+ *  local is named and stays for its author, because removing one can change what the code does. A check that could not run is
  *  said and leaves the commit as it was; the count before the push then still names what is left. */
 async function removeUnusedImportsBeforeCommit(
   input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "say">,
@@ -31375,8 +31375,11 @@ async function removeUnusedImportsBeforeCommit(
     await runHarnessScript(input.worktreePath, [fileURLToPath(new URL(`../${UNUSED_IMPORTS_SCRIPT}`, import.meta.url)),
       "--root", input.worktreePath, "--fix", ...sources.map((path) => `--only=${path}`)]);
   } catch (error) {
-    if ((error as { code?: unknown }).code === 1) return;
-    input.say(`could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+    // Exit 1 with names on stdout is the check's answer; exit 1 without them is a script that never started.
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    const left = code === 1 ? String(stdout ?? "").split("\n").filter((line) => /:\d+ /.test(line)) : [];
+    input.say(left.length > 0 ? `unused names left for the worker: ${left.join("; ").slice(0, 300)}`
+      : `could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 }
 
