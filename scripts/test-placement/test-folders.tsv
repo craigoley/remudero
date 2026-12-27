@@ -1987,7 +1987,6 @@ test/golden-verdicts.test.ts	ci	unit	medium
 test/green-pr-awaiting-merge.test.ts	plan	unit	medium
 test/grep-zero-cause.test.ts	ci	unit	high
 test/haiku55-router-switch.test.ts	routing	unit	medium
-test/hand-run-census.test.ts	rules	rule	high
 test/handfiled-arm-handoff.test.ts	review	unit	low
 test/harness-commit-refusal-retry.test.ts	daemon	unit	low
 test/head-sha-rest.test.ts	github	unit	medium
@@ -3164,7 +3163,6 @@ test/the-git-reclaim-warns-when-its-target-has-a-live-sibling.test.ts	infra	inte
 test/the-glance-spend-is-summed-once-per-generation-and-window.test.ts	console-api/board	unit	high
 test/the-golden-suite-has-every-piece-except-a-producer.test.ts	ledger	unit	high
 test/the-haiku55-image-pins-match-its-sdk.test.ts	rules	rule	medium
-test/the-hand-run-census-names-the-verb-not-the-step.test.ts	ci/gates	unit	high
 test/the-handed-off-head-risk-judge-never-holds-the-full-sweep.test.ts	review	unit	low
 test/the-hardened-git-leaf-runs-no-attribute-named-driver.test.ts	github	integration	high
 test/the-harness-commits-a-workers-edits.test.ts	worker/run-task	integration	high

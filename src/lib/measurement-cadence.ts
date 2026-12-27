@@ -116,7 +116,6 @@ import {
   type InjectCoverageImprovementDeps,
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
-import { HAND_RUN_OPERATOR_LEDGER_PATTERN, handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
 import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
@@ -2154,9 +2153,6 @@ export interface MeasurementCadenceRunResult {
   wipeTest?: WipeTestCadenceReportResult;
   /** The coverage-improvement rung, set when the daemon supplies the repo/artifact reader input. */
   coverageImprovement?: CoverageImprovementCadenceResult;
-  /** The hand-run census (W1-T2697), set when `opts.handRunCensus` is supplied — see
-   *  {@link handRunCensus}. */
-  handRunCensus?: HandRunCensusCadenceResult;
   /** The verify-human backlog's judged cadence, set when the daemon supplies its async result. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
@@ -2241,8 +2237,6 @@ export interface MeasurementCadenceReportOpts {
   /** coverage-improvement's CI artifact reader + producer input. Optional for old tests; the
    *  daemon hook supplies it in production. */
   coverageImprovement?: Omit<CoverageImprovementCadenceOpts, "stateDir">;
-  /** W1-T2697: opt-in census writer; like `coverageImprovement`, needs a caller-supplied run id. */
-  handRunCensus?: Omit<HandRunCensusCadenceOpts, "stateDir">;
   /** W1-T3271's async verify-human cadence result. Optional: omitted skips the row member. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T3082: `classifyVerdictDrift`'s per-class rate ceilings; production uses policy's
@@ -3028,14 +3022,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     ? runCoverageImprovementCadence({ ...opts.coverageImprovement, stateDir: opts.stateDir, landingStateRoot: opts.landingStateRoot })
     : undefined;
 
-  // ── hand-run census (W1-T2697): census the operator's own ledger rows, propose a routine for
-  // each verb sequence that recurs across the policy floor of distinct days — see
-  // hand-run-census.ts's module doc for the full design. Opt-in like coverageImprovement above,
-  // for the same reason: its own ledger marker needs a caller-supplied run_id.
-  noteMeasurementCadencePhase("hand_run_census");
-  const handRunCensusResult = opts.handRunCensus ? handRunCensus({ ...opts.handRunCensus, stateDir: opts.stateDir,
-    landingStateRoot: opts.landingStateRoot }) : undefined;
-
   // ── the adoption report's mint — gated on `opts.escalate` like rule-efficacy's write above;
   // off, it reports the measured status without touching the registry.
   const adoptionMint: AdoptionMintCadenceResult = opts.escalate
@@ -3148,7 +3134,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     wipeTest,
     ...(coverageImprovement ? { coverageImprovement } : {}),
     verbCensus,
-    ...(handRunCensusResult ? { handRunCensus: handRunCensusResult } : {}),
     ...(planReconcile ? { planReconcile } : {}),
     ...(opts.verifyHuman ? { verifyHuman: opts.verifyHuman } : {}),
     ...(knowledge ? { knowledge } : {}),
@@ -3263,7 +3248,6 @@ const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
 // W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
 const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
-const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
 export type MeasurementCadenceLedgerUnion = (
@@ -3311,9 +3295,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   const groups: DigestGroup[] = [
     group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
       ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
-    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern(),
-      HAND_RUN_OPERATOR_LEDGER_PATTERN]),
+      COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern()]),
   ];
   let fallbacks = 0;
   const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
@@ -3387,7 +3370,6 @@ function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: Measurem
     ledgerUnion: union,
     ...(opts.knowledge ? { knowledge: { ...opts.knowledge,
       ledgerUnion: opts.knowledge.ledgerUnion ?? ((dir, pattern, o) => union(dir, pattern, undefined, o)) } } : {}),
-    ...(opts.handRunCensus ? { handRunCensus: { ...opts.handRunCensus, ledgerUnion: opts.handRunCensus.ledgerUnion ?? union } } : {}),
     ...(opts.coverageImprovement
       ? { coverageImprovement: { ...opts.coverageImprovement, ledgerUnion: opts.coverageImprovement.ledgerUnion ?? union } } : {}),
   };
