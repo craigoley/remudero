@@ -3929,6 +3929,17 @@ fleet_archive_store() {
     if [ "$held" != "$ident" ]; then log "KEEP $projects: the $label archive receipts belong to another store ($held, not $ident)"; return; fi
   fi
   if ! claim_transcript_store "$store"; then log "KEEP $projects: $STORE_REASON"; return; fi
+  local verifier="$SCRIPT_DIR/rmd-transcript-enrollment.sh" reason
+  if [ ! -f "$verifier" ]; then
+    exec 6<&-
+    log "KEEP $store ($label): enrollment verifier $verifier is missing"
+    return
+  fi
+  if ! reason="$(bash "$verifier" verify --store "$store" --label "$label" --archive-root "$FLEET_ARCHIVE_DIR" --boot-id-file "${RMD_CLEANUP_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 6<&- 2>&1)"; then
+    exec 6<&-
+    log "KEEP $store ($label): $reason"
+    return
+  fi
   fleet_archive_claimed_store "$label" "$store" "$projects" "$real" "$ident"
   exec 6<&-
 }

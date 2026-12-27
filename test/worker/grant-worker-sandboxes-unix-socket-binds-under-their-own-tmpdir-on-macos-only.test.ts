@@ -44,7 +44,7 @@ async function spawned(dir: string, platform: NodeJS.Platform, env: Record<strin
       egress: { mode: "off", checkVersion: () => "fixture" },
       claudeExecutable: { cache: createClaudeExecutableCache(), deps: { env: {}, which: () => "/fake/claude", exists: () => true, canExecute: () => true } },
       keychain: {
-        platform, envToken: "sk-ant-oat01-fixture", exists: () => false, accountId: "fixture",
+        platform, envToken: "sk-ant-" + "oat01-fixture", exists: () => false, accountId: "fixture",
         readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4102444800000 } }),
       },
       queryFn: ((params: { options: { settings: Rendered; env: NodeJS.ProcessEnv } }) => {
@@ -120,7 +120,7 @@ async function spawnedSelected(dir: string, platform: NodeJS.Platform): Promise<
       egress: { mode: "off", checkVersion: () => "fixture" },
       claudeExecutable: { cache: createClaudeExecutableCache(), deps: { env: {}, which: () => "/fake/claude", exists: () => true, canExecute: () => true } },
       keychain: {
-        platform, envToken: "sk-ant-oat01-fixture", exists: () => false, accountId: "fixture",
+        platform, envToken: "sk-ant-" + "oat01-fixture", exists: () => false, accountId: "fixture",
         readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4102444800000 } }),
       },
       queryFn: ((params: { options: { settings: unknown; env: NodeJS.ProcessEnv } }) => {

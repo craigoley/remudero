@@ -11,6 +11,7 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { buildAffectedSuitesGraph } from "./affected-suites.js";
 import { GATEWAY_FETCH_TIMEOUT_MS } from "./git-fetch-retry.js";
+import { edgeLineCode } from "./import-closure.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import type { AdvanceClosure, ServiceFreshness } from "./self-sync.js";
 
@@ -134,7 +135,7 @@ async function readClosure(gitText: ClosureGit, sha: string, entry: string, stop
     const at = rest?.indexOf(":") ?? -1;
     if (rest === undefined || at < 0) continue;
     const file = rest.slice(0, at);
-    const text = rest.slice(at + 1);
+    const text = edgeLineCode(rest.slice(at + 1));
     const reread = REREAD.flatMap((re) => [...text.matchAll(re)].map((m) => `import "${m[1]}";`)).join("\n");
     files.set(file, `${files.get(file) ?? ""}${text}\n${reread}\n`);
   }
