@@ -37,7 +37,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildCommitTrailerIndex: 1,
   buildProofAmendmentWritePorts: 2,
   buildRegisteredGarden: 3,
-  buildSweepEffects: 5, // Armed-idle direct merge now awaits its transport and security observation.
+  buildSweepEffects: 4, // The fresh reviewer tree is cut and inspected through awaited git.
   changeView: 1,
   changedShardProofs: 2,
   checkCliFreshness: 1,

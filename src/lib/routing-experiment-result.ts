@@ -5,7 +5,7 @@ import { twoProportionSampleSize } from "./eval-card.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
-import { readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRecords, type LedgerRotationLineStore } from "./ledger-union.js";
 import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, readSolModelExperiment, registerSolModelExperiment,
   requiredSolModelTasksPerArm, ROUTING_EXPERIMENTS, routingDayValid, type RoutingExperiment, type SolModelExperiment,
   type SolModelExperimentResult } from "./routing-experiments.js";
@@ -212,6 +212,16 @@ export function evaluateRoutingExperimentResult(input: Iterable<Row>, experiment
     arms, differences: diffs };
 }
 
+const ROUTING_RESULT_STEPS = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
+// run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
+const SOL_TRIAL_STEPS = ["pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded"];
+
+/** W1-T19333: the log lines the day's routing results and routing policy estimates read, kept per archive and shared by both. Each
+ *  day's first pass streamed every archive twice for them, 40 minutes of the run of 2026-12-27. */
+export function routingLedgerLines(stateDir: string): LedgerRotationLineStore {
+  return ledgerLineDigests(stateDir, { holder: "routing-results", version: "1", steps: [...ROUTING_RESULT_STEPS, ...SOL_TRIAL_STEPS, "routing.policy.estimate"] });
+}
+
 /** One UTC-day snapshot per experiment, including a terminal result unchanged on later days. */
 export function recordRoutingExperimentResults(opts: {
   stateDir: string; today?: string; experiments: readonly RoutingExperiment[];
@@ -229,13 +239,11 @@ export async function recordRoutingExperimentResults(opts: {
     .filter(experiment => today >= experiment.startedOn).map(experiment => experiment.id);
   const registered = opts.experiments ? undefined : readSolModelExperiment(opts.stateDir);
   if ((opts.experiments || registered) && dailyPassCovered(opts.stateDir, "routing.experiment.result", today, due(registered))) return [];
-  const steps = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
-  // run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
-  if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
+  const steps = opts.experiments ? ROUTING_RESULT_STEPS : [...ROUTING_RESULT_STEPS, ...SOL_TRIAL_STEPS];
   // The day's model trial results are recorded right after this pass, so a refusal here costs them too. An archive that compaction
   // merges away during the read is no refusal: the reader lists the files again. A file that cannot be read still is.
   const unread: string[] = [];
-  const rows: Row[] = await readLedgerUnionRecords(opts.stateDir, { step: steps, onUnreadArchive: (path) => unread.push(path),
+  const rows: Row[] = await readLedgerUnionRecords(opts.stateDir, { step: steps, rotationLines: routingLedgerLines(opts.stateDir), onUnreadArchive: (path) => unread.push(path),
     onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`routing result ledger unreadable: ${unread.join(", ")}`);
   const recorded: Array<RoutingExperimentResult | SolModelExperimentResult> = [];

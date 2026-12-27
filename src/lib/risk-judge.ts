@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
 import { MountsError } from "./mounts.js";
+import { releasePinMatches } from "./operator-release.js";
+import type { Task, TaskRiskRuling } from "./plan.js";
 import { capStderrExcerpt, REPORT_EXCERPT_CAP, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { benchmarkNonDispatchSpawn, withGuardrailAttempt } from "./benchmark-run.js";
@@ -385,7 +387,26 @@ export interface RiskJudgeShard {
   rationale?: string;
   design?: string;
   plan_refs?: readonly string[];
+  risk_ruling?: Pick<TaskRiskRuling, "verdict" | "action" | "reasons" | "operator_release_pin">;
 }
+
+/**
+ * The operator's approval that the task's merged record carries, or undefined. It is read from the plan alone, never from the pull
+ * request, whose builder could write one, and it counts only while its pin still covers the record it approved.
+ * #24606 was stopped for a missing approval that its record held.
+ */
+export function recordedOperatorRuling(shard: RiskJudgeShard | undefined): string | undefined {
+  const ruling = shard?.risk_ruling;
+  if (ruling === undefined || ruling.verdict !== "operator" || ruling.action !== "proceed") return undefined;
+  if (!releasePinMatches(shard as Task, ruling.operator_release_pin)) return undefined;
+  return ruling.reasons.join("\n");
+}
+
+/** What a recorded approval does and does not settle, told to each judge that is shown one. */
+export const OPERATOR_RULING_NOTE =
+  "It was read from the task's merged record, not from this change. It settles whether what the task describes may be done, removing " +
+  "something included, also where the plan text still says that it waits for a ruling. It does not settle whether the change is built right, " +
+  "nor anything that the task does not describe.";
 
 /** W1-T9799 — the plan text fields, in the order a bound keeps them: the origin whole, then the design, then the rationale. */
 const PLAN_TEXT_FIELDS = ["origin", "design", "rationale"] as const;
@@ -400,13 +421,18 @@ export function riskJudgePlanContext(taskId: string | undefined, shard: RiskJudg
     return { taskId, taskType: undefined, plan_text: `unavailable: ${taskId === undefined ? "the change names no task" : `the plan has no ${taskId}`}` };
   }
   const text = Object.fromEntries(PLAN_TEXT_FIELDS.flatMap((field) => (typeof shard[field] === "string" ? [[field, shard[field]]] : [])));
-  return { taskId, taskType: shard.type, ...(shard.plan_refs?.length ? { planRefs: [...shard.plan_refs] } : {}), ...text };
+  const ruling = recordedOperatorRuling(shard);
+  return { taskId, taskType: shard.type, ...(shard.plan_refs?.length ? { planRefs: [...shard.plan_refs] } : {}), ...text,
+    ...(ruling === undefined ? {} : { operator_ruling: ruling }) };
 }
 
 /** W1-T9799 — sha256 of the shard fields the judge is shown, unbounded, so a cut never reads as a change. */
 export function riskJudgePlanContextDigest(shard: RiskJudgeShard | undefined): string | undefined {
   if (shard === undefined) return undefined;
   const fields = { type: shard.type, origin: shard.origin, rationale: shard.rationale, design: shard.design, plan_refs: shard.plan_refs };
+  // Left out when there is none, so that no other record's digest moves and no other head is judged again.
+  const ruling = recordedOperatorRuling(shard);
+  if (ruling !== undefined) Object.assign(fields, { operator_ruling: ruling });
   return createHash("sha256").update(stableStringify(fields)).digest("hex");
 }
 
@@ -683,9 +709,11 @@ function riskJudgeGateConsequenceLines(input: RiskJudgeInput): string[] {
 
 /** W1-T9799 — what the PLAN CONTEXT's shard text is, and what was cut from it. */
 function planTextNote(context: RiskJudgePlanContext): string[] {
-  if (!PLAN_TEXT_FIELDS.some((field) => typeof context[field] === "string")) return [];
+  const ruling = typeof context.operator_ruling === "string" ? [``, `THE PLAN CONTEXT'S operator_ruling IS THE OPERATOR'S OWN APPROVAL. ${OPERATOR_RULING_NOTE}`] : [];
+  if (!PLAN_TEXT_FIELDS.some((field) => typeof context[field] === "string")) return ruling;
   const cut = context.plan_text_cut;
   return [
+    ...ruling,
     ``,
     `THE PLAN CONTEXT CARRIES THE SHARD'S OWN TEXT (W1-T9799): its origin, design and rationale as filed.`,
     `Judge whether the CHANGE implements that design. An origin naming an operator approval`,
@@ -1153,6 +1181,8 @@ export interface RiskPolicy {
   /** W1-T19157 — what a ruling on a pull request no run handed off does, in the repository this checkout is of. `record`
    *  (the default): the ruling is logged and holds nothing. `block`: its merge waits for the ruling, and a stop holds it. */
   pullRequestsOutsideRuns?: OutsideRunMode;
+  /** W1-T19191 — may a judge that won its exam rule? `false` keeps the judge as this file states it, and no exam runs. */
+  learnedJudge?: boolean;
 }
 
 export type OutsideRunMode = "block" | "record";
@@ -1164,6 +1194,7 @@ export const DEFAULT_RISK_POLICY: RiskPolicy = {
   verifyHumanReleaseEnabled: true,
   borderlineBand: 0,
   pullRequestsOutsideRuns: "record",
+  learnedJudge: true,
 };
 
 function outsideRunModeRow(path: string, raw: unknown): OutsideRunMode {
@@ -1226,6 +1257,7 @@ export function parseRiskPolicy(raw: unknown): RiskPolicy {
     ),
     borderlineBand: boundedNumberRow("risk.borderlineBand", section.borderlineBand, DEFAULT_RISK_POLICY.borderlineBand ?? 0),
     pullRequestsOutsideRuns: outsideRunModeRow("risk.pullRequestsOutsideRuns", section.pullRequestsOutsideRuns),
+    learnedJudge: booleanRow("risk.learnedJudge", section.learnedJudge, true),
   };
 }
 
@@ -1462,8 +1494,15 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
   headFiles?: (paths: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** W1-T19178 — keep the prompt of the ruling that decided, privately, and return its digest, so that a labelled stop can be
    *  replayed. A capture that is refused or fails changes no ruling. */
-  captureInput?: () => string | undefined;
+  captureInput?: (prompt?: string) => string | undefined;
+  /** W1-T19191 — the learned judge's word beside a ruling of this judge. It answers in every case. `readDiff` is given when this
+   *  judge let the change go without its diff: the prompt with the diff, for a judge that objects without it. `prompt` comes back
+   *  when the deciding ruling was made on another prompt than this judge's last. */
+  learned?: (old: { verdict: RiskJudgeVerdict; action: RiskJudgeAction }, readDiff?: LearnedDiffPrompt) =>
+    Promise<{ verdict: RiskJudgeVerdict; action: RiskJudgeAction; fields: Record<string, unknown>; prompt?: string }>;
 }
+
+export type LearnedDiffPrompt = (first: RiskJudgeVerdict) => Promise<string | undefined>;
 
 function capturedInput(capture: () => string | undefined): Record<string, unknown> {
   try {
@@ -1517,6 +1556,34 @@ type DiffTierOutcome =
   | { kind: "judged"; verdict: RiskJudgeVerdict; evidence: RiskJudgeDiffEvidence }
   | { kind: "unread"; why: string };
 
+/** The diff within the mount's input budget, or why the judge can't be shown it. */
+async function diffEvidence(input: RiskJudgeInput, source: RiskJudgeDiffSource): Promise<{ evidence: RiskJudgeDiffEvidence; view: RiskJudgeChangeView } | { why: string }> {
+  try {
+    const view = await source.read();
+    if (view.truncated) {
+      return { why: `diff not read: the change touches more than ${RISK_JUDGE_CHANGE_VIEW_FILE_CAP} files, so the diff is incomplete` };
+    }
+    const firstHigh = input.change.firstHigh;
+    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh, computedFactsLines(input.computedFacts).length > 0).join("\n").length;
+    const evidence = boundRiskJudgeDiff(view, source.inputBudgetChars(buildRiskJudgePrompt(input).length + reasonsChars));
+    return evidence.full.length === 0 ? { why: "diff not read: no file's patch was available within the judge's input budget" } : { evidence, view };
+  } catch (err) {
+    // Not thrown: the caller lets the ruling made without the diff stand, and its row says why.
+    return { why: `diff not read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+const withFirstHigh = (input: RiskJudgeInput, first: RiskJudgeVerdict): RiskJudgeInput =>
+  (first.verdict === "high" ? { ...input, change: { ...input.change, firstHigh: { confidence: first.confidence, reasons: first.reasons } } } : input);
+
+/** W1-T19191: the exact prompt this judge would get in its second look, for a learned judge that objects where this one did not look. */
+const learnedDiffPrompt = (input: RiskJudgeInput, source: RiskJudgeDiffSource): LearnedDiffPrompt => async (first) => {
+  const asked = withFirstHigh(input, first);
+  const read = await diffEvidence(asked, source);
+  if ("why" in read) return undefined;
+  return buildRiskJudgePrompt(scrubRiskJudgeInput({ ...asked, change: { ...asked.change, changeView: withoutRiskJudgePatches(read.view), diff: read.evidence } }).input);
+};
+
 /** W1-T7724 — the second judgment: read the diff (no new GitHub call, the source returns the read the caller
  *  already made), bound it to the mount's input budget, and judge again. Anything that stops it — a failed
  *  read, a truncated view, no file shown in full, an unavailable second judge — is `unread` with its reason,
@@ -1526,22 +1593,9 @@ async function judgeWithDiff(
   deps: RiskJudgeOrchestratorDeps,
   source: RiskJudgeDiffSource,
 ): Promise<DiffTierOutcome> {
-  let evidence: RiskJudgeDiffEvidence;
-  try {
-    const view = await source.read();
-    if (view.truncated) {
-      return { kind: "unread", why: `diff not read: the change touches more than ${RISK_JUDGE_CHANGE_VIEW_FILE_CAP} files, so the diff is incomplete` };
-    }
-    const firstHigh = input.change.firstHigh;
-    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh, computedFactsLines(input.computedFacts).length > 0).join("\n").length;
-    const budget = source.inputBudgetChars(buildRiskJudgePrompt(input).length + reasonsChars);
-    evidence = boundRiskJudgeDiff(view, budget);
-  } catch (err) {
-    return { kind: "unread", why: `diff not read: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (evidence.full.length === 0) {
-    return { kind: "unread", why: "diff not read: no file's patch was available within the judge's input budget" };
-  }
+  const read = await diffEvidence(input, source);
+  if ("why" in read) return { kind: "unread", why: read.why };
+  const { evidence } = read;
   const verdict = await assessRisk({ ...input, change: { ...input.change, diff: evidence } }, deps);
   if (verdict.availability === "unavailable") {
     return { kind: "unread", why: `diff re-judgment unavailable: ${verdict.reasons.join("; ") || "no reason given"}` };
@@ -1639,11 +1693,7 @@ export async function runRiskJudge(
   let actionConfig = config;
   let diffUnread: string | undefined;
   if (deps.diffSource !== undefined && needsDiffTier(tier1, config)) {
-    const asked: RiskJudgeInput =
-      tier1.verdict === "high"
-        ? { ...input, change: { ...input.change, firstHigh: { confidence: tier1.confidence, reasons: tier1.reasons } } }
-        : input;
-    const second = await judgeWithDiff(asked, deps, deps.diffSource);
+    const second = await judgeWithDiff(withFirstHigh(input, tier1), deps, deps.diffSource);
     if (deps.signal?.aborted) return cancelledRiskJudgeResult();
     if (second.kind === "judged") {
       verdict = second.verdict;
@@ -1664,13 +1714,21 @@ export async function runRiskJudge(
     verdict = fault === undefined || look.faultAt === "" ? look.verdict
       : { ...look.verdict, reasons: [`${fault.path}:${look.faultAt} — ${fault.breaks}`, ...look.verdict.reasons] };
   }
-  const action =
+  let action: RiskJudgeAction =
     verdict.availability === "unavailable" && config.judgeUnavailableAction === "proceed"
       ? {
           kind: "proceed" as const,
           reason: "risk judge unavailable — retaining the deterministic gate behavior; no LLM risk decision was made",
         }
       : planRiskJudgeAction(verdict, actionConfig);
+  let learnedFields: Record<string, unknown> = {};
+  let learnedPrompt: string | undefined;
+  // Without the diff, a stop stands as it is. A go-ahead is one that a judge on trial may still object to.
+  const readDiff = evidence === undefined && action.kind === "proceed" && deps.diffSource !== undefined ? learnedDiffPrompt(input, deps.diffSource) : undefined;
+  if (deps.learned !== undefined && (evidence !== undefined || readDiff !== undefined) && verdict.availability !== "unavailable") {
+    ({ verdict, action, fields: learnedFields, prompt: learnedPrompt } = await deps.learned({ verdict, action }, readDiff));
+    if (deps.signal?.aborted) return cancelledRiskJudgeResult();
+  }
 
   // Read once, after assessRisk's own spawning is done, onto the same row (keys OMITTED when unwired).
   const spent = deps.spend?.total();
@@ -1700,7 +1758,8 @@ export async function runRiskJudge(
     // W1-T19178: did the objection name a fault that the head holds, and what was it shown before it ruled.
     ...(look === undefined ? {} : { fault_named: look.faultAt !== "", evidence_rounds: look.rounds, evidence_supplied: look.supplied,
       ...(look.unread === undefined ? {} : { evidence_unread: look.unread }) }),
-    ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(deps.captureInput)),
+    ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(() => deps.captureInput!(learnedPrompt))),
+    ...learnedFields,
     ...digest,
     ...(spent === undefined
       ? {}

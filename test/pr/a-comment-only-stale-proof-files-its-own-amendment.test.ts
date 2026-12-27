@@ -243,7 +243,7 @@ test("W1-T17680 invariant: the amended proof fails at base and passes at head", 
 });
 
 /** The real refusal-amendment effect over fake git, gh and preflight: the issues it raised for one ledgered replacement. */
-async function sweepRaises(shard: string, preflight: PlanPrPreflightResult): Promise<string[]> {
+async function sweepRaises(shard: string, preflight: PlanPrPreflightResult, kind: Record<string, true> = { comment_only: true }): Promise<string[]> {
   const root = mkdtempSync(join(tmpdir(), "rmd-w1-t17680-"));
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
   writeFileSync(join(root, "plan", "tasks.d", `${TASK_ID}-fixture.yaml`), shard);
@@ -272,7 +272,7 @@ async function sweepRaises(shard: string, preflight: PlanPrPreflightResult): Pro
     planPrPreflightImpl: (_dir: string, at: string) => at === "c".repeat(40) ? preflight : { ok: true, failures: [], unreadable: [] },
   });
   const row = { ts: "2026-12-21T19:59:00.000Z", run_id: `${TASK_ID}-1`, step: prOpen.PR_OPEN_STALE_PROOF_AMENDMENT_STEP, task_id: TASK_ID,
-    branch: AT.branch, head_sha: AT.headSha, proof: STALE_PROOF, proposed_proof: NEW_PROOF, comment_only: true };
+    branch: AT.branch, head_sha: AT.headSha, proof: STALE_PROOF, proposed_proof: NEW_PROOF, ...kind };
   await withLiveWritesAllowed(() => effects.draftRefusalAmendments!(commentOnlyStaleProofCandidates([row], now)));
   return raised;
 }
@@ -288,6 +288,15 @@ test("W1-T17680: a verified replacement the pass cannot write pages instead of s
   const red = await sweepRaises(SHARD, { ok: false, failures: [{ check: "lint-plan", firstLine: "lint-plan: refused" }], unreadable: [] });
   assert.equal(red.length, 1);
   assert.match(red[0]!, /lint-plan: refused/);
+});
+
+test("a replacement for an edited test or a test-only task that the pass cannot write pages too", async () => {
+  const green: PlanPrPreflightResult = { ok: true, failures: [], unreadable: [] };
+  const drifted = SHARD.replace(STALE_PROOF, "grep: something else in x");
+  for (const kind of ["edited_test", "guard_test"]) {
+    assert.deepEqual(await sweepRaises(SHARD, green, { [kind]: true }), [], `${kind}: a written replacement pages no one`);
+    assert.equal((await sweepRaises(drifted, green, { [kind]: true })).length, 1, `${kind}: the opener paged nobody, so this pass does`);
+  }
 });
 
 test("W1-T17680: a refused path missing at the merge base is still a comment-only proof", async (t) => {

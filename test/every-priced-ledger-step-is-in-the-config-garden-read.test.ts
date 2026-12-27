@@ -54,6 +54,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "risk_stop.drop_asked": A_LANE_RUN_ID, // W1-T19179: a task to withdraw after two rebuilds, under the sweep's run_id
   "risk_stop.overdue": A_LANE_RUN_ID, // W1-T19179: a stop that stood for two hours, under the sweep's run_id
   "risk_judge.exam_result": A_LANE_RUN_ID, // W1-T19189: what an exam round spent, under a RISK-JUDGE-EXAM- run_id
+  "risk_judge.learned_checked": A_LANE_RUN_ID, // W1-T19191: the weekly questions to a learned judge, under the same kind of run_id
   "ci_judge.spend": DONE_STEPS_PRICE_THE_RUN,
   "budget.warning": DONE_STEPS_PRICE_THE_RUN,
   "pr.open_deferred_to_existing": DONE_STEPS_PRICE_THE_RUN, // W1-T5520: the run's restated total, its verdict row follows
@@ -208,7 +209,6 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "shadow.verdict": AFTER_PR_OPENED,
   // Another run's PR.
   "dispatch.rerun_override": ANOTHER_RUNS_PR,
-  "fix.remeasured": ANOTHER_RUNS_PR,
 };
 
 const PRICED = /\b(?:pr_url|cost_usd)\b/;

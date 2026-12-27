@@ -27,6 +27,8 @@
 # R148: the type table holds 40 runs / $46.383 / 686 turns and the class table 39 / $43.710 / 652; the gap of one run, $2.673 and
 # 34 turns is exactly W1-T16320-1798329726781 (ended failed, #24591 merged). The 37 union ships price $53.574 over 902 turns,
 # above the window's total; G-17 prints no retro row while calibration counts one retro run at $0.000.
+# R149: the type table holds 40 runs / $36.665 / 677 turns and the class table 37 / $29.744 / 609; the gap of 3 runs, $6.921 and
+# 68 turns names no run the gather prints. The 33 union ships price $48.089 / 600 turns against the window's $36.665.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open
