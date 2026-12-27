@@ -186,8 +186,9 @@ test("unit test: a change to any src TypeScript file selects the daemon-loop syn
     assertDaemonLoopSelected(path);
   }
   const withoutCensus = daemonLoopInput();
-  withoutCensus.files.delete(daemonLoopCensus);
-  const selected = selectAffectedSuites(["src/spike.ts"], withoutCensus);
+  const files = new Map(withoutCensus.files);
+  files.delete(daemonLoopCensus);
+  const selected = selectAffectedSuites(["src/spike.ts"], { ...withoutCensus, files });
   assert.equal(selected.fullRun, false);
   assert.ok(!selected.suites.includes(daemonLoopCensus), "absent suites are never selected");
 });
