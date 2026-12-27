@@ -959,6 +959,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "main.repair.rerouted", // W1-T15292: retain the first-parent failure and both local outcomes behind the fixture repair.
   "main.repair.revert_opened", // Lost: the lane can open a second revert for the same offending merge.
   "main.repair.revert_refused", // Lost: the lane retries a revert that was already refused.
+  "main.repair.revert_unreadable", // Lost: the lane forgets how often it could not read a revert's merge base.
   "main.repair.revert_withheld", // Lost: the lane retries a revert whose culprit could not be proven.
   "refusal_amendment.drafted", // noPrVerdictRowsFromLedger: lost, a settled no_pr refusal is re-drafted.
   "sre.governor", // governorTiersFromLedger: lost, a stopped runbook re-pauses and re-pages; on change only.
