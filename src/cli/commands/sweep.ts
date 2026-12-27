@@ -33,7 +33,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { findTaskInCatalogs, opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { verdictToCarryOver, type CurrentReviewContract } from "../../lib/review-evidence-record.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
-import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergeTargetFromPrUrl, readHeadShaRest } from "../../lib/arm-auto-merge.js";
+import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergedHeadDeps, mergeTargetFromPrUrl, readHeadShaRest } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
@@ -1511,6 +1511,7 @@ export function buildSweepHook(
           reviewerCodeRecovery,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           judgeBesideChecks: true,
+          checkMergeBesideCi: (pr, mainSha) => mergedHeadDeps(() => config).checkBesideCi(pr.prUrl, pr.headSha, mainSha),
           settleStandingStop: (stop, hands) => standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log)(stop, hands),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, publicPlan),
@@ -1910,6 +1911,7 @@ export function buildSweepLightHook(
           rereadPrAtAct,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           judgeBesideChecks: true,
+          checkMergeBesideCi: (pr, mainSha) => mergedHeadDeps(() => config).checkBesideCi(pr.prUrl, pr.headSha, mainSha),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
