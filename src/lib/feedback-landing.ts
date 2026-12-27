@@ -3819,12 +3819,13 @@ function* taskFilesLandingSteps(
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
 
+    const fetchMain = function* (): Generator<LandingAsk, string, AskReply> {
+      yield* net.git(["fetch", "origin", "--quiet"]);
+      return (yield* net.git(["rev-parse", "origin/main"])).trim();
+    };
     let mainSha: string | undefined;
     const freshMain = function* (): Generator<LandingAsk, string, AskReply> {
-      if (mainSha === undefined) {
-        yield* net.git(["fetch", "origin", "--quiet"]);
-        mainSha = (yield* net.git(["rev-parse", "origin/main"])).trim();
-      }
+      mainSha ??= yield* fetchMain();
       return mainSha;
     };
     const mainBlobOf = function* (relPath: string): Generator<LandingAsk, string | null, AskReply> {
@@ -3867,10 +3868,9 @@ function* taskFilesLandingSteps(
     const releaseUnlessMainDeclares = function* (text: string, relPath: string, mainBlob: string | null, reason: string): Generator<LandingAsk, SetAsideIdRelease, AskReply> {
       let kept = mainBlob !== null ? `origin/main holds ${relPath}` : yield* mainDeclaresId(text, yield* freshMain());
       if (kept === undefined) {
-        // W1-T17989: only release checks main again; the landing's tree and preflight keep mainSha.
+        // W1-T17989: check main again for release while keeping the landing's tree and preflight pinned.
         try {
-          yield* net.git(["fetch", "origin", "--quiet"]);
-          const latest = (yield* net.git(["rev-parse", "origin/main"])).trim();
+          const latest = yield* fetchMain();
           const path = (yield* net.git(["ls-tree", "--name-only", latest, "--", relPath])).trim();
           if (path !== "") kept = `origin/main holds ${relPath}`;
           else if (latest !== mainSha) kept = yield* mainDeclaresId(text, latest);
@@ -4111,11 +4111,11 @@ function* taskFilesLandingSteps(
       let builtOnOldBlob: string | undefined;
       for (const input of members) {
         const baseBlob = yield* mainBlobOf(input.relPath);
-        if ((baseBlob === null) !== (input.newFile === true)) break;
         if (input.baseBlob !== undefined && input.baseBlob !== baseBlob) {
           builtOnOldBlob = movedBaseText(input.relPath, input.baseBlob, baseBlob);
           break;
         }
+        if ((baseBlob === null) !== (input.newFile === true)) break;
         const tmpFile = join(scratch, "atomic-input");
         writeFileSync(tmpFile, input.content);
         const blob = (yield* net.git(["hash-object", "-w", tmpFile], { env })).trim();
@@ -4168,12 +4168,12 @@ function* taskFilesLandingSteps(
         continue;
       }
       baseBlob = yield* mainBlobOf(relPath);
-      if (baseBlob === null && !input.newFile) {
-        yield* refuse(`origin/main does not hold ${relPath}; this landing takes only an edit of a task file that exists`);
-        continue;
-      }
       if (input.baseBlob !== undefined && input.baseBlob !== baseBlob) {
         yield* refuse(movedBaseText(relPath, input.baseBlob, baseBlob));
+        continue;
+      }
+      if (baseBlob === null && !input.newFile) {
+        yield* refuse(`origin/main does not hold ${relPath}; this landing takes only an edit of a task file that exists`);
         continue;
       }
       const stagedAbs = queued().find((f) => f.relPath === relPath)?.abs ?? join(taskFilesPendingRoot(stateRoot), relPath);
@@ -4487,16 +4487,16 @@ function* taskFilesLandingSteps(
       }
       batch.push({ ...file, blob });
     }
-    const discardIncompleteGroups = function* (): Generator<LandingAsk, void, AskReply> {
-      const incomplete = batch.filter((file) => file.atomicPaths?.some((path) =>
-        !batch.some((member) => member.relPath === path && isDeepStrictEqual(member.atomicPaths, file.atomicPaths))));
+    const discardIncompleteGroups = function* (files: typeof batch): Generator<LandingAsk, void, AskReply> {
+      const incomplete = files.filter((file) => file.atomicPaths?.some((path) =>
+        !files.some((member) => member.relPath === path && isDeepStrictEqual(member.atomicPaths, file.atomicPaths))));
       for (const file of incomplete) {
         yield* setAside(file, { reason: "another member of the atomic landing was removed or changed" }, yield* mainBlobOf(file.relPath));
       }
-      batch.splice(0, batch.length, ...batch.filter((file) => !incomplete.includes(file)));
+      files.splice(0, files.length, ...files.filter((file) => !incomplete.includes(file)));
     };
     batch.splice(0, batch.length, ...batch.filter((file) => !unreadablePaths.has(file.relPath)));
-    yield* discardIncompleteGroups();
+    yield* discardIncompleteGroups(batch);
     if (batch.length === 0) return yield* nothingToRebuild();
     if (rebuilding !== undefined && destinationGateFailed(rebuilding)) {
       const gate = yield* gateFindingsOf(rebuilding);
@@ -4529,7 +4529,7 @@ function* taskFilesLandingSteps(
         if (stagedFile !== undefined) batch.splice(pending, 1);
       }
       batch.splice(0, batch.length, ...batch.filter((f) => !named.has(f.relPath)));
-      yield* discardIncompleteGroups();
+      yield* discardIncompleteGroups(batch);
       if (batch.length === 0) return yield* nothingToRebuild();
     }
 
@@ -4573,31 +4573,6 @@ function* taskFilesLandingSteps(
     const sealedAfter = yield* sealed();
     if (sealedAfter) return sealedAfter;
 
-    // W1-T16453: the preflight took minutes, and the staging read of main is memoised, so read main again through a fresh
-    // fetch. The push stays leased to this branch only: the interval after this read is narrowed, not closed.
-    const movedOnMain: Array<{ file: (typeof landing)[number]; main: string | null }> = [];
-    yield* net.git(["fetch", "origin", "--quiet"]);
-    const latestMain = (yield* net.git(["rev-parse", "origin/main"])).trim();
-    for (const file of landing) {
-      let main: string | null;
-      try {
-        main = (yield* net.git(["rev-parse", `${latestMain}:${file.relPath}`])).trim();
-      } catch {
-        main = null; // main does not hold the path
-      }
-      if (main !== file.baseBlob) movedOnMain.push({ file, main });
-    }
-    if (movedOnMain.length > 0) {
-      for (const { file, main } of movedOnMain) {
-        yield* setAside(file, {
-          reason: `origin/main changed ${file.relPath} while the plan preflight ran (base ${file.baseBlob}, main ${main ?? "deleted"}); the copy on main stands`,
-        }, main);
-      }
-      const gone = new Set(movedOnMain.map(({ file }) => file.relPath));
-      if (queued().length === 0) return yield* nothingToRebuild();
-      return hold(`origin/main moved ${[...gone].join(", ")} during the plan preflight, so those edits were set aside and nothing is pushed`);
-    }
-
     // ── push once, then open the pull request ──
     const paths = landing.map((f) => f.relPath);
     const treeSha = yield* treeOf(landing);
@@ -4608,6 +4583,31 @@ function* taskFilesLandingSteps(
     const sameTree = tipSha !== undefined && (yield* net.git(["rev-parse", `${tipSha}^{tree}`])).trim() === treeSha;
     // A missing trigger needs a fresh SHA even when the tree is unchanged.
     const retryMissingChecks = rebuilding?.missingChecksReason !== undefined;
+
+    // W1-T16453: keep the tested tree on its pinned main and check its paths against a fresh fetch before publishing.
+    // Main can still move after the check because the push lease covers only the landing branch.
+    const latestMain = yield* fetchMain();
+    if (latestMain !== mainSha) {
+      const movedOnMain: Array<{ file: (typeof landing)[number]; main: string | null }> = [];
+      for (const file of landing) {
+        // ls-tree succeeds with empty output for an absent path. A failed read leaves the batch waiting.
+        const object = (yield* net.git(["--literal-pathspecs", "ls-tree", "--format=%(objectname)", latestMain, "--", file.relPath])).trim();
+        const main = object || null;
+        if (main !== file.baseBlob) movedOnMain.push({ file, main });
+      }
+      if (movedOnMain.length > 0) {
+        for (const { file, main } of movedOnMain) {
+          yield* setAside(file, {
+            reason: `origin/main changed ${file.relPath} while the plan preflight ran (base ${file.baseBlob ?? "no file"}, main ${main ?? "no file"}); the copy on main stands`,
+          }, main);
+        }
+        const movedPaths = new Set(movedOnMain.map(({ file }) => file.relPath));
+        yield* discardIncompleteGroups(landing.filter((file) => !movedPaths.has(file.relPath)));
+        if (queued().length === 0) return yield* nothingToRebuild();
+        return hold(`origin/main moved ${[...movedPaths].join(", ")} during the plan preflight, so those edits were set aside and nothing is pushed`);
+      }
+    }
+
     if (sameTree && rebuilding !== undefined && !retryMissingChecks) return waitBehind(rebuilding, rebuilding, { unchanged: true });
     if (!sameTree || retryMissingChecks) {
       const commitSha = yield* commitOf(treeSha, paths);
