@@ -20,7 +20,7 @@ import { dirname, join } from "node:path";
 import { readLedgerDayRows } from "./ledger-day-rows.js";
 import { parseArgs } from "node:util";
 import { deriveRuntimePins, type RuntimePins } from "./benchmark-aa-readiness.js";
-import type { BenchmarkRevisionPin, BenchmarkStackEvidence } from "./benchmark-run.js";
+import { benchmarkNonDispatchSpawn, type BenchmarkRevisionPin, type BenchmarkStackEvidence } from "./benchmark-run.js";
 import { systemClock, type Clock } from "./clock.js";
 import { loadConfig, type Config } from "./config.js";
 import { judgeInstanceLiveness, LIVENESS_WINDOW_MS, readLivenessRows } from "./fleet-liveness.js";
@@ -32,18 +32,23 @@ import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "./learnings.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { readLedgerUnionRecords, type OpenLedgerUnionOptions } from "./ledger-union.js";
+import { sealedCopyMisses, trialBuildDispatcher } from "./model-trial-builds.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "./mounts.js";
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, sealedPairedAttemptDispatcher, type PairedAttemptDispatch, type PairedAttemptRequest,
   type PairedGrader } from "./paired-trial.js";
-import { loadPlan, type Task } from "./plan.js";
+import { loadPlan, visibleCriteria, type Task } from "./plan.js";
 import { loadDefaultPolicy, resolveDailyCostCeiling, type Policy } from "./policy.js";
+import { renderImplementPromptWithParts } from "./prompt-render.js";
 import { replayOptIn } from "./replay-harness.js";
 import type { SkillEvalSpendFit } from "./skill-eval-auto.js";
 import { runSkillEval, selectHeldOutTasks, SKILL_EVAL_ATTEMPTABLE_TASK_TYPES, SKILL_EVAL_STEPS, type SkillEvalRunInput,
   type SkillEvalVerdictReason } from "./skill-eval.js";
 import { deriveDayCostUsd, deriveDayUnpricedRows, deriveDayUnpricedSpendBound } from "./sweep.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, skillFileStagedAtMs, type InjectableSkill } from "./skill-workshop.js";
+import { readVerifyHumanCadencePlan, type TaskLookupOptions } from "./task-lookup.js";
+import { opsTaskRecordContract, renderTaskRecordContext } from "./task-record-context.js";
 import { withTempDir } from "./tmp.js";
+import { IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, spawnWorker } from "./worker.js";
 import { readOpenWeightAllowance } from "./worker-provider.js";
 
 export const SKILL_EVAL_USAGE = "usage: rmd skill-eval <proposal-id> --confirm-spend";
@@ -60,6 +65,9 @@ const CORPUS_STEPS = ["review.posted", "verdict.merged", "verdict"] as const;
 /** The mount both arms run on: the implement route's default class at medium risk, one stack for every task. */
 export const SKILL_EVAL_MOUNT_ROUTE = { taskType: "implement", risk: "medium" } as const;
 
+type SkillEvalTask = Task & { catalog?: "public" | "ops" };
+type SkillEvalTaskPool = { tasks: readonly SkillEvalTask[] } | { opsRefusal: string };
+
 /** Every side effect of {@link skillEvalCommand}. Each is called only once the verb needs it. */
 export interface SkillEvalCommandInput {
   /** The proposal registry the retro stages skill drafts into. */
@@ -69,8 +77,9 @@ export interface SkillEvalCommandInput {
   /** The approved skill tree production loads (`<repoRoot>/.claude/skills`). */
   approvedSkillsDir: () => string;
   loadPlanTasks: () => readonly Task[];
+  addOpsTasks?: (publicTasks: readonly Task[]) => Promise<SkillEvalTaskPool>;
   /** One sealed dispatcher per held-out task, at the item's base, rendering `skillsPartFor`'s part per arm. */
-  dispatcherFor: (task: Task, item: GoldenCorpusItem, skillsPartFor: (request: PairedAttemptRequest<string>) => string)
+  dispatcherFor: (task: SkillEvalTask, item: GoldenCorpusItem, skillsPartFor: (request: PairedAttemptRequest<string>) => string)
     => PairedAttemptDispatch<string>;
   stack: () => SkillEvalRunInput["stack"];
   readIdle: () => Promise<ReplayIdleSignal>;
@@ -219,7 +228,18 @@ export async function evaluateStagedSkillDraft(proposalId: string, approval: Ski
     throw error;
   }
   if (unread.length > 0) return refuse(2, "ledger-unreadable", `unread ledger source(s): ${unread.join(", ")}`);
-  const tasks = input.loadPlanTasks();
+  let tasks: readonly SkillEvalTask[] = input.loadPlanTasks();
+  if (input.addOpsTasks !== undefined) {
+    let pool: SkillEvalTaskPool;
+    try {
+      pool = await input.addOpsTasks(tasks);
+    } catch (error) {
+      const reason = String((error as Error)?.message ?? error);
+      return refuse(2, "ops-catalog-unreadable", reason);
+    }
+    if ("opsRefusal" in pool) return refuse(2, "ops-catalog-unreadable", pool.opsRefusal);
+    tasks = pool.tasks;
+  }
   const taskById = new Map(tasks.map((task) => [task.id, task]));
   const specs = new Map<string, CorpusTaskSpec>(tasks.map((task) => [task.id, { type: task.type, verify: task.verify, files: task.files ?? [] }]));
   // LIMIT: merge credit comes from ledger rows alone. That UNDER-credits (a `Remudero-Task:` trailer or a
@@ -347,7 +367,8 @@ export function skillEvalStack(pins: RuntimePins, mount: Pick<Mount, "model" | "
  */
 export function skillEvalProductionInput(repoRoot: string, harnessRevision: BenchmarkStackEvidence["harnessRevision"],
   readHeadroom: (config: Config) => Promise<UsageSnapshot | undefined>,
-  options: { loadConfig?: () => Config; clock?: Clock; workerAbandonMs?: number; policy?: Policy; signal?: AbortSignal } = {}): SkillEvalCommandInput {
+  options: { loadConfig?: () => Config; clock?: Clock; workerAbandonMs?: number; policy?: Policy; signal?: AbortSignal;
+    taskLookup?: TaskLookupOptions; spawn?: typeof spawnWorker } = {}): SkillEvalCommandInput {
   let loaded: Config | undefined;
   const config = (): Config => (loaded ??= (options.loadConfig ?? loadConfig)());
   const clock = options.clock ?? systemClock;
@@ -359,9 +380,31 @@ export function skillEvalProductionInput(repoRoot: string, harnessRevision: Benc
     stateDir,
     approvedSkillsDir: () => join(repoRoot, ".claude", "skills"),
     loadPlanTasks: () => loadPlan(join(repoRoot, "plan", "tasks.yaml")).tasks,
-    dispatcherFor: (task, item, skillsPartFor) => sealedPairedAttemptDispatcher({ task, config: config(),
-      repoDir: join(config().root, "repos", task.repo), baseRef: item.baseSha, maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD,
-      clockBoundMs: options.workerAbandonMs ?? policy().values.workerAbandon, clock, skillsPartFor }),
+    addOpsTasks: async (publicTasks) => {
+      const { plan, opsIds, opsRefusal } = await readVerifyHumanCadencePlan({
+        tasks: [...publicTasks], byId: new Map(publicTasks.map((task) => [task.id, task])),
+      }, { ...options.taskLookup, stateDir: stateDir() });
+      if (opsRefusal !== undefined) return { opsRefusal };
+      // A live dispatch stages ledger evidence separately from the task's record.
+      const opsTasks = plan.tasks.filter((task) => opsIds.has(task.id) && task.ledger_evidence === undefined
+        && sealedCopyMisses(task, { prompt: task.prompt ?? "", resumed: false }) === undefined);
+      return { tasks: [...publicTasks, ...opsTasks.map((task) => ({ ...task, catalog: "ops" as const }))] };
+    },
+    dispatcherFor: (task, item, skillsPartFor) => {
+      const attempt = { task, config: config(), repoDir: join(config().root, "repos", task.repo), baseRef: item.baseSha,
+        maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: options.workerAbandonMs ?? policy().values.workerAbandon, clock };
+      if (task.catalog !== "ops") return sealedPairedAttemptDispatcher({ ...attempt, skillsPartFor });
+
+      const visibleTask = { ...task, acceptance: visibleCriteria(task.acceptance ?? []) };
+      const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task: visibleTask });
+      const record = renderTaskRecordContext({ taskId: task.id, recordPath: undefined, contract });
+      const spawn = benchmarkNonDispatchSpawn("paired-trial", options.spawn ?? spawnWorker);
+      return (request) => trialBuildDispatcher({ ...attempt, spawn, live: {
+        base: item.baseSha, tools: [...(request.pin.provider === "cash" ? IMPLEMENT_CASH_TOOLS : IMPLEMENT_CLAUDE_TOOLS)],
+        prompt: renderImplementPromptWithParts(visibleTask, record, request.pairId, "", "", "", skillsPartFor(request),
+          false, "", "", "", "inline").prompt,
+      } })(request);
+    },
     stack: () => skillEvalStack(deriveRuntimePins({ harnessRevision, installRoot: resolveInstallRoot(config()) }),
       resolveMount(loadMounts(mountsPath(repoRoot)), SKILL_EVAL_MOUNT_ROUTE.taskType, SKILL_EVAL_MOUNT_ROUTE.risk)),
     readIdle: async () => {
