@@ -57,7 +57,7 @@ function sweepFixture(t: TestContext) {
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const effects = buildSweepEffects({
     owner: "acme", repo: "remudero", repoRoot: REPO_ROOT, config, ledgerPath, runId: "sweep-real-review",
-    plan: { tasks: [], byId: new Map() }, say: () => {},
+    plan: { tasks: [], byId: new Map() },
     log: (step, extra) => { rows.push({ step, ...extra }); },
     // Keep both production defaults: the sweep's reviewRunner and reviewCommand's runReview.
     reviewCommandImpl: (pr, args, options) => reviewCommand(host, pr, args, {
