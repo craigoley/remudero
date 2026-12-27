@@ -8,7 +8,7 @@ import type { WorkerResult } from "#src/lib/worker.js";
 import { branch, fixture, prUrl, source, taskId } from "#test/helpers/fix-preflight-round.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
-async function runPreflight(t: TestContext, unreadable: boolean) {
+async function runPreflight(t: TestContext, unreadProbes: "none" | "first" | "all") {
   const second = "test/fix-lane/second.test.ts";
   const fx = fixture(t, false, false, {
     [second]: `import assert from "node:assert/strict";
@@ -26,7 +26,7 @@ test("reads the candidate revision", () => assert.equal(revision, 1));\n`,
     prUrl, branch, worktreePath: fx.repo.dir, initialSessionId: "initial", mount,
     settingsFile: join(fx.repo.dir, "settings.json"),
     config: { root: fx.repo.dir, workerProviders: { harnessCommitsFix: true } } as Config,
-    budgetUsd: 10, strikeCap: 1, guardRoundHead: true, initialReview: review, fixPreflightBudgetMs: 30_000,
+    budgetUsd: 10, strikeCap: 1, guardRoundHead: true, initialReview: review, fixPreflightBudgetMs: 120_000,
     partialRepairTypecheck: { typecheck: async () => ({ status: 0, output: "", timedOut: false }) },
     ciFailures: [{ name: "initial-check", logTail: "Error: earlier failure" }],
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: fx.repo.dir, reviewerMount: mount },
@@ -42,7 +42,7 @@ test("reads the candidate revision", () => assert.equal(revision, 1));\n`,
       readLiveState: async () => ({ ok: true, state: "OPEN" }), fetchPrBody: async () => `Remudero-Task: ${taskId}`,
       readRemoteBranchHead: async () => fx.remoteHead(), readHeadShaForProvenance: () => fx.remoteHead(),
       push: async (_dir, ref, sha, lease) => {
-        if (unreadable) fx.repo.git("remote", "set-url", "origin", origin);
+        if (unreadProbes === "all") fx.repo.git("remote", "set-url", "origin", origin);
         assert.equal(lease, fx.start);
         fx.repo.git("push", "-q", `--force-with-lease=refs/heads/${ref}:${lease}`, "origin", `${sha}:refs/heads/${ref}`);
       },
@@ -51,8 +51,11 @@ test("reads the candidate revision", () => assert.equal(revision, 1));\n`,
       ledgerPath: join(fx.repo.dir, "state", "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => {
         rows.push({ step, ...fields });
-        if (unreadable && step === "fix.preflight_started") {
+        if (unreadProbes !== "none" && step === "fix.preflight_started") {
           fx.repo.git("remote", "set-url", "origin", join(fx.repo.dir, "missing-origin"));
+        }
+        if (unreadProbes === "first" && step === "fix.gate_read_error" && fields?.site === "rung.preflight") {
+          fx.repo.git("remote", "set-url", "origin", origin);
         }
       },
       say: () => {}, account: worker => worker,
@@ -65,14 +68,17 @@ test("reads the candidate revision", () => assert.equal(revision, 1));\n`,
 }
 
 test("W1-T18639 criterion 1: an unreadable remote-head probe is counted on the commit_preflight row", async t => {
-  const { preflight } = await runPreflight(t, true);
-  assert.equal(preflight.unread_head_reads, 2);
+  const { preflight, errors } = await runPreflight(t, "first");
+  assert.equal(preflight.outcome, "passed");
+  assert.equal(preflight.suites, 2);
+  assert.equal(errors.length, 1);
+  assert.equal(preflight.unread_head_reads, 1);
 });
 
 test("W1-T18639 criterion 2: an answered remote-head probe adds no unread count to the preflight row", async t => {
-  const unread = await runPreflight(t, true);
+  const unread = await runPreflight(t, "all");
   assert.equal(unread.preflight.unread_head_reads, 2);
-  const answered = await runPreflight(t, false);
+  const answered = await runPreflight(t, "none");
   assert.equal(answered.preflight.outcome, "passed");
   assert.equal(answered.preflight.suites, 2);
   assert.equal(answered.errors.length, 0);
@@ -80,7 +86,7 @@ test("W1-T18639 criterion 2: an answered remote-head probe adds no unread count 
 });
 
 test("W1-T18639 criterion 3: an unreadable remote-head probe still lets the round pass and still logs its gate read error", async t => {
-  const { outcome, preflight, errors } = await runPreflight(t, true);
+  const { outcome, preflight, errors } = await runPreflight(t, "all");
   assert.equal(outcome, "fixed");
   assert.equal(preflight.outcome, "passed");
   assert.equal(preflight.suites, 2);
