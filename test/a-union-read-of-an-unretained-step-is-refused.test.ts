@@ -111,6 +111,18 @@ function readHistory() { return createEscalationTriageHistoryReader({ slice: SAM
   ]);
 });
 
+test("the census follows an injected ledgerUnion read of a named pattern, and not the digest-serving module's own", () => {
+  const source = String.raw`export const SAMPLE_PATTERN = /"step":"(?:sample.one|sample.two)"/;
+export function mine(stateDir: string, ledgerUnion = resolveLedgerUnion) {
+  return ledgerUnion(stateDir, SAMPLE_PATTERN);
+}
+`;
+  const stepsOf = (file: string): string[][] =>
+    censusFindings([file], () => source, new Map()).map((finding) => finding.steps.map((step) => step.step));
+  assert.deepEqual(stepsOf("src/lib/sample-reader.ts"), [["sample.one", "sample.two"]]);
+  assert.deepEqual(stepsOf("src/lib/measurement-cadence.ts"), []);
+});
+
 test("the census reports a runtime raw pattern on a named triage slice as unresolved", () => {
   const file = "src/lib/slice-reader.ts";
   const source = `const SAMPLE_SLICE: EscalationTriageSlice = {

@@ -140,6 +140,15 @@ export function assertRetentionSetsResolved(sets) {
 
 const UNION_CALL_RE =
   /resolveLedgerUnion(?:Async)?\(\s*[^,]+,\s*(new RegExp\([\s\S]{0,300}?\)|[A-Za-z_][A-Za-z0-9_]*|'[^']*'|"[^"]*")/g;
+// W1-T19259: a reader may take its union read as an injectable parameter named `ledgerUnion` (defaulting
+// to `resolveLedgerUnion`) so a caller can answer it from kept digests. Calling it is still a declaration
+// that history is needed, so it is read exactly like a direct `resolveLedgerUnion(` call.
+const INJECTED_UNION_CALL_RE =
+  /\bledgerUnion\(\s*[^,]+,\s*(new RegExp\([\s\S]{0,300}?\)|[A-Za-z_][A-Za-z0-9_]*|'[^']*'|"[^"]*")/g;
+/** The module that BUILDS the kept digests and answers its own injected `ledgerUnion` calls from them
+ *  (`measurementCadenceDigestUnion`), so those calls do not unpack archives and are outside this
+ *  census's question. Its readers (autonomy, verdict-calibration, rule-efficacy) are not exempt. */
+const DIGEST_SERVING_FILES = new Set(["src/lib/measurement-cadence.ts"]);
 const TRIAGE_SLICE_CALL_RE = /createEscalationTriageHistoryReader\(\s*\{\s*slice:\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** Every `"step":"…"` occurrence in a pattern, INCLUDING an alternation group.
@@ -254,8 +263,12 @@ export function censusFindings(files, readFile, retention) {
   for (const [file, source] of sources) {
     if (!source.includes("resolveLedgerUnion") && !source.includes("createEscalationTriageHistoryReader")) continue;
     UNION_CALL_RE.lastIndex = 0;
+    INJECTED_UNION_CALL_RE.lastIndex = 0;
     let call;
-    while ((call = UNION_CALL_RE.exec(source))) {
+    const unionCalls = [];
+    while ((call = UNION_CALL_RE.exec(source))) unionCalls.push(call);
+    if (!DIGEST_SERVING_FILES.has(file)) while ((call = INJECTED_UNION_CALL_RE.exec(source))) unionCalls.push(call);
+    for (call of unionCalls) {
       const arg = call[1];
       const patternText = resolvePatternText(source, arg);
       if (patternText === undefined) {
