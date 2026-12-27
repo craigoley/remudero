@@ -1,7 +1,7 @@
 // @census-reads: .github/workflows/ scripts/ src/ packages/
 // @source-text-subject: workflow commands and their static import closures are this census's subject.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { join, posix } from "node:path";
 import { test } from "node:test";
@@ -10,6 +10,7 @@ import { parse as parseYaml, stringify } from "yaml";
 // @ts-ignore the executable .mjs module has no declaration file.
 import * as precheck from "#scripts/census-precheck.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 
 type Step = { name?: string; if?: unknown; run?: string };
 type Run = { workflow: string; job: string; step: string; script: string };
@@ -70,9 +71,10 @@ function violations(workflows: Record<string, string>, read: Reader): string[] {
       `${workflow} job ${run.job} step "${run.step}" script ${run.script}: ${chain.join(" -> ")}`)));
 }
 
-const readRepo: Reader = (path) => existsSync(join(REPO_ROOT, path)) ? readFileSync(join(REPO_ROOT, path), "utf8") : null;
+const sources = repoSnapshot(REPO_ROOT);
+const readSource: Reader = (path) => existsSync(join(REPO_ROOT, path)) ? sources.read(path) : null;
 const realWorkflows = (): Record<string, string> => Object.fromEntries(readdirSync(join(REPO_ROOT, ".github/workflows"))
-  .filter((name) => name.endsWith(".yml")).sort().map((name) => [`.github/workflows/${name}`, readRepo(`.github/workflows/${name}`)!]));
+  .filter((name) => name.endsWith(".yml")).sort().map((name) => [`.github/workflows/${name}`, readSource(`.github/workflows/${name}`)!]));
 const workflow = (...steps: Step[]): string => stringify({ jobs: { gate: { steps } } });
 const command = (script: string): Step => ({ name: script, run: `node scripts/${script}.mjs` });
 const memory = (files: Record<string, string>): Reader => (path) => files[path] ?? null;
@@ -94,7 +96,7 @@ test("W1-T11255 criterion 1: a pre-install CI script loads only built-ins and re
       runSuites: (files: string[]) => { asked.push(...files); return []; } });
     assert.ok(asked.includes(SUITE), `precheck must ask this census for ${changed}`);
   }
-  assert.deepEqual(violations(workflows, readRepo), []);
+  assert.deepEqual(violations(workflows, readSource), []);
 });
 
 test("pre-install selection covers absent, unconditional, conditional and shell-skipped installs", () => {
@@ -137,16 +139,16 @@ test("W1-T11255 criterion 2: a lazy package load passes and the #16275 fixture f
     "export function f() { return createRequire(import.meta.url)('@swc/core'); }",
     "export async function g() { return await import('@swc/core'); }",
   ].join("\n") })), []);
-  const original = readRepo("scripts/mutation-ratchet.mjs");
+  const original = readSource("scripts/mutation-ratchet.mjs");
   assert.ok(original !== null);
   // #16275 (ed34493940) had this static import. Imports hoist, so append it to a fixture
   // copy without moving the current script's shebang or depending on CI's shallow Git history.
   const at16275 = `${original}\nimport { parseSync } from '@swc/core';\n`;
-  const read: Reader = (path) => path === "scripts/mutation-ratchet.mjs" ? at16275 : readRepo(path);
+  const read: Reader = (path) => path === "scripts/mutation-ratchet.mjs" ? at16275 : readSource(path);
   const workflows = { "ci.yml": workflow(command("mutation-ratchet")) };
   const found = violations(workflows, read);
   assert.deepEqual(found, [
     'ci.yml job gate step "mutation-ratchet" script scripts/mutation-ratchet.mjs: scripts/mutation-ratchet.mjs -> @swc/core',
   ]);
-  assert.deepEqual(violations(workflows, readRepo), [], "the current lazy implementation passes the same census");
+  assert.deepEqual(violations(workflows, readSource), [], "the current lazy implementation passes the same census");
 });
