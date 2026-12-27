@@ -19,6 +19,10 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  * #21679) fixing the finding the round was fixing. The round never resolves that conflict; it stands
  * down as `fix.round_reapply_superseded`, and the caller's not-landed push refunds the strike and
  * leaves the next sweep to judge the new tip. `fix.round_reapply_refused` stays for real failures.
+ *
+ * W1-T19444: a round whose change the new tip already carries stands down the same way. On 2026-12-27 a conflict repair
+ * merged a tip where the same conflict was already resolved (#24760): the merge added only main's own commits, and it
+ * replaced a head whose review had just passed, so CI and the review ran again for nothing.
  */
 
 export type FixRoundReapplyPlan =
@@ -61,6 +65,9 @@ export interface FixRoundReapplyPorts {
    *  stopped on (`conflictedPaths`) when the merge left unmerged paths. */
   merge: (wt: string, branch: string, tip: string) => Promise<{ merged: true; head: string } |
     { merged: false; reason: string; conflictedPaths?: readonly string[] }>;
+  /** True when merging `tip` into HEAD gives exactly the tree that `tip` gets from the main commits HEAD already holds, so
+   *  a push would add nothing of the round's own. Throws when git can't tell; the round then merges as before. */
+  addsNothing?: (wt: string, tip: string) => Promise<boolean>;
 }
 
 export type FixRoundReapplyResult =
@@ -69,7 +76,7 @@ export type FixRoundReapplyResult =
   | { reapplied: false; superseded: true; remoteTip: string; conflictedPaths: readonly string[]; reason: string };
 
 /** Decides and, when safe, performs the merge. Logs `fix.round_reapplied`, `fix.round_reapply_superseded` (the moved
- *  tip already changed the lines this round changed) or `fix.round_reapply_refused`. */
+ *  tip already changed the lines this round changed, or carries its whole change) or `fix.round_reapply_refused`. */
 export async function reapplyFixRoundOnMovedTip(
   args: { wt: string; branch: string; leaseBaseSha: string; committedSha: string },
   ports: FixRoundReapplyPorts,
@@ -105,6 +112,17 @@ export async function reapplyFixRoundOnMovedTip(
   if (head !== args.committedSha) {
     return refuse(`the worktree head ${head.slice(0, 7)} is not this round's commit`, { remote_tip: plan.remoteTip });
   }
+  let unread: string | undefined;
+  const addsNothing = await (ports.addsNothing?.(args.wt, plan.remoteTip) ?? Promise.resolve(false)).catch((error: unknown) => {
+    unread = String((error as Error)?.message ?? error).slice(0, 300);
+    return false;
+  });
+  if (addsNothing) {
+    const reason = `the branch moved to ${plan.remoteTip.slice(0, 7)}, which already carries everything this round changed; ` +
+      "the round stands down for the next sweep to judge the new tip";
+    log("fix.round_reapply_superseded", { ...base, remote_tip: plan.remoteTip, conflicted_paths: [], reason });
+    return { reapplied: false, superseded: true, remoteTip: plan.remoteTip, conflictedPaths: [], reason };
+  }
   const merged = await ports.merge(args.wt, args.branch, plan.remoteTip).catch((error: unknown) =>
     ({ merged: false as const, reason: `merge failed: ${String(error)}` }));
   if (!merged.merged && "conflictedPaths" in merged && merged.conflictedPaths !== undefined && merged.conflictedPaths.length > 0) {
@@ -115,7 +133,8 @@ export async function reapplyFixRoundOnMovedTip(
     return { reapplied: false, superseded: true, remoteTip: plan.remoteTip, conflictedPaths, reason };
   }
   if (!merged.merged) return refuse(merged.reason, { remote_tip: plan.remoteTip });
-  log("fix.round_reapplied", { ...base, remote_tip: plan.remoteTip, merged_head_sha: merged.head, reason: plan.reason });
+  log("fix.round_reapplied", { ...base, remote_tip: plan.remoteTip, merged_head_sha: merged.head, reason: plan.reason,
+    ...(unread === undefined ? {} : { own_change_unread: unread }) });
   return { reapplied: true, mergedHeadSha: merged.head, remoteTip: plan.remoteTip };
 }
 
@@ -152,5 +171,19 @@ export const realFixRoundReapplyPorts: FixRoundReapplyPorts = {
       return aborted === "" && unmerged.paths.length > 0 ? { merged: false, reason, conflictedPaths: unmerged.paths } : { merged: false, reason };
     }
     return { merged: true, head: (await hostWorktreeGitAsync(wt, ["rev-parse", "HEAD"])).trim() };
+  },
+  addsNothing: async (wt, tip) => {
+    const treeOf = async (ours: string, theirs: string): Promise<string> => {
+      try {
+        return (await hostWorktreeGitAsync(wt, ["merge-tree", "--write-tree", "--no-messages", ours, theirs])).trim();
+      } catch (error) {
+        // git merge-tree exits 1 on a conflict, which is an answer: that merge is not the tip's own content.
+        if ((error as { code?: unknown }).code === 1) return "conflict";
+        throw error;
+      }
+    };
+    const main = (await hostWorktreeGitAsync(wt, ["merge-base", "HEAD", "refs/remotes/origin/main"])).trim();
+    const pushed = await treeOf("HEAD", tip);
+    return pushed !== "conflict" && pushed === await treeOf(tip, main);
   },
 };
