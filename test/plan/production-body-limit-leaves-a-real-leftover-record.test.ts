@@ -1,7 +1,7 @@
 /**
  * W1-T18212: the janitor's leftover record is cut at GitHub's production body limit, not a hand-picked one. The fixture
  * passes no bodyLimit to the mover, so GITHUB_PULL_REQUEST_BODY_LIMIT (65,536 characters, through batchFits in
- * src/lib/plan-task-move.ts) is the only limit. Ids share one width, so every member's receipt is the
+ * src/lib/plan-task-move.ts) is the only limit. Ids share one width (nine characters), so every member's receipt is the
  * same size and the boundary is a single number, which the test derives rather than hard-codes.
  */
 import assert from "node:assert/strict";
@@ -9,8 +9,7 @@ import { test, type TestContext } from "node:test";
 import { batchFits, GITHUB_PULL_REQUEST_BODY_LIMIT } from "#src/lib/plan-task-move.js";
 import { moveWorld, OPS, record, shard, type ModelPull, type MoveWorld } from "#test/helpers/plan-move-world.js";
 
-/** Long ids make long receipts, so the limit is reached with few records and few git calls. */
-const IDS = Array.from({ length: 84 }, (_, i) => `W1-T1${String(i).padStart(190, "0")}`);
+const IDS = Array.from({ length: 272 }, (_, i) => `W1-T${10_000 + i}`);
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
 
@@ -49,6 +48,10 @@ function admittedIn(w: MoveWorld): number {
   return largest;
 }
 
+/** The records on one side's main, in one listing. */
+const recordsOn = (w: MoveWorld, side: "public" | "ops") =>
+  w.sides[side].origin.git("ls-tree", "--name-only", "main", "plan/tasks.d/").trim().split("\n").filter(Boolean);
+
 function seededWorld(t: TestContext): MoveWorld {
   return moveWorld(t, Object.fromEntries(IDS.map(id => [id, record(id)])));
 }
@@ -65,8 +68,8 @@ test("W1-T18212 criterion 1: at GitHub's production body limit a copy takes exac
   assert.deepEqual(sorted(removal.files), sorted(copy.files), "the removal is exactly the copied batch");
   assert.ok(removal.body.length <= GITHUB_PULL_REQUEST_BODY_LIMIT, "the removal body passes GitHub's limit");
   w.merge(removal);
-  assert.ok(IDS.slice(0, admitted).every(id => w.holds("ops", id) && !w.holds("public", id)), "the admitted members moved");
-  assert.ok(IDS.slice(admitted).every(id => w.holds("public", id) && !w.holds("ops", id)), "THE CLAIM: the rest stay in public");
+  assert.deepEqual(recordsOn(w, "ops"), IDS.slice(0, admitted).map(shard), "the admitted members moved");
+  assert.deepEqual(recordsOn(w, "public"), IDS.slice(admitted).map(shard), "THE CLAIM: the rest stay in public");
 });
 
 test("W1-T18212 criterion 2: the admitted count is the largest whose copy and remove bodies both pass GitHub's limit", async t => {
