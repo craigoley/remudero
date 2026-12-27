@@ -2969,7 +2969,8 @@ export function buildMainHealthRung(
     if (fixInFlight.has(record.offendingSha)) return false;
     const fix = record.fixPrUrl ? await readRepairPr(record.fixPrUrl) : undefined;
     const revert = record.revertPrUrl ? await readRepairPr(record.revertPrUrl) : undefined;
-    if (evidence && ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert))) return false;
+    // W1-T15333: an unread PR may still be open, so its repair waits for a green pass that can read and close it.
+    if ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert)) return false;
     const by = revert?.state === "merged" ? "revert" : fix?.state === "merged" ? "fix" : "other";
     const closed: string[] = [];
     // A merged revert removed the cause, and an inherited red closes on its own evidence.

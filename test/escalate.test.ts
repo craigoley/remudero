@@ -39,8 +39,6 @@ import {
 import type { SummarizeDeps } from "../src/lib/feedback.js";
 import { validateMounts, type Mount, type Mounts } from "../src/lib/mounts.js";
 import type { spawnWorker, WorkerResult } from "../src/lib/worker.js";
-// W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
 
 function ledgerPath(): string {
   return join(mkdtempSync(join(tmpdir(), "rmd-escalate-")), "ledger.ndjson");
@@ -433,6 +431,7 @@ async function withGrillFailHarness(
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   const savedBranch = process.env.RMD_SHIM_BRANCH;
+  const savedDestination = process.env.RMD_ESCALATION_REPOSITORY;
   const __dirname = dirname(fileURLToPath(import.meta.url));
   const REPO_ROOT = join(__dirname, "..");
   try {
@@ -442,6 +441,7 @@ async function withGrillFailHarness(
       JSON.stringify({ claudeBin: "/usr/bin/true", root: configRoot, installRoot: REPO_ROOT }, null, 2),
     );
     process.env.HOME = home;
+    process.env.RMD_ESCALATION_REPOSITORY = "craigoley/remudero-ops";
 
     const originUrl = execFileSync("git", ["-C", REPO_ROOT, "config", "--get", "remote.origin.url"], {
       encoding: "utf8",
@@ -471,6 +471,8 @@ async function withGrillFailHarness(
     process.env.PATH = savedPath;
     if (savedBranch === undefined) delete process.env.RMD_SHIM_BRANCH;
     else process.env.RMD_SHIM_BRANCH = savedBranch;
+    if (savedDestination === undefined) delete process.env.RMD_ESCALATION_REPOSITORY;
+    else process.env.RMD_ESCALATION_REPOSITORY = savedDestination;
     for (const d of [bare, home, configRoot, shimDir]) rmSync(d, { recursive: true, force: true });
   }
 }
@@ -1251,22 +1253,52 @@ test("W1-T2912: a listOpen read failure refuses to create rather than falling th
   assert.match(lines[0].error, /HTTP 502/);
 });
 
-test("ghIssueGateway.comment: posts a plain comment without closing the issue", () => {
-  const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
+const LEGACY_GATEWAY_REPOSITORY = "craigoley/legacy-escalation-ops";
+const LEGACY_GATEWAY_ISSUE = `https://github.com/${LEGACY_GATEWAY_REPOSITORY}/issues/44`;
+const legacyVisibilityArgs = ["api", `repos/${LEGACY_GATEWAY_REPOSITORY}`, "--jq", ".private"];
+
+function legacyRoutedGateway(exec: (args: string[]) => string, visibilityReads?: string[][]): IssueGateway {
+  return ghIssueGateway("craigoley", "remudero", {
+    destination: () => ({ outcome: "named", repository: LEGACY_GATEWAY_REPOSITORY, checkPrivate: true }),
     exec: (args) => {
-      calls.push(args);
-      return "";
+      if (args.length === legacyVisibilityArgs.length && args.every((arg, index) => arg === legacyVisibilityArgs[index])) {
+        visibilityReads?.push(args);
+        return "true\n";
+      }
+      return exec(args);
     },
   });
-  gateway.comment?.("https://github.com/craigoley/remudero/issues/44", "another rung saw the same block");
+}
+
+test("W1-T18170 criterion 2: legacy routed escalation answers private visibility", () => {
+  const calls: string[][] = [];
+  const issues = legacyRoutedGateway((args) => {
+    calls.push(args);
+    if (args[0] === "api") return "[]";
+    if (args[0] === "label") return "";
+    assert.deepEqual(args.slice(0, 4), ["issue", "create", "--repo", LEGACY_GATEWAY_REPOSITORY]);
+    return `${LEGACY_GATEWAY_ISSUE}\n`;
+  }, calls);
+  const url = withLiveWritesAllowed(() => escalate(escalation(), { issues, ledgerPath: ledgerPath(), runId: "RUN-PRIVATE" }));
+  assert.equal(url, LEGACY_GATEWAY_ISSUE);
+  assert.deepEqual(calls[0], legacyVisibilityArgs);
+  assert.equal(calls.filter(([command, action]) => command === "issue" && action === "create").length, 1);
+});
+
+test("ghIssueGateway.comment: posts a plain comment without closing the issue", () => {
+  const calls: string[][] = [];
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    return "";
+  });
+  gateway.comment?.(LEGACY_GATEWAY_ISSUE, "another rung saw the same block");
   assert.deepEqual(calls, [
     [
       "issue",
       "comment",
-      "https://github.com/craigoley/remudero/issues/44",
+      LEGACY_GATEWAY_ISSUE,
       "--repo",
-      "craigoley/remudero",
+      LEGACY_GATEWAY_REPOSITORY,
       "--body",
       "another rung saw the same block",
     ],
@@ -1279,34 +1311,34 @@ test("ghIssueGateway.comment: posts a plain comment without closing the issue", 
 
 test("ghIssueGateway.ensureLabel: a successful `gh label create` returns true", () => {
   const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      return "";
-    },
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    return "";
   });
   assert.equal(gateway.ensureLabel?.("escalation-blocked"), true);
   assert.deepEqual(calls, [
-    ["label", "create", "escalation-blocked", "--repo", "craigoley/remudero", "--color", "ededed", "--force"],
+    ["label", "create", "escalation-blocked", "--repo", LEGACY_GATEWAY_REPOSITORY, "--color", "ededed", "--force"],
   ]);
 });
 
 test("ghIssueGateway.ensureLabel: a throwing `gh` (rate-limit/auth/network) degrades to false, never throws", () => {
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: () => {
-      throw new Error("gh: HTTP 403 rate limit exceeded");
-    },
+  const calls: string[][] = [];
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    throw new Error("gh: HTTP 403 rate limit exceeded");
   });
   assert.equal(gateway.ensureLabel?.("escalation-blocked"), false);
+  assert.deepEqual(calls, [
+    ["label", "create", "escalation-blocked", "--repo", LEGACY_GATEWAY_REPOSITORY, "--color", "ededed", "--force"],
+  ]);
 });
 
 test("ghIssueGateway.create: builds the gh issue-create args and returns the trimmed URL", () => {
   const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      return "https://github.com/craigoley/remudero/issues/123\n";
-    },
+  const issueUrl = `https://github.com/${LEGACY_GATEWAY_REPOSITORY}/issues/123`;
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    return `${issueUrl}\n`;
   });
   // Drives the gh issue boundary deliberately, against this test's own injected `exec` above —
   // nothing reaches a real `gh`. The guard checks the CALL, not the destination, so it needs
@@ -1317,13 +1349,13 @@ test("ghIssueGateway.create: builds the gh issue-create args and returns the tri
       "escalation-blocked",
     ]),
   );
-  assert.equal(url, "https://github.com/craigoley/remudero/issues/123");
+  assert.equal(url, issueUrl);
   assert.deepEqual(calls, [
     [
       "issue",
       "create",
       "--repo",
-      "craigoley/remudero",
+      LEGACY_GATEWAY_REPOSITORY,
       "--title",
       "[BLOCKED] W1-TX: two strikes exhausted",
       "--body",
@@ -1338,90 +1370,81 @@ test("ghIssueGateway.create: builds the gh issue-create args and returns the tri
 
 test("ghIssueGateway.listOpen: lists OPEN labeled issues with body over REST's /issues endpoint (never gh's --label search path), parsed from JSON", () => {
   const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      // W1-T1208: bare `--paginate` (no `--slurp` — the operator host's gh 2.45.0 has no
-      // `--slurp`) shape: one JSON array per page, no outer wrapping array.
-      return JSON.stringify([
-        {
-          number: 44,
-          url: "https://api.github.com/repos/craigoley/remudero/issues/44",
-          html_url: "https://github.com/craigoley/remudero/issues/44",
-          state: "open",
-          title: "[BLOCKED] W1-T189",
-          body: "**Task:** W1-T189\n",
-        },
-      ]);
-    },
+  const body = "**Code-Repository:** craigoley/remudero\n**Task:** W1-T189\n";
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    // W1-T1208: bare `--paginate` (no `--slurp` — the operator host's gh 2.45.0 has no
+    // `--slurp`) shape: one JSON array per page, no outer wrapping array.
+    return JSON.stringify([
+      {
+        number: 44,
+        url: `https://api.github.com/repos/${LEGACY_GATEWAY_REPOSITORY}/issues/44`,
+        html_url: LEGACY_GATEWAY_ISSUE,
+        state: "open",
+        title: "[BLOCKED] W1-T189",
+        body,
+      },
+    ]);
   });
   const open = gateway.listOpen?.(NEEDS_HUMAN_LABEL);
   assert.equal(open?.length, 1);
   assert.equal(open?.[0].number, 44);
-  assert.equal(open?.[0].body, "**Task:** W1-T189\n");
-  assert.equal(open?.[0].url, "https://github.com/craigoley/remudero/issues/44", "the WEB url, never api.github.com");
+  assert.equal(open?.[0].body, body);
+  assert.equal(open?.[0].url, LEGACY_GATEWAY_ISSUE, "the WEB url, never api.github.com");
   assert.deepEqual(calls, [
-    ["api", `repos/craigoley/remudero/issues?labels=${NEEDS_HUMAN_LABEL}&state=open&per_page=100`, "--paginate"],
+    ["api", `repos/${LEGACY_GATEWAY_REPOSITORY}/issues?labels=${NEEDS_HUMAN_LABEL}&state=open&per_page=100`, "--paginate"],
   ]);
 });
 
 test("ghIssueGateway.listOpen: a throwing `gh` (read failure) PROPAGATES — the reconciler caller degrades to no-action, never a false 'zero open'", () => {
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: () => {
-      throw new Error("gh: HTTP 502");
-    },
+  const gateway = legacyRoutedGateway(() => {
+    throw new Error("gh: HTTP 502");
   });
   assert.throws(() => gateway.listOpen?.(NEEDS_HUMAN_LABEL), /502/);
 });
 
 test("ghIssueGateway.closeWithComment: closes the issue with the citation comment", () => {
   const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      return "";
-    },
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    return "";
   });
   assert.equal(
-    gateway.closeWithComment?.("https://github.com/craigoley/remudero/issues/44", "resolved by #574"),
+    gateway.closeWithComment?.(LEGACY_GATEWAY_ISSUE, "resolved by #574"),
     "commented",
   );
   assert.deepEqual(calls, [
-    ["issue", "close", "https://github.com/craigoley/remudero/issues/44", "--repo", "craigoley/remudero", "--comment", "resolved by #574"],
+    ["issue", "close", LEGACY_GATEWAY_ISSUE, "--repo", LEGACY_GATEWAY_REPOSITORY, "--comment", "resolved by #574"],
   ]);
 });
 
 test("ghIssueGateway.closeWithComment: retries without a comment at GitHub's comment cap", () => {
   const calls: string[][] = [];
   let attempts = 0;
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      attempts += 1;
-      if (attempts === 1) throw new Error("Commenting is disabled on issues with more than 2500 comments.");
-      return "";
-    },
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    attempts += 1;
+    if (attempts === 1) throw new Error("Commenting is disabled on issues with more than 2500 comments.");
+    return "";
   });
   assert.equal(
-    gateway.closeWithComment?.("https://github.com/craigoley/remudero/issues/44", "resolved by #574"),
+    gateway.closeWithComment?.(LEGACY_GATEWAY_ISSUE, "resolved by #574"),
     "comment_cap",
   );
   assert.deepEqual(calls, [
-    ["issue", "close", "https://github.com/craigoley/remudero/issues/44", "--repo", "craigoley/remudero", "--comment", "resolved by #574"],
-    ["issue", "close", "https://github.com/craigoley/remudero/issues/44", "--repo", "craigoley/remudero"],
+    ["issue", "close", LEGACY_GATEWAY_ISSUE, "--repo", LEGACY_GATEWAY_REPOSITORY, "--comment", "resolved by #574"],
+    ["issue", "close", LEGACY_GATEWAY_ISSUE, "--repo", LEGACY_GATEWAY_REPOSITORY],
   ]);
 });
 
 test("ghIssueGateway.closeWithComment: preserves non-cap failures and never retries them", () => {
   const calls: string[][] = [];
-  const gateway = ghIssueGateway("craigoley", "remudero", {
-    exec: (args) => {
-      calls.push(args);
-      throw new Error("gh: HTTP 401 Bad credentials");
-    },
+  const gateway = legacyRoutedGateway((args) => {
+    calls.push(args);
+    throw new Error("gh: HTTP 401 Bad credentials");
   });
   assert.throws(
-    () => gateway.closeWithComment?.("https://github.com/craigoley/remudero/issues/44", "resolved by #574"),
+    () => gateway.closeWithComment?.(LEGACY_GATEWAY_ISSUE, "resolved by #574"),
     /401 Bad credentials/,
   );
   assert.equal(calls.length, 1);

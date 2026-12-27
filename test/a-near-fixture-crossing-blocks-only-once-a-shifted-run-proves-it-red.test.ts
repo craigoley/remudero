@@ -211,8 +211,8 @@ test("private root", () => {
   appendFileSync(${JSON.stringify(evidence)}, JSON.stringify(temp) + "\\n");
 });\n`);
   try {
-    assert.deepEqual(measured(root, file, gardener.DEFUSE_CONTROL_SHIFT_DAYS), { passed: true, pass: 1, tests: 1 });
-    assert.deepEqual(measured(root, file, 2), { passed: true, pass: 1, tests: 1 });
+    assert.deepEqual(measured(root, file, gardener.DEFUSE_CONTROL_SHIFT_DAYS), { passed: true, pass: 1, tests: 1, failing: [] });
+    assert.deepEqual(measured(root, file, 2), { passed: true, pass: 1, tests: 1, failing: [] });
     const roots = readFileSync(evidence, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string);
     assert.equal(new Set(roots).size, 2);
     for (const temp of roots) assert.equal(existsSync(temp), false, "runner removes its root and descendants");
@@ -226,8 +226,8 @@ test("W1-T7812: the shared default runner measures a real clock-sensitive suite"
 import assert from "node:assert/strict";
 test("crosses", () => assert.ok(Date.now() < ${Date.now() + DAY}));\n`);
   try {
-    assert.deepEqual(measured(root, file, gardener.DEFUSE_CONTROL_SHIFT_DAYS), { passed: true, pass: 1, tests: 1 });
-    assert.deepEqual(measured(root, file, 2), { passed: false, pass: 0, tests: 1 });
+    assert.deepEqual(measured(root, file, gardener.DEFUSE_CONTROL_SHIFT_DAYS), { passed: true, pass: 1, tests: 1, failing: [] });
+    assert.deepEqual(measured(root, file, 2), { passed: false, pass: 0, tests: 1, failing: ["crosses"] });
     assert.equal(gardener.runSuiteShifted(root, file, 2), false);
     const reports: string[] = [];
     const code = await census.main({
@@ -281,7 +281,7 @@ test("W1-T7812: shifted proof children do not inherit outer coverage instrumenta
         return output;
       },
     });
-    assert.deepEqual(result, { passed: true, pass: 1, tests: 1 });
+    assert.deepEqual(result, { passed: true, pass: 1, tests: 1, failing: [] });
   } finally {
     if (previousOptions === undefined) delete process.env.NODE_OPTIONS;
     else process.env.NODE_OPTIONS = previousOptions;
@@ -318,12 +318,12 @@ test("W1-T7812: incomplete TAP counts block as run_error and clean the private r
     assert.throws(() => run(summary.replace("# tests 2", "# tests 1").replace("# skipped 0\n", "")), /no # skipped/);
     assert.throws(() => run(summary, Object.assign(new Error("spawn timed out"), { signal: "SIGTERM" })), /spawn timed out/);
     const skipped = summary.replace("# skipped 0", "# skipped 1");
-    assert.deepEqual(run(skipped), { passed: true, pass: 1, tests: 2 });
+    assert.deepEqual(run(skipped), { passed: true, pass: 1, tests: 2, failing: [] });
     assert.throws(() => run(skipped, Object.assign(new Error("output buffer exceeded"), { status: 0 })), /output buffer exceeded/);
     assert.throws(() => run(skipped.replace("# tests 2", "# tests 999999999999999999")), /invalid # tests TAP count/);
     assert.throws(() => run(skipped.replace("# fail 0", "# fail 1")), /incomplete TAP verdict/);
     const failed = summary.replace("# pass 1", "# pass 0").replace("# fail 0", "# fail 2");
-    assert.deepEqual(run(failed, Object.assign(new Error("exit 1"), { status: 1, stdout: failed })), { passed: false, pass: 0, tests: 2 });
+    assert.deepEqual(run(failed, Object.assign(new Error("exit 1"), { status: 1, stdout: failed })), { passed: false, pass: 0, tests: 2, failing: [] });
     assert.throws(() => run(skipped, Object.assign(new Error("exit 1"), { status: 1, stdout: skipped })), /incomplete TAP verdict/);
     assert.equal(process.env.TMPDIR, parent);
     for (const temp of roots) assert.equal(existsSync(temp), false);
