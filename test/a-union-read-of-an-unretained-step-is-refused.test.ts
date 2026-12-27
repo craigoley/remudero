@@ -167,6 +167,18 @@ test("W1-T3360 (falsifier): a NEW union read of an unretained step is REFUSED, n
   assert.match(out, /keep a projection and stop/i);
 });
 
+test("a union read handed in as a parameter is censused like a direct one", () => {
+  const reader = (step: string): string => `const P = '"step":"${step}"';
+export function mine(dir: string, ledgerUnion: (dir: string, pattern: RegExp) => LedgerUnionResult = resolveLedgerUnion) {
+  return ledgerUnion(dir, P);
+}
+`;
+  const refused = runOnFixture(reader("brand.new_unretained"));
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /CONTRADICTION[\s\S]*brand\.new_unretained/);
+  assert.equal(runOnFixture(reader("run.start")).code, 0);
+});
+
 test("W1-T3360 (control): the SAME shape over a RETAINED step passes — the gate is not refusing everything", () => {
   const { code, out } = runOnFixture('const P = \'"step":"run.start"\';\nresolveLedgerUnion(dir, P);\n');
   assert.equal(code, 0, out);
