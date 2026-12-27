@@ -28146,14 +28146,17 @@ export interface FixClaimTurn { wait: () => Promise<void>; done: () => void }
  *  conflicting head now claims after those waiting longer, counted from the later of its opening and its latest fix
  *  round. Other heads get no turn. A turn only orders the claims: every refusal is still the claim's own. */
 export function fixClaimTurns(prs: readonly OpenPrView[], lines: ReadonlyArray<Record<string, unknown>>): Map<number, FixClaimTurn> {
-  const latestRound = new Map<unknown, number>();
-  for (const line of lines) {
-    if (line.step !== "fix.dispatch" && line.step !== "fix.done") continue;
-    const at = Date.parse(String(line.ts));
-    if (at > (latestRound.get(line.pr_number) ?? 0)) latestRound.set(line.pr_number, at);
-  }
-  const waitingSince = (pr: OpenPrView): number =>
-    Math.max(Date.parse(pr.createdAt ?? "") || 0, latestRound.get(pr.prNumber) ?? 0) || Number.MAX_SAFE_INTEGER;
+  const rounds = lines.filter((line) => line.step === "fix.dispatch" || line.step === "fix.done");
+  const waitingSince = (pr: OpenPrView): number => {
+    let since = Date.parse(pr.createdAt ?? "") || 0;
+    for (const row of rounds) {
+      // A fix round names its PR by `repair_pr_url` as often as by `pr_number`; a row naming none joins by task.
+      const prNumber = rowPrNumber(row);
+      const mine = prNumber === undefined ? pr.taskId !== undefined && row.task_id === pr.taskId : prNumber === pr.prNumber;
+      if (mine) since = Math.max(since, Date.parse(String(row.ts)) || 0);
+    }
+    return since || Number.MAX_SAFE_INTEGER;
+  };
   const ordered = prs
     .filter((pr) => pr.checksState === "red" || pr.reviewState === "failure" ||
       withInheritedMergeState(pr, lines).pr.mergeState === "dirty")
@@ -32967,6 +32970,7 @@ async function runSweepPinned(
             continue;
           }
           const mainRed = planConflictRound ? undefined : await planRoundHeldByMainRed(pr);
+          if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
           const claimed = mainRed === undefined ? claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) }) : undefined;
           if (claimed === undefined) {
             baseRedStandDownPrs.add(pr.prNumber);
@@ -34277,6 +34281,7 @@ async function runSweepPinned(
                   standDownReason = hold;
                   break;
                 }
+                if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
                 const fixClaim = claimFixDispatch(pr);
                 if (!fixClaim.ok) {
                   acted = false;
@@ -34800,6 +34805,7 @@ async function runSweepPinned(
                   break;
                 }
                 if (!await askProgress()) break;
+                if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
                 const codeqlClaim = claimFixDispatch(pr);
                 if (!codeqlClaim.ok) {
                   acted = false;
@@ -39896,7 +39902,8 @@ async function runSweepLightPassCore(
       .map((pr) => pr.prNumber),
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
-  const claimTurns = fixClaimTurns(openPrs, selectionLedgerLines);
+  // A plan PR waits on its merge turn, so it takes no claim turn: the two orders could wait on each other.
+  const claimTurns = fixClaimTurns(openPrs.filter((pr) => !planMergeSequence.has(pr.prNumber)), selectionLedgerLines);
   stageTiming?.mark("fan_out_start");
   // Started here and awaited below, once this pass's refill is armed: a slot freed while a slow walk runs is refilled then.
   let fanOutRunning = true;

@@ -113,6 +113,23 @@ test("open red and conflicting prs get a fix round within the bound: a latest ro
   assert.deepEqual(f.dispatched, [waiting.prNumber]);
 });
 
+// The fix rung's own rows name their PR by URL (`repair_pr_url`, `pr_url`) or by task alone, never `pr_number`.
+for (const [shape, naming] of [
+  ["repair_pr_url", (pr: sweep.OpenPrView) => ({ repair_pr_url: pr.prUrl })],
+  ["task_id alone", () => ({})],
+] as const) {
+  test(`open red and conflicting prs get a fix round within the bound: a round row naming ${shape} restarts the wait`, async () => {
+    const recentlyFixed = red(15121, T0 - 300 * MINUTE);
+    const waiting = red(15122, T0 - 40 * MINUTE);
+    const f = fixture([waiting.prNumber], [{ ts: new Date(T0 - 5 * MINUTE).toISOString(), step: "fix.dispatch",
+      task_id: recentlyFixed.taskId, head_sha: "b".repeat(40), ...naming(recentlyFixed) }]);
+
+    await f.pass([recentlyFixed, waiting]);
+
+    assert.deepEqual(f.dispatched, [waiting.prNumber]);
+  });
+}
+
 test("open green prs are handled as before", async () => {
   const oldRed = red(15201, T0 - 55 * MINUTE);
   const oldConflict = conflicting(15202, T0 - 50 * MINUTE);
@@ -145,8 +162,8 @@ test("a fix round refused by budget or host memory admission still waits and nam
 
   // The head out of strikes is refused however long it has waited, and it holds nobody else's turn.
   assert.deepEqual(f.dispatched, [older.prNumber]);
-  assert.equal(f.disposed(spent.prNumber)?.acted === true && f.disposed(spent.prNumber)?.disposition === "blocked-fixable", false);
-  assert.match(String(f.disposed(spent.prNumber)?.reason), /strike|bound/i);
+  assert.equal(f.disposed(spent.prNumber)?.blocker, "strikes-exhausted");
+  assert.match(String(f.disposed(spent.prNumber)?.reason), /^fix strikes exhausted/);
   assert.equal(f.disposed(younger.prNumber)?.acted, false);
   assert.match(String(f.disposed(younger.prNumber)?.stand_down_reason), /^live host capacity exhausted for this light pass/);
 
