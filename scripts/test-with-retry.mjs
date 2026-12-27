@@ -46,10 +46,7 @@
 // when the remaining budget (budget minus pass 1's elapsed time) is at least what pass 1 itself
 // consumed -- otherwise a second pass would be truncated by the job's own timeout, which returns
 // a cancellation that names nothing rather than pass 1's real, already-diagnosed red. A declined
-// retry still records pass 1's failing-test evidence and exits with pass 1's own code. This reads
-// NO job bound (no timeout-minutes, no WAIT_CAP_SECONDS) -- only the budget the caller supplies
-// via that one env var; when it is unset, behavior is byte-for-byte unchanged from before this
-// task (the retry always fires on a non-zero first attempt, same as today).
+// retry still records pass 1's failing-test evidence and exits with pass 1's own code.
 
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -60,8 +57,12 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { gitOrThrow } from "./lib/git.mjs";
 import { assertPinnedNodeVersion, newTestCoverage, renderCoverageSummary } from "./coverage-merge-ratchet.mjs";
 import { topLevelTapFailures } from "../src/lib/base-reproduction.ts";
-import { closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedRun, testFilesInArgv, unreportedFilesIn } from "./pure-test-pool.mjs";
-import { boundedNodeTestArgs, COVERAGE_HANG_MANIFEST_ENV, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, withCoverageHangBound } from "./test-tier-manifest.mjs";
+import { closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedRun, testFilesInArgv, unfinishedTestFiles, unreportedFilesIn } from "./pure-test-pool.mjs";
+import { signalGroup } from "./run-with-deadline.mjs";
+import {
+  boundedNodeTestArgs, COVERAGE_HANG_MANIFEST_ENV, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS,
+  reportTierDeadline, tierDeadlineMs, withCoverageHangBound,
+} from "./test-tier-manifest.mjs";
 
 /**
  * W1-T2715 — A TEST THAT WRITES INTO THE TRACKED TREE IS OBSERVED BY EVERY OTHER WORKER, and the
@@ -355,8 +356,11 @@ function isNodeTestRun(cmd, args) {
  * wrapper parses that file. Stdout still streams live; when it lost the file's final summary block,
  * that block is printed after a marked line so the log carries the run's real totals.
  */
-export function verdictTapArgs(path) {
-  return ["--test-reporter=tap", `--test-reporter-destination=${path}`];
+export function verdictTapArgs(path, progressPath) {
+  // The TAP formatter drops the file from some verdicts. Save file summaries before formatting
+  // so the deadline report can tell a finished file from one that only reported some test results.
+  const reporter = progressPath ? coverageProgressTapReporter(progressPath) : "tap";
+  return [`--test-reporter=${reporter}`, `--test-reporter-destination=${path}`];
 }
 
 /** The verdict file's own summary block (from its last `# tests` line), or null when it has none. */
@@ -407,18 +411,46 @@ function readVerdictFile(path) {
   }
 }
 
-async function runOnce(cmd, args, env = process.env) {
+function coverageProgressTapReporter(path) {
+  const source = `import { appendFileSync } from "node:fs";
+import { tap } from "node:test/reporters";
+const path = ${JSON.stringify(path)};
+async function* progress(events) {
+  appendFileSync(path, "");
+  for await (const event of events) {
+    const { type, data } = event;
+    if (type === "test:summary" && typeof data.file === "string") appendFileSync(path, JSON.stringify(data.file) + "\\n");
+    yield event;
+  }
+}
+export default async function* report(events) {
+  yield* tap(progress(events));
+}`;
+  return `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
+}
+
+async function runOnce(cmd, args, env = process.env, deadline) {
   if (!isNodeTestRun(cmd, args)) return runChild(cmd, args, env);
   const files = testFilesInArgv(args, process.cwd());
   const judged = prepareJudgedRun({ files, root: process.cwd() });
   const verdictDir = mkdtempSync(join(tmpdir(), "rmd-verdict-tap-"));
   const verdictPath = join(verdictDir, "verdict.tap");
+  const progressPath = deadline && join(verdictDir, "summaries.ndjson");
   let first;
   let reconciled;
   try {
-    const run = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), [...judged.args, ...verdictTapArgs(verdictPath)]), { ...env, ...judged.env });
+    const reporters = [...judged.args, ...verdictTapArgs(verdictPath, progressPath)];
+    const run = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), reporters), { ...env, ...judged.env }, deadline);
     reconciled = reconcileVerdict({ status: run.code, streamed: run.output, stdout: run.stdout, stderr: run.stderr, fileText: readVerdictFile(verdictPath) });
     first = { code: reconciled.status, output: reconciled.output };
+  } catch (error) {
+    judged.cleanup();
+    if (error === COVERAGE_DEADLINE) {
+      deadline.unreported = files.length > 0 && existsSync(progressPath)
+        ? unfinishedTestFiles(files, progressPath, process.cwd())
+        : unattributedFiles(files);
+    }
+    throw error;
   } finally {
     rmSync(verdictDir, { recursive: true, force: true });
   }
@@ -439,6 +471,7 @@ async function runOnce(cmd, args, env = process.env) {
       process.stderr.write(`${line}\n`);
     },
   });
+  if (deadline) deadline.unreported = verdict.missing;
   return { code: status, output: `${first.output}\n${lines.join("\n")}\n`, unreported: verdict.missing };
 }
 
@@ -455,9 +488,21 @@ export function failedFilesOf(attempt, cwd = process.cwd()) {
   return [...new Set([...parseFailingTestFiles(attempt.output, cwd), ...unreported.filter((rel) => rel !== ".." && !rel.startsWith("../"))])].sort();
 }
 
-function runChild(cmd, args, env = process.env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ["inherit", "pipe", "pipe"], env });
+const COVERAGE_DEADLINE = Symbol("coverage shard deadline");
+
+function checkCoverageDeadline(deadline) {
+  if (deadline && performance.now() >= deadline.end) throw COVERAGE_DEADLINE;
+}
+
+function unattributedFiles(files) {
+  return files.length > 0 ? files.map((file) => `${file} (unattributed)`) : ["(unattributed: no explicit test file)"];
+}
+
+async function runChild(cmd, args, env = process.env, deadline) {
+  checkCoverageDeadline(deadline);
+  const result = await new Promise((resolve, reject) => {
+    const detached = Boolean(deadline) && process.platform !== "win32";
+    const child = spawn(cmd, args, { stdio: ["inherit", "pipe", "pipe"], env, detached });
     let combined = "";
     let stdout = "";
     let stderr = "";
@@ -471,19 +516,28 @@ function runChild(cmd, args, env = process.env) {
       combined += chunk.toString("utf8");
       stderr += chunk.toString("utf8");
     });
+    const timer = deadline && setTimeout(() => {
+      if (detached && child.pid) signalGroup(child.pid, "SIGKILL");
+      else child.kill("SIGKILL");
+      // A descendant can keep a pipe open after the runner has been killed.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, Math.max(1, Math.ceil(deadline.end - performance.now())));
     child.on("error", reject);
     child.on("close", (code, signal) => {
+      clearTimeout(timer);
       resolve({ code: code ?? (signal ? 1 : 0), output: combined, stdout, stderr });
     });
   });
+  checkCoverageDeadline(deadline);
+  return result;
 }
 
 /**
  * Parses $TEST_RETRY_BUDGET_SECONDS into a positive finite number of seconds, or `undefined` when
  * unset/blank/non-numeric/non-positive -- `undefined` means "no budget given," which preserves
  * this wrapper's pre-W1-T2433 behavior exactly (retry unconditionally on a non-zero first pass).
- * This is the ONLY job-bound-shaped input the wrapper reads; it never inspects `timeout-minutes`,
- * `WAIT_CAP_SECONDS`, or any other GitHub Actions-supplied timing signal.
+ * This retry heuristic is separate from the coverage shard's whole-run deadline.
  */
 export function parseBudgetSeconds(rawValue) {
   if (rawValue === undefined || rawValue === null || rawValue === "") {
@@ -633,7 +687,7 @@ function setAsideUnreportable(rawDir) {
 }
 
 /** Sets aside empty or truncated reports and rebuilds lcov from the remaining first-pass reports. */
-async function recoverEmptyCoverage(rawDir, args) {
+async function recoverEmptyCoverage(rawDir, args, deadline) {
   let dropped;
   try {
     dropped = setAsideUnreportable(rawDir);
@@ -644,18 +698,18 @@ async function recoverEmptyCoverage(rawDir, args) {
   if (dropped.length === 0 || !coverageOptions(args).output) return null;
   const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
   // The rebuild is this script, not a test run, even though the coverage command's own args ride along.
-  const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env);
+  const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env, deadline);
   return { code: rebuilt.code, dropped };
 }
 
-async function retryEmptyCoverage(treeBefore, first, cmd, args, rawDir) {
-  const rebuilt = await recoverEmptyCoverage(rawDir, args);
+async function retryEmptyCoverage(treeBefore, first, cmd, args, rawDir, deadline) {
+  const rebuilt = await recoverEmptyCoverage(rawDir, args, deadline);
   if (rebuilt === null) return reportTrackedTreeDirt(treeBefore, first.code);
   let { code } = rebuilt;
   const { dropped } = rebuilt;
   if (code === 1) {
     console.log(`FLAKE-RETRY: coverage rebuild failed — retrying the coverage shard once — ${dropped.join(", ")}`);
-    const second = await runOnce(cmd, args, coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: rawDir }));
+    const second = await runOnce(cmd, args, coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: rawDir }), deadline);
     code = second.code;
     if (code !== 0) recordFlakeEvidence("retry ALSO failed", parseFailingTestNames(second.output));
   }
@@ -781,7 +835,7 @@ export function dropFixtureSourceMaps(rawDir, scripts, drop = {}) {
 
 /** Drops deleted fixtures' source maps from the raw coverage and rebuilds the lcov. The first round drops every one it
  *  can find; a later round only follows a source node still names. True when the lcov was rebuilt. */
-async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
+async function repairFixtureSourceMaps(firstOutput, args, rawDir, deadline) {
   if (!coverageOptions(args).output) return false;
   const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
   const dropped = new Set();
@@ -800,7 +854,7 @@ async function repairFixtureSourceMaps(firstOutput, args, rawDir) {
       return false;
     }
     for (const script of drop.scripts) dropped.add(script);
-    const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env);
+    const rebuilt = await runChild(process.execPath, rebuildCoverageChildArgs(rawDir, args), env, deadline);
     if (rebuilt.code === 0) {
       const line = `FLAKE-RETRY-RECOVERED: dropped the source maps of deleted fixture module(s) outside the tree and rebuilt lcov — ${[...dropped].join(", ")}`;
       console.log(line);
@@ -823,11 +877,11 @@ function recordCoverageRecovery(what, items) {
 // again to pack them. The pack already holds each process's line hits, so the lcov is read back from it.
 /** Packs `rawDir` into `packedDir` and writes `lcov` from the pack. Reports Node could not read and source maps of
  *  deleted fixtures are set aside first, as the repairs above do. False when there is no lcov. */
-async function packCoverage(rawDir, packedDir, lcov) {
+async function packCoverage(rawDir, packedDir, lcov, deadline) {
   const startedAt = Date.now();
   const env = coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: "" });
   const merger = (...args) => runChild(process.execPath,
-    [...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, "--expose-internals", fileURLToPath(new URL("./coverage-merge-ratchet.mjs", import.meta.url)), ...args], env);
+    [...NODE_EXIT_DEADLOCK_WORKAROUND_ARGS, "--expose-internals", fileURLToPath(new URL("./coverage-merge-ratchet.mjs", import.meta.url)), ...args], env, deadline);
   const pack = () => {
     // A pack that fails part-way leaves the chunks it already wrote, and the merger refuses a folder that holds any.
     rmSync(packedDir, { recursive: true, force: true });
@@ -847,6 +901,7 @@ async function packCoverage(rawDir, packedDir, lcov) {
     }
     if (packed.code !== 0 || (await merger("--output", lcov, "--process-lines", packedDir)).code !== 0) return false;
   } catch (error) {
+    if (error === COVERAGE_DEADLINE) throw error;
     console.error(`test-with-retry: could not pack the raw coverage: ${error.message}`);
     return false;
   }
@@ -872,7 +927,28 @@ export async function main(argv) {
     console.error("       test-with-retry.mjs --coverage-first-pass <raw-coverage-dir> <command> [args...]");
     return 2;
   }
+  // CI runs the manifest-bound shard at the workspace root. A nested fixture can set its own
+  // manifest, and the nightly run has a different job ceiling.
+  const deadlineMs = hangManifest && process.env.GITHUB_WORKSPACE === process.cwd() && isNodeTestRun(cmd, args)
+    ? tierDeadlineMs("coverage", process.env, console.error)
+    : undefined;
+  if (deadlineMs === undefined) return runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir);
+  const deadline = {
+    end: performance.now() + deadlineMs,
+    unreported: unattributedFiles(testFilesInArgv(args, process.cwd())),
+  };
+  try {
+    checkCoverageDeadline(deadline);
+    const code = await runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir, deadline);
+    checkCoverageDeadline(deadline);
+    return code;
+  } catch (error) {
+    if (error !== COVERAGE_DEADLINE) throw error;
+    return reportTierDeadline("coverage", deadline.unreported, deadlineMs, console.error);
+  }
+}
 
+async function runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir, deadline) {
   // W1-T2715: the BEFORE half, taken once around the whole suite — see this module's own doc for
   // why this is not per-test-process. Read before anything is spawned, so an operator's own
   // pre-existing edits are never attributed to the run.
@@ -883,9 +959,9 @@ export async function main(argv) {
     ? coverageChildEnvironment({ ...process.env, NODE_V8_COVERAGE: rawCoverageDir })
     : process.env;
   const packedDir = coverageFirstPass && isNodeTestRun(cmd, args) ? process.env[COVERAGE_PACKED_ENV] : undefined;
-  const first = await runOnce(cmd, packedDir ? withoutNodeCoverageReport(args) : args, firstEnv);
+  const first = await runOnce(cmd, packedDir ? withoutNodeCoverageReport(args) : args, firstEnv, deadline);
   // A shard with no lcov never passes, whatever its tests or their retry say.
-  const packed = !packedDir || (await packCoverage(rawCoverageDir, packedDir, coverageOptions(args).output));
+  const packed = !packedDir || (await packCoverage(rawCoverageDir, packedDir, coverageOptions(args).output, deadline));
   if (first.code === 0) {
     return reportTrackedTreeDirt(treeBefore, packed ? 0 : 1);
   }
@@ -929,15 +1005,15 @@ export async function main(argv) {
   const namedFailure = firstNames.length > 0 || failedFiles.length > 0;
   // W1-T12415: the lcov is repaired first, so a failed-file retry that passes still leaves the gates a report.
   if (repairable) {
-    const repaired = await repairFixtureSourceMaps(first.output, args, rawCoverageDir);
+    const repaired = await repairFixtureSourceMaps(first.output, args, rawCoverageDir, deadline);
     if (!repaired) reportUnparseableCoverage(first, rawCoverageDir);
     if (repaired && !namedFailure && finalSummaryAllPass(first.output)) return reportTrackedTreeDirt(treeBefore, 0);
   }
   const unreportable = coverageFirstPass && unreportableCoverageFailure(cmd, args, first.output);
-  if (unreportable && !namedFailure && finalSummaryAllPass(first.output)) return retryEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir);
+  if (unreportable && !namedFailure && finalSummaryAllPass(first.output)) return retryEmptyCoverage(treeBefore, first, cmd, args, rawCoverageDir, deadline);
   if (coverageFirstPass) {
     const rebuild = unreportable && !packedDir ? { rawDir: rawCoverageDir, args } : undefined;
-    const code = await coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames, rebuild);
+    const code = await coverageRetry(treeBefore, first.code, coverageRetryInvocation(cmd, args, failedFiles), failedFiles, firstNames, rebuild, deadline);
     return packed ? code : code || 1;
   }
 
@@ -992,20 +1068,20 @@ function reportUnparseableCoverage(first, rawDir) {
 }
 
 /** W1-T4398 — the coverage lane's pass two. Pass one's code stands when nothing can be retried. */
-async function coverageRetry(treeBefore, firstCode, retry, failedFiles, firstNames, rebuild) {
+async function coverageRetry(treeBefore, firstCode, retry, failedFiles, firstNames, rebuild, deadline) {
   if (retry === null) {
     console.log("FLAKE-RETRY-FILES: no failed test file could be named — the instrumented run is not repeated, and its verdict stands");
     return reportTrackedTreeDirt(treeBefore, firstCode);
   }
   console.log(`FLAKE-RETRY-FILES: retrying ${failedFiles.length} failed file(s) uninstrumented — ${failedFiles.join(", ")}`);
-  const second = await runOnce(retry.cmd, retry.args, retry.env);
+  const second = await runOnce(retry.cmd, retry.args, retry.env, deadline);
   if (second.code !== 0) {
     recordFlakeEvidence("retry ALSO failed", parseFailingTestNames(second.output));
     appendFlakeLedger(parseFailingTestEntries(second.output), "retry ALSO failed");
     return reportTrackedTreeDirt(treeBefore, second.code);
   }
   if (rebuild) {
-    const rebuilt = await recoverEmptyCoverage(rebuild.rawDir, rebuild.args);
+    const rebuilt = await recoverEmptyCoverage(rebuild.rawDir, rebuild.args, deadline);
     if (rebuilt?.code !== 0) return reportTrackedTreeDirt(treeBefore, firstCode);
     const names = firstNames.length > 0 ? firstNames : failedFiles;
     recordCoverageRecovery("retry passed and rebuilt lcov after dropping unreportable coverage file(s)", [...names, ...rebuilt.dropped]);

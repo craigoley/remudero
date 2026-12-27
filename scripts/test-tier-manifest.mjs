@@ -227,7 +227,7 @@ export const SLOW_TIER_JOB_CEILING_MS = 35 * 60_000;
 /** W1-T18318 — ci-shard's `timeout-minutes` in ci.yml, as milliseconds. */
 export const FAST_TIER_JOB_CEILING_MS = 35 * 60_000;
 
-function tierDeadlineMs(tier, env, log) {
+export function tierDeadlineMs(tier, env, log) {
   if (env.GITHUB_ACTIONS !== "true") return undefined;
   try {
     const { mtimeMs, birthtimeMs } = statSync(env.GITHUB_EVENT_PATH);
@@ -235,6 +235,7 @@ function tierDeadlineMs(tier, env, log) {
     // Fall back to mtime where the filesystem supplies no birth time.
     const started = Math.min(mtimeMs, birthtimeMs || mtimeMs);
     const elapsed = Math.max(1, Date.now() - started);
+    if (tier === "coverage") return Math.floor(COVERAGE_SHARD_JOB_CEILING_MS - 2 * elapsed);
     if (tier === "slow") return Math.floor(SLOW_TIER_JOB_CEILING_MS - 2 * elapsed);
     if (elapsed < FAST_TIER_JOB_CEILING_MS) return Math.floor(FAST_TIER_JOB_CEILING_MS - 2 * elapsed);
     // A job older than its ceiling is already cancelled, so this start time is wrong (a stepped clock).
@@ -246,7 +247,7 @@ function tierDeadlineMs(tier, env, log) {
   }
 }
 
-function reportTierDeadline(tier, files, deadlineMs, log) {
+export function reportTierDeadline(tier, files, deadlineMs, log) {
   log(deadlineMs > 0
     ? `test-tier-manifest: ${tier} shard ended at its ${deadlineMs} ms deadline`
     : `test-tier-manifest: ${tier} shard could not start before its deadline`);
