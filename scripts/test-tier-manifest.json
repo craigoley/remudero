@@ -4030,8 +4030,6 @@
     "test/infra/product-repository.test.ts": 950,
     "test/infra/product-research-refuses-a-product-id-that-names-a-prototype-key.test.ts": 1300,
     "test/infra/product-research.test.ts": 2700,
-    "test/infra/product-runner-config-preview.test.ts": 4000,
-    "test/infra/product-runner-config-proposal.test.ts": 15000,
     "test/infra/record-whether-the-tracked-write-guard-is-too-broad.test.ts": 150,
     "test/infra/reviewer-code-freshness-reads-the-harness-checkout.test.ts": 2600,
     "test/infra/rmd-starts-run-task-through-node-import-not-the-tsx-cli.test.ts": 1900,
