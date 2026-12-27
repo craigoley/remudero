@@ -1958,7 +1958,7 @@ async function verdictRowOfRealRun(
   /** The worker commits and pushes, then the harness's trailer push throws; the reported PR is on `prHead`. */
   pushThrows?: { prHead: "own" | "foreign"; breakPointer?: boolean },
 ): Promise<Record<string, unknown>> {
-  const root = mkdtempSync(join(tmpdir(), "runtask-workstate-root-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}runtask-workstate-root-`));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
