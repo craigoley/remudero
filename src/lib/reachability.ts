@@ -153,7 +153,8 @@ function unreachedAmong(
  * Parse a diff for ADDED `export function <name>(` lines, paired with the file each was added
  * to. Self-contained (does not import lib/review.ts's own `walkDiff` — review.ts imports THIS
  * module, so the reverse import would cycle); the diff-walking logic is intentionally the
- * smallest slice `walkDiff` itself needs for this one shape.
+ * smallest slice `walkDiff` itself needs for this one shape. An export a test file adds is left
+ * out: only tests are meant to call it, so whether production does is not a question about it.
  */
 function addedExportedFunctions(diff: string): { exports: UnreachedExport[]; files: Set<string> } {
   const out: UnreachedExport[] = [];
@@ -172,7 +173,7 @@ function addedExportedFunctions(diff: string): { exports: UnreachedExport[]; fil
     }
     if (!raw.startsWith("+") || raw.startsWith("+++")) continue;
     const m = raw.slice(1).match(/^\s*export\s+(?:async\s+)?function\s+(\w+)\s*\(/);
-    if (m) out.push({ name: m[1], file });
+    if (m && !isTestPath(file)) out.push({ name: m[1], file });
   }
   return { exports: out, files };
 }
@@ -183,7 +184,7 @@ function addedExportedFunctions(diff: string): { exports: UnreachedExport[]; fil
  * `export function` names the diff added, the same dedup key (`file::name`) `unreached` itself
  * uses. Read this as three cases, never two: `unreached.length > 0` (advisory fires), `examined >
  * 0 && unreached.length === 0` (scanned N, cleared all N), `examined === 0` (the diff added no
- * exported function at all). The caller distinguishes the fourth case — the scan never ran — by
+ * exported function outside a test file). The caller distinguishes the fourth case — the scan never ran — by
  * never calling this function in the first place (see {@link unwiredAdvisoriesFor}'s `checkoutDir`
  * guard), never by a sentinel value here.
  */

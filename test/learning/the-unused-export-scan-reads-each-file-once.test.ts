@@ -50,6 +50,22 @@ test("the unused-export scan never reads a test file, and a test is still not a 
   }, { "src/a.ts": ["one"] });
   assert.deepEqual(unreached, [{ name: "one", file: "src/a.ts" }]);
   assert.deepEqual(reads, ["src/a.ts"]);
+
+  const both = scan(t, {
+    "src/a.ts": define("one"),
+    "test/helpers/b.ts": `${define("two")}one();\n`,
+  }, { "src/a.ts": ["one"], "test/helpers/b.ts": ["two"] });
+  assert.deepEqual(both.reads, ["src/a.ts"], "nor one that adds an export itself");
+  assert.deepEqual(both.unreached, [{ name: "one", file: "src/a.ts" }]);
+});
+
+test("the unused-export scan does not report an export that a test file adds", (t) => {
+  const { unreached, examined } = scan(t, {
+    "test/helpers/b.ts": define("two"),
+    "test/b.test.ts": "two();\n",
+  }, { "test/helpers/b.ts": ["two"] });
+  assert.deepEqual(unreached, []);
+  assert.equal(examined, 0);
 });
 
 test("the unused-export scan reads the diff's own files first and stops once every export has a caller", (t) => {
