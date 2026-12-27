@@ -3,6 +3,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { readOpenBoardSnapshot } from "./board-snapshot-cache.js";
+import { fixedClock } from "./clock.js";
 import { writeAtomic, type WriteAtomicIo } from "./fs-race-safe.js";
 import { withInflightLock } from "./inflight-lock.js";
 
@@ -103,7 +104,8 @@ function updateHistory<T extends { observedAt: string }>(stateDir: string, repos
       return undefined;
     }, { run_id: "repository-flow" });
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing_source" : "write_failed";
+    const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing_source" : "write_failed";
+    return reason;
   }
 }
 
@@ -125,7 +127,7 @@ export function recordRepositoryFlowHistory(root: string, stateDir: string, repo
   const byNumber = new Map(views.map(view => [view.prNumber, view]));
   const unique = new Set<number>();
   let matched = rows.length === 0 || (listObservedAt !== undefined && listObservedAt <= now &&
-    Math.abs(listObservedAt - observed) <= listJoinMs && new Date(listObservedAt).toISOString().slice(0, 10) === savedAt.slice(0, 10) &&
+    Math.abs(listObservedAt - observed) <= listJoinMs && fixedClock(listObservedAt).iso().slice(0, 10) === savedAt.slice(0, 10) &&
     byNumber.size === views.length && rows.length === views.length);
   let oldestMs: number | null = null, missingCreatedAt = 0;
   const reasons = { awaitingReview: 0, requiredRed: 0, conflict: 0, blocked: 0 };
@@ -150,7 +152,7 @@ export function recordRepositoryFlowHistory(root: string, stateDir: string, repo
     mergeKnown &&= view.mergeableState !== undefined && view.mergeableState !== "unknown";
   }
   const sample: BacklogSample = {
-    observedAt: savedAt, coveredFrom: matched ? new Date(Math.min(listObservedAt ?? observed, observed)).toISOString() : savedAt,
+    observedAt: savedAt, coveredFrom: matched ? fixedClock(Math.min(listObservedAt ?? observed, observed)).iso() : savedAt,
     open: rows.length, oldestMs, missingCreatedAt, awaitingReview: matched ? reasons.awaitingReview : null,
     requiredRed: matched && checksKnown ? reasons.requiredRed : null,
     conflict: matched && mergeKnown ? reasons.conflict : null, blocked: matched && mergeKnown ? reasons.blocked : null,

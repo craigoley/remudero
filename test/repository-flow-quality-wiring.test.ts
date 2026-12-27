@@ -14,9 +14,8 @@ import type { Plan } from "#src/lib/plan.js";
 import { createReadModelWorker, runReadModelWorker, readModelSwitchesPath, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { readRepositoryFlowHistory, repositoryFlowHistoryPath } from "#src/lib/repository-flow-history.js";
 import { createService } from "#src/lib/service.js";
-import { runSweepLightPass, type SweepDeps } from "#src/lib/sweep.js";
+import { buildSweepEffects, runSweepLightPass, type SweepDeps } from "#src/lib/sweep.js";
 import { buildReadModelViewRoutes } from "#src/lib/views.js";
-import { buildSweepEffects } from "#src/run-task.js";
 import { SPEC, violations } from "#test/helpers/openapi-strict.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 

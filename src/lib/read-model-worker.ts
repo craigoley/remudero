@@ -3535,7 +3535,7 @@ export function runReadModelWorker(
       try {
         repositoryFlow = await captureRepositoryFlow(instance.boardRoot ?? dirname(instance.ledgerDir), instance.ledgerDir, instance.repo, clock);
       } catch (error) {
-        log("read_model.repository_flow_failed", { instance: instance.name, kind: error instanceof Error ? error.name : "unknown" });
+        log("read_model.source_snapshot_failed", { instance: instance.name, source: "repository-flow", error: error instanceof Error ? error.name : "unknown" });
         if (instance.repo) repositoryFlow = unavailableRepositoryFlow(instance.repo, clock.iso());
       }
       if (stopRequested()) return;
