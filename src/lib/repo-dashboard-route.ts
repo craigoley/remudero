@@ -36,6 +36,7 @@ import { readIncidentLifecycleStore } from "./incident-lifecycle.js";
 import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
 import { InstanceRegistryError, parseInstanceRegistry } from "./instance-registry.js";
 import type { Plan } from "./plan.js";
+import { serveBoardCatalogs } from "./serve-plan-reload.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
 import { assignmentFacts, createRepoLedgerIndex, type RepoLedgerIndex, type RepoLedgerWatermark } from "./repo-ledger-index.js";
 import { DEFAULT_LIVENESS_BOUND_MS, isMergeCreditLine } from "./status.js";
@@ -496,6 +497,7 @@ export interface RepoTelemetryRequest {
   own?: number;
   /** The plan inputs' size and mtime: an unchanged stamp reuses the thread's last parse. */
   planStamp?: string;
+  planSnapshot?: Plan;
   /** The instance's fleet-control root (PAUSE/STOP) and incident state directory. */
   controlRoot?: string;
   incidentsDir?: string;
@@ -589,7 +591,9 @@ export function computeRepoTelemetrySync(
   if (ledger === undefined) return { ok: true, telemetry: req.repos.map(() => UNKNOWN), ...(index ? { index } : {}) };
   let plan: Plan | undefined;
   try {
-    plan = readers.readPlan ? readers.readPlan(req.planPath) : loadPlanMemoized(req.planPath, req.planStamp);
+    const publicPlan = req.planSnapshot ?? (readers.readPlan ? readers.readPlan(req.planPath) : loadPlanMemoized(req.planPath, req.planStamp));
+    const catalog = serveBoardCatalogs({ plan: publicPlan, ledgerPath: req.ledgerPath });
+    plan = req.planSnapshot ?? (catalog?.outcome === "ok" ? catalog.plan ?? publicPlan : publicPlan);
   } catch (err) {
     return { ok: false, reason: `plan read failed: ${messageOf(err)}` };
   }
@@ -708,6 +712,7 @@ export interface RepoDashboardOptions {
   /** Injected readers run the pass in-process; the defaults run it on a worker thread. */
   readLedger?: LedgerReader;
   readPlan?: (path: string) => Plan;
+  readPlanSnapshot?: () => Plan;
   /** The same process-memoized policy used by the proof executor and daemon dispatch. */
   readSettingsPolicy?: () => Policy;
   /** Test seam: the module a spawned telemetry worker loads. */
@@ -765,6 +770,7 @@ function telemetryRequest(deps: RepoDashboardOptions, identities: Identity[], le
   const ownIndex = identities.findIndex((i) => i.own);
   return {
     kind: REPO_TELEMETRY_WORKER_KIND, repos: identities.map((i) => i.repo), ledgerPath, planPath, nowMs, planStamp,
+    ...(deps.readPlanSnapshot ? { planSnapshot: deps.readPlanSnapshot() } : {}),
     ...(ownIndex >= 0 ? { own: ownIndex } : {}),
     ...(deps.controlRoot !== undefined ? { controlRoot: deps.controlRoot } : {}),
     ...(deps.incidentsDir !== undefined ? { incidentsDir: deps.incidentsDir } : {}),

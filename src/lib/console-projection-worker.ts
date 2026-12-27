@@ -13,6 +13,7 @@ import { isMainThread, parentPort, threadId, Worker, workerData } from "node:wor
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 import { listFeedback, type FeedbackEntry } from "./feedback.js";
 import type { Plan } from "./plan.js";
+import { serveBoardCatalogs } from "./serve-plan-reload.js";
 import { threadStrictPlan } from "./thread-plan.js";
 import { feedbackOriginTag, type DischargeGithub } from "./trace.js";
 
@@ -22,6 +23,7 @@ export interface FeedbackProjectionInput {
   root: string;
   planPath: string;
   taskOrigins?: Array<[string, string]>;
+  ledgerPath?: string;
 }
 
 export function taskOriginsOf(plan: Plan): Array<[string, string]> {
@@ -41,11 +43,12 @@ export type FeedbackProjectionOutcome =
   | { ok: false; reason: string };
 
 /** The projection itself, run wherever it is called from: the worker thread, or inline as the fallback. */
-export function computeFeedbackProjectionSync(input: FeedbackProjectionInput): FeedbackProjectionOutcome {
+export function computeFeedbackProjectionSync(input: FeedbackProjectionInput, compose: (plan: Plan) => Plan = plan => plan): FeedbackProjectionOutcome {
   const entries = listFeedback(input.root, {});
   try {
     const byOrigin = new Map<string, string[]>();
-    for (const [id, origin] of input.taskOrigins ?? taskOriginsOf(threadStrictPlan(input.planPath))) {
+    const origins = input.taskOrigins ?? taskOriginsOf(compose(feedbackPlan(input)));
+    for (const [id, origin] of origins) {
       byOrigin.set(origin, [...(byOrigin.get(origin) ?? []), id]);
     }
     const filedTasks = entries.map((e): [string, string[]] => [e.id, byOrigin.get(feedbackOriginTag(e.id)) ?? []]);
@@ -53,6 +56,12 @@ export function computeFeedbackProjectionSync(input: FeedbackProjectionInput): F
   } catch (error) {
     return { ok: true, entries, planError: String((error as Error)?.message ?? error), threadId };
   }
+}
+
+function feedbackPlan(input: FeedbackProjectionInput): Plan {
+  const plan = threadStrictPlan(input.planPath);
+  const catalog = serveBoardCatalogs({ plan, ledgerPath: input.ledgerPath });
+  return catalog?.outcome === "ok" ? catalog.plan ?? plan : plan;
 }
 
 interface WorkerRequest {

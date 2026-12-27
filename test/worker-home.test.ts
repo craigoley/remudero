@@ -120,6 +120,7 @@ test("W1-T11693: login startup removes host-profile aliases and functions, but p
   const aliasName = "rmd_host_profile_alias";
   try {
     writeFileSync(join(generatedHome, WORKER_HOME_LOGIN_PROFILE), "stale profile content\n");
+    // platform-independent: login profile cleanup uses the same script on both platforms.
     materializeWorkerHome({ workerHome: generatedHome, realHome });
     assert.equal(readFileSync(join(generatedHome, WORKER_HOME_LOGIN_PROFILE), "utf8"), WORKER_HOME_LOGIN_PROFILE_SCRIPT);
     assert.match(WORKER_HOME_LOGIN_PROFILE_SCRIPT, /^# GNU Bash startup files:.*Bash-Startup-Files\.html\)$/m);
@@ -177,6 +178,7 @@ test("W1-T17174 criterion 1: a fresh worker login shell resolves rmd and reports
   const checkout = gitRepo();
   try {
     const workerHome = join(root, "worker-home");
+    // platform-independent: login-shell command lookup does not read the Claude store layout.
     materializeWorkerHome({ workerHome, realHome: join(root, "real-home") });
     checkout.addRemote("origin", checkout.dir); // rmd fetches origin/main at start
     mkdirSync(join(checkout.dir, "src", "lib"), { recursive: true });
@@ -205,6 +207,7 @@ test("materializeWorkerHome: every rc file is created and EMPTY under the inject
   const workerHome = tmp();
   const realHome = tmp();
   try {
+    // platform-independent: rc files are empty on both platforms.
     materializeWorkerHome({ workerHome, realHome });
     for (const rc of WORKER_HOME_RC_FILES) {
       const p = join(workerHome, rc);
@@ -223,6 +226,7 @@ test("materializeWorkerHome: truncates a PLANTED alias in the injected workerHom
   try {
     // Simulate a stranger's populated ~/.bashrc landing in the slot Remudero owns.
     writeFileSync(join(workerHome, ".bashrc"), "alias ls='ls -la'\n");
+    // platform-independent: a planted rc alias is truncated on both platforms.
     materializeWorkerHome({ workerHome, realHome });
     assert.equal(readFileSync(join(workerHome, ".bashrc"), "utf8"), "", "the planted alias must be wiped, not appended to");
   } finally {
@@ -264,6 +268,7 @@ test("materializeWorkerHome: a grant absent on the real HOME (e.g. gh never conf
   const workerHome = tmp();
   const realHome = tmp(); // empty — no .claude, no gh, no gitconfig
   try {
+    // platform-independent: absent grants are skipped on both platforms.
     assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }));
     assert.equal(existsSync(join(workerHome, ".claude")), false);
     assert.equal(existsSync(join(workerHome, ".config", "gh")), false);
@@ -543,6 +548,7 @@ test("W1-T16667 criterion 3: with no platform injected, spawnWorker and material
   const homes = [tmp(), tmp()];
   try {
     mkdirSync(join(realHome, WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH), { recursive: true });
+    // platform-host: compare the unpinned default with the real host platform.
     const unpinned = materializeWorkerHome({ workerHome: homes[0]!, realHome });
     const pinned = materializeWorkerHome({ workerHome: homes[1]!, realHome, platform: process.platform });
     assert.deepEqual(claudeSlotShape(homes[0]!, realHome), claudeSlotShape(homes[1]!, realHome));
@@ -762,6 +768,7 @@ test("W1-T981: .claude.json is absent by construction after materialization — 
     // fresh one on first use, which is the notice this task pins as deliberate, not a race.
     writeFileSync(join(realHome, CLAUDE_CONFIG_REL), '{"hasAvailableSubscription":true}');
 
+    // platform-independent: .claude.json is never seeded on either platform.
     materializeWorkerHome({ workerHome, realHome });
 
     assert.equal(
@@ -829,6 +836,7 @@ test("W1-T981: materializeWorkerHome runs and OBSERVES the backup sweep against 
     mkdirSync(backupsDir, { recursive: true });
     writeFileSync(join(backupsDir, `${CLAUDE_CONFIG_BACKUP_PREFIX}1700000000000`), "{}");
 
+    // platform-independent: the backup sweep observes the resolved store on both platforms.
     const plan = materializeWorkerHome({ workerHome, realHome });
 
     assert.ok(plan.claudeConfigBackupSweep, "the sweep outcome must be observable on the returned plan");
@@ -848,7 +856,9 @@ test("W1-T981: materialization still succeeds with neither the credential-only g
   const workerHome = tmp();
   const realHome = tmp(); // nothing at all — falsifier (v): no second way to refuse a spawn
   try {
+    // platform-independent: missing stores never prevent materialization on either platform.
     assert.doesNotThrow(() => materializeWorkerHome({ workerHome, realHome }));
+    // platform-independent: a missing store produces an empty backup sweep on both platforms.
     const plan = materializeWorkerHome({ workerHome, realHome });
     assert.deepEqual(plan.claudeConfigBackupSweep, { removed: [], kept: [] });
   } finally {
@@ -928,11 +938,12 @@ test("worker home: the browser cache is granted into a redirected home", () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-t1063-grant-"));
   const realHome = join(root, "real");
   const workerHome = join(root, "worker-home-RUN1");
-  const rel = playwrightCacheRelPath();
+  const rel = playwrightCacheRelPath(process.platform);
   const realCache = join(realHome, rel);
   mkdirSync(realCache, { recursive: true });
   writeFileSync(join(realCache, "INSTALLATION_COMPLETE"), "x");
 
+  // platform-host: the cache grant was fixed from process.platform at module load.
   materializeWorkerHome({ workerHome, realHome });
 
   const through = join(workerHome, rel, "INSTALLATION_COMPLETE");
@@ -959,9 +970,10 @@ test("worker home: an absent cache skips the grant and still materializes", () =
   const realHome = join(root, "real");
   const workerHome = join(root, "worker-home-RUN2");
   mkdirSync(realHome, { recursive: true });
-  const rel = playwrightCacheRelPath();
+  const rel = playwrightCacheRelPath(process.platform);
   assert.equal(existsSync(join(realHome, rel)), false, "fixture precondition: the real home has NO cache");
 
+  // platform-host: the absent cache path follows the module-load host grant.
   const plan = materializeWorkerHome({ workerHome, realHome });
 
   assert.equal(existsSync(workerHome), true, "the home still materializes");
@@ -978,9 +990,10 @@ test("worker home: the cache grant adds no writable path", () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-t1063-nowrite-"));
   const realHome = join(root, "real");
   const workerHome = join(root, "worker-home-RUN3");
-  const rel = playwrightCacheRelPath();
+  const rel = playwrightCacheRelPath(process.platform);
   mkdirSync(join(realHome, rel), { recursive: true });
 
+  // platform-host: the cache symlink follows the module-load host grant.
   materializeWorkerHome({ workerHome, realHome });
 
   const linkPath = join(workerHome, rel);
@@ -1021,6 +1034,7 @@ test("materializeWorkerHome: refuses a worker home inside a git CLONE (.git dire
     const workerHome = join(repo, "worker-home-RUN1");
 
     assert.throws(
+      // platform-independent: git clone placement is refused before layout selection.
       () => materializeWorkerHome({ workerHome, realHome }),
       (err: unknown) => {
         assert.ok(err instanceof WorkerHomePlacementError, "must throw the named placement error");
@@ -1046,6 +1060,7 @@ test("materializeWorkerHome: refuses a worker home inside a linked WORKTREE (.gi
     const workerHome = join(worktree, "worker-home-RUN1");
 
     assert.throws(
+      // platform-independent: linked worktree placement is refused before layout selection.
       () => materializeWorkerHome({ workerHome, realHome }),
       (err: unknown) => {
         assert.ok(err instanceof WorkerHomePlacementError, "a .git FILE must be detected the same as a .git directory");
@@ -1098,6 +1113,7 @@ test("materializeWorkerHome: the guard fires through config.ts's settable worker
 
     const workerHome = perRunWorkerHomeDir(workerHomeDir(config), "RUN1");
 
+    // platform-independent: configured checkout placement is refused before layout selection.
     assert.throws(() => materializeWorkerHome({ workerHome, realHome }), WorkerHomePlacementError);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1118,6 +1134,7 @@ test("materializeWorkerHome: the guard also fires on the DEFAULT root derivation
 
     const workerHome = perRunWorkerHomeDir(workerHomeDir(config), "RUN1");
 
+    // platform-independent: default checkout placement is refused before layout selection.
     assert.throws(() => materializeWorkerHome({ workerHome, realHome }), WorkerHomePlacementError);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1288,4 +1305,59 @@ test("W1-T16764 criterion 2: a darwin-pinned materialization links .claude whole
 test("W1-T16764 criterion 3: src/lib/worker-home.ts is unchanged; the platform option already existed", () => {
   const plan = workerHomePlan({ workerHome: "/w", realHome: "/h", platform: "linux", exists: () => false });
   assert.equal(plan.symlinks.find((s) => s.from === "/w/.claude/projects")?.to, "/h/.claude/projects");
+});
+
+function unreasonedMaterializations(lines: string[]): number[] {
+  const needle = ["materializeWorkerHome", "("].join("");
+  return lines.flatMap((line, index) => {
+    if (!line.includes(needle) || line.includes("platform:")) return [];
+    const preceding = lines.slice(Math.max(0, index - 3), index);
+    return preceding.some((comment) => /^\s*\/\/ platform-(?:independent|host): \S/.test(comment)) ? [] : [index + 1];
+  });
+}
+
+// @source-text-subject: the platform-reason policy applies to this test file's call sites.
+test("W1-T17069 criterion 1: every unpinned materializeWorkerHome call in worker-home.test.ts states its platform reason", () => {
+  const lines = readFileSync(join(REPO_ROOT, "test/worker-home.test.ts"), "utf8").split("\n");
+  assert.deepEqual(unreasonedMaterializations(lines), [], "each unpinned call needs a nearby platform reason");
+});
+
+test("W1-T17069: the platform reason guard flags every unpinned call when its markers are removed", () => {
+  const lines = readFileSync(join(REPO_ROOT, "test/worker-home.test.ts"), "utf8").split("\n");
+  const needle = ["materializeWorkerHome", "("].join("");
+  const unpinned = lines.flatMap((line, index) => line.includes(needle) && !line.includes("platform:") ? [index + 1] : []);
+  // The sixteen audited calls, the later login-shell call, and the two-platform proof below.
+  assert.equal(unpinned.length, 18, "positive control: the scan sees every current unpinned call");
+  const unmarked = lines.map((line) => /^\s*\/\/ platform-(?:independent|host):/.test(line) ? "" : line);
+  assert.deepEqual(unreasonedMaterializations(unmarked), unpinned);
+});
+
+test("W1-T17069 criterion 2: the platform-independent materialization assertions hold under darwin and under linux", () => {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    for (const platform of ["darwin", "linux"]) {
+      Object.defineProperty(process, "platform", { ...original, value: platform });
+      const realHome = tmp();
+      const workerHome = tmp();
+      try {
+        writeFileSync(join(workerHome, ".bashrc"), "alias ls='ls -la'\n");
+        // platform-independent: rc isolation, absent grants and the empty sweep hold under both stubbed defaults.
+        const plan = materializeWorkerHome({ workerHome, realHome });
+        for (const rc of WORKER_HOME_RC_FILES) {
+          assert.equal(readFileSync(join(workerHome, rc), "utf8"), "", `${platform}: ${rc} is empty, including the planted alias`);
+        }
+        for (const rel of [".claude", ".config/gh", ".gitconfig"]) {
+          assert.equal(existsSync(join(workerHome, rel)), false, `${platform}: absent ${rel} is skipped`);
+        }
+        const absent = plan.outcomes!.find((outcome) => outcome.relFrom === ".gitconfig");
+        assert.equal(absent?.state, "absent", `${platform}: the missing grant is reported`);
+        assert.deepEqual(plan.claudeConfigBackupSweep, { removed: [], kept: [] }, `${platform}: no backups to sweep`);
+      } finally {
+        rmSync(workerHome, { recursive: true, force: true });
+        rmSync(realHome, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
 });

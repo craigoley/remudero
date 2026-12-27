@@ -104,6 +104,19 @@ export const READ_MODEL_SWITCH_RECHECK_MS = 5_000;
 export const READ_MODEL_MAX_BACKOFF_MS = 60_000;
 /** BACKSTOP: how long a stopping serve waits for the worker to release its leases. */
 export const READ_MODEL_STOP_WAIT_MS = 2_000;
+
+/** Classifies the earliest incomplete phase from observations of a read-model request and refetch. */
+export function classifyReadModelWait(facts: {
+  workerReady: boolean;
+  bodyArrived: boolean;
+  firstEtag: string | null | undefined;
+  refetchEtag: string | null | undefined;
+}): "worker-startup" | "body-delivery" | "etag-publication" | "ok" {
+  if (!facts.workerReady) return "worker-startup";
+  if (!facts.bodyArrived) return "body-delivery";
+  if (!facts.refetchEtag || facts.refetchEtag === facts.firstEtag) return "etag-publication";
+  return "ok";
+}
 /**
  * W1-T13205: "on" runs serve's read-model worker as a child process instead of a thread, so its view builds, projector
  * and their garbage collection stop sharing serve's heap and memory lock. Default off: the thread path is unchanged.
@@ -2886,10 +2899,10 @@ export function readModelLaneViews(
     readModelStatusView,
     { name: NOW_VIEW_NAME, perInstance: true, readPaced: true, savedIsOld: nowBoardIsOld, create: () => createNowView({ instances, ledgerSource, clock, log, catalogs }) },
     { name: INSTANCES_VIEW_NAME, qualificationGeneration: INSTANCES_QUALIFICATION_GENERATION, create: () => createInstancesView({ instances, ...data.registry, ledgerSource }) },
-    { name: TASK_VIEW_NAME, demand: true, create: () => createTaskView({ instances, ledgerSource, clock, demand, log }) },
+    { name: TASK_VIEW_NAME, demand: true, create: () => createTaskView({ instances, ledgerSource, clock, demand, log, catalogs }) },
     { name: INBOX_THREAD_VIEW_NAME, demand: true, create: () => createInboxThreadView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), clock, demand, log }) },
     { name: INBOX_THREADS_VIEW_NAME, create: () => createInboxThreadsView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), log }) },
-    { name: WORKSTREAMS_VIEW_NAME, create: () => createWorkstreamsView({ instances, ledgerSource, clock, log }) },
+    { name: WORKSTREAMS_VIEW_NAME, create: () => createWorkstreamsView({ instances, ledgerSource, clock, log, catalogs }) },
     { name: ACTIONS_VIEW_NAME, create: () => createActionsView({ instances, ledgerSource }) },
     { name: CHANGES_VIEW_NAME, create: () => createChangesView({ instances }) },
     { name: HOST_VIEW_NAME, create: () => createHostView({ ...(data.host ? { config: data.host } : {}), ledgerSource, clock }) },

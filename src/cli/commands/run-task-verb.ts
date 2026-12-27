@@ -8201,6 +8201,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         read: () => readChangeViewOnce ?? changeView(prUrl),
         inputBudgetChars: riskJudgeDiffInputBudget(riskJudgeMount),
       },
+      wholeChange: () => (readChangeViewOnce ??= changeView(prUrl)), // W1-T19380
       // W1-T19178: an objection names a fault of this head, or is shown the code it lacks; the prompt it ruled on is kept.
       headFiles: pullRequestHeadFiles(prUrl, review.headSha),
       // W1-T19191: a judge that won its exam, beside this one.

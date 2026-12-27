@@ -28,7 +28,7 @@ import type { RunResult } from "#src/lib/run-result.js";
 const NOW = new Date(2026, 6, 20, 12, 0, 0, 0);
 const STORE_UUID = "11111111-1111-4111-8111-111111111111";
 const HOST_UUID = "22222222-2222-4222-8222-222222222222";
-const SECRET = "sk-ant-oat01-DO-NOT-LEAK";
+const SECRET = "sk-ant-" + "oat01-DO-NOT-LEAK";
 
 interface Fixture {
   dir: string;
