@@ -124,7 +124,7 @@ export function createGithubHookServer(opts: GithubHookServerOptions): { server:
     const current = deps;
     if (!current) {
       req.resume();
-      log("github.wake.unavailable", { reason: "hook_config_pending" });
+      counters.config_pending++;
       return sendJson(res, 503, { error: "hook_config_pending" });
     }
     const answer = await answerGithubDeliveryRequest(req, current);

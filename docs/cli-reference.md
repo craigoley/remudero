@@ -55,7 +55,6 @@ usage:
   rmd ledger-compact [--older-than <days> | --older-than-hours <hours>] [--max-sources <n>] [--dry-run]   # Compact one bounded window of old ledger rotations without losing a distinct row.
   rmd read-model rebuild [--instance <id>] [--ledger-dir <dir>] [--window-days <n>] | status [--json] | switch <projector|<view>> <mode>   # Rebuild, inspect or switch the serve read model projected from the ledger.
   rmd ci-risk-readout [--since <iso>] [--json]   # Score the advisory first-CI risk rows against what CI then did.
-  rmd hand-runs   # Print which verb sequence the operator keeps hand-running, on demand.
   rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores   # Ask one decision model one question set about one input, and print the row it wrote.
   rmd cash-reconcile --day <YYYY-MM-DD> --export <csv>   # Reconcile one UTC day of metered cash cost against an Azure actual-cost export.
   rmd judge-replay [--lane batch] --model <id> --corpus <machine-judge-probes|risk-judge-dispositions|all> | rmd judge-replay --lane direct --candidate <name> --corpus <machine-judge-probes|risk-judge-dispositions|all>   # Replay the judge corpora through one named model, in one Message Batch or one request per case.
@@ -558,16 +557,6 @@ rmd ci-risk-readout [--since <iso>] [--json]
 ```
 
 W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. It writes nothing of its own (no ledger row, no state file; the dispatcher's one cli.invoked row per invocation is every verb's), and no gate or route reads it. Exit 0 printed, 1 no instance config, 2 bad usage.
-
-### `rmd hand-runs`
-
-Print which verb sequence the operator keeps hand-running, on demand.
-
-```
-rmd hand-runs
-```
-
-W1-T2697: the ledger records every rmd verb but never who ran it — a worker subprocess, the daemon's own in-process loop, and an operator's bare `./bin/rmd` are now distinguished by the `actor` field every appendLedger call stamps at write time (a pre-stamp row reads `unknown`, never guessed). This prints the hand-run census: over the archive+live ledger UNION (never the live file alone — W1-T1013), operator rows are grouped into sessions by their writing process and a thirty-minute gap, each session reduced to its ordered step sequence, and any sequence of length >= 2 recurring across at least the policy floor of DISTINCT CALENDAR DAYS (never session count) is printed with its days and session count. The same census, when the daemon's own cadence supplies a run id, additionally proposes each unproposed recurrence as ONE `plan/feedback/` entry (deduped by sequence signature against the ledger union, `hand_run.census_proposed`) — this command never does that itself. READ-ONLY: writes no ledger line, no feedback entry, no state file.
 
 ### `rmd decisions`
 
