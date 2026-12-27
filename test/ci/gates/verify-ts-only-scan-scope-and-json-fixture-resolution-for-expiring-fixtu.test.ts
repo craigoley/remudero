@@ -9,8 +9,8 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @source-text-subject — synthetic suite text is input to the fixture census.
 // @census-reads: none — the census reads only this suite's disposable fixtures.
-const censusModule = "#scripts/expiring-fixture-census.mjs";
-const { main, listJsonFixtureFiles, censusExpiringFixtures } = await import(censusModule);
+// @ts-expect-error The JavaScript census is outside the TypeScript project.
+const { main, listJsonFixtureFiles, censusExpiringFixtures } = await import("#scripts/expiring-fixture-census.mjs");
 
 test("W1-T18504 criterion 1: script scan excludes non‑.ts files", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-ts-scan-"));
