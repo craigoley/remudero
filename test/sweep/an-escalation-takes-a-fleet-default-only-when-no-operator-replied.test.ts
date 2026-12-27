@@ -211,6 +211,18 @@ test("W1-T14725 criterion 3: a reply or unreadable thread blocks every default, 
       assert.equal((await runEscalationReconcile(paired, reconcile)).closed, 0);
     }
   }
+
+  const github = buildBatchedGithub(OWNER, REPO, { fetchAll: () => [{ ...prRow, state: "CLOSED" }] });
+  const paired = await candidates(f, { github }, plan);
+  const closed: string[] = [];
+  const summary = await runEscalationReconcile(paired.slice(0, 1), {
+    ...reconcile, closeIssue: (url, comment) => {
+      assert.match(comment, /closed without merging/);
+      closed.push(url);
+    },
+  });
+  assert.equal(summary.closed, 1);
+  assert.deepEqual(closed, [f.open[0]!.url]);
 });
 
 test("W1-T14725 criterion 3: a human vote or an answer already in the ledger takes precedence over the default", async (t) => {

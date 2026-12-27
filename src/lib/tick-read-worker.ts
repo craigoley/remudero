@@ -3616,7 +3616,9 @@ export async function buildEscalationReconcileCandidatesAsync(
   // listing with the thread transport, including for issues whose listing omitted creation time.
   const read: GhApiFetcher | undefined = injected.read ??
     (injected.issues === undefined ? (args, budget) => ghJsonAsync(args, undefined, budget) : undefined);
-  return read === undefined ? candidates : attachEscalationConditions(owner, repo, candidates, injected.openPrRows, read, injected.nowMs);
+  if (read === undefined) return candidates;
+  const guarded = candidates.map((candidate) => ({ ...candidate, thread: {} }));
+  return attachEscalationConditions(owner, repo, guarded, injected.openPrRows, read, injected.nowMs);
 }
 
 export function buildEscalationReconcileCandidates(
@@ -3879,12 +3881,12 @@ export async function attachEscalationConditions(
     const condition: EscalationConditionEvidence | undefined = pr && c.condition ? {
       ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
     } : c.condition;
-    const candidate = { ...c, condition, thread: {} };
+    const candidate = condition === c.condition ? c : { ...c, condition };
     const terminal = c.derived?.merged || c.derived?.closed;
     const retiring = !terminal && c.retirement !== undefined;
     const cleared = !terminal && condition?.checksGreen === true && condition.currentHead !== condition.escalatedHead;
     const fleetDefaultDue = dueFleetDefault(c, nowMs) !== undefined;
-    const eligible = terminal || retiring || cleared || fleetDefaultDue;
+    const eligible = (terminal && c.thread !== undefined) || retiring || cleared || fleetDefaultDue;
     if (!eligible || c.requiresOperator || isPrimaryShadowEpisodeTask(c.taskId) || c.derived?.indeterminate || c.issueNumber === undefined || reads >= MAX_ESCALATION_CLOSES_PER_CYCLE) {
       out.push(candidate);
       continue;
