@@ -138,6 +138,13 @@ test("W1-T16400: reviewer.regression_close_blocked is logged once per distinct b
   await h.evaluate(later);
   assert.deepEqual(h.steps(BLOCKED).map((row) => [row.reason, row.current_reviewer_code_sha]),
     [["no-counted-outcomes", current], [null, current], ["no-counted-outcomes", later]]);
+
+  // A blocked incident that closes in the same evaluation that unblocks it still logs the change, once.
+  for (let i = 0; i < 200; i++) h.queue.push(posted(later, 700 + i));
+  await h.evaluate(later);
+  await h.evaluate(later);
+  assert.equal(h.load().incident, null);
+  assert.deepEqual(h.steps(BLOCKED).slice(3).map((row) => [row.reason, row.current_reviewer_code_sha]), [[null, later]]);
 });
 
 test("W1-T16400: a zero-outcome current reviewer leaves the incident open and a healthy one still closes it", async (t) => {
@@ -158,5 +165,6 @@ test("W1-T16400: a zero-outcome current reviewer leaves the incident open and a 
   assert.equal(state.closed.at(-1)?.id, id);
   assert.equal(state.closed.at(-1)?.closeBlockedReason, undefined, "a closed incident is blocked on nothing");
   assert.deepEqual(h.steps("reviewer.regression_closed").map((row) => row.closed_reason), ["returned-to-baseline"]);
-  assert.equal(h.steps(BLOCKED).length, 1);
+  assert.deepEqual(h.steps(BLOCKED).map((row) => [row.reason, row.current_reviewer_code_sha]),
+    [["no-counted-outcomes", zero], [null, healthy]]);
 });

@@ -3561,14 +3561,22 @@ export async function evaluateReviewerHealthNow(
       reason: incident.revertRefused.reason, conflict_paths: incident.revertRefused.paths });
   };
 
+  /** W1-T16400: record a change of `incident`'s close blocker, a clear included, and log it once. */
+  const recordCloseBlocker = (incident: ReviewerIncident, blocked: ReviewerCloseBlockedReason | null, current: string | null): void => {
+    if (blocked === (incident.closeBlockedReason ?? null)) return;
+    if (blocked === null) delete incident.closeBlockedReason;
+    else incident.closeBlockedReason = blocked;
+    log("reviewer.regression_close_blocked", { incident_id: incident.id, reason: blocked, current_reviewer_code_sha: current });
+  };
+
   // W1-T14427: whether this evaluation closed an incident live, and the issues its close closed.
   let closedLive = false;
   const issuesClosedHere = new Set<string>();
   const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true,
     test?: ReviewerCloseTest): Promise<void> => {
     const incident = state.incident!;
-    // A closed incident is blocked on nothing, and a reopening must log its own blocker.
-    delete incident.closeBlockedReason;
+    // A closed incident is blocked on nothing. The check after the close passes no longer sees it, so clear it here.
+    recordCloseBlocker(incident, null, input.originMainSha);
     const closedReason: ReviewerIncidentCloseReason | undefined = cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
     // The closed record keeps its signature either way, so a recurrence is matched as before.
     state.closed = [...state.closed, { ...incident, closedAt: clock.iso(),
@@ -3837,12 +3845,7 @@ export async function evaluateReviewerHealthNow(
     // W1-T16400: judged after every close pass, so only an incident left open is named blocked. The seed has effects
     // off: it records nothing, so the first live evaluation still logs.
     if (!live || state.incident === null || current === null) return;
-    const blocked = closeBlockedReason(state, state.incident, current);
-    if (blocked === (state.incident.closeBlockedReason ?? null)) return;
-    if (blocked === null) delete state.incident.closeBlockedReason;
-    else state.incident.closeBlockedReason = blocked;
-    // A cleared blocker is a change of value too, so it logs with a null reason.
-    log("reviewer.regression_close_blocked", { incident_id: state.incident.id, reason: blocked, current_reviewer_code_sha: current });
+    recordCloseBlocker(state.incident, closeBlockedReason(state, state.incident, current), current);
   };
 
   const seedRun = state.cursor === null;
