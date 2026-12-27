@@ -1158,6 +1158,7 @@ import {
   type SkillLifecycleAction,
   fileRatificationBatch,
   fileRatificationDraft,
+  RatificationDraftRefusedError,
   stampDraftedPriority,
   hostInboxDraftIndexMode,
   joinedRatificationPrBody,
@@ -1438,7 +1439,8 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { RISK_STOP_DROP_STEP } from "./lib/ledger-carry.js";
+import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
+import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
 import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
@@ -3196,6 +3198,7 @@ export function handedOffHeadRiskJudge(
           inputBudgetChars: (tier1Chars) =>
             riskJudgeDiffInputBudget(resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))))(tier1Chars),
         },
+        wholeChange: readViewOnce, // W1-T19380
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
@@ -28599,7 +28602,17 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
   tickRead?: Pick<TickReadFacts, "closedPrs">): PrTerminalReconcileSummary {
   const lookup = tickRead?.closedPrs ? closedPrLookup(tickRead.closedPrs) : (url: string) => closedPrFromRef(github.prByRef(url));
-  return runPrTerminalReconcile(lookup, { ledgerPath, runId });
+  return runPrTerminalReconcile(lookup, { ledgerPath, runId, appendLine: (path, row) => {
+    appendLedger(path, row);
+    const end = row.state === "merged" ? row.merged_at : row.closed_at;
+    if (row.step !== PR_TERMINAL_STEP || typeof row.pr_number !== "number" || typeof end !== "string") return;
+    const lines = readLiveLedgerRows(path).filter(line => line.pr_url === row.pr_url || // ledger-read-intent: live
+      (line.pr_url === undefined && line.pr_number === row.pr_number));
+    const { cleared } = blockerEpisodes(lines);
+    for (const episode of terminalBlockerHistory(cleared.values(), row.pr_number, Date.parse(end))) {
+      appendLedger(path, { ...blockerClearedRow(episode), run_id: row.run_id, task_id: row.task_id });
+    }
+  } });
 }
 
 export function applyTickCreditUpdates(facts: Pick<TickReadFacts, "creditUpdates">, ledgerPath: string,
@@ -39662,6 +39675,8 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
   }
   const ledgerPath = ledgerPathFor(deps.config ?? loadConfig());
   const startedAt = (deps.clock ?? systemClock).iso();
+  const eachRunId = `APPROVE-EACH-${startedAt}`;
+  const refused = new Set<string>();
   const shared = { ...deps, proofAnswers: new Map() satisfies ProofAnswers };
   return approveEach(ids, {
     approve: async (group) => {
@@ -39670,15 +39685,22 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
         const code = group.length === 1 ? await approveCommand([...group], shared) : await approveBatchCommand([...group], { ...shared, progress });
         return { code, pushed: progress.pushed };
       } catch (error) {
-        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
+        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts. A group's
+        // error row is no one draft's answer, so each draft it names gets its own, as an approve of that draft alone writes.
+        if (group.length > 1 && error instanceof RatificationDraftRefusedError) {
+          for (const [id, reason] of error.refusals) {
+            refused.add(id);
+            appendLedger(ledgerPath, { run_id: eachRunId, task_id: id, step: "approve.error", lane: "approve", error: reason });
+          }
+        }
         console.error(`rmd approve --each: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
         return { code: 1, pushed: progress.pushed };
       }
     },
-    settled: (group) => new Set(readLedgerLines(ledgerPath).flatMap((row) =>
+    settled: (group) => new Set([...group.filter((id) => refused.has(id)), ...readLedgerLines(ledgerPath).flatMap((row) =>
       (row.step === "ratify.approved" || row.step === "ratify.approve_refused") && typeof row.ts === "string" && row.ts >= startedAt &&
-        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])),
-    note: (step, extra) => appendLedger(ledgerPath, { run_id: `APPROVE-EACH-${startedAt}`, task_id: "BATCH", step, lane: "approve", ...extra }),
+        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])]),
+    note: (step, extra) => appendLedger(ledgerPath, { run_id: eachRunId, task_id: "BATCH", step, lane: "approve", ...extra }),
   });
 }
 

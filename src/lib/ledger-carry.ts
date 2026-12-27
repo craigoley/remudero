@@ -52,6 +52,39 @@ const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 /** W1-T5318: one row per closed PR, merged or not, written by the sweep from GitHub's own closed state. */
 export const PR_TERMINAL_STEP = "pr.terminal";
 
+const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
+
+/** The terminal fact's measured episodes that have yet to be persisted as summaries. */
+export function terminalBlockerHistory<Episode extends { pr: number; endMs?: number; endedBy?: string; endInferred?: boolean }>(
+  cleared: Iterable<Episode>, pr: number, endMs: number,
+): Array<Episode & { endMs: number }> {
+  const pending: Array<Episode & { endMs: number }> = [];
+  for (const episode of cleared) {
+    if (episode.pr === pr && episode.endedBy === "terminal" && !episode.endInferred && episode.endMs === endMs) {
+      pending.push({ ...episode, endMs });
+    }
+  }
+  return pending;
+}
+
+/**
+ * Give each blocker class's newest measured sample a place at the end of its step's quota.
+ * The rest of the quota still goes to the newest rows. Rotation restores the retained rows to file order.
+ */
+function prioritizeBlockerHistory<T extends CarriedRow>(rows: T[]): T[] {
+  const latest = new Map<string, T>();
+  for (const row of rows) {
+    const json = row.json;
+    if (row.step === CLEARED_BLOCKER_STEP && typeof json?.blocker === "string" && json.end_inferred !== true &&
+        typeof json.dwell_ms === "number" && Number.isFinite(json.dwell_ms) && json.dwell_ms >= 0) latest.set(json.blocker, row);
+  }
+  const preferred = new Set(latest.values());
+  const history = rows.filter(row => row.step === CLEARED_BLOCKER_STEP);
+  const prioritized = [...history.filter(row => !preferred.has(row)), ...history.filter(row => preferred.has(row))];
+  let next = 0;
+  return rows.map(row => row.step === CLEARED_BLOCKER_STEP ? prioritized[next++]! : row);
+}
+
 /**
  * This prune drops a PR's sweep rows only on a RECORDED terminal fact (ledger.ts's boundSweepRows bounds the
  * rest by age, W1-T5517): `verdict.merged` (sweep credit backfill), a run's `verdict` row reading `merged`, or
@@ -273,7 +306,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
   }
   const ciWaits = liveCiWaitHandoffs(rows, merged);
   const aboutMerged = mergedPrTest(rows, merged);
-  return rows.filter((row, index) => {
+  const carried = rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
@@ -287,6 +320,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (key === undefined || !(merged.has(key) || index < (closedAt.get(key) ?? -1))) return true;
     return row.step === "sweep.disposed" && keptAfterMerge(row.json);
   });
+  return prioritizeBlockerHistory(carried);
 }
 
 /** One marker per (PR, head) whose plan-only review is in `rows` but not `carried`, unless a carried marker has it. */

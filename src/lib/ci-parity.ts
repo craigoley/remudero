@@ -3630,7 +3630,29 @@ export function callerReachableSuites(
     entries.push({ symbol, callers, suites: sorted });
     for (const s of sorted) allSuites.add(s);
   }
+  for (const s of suitesThroughHelpers(allSuites, new Set([...changedSymbols, ...[...callersOf.values()].flat()]), repoRoot, spawn, linesOf)) allSuites.add(s);
   return { entries, suites: [...allSuites].sort() };
+}
+
+const NAMED_SRC_IMPORT = /^import\s+(?!type\b)[^;]*?\{([^}]*)\}\s*from\s*["'][^"']*\bsrc\/[^"']*["']/gm;
+
+/**
+ * W1-T19385 — the suites that reach one of `names` only through a shared test helper: the helper imports the name from src/
+ * and drives it, and its suites never say it. #24631 merged green on a short run while such a suite failed at its own head.
+ * A name the helper merely mentions selects nothing. Neither does a helper that hands a whole module on (`export * from`):
+ * a suite of such a helper says the name itself.
+ */
+function suitesThroughHelpers(hits: ReadonlySet<string>, names: ReadonlySet<string>, repoRoot: string, spawn: PreflightSpawn,
+  linesOf: (path: string) => readonly string[] | undefined): string[] {
+  const driving = [...hits].filter((path) => {
+    if (!/^test\/helpers\/.*\.ts$/.test(path) || path.endsWith(".test.ts")) return false;
+    const text = linesOf(path)?.join("\n") ?? "";
+    return !/^export \* from/m.test(text) && [...text.matchAll(NAMED_SRC_IMPORT)].some(([, list]) =>
+      list!.split(",").some((entry) => names.has(entry.trim().split(/\s+as\s+/)[0]!)));
+  });
+  if (driving.length === 0) return [];
+  const res = gitAt(repoRoot, spawn, ["grep", "-l", "-F", ...driving.flatMap((path) => ["-e", `/${basename(path, ".ts")}.js`]), "--", "test/"]);
+  return (res.stdout ?? "").split("\n").map((s) => s.trim()).filter((path) => path.endsWith(".test.ts"));
 }
 
 /** The `package.json` "scripts" key set, so a renamed script is told apart from a failing one (design vi). */

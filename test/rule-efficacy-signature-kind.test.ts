@@ -3,15 +3,17 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { writeLedger } from "./helpers/ledger-fixture.js";
-import {
+import * as doctrineLifecycle from "#src/lib/doctrine-lifecycle.js";
+import * as ruleEfficacy from "#src/lib/rule-efficacy.js";
+import { parseProposalRegistry } from "../src/lib/inbox.js";
+
+const {
   escalateRepeatingRules,
-  promoteRecurringRules,
   ruleEfficacyProposalId,
   ruleEfficacyReport,
   RULE_SIGNATURES,
-  type MeasurableRuleSignature,
-} from "#src/lib/rule-efficacy.js";
-import { parseProposalRegistry } from "../src/lib/inbox.js";
+} = ruleEfficacy;
+type MeasurableRuleSignature = ruleEfficacy.MeasurableRuleSignature;
 
 const fixtureRule = (signatureKind: "ACTIVITY" | "VIOLATION"): MeasurableRuleSignature => ({
   ruleId: "test#signature-kind",
@@ -185,19 +187,27 @@ test("W1-T4271: declared violation zeroes are PREVENTING and unavailable corpora
   }
 });
 
-test("W1-T4271: activity cannot escalate or promote even in a stale REPEATING report", () => {
+test("W1-T4271: activity cannot escalate even in a stale REPEATING report", () => {
   withStepRows(["fixture.fire", "fixture.fire"], (dir, registryPath) => {
-    const previous = ruleEfficacyReport(dir, [fixtureRule("ACTIVITY")]);
-    const current = ruleEfficacyReport(dir, [fixtureRule("ACTIVITY")]);
-    previous.rules[0].status = "REPEATING";
-    current.rules[0].status = "REPEATING";
-    current.rules[0].recurrences.push({ ts: "2026-08-10T00:00:00.000Z", step: "fixture.fire" });
-    assert.equal(escalateRepeatingRules(current, registryPath), null);
-    assert.equal(promoteRecurringRules(previous, current, registryPath), null);
+    const activityReport = ruleEfficacyReport(dir, [fixtureRule("ACTIVITY")]);
+    activityReport.rules[0].status = "REPEATING";
+    assert.equal(escalateRepeatingRules(activityReport, registryPath), null);
     assert.equal(existsSync(registryPath), false);
-    previous.rules[0].signatureKind = "VIOLATION";
-    current.rules[0].signatureKind = "VIOLATION";
-    assert.equal(promoteRecurringRules(previous, current, registryPath)?.length, 1);
-    assert.equal(promoteRecurringRules(previous, current, registryPath), null);
+
+    const violationReport = ruleEfficacyReport(dir, [fixtureRule("VIOLATION")]);
+    assert.equal(escalateRepeatingRules(violationReport, registryPath)?.length, 1);
+    assert.equal(escalateRepeatingRules(violationReport, registryPath), null);
   });
+});
+
+test("rule promoter deletion criterion 1: the rule-efficacy module offers no second promoter", () => {
+  assert.equal(typeof ruleEfficacy.escalateRepeatingRules, "function");
+  assert.equal(Object.hasOwn(ruleEfficacy, "promoteRecurringRules"), false);
+});
+
+test("rule promoter deletion criterion 2: the doctrine module offers no rising comparison and no instrument draft", () => {
+  assert.equal(typeof doctrineLifecycle.verifyDoctrineReword, "function");
+  assert.equal(Object.hasOwn(doctrineLifecycle, "risingRecurrenceRuleIds"), false);
+  assert.equal(Object.hasOwn(doctrineLifecycle, "draftInstrumentTaskProposal"), false);
+  assert.equal(Object.hasOwn(doctrineLifecycle, "instrumentTaskProposalId"), false);
 });

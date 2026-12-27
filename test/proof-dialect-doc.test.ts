@@ -62,7 +62,7 @@ function extractRefusedExamples(pageText: string): string[] {
 // ── (1) every example on the page runs through the real parser ──────────────────────────────
 
 test("generate-proof-dialect: every PASS example on the generated page parses under the real parseWhitelistedProof", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-pass-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-pass-"));
   try {
     const out = join(dir, "proof-dialect.md");
     const gen = runGenerate(out);
@@ -81,7 +81,7 @@ test("generate-proof-dialect: every PASS example on the generated page parses un
 });
 
 test("generate-proof-dialect: every REFUSED example on the generated page is genuinely refused by the real parser", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-refused-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-refused-"));
   try {
     const out = join(dir, "proof-dialect.md");
     const gen = runGenerate(out);
@@ -105,7 +105,7 @@ test("generate-proof-dialect: every REFUSED example on the generated page is gen
 });
 
 test("generate-proof-dialect: a broken PASS example is caught BY NAME, not silently skipped", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-broken-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-broken-"));
   try {
     const out = join(dir, "proof-dialect.md");
     const gen = runGenerate(out);
@@ -132,7 +132,7 @@ test("generate-proof-dialect: a broken PASS example is caught BY NAME, not silen
 // ── (2) --check: byte-compare + named drift ──────────────────────────────────────────────────
 
 test("generate-proof-dialect: two independent regenerations are byte-identical (content-only, no timestamp)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-roundtrip-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-roundtrip-"));
   try {
     const outA = join(dir, "a.md");
     const outB = join(dir, "b.md");
@@ -154,7 +154,7 @@ test("generate-proof-dialect --check: the REAL committed docs/proof-dialect.md i
 });
 
 test("generate-proof-dialect --check: a MISSING file -> non-zero exit, tells the operator how to generate it", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-missing-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-missing-"));
   try {
     const result = runCheck(join(dir, "proof-dialect.md"));
     const output = result.stdout + result.stderr;
@@ -167,7 +167,7 @@ test("generate-proof-dialect --check: a MISSING file -> non-zero exit, tells the
 });
 
 test("generate-proof-dialect --check: a hand-edited bullet regex -> non-zero exit, NAMES `ACCEPTANCE_BULLET_RE`'s section", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-drift-bullet-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-drift-bullet-"));
   try {
     const out = join(dir, "proof-dialect.md");
     const gen = runGenerate(out);
@@ -187,7 +187,7 @@ test("generate-proof-dialect --check: a hand-edited bullet regex -> non-zero exi
 });
 
 test("generate-proof-dialect --check: a hand-edited header regex -> non-zero exit, NAMES `ACCEPTANCE_HEADER_RE`'s section", () => {
-  const dir = mkdtempSync(join(tmpdir(), "proof-dialect-drift-header-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-proof-dialect-drift-header-"));
   try {
     const out = join(dir, "proof-dialect.md");
     const gen = runGenerate(out);

@@ -13,7 +13,7 @@
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
  *      costs no repeated catalog read; an UNKNOWN answer is never kept. W1-T18481: a "nothing to move" answer that
- *      names what it rests on is kept until one of those things changes, since either repository moves some ref about
+ *      names what it rests on, open pull requests included, is kept until one of those changes, since either repository moves some ref about
  *      once a minute and each dry run reads both whole catalogs;
  *   5. a converging step (REMOVE, ROLLBACK, RESTORE) runs even while the pick gates below are closed, so a
  *      stranded transient is repaired as soon as it can be. A new pick (COPY) also needs the daemon's ops dispatch
@@ -32,7 +32,9 @@ import { createHash } from "node:crypto";
 import { execFileRouted } from "./spawn-helper.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { gitReservationRunnerAsync } from "./task-id-reservation.js";
-import type { AnswerRestsOn } from "./plan-task-migration.js";
+import type { AnswerRestsOn, OwningPull } from "./plan-task-migration.js";
+import { openPrsRestArgs } from "./open-prs-rest.js";
+import { taskIdsNamedByPull } from "./untasked-review.js";
 
 export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
 export const PLAN_MOVE_STAND_DOWN = "plan.move.stand_down";
@@ -106,14 +108,49 @@ export interface PlanTaskMovePorts {
 }
 
 /** W1-T18481: a kept "nothing to move" answer: both commits it was last found to hold at, and what it rests on. */
-export interface SettledAnswer { publicCommit: string; opsCommit: string; restsOn: AnswerRestsOn }
+export interface SettledAnswer { publicCommit: string; opsCommit: string; restsOn: AnswerRestsOn;
+  /** W1-T19379: the newest public pull request at that pin; a later one may be for a public record. */
+  newestPull?: number }
 
 /** What the mover said its answer rests on, or undefined when it said nothing usable: then any moved ref ends it. */
 function restsOnOf(out: Json): AnswerRestsOn | undefined {
   const value = out.restsOn as Json | undefined;
   if (value === null || typeof value !== "object") return undefined;
-  const lists = [value.publicPaths, value.opsPaths, value.owners, value.reservations];
-  return lists.every(list => Array.isArray(list) && list.every(item => typeof item === "string")) ? value as unknown as AnswerRestsOn : undefined;
+  const lists = [value.publicPaths, value.opsPaths, value.owners, value.reservations, value.openIds];
+  const strings = (list: unknown) => Array.isArray(list) && list.every(item => typeof item === "string");
+  const pull = (item: unknown) => item !== null && typeof item === "object" && Number.isSafeInteger((item as Json).number) &&
+    typeof (item as Json).head === "string" && strings((item as Json).names);
+  return lists.every(strings) && Array.isArray(value.pulls) && value.pulls.every(pull) ? value as unknown as AnswerRestsOn : undefined;
+}
+
+/** The newest pull request the pin's public listing names. */
+function newestPullOf(pin: MovePin): number {
+  let newest = 0;
+  for (const ref of pin.publicRefs ?? []) newest = Math.max(newest, Number(/^refs\/pull\/(\d+)\/head$/.exec(ref)?.[1] ?? 0));
+  return newest;
+}
+
+/** GitHub's page size for one listing. A full page may leave a pull request out, so it settles nothing. */
+const OPEN_PULLS_PAGE = 100;
+/**
+ * W1-T19379: is every pull request the answer rests on still open at the same head, naming the same tasks, and is none
+ * after `newest` for an open public record? Anything the listing does not show whole is a change.
+ */
+export function pullsUnchanged(listing: unknown, restsOn: Pick<AnswerRestsOn, "pulls" | "openIds">, newest: number): boolean {
+  if (!Array.isArray(listing) || listing.length >= OPEN_PULLS_PAGE) return false;
+  const open = new Map<number, OwningPull>();
+  for (const row of listing as Array<{ number?: unknown; body?: unknown; head?: { ref?: unknown; sha?: unknown } } | null>) {
+    const at = row?.head;
+    if (!row || !Number.isSafeInteger(row.number) || !at || typeof at.ref !== "string" || typeof at.sha !== "string") return false;
+    open.set(row.number as number, { number: row.number as number, head: at.sha, names: taskIdsNamedByPull(at.ref, text(row.body) ?? "") });
+  }
+  for (const was of restsOn.pulls) {
+    const now = open.get(was.number);
+    if (now === undefined || now.head !== was.head || now.names.join() !== was.names.join()) return false;
+    open.delete(was.number);
+  }
+  const records = new Set(restsOn.openIds);
+  return ![...open.values()].some(pull => pull.number > newest && pull.names.some(id => records.has(id)));
 }
 
 /** What a janitor keeps between ticks in one daemon process. */
@@ -277,7 +314,7 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
       let holds = false;
       try { holds = await ports.stillHolds(kept.settled, pin); }
       catch (error) { void error; /* An unread change is a change: the dry run below reads everything again. */ }
-      if (holds) memory.answer = { ...kept, key: pin.key, settled: { ...kept.settled, publicCommit: pin.publicCommit, opsCommit: pin.opsCommit } };
+      if (holds) memory.answer = { ...kept, key: pin.key, settled: { ...kept.settled, publicCommit: pin.publicCommit, opsCommit: pin.opsCommit, newestPull: newestPullOf(pin) } };
     }
     let dry = memory.answer?.key === pin.key ? memory.answer.run : undefined;
     if (dry === undefined) {
@@ -285,7 +322,7 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
       dry = await ports.move(pin, false);
       const restsOn = dry.out.step === "none" || dry.out.step === "complete" ? restsOnOf(dry.out) : undefined;
       memory.answer = KEPT.has(String(dry.out.step)) ? { key: pin.key, run: dry,
-        ...(restsOn ? { settled: { publicCommit: pin.publicCommit, opsCommit: pin.opsCommit, restsOn } } : {}) } : undefined;
+        ...(restsOn ? { settled: { publicCommit: pin.publicCommit, opsCommit: pin.opsCommit, newestPull: newestPullOf(pin), restsOn } } : {}) } : undefined;
     }
     const step = text(dry.out.step) ?? "unknown";
     if (step === "wait") return standDown("mover_pull_request_open");
@@ -362,6 +399,8 @@ export interface PlanTaskMoveHost {
   git?: (root: string) => GitRunner;
   exec?: RoutedExec;
   gh?: (args: string[]) => Promise<unknown>;
+  /** W1-T19379: the public repository's open pull requests, in one REST read that no cache answers unchecked. */
+  openPulls?: (args: string[]) => Promise<unknown>;
 }
 
 const url = (repository: string) => `https://github.com/${repository}.git`;
@@ -399,6 +438,7 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
   const git = host.git ?? ((root: string) => gitReservationRunnerAsync(root));
   const exec: RoutedExec = host.exec ?? execFileRouted;
   const gh = host.gh ?? ((args: string[]) => ghJsonAsync(args));
+  const openPulls = host.openPulls ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
   const head = async (root: string, repository: string): Promise<{ commit: string; listing: string }> => {
     const run = git(root);
     const listed = await run(["ls-remote", url(repository)]);
@@ -443,14 +483,18 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
       return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key,
         publicRefs: new Set(pub.listing.split("\n").map(line => line.slice(line.indexOf("\t") + 1))) };
     },
-    stillHolds: async ({ publicCommit, opsCommit, restsOn }, pin) => {
+    stillHolds: async ({ publicCommit, opsCommit, restsOn, newestPull = 0 }, pin) => {
       const refs = pin.publicRefs;
       if (!refs || restsOn.owners.some(ref => !refs.has(ref)) || restsOn.reservations.some(ref => refs.has(ref))) return false;
       const plan = await git(host.publicRoot)(["diff", "--quiet", "--no-ext-diff", publicCommit, pin.publicCommit, "--", ...restsOn.publicPaths]);
       if (plan.status !== 0) return false;
       const patch = await git(pin.ops.checkoutDir)(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
         opsCommit, pin.opsCommit, "--", ...restsOn.opsPaths]);
-      return patch.status === 0 && !opsPatchCanFree(patch.stdout);
+      if (patch.status !== 0 || opsPatchCanFree(patch.stdout)) return false;
+      // One read answers for every pull request, and none is made while no pull request can matter.
+      if (restsOn.pulls.length === 0 && newestPullOf(pin) <= newestPull) return true;
+      const [owner, name] = host.publicRepository.split("/");
+      return pullsUnchanged(await openPulls(openPrsRestArgs(owner!, name!)), restsOn, newestPull);
     },
     move: async (pin, apply) => await runVerb(pin, apply ? ["--apply"] : []),
     // W1-T16038: the observation parses both catalogs, so it runs in its own process like a step, never on the daemon

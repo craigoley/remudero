@@ -7,6 +7,7 @@ import { defaultGitRunnerAsync, readBlobsAtRefAsync, type Plan, type Task } from
 import { createPlanRevisionStore } from "./plan-revision-store.js";
 import { dispatchOrder } from "./drain.js";
 import { taskIdFromRunBranch, creditsByAnchoredTrailer } from "./status.js";
+import { taskIdsNamedByPull } from "./untasked-review.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, DEFAULT_GH_REFUSAL_BACKOFF_FLOOR_MS, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { RmdError } from "./errors.js";
 import { hasPlanGateProofPrefix } from "./task-linter.js";
@@ -340,7 +341,7 @@ function credited(pr: Json): string[] {
 }
 const runRefOwner = (ref: string) => ref.startsWith("refs/heads/") ? taskIdFromRunBranch(ref.slice(11)) : undefined;
 const ownedByOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
-  open.some(pr => taskIdFromRunBranch(String(pr.headRefName)) === id || String(pr.body).split(/\r?\n/).includes(`Remudero-Task: ${id}`) || page(pr.files).nodes.some(file => paths.includes(String(file.path))));
+  open.some(pr => taskIdsNamedByPull(String(pr.headRefName), String(pr.body)).includes(id) || page(pr.files).nodes.some(file => paths.includes(String(file.path))));
 
 /** Whether `id` is owned: a dispatch claim or run branch names it, or an open pull request names it by its run branch or
  *  `Remudero-Task:` trailer, or edits one of `paths` (the record's own shard). An open pull request that only edits the
@@ -557,15 +558,18 @@ async function filingRanks(root: string, commit: string, dirs: readonly string[]
  * W1-T18481: what a "nothing may move" answer rests on. Until one of these changes the same read gives the same answer:
  * the public plan files; the ops plan files, where only a record that leaves or a moved one matters; `owners`, the refs
  * that own a public record (one that goes may free it); and `reservations`, refs whose arrival frees a cited record.
+ * W1-T19379: `pulls`, each open pull request that owns a public record, with the head and the task ids it was read at;
+ * and `openIds`, the open public records, so a pull request opened later for one of them is known as such.
  */
-export interface AnswerRestsOn { publicPaths: string[]; opsPaths: string[]; owners: string[]; reservations: string[] }
+export interface AnswerRestsOn { publicPaths: string[]; opsPaths: string[]; owners: string[]; reservations: string[]; pulls: OwningPull[]; openIds: string[] }
+export interface OwningPull { number: number; head: string; names: string[] }
 
 /** The preview's whole answer, before it is printed; `permission` is never granted. W1-T14345: `batch` is every task
  *  one move step may carry, oldest filing first; `candidate` is its first. */
 export interface MigrationSelection {
   outcome: "candidate" | "none"; permission: "not_granted"; publicCommit: string; opsCommit: string;
   controls: Json; candidate: Json | undefined; batch: Json[]; refused: Array<{ id: string; reason: string }>;
-  /** Set only on `none`, and only when no refusal rests on an open pull request or on a file outside the plan. */
+  /** Set only on `none`, and only when no refusal rests on a file outside the plan. */
   restsOn?: AnswerRestsOn;
 }
 
@@ -832,11 +836,15 @@ export async function selectPlanTaskMigration(
   }
   const candidate = batch[0];
   const restsOn = (): AnswerRestsOn | undefined => {
-    // An open pull request that closes, and a cited line that leaves a code file, move nothing this answer names.
-    if (refused.some(r => r.reason.endsWith("citation_unresolved")) ||
-      pub.plan.tasks.some(t => ownedByOpenPull(t.id, [pub.originals.get(t.id)!.path], initial.open))) return undefined;
+    // A cited line that leaves a code file moves nothing this answer names.
+    if (refused.some(r => r.reason.endsWith("citation_unresolved"))) return undefined;
+    const recordPaths = new Set([...pub.originals.values()].map(original => original.path));
+    const pulls = initial.open.map(pr => ({ pr, names: taskIdsNamedByPull(String(pr.headRefName), String(pr.body)) }))
+      .filter(({ pr, names }) => names.some(id => pub.plan.byId.has(id)) || page(pr.files).nodes.some(file => recordPaths.has(String(file.path))))
+      .map(({ pr, names }) => ({ number: Number(pr.number), head: String(pr.headRefOid), names }));
     const files = ({ monolith, shardDir, layoutOverride }: CatalogPaths) => [monolith, shardDir, layoutOverride];
-    return { publicPaths: files(pub.paths), opsPaths: files(ops.paths), reservations,
+    return { publicPaths: files(pub.paths), opsPaths: files(ops.paths), reservations, pulls,
+      openIds: pub.plan.tasks.filter(task => OPEN_STATUSES.has(task.status) && task.retirement === undefined).map(task => task.id),
       owners: [...publicRefs.keys()].filter(ref => {
         const id = ref.startsWith("refs/rmd-dispatch/") ? ref.slice("refs/rmd-dispatch/".length) : runRefOwner(ref);
         return id !== undefined && pub.plan.byId.has(id);

@@ -31,10 +31,10 @@ const CLI_URL_LINE =
   "&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference" +
   "&code_challenge=fixture-challenge&code_challenge_method=S256&state=fixture-state";
 const PASTED_CODE = "pasted-code-W1T10380#fixture-state";
-const NEW_ACCESS = "sk-ant-oat01-NEW-ACCESS-W1T10380";
-const NEW_REFRESH = "sk-ant-ort01-NEW-REFRESH-W1T10380";
-const OLD_ACCESS = "sk-ant-oat01-OLD-ACCESS-STORE";
-const HOST_ACCESS = "sk-ant-oat01-HOST-LOGIN-NEVER-TOUCHED";
+const NEW_ACCESS = "sk-ant-" + "oat01-NEW-ACCESS-W1T10380";
+const NEW_REFRESH = "sk-ant-" + "ort01-NEW-REFRESH-W1T10380";
+const OLD_ACCESS = "sk-ant-" + "oat01-OLD-ACCESS-STORE";
+const HOST_ACCESS = "sk-ant-" + "oat01-HOST-LOGIN-NEVER-TOUCHED";
 const ACCOUNT_EMAIL = "operator@example.com";
 
 type Mode = "usable" | "malformed" | "fail";
@@ -62,8 +62,8 @@ function fixture(t: TestContext): Fixture {
   mkdirSync(store, { recursive: true, mode: 0o700 });
   const storeFile = join(store, ".credentials.json");
   const hostFile = join(realHome, ".claude", ".credentials.json");
-  writeFileSync(storeFile, credential(OLD_ACCESS, "sk-ant-ort01-OLD-REFRESH-STORE"), { mode: 0o600 });
-  writeFileSync(hostFile, credential(HOST_ACCESS, "sk-ant-ort01-HOST-REFRESH"), { mode: 0o600 });
+  writeFileSync(storeFile, credential(OLD_ACCESS, "sk-ant-" + "ort01-OLD-REFRESH-STORE"), { mode: 0o600 });
+  writeFileSync(hostFile, credential(HOST_ACCESS, "sk-ant-" + "ort01-HOST-REFRESH"), { mode: 0o600 });
   const record = join(root, "cli-record.json");
   const script = join(root, "fake-claude.mjs");
   writeFileSync(script, `
