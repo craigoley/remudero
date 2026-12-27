@@ -65,6 +65,23 @@ test("a managed repository whose table leads with another model is named once un
   assert.equal(new Set(f.alerts.map((a) => a.key)).size, 3);
 });
 
+test("a corrupt delivery history is reported and replaced after retrying the routing alert", async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.options.stateDir);
+  const historyPath = join(f.options.stateDir, "routing-table-copies.json");
+  writeFileSync(historyPath, "{");
+  await watchRoutingTableCopies(f.options);
+  const refused = f.rows.filter((row) => row.step === "model.successor.refused");
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].source, "routing-table-copies-history");
+  assert.match(String(refused[0].reason), /^SyntaxError:/);
+  assert.equal(f.alerts.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(historyPath, "utf8")), { "org/product": f.alerts[0].key });
+  await watchRoutingTableCopies(f.options);
+  assert.equal(f.alerts.length, 1, "the repaired history suppresses a duplicate alert");
+  assert.equal(f.rows.filter((row) => row.step === "model.successor.refused").length, 1);
+});
+
 test("a repository with no table or the same leads raises nothing", async (t) => {
   const f = fixture(t);
   await watchRoutingTableCopies({ ...f.options, readGithub: async () => { throw new Error("gh: Not Found (HTTP 404)"); } });
