@@ -2730,6 +2730,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   planPath: string,
   worktreePath: string,
   opsLookupContract?: TaskRecordContract,
+  recordExists?: (path: string) => boolean,
 ): DispatchTaskRecord<T> {
   // An ops blob label marks an ops record even when the lookup did not.
   const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
@@ -2752,7 +2753,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
     }
     const candidate = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath) ??
       workerVisibleRecordPath(workerPlanPath, workerRecordPath);
-    if (taskRecordInBase(worktreePath, candidate) === "present") recordPath = candidate;
+    if (taskRecordInBase(worktreePath, candidate, recordExists) === "present") recordPath = candidate;
   }
 
   const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;

@@ -98,18 +98,24 @@ export interface MergedHeadMove { reason: string; again: boolean }
 
 /** The heads main has already outrun once in this process (W1-T18112). The second time, the branch is updated. */
 const outrunOnce = new Set<string>();
+/** W1-T19461: how to put a head back in line, for each head a pass that does not wait has asked about. */
+const askAgain = new Map<string, () => void>();
 const headKey = (clone: string, target: MergedHeadTarget): string => `${clone}\u0000${target.prNumber}\u0000${target.headSha}`;
 
 /**
  * Why a pass made from `target.headSha` and `mainSha` no longer counts; undefined when it does. W1-T18112: it outlives a
  * main that only moved forward over files which would not refresh this pull request, the merge step's own rule for one
- * main did not touch. Any other move of main, or one that cannot be read, asks the check again once.
+ * main did not touch. Any other move of main, or one that cannot be read, asks the check again once. W1-T19461: for a caller
+ * that does not wait, that is done here. From 12-24 to 12-27 such a head had no place in line until a later pass, 2.6 min p50.
  */
 export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, mainSha: string | undefined): Promise<MergedHeadMove | undefined> {
   return movedSince(clone, target, mainSha, (reason) => {
     const key = headKey(clone, target);
     const again = !outrunOnce.delete(key);
     if (again) outrunOnce.add(key);
+    const ask = askAgain.get(key);
+    askAgain.delete(key);
+    if (again) ask?.();
     return { reason, again };
   });
 }
@@ -370,6 +376,7 @@ export async function checkMergedHeadEarly(clone: string, target: MergedHeadTarg
  */
 export async function judgeMergedHead(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
   const key = headKey(clone, target);
+  if (!wait) askAgain.set(key, () => { void judgeMergedHead(clone, target, lockPath, false, ports); });
   let check = checks.get(key);
   if (check === undefined) {
     const started = putInLine(clone, target, lockPath, wait, ports);
@@ -386,7 +393,10 @@ export async function judgeMergedHead(clone: string, target: MergedHeadTarget, l
     return counts || judged.ended ? { ...judged, early: true } : judgeMergedHead(clone, target, lockPath, wait, ports);
   }
   checks.delete(key);
-  if (judged.verdict !== "pass") return judged;
+  if (judged.verdict !== "pass") {
+    askAgain.delete(key);
+    return judged;
+  }
   const moved = await mergedHeadMoved(clone, target, judged.mainSha);
   return moved === undefined ? judged : outranJudgement(judged, moved);
 }
