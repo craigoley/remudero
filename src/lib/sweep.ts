@@ -327,6 +327,7 @@ import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
 import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
+import { targetProfileFor, type SuiteRoot } from "./target-profiles.js";
 import type {
   ArmDecision,
   AutomergeHold,
@@ -3667,6 +3668,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
   };
+  /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
+  const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
   const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
     Promise<RollupCheckEntry[] | undefined> => {
     try {
@@ -4004,7 +4007,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // operation so a contributor push becomes a harmless ordinary-fix fallback, never a write to an obsolete head.
     let live: { headRefName?: unknown; headRefOid?: unknown; body?: unknown };
     try {
-      live = ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
+      live = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
         headRefName?: unknown;
         headRefOid?: unknown;
         body?: unknown;
@@ -5494,7 +5497,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return { outcome: "refused", reason: "the filing is terminal" };
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login)) {
@@ -5559,7 +5562,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
           updateMetadata: async (metadata: { title: string; body: string }) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the metadata write");
             ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
@@ -5599,7 +5602,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const lint = lintPlanForReview;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
@@ -5630,7 +5633,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return (await git(["rev-parse", "HEAD"])).trim();
           },
           push: async (sha) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
             await gitPushRunBranchForBuild(root, {
               expectedHeadSha: sha,
@@ -5735,9 +5738,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const headReadStarted = performance.now();
         let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
         try {
-          headRef = await (deps.ghJsonImpl
-            ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
-            : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as typeof headRef;
+          headRef = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
         } catch (error) {
           if (reviewHoldApplies() && deferForLiveReview()) return false;
           throw error;
@@ -5758,8 +5759,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
-            readPr: async () => deps.ghJsonImpl ? ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`])
-              : readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
+            readPr: () => readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
             readRollup: (sha) => restRollupFor(owner, repo, sha, readJsonImpl),
             readRequiredContexts: () => (deps.readRequiredContextsImpl ?? ghRequiredStatusCheckContexts)(owner, repo),
             requiredQualityChecks: requiredChecks,
@@ -6841,6 +6841,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readReviewReuseReach: reviewReuseReachReader({
       plan,
       repoRoot,
+      target: { owner, repo },
       readFacts: (reviewedMergeBaseSha, currentMergeBaseSha, headSha) =>
         paceGhEntryAsync(pacer, isGhRateLimitError, () => runStepsAsync(reviewReuseReachFactsSteps(
           owner, repo, reviewedMergeBaseSha, currentMergeBaseSha, headSha, (args) => readJsonImpl(args)))),
@@ -6905,8 +6906,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
         const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
-        // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
-        const file = (deps.ghJsonImpl ? ghJsonForBuild(args) : await readJsonImpl(args)) as { content?: unknown; encoding?: unknown } | undefined;
+        const file = await readOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
         const source = Buffer.from(file.content, "base64").toString("utf8");
@@ -7707,7 +7707,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (!isMachineLanePlanHead(pr.headRefName) && !filedTaskPlanRepairCandidate(pr)) return facts;
       }
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
-      const row = ghJsonForBuild(["api", pulls]) as {
+      const row = await readOffLoop(["api", pulls]) as {
         user?: { login?: string }; title?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
       };
       facts.authorLogin = row?.user?.login;
@@ -7722,18 +7722,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         facts.filedTaskRepairReady = filedPlanTaskReady(plan.tasks.find(task => task.id === pr.taskId));
       }
       if (!gardenRecordRefusalCandidate(pr) || row?.head?.sha !== pr.headSha || row.head.ref !== pr.headRefName) return facts;
-      const files = ghJsonForBuild(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
+      const files = await readOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
       if (!Array.isArray(files) || files.length !== 1 || files[0]?.status !== "added" ||
           !/^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(files[0].filename)) return facts;
       const path = files[0].filename;
-      const source = ghJsonForBuild(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
+      const source = await readOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
         { content?: string; encoding?: string };
       if (source?.encoding !== "base64" || typeof source.content !== "string") return facts;
       facts.gardenRecordRefusal = gardenRecordRefusalFromSource(pr, Buffer.from(source.content, "base64").toString("utf8"));
       return facts;
     },
-    readPrFileStatuses: (pr) => prFileStatusesFromPullFiles(
-      ghJsonForBuild(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
+    readPrFileStatuses: async (pr) => prFileStatusesFromPullFiles(
+      await readOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
     repairPlanPr: async (pr, decision) => {
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
       if (decision.action === "retitle") {
@@ -15922,9 +15922,12 @@ export function reviewModeAfterReach(
 }
 
 /** W1-T9047 — proof paths that are test suites, plus the PR's own suites (a `unit test:` title
- *  names no file). */
-export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[]): string[] {
-  const suite = (path: string): boolean => /^test\/.*\.test\.[cm]?[jt]sx?$/.test(path);
+ *  names no file). W1-T18323: a suite is a test file under one of the repository's registered suite roots, never under
+ *  `test/` by name, so a product's `tests/` or `__tests__/` file is read too. A node root takes `.test.` only (core's
+ *  own shape, unchanged); a vitest root also takes `.spec.`. */
+export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: readonly string[], roots: readonly SuiteRoot[]): string[] {
+  const suite = (path: string): boolean => roots.some((root) =>
+    path.startsWith(root.root) && (root.runner === "node" ? /\.test\.[cm]?[jt]sx?$/ : /\.(?:test|spec)\.[cm]?[jt]sx?$/).test(path));
   return [...new Set([...proofTargets, ...prFiles].filter(suite))].sort();
 }
 
@@ -15933,11 +15936,17 @@ export function reviewProofTestFiles(proofTargets: readonly string[], prFiles: r
 export function reviewReuseReachReader(input: {
   plan: Plan;
   repoRoot: string;
+  /** W1-T18323: the repository under review. Required: a proof parses and a test file is recognised by THIS repository's
+   *  registered suite roots, and a missing one reads as core's, so a product's `tests/` proof would be skipped. */
+  target: SuiteRegistryTarget;
   readFacts: (reviewedMergeBaseSha: string, currentMergeBaseSha: string, headSha: string) => ReviewReuseReachFacts | Promise<ReviewReuseReachFacts>;
   readTestImportClosure: ImportClosureRead | undefined;
 }): NonNullable<SweepDeps["readReviewReuseReach"]> {
   return async (pr, reviewedMergeBaseSha, currentMergeBaseSha) => {
     const facts = await input.readFacts(reviewedMergeBaseSha, currentMergeBaseSha, pr.headSha);
+    // An unregistered repository names no suite root: each of its proofs parses to nothing below, so the reach is incomplete.
+    const suiteRoots = targetProfileFor(input.target.owner, input.target.repo)?.suiteRoots;
+    const coreSuite = suiteRoots?.length === 1 && suiteRoots[0]!.root === "test/" && suiteRoots[0]!.runner === "node";
     const { task } = fixRungTaskFor(input.plan, pr, pr.body);
     // W1-T15392: every proof is read through the review's own parser, so a code-span-wrapped proof, a whole-file
     // `unit test:` path, a name-filtered title and a `grep:` target resolve exactly as the review executes them.
@@ -15959,7 +15968,7 @@ export function reviewReuseReachReader(input: {
       for (const tree of [currentMergeBaseSha, undefined]) {
         let resolved: ReturnType<typeof resolveProofTestPath>;
         try {
-          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? {} : { tree });
+          resolved = resolveProofTestPath(proof, input.repoRoot, tree === undefined ? { target: input.target } : { tree, target: input.target });
         } catch {
           // An unreadable tree resolves nothing there; the other tree, or the PR's own files, may still.
           continue;
@@ -15974,8 +15983,13 @@ export function reviewReuseReachReader(input: {
       }
       // A citation that neither tree nor the PR's own files resolve leaves the reach incomplete, never complete.
       if (cited !== undefined && !resolvedSomewhere && !facts.prFiles.includes(cited)) proofTestsComplete = false;
-      const parsed = parseWhitelistedProof(resolvedProof);
-      if (parsed === null) continue;
+      const parsed = parseWhitelistedProof(resolvedProof, input.target);
+      if (parsed === null) {
+        // W1-T18323: for a product, a proof that parses to nothing names no path this reader can reach, so it never proves
+        // "unreached". Core keeps its own reading (a `./`-prefixed suite parses to nothing and still counts as a target).
+        if (!coreSuite && proof.trim() !== "") proofTestsComplete = false;
+        continue;
+      }
       if (parsed.kind === "grep") {
         // A house `grep:` proof names one target. A fenced argv may name several files (or directories): every
         // operand that is not an option counts. The pattern operand rides along; a path main never changes costs nothing.
@@ -15987,12 +16001,17 @@ export function reviewReuseReachReader(input: {
         proofTargetSet.add(repoPath(parsed.label));
         continue;
       }
+      // The title search reads THIS checkout's `test/`, which is core's corpus: a product's title cannot be located in it.
+      if (parsed.runner === "vitest") {
+        proofTestsComplete = false;
+        continue;
+      }
       const resolution = await resolveNameFilteredCandidatesAsync(input.repoRoot, parsed.label);
       if (resolution.status === "resolved") proofTitleFiles.push(...resolution.files);
       else proofTestsComplete = false;
     }
     const proofTargets = [...proofTargetSet].sort();
-    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles);
+    const proofTestFiles = reviewProofTestFiles([...proofTargets, ...proofTitleFiles], facts.prFiles, suiteRoots ?? []);
     const closure = proofTestFiles.length === 0
       ? new Map<string, ReadonlySet<string>>()
       : await input.readTestImportClosure?.(pr, proofTestFiles, currentMergeBaseSha);

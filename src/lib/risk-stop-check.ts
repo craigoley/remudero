@@ -231,6 +231,10 @@ export interface RiskStopCheckPorts {
 export interface RiskStopCheckLane {
   flight?: Promise<void>;
   tried: Map<string, number>;
+  /** Tries in a row in which no model could be started for a reason that waiting does not end. */
+  unstartable?: number;
+  /** The issue that says so is filed; a start that works again clears it. */
+  alerted?: boolean;
 }
 export const newRiskStopCheckLane = (): RiskStopCheckLane => ({ tried: new Map() });
 
