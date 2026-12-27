@@ -5,7 +5,7 @@ import {
   blockerEpisodes as ledgerBlockerEpisodes,
   type BlockerEpisode as LedgerBlockerEpisode, type BlockerEpisodes,
 } from "./ledger.js";
-import { quantile } from "./model-canary-metrics.js";
+import { quantileOf } from "./daemon-memory-policy.js";
 
 export const PR_BLOCKERS = [
   "awaiting-ci", "own-red", "base-red", "awaiting-review", "review-failed", "awaiting-arm",
@@ -260,7 +260,7 @@ export function blockerDwellFromLedger(lines: readonly Record<string, unknown>[]
 export function blockerDeadlineMs(dwell: BlockerDwell, blocker: PrBlocker): number | undefined {
   const own = dwell.get(blocker) ?? [];
   const sample = own.length >= BLOCKER_DEADLINE_MIN_EPISODES ? own : [...dwell.values()].flat();
-  return quantile(sample, BLOCKER_DEADLINE_QUANTILE) ?? undefined;
+  return quantileOf(sample, BLOCKER_DEADLINE_QUANTILE);
 }
 
 /** A per-pass memo of {@link blockerDeadlineMs}: one sort per class, however many PRs ask. */
