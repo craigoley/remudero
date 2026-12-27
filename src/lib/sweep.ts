@@ -4178,8 +4178,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[], editBase?: ParkedPrShard) => {
     for (const relPath of relPaths) {
-      const read = opsShardsRead.get(join(checkoutDir, relPath));
-      const moved = read && await opsMainMovedSince(checkoutDir, editBase ?? read, planRepairGitAsync(checkoutDir));
+      const read = editBase?.relPath === relPath ? editBase : opsShardsRead.get(join(checkoutDir, relPath));
+      const moved = read && await opsMainMovedSince(checkoutDir, read, planRepairGitAsync(checkoutDir));
       if (moved) return moved;
     }
     return undefined;
@@ -6950,7 +6950,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             reason: `the task file cannot be read at ${at} in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
         }
       },
-      staleEditBeforeReserve: (target, shard) => staleOpsEdit(target.checkoutDir, [shard.relPath], shard),
+      staleEditBeforeReserve: async (target, shard) => target === publicTaskRepository ? undefined
+        : staleOpsEdit(target.checkoutDir, [shard.relPath], shard),
       // Task ids are one global sequence: the id is minted in the public repository, held by the target's landing branch.
       // W1-T13830: the reservation is awaited (W1-T13183), so its git runs off the daemon loop.
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
