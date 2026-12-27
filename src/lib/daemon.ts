@@ -6548,7 +6548,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         laneCpuSaveError = failed;
       }
     }
-    publishLaneCpuBound(reading.bound);
+    publishLaneCpuBound(reading.bound, reading.noLaneCpu);
     publishLaneCpuClasses(reading.learner);
     return reading;
   };
