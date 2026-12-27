@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
@@ -186,24 +186,21 @@ test("held-out ops tasks criterion 3: an attempt runs in a sealed copy and its p
     assert.ok(settings.permissions.deny.includes("WebSearch"));
     assert.ok(settings.permissions.deny.includes("WebFetch"));
   });
-  let removalParent: string | undefined;
   f.input.grade = ({ headDir, criteria }) => {
     const grade = gradeHeadWithReviewerExecutor(criteria, headDir);
-    // The sealed dispatcher's asynchronous rm will be refused by the kernel.
-    removalParent = dirname(headDir);
-    chmodSync(removalParent, 0o500);
+    // A file at the checkout's parent makes asynchronous removal fail for any uid.
+    // The fixture teardown removes both the relocated copy and the blocking file.
+    const removalParent = dirname(headDir);
+    renameSync(removalParent, `${removalParent}-relocated`);
+    writeFileSync(removalParent, "", { flag: "wx" });
     return grade;
   };
-  try {
-    await f.run();
-  } finally {
-    if (removalParent !== undefined) chmodSync(removalParent, 0o700);
-  }
+  await f.run();
   assert.equal(f.spawns.length, 1);
   const attempts = f.rows(SKILL_EVAL_STEPS.attempt);
   assert.equal(attempts.length, 1);
   assert.equal(attempts[0]?.verdict, "unmeasurable");
-  assert.match(String(attempts[0]?.reasons), /cleanup-failed:.*EACCES/);
+  assert.match(String(attempts[0]?.reasons), /cleanup-failed:.*ENOTDIR/);
   assert.equal(f.rows(SKILL_EVAL_STEPS.cancelled)[0]?.capacity_release_allowed, false);
   assert.equal(f.proposal().skillEval, undefined);
   assert.equal(f.origin.git("rev-parse", "main"), f.main);
