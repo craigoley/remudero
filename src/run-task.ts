@@ -14867,7 +14867,10 @@ export function censusMembershipCommand(
   }
 
   const report = censusSuiteMembershipFor(changed, root, deps.spawn ?? defaultPreflightSpawn, deps.readFile);
-  const joinedReaders = (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
+  // The report above includes repository-wide candidates even on a clean diff. Readers only join changed paths.
+  const joinedReaders = changed.length === 0
+    ? []
+    : (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
   const censusReaders = joinedReaders.filter((r) => r.censusShaped).map((r) => r.testFile);
   const textReaders = joinedReaders.filter((r) => !r.censusShaped).map((r) => r.testFile);
   const full = rest.includes("--full");
