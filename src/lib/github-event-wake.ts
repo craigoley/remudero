@@ -513,7 +513,7 @@ export function createWakeCounters(): WakeCounters {
   return { accepted_coalesced: 0, ignored: 0, duplicate: 0, config_pending: 0, by_event: {} };
 }
 
-export function countWake(counters: WakeCounters, kind: GithubDeliveryCount, event?: string, action?: string): void {
+export function countWake(counters: Omit<WakeCounters, "config_pending">, kind: GithubDeliveryCount, event?: string, action?: string): void {
   counters[kind]++;
   const key = `${event ?? "-"}/${action ?? "-"}`;
   counters.by_event[key] = (counters.by_event[key] ?? 0) + 1;
@@ -797,7 +797,7 @@ export interface GithubEventWakeOptions {
   /** Injectable ONLY for a test — production always gets {@link writeSweepWakeMarkerAtomic}. */
   writeMarker?: ((path: string, record: SweepWakeMarker) => void) | ((path: string, record: SweepWakeMarker) => Promise<void>);
   /** When set, a delivery that arms no marker, an ignored one and a duplicate are counted here, not logged. */
-  counters?: WakeCounters;
+  counters?: Omit<WakeCounters, "config_pending">;
   /** Receives verified, allowlisted and deduplicated `check_run:completed` deliveries. */
   onCheckRunCompleted?: (info: CheckRunCompletedInfo) => void | Promise<void>;
 }
