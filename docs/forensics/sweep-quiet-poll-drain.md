@@ -50,6 +50,15 @@ Restart runs five fixtures in the missing/old generation test, two in the idle/d
 
 One per named test gives 14 × 1 s + 13 × 2 s = 40 s. Counting every actual invocation gives 57 s in teardown (21 polls at 1 s, 18 at 2 s) and 20 s within tests (4 at 1 s, 8 at 2 s), or 77 s of serial timer waits across the files. An elapsed CI pass can overlap files and pay additional time for work and timer delays.
 
+## requested anchors not matching this head
+
+The ops record asked for these line anchors. At this head they do not name the cited code, so the links above use the verified lines instead:
+
+- `src/cli/commands/sweep.ts#L1894` is not the refill wiring; `readOpenPrsForRefill` is at line 1902.
+- `src/lib/sweep.ts#L40132` is not the refill guard; `if (refillRunning)` is at line 40759.
+- `src/lib/sweep.ts#L25469` is not `drainInFlightReviews`; that function is at line 25798.
+- `src/lib/tick-read-worker.ts#L3145` is not `buildOpenPrViewsAsync`; that function is at line 3147.
+
 ## zero-gap census
 
 Searching `test/` for the env key and its exported alias `GH_SHARED_READ_GAP_ENV` found 35 test files that set it and one setup file. The 35-file count is the measured figure and is unchanged; `github/a-light-pass-names-where-its-time-went.test.ts` is not among those 35 census rows and is listed separately below. The census records explicit fixture cases, including fresh environment objects that omit the key to reach the default. Fixtures using the process environment can inherit a value. The coverage preload supplies `"0"` via `??=` when `NODE_V8_COVERAGE` is set, preserving an existing override. [Coverage preload](../../test/setup/tmp-hygiene.ts#L151)
