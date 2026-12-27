@@ -13,8 +13,6 @@ import {
   readSummaryDay,
   startChangesSummary,
   summaryCostUsd,
-  summaryDayPath,
-  summaryDirectory,
   summaryShareUsd,
   summaryStartMinute,
   summaryInput,
@@ -27,7 +25,7 @@ import {
   type SummaryWait,
   type SummaryWriter,
 } from "#src/lib/changes-summary.js";
-import { changeRow } from "#src/lib/changes-view.js";
+import { changeRow, summaryDayPath, summaryDirectory } from "#src/lib/changes-view.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";

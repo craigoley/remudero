@@ -86,6 +86,13 @@ export const ACKNOWLEDGED = new Map([
       "for a step that does not exist. Its fix is not retention or a projection: it is deleting the " +
       "read, or finding the producer that was never wired. Read through autonomy.ts's regex alternation.",
   ],
+  // Older reads that the census saw only once it followed a union handed in as a parameter.
+  [
+    "measurement_cadence.ran",
+    "W1-T16867 — 13 rows in four days (2026-12-10 to 12-13). The projection is in place: the daemon's cadence answers this read from kept rotation digests " +
+      "(measurement-cadence.ts, `measurementCadenceDigestUnion`), so an archive is unpacked once and not on every run.",
+  ],
+  ["verdict_calibration.outcome", "W1-T16867 — answered from the same kept digests as measurement_cadence.ran, one of the narrow reads whose rows were 680 lines together."],
 ]);
 
 /**
@@ -94,14 +101,20 @@ export const ACKNOWLEDGED = new Map([
  * A RUNTIME-BUILT PATTERN IS A BLIND SPOT, AND A BLIND SPOT MUST BE LOUD. Without this map a caller
  * could move its steps into a `new RegExp(someVariable)` and the census would report "not step-keyed"
  * — passing while seeing nothing, which is the exact vacuous-pass shape this repo keeps getting bitten
- * by. A NEW unresolved call site fails closed.
+ * by. A NEW unresolved call site fails closed. A key is a file, or `file#argument` for that one read alone.
  */
 export const ACKNOWLEDGED_UNRESOLVED = new Map([
   [
     "src/lib/rule-efficacy.ts",
-    "Builds its pattern at runtime from `MeasurableRuleSignature.stepPatterns` (`new RegExp(combinedSource)`), " +
+    "Builds its pattern at runtime from `MeasurableRuleSignature.stepPatterns` (`ruleEfficacyLedgerPattern`), " +
       "so no literal step name exists in the source to check. The signatures it composes are data, and " +
       "checking them belongs to whatever validates that data, not to a source scan.",
+  ],
+  // Named with its argument, so another unreadable pattern in this file still fails.
+  [
+    "src/lib/measurement-cadence.ts#p",
+    "Reads each predicate of `ADOPTION_SHAPE4_PREDICATES` by its own RegExp (`p.ledgerLinePattern`) in a loop. The predicates are data, " +
+      "and the kept digests of W1-T16867 answer every one of them.",
   ],
 ]);
 
@@ -138,8 +151,16 @@ export function assertRetentionSetsResolved(sets) {
   }
 }
 
-const UNION_CALL_RE =
-  /resolveLedgerUnion(?:Async)?\(\s*[^,]+,\s*(new RegExp\([\s\S]{0,300}?\)|[A-Za-z_][A-Za-z0-9_]*|'[^']*'|"[^"]*")/g;
+const UNION_PATTERN_ARG = /\(\s*[^,]+,\s*(new RegExp\([\s\S]{0,300}?\)|[A-Za-z_][A-Za-z0-9_]*|'[^']*'|"[^"]*")/;
+const INJECTED_UNION_RE = /\b([A-Za-z_][A-Za-z0-9_]*)\??:\s*(?:\([^()]*\)\s*=>\s*)?[A-Za-z_][A-Za-z0-9_.<>]*\s*=\s*resolveLedgerUnion(?:Async)?\b/g;
+
+/** Matches each union call in `source`: by the reader's own name, and by the name of a parameter that defaults to it. A caller
+ *  that lets its read be handed in (W1-T19259) still reads the archives by the pattern at that call. */
+function unionCallRe(source) {
+  const injected = [...source.matchAll(INJECTED_UNION_RE)].map((m) => m[1]);
+  return new RegExp(`\\b(?:${["resolveLedgerUnion(?:Async)?", ...new Set(injected)].join("|")})${UNION_PATTERN_ARG.source}`, "g");
+}
+
 const TRIAGE_SLICE_CALL_RE = /createEscalationTriageHistoryReader\(\s*\{\s*slice:\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** Every `"step":"…"` occurrence in a pattern, INCLUDING an alternation group.
@@ -253,9 +274,9 @@ export function censusFindings(files, readFile, retention) {
   const sourceText = sources.map(([, source]) => source);
   for (const [file, source] of sources) {
     if (!source.includes("resolveLedgerUnion") && !source.includes("createEscalationTriageHistoryReader")) continue;
-    UNION_CALL_RE.lastIndex = 0;
+    const unionCall = unionCallRe(source);
     let call;
-    while ((call = UNION_CALL_RE.exec(source))) {
+    while ((call = unionCall.exec(source))) {
       const arg = call[1];
       const patternText = resolvePatternText(source, arg);
       if (patternText === undefined) {
@@ -341,7 +362,7 @@ export function main(argv = [], deps = {}) {
     retention,
   );
   const unresolved = findings.filter((f) => f.unresolved);
-  const unexplainedBlindSpots = unresolved.filter((f) => !acknowledgedUnresolved.has(f.file));
+  const unexplainedBlindSpots = unresolved.filter((f) => !acknowledgedUnresolved.has(f.file) && !acknowledgedUnresolved.has(`${f.file}#${f.arg}`));
   const stepKeyed = findings.filter((f) => !f.unresolved && f.steps.length > 0);
 
   // CONTROL: the census must SEE its corpus. Counting CALL SITES, not step-keyed ones — an
