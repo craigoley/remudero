@@ -8,6 +8,7 @@ import { writeLedger } from "#test/helpers/ledger-fixture.js";
 const RUN = "fixture-sweep";
 const HEAD = "c24de7dbe36087ac949ace2a867e014f6b3e6d18";
 const TASK = "W1-T17210";
+const FILE = "src/cli/commands/run-task-verb.ts";
 const AT = "2026-12-27T18:12:50.856Z";
 
 // The rows of core #24821: a conflict round that blamed main for a red, was refuted, and pushed nothing.
@@ -15,7 +16,7 @@ const pr: OpenPrView = {
   prNumber: 24821, headSha: HEAD, prUrl: "https://github.com/craigoley/remudero/pull/24821", taskId: TASK,
   headRefName: `run-${TASK}-1798390628633`, reviewState: "success", checksState: "green", unmetCriteria: [],
   priorStrikes: 0, lastActivityAt: AT, autoMergeArmed: false, mergeState: "dirty",
-  mergeConflict: { files: [{ path: "src/cli/commands/run-task-verb.ts", oursDeleted: 7, theirsDeleted: 35 }],
+  mergeConflict: { files: [{ path: FILE, oursDeleted: 7, theirsDeleted: 35 }],
     oursLog: "branch changes", theirsLog: "main changes" },
 };
 const child = `work-fix-dispatch-${TASK}-1798394926763-4c9b`;
@@ -71,11 +72,26 @@ test("W1-T19465 criterion 3: a repair that is running, pushed, or waiting for a 
   }
 });
 
+/** One conflict round of #24821's kind against `base`, ending as `end` says. */
+const round = (id: string, base: string, end: Record<string, unknown> = refuted) => [
+  { ...dispatch, round_id: id, base_sha: base, conflicted_files: [FILE] }, { ...end, round_id: id }];
+const decide = (base: string, rows: Record<string, unknown>[], headSha = HEAD) =>
+  conflictRoundProgressVerdict({ taskId: TASK, prNumber: pr.prNumber, headSha, baseSha: base, conflictedFiles: [FILE] }, rows);
+
 test("W1-T19465 criterion 4: two repairs that pushed nothing against the same main still go to a person, not to a third repair", () => {
-  const files = ["src/cli/commands/run-task-verb.ts"];
-  const round = (id: string) => [
-    { ...dispatch, round_id: id, base_sha: "b".repeat(40), conflicted_files: files }, { ...refuted, round_id: id }];
-  const facts = { taskId: TASK, prNumber: pr.prNumber, headSha: HEAD, baseSha: "b".repeat(40), conflictedFiles: files };
-  assert.equal(conflictRoundProgressVerdict(facts, round("one")).verdict, "continue");
-  assert.equal(conflictRoundProgressVerdict(facts, [...round("one"), ...round("two")]).verdict, "escalate");
+  assert.equal(decide("main-1", round("one", "main-1")).verdict, "continue");
+  assert.equal(decide("main-1", [...round("one", "main-1"), ...round("two", "main-1")]).verdict, "escalate");
+});
+
+test("W1-T19465 criterion 5: three repairs that pushed nothing stop the pull request although main moved between them", () => {
+  const two = [...round("one", "main-1"), ...round("two", "main-2")];
+  assert.equal(decide("main-3", two).verdict, "continue");
+  const three = [...two, ...round("three", "main-3")];
+  const stopped = decide("main-4", three);
+  assert.equal(stopped.verdict, "escalate");
+  assert.match(stopped.reason, /3 merge-conflict rounds \(one, two, three\)/);
+  assert.equal(decide("main-4", three, "a-new-head").verdict, "continue", "a new head starts again");
+  for (const end of [{ ...done, subtype: "admission_abandoned" }, { ...done, subtype: "spawn_withheld" },
+    { ...done, fix_outcome: "NEEDS_DESIGN" }, { ...done, fix_outcome: "NEEDS_SCOPE" }])
+    assert.equal(decide("main-4", [...two, ...round("three", "main-3", end)]).verdict, "continue", "no failed repair");
 });
