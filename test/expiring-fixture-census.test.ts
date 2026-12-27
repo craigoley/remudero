@@ -1127,7 +1127,7 @@ test("W1-T14578: one batched shifted run measures each file it reads", () => {
     assert.equal(children, 2, "each batch is one child process, whatever its file count");
     assert.throws(() => runSuitesShifted(root, ["test/missing.test.ts", "test/green.test.ts"], 2), /ENOENT/);
     assert.throws(() => runSuitesShifted(root, ["test/missing.test.ts"], 2), /ENOENT/);
-    assert.deepEqual(runSuitesShifted(root, ["test/bomb.test.ts"], 2), new Map([["test/bomb.test.ts", { passed: false, pass: 1, tests: 2 }]]));
+    assert.deepEqual(runSuitesShifted(root, ["test/bomb.test.ts"], 2), new Map([["test/bomb.test.ts", { passed: false, pass: 1, tests: 2, failing: ["bomb"] }]]));
     assert.match(String((runSuitesShifted(root, ["test/crash.test.ts"], 2).get("test/crash.test.ts") as { error: unknown }).error), /no named tests/);
     const empty = (() => "# tests 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n") as unknown as typeof execFileSync;
     assert.throws(() => runSuitesShifted(root, ["test/green.test.ts", "test/bomb.test.ts"], 2, { execFile: empty }), /shifted suite of 2 files: # tests 0/);
@@ -1270,8 +1270,8 @@ test("W1-T17396 criterion 3: a temporary fixture stamped 400 days back goes red 
   });
   try {
     const before = readFileSync(joinPath(root, "test/dated.json"));
-    assert.deepEqual(runSuiteShifted(root, file, 0, { measure: true }), { passed: true, pass: 1, tests: 1 });
-    assert.deepEqual(runSuiteShifted(root, file, INERT_SHIFT_DAYS, { measure: true }), { passed: false, pass: 0, tests: 1 });
+    assert.deepEqual(runSuiteShifted(root, file, 0, { measure: true }), { passed: true, pass: 1, tests: 1, failing: [] });
+    assert.deepEqual(runSuiteShifted(root, file, INERT_SHIFT_DAYS, { measure: true }), { passed: false, pass: 0, tests: 1, failing: ["fixture has not crossed its age threshold"] });
     assert.deepEqual(readFileSync(joinPath(root, "test/dated.json")), before);
   } finally {
     rmSync(root, { recursive: true, force: true });
