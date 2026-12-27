@@ -1239,6 +1239,28 @@ export function withFiledProofCheck(
   };
 }
 
+/**
+ * W1-T19391: the filed text proofs {@link withFiledProofCheck} asks for, each as the command it runs, for the worker to ask
+ * first. The match is exact, down to the quote marks in a proof such as `test("…"`, and a miss sends the build back for a
+ * whole round. `criteria` are the ones the worker may see; a task with no such proof gets no lines.
+ */
+export function filedTextProofLines(criteria: readonly AcceptanceCriterion[], target?: SuiteRegistryTarget): string[] {
+  const commands = criteria.flatMap((criterion) => {
+    if (criterion.satisfied_by) return [];
+    const proof = parseWhitelistedProof(criterion.proof, target);
+    if (proof?.kind !== "grep" || proof.command !== "grep" || proof.authorSelectedArgv || proof.requiredGrep) return [];
+    const [flags, end, pattern, path] = proof.args as [string, string, string, string];
+    const wanted = proof.absent ? "  # must print nothing" : proof.minMatches ? `  # at least ${proof.minMatches} lines` : "";
+    return [`    grep ${flags} ${end} '${pattern.replaceAll("'", "'\\''")}' ${path}${wanted}`];
+  });
+  return commands.length === 0 ? [] : [
+    "- YOUR TASK'S TEXT PROOFS are checked before the pull request opens, and one that fails hands the build back to you.",
+    "  When your edits are done, run each command below, or ask the same with Grep if you have no shell. Unless it says",
+    "  otherwise, it must print a line. The text must match exactly, quote marks included, on one line of that file:",
+    ...commands,
+  ];
+}
+
 /** The failing step a push-gate refusal is handed back under, with the hook's own words after it. */
 export const PUSH_GATE_STEP_NAME = "push-gate";
 
