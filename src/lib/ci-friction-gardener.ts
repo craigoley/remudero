@@ -2699,7 +2699,7 @@ function invokedRepoPath(line: string, npmScripts: NpmScripts): string | undefin
   return undefined;
 }
 
-interface WorkflowSteps { steps: unknown[]; ranBy: string }
+interface WorkflowSteps { steps: unknown[]; ranBy: string; unmatchedProducerCount?: number }
 
 /** The steps that produce a job's check. A job switched off with `if: false` only keeps the check's name: ci.yml's light gates run
  *  as steps of one other job, each under the id of the check it reports, so that one step answers for the switched-off job. */
@@ -2708,7 +2708,7 @@ function checkProducingSteps(jobs: Record<string, { if?: unknown; steps?: unknow
   if (jobs?.[jobId]?.if !== false) return { steps: stepsOf(jobId), ranBy: `job ${jobId}` };
   const hosts = Object.keys(jobs).flatMap(host => host === jobId ? [] : stepsOf(host)
     .filter(step => (step as { id?: unknown } | null)?.id === jobId).map(step => ({ steps: [step], ranBy: `step ${jobId} of job ${host}` })));
-  return hosts.length === 1 ? hosts[0]! : { steps: [], ranBy: `job ${jobId}` };
+  return hosts.length === 1 ? hosts[0]! : { steps: [], ranBy: `job ${jobId}`, unmatchedProducerCount: hosts.length };
 }
 
 /** W1-T13525: a workflow file is never a remedy's owner. The shard names the src/ or scripts/ file that the steps producing the check
@@ -2735,7 +2735,9 @@ export function ciFrictionWorkflowScriptOwner(owner: CiFrictionOwner, search: Ow
         return { ...owner, files: [script], why: [`${script}: run by ${produced.ranBy} in ${file}`, ...owner.why] };
     }
   }
-  return refuse(`job ${jobId}'s run steps invoke no tracked src/ or scripts/ file`);
+  const missing = produced.unmatchedProducerCount === undefined ? ""
+    : `; found ${produced.unmatchedProducerCount} matching steps with id ${jobId} for this switched-off job`;
+  return refuse(`job ${jobId}'s run steps invoke no tracked src/ or scripts/ file${missing}`);
 }
 
 /** A script found for the check is part of the evidence, so a cause held because none was found is reconsidered once. While none
