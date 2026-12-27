@@ -87,19 +87,19 @@ function identifierRe(name: string): RegExp {
  * NOT count — a test importing and calling an otherwise-orphaned export proves the export runs
  * under test, never that anything in production reaches it.
  *
- * Reads every candidate file fresh with `readFileSync` (never cached, never grep — see this
+ * Reads files fresh with `readFileSync` (never kept between scans, never grep — see this
  * module's doc). `definingFile` itself is always read even if the walk would skip it — a
  * caller passing a path this scan wouldn't otherwise walk (e.g. a synthetic fixture file) must
  * still get its own seam-default check.
  */
 /**
  * Read one candidate file, or `undefined` if it cannot be read. THE SINGLE UNREADABLE-FILE ARM
- * for this module: {@link isExportReachable} and {@link findExportDefinition} each carried a
+ * for this module: {@link unreachedAmong} and {@link findExportDefinition} each carried a
  * byte-identical `try { readFileSync } catch { continue }`, and two copies of one rule drift.
  *
  * IT IS ALSO THE ONLY ONE A TEST CAN REACH. `listCandidateFiles` pushes `e.isFile()` entries
  * only, so every path IT yields is a real, readable file and its arm was dead by construction;
- * `isExportReachable` additionally reads `definingFile`, which a caller supplies and which need
+ * `unreachedAmong` additionally reads `definingFile`, which a caller supplies and which need
  * not exist. Folding both into this helper puts the whole behaviour behind that one reachable
  * door — a non-existent `definingFile` now exercises the arm both callers share.
  *
@@ -116,24 +116,37 @@ function readCandidate(checkoutDir: string, rel: string): string | undefined {
 }
 
 export function isExportReachable(name: string, definingFile: string, checkoutDir: string): boolean {
-  const re = identifierRe(name);
-  const defRe = new RegExp(`export\\s+(?:async\\s+)?function\\s+${escapeRegExp(name)}\\b`);
-  const files = new Set(listCandidateFiles(checkoutDir));
-  files.add(definingFile);
-  for (const rel of files) {
-    const text = readCandidate(checkoutDir, rel);
+  return unreachedAmong([{ name, file: definingFile }], checkoutDir).length === 0;
+}
+
+/** Does the defining file name the export beyond its own definition line (the seam-default discount)? */
+function namedBeyondDefinition(name: string, text: string): boolean {
+  const defMatch = new RegExp(`export\\s+(?:async\\s+)?function\\s+${escapeRegExp(name)}\\b`).exec(text);
+  return identifierRe(name).test(defMatch ? text.slice(0, defMatch.index) + text.slice(defMatch.index + defMatch[0].length) : text);
+}
+
+/**
+ * The exports nothing reaches, from one walk that reads each file at most once. MEASURED on the fleet, 2026-12-27: this
+ * scan walked and read the whole checkout again for every added export, tests included, on the daemon's main loop. So
+ * the defining files are read first, a test file is never read, `likely` files (the diff's own, where a new export's
+ * caller usually is) come before the rest, and the read ends once every export has a caller.
+ */
+function unreachedAmong(
+  candidates: readonly UnreachedExport[], checkoutDir: string, likely: ReadonlySet<string> = new Set(), read = readCandidate,
+): UnreachedExport[] {
+  const defining = new Map([...new Set(candidates.map((c) => c.file))].map((file) => [file, read(checkoutDir, file)]));
+  const waiting = new Map(candidates
+    .filter((c) => !namedBeyondDefinition(c.name, defining.get(c.file) ?? ""))
+    .map((c) => [c, identifierRe(c.name)]));
+  if (waiting.size === 0) return [];
+  const callers = listCandidateFiles(checkoutDir).filter((rel) => !isTestPath(rel));
+  for (const rel of [...callers.filter((f) => likely.has(f)), ...callers.filter((f) => !likely.has(f))]) {
+    const text = defining.has(rel) ? defining.get(rel) : read(checkoutDir, rel);
     if (text === undefined) continue;
-    if (rel === definingFile) {
-      const defMatch = defRe.exec(text);
-      const beyondDefinition = defMatch ? text.slice(0, defMatch.index) + text.slice(defMatch.index + defMatch[0].length) : text;
-      if (re.test(beyondDefinition)) return true; // seam-default discount
-      continue;
-    }
-    if (!re.test(text)) continue;
-    if (isTestPath(rel)) continue; // test-only reference — not reachability
-    return true;
+    for (const [c, re] of waiting) if (c.file !== rel && text.includes(c.name) && re.test(text)) waiting.delete(c);
+    if (waiting.size === 0) break;
   }
-  return false;
+  return [...waiting.keys()];
 }
 
 /**
@@ -142,8 +155,9 @@ export function isExportReachable(name: string, definingFile: string, checkoutDi
  * module, so the reverse import would cycle); the diff-walking logic is intentionally the
  * smallest slice `walkDiff` itself needs for this one shape.
  */
-function addedExportedFunctions(diff: string): UnreachedExport[] {
+function addedExportedFunctions(diff: string): { exports: UnreachedExport[]; files: Set<string> } {
   const out: UnreachedExport[] = [];
+  const files = new Set<string>();
   let file = "";
   for (const raw of diff.split("\n")) {
     if (raw.startsWith("diff --git")) {
@@ -153,13 +167,14 @@ function addedExportedFunctions(diff: string): UnreachedExport[] {
     }
     if (raw.startsWith("+++ ")) {
       file = raw.replace(/^\+\+\+\s+(?:b\/)?/, "").trim();
+      files.add(file);
       continue;
     }
     if (!raw.startsWith("+") || raw.startsWith("+++")) continue;
     const m = raw.slice(1).match(/^\s*export\s+(?:async\s+)?function\s+(\w+)\s*\(/);
     if (m) out.push({ name: m[1], file });
   }
-  return out;
+  return { exports: out, files };
 }
 
 /**
@@ -185,16 +200,10 @@ export interface ReachabilityScanResult {
  * is that SAME dedup's population count, computed from the one walk this function already does —
  * never a second pass over `diff`, so the count and the violations can never drift apart.
  */
-export function scanUnreachedExports(diff: string, checkoutDir: string): ReachabilityScanResult {
-  const unreached: UnreachedExport[] = [];
-  const seen = new Set<string>();
-  for (const candidate of addedExportedFunctions(diff)) {
-    const key = `${candidate.file}::${candidate.name}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (!isExportReachable(candidate.name, candidate.file, checkoutDir)) unreached.push(candidate);
-  }
-  return { unreached, examined: seen.size };
+export function scanUnreachedExports(diff: string, checkoutDir: string, read = readCandidate): ReachabilityScanResult {
+  const { exports, files } = addedExportedFunctions(diff);
+  const candidates = [...new Map(exports.map((c) => [`${c.file}::${c.name}`, c])).values()];
+  return { unreached: unreachedAmong(candidates, checkoutDir, files, read), examined: candidates.length };
 }
 
 /**
