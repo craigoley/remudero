@@ -1564,7 +1564,7 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, readFixLineageLedger, withLineageWorktree,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -12863,8 +12863,8 @@ function fixLineageProductionInput(): FixLineagePorts {
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));
   const reservePercent = () => resolveProviderRoutingPolicy(config().root, config()).reservePercent;
-  const mountFor = (prepared: Parameters<typeof lineageRisk>[0]) =>
-    resolveMount(reviewMounts(repoRoot, resolveInstallRoot(config())), "fix", lineageRisk(prepared));
+  const mounts = () => reviewMounts(repoRoot, resolveInstallRoot(config()));
+  const mountFor = (prepared: Parameters<typeof lineageRisk>[0]) => resolveMount(mounts(), "fix", lineageRisk(prepared));
   const preparedCases = new WeakMap<FixLineageCase, {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
@@ -12884,12 +12884,8 @@ function fixLineageProductionInput(): FixLineagePorts {
     reservePercent,
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
-    otherModel: (provider, prepared) => {
-      const mount = mountFor(prepared);
-      if (mount.provider === provider) return mount.model;
-      return provider === "codex" ? config().workerProviders?.codexModel :
-        provider === "claude" ? workerModel(config()) : undefined;
-    },
+    startHold: () => fleetAdmissionHold(config().root)?.detail,
+    otherModel: (provider, prepared) => otherLabFixModel(provider, mountFor(prepared), mounts().capabilities, config()),
     transcript: findBuilderTranscript,
     prepare: async trial => {
       const view = await ghJsonAsync(singlePrRestArgs(trial.owner, trial.repo, trial.prNumber)) as RestPullRow & {

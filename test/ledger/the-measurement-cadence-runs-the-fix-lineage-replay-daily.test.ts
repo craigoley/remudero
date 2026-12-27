@@ -230,6 +230,100 @@ test("fix-lineage cadence: a provider's usage refusal holds the case for the nex
   });
 });
 
+/** What `spawnWorker` returns for a start that a fleet PAUSE refuses. */
+const pausedReceipt = { notStarted: "fleet-hold" as const, spawnWithheld: { control: "PAUSE" as const, detail: "PAUSE requested: container recycle" },
+  sessionId: "", isError: false, apiError: false, tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 } };
+
+test("W1-T19443 criterion 1: a repair refused before it began leaves its case free, and the replay stops there", async () => {
+  await withTempDir("t19443", async dir => {
+    seed(dir, [...failedCase("W1-T1", 10), ...failedCase("W1-T2", 20)]);
+    const paused = cadence(dir);
+    const attempt = paused.ports.attempt;
+    const asked: string[] = [];
+    // The hold begins after the first arm of the newest case was paid for.
+    paused.ports.attempt = async (trial, request, prepared, judge) => {
+      asked.push(`${trial.taskId}:${request.arm}`);
+      return request.arm === "A" ? attempt(trial, request, prepared, judge) : judge(null, pausedReceipt);
+    };
+    const first = await paused.fire();
+    assert.deepEqual(asked, ["W1-T2:A", "W1-T2:B"], "no other arm or case is tried against the same hold");
+    assert.equal(first.status, "refused");
+    assert.match(first.refusedReason ?? "", /no worker may start now/);
+    assert.deepEqual([first.pendingCases, first.sample?.waitingCases, first.sample?.startedCases], [2, 2, 1]);
+    assert.deepEqual(await caseRows(dir), []);
+    const [a, b] = await read(dir, "fix.lineage_replay");
+    assert.deepEqual([a?.arm_attempted, a?.not_started, a?.shadow_verdict], [true, null, "pass"]);
+    assert.deepEqual([b?.arm_attempted, b?.not_started, b?.skipped_reason, b?.notional_cost_usd], [false,
+      "fleet-hold: PAUSE requested: container recycle", "fix-worker-not-started: fleet-hold: PAUSE requested: container recycle", null]);
+    const next = cadence(dir);
+    const second = await next.fire();
+    assert.deepEqual(next.spawned, ["W1-T2:B", "W1-T2:D", "W1-T1:A", "W1-T1:B", "W1-T1:D"], "the paid arm is kept");
+    assert.deepEqual([second.status, second.sample?.waitingCases, second.sample?.startedCases], ["measured", 0, 2]);
+  });
+});
+
+test("W1-T19443 criterion 2: a hold is read before each arm and case, so a held fleet starts and reads nothing", async () => {
+  await withTempDir("t19443", async dir => {
+    seed(dir, [...failedCase("W1-T1", 10), ...failedCase("W1-T2", 20)]);
+    const held = cadence(dir);
+    held.ports.startHold = () => "PAUSE requested: container recycle";
+    held.ports.prepare = async () => assert.fail("a held fleet reads no pull request");
+    const result = await held.fire();
+    assert.deepEqual([result.status, held.spawned, await read(dir, "fix.lineage_replay", "fix.lineage_replay.held")], ["refused", [], []]);
+    // The hold begins while arm A runs: A still gets its verdict, and nothing starts after it.
+    const later = cadence(dir);
+    later.ports.startHold = () => later.spawned.length > 0 ? "PAUSE requested: container recycle" : undefined;
+    await later.fire();
+    assert.deepEqual(later.spawned, ["W1-T2:A"]);
+    assert.deepEqual((await read(dir, "fix.lineage_replay")).map(row => [row.arm, row.shadow_verdict]), [["A", "pass"]]);
+    assert.deepEqual((await read(dir, "fix.lineage_replay.held")).map(row => row.arms_run), [["A"]]);
+    // The same holds for a hand run by date.
+    const byHand = cadence(dir);
+    byHand.ports.startHold = () => "STOP requested";
+    assert.equal(await fixLineageReplayCommand(["--since", "2026-01-01", "--confirm-spend"], byHand.ports), 3);
+    assert.deepEqual(byHand.spawned, []);
+  });
+});
+
+test("W1-T19443 criterion 3: cases used up by refused repairs before the rows said so are free again", async () => {
+  await withTempDir("t19443", async dir => {
+    const keyOf = (n: number) => JSON.stringify([`https://github.com/example/project/pull/${n}`, "f".repeat(40), `W1-T${n}`]);
+    // Rows as core wrote them on 2026-12-27: `reasons` for A, B, C and D, then the case row.
+    const old = (n: number, reasons: readonly (string | null)[], usage: string | null): Row[] => [
+      ...reasons.map((skipped_reason, i) => ({ step: "fix.lineage_replay", run_id: `r${n}`, case_key: keyOf(n), arm: "ABCD"[i], skipped_reason,
+        headroom_short: false, arm_attempted: skipped_reason === null || skipped_reason === "fix-worker-incomplete", token_usage_state: usage,
+        shadow_verdict: skipped_reason === null ? "pass" : null })),
+      { step: "fix.lineage_replay.case", run_id: `r${n}`, case_key: keyOf(n) }];
+    const refused = "fix-worker-incomplete", codexBuilt = "builder-provider-is-not-claude";
+    seed(dir, [...[1, 2, 3].flatMap(n => failedCase(`W1-T${n}`, n * 10)), ...old(1, [refused, refused, codexBuilt, refused], null),
+      // A worker that ran and failed states its usage, so its case stays finished.
+      ...old(2, [refused, null, codexBuilt, null], "observed"),
+      ...old(3, [null, null, codexBuilt, "other-lab-fix-model-unavailable"], null)]);
+    const before = fixLineageSample(await sampleRead(dir), NOW);
+    assert.deepEqual([before.cases.map(trial => trial.taskId), before.startedCases], [["W1-T3", "W1-T1"], 2]);
+    const f = cadence(dir);
+    const result = await f.fire();
+    assert.deepEqual(f.spawned, ["W1-T3:D", "W1-T1:A", "W1-T1:B", "W1-T1:D"], "a settled arm is not run again");
+    assert.deepEqual([result.sample?.waitingCases, result.sample?.startedCases, result.sample?.fullSets], [0, 3, 2]);
+    assert.equal((await f.fire()).pendingCases, 0, "a case is freed once");
+  });
+});
+
+test("W1-T19443: a lab with no headroom to name a model holds the case, and one with no model settles the arm", async () => {
+  await withTempDir("t19443", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const short = cadence(dir, { claude: 10, codex: 99 });
+    short.ports.otherModel = async () => undefined;
+    await short.fire();
+    assert.deepEqual(await caseRows(dir), []);
+    const none = cadence(dir);
+    none.ports.otherModel = async () => undefined;
+    await none.fire();
+    assert.equal(((await caseRows(dir))[0]?.skipped_arms as Row).D, "other-lab-fix-model-unavailable");
+    assert.equal((await none.fire()).pendingCases, 0);
+  });
+});
+
 test("fix-lineage cadence: a case with a case row is never replayed again", async () => {
   await withTempDir("t16370", async dir => {
     seed(dir, failedCase("W1-T1", 10));
@@ -427,11 +521,17 @@ test("fix-lineage cadence: the child's production ports run the replay verb and 
     assert.deepEqual([result.status, result.pendingCases], ["measured", 1]);
     const [done] = await caseRows(state);
     assert.deepEqual(done?.skipped_arms, Object.fromEntries(["A", "B", "C", "D"].map(arm => [arm, "failed-review-criteria-unavailable"])));
+    // The real verb reads the fleet's own PAUSE file.
+    seed(state, failedCase("W1-T4", 30));
+    writeFileSync(join(state, "PAUSE"), JSON.stringify({ reason: "container recycle", requestedAt: new Date(NOW).toISOString() }));
+    const paused = await runFixLineageCadence(fixLineageCadencePorts(undefined));
+    assert.match(paused.refusedReason ?? "", /no worker may start now/);
+    assert.equal((await caseRows(state)).length, 1);
     // A broken $HOME config under a daemon-named one is named on the result, never thrown past the other measurements.
     writeFileSync(join(dir, ...FIXTURE_CONFIG_PATH_SEGMENTS), "{");
     seed(state, failedCase("W1-T3", 20));
     const broken = await runFixLineageCadence(fixLineageCadencePorts(config));
-    assert.deepEqual([broken.status, broken.pendingCases], ["refused", 1]);
+    assert.deepEqual([broken.status, broken.pendingCases], ["refused", 2]);
   });
 });
 

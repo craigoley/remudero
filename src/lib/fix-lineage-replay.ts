@@ -3,9 +3,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { WORKER_PROVIDER_IDS, isWorkerProviderId, type Config, type WorkerProviderId } from "./config.js";
+import { WORKER_PROVIDER_IDS, isWorkerProviderId, workerModel, type Config, type WorkerProviderId } from "./config.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
 import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
+import { resolveClaudeModelAlias, type CapabilityLadder, type Mount } from "./mounts.js";
 import { mcnemarExact } from "./paired-trial.js";
 import { DEFAULT_RISK, type TaskRisk } from "./plan.js";
 import { renderFixPrompt, type FixReviewFinding } from "./prompt-render.js";
@@ -18,7 +19,7 @@ import { withTempDir } from "./tmp.js";
 import { cacheTokenLedgerFields, linkWorktreeNodeModules, type spawnWorker, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
-import { comparisonEligibility, type ProviderCapacity } from "./worker-provider.js";
+import { comparisonEligibility, readCodexCapacity, type ProviderCapacity } from "./worker-provider.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 type Row = Record<string, unknown>;
@@ -31,6 +32,8 @@ const caseStep = "fix.lineage_replay.case";
 const heldStep = "fix.lineage_replay.held";
 const notClaudeBuilt = "builder-provider-is-not-claude";
 const buildNotRead = "build-row-not-read";
+const workerIncomplete = "fix-worker-incomplete";
+const otherLabModelMissing = "other-lab-fix-model-unavailable";
 export const FIX_LINEAGE_INPUT_STEPS = ["fix.done", "review.posted", "implement.done", "review.finding"];
 export const FIX_LINEAGE_RESULT_STEPS = [armStep];
 /** The inputs plus what was already replayed. */
@@ -109,9 +112,29 @@ export function fixLineageCases(rows: readonly Row[], since: number, tasks: read
   return [...cases.values()];
 }
 
-/** The cases with no case row, oldest failed review first: a case is replayed once. */
+/** W1-T19443: this arm row's repair never began, for a reason that has nothing to do with the case. OBSERVED 2026-12-27: core
+ *  was paused for a container swap, all 9 repairs of 3 cases were refused before a model was called, and the cases were used
+ *  up. Rows from before then carry no `not_started`: a worker that ran always states its token usage, and arm D's other lab
+ *  had no model only because none was looked up. */
+function neverStarted(row: Row): boolean {
+  if ("not_started" in row) return row.not_started !== null;
+  return (row.skipped_reason === workerIncomplete && row.token_usage_state == null) || row.skipped_reason === otherLabModelMissing;
+}
+
+/** An arm row that stands: a later run does not run that arm again. */
+const settledArm = (row: Row): boolean => row.step === armStep && row.headroom_short !== true && !neverStarted(row);
+
+/** The cases with an arm that never began and has not been settled since: a case row does not finish them. */
+function unfinishedCases(rows: readonly Row[]): Set<unknown> {
+  const armKey = (row: Row) => JSON.stringify([row.case_key, row.arm]);
+  const settled = new Set(rows.filter(settledArm).map(armKey));
+  return new Set(rows.flatMap(row => row.step === armStep && neverStarted(row) && !settled.has(armKey(row)) ? [row.case_key] : []));
+}
+
+/** The cases not replayed yet, oldest failed review first: a case is replayed once. */
 export function pendingFixLineageCases(rows: readonly Row[], since: number, tasks: readonly string[]): FixLineageCase[] {
-  const replayed = new Set(rows.flatMap(row => row.step === caseStep ? [row.case_key] : []));
+  const unfinished = unfinishedCases(rows);
+  const replayed = new Set(rows.flatMap(row => row.step === caseStep && !unfinished.has(row.case_key) ? [row.case_key] : []));
   return fixLineageCases(rows, since, tasks).filter(trial => !replayed.has(trial.key))
     .sort((a, b) => Date.parse(String(a.review.ts)) - Date.parse(String(b.review.ts)));
 }
@@ -172,7 +195,7 @@ export function fixLineageSample(rows: readonly Row[], nowMs: number): FixLineag
   const completed = new Map<unknown, Row[]>();
   for (const row of completedFixLineageRows(rows)) completed.set(row.case_key, [...completed.get(row.case_key) ?? [], row]);
   const fullSets = [...completed.values()].filter(isFullSet).length;
-  const started = new Set(rows.flatMap(row => row.step === armStep && row.arm_attempted === true ? [row.case_key] : []));
+  const started = new Set(rows.flatMap(row => row.step === armStep && row.arm_attempted === true && !neverStarted(row) ? [row.case_key] : []));
   const pending = pendingFixLineageCases(rows, 0, []).reverse();
   const recent = pending.filter(trial => Date.parse(String(trial.review.ts)) >= nowMs - FIX_LINEAGE_SAMPLE.windowMs);
   const partlyRun = recent.filter(trial => started.has(trial.key));
@@ -251,7 +274,7 @@ export async function withLineageWorktree<T>(source: string, trial: FixLineageCa
 }
 
 type FixReceipt = Pick<WorkerResult, "provider" | "sessionId" | "servedModel" | "routedModel" | "continuation" |
-  "tokens" | "tokenUsageState" | "notionalCostUsd" | "sdkReportedUsageRatedUsd" | "isError" | "apiError" | "usageRefusal" | "notStarted">;
+  "tokens" | "tokenUsageState" | "notionalCostUsd" | "sdkReportedUsageRatedUsd" | "isError" | "apiError" | "usageRefusal" | "notStarted" | "spawnWithheld">;
 type ShadowGrade = { verdict: "pass" | "fail"; criteria: readonly Pick<CriterionVerdict, "claim" | "proof" | "met">[] };
 
 export interface FixLineagePorts {
@@ -261,7 +284,9 @@ export interface FixLineagePorts {
   findings: (rows: readonly Row[], trial: FixLineageCase) => FixReviewFinding[];
   reservePercent: () => number;
   capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
-  otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => string | undefined;
+  /** The reason no worker may start now (a fleet STOP or PAUSE), or `undefined`. */
+  startHold?: () => string | undefined;
+  otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => Promise<string | undefined> | string | undefined;
   transcript: (sessionId: string) => string | undefined;
   prepare: (trial: FixLineageCase) => Promise<PreparedLineageCase>;
   attempt: (trial: FixLineageCase, request: LineageArmRequest, prepared: PreparedLineageCase,
@@ -311,6 +336,18 @@ export async function withStagedFork<T>(request: LineageArmRequest, cwd: string,
   }
 }
 
+/** Arm D's model: what `provider` runs for this repair's mount, by the exact id its worker reports. An alias ("sonnet") never
+ *  equals the id that served, and Codex has no configured default, so its model is chosen as for a live repair. */
+export async function otherLabFixModel(provider: WorkerProviderId, mount: Mount, capabilities: CapabilityLadder | undefined, config: Config,
+  codexCapacity: typeof readCodexCapacity = readCodexCapacity): Promise<string | undefined> {
+  if (provider === "claude") {
+    return resolveClaudeModelAlias(mount.provider === provider ? mount.model : workerModel(config), capabilities);
+  }
+  if (mount.provider === provider) return mount.model;
+  if (provider !== "codex") return undefined;
+  return (await codexCapacity(config, { requestedModel: mount.model, requestedEffort: mount.effort, capabilities })).model;
+}
+
 /** Every arm's tool bound: it reads and edits its sealed worktree and nothing else (no shell, no web). */
 export const LINEAGE_ARM_TOOLS = Object.freeze(["Read", "Grep", "Glob", "Edit", "Write"] as const);
 
@@ -354,8 +391,12 @@ async function headroomReason(pin: ModelPin, ports: FixLineagePorts): Promise<st
   return short === undefined ? undefined : `${pin.provider}:${short}`;
 }
 
+const notStartedReason = ({ notStarted, spawnWithheld }: FixReceipt): string =>
+  spawnWithheld ? `${notStarted}: ${spawnWithheld.detail}` : String(notStarted);
+
 function pinReason(receipt: FixReceipt, request: LineageArmRequest): string | undefined {
-  if (receipt.isError || receipt.apiError || receipt.usageRefusal || receipt.notStarted) return "fix-worker-incomplete";
+  if (receipt.notStarted) return `fix-worker-not-started: ${notStartedReason(receipt)}`;
+  if (receipt.isError || receipt.apiError || receipt.usageRefusal) return workerIncomplete;
   if (receipt.provider !== request.pin.provider || (receipt.servedModel ?? receipt.routedModel) !== request.pin.model) return "fixer-off-pin";
   if (request.fork && (!receipt.sessionId || receipt.sessionId === request.fork.sessionId || receipt.continuation?.mode !== "resumed")) {
     return "builder-fork-unconfirmed";
@@ -375,13 +416,16 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
 }
 
 /** An arm an earlier run settled is kept, under that run's id so its pairs still join. `held`: headroom still holds an arm
- * back. `ran`: a worker was started for an arm now. */
-async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<{ held: boolean; ran: boolean }> {
+ * back, or no worker may start. `ran`: a worker was started for an arm now. `stopped`: why no worker may start; the next
+ * arm and the next case would meet the same hold, so the run ends there. */
+async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts):
+Promise<{ held: boolean; ran: boolean; stopped?: string }> {
   const earlier = rows.filter(row => row.step === armStep && row.case_key === trial.key);
   const caseRun = textOf(earlier.at(-1)?.run_id) ?? runId;
-  const settled = new Map(earlier.filter(row => row.run_id === caseRun && row.headroom_short !== true).map(row => [row.arm, row]));
+  const settled = new Map(earlier.filter(row => row.run_id === caseRun && settledArm(row)).map(row => [row.arm, row]));
   let held = false;
   let ran = false;
+  let stopped: string | undefined;
   const common = { run_id: caseRun, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
     reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
   const clock = ports.clock ?? systemClock;
@@ -410,8 +454,12 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       if (typeof prior.skipped_reason === "string") skipped[arm] = prior.skipped_reason;
       continue;
     }
+    // Read before every arm: a hold can begin while a paid arm is running. That arm still gets its verdict.
+    stopped = ports.startHold?.();
+    if (stopped !== undefined) break;
     const started = clock.now();
     let short = false;
+    let workerRan = false;
     let reason = prepared.reason;
     let pin = arm === "D" ? undefined : trial.fixer;
     let receipt: FixReceipt | undefined;
@@ -420,9 +468,14 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
     try {
       if (!reason && arm === "D") {
         const provider = trial.fixer && shadowProviderOf(trial.fixer.provider);
-        const model = provider && data && ports.otherModel(provider, data);
+        const model = provider && data && await ports.otherModel(provider, data);
         pin = provider && model ? { provider, model } : undefined;
-        if (!pin) reason = "other-lab-fix-model-unavailable";
+        if (!pin) {
+          // A lab that is out of headroom can name no model now, and that passes.
+          const lab = provider && await headroomReason({ provider, model: "" }, ports);
+          short = lab !== undefined;
+          reason = lab ?? otherLabModelMissing;
+        }
       }
       let fork: LineageArmRequest["fork"];
       if (!reason && arm === "C") {
@@ -442,11 +495,14 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
           const continuation = arm === "B" ? { provider: pin.provider, contextPrompt: handoffOf(data) } :
             fork ? { provider: pin.provider, contextPrompt: "Continue from the sealed copy of the builder session." } : undefined;
           const request = { arm, pin, prompt, continuation, fork };
-          attempted.push(arm);
-          ran = true;
+          workerRan = true;
           await ports.attempt(trial, request, data, async (head, result) => {
             receipt = result;
             lineageHead = head?.sha;
+            if (result.notStarted) {
+              workerRan = false;
+              stopped = notStartedReason(result);
+            }
             // A provider's own usage refusal is a headroom shortfall too.
             if (result.usageRefusal) short = true;
             reason = pinReason(result, request) ?? (head ? undefined : "fix-head-unavailable");
@@ -467,20 +523,24 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       reason = `${receipt ? "shadow-or-teardown" : "fix-attempt"}: ${errorMessage(error)}`;
       grade = undefined;
     }
+    if (workerRan) attempted.push(arm);
+    ran ||= workerRan;
     if (reason) skipped[arm] = reason;
     held ||= short;
     const tokens = receipt?.tokenUsageState === "observed" ? receipt.tokens : null;
     ports.writeRow({ ...common, step: armStep, arm, skipped_reason: reason ?? null,
-      headroom_short: short, arm_attempted: attempted.includes(arm),
+      headroom_short: short, arm_attempted: workerRan, not_started: stopped ?? null,
       fixer_provider: pin?.provider ?? null, fixer_model: pin?.model ?? null, arm_head_sha: lineageHead ?? null,
       continuation: receipt?.continuation ?? null, shadow_verdict: null, unmet_before: unmetBefore,
       unmet_after: null, regressed_criteria: null, ...grade, tokens,
       ...(tokens ? cacheTokenLedgerFields(tokens) : {}), token_usage_state: receipt?.tokenUsageState ?? null,
       notional_cost_usd: receipt?.notionalCostUsd ?? receipt?.sdkReportedUsageRatedUsd ?? null,
       wall_ms: clock.now() - started });
+    if (stopped !== undefined) break;
   }
+  held ||= stopped !== undefined;
   ports.writeRow({ ...common, step: held ? heldStep : caseStep, arms_run: attempted, skipped_arms: skipped });
-  return { held, ran };
+  return { held, ran, stopped };
 }
 
 function median(values: number[]): number | string {
@@ -526,10 +586,12 @@ export function fixLineageArmMedians(rows: readonly Row[], arm: Arm) {
     wallMs: median(attempted.map(r => r.wall_ms).filter(measured)) };
 }
 
-/** The arm rows of every case that has a case row, one run per case (the latest), so no case counts twice. */
+/** The arm rows of every replayed case, one run per case (the latest), so no case counts twice. */
 export function completedFixLineageRows(rows: readonly Row[]): Row[] {
+  const unfinished = unfinishedCases(rows);
   const runOf = new Map(rows.flatMap(row => row.step === caseStep ? [[row.case_key, row.run_id] as const] : []));
-  return rows.filter(row => row.step === armStep && runOf.has(row.case_key) && runOf.get(row.case_key) === row.run_id);
+  return rows.filter(row => row.step === armStep && !neverStarted(row) && !unfinished.has(row.case_key) &&
+    runOf.has(row.case_key) && runOf.get(row.case_key) === row.run_id);
 }
 
 export function renderFixLineageReadout(rows: readonly Row[]): string[] {
@@ -545,6 +607,9 @@ export function renderFixLineageReadout(rows: readonly Row[]): string[] {
     }),
   ];
 }
+
+/** The exit code of a replay that stopped because the fleet starts no new work: nothing failed, and a later run goes on. */
+export const FIX_LINEAGE_HELD_EXIT = 3;
 
 export async function fixLineageReplayCommand(argv: readonly string[], ports: FixLineagePorts): Promise<number> {
   const log = ports.log ?? console.log;
@@ -571,6 +636,9 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
     const read = await ports.readRows(FIX_LINEAGE_REPLAY_STEPS,
       values.sample ? fixLineageInputsSince((ports.clock ?? systemClock).now()) : undefined);
     let recorded = 0, held = 0, ran = 0;
+    // Read before a case too, so a held fleet costs no reading of its pull request.
+    let stopped: string | undefined;
+    const mayStart = () => (stopped ??= ports.startHold?.()) === undefined;
     if (values.sample) {
       // A case that needs no worker (its evidence is missing) is recorded at no cost and takes no place. A held one takes a
       // place: the provider that is short for it is short for the next case too. This run's own rows count at once, so the
@@ -578,7 +646,7 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
       const rows = [...read];
       const own: FixLineagePorts = { ...ports, writeRow: row => { ports.writeRow(row); rows.push(row); } };
       const seen = new Set<string>();
-      while (ran < FIX_LINEAGE_SAMPLE.casesPerRun) {
+      while (ran < FIX_LINEAGE_SAMPLE.casesPerRun && mayStart()) {
         const trial = fixLineageSample(rows, (ports.clock ?? systemClock).now()).cases.find(({ key }) => !seen.has(key));
         if (!trial) break;
         seen.add(trial.key);
@@ -586,15 +654,20 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
         if (outcome.held) held++;
         else recorded++;
         if (outcome.held || outcome.ran) ran++;
+        stopped = outcome.stopped;
       }
     } else {
       for (const trial of pendingFixLineageCases(read, since, values.task ?? [])) {
-        if ((await replayCase(trial, read, runId, ports)).held) held++;
+        if (!mayStart()) break;
+        const outcome = await replayCase(trial, read, runId, ports);
+        if (outcome.held) held++;
         else recorded++;
+        stopped = outcome.stopped;
       }
     }
-    log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` + (held > 0 ? `; ${held} held for headroom` : ""));
-    return 0;
+    log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` + (held > 0 ? `; ${held} held for a later run` : "") +
+      (stopped === undefined ? "" : `; stopped because no worker may start: ${stopped}`));
+    return stopped === undefined ? 0 : FIX_LINEAGE_HELD_EXIT;
   } catch (error) {
     // stderr by default: a detached cadence child keeps only that stream.
     (ports.log ?? console.error)(`fix-lineage-replay: ${errorMessage(error)}`);
