@@ -1827,6 +1827,8 @@ export function buildGather(opts: {
     opts.planCoherence?.shards ?? { ok: false,
       reason: "buildGather's opts.planCoherence was not supplied (no caller has wired plan/tasks.yaml + plan/tasks.d/ reads in yet)" },
   );
+  const publicById = publicPlanById(opts.planCoherence);
+  if (publicById !== undefined) publicPlanByHarvest.set(followups, publicById);
   if (planCoherence.kind !== "unexamined" && opts.planCoherence?.shards.ok && opts.github) {
     const blobs = [opts.planCoherence.monolith, ...opts.planCoherence.shards.entries];
     const tasks = blobs.flatMap(({ path, text }) => {
@@ -2831,6 +2833,8 @@ export interface FollowupHarvest {
   deduped: FollowupCandidate[];
   harvestLines: LedgerLine[];
   fixRemeasurement?: { tasks: Task[]; github: ShippedGithub; now: number };
+  /** W1-T17172: each candidate's {@link FollowupEvidence}, by entryId; set only by {@link attachFollowupEvidence}. */
+  evidence?: Record<string, FollowupEvidence>;
 }
 
 // Equal windows around merge compare event counts; 1–7 days is the task's observation window.
@@ -3099,6 +3103,51 @@ export async function resolveFollowupEvidence(
     rows = { outcome: "unreadable", reason: error instanceof Error ? "ledger-read-error" : "ledger-read-thrown" };
   }
   return { record, ...(record.outcome === "found" ? { catalog: record.catalog } : {}), rows };
+}
+
+/** W1-T17172: the public plan each harvest was mined beside, kept off the enumerable harvest so no serializer sees it. */
+const publicPlanByHarvest = new WeakMap<FollowupHarvest, Map<string, Task>>();
+
+/** The public plan's tasks by id, off the same plan bytes the census reads; undefined when none were supplied. */
+function publicPlanById(input: { monolith: { path: string; text: string }; shards: PlanCoherenceShardListing } | undefined): Map<string, Task> | undefined {
+  if (input === undefined || !input.shards.ok) return undefined;
+  const byId = new Map<string, Task>();
+  for (const { path, text } of [input.monolith, ...input.shards.entries]) {
+    try {
+      for (const task of parseTasksFromYaml(text, path, undefined, {}, "preserve-external")) byId.set(task.id, task);
+    } catch (error: unknown) {
+      // A blob that does not parse contributes no task; the lookup then answers from the catalogs it can read.
+      void error;
+    }
+  }
+  return byId;
+}
+
+/** One line naming what a candidate's evidence read found, never a verdict; a refusal keeps its reason. */
+export function followupEvidenceSummary(evidence: FollowupEvidence): string {
+  const record = evidence.record.outcome === "found" ? `${evidence.catalog} catalog`
+    : evidence.record.outcome === "unreadable" ? `unreadable (${evidence.record.reason})` : "absent";
+  const rows = evidence.rows.outcome === "found" ? `${evidence.rows.rows.length} row(s)` : `unreadable (${evidence.rows.reason})`;
+  return `record: ${record}; retry rows: ${rows}`;
+}
+
+/**
+ * W1-T17172: supply each unharvested candidate's retry-specific evidence, resolved from its own task and run ids. One
+ * resolution per distinct (task, run); a failed half never stops the harvest, and nothing is written.
+ */
+export async function attachFollowupEvidence(harvest: FollowupHarvest, stateDir: string,
+  readers: FollowupEvidenceReaders = {}): Promise<void> {
+  const resolved = new Map<string, Promise<FollowupEvidence>>();
+  const evidence: Record<string, FollowupEvidence> = {};
+  for (const candidate of harvest.candidates) {
+    const key = `${candidate.taskId}\0${candidate.runId}`;
+    if (!resolved.has(key)) {
+      resolved.set(key, resolveFollowupEvidence({ taskId: candidate.taskId, retryRunId: candidate.runId, stateDir,
+        byId: publicPlanByHarvest.get(harvest) }, readers));
+    }
+    evidence[candidate.entryId] = await resolved.get(key)!;
+  }
+  if (harvest.candidates.length > 0) harvest.evidence = evidence;
 }
 
 /** Append harvest lines so neither candidate nor dedup match re-mints. Real retros only. */
@@ -3440,7 +3489,8 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
           id: followupProposalId(c),
           summary:
             `follow-up harvest [${c.type}]: ${c.text} — from ${c.taskId} (run ${c.runId}` +
-            `${c.prUrl ? `, ${c.prUrl}` : ""}${c.headSha ? `, head ${c.headSha}` : ""})`,
+            `${c.prUrl ? `, ${c.prUrl}` : ""}${c.headSha ? `, head ${c.headSha}` : ""})` +
+            (harvest.evidence?.[c.entryId] ? ` [${followupEvidenceSummary(harvest.evidence[c.entryId]!)}]` : ""),
           // Stated, never synthesized — see this function's own doc for why a fabricated
           // git-grep pattern would be worse than an honest empty set.
           evidenceAnchors: [] as EvidenceAnchor[],
@@ -3473,8 +3523,10 @@ export async function withRetroPublicationCancellation<T>(run: (signal: AbortSig
 /** As synchronous publication, but lock acquisition yields; outcomes and marks stay private until committed. */
 export async function publishFollowupHarvestAsync(harvest: FollowupHarvest,
   deps: Omit<Parameters<typeof routeFollowupsToRegistry>[1], "updateRegistry"> & Parameters<typeof recordFollowupHarvest>[1],
-  wait: UpdateProposalRegistryOpts): Promise<FollowupRouteOutcome[]> {
+  wait: UpdateProposalRegistryOpts, evidenceReaders?: FollowupEvidenceReaders): Promise<FollowupRouteOutcome[]> {
   const pending: LedgerLine[] = [];
+  // W1-T17172: the instance state dir is the ledger's own directory; the reads are read-only and never block publication.
+  await attachFollowupEvidence(harvest, dirname(deps.ledgerPath), evidenceReaders);
   recordFollowupHarvest(harvest, { ...deps, writeLedger: (_path, line) => { pending.push(line); } });
   let update: ((current: Proposal[]) => Proposal[] | null) | undefined;
   const outcomes = routeFollowupsToRegistry(harvest, { ...deps,

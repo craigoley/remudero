@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { resolveFollowupEvidence } from "#src/lib/retro.js";
+import { loadProposalRegistry } from "#src/lib/inbox.js";
+import { stringify } from "yaml";
+import { buildGather, mineFollowups, publishFollowupHarvestAsync, resolveFollowupEvidence } from "#src/lib/retro.js";
 import { findTaskInCatalogs, type TaskLookupResult } from "#src/lib/task-lookup.js";
 import type { Task } from "#src/lib/plan.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -73,4 +75,38 @@ test("W1-T17172 criterion 5: the record result preserves findTaskInCatalogs' ans
     assert.equal(evidence.catalog, direct.catalog);
   }
   assert.equal((await resolveFollowupEvidence({ taskId: "W1-T9", retryRunId: retryRun, stateDir: dir, byId })).catalog, "public");
+});
+
+test("W1-T17172: the production publication supplies each candidate's own task and retry run to the resolver", async (t) => {
+  const report = { ts: "2026-12-27T00:00:00.000Z", step: "report.followups", run_id: retryRun, task_id: "W1-T17172",
+    entries: [{ type: "task", text: "repair the notification retry contract" }] };
+  const { dir } = writeLedger([report, otherRow], { scope: t });
+  const registryPath = join(dir, "inbox-proposals.json");
+  const asked: string[] = [];
+  const harvest = mineFollowups([report]);
+  await publishFollowupHarvestAsync(harvest, { registryPath, ledgerPath: join(dir, "ledger.ndjson") }, { maxWaitMs: 1000 }, {
+    lookup: async (taskId) => { asked.push(taskId); return { outcome: "unreadable", reason: "ops-refused" }; },
+  });
+  assert.deepEqual(asked, ["W1-T17172"]);
+  const entryId = harvest.candidates[0]!.entryId;
+  const evidence = harvest.evidence?.[entryId];
+  assert.deepEqual(evidence?.record, { outcome: "unreadable", reason: "ops-refused" });
+  assert.deepEqual(evidence?.rows, { outcome: "found", rows: [report] });
+  assert.match(loadProposalRegistry(registryPath)[0]!.summary,
+    /\[record: unreadable \(ops-refused\); retry rows: 1 row\(s\)\]$/);
+});
+
+test("W1-T17172 criterion 5: a public task's follow-up published by the harvest keeps the public plan's answer", async (t) => {
+  const publicTask = { id: "W1-T9", title: "public task", repo: "remudero", type: "implement" };
+  const report = { ts: "2026-12-27T00:00:00.000Z", step: "report.followups", run_id: "run-W1-T9-1", task_id: "W1-T9",
+    entries: [{ type: "task", text: "repair the notification retry contract" }] };
+  const { dir } = writeLedger([report], { scope: t });
+  const gather = buildGather({ ledgerNdjson: JSON.stringify(report), learningsMd: "",
+    planCoherence: { monolith: { path: "plan/tasks.yaml", text: stringify([publicTask]) }, shards: { ok: true, entries: [] } } });
+  await publishFollowupHarvestAsync(gather.followups, { registryPath: join(dir, "inbox-proposals.json"),
+    ledgerPath: join(dir, "ledger.ndjson") }, { maxWaitMs: 1000 });
+  const evidence = gather.followups.evidence?.[gather.followups.candidates[0]!.entryId];
+  assert.equal(evidence?.record.outcome, "found");
+  assert.equal(evidence?.catalog, "public");
+  assert.equal(evidence?.rows.outcome, "found");
 });
