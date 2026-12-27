@@ -33,7 +33,7 @@ import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { copyFile, lstat, mkdtemp, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -3605,6 +3605,43 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
   };
 }
 
+/** W1-T19152: a sweep worktree borrows the donor's node_modules by whole-directory symlink; when the lockfile moved past
+ * that donor the pre-push dependency precheck refuses every round and names the remedy (replace the link by a primed install).
+ * The refusal is about the checkout, not the commit, so apply the remedy once and push again. */
+const BORROWED_MODULES_REFUSAL = /node_modules is a whole-directory symlink\. Remedy: rm (\S+) \(the link only[^)]*\), then (\S+) prime (\S+)/;
+export async function repairBorrowedModules(worktree: string, modulesPath: string, tool: string, top: string,
+  prime: (tool: string, top: string) => Promise<unknown> = (file, dir) => execFileRouted(file, ["prime", dir], { cwd: dir, encoding: "utf8", timeout: 600_000 })): Promise<true | string> {
+  const root = await realpath(worktree);
+  if (modulesPath !== join(root, "node_modules") || top !== root || !isAbsolute(tool)) return "remedy names a path outside this worktree";
+  if (!(await lstat(modulesPath)).isSymbolicLink()) return "node_modules is not a symlink";
+  const target = await readlink(modulesPath);
+  await unlink(modulesPath);
+  try { await prime(tool, top); return true; }
+  catch (error) {
+    // A failed prime must not leave the checkout with no node_modules at all: put the borrowed link back.
+    await symlink(target, modulesPath, "dir");
+    return `prime failed: ${String(error).slice(0, 300)}`;
+  }
+}
+export async function pushRepairingBorrowedModules(push: () => unknown, opts: { worktree: string;
+  record: (refusal: { censuses: string[]; text: string }) => void;
+  repair?: (worktree: string, modulesPath: string, tool: string, top: string) => Promise<true | string> }): Promise<unknown> {
+  try { return await push(); }
+  catch (e) {
+    const refusal = (e as { refusal?: { censuses: string[]; text: string } } | null)?.refusal;
+    const match = refusal === undefined ? null : BORROWED_MODULES_REFUSAL.exec(refusal.text);
+    if (refusal === undefined || match === null) throw e;
+    opts.record(refusal); // the refusal is still recorded; only its cause is repaired
+    const repaired = await (opts.repair ?? repairBorrowedModules)(opts.worktree, match[1]!, match[2]!, match[3]!)
+      .catch((error: unknown) => {
+        // A repair that throws is refused with its reason, which rides on the rethrown refusal.
+        return `repair threw: ${String(error).slice(0, 300)}`;
+      });
+    if (repaired !== true) throw Object.assign(e as object, { repairRefused: repaired });
+    return await push();
+  }
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const held = await priorFixDispatchHold(opts, host);
@@ -4411,7 +4448,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: detail };
       }
       const pushed = await prePushStandDown.run(
-        async (sha) => (await standDownIfClosed(`${site}.at_push`, sha ?? headSha))?.reason, push);
+        async (sha) => (await standDownIfClosed(`${site}.at_push`, sha ?? headSha))?.reason,
+        () => pushRepairingBorrowedModules(push, { worktree: opts.worktreePath,
+          record: (refusal) => deps.log("fix.push_refused", { site, strike: strikes, censuses: refusal.censuses, refusal: refusal.text.slice(0, 2000),
+            head_sha: headSha, pr_head_sha: review.headSha, repair: "borrowed-node_modules" }) }));
       if (isFixRoundPushReceipt(pushed)) roundPushReceipt = pushed;
       if (selfServe.kind === "admitted") selfServed.add(selfServe.path);
       return undefined;
