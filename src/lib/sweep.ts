@@ -2650,6 +2650,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readMainChangedPaths",
   "readOpenEscalations",
   "reconcilePrimaryShadowAlert",
+  "recordFlowBacklog", // W1-T8707
   "reviewProductPlanPulls",
   "deferToLiveFixRound", // W1-T13991
   "fixAdmissionLockDir", // W1-T13991
