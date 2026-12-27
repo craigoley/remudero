@@ -21,35 +21,43 @@ test("every full-history checkout in ci.yml leaves out the old file versions", (
   assert.deepEqual(full.filter((checkout) => checkout.filter !== "blob:none"), []);
 });
 
-/** The step that asks for the replaced versions, in each job that then reads all of the base's files. */
-const replaced = ["squash-trailer-gate", "commitlint"].map((job) => {
-  const steps = stepsOf(job);
-  return { job, at: steps.findIndex((step) => step.name?.startsWith("Fetch the file versions this change replaced")), readsBase: steps.findIndex((step) => step.id === "dependency-evidence"), steps };
-});
+/** The jobs that unpack all of the base's files, on a pull request and in a merge group alike, with the filter their checkout uses. */
+const readers = Object.keys(jobs).flatMap((job) => stepsOf(job).filter((step) => step.id === "dependency-evidence").map((step) => ({
+  job, reads: /^\s*(git archive "\$dependency_base") \| tar -x /m.exec(step.run ?? "")?.[1],
+  filter: stepsOf(job).find((other) => other.with?.["fetch-depth"] === 0)?.with?.filter,
+})));
 
 test("a job that reads all of the base's files asks for the replaced versions once, before it reads them", (t) => {
   const upstream = gitRepo({ scope: t, kind: "blobless-upstream" });
-  for (const name of ["one", "two", "three"]) writeFileSync(join(upstream.dir, `${name}.txt`), `${name} old\n`);
-  upstream.git("add", ".");
-  upstream.git("commit", "-q", "-m", "base");
-  for (const name of ["one", "two", "three"]) writeFileSync(join(upstream.dir, `${name}.txt`), `${name} new\n`);
-  upstream.git("commit", "-q", "-a", "-m", "change");
+  const names = ["one", "two", "three"].map((name) => `${name}.txt`);
+  const commit = (text: string): string => {
+    for (const name of names) writeFileSync(join(upstream.dir, name), `${name} ${text}\n`);
+    upstream.git("add", ".");
+    upstream.git("commit", "-q", "-m", text);
+    return String(upstream.git("rev-parse", "HEAD")).trim();
+  };
+  const base = commit("base");
+  commit("change");
   upstream.git("config", "uploadpack.allowFilter", "true");
   upstream.git("config", "uploadpack.allowAnySHA1InWant", "true");
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", dependency_base: base };
+  const each = names.map((name) => `git show "$dependency_base:${name}" > /dev/null`).join(" && ");
 
-  /** How many times git goes back to the server while `command` runs in a fresh clone like the job's. */
-  const requestsOf = (label: string, before: string) => {
-    const dir = join(ownedFixtureDir(t, `blobless-${label}`).dir, "tree");
-    execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${upstream.dir}`, dir], { env });
-    execFileSync("bash", ["-c", before], { cwd: dir, env });
-    const trace = join(dir, "..", "trace");
-    execFileSync("bash", ["-c", "git archive HEAD^1 | tar -t > /dev/null"], { cwd: dir, env: { ...env, GIT_TRACE: trace } });
-    return readFileSync(trace, "utf8").split("\n").filter((line) => /run_command:.*\bfetch\b/.test(line)).length;
+  /** How many times git goes back to the server for each command, one after another in one fresh clone like the job's. */
+  const requestsOf = (label: string, filter: unknown, commands: string[]): number[] => {
+    const root = ownedFixtureDir(t, `blobless-${label}`).dir, dir = join(root, "tree");
+    execFileSync("git", ["clone", "-q", ...(filter === undefined ? [] : [`--filter=${String(filter)}`]), `file://${upstream.dir}`, dir], { env });
+    return commands.map((command, i) => {
+      const trace = join(root, `trace-${i}`);
+      writeFileSync(trace, "");
+      execFileSync("bash", ["-c", command], { cwd: dir, env: { ...env, GIT_TRACE: trace } });
+      return readFileSync(trace, "utf8").split("\n").filter((line) => /run_command:.*\bfetch\b/.test(line)).length;
+    });
   };
-  assert.ok(requestsOf("bare", ":") > 0, "control: without the step, git goes back to the server for the base's files");
-  for (const { job, at, readsBase, steps } of replaced) {
-    assert.ok(at >= 0 && at < readsBase, `${job} asks before it reads the base`);
-    assert.equal(requestsOf(job, steps[at]!.run!), 0, `${job} reads the base with nothing left to fetch`);
+  assert.deepEqual(requestsOf("bare", "blob:none", [each]), [3], "control: read one by one, each replaced file is a request of its own");
+  assert.deepEqual(readers.map(({ job }) => job), ["squash-trailer-gate", "commitlint"]);
+  for (const { job, reads, filter } of readers) {
+    assert.ok(reads, `${job} unpacks the base in one command`);
+    assert.deepEqual(requestsOf(job, filter, [`${reads} > /dev/null`, each]), [1, 0], `${job}: one request, then nothing left to fetch`);
   }
 });

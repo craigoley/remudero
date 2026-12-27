@@ -101,10 +101,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Fetch the file versions this change replaced, in one request
-        if: github.event_name == 'pull_request' # a group commit's first parent is the previous entry, never a base
-        # Later steps read the base's files. Without this, git would ask for each missing one by itself.
-        run: git diff --numstat --no-ext-diff --no-textconv HEAD^1 HEAD > /dev/null || true
       - name: Observe merged dependencies with protected-base producer code
         id: dependency-evidence
         env:
@@ -1422,10 +1418,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-      - name: Fetch the file versions this change replaced, in one request
-        if: github.event_name == 'pull_request' # a group commit's first parent is the previous entry, never a base
-        # Later steps read the base's files. Without this, git would ask for each missing one by itself.
-        run: git diff --numstat --no-ext-diff --no-textconv HEAD^1 HEAD > /dev/null || true
       - name: Observe merged dependencies with protected-base producer code
         id: dependency-evidence
         env:
