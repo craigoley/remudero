@@ -172,6 +172,22 @@ function declaredReads(text: string, roots: ReadonlySet<string>, marker = CENSUS
   return declared;
 }
 
+/** The walks a suite declares with {@link CENSUS_READS_MARKER}, from its text alone. A caller without the whole tree's
+ *  file list cannot name the tracked roots, so a declared path stands for its own first segment. */
+export function declaredReadWalks(text: string): string[] {
+  if (!text.includes(CENSUS_READS_MARKER)) return [];
+  const roots = new Set<string>();
+  for (const line of text.split("\n")) {
+    const at = line.indexOf(CENSUS_READS_MARKER);
+    if (at < 0) continue;
+    for (const token of line.slice(at + CENSUS_READS_MARKER.length).trim().split(/\s+/)) {
+      const path = token.replace(/[,;]$/, "").replace(/^(?:\.{1,2}\/)+/, "");
+      if (/[/.]/.test(path)) roots.add(path.split("/")[0]!);
+    }
+  }
+  return declaredReads(text, roots)?.walks ?? [];
+}
+
 /** Literal runtime imports, excluding comments, string contents and type-only declarations. */
 export function runtimeSpecifiers(text: string): string[] {
   const scanner = createScanner(true, undefined, text);

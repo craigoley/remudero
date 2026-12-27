@@ -1764,6 +1764,21 @@ export function isCiFrictionTestFile(file: string): boolean {
   return /(?:^|\/)test\//.test(file) || /\.test\.[mc]?[jt]s$/.test(file);
 }
 
+/** Every commit `source` reaches with its parents, and the paths each one added. The unit journal keeps one saved
+ *  revision per past pass that read a file, so a range read per revision grew to about ten minutes a pass; these two
+ *  reads answer for every revision in seconds. */
+function readAdditions(git: CiFrictionGit, source: string): { parents: Map<string, string[]>; added: Map<string, string[]> } {
+  const parents = new Map(git(["rev-list", "--parents", source]).split("\n").filter(Boolean).map((line): [string, string[]] => {
+    const [commit = "", ...rest] = line.trim().split(" ");
+    return [commit, rest];
+  }));
+  const added = new Map(git(["log", "--diff-filter=A", "--name-only", "--format=%x01%H", source]).split("\x01").filter(Boolean).map((block): [string, string[]] => {
+    const [commit = "", ...paths] = block.split("\n").filter(Boolean);
+    return [commit, paths];
+  }));
+  return { parents, added };
+}
+
 /** Pin fetched main for literal source reads and declared workflow identities (W1-T6311).
  *  Missing paths are absence and failed git reads refuse the pass; a workflow shape it cannot name, or two
  *  owners it cannot tell apart, is a gap for that check alone ({@link OwnerSearch.workflowGaps}). */
@@ -1785,19 +1800,20 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
   const addedBy = new Map<string, number | undefined>();
   let squashes: { revision: string; byPr: Map<number, string> } | undefined;
   const squashDiffs = new Map<string, string[]>();
+  let history: { revision: string } & ReturnType<typeof readAdditions> | undefined;
   return {
     pin: () => gitCiFrictionOwnerSearch(git, refName),
     historyRevision: pinned,
     addedSince: (base) => {
       const source = pinned();
-      try {
-        git(["merge-base", "--is-ancestor", base, source]);
-      } catch {
-        // Exit 1 (not an ancestor) and an unknown object both mean the saved revision cannot vouch for its units, and
-        // both have one remedy: undefined reruns them, so no unit is reused on an unreadable history.
-        return undefined;
-      }
-      return new Set(git(["log", "--diff-filter=A", "--name-only", "--format=", `${base}..${source}`]).split("\n").filter(Boolean));
+      if (history?.revision !== source) history = { revision: source, ...readAdditions(git, source) };
+      const { parents, added } = history;
+      // A commit outside this history (not an ancestor, or unknown) cannot vouch for its units: undefined reruns them, so
+      // no unit is reused on a history that does not hold it.
+      if (!parents.has(base)) return undefined;
+      const before = new Set([base]);
+      for (const commit of before) for (const parent of parents.get(commit) ?? []) before.add(parent);
+      return new Set([...added].flatMap(([commit, paths]) => before.has(commit) ? [] : paths));
     },
     readSource: (file) => git(["show", `${pinned()}:${file}`]),
     addedByPr: (file) => {

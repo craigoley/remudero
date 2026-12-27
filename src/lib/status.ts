@@ -13,8 +13,9 @@ import { readFileSync as nodeReadFileSync } from "node:fs";
 import { gunzipSync as nodeGunzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { enterKeptRead } from "./kept-reads.js";
+import { keptLiveLedgerRows } from "./live-ledger-tail.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -919,8 +920,8 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
 
 /** {@link readLedgerLines}' return type: a plain array for every existing consumer, PLUS a `torn` count as a
  *  NON-ENUMERABLE own property (W1-T206) — non-enumerable so `assert.deepEqual` against a plain array literal
- *  keeps working, exactly like a real array's own `.length`. */
-export type LedgerLines = Array<Record<string, unknown>> & {
+ *  keeps working, exactly like a real array's own `.length`. The rows are read-only: the daemon's readers share them. */
+export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
   /**
@@ -975,6 +976,8 @@ export function readMergeCreditedTaskIds(
     readdirSync?: (dir: string) => string[];
     gunzipSync?: (buf: Buffer) => Buffer;
     readFileBuffer?: (p: string) => Buffer;
+    /** Where a rotation's credit rows come from; omitted ⇒ this process's memo, which is empty in a fresh one. */
+    rotationRecords?: LedgerRotationHook;
   } = {},
 ): { credited: Set<string>; filesRead: number; complete: boolean; budgetExhausted: boolean } {
   const credited = new Set<string>();
@@ -1013,13 +1016,13 @@ export function readMergeCreditedTaskIds(
       readLiveRecords: () => live,
       onRecord: take,
       satisfied: done,
-      rotationRecords: pass.rotationRecords,
+      rotationRecords: opts.rotationRecords ?? pass.rotationRecords,
     },
     fsDeps,
   );
   // Pruning keeps only the rotations this pass touched, so prune only after a walk that touched every
   // listed rotation: never after an early stop or a cap, and never over an injected directory listing.
-  if (fsDeps === undefined && !done() && (cap === undefined || read.archiveCount <= cap)) pass.complete();
+  if (opts.rotationRecords === undefined && fsDeps === undefined && !done() && (cap === undefined || read.archiveCount <= cap)) pass.complete();
   // `complete: false` means candidates are unresolved: new merges nothing has credited yet, or ids a cap hid.
   const complete = wanted.size === 0 ? true : outstanding <= 0;
   // W1-T3019: `budgetExhausted` separates "a CAP hid files we never opened" (absence UNPROVEN) from "the
@@ -1034,6 +1037,12 @@ export function createCreditScanMemo(): LedgerRotationMemo {
   return createLedgerRotationMemo((rows) => rows.filter(isMergeCreditLine), {
     pattern: /verdict/, holder: "status.credit-scan", durableDigest: { reducerVersion: "1" },
   });
+}
+/** The same digests for a {@link readMergeCreditedTaskIds} in a fresh process, whose memo is empty: each reader fills
+ *  them for the other. */
+export function creditScanDigests(stateDir: string): LedgerRotationHook {
+  return ledgerRotationDigests(stateDir, (rows) => rows.filter(isMergeCreditLine),
+    { holder: "status.credit-scan", reducerVersion: "1", rawPattern: /verdict/ }).rotationRecords;
 }
 const creditScanMemo = createCreditScanMemo();
 const syncCreditScanMemo = createLedgerRotationMemo((rows) => rows.filter(isMergeCreditLine), { pattern: /verdict/ });
@@ -1198,6 +1207,10 @@ export function readLedgerLines(
   // `present: false` is the whole point of this early return carrying metadata at all. The empty array itself
   // is unchanged, so no existing consumer moves.
   if (!ledgerFs.existsSync(path)) return withReadMeta(out, 0, false);
+  // The daemon already keeps these rows and reads only what was appended to them. They are shared, so no caller may change
+  // one; the array is the caller's own.
+  const kept = ledgerFs === realLedgerFs && !onTorn && !keep ? keptLiveLedgerRows(path) : undefined;
+  if (kept) return enterKeptRead("live-read", withReadMeta([...kept.rows], kept.torn, true), { entries: kept.rows.length, bytes: 0 });
   return parseLedgerContent(path, ledgerFs.readFileSync(path, "utf8"), onTorn, keep);
 }
 

@@ -13,8 +13,10 @@ import { renderAlertsSummary, type AlertsPollSummary } from "./ops.js";
 import { renderIssuesSummary, type IssuesPollSummary } from "./issues-intake.js";
 import { renderInboxPollSummary, type InboxPollSummary } from "./inbox.js";
 import type { RundownLine } from "./drain.js";
+import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OVERDUE_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
 import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
+import { isRiskWeekRow, riskExamWeekLine, riskStopWeekLine } from "./risk-judge-week.js";
 import type { LastSeenStore } from "./last-seen.js";
 import {
   decideMeasurementCadence,
@@ -30,6 +32,7 @@ import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
 import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
+import { AFTER_CHECK_STATE_FILE, afterCheckDigestValue } from "./after-check.js";
 
 /**
  * The daily digest (W1-T8): interrupts collapse into one daily message (MASTER-PLAN §4) instead
@@ -440,6 +443,8 @@ export interface DigestSummary {
   /** Every `sweep.repeat_escalated` trip — a PR whose verdict hasn't moved for
    *  `repeatDispositionBound` consecutive derivations on an unchanged head. */
   repeatEscalations?: RepeatEscalationDigestEntry[];
+  /** W1-T19179 — what became of each safety stop that a second model settled, and each one that held for two hours. */
+  safetyStops?: string[];
   /** Every `sweep.repair_filing_suppressed` trip (W1-T2416). */
   repairFilingsSuppressed?: RepairFilingSuppressedDigestEntry[];
   /** Count of `review.downgrade_suppressed` lines (W1-T178): a semantic-lane downgrade
@@ -782,6 +787,8 @@ export function summarize(lines: LedgerLine[], sinceIso: string): DigestSummary 
         });
       }
     }
+    const stop = safetyStopLine(l);
+    if (stop !== undefined && (summary.safetyStops ??= []).indexOf(stop) === -1) summary.safetyStops.push(stop);
     // W1-T2416's suppression row, read the same shape as `sweep.repeat_escalated` above.
     if (l.step === "sweep.repair_filing_suppressed") {
       const id = typeof l.id === "string" ? l.id : undefined;
@@ -869,6 +876,7 @@ export function renderDigest(s: DigestSummary, consoleBaseUrl?: string): string 
     ...(s.boardReview ? [`board review: ${renderBoardReviewSnapshot(s.boardReview)}`] : []),
     // Soft-composed like `board review` above; see the `repeatEscalations` field's doc.
     ...(s.repeatEscalations?.length ? [`stuck (repeat bound): ${renderRepeatEscalations(s.repeatEscalations)}`] : []),
+    ...(s.safetyStops?.length ? [`safety stops: ${s.safetyStops.join("; ")}`] : []),
     // Soft-composed like `stuck (repeat bound)` above; see the `repairFilingsSuppressed` field's doc.
     ...(s.repairFilingsSuppressed?.length
       ? [`repair filings suppressed (prior rejection): ${renderRepairFilingsSuppressed(s.repairFilingsSuppressed)}`]
@@ -887,6 +895,24 @@ export function renderDigest(s: DigestSummary, consoleBaseUrl?: string): string 
     renderPromptParts(s.promptParts),
   ];
   return lines.join("\n");
+}
+
+/** W1-T19179 — one safety-stop row in words; undefined for any other row. A dropped task names its fault here, since nobody was asked. */
+function safetyStopLine(row: LedgerLine): string | undefined {
+  const pr = typeof row.pr_url === "string" ? row.pr_url : `#${String(row.pr_number)}`;
+  const fault = Array.isArray(row.faults) && row.faults.length > 0 ? `: ${String(row.faults[0]).replace(/\s+/g, " ").slice(0, 200)}` : "";
+  switch (row.step) {
+    case RISK_STOP_CHECKED_STEP:
+      return row.decided_by === "second_opinion" && row.label === "false_alarm" ? `${pr} lifted, no real fault` : undefined;
+    case RISK_STOP_REBUILT_STEP:
+      return `${String(row.task_id)} built again after ${pr}${fault}`;
+    case RISK_STOP_DROP_STEP:
+      return `${String(row.task_id)} dropped after ${String(row.rebuilds)} rebuilds${typeof row.successor_origin === "string" ? ", a smaller task replaces it" : ""} (${pr})${fault}`;
+    case RISK_STOP_OVERDUE_STEP:
+      return `${pr} still held after ${Math.floor(Number(row.held_ms) / 3_600_000)} hours`;
+    default:
+      return undefined;
+  }
 }
 
 /** One line for {@link DigestSummary.repeatEscalations}, naming the verdict that would not move
@@ -1369,12 +1395,12 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   const read = readDigestWindow(ledgerPath, sinceIso, {
     keep: (row) => {
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
-      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP;
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskWeekRow(row);
     },
   });
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (typeof row.run_id !== "string") continue;
+    if (isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
     const runId = row.run_id;
     if (row.step === "fix.done") {
       const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
@@ -1388,7 +1414,10 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       runs.set(runId, { runId, taskClass: typeof row.task_class === "string" ? row.task_class : "unknown" });
     }
   }
-  if (runs.size === 0 && sessionIds.size === 0) return { lines: [], measured: false };
+  const riskRows = read.lines.filter(isRiskWeekRow);
+  const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189
+  // A week without a run or a session still says what the safety judge did.
+  if (runs.size === 0 && sessionIds.size === 0) return { lines: riskLines, measured: riskLines.length > 0 };
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
@@ -1396,6 +1425,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
+      ...riskLines,
     ],
     measured: true,
   };
@@ -1430,11 +1460,14 @@ export function runDigestCadenceReport(opts: {
   const lines = readLedgerLines(opts.ledgerPath);
   const summary = summarize(lines, opts.sinceIso);
   const retros = citeRetrosInWindow(lines, opts.sinceIso);
-  const deterministicItems = digestSummaryToDeterministicItems(summary, opts.sinceIso);
+  const now = systemClock.date();
+  // W1-T19273: read from the pass's own state file beside the ledger, never from ledger rows or archives. Report only.
+  const afterCheck: DeterministicDigestItem = { kind: "deterministic", label: "after-checks", value: afterCheckDigestValue(dirname(opts.ledgerPath), now.getTime()),
+    query: `read ${AFTER_CHECK_STATE_FILE} beside the ledger: scorecard.named of scorecard.merged, and judged[*] with verdict=="did_not_fall" and day>=yesterday` };
+  const deterministicItems = [...digestSummaryToDeterministicItems(summary, opts.sinceIso), afterCheck];
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
-  const now = systemClock.date();
   const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
   const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,7 +7,7 @@ import { gzipSync } from "node:zlib";
 
 import type { Config } from "#src/lib/config.js";
 import { buildMeasurementCadenceRow, measurementCadenceChildMain, noteMeasurementCadencePhase, readMeasurementCadenceCompletions, runMeasurementCadenceReportAsync, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
-import { readLedgerUnionBounded } from "#src/lib/status.js";
+import { createCreditScanMemo, creditScanDigests, readLedgerUnionBounded, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { auditMachineReleases, EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, RELEASE_AUDIT_MIN_RELEASES, runReleaseAudit } from "#src/lib/verify-human-release.js";
 import { buildMeasurementCadenceDaemonHooks, defaultVerifyHumanCadenceResult, rowsWithArchivedVerifyHumanVerdictsAsync, stageInboxProposalOnce } from "#test/helpers/run-task-test.js";
@@ -216,4 +216,29 @@ test("W1-T19160: an alert from an incomplete audit is raised all the same and na
   assert.deepEqual(audits(2), { open: [{ id, summary: alert!.detail + gap }], coverage: ["incomplete"] });
   assert.deepEqual(audits(0, 2), { open: [{ id, summary: alert!.detail }], coverage: ["complete", "incomplete"] },
     "an open alert keeps the text of the complete audit that raised it, and the later audit's row names its own gap");
+});
+
+test("W1-T19275: the verify-human step keeps each archive's merge credit and verdicts for the next run, and names its parts", async (t) => {
+  const { root, checkout, ledger } = fleet(t), state = join(root, "state");
+  const judged = row("verify_human.judged", "H", 4, { observed_state: "H@1", judge_decision: "backlog", judge_reason: "later" });
+  const archive = join(state, "ledger.2026-12-25T04-00-00-000Z.ndjson.gz");
+  writeFileSync(archive, gzipSync([...OTHERS, judged, row("verdict.merged", "K", 4, { verdict: "merged" })].map((r) => JSON.stringify(r)).join("\n")));
+  const whole = new Date(at(5));
+  utimesSync(archive, whole, whole);
+  const credited = [...readMergeCreditedTaskIds(ledger).credited].sort();
+  assert.ok(credited.includes("K") && credited.includes("B"), "the fixture's merges are credited");
+  await measurementCadenceChildMain(join(state, "measurement-cadence-child.json"), "RUN-PARTS", async () => {
+    const result = await defaultVerifyHumanCadenceResult(checkout, { claudeBin: "/unused", root } as Config, "VH-TEST");
+    assert.notEqual(result.status, "refused", result.refusedReason);
+    return {} as MeasurementCadenceRunResult;
+  });
+  assert.deepEqual(stepRows(state).map((r) => r.kind), ["verify_human_verdicts", "verify_human_credit", "verify_human_shards", "verify_human_rules", "verify_human_judge", "release_audit"]);
+  // The same name, size and time with nothing readable in it: only what the run kept can answer from here.
+  writeFileSync(archive, "x".repeat(statSync(archive).size));
+  utimesSync(archive, whole, whole);
+  assert.deepEqual(await rowsWithArchivedVerifyHumanVerdictsAsync(ledger, []), [judged]);
+  const next = readMergeCreditedTaskIds(ledger, { rotationRecords: creditScanDigests(state) });
+  assert.deepEqual([...next.credited].sort(), credited, "the next run credits the same tasks from the kept rows");
+  const daemon = await readMergeCreditedTaskIdsAsync(ledger, { memo: createCreditScanMemo() });
+  assert.deepEqual([[...daemon.credited].sort(), daemon.digestHits > 0], [credited, true], "and so does the daemon's own scan, which fills the same rows");
 });

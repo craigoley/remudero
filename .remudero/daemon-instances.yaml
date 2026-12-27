@@ -27,6 +27,12 @@
 # no-instance refusal. The registry being absent keeps the legacy default byte-for-byte, so an
 # older checkout is unaffected.
 #
+# W1-T16422 — INSTALL-HOST FIELDS ARE NOT CARRIED HERE: service_user, max_old_space_mb, service_name,
+# watchdog_service_name, watchdog_timer_name, launcher_path, revival_log, gh_app_id, gh_app_installation_id
+# and gh_app_private_key_path. `deploy/install-host-units.sh --instance` reads THIS file by default and
+# refuses without them; the operator overlay supplies them: RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml
+# (host step, not verified from this checkout).
+#
 # W1-T4863 — EACH INSTANCE OWNS ITS `claude_dir`; THE CREDENTIAL HAS ONE OWNER. D-11 rules nothing
 # mutable shared between cells, and three daemons writing one ~/.claude put their transcripts,
 # settings and token refreshes in a single directory. `claude_dir` is now distinct per instance:

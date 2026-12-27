@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { logRequestGuide, parseLogRequest } from "#src/lib/log-request.js";
@@ -21,6 +22,7 @@ import { answerLogRequests } from "#src/log-request-child.js";
 import { runChildMain } from "#src/run-child-main.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) };
@@ -140,4 +142,23 @@ test("a log request ranks what run children spent their CPU on, by kind and by f
   const [none] = await answerLogRequests(writeLedger([{ step: "run_child.spawned", ts: at }], { scope: t }).dir, [parsed.request]);
   assert.match(none!.facts[0]!, /No run child has written a CPU row/);
   assert.deepEqual(none!.tables, []);
+});
+
+test("W1-T19321: a function that ran from source is named by its file in this repository, whatever folder the child started from", async (t) => {
+  const own = (place: string): CpuProfile => ({ ...profileOf(40), nodes: [{ id: 1, callFrame: { functionName: "(root)", url: "", lineNumber: -1 }, children: [2] },
+    { id: 2, callFrame: { functionName: "loadPlan", url: `${pathToFileURL(REPO_ROOT).href}/${place}`, lineNumber: 2 } }] });
+  const modules: unknown[] = [];
+  for (const place of ["src/lib/plan.ts?tsx=1", "node_modules/yaml/dist/index.js"]) {
+    let row: Row = {};
+    await withRunChildCpu(async () => {}, (fields) => { row = fields; }, { session: fakeSession([own(place)]).session, readText: () => "" });
+    modules.push((row.top_callers as Row[])[0]!.module);
+    // Core reads the row after an update, from another folder: only the place inside the repository can still be known.
+    const moved = JSON.parse(JSON.stringify(row).replaceAll(pathToFileURL(REPO_ROOT).href, "file:///engines/older")) as Row;
+    const parsed = parseLogRequest(JSON.stringify({ instance: "core", form: "run_child_cpu", since: "2026-12-20T00:00:00.000Z" }));
+    assert.ok(parsed.ok);
+    const [answer] = await answerLogRequests(writeLedger([{ ...moved, step: RUN_CHILD_CPU_STEP, ts: "2026-12-20T03:00:00.000Z", kind: "measurement" }], { scope: t }).dir, [parsed.request]);
+    modules.push(answer!.tables.find((table) => table.title.startsWith("Functions by CPU"))!.rows[0]![2]);
+  }
+  assert.deepEqual(modules.filter((_, i) => i % 2 === 1), ["src/lib/plan.ts", "node_modules/yaml"]);
+  assert.equal(modules[0], "src/lib/plan.ts");
 });

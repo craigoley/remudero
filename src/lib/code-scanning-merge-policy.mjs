@@ -15,6 +15,10 @@ const unknown = reason => ({state:'unknown',mergeAllowed:false,reason});
 export const CODEQL_CONFIGURATION_NOT_FOUND = 'codeql-configuration-not-found';
 export const isCodeqlConfigurationWarning = check => check?.status === 'completed' && check.conclusion === 'neutral' &&
   typeof check.output?.title === 'string' && /^[1-9][0-9]* configurations? not found$/.test(check.output.title);
+/** W1-T14224: a finished analysis whose title parses but whose summary matches no layout below. It stays UNKNOWN and
+ *  grants nothing; the reason says the wording is unread, not that the analysis failed. */
+export const CODEQL_SUMMARY_WORDING_UNRECOGNIZED = 'codeql-summary-wording-unrecognized';
+const NEW_ALERTS_TITLE = /^([1-9][0-9]*) new alerts?(?: including ([1-9][0-9]*) (low|medium) severity security vulnerabilit(?:y|ies))?$/;
 // GitHub's real wording: a plural level above 1, 'Other Alerts:', and one exact optional 'too large' paragraph.
 // Only a Security Alerts section with no other section after it is followed by one extra blank line, then that paragraph
 // (SECURITY_ONLY_TOO_LARGE); every other section layout keeps SECTIONED's exact tail.
@@ -26,7 +30,7 @@ const SECTIONED = new RegExp(String.raw`${HEAD}(?:(Security Alerts:\n(?: \* [1-9
 const SECURITY_ONLY_TOO_LARGE = new RegExp(String.raw`${HEAD}(Security Alerts:\n(?: \* [1-9][0-9]* (?:low|medium)\n)+)\n\n${TOO_LARGE}${TAIL}`);
 
 function completeBelowThresholdSections(sections, title) {
-  const declared = /^([1-9][0-9]*) new alerts?(?: including ([1-9][0-9]*) (low|medium) severity security vulnerabilit(?:y|ies))?$/.exec(title ?? '');
+  const declared = NEW_ALERTS_TITLE.exec(title ?? '');
   if (!declared || !Number.isSafeInteger(Number(declared[1]))) return false;
   const levels = new Map(); let total = 0;
   for (const row of [sections[1] ?? '', sections[2] ?? ''].join('\n').matchAll(/^ \* ([1-9][0-9]*) (low|medium|error|warning|note)(s?)$/gm)) {
@@ -89,5 +93,8 @@ export function classifyCodeScanningMergePolicy(input) {
     return {state:'safe',mergeAllowed:true,reason:'trusted-complete-exact-head-below-security-threshold'};
   }
   if (isCodeqlConfigurationWarning(latest)) return unknown(CODEQL_CONFIGURATION_NOT_FOUND);
+  if (['success','failure'].includes(latest.conclusion) && NEW_ALERTS_TITLE.test(latest.output.title ?? '') && !qualityOnly && !sections) {
+    return unknown(CODEQL_SUMMARY_WORDING_UNRECOGNIZED);
+  }
   return unknown('security-analysis-failed-or-unrecognized');
 }

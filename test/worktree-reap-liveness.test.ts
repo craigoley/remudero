@@ -267,7 +267,7 @@ test("an UNREADABLE tree is kept as activity-unknown — the fail direction is f
   }
 });
 
-test("the reap rung LEDGERS an undecidable keep — the row that bounds disk growth", () => {
+test("the reap rung LEDGERS an undecidable keep — the row that bounds disk growth", async () => {
   // Criterion 3's "and why" half, driven through the REAL rung against a REAL ledger file. Logged
   // even though NOTHING was reaped, because the ordinary `worktree.reaped` row stays silent then.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-")));
@@ -282,7 +282,7 @@ test("the reap rung LEDGERS an undecidable keep — the row that bounds disk gro
 
     const ledgerPath = join(root, "ledger.ndjson");
     const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-    const summary = runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (step, extra) => {
+    const summary = await runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (step, extra) => {
       rows.push({ step, extra });
       writeFileSync(ledgerPath, `${JSON.stringify({ step, ...extra })}\n`, { flag: "a" });
     });
@@ -302,7 +302,7 @@ test("the reap rung LEDGERS an undecidable keep — the row that bounds disk gro
   }
 });
 
-test("cwd-unknown keep is recorded in the worktree-reap ledger row", (t) => {
+test("cwd-unknown keep is recorded in the worktree-reap ledger row", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-cwd-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const name = "run-W1-T16247-blind-cwd";
@@ -311,7 +311,7 @@ test("cwd-unknown keep is recorded in the worktree-reap ledger row", (t) => {
   utimesSync(entry, ago(120), ago(120));
 
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const summary = runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (step, extra) => {
+  const summary = await runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (step, extra) => {
     rows.push({ step, extra });
   }, {
     reap: (worktreesRoot, opts) => reapStaleWorktrees(worktreesRoot, {
@@ -326,7 +326,7 @@ test("cwd-unknown keep is recorded in the worktree-reap ledger row", (t) => {
   assert.equal(existsSync(entry), true);
 });
 
-test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper it runs", (t) => {
+test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper it runs", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-pid-ns-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const entry = join(root, "worktrees", "namespace-fixture");
@@ -336,7 +336,7 @@ test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper
   writeRunLock(entry, { pid: 42, run_id: "worktree", startedAt: new Date().toISOString(), pidNs });
   const pidNamespace = mock.fn(() => pidNs);
 
-  const summary = runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, () => {}, {
+  const summary = await runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, () => {}, {
     pidNamespace,
     reap: (worktreesRoot, opts) =>
       reapStaleWorktrees(worktreesRoot, { ...opts, isPidAlive: () => false, dryRun: true }),
@@ -346,7 +346,7 @@ test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper
   assert.deepEqual(summary.reaped, ["namespace-fixture"], "the dead same-namespace pid outranks recent activity");
 });
 
-test("known keeps do not create undecidable worktree-reap ledger rows", () => {
+test("known keeps do not create undecidable worktree-reap ledger rows", async () => {
   // A row on every healthy pass would be noise, and noise is how the W1-T181 outage stayed
   // invisible for hours. Only the keeps that bound disk get a line.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-quiet-")));
@@ -358,7 +358,7 @@ test("known keeps do not create undecidable worktree-reap ledger rows", () => {
     writeFileSync(join(entry, "src", "a.ts"), "fresh\n");
     touchNow(join(entry, "src", "a.ts"));
     const rows: string[] = [];
-    runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (s) => rows.push(s));
+    await runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (s) => rows.push(s));
     assert.equal(rows.includes("worktree.reap.undecidable"), false, "a recent-activity keep is silent");
     assert.equal(rows.includes("worktree.reaped"), false, "and nothing was reaped");
   } finally {
