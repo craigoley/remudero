@@ -21,7 +21,7 @@ import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import {
-  closeSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync,
+  accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
 } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -830,7 +830,8 @@ function unresolvedIdBlock(output: string): { lines: string[]; header: number; e
 }
 /** W1-T14187: an ops commit's task-id-existence red, less the unresolved ids its first parent already cites. Only a
  *  parent red with that block subtracts: a green, unreadable or timed-out parent leaves the commit's red standing. */
-function withoutInheritedIds(commit: PlanPrPreflightReading, parent: PlanPrPreflightReading): PlanPrPreflightReading {
+function withoutInheritedIds(commit: PlanPrPreflightReading, parent: FirstParentTaskIdsReading): PlanPrPreflightReading {
+  if ("dependencyProblem" in parent) return { ...commit, output: `${commit.output}\n${parent.dependencyProblem}` };
   const block = unresolvedIdBlock(commit.output);
   const parentBlock = parent.status === 1 && parent.timedOutMs === undefined ? unresolvedIdBlock(parent.output) : undefined;
   if (block === undefined || parentBlock === undefined) return commit;
@@ -1372,14 +1373,17 @@ export function approvePlanPrPreflight(input: PlanPrPreflightInput, checks: Plan
   });
 }
 
+type FirstParentTaskIdsReading = PlanPrPreflightReading | { dependencyProblem: string };
+
 /** {@link firstParentTaskIds} for {@link approvePlanPrPreflight}. */
-function firstParentTaskIdsSync(cwd: string, budgetMs: number, read: (tree: string) => PlanPrPreflightReading): PlanPrPreflightReading {
+function firstParentTaskIdsSync(cwd: string, budgetMs: number, read: (tree: string) => PlanPrPreflightReading): FirstParentTaskIdsReading {
   const parent = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-first-parent-`));
   const tree = join(parent, "tree");
   const realTree = join(realpathSync(parent), "tree");
   try {
     hostWorktreeGit(cwd, ["worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { timeout: budgetMs, killSignal: "SIGKILL" });
-    borrowNodeModules(cwd, tree);
+    const problem = borrowNodeModules(cwd, tree);
+    if (problem) return { dependencyProblem: problem };
     return read(tree);
   } catch (e) {
     return { status: null, output: errorText(e) };
@@ -1391,12 +1395,13 @@ function firstParentTaskIdsSync(cwd: string, budgetMs: number, read: (tree: stri
 /** W1-T14187: the task-id-existence reading of the first parent of `cwd`'s HEAD, taken in a second detached tree. A
  *  parent it cannot materialize or read has no verdict, so the commit's red stands. `cwd` can be a garden's worktree, so
  *  its git runs through the hardened leaf, which stops the whole process group at the budget. */
-async function firstParentTaskIds(cwd: string, budgetMs: number, read: (tree: string) => Promise<PlanPrPreflightReading>): Promise<PlanPrPreflightReading> {
+async function firstParentTaskIds(cwd: string, budgetMs: number, read: (tree: string) => Promise<PlanPrPreflightReading>): Promise<FirstParentTaskIdsReading> {
   const parent = await mkdtemp(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-first-parent-`));
   const tree = join(parent, "tree");
   try {
     await hostWorktreeGitAsync(cwd, ["worktree", "add", "--detach", "--quiet", tree, "HEAD^1"], { timeout: budgetMs, killSignal: "SIGKILL", processGroup: true });
-    borrowNodeModules(cwd, tree);
+    const problem = borrowNodeModules(cwd, tree);
+    if (problem) return { dependencyProblem: problem };
     return await read(tree);
   } catch (e) {
     return { status: null, output: errorText(e) };
@@ -1465,8 +1470,47 @@ function treeNotMaterialized(commitSha: string, e: unknown, budgetMs: number, pi
   killBudgetLeftovers(pid);
   return { ok: true, failures: [], unreadable: [], timedOut: [timedOutFinding("tree", budgetMs)] };
 }
-function borrowNodeModules(repoDir: string, tree: string): void {
-  if (existsSync(join(repoDir, "node_modules"))) symlinkSync(join(repoDir, "node_modules"), join(tree, "node_modules"));
+function validatePreflightDependencies(modules: string): void {
+  if (!statSync(modules).isDirectory()) throw new Error(`${modules} is not a directory`);
+  const localRequire = createRequire(join(dirname(modules), "package.json"));
+  // The plan lint and shard census load tsx. The plan readers use yaml, including
+  // the task-id check's feedback classification. Resolve both through package-level links.
+  for (const name of ["tsx", "yaml"]) {
+    const localPackage = realpathSync(join(modules, name));
+    const entry = realpathSync(localRequire.resolve(name));
+    if (!entry.startsWith(localPackage + sep) || !statSync(entry).isFile()) {
+      throw new Error(`${name} does not resolve to a file in ${localPackage}`);
+    }
+    accessSync(entry, constants.R_OK);
+  }
+}
+
+function borrowNodeModules(repoDir: string, tree: string): string | undefined {
+  const destination = join(tree, "node_modules");
+  try {
+    if (lstatSync(destination, { throwIfNoEntry: false }) === undefined) {
+      const donor = resolve(repoDir, "node_modules");
+      if (lstatSync(donor, { throwIfNoEntry: false }) === undefined) return undefined;
+      validatePreflightDependencies(donor);
+      try {
+        symlinkSync(donor, destination, "dir");
+        return undefined;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        // A competing creator owns the entry. Check it just like a hook's entry.
+      }
+    }
+    validatePreflightDependencies(destination);
+  } catch (error) {
+    const reason = errorText(error).split("\n")[0];
+    return `preflight dependencies at ${destination} are unusable: ${reason}`;
+  }
+  return undefined;
+}
+
+function dependencyPreflightHold(firstLine: string): PlanPrPreflightResult {
+  // Dependency provisioning can recover without a commit change, so let the lane retry this commit.
+  return { ok: true, failures: [], unreadable: [], timedOut: [{ check: "tree", firstLine, couldNotRun: true }] };
 }
 
 function dropOrphanedWorktreeAdmin(tree: string, realTree: string, gitCommonDir: string): void {
@@ -1529,7 +1573,8 @@ export function planPrPreflightAtCommit(
     } catch (e) {
       return treeNotMaterialized(commitSha, e, budgetMs); // failed or killed: it names which, unreadable or timedOut
     }
-    borrowNodeModules(repoDir, tree);
+    const problem = borrowNodeModules(repoDir, tree);
+    if (problem) return dependencyPreflightHold(problem);
     return planPrPreflight({ cwd: tree, ...pr, ...(codeRoot === undefined ? {} : { codeRoot }) }, checks);
   } finally {
     removeTemporaryWorktreeSync(repoDir, parent, tree, realTree);
@@ -1579,7 +1624,8 @@ export async function planPrPreflightAtCommitAsync(
       }
       return result;
     }
-    borrowNodeModules(repoDir, tree);
+    const problem = borrowNodeModules(repoDir, tree);
+    if (problem) return dependencyPreflightHold(problem);
     return await planPrPreflightAsync({ cwd: tree, ...pr, ...(codeRoot === undefined ? {} : { codeRoot }) }, checks);
   } finally {
     if (!leaveTreeForSafety) {
