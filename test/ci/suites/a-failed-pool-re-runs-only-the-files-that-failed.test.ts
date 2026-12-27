@@ -34,7 +34,7 @@ test("waits for it", () => new Promise((resolve) => setTimeout(resolve, 200)));
 /** Runs a fast shard over `files`, and returns its status, its log and the files that each child was given. */
 function runShard(t: TestContext, files: Record<string, string>): { status: number; log: string; runs: Array<{ pool: boolean; files: string[] }> } {
   const root = ownedFixtureDir(t, "pool-rerun").dir;
-  const all = { ...files, "test/setup/tmp-hygiene.ts": "", "package.json": `{"type":"module"}`, "scripts/test-tier-manifest.json": `{"thresholdMs":5000,"files":{}}` };
+  const all = { ...files, "test/setup/tmp-hygiene.ts": "", "package.json": `{"type":"module","imports":{"#lib/*":"./lib/*"}}`, "scripts/test-tier-manifest.json": `{"thresholdMs":5000,"files":{}}` };
   for (const [path, body] of Object.entries(all)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), body);
@@ -78,7 +78,7 @@ test("a failed pool re-runs every file when a shared helper defines the failing 
   const { log, runs } = runShard(t, {
     ...SOUND,
     "lib/check.ts": `${TEST}export const check = (): void => { test("from a helper", () => assert.ok(false)); };\n`,
-    "test/c.test.ts": `import { check } from "../lib/check.js";\ncheck();\n`,
+    "test/c.test.ts": `import { check } from "#lib/check.ts";\ncheck();\n`,
     "test/e.test.ts": FAILS,
   });
   assert.equal(runs[1]!.files.length, 5, log);
