@@ -5,7 +5,8 @@
 # use: what the row feeds, one of state | join | lifecycle | rate | total | other. A module with several uses records
 #   the counted one. A verdict reached only through a worker assignment is a join.
 # source: s13 (MASTER-PLAN §13's class) or per-module-read (evidence quotes census-matching lines of the module).
-# src/lib/auto-triage.ts has no row: it reads verdict rows through a step list, which this grep does not match.
+# outside_census: per-module reads of modules that use verdict rows but no longer match the grep, so their evidence
+#   cannot match it either. `modules:` stays exactly the grep's hit set; a row moves there if its module matches again.
 modules:
   - module: src/cli/commands/run-task-verb.ts
     source: per-module-read
@@ -438,3 +439,12 @@ modules:
       - 'row.step === "verdict" && streakRefusal(row) !== undefined),'
       - 'const terminalRows = taskRows.filter((row) => row.step === "verdict");'
     reason: 'Lifetime accounting and lifetime-pressure evidence count a task''s runs and terminal verdicts, excluding only what streakRefusal names without run context.'
+outside_census:
+  - module: src/lib/auto-triage.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "triage.closure_queued", "verdict"] as const;'
+      - '} else if (row.task_id === taskId && TRIAGE_PROGRESS.has(row.step)) {'
+    reason: 'A verdict row for the triage task ends its run of failed fires for backoff, and the row itself is never counted.'
