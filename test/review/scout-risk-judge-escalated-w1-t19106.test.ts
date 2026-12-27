@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { runRiskJudge } from "#src/lib/risk-judge.js";
+import { riskJudgmentAtHead } from "#src/lib/risk-judgment-gate.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 test("W1-T19106: the symptom is still recorded when its failure occurs", async (t) => {
   const ledgerPath = join(ownedFixtureDir(t, "risk-judge-escalated").dir, "ledger.ndjson");
   const prNumber = 42;
+  const prUrl = "https://github.com/owner/repo/pull/42";
   const headSha = "a1".repeat(20);
   const issueUrl = "https://github.com/owner/ops/issues/17";
 
@@ -37,4 +39,5 @@ test("W1-T19106: the symptom is still recorded when its failure occurs", async (
   assert.equal(receipt.pr_number, prNumber);
   assert.equal(receipt.head_sha, headSha);
   assert.equal(receipt.issue_url, issueUrl);
+  assert.deepEqual(riskJudgmentAtHead(rows, { prNumber, prUrl, headSha }), { state: "stopped", issueUrl });
 });
