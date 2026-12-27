@@ -1,0 +1,111 @@
+/** W1-T19450: a lag in deploy logic is first a request to restart in place, and only then a recycle that pauses the fleet. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const DAEMON_HEAD = "0".repeat(39) + "1";
+const INSTALLER = join(REPO_ROOT, "deploy/install-host-units.sh");
+const nowS = (): number => Math.floor(Date.now() / 1000);
+const read = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
+
+function executable(path: string, body: string): void {
+  writeFileSync(path, `#!/usr/bin/env bash\n${body}\n`);
+  chmodSync(path, 0o755);
+}
+
+/** A busy daemon at sha 1 that lacks the deploy logic of the install checkout at sha 2, three hours into its lag. */
+function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; requestFails?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}lag-restart-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "state-root"), daemon = join(state, "remudero"), install = join(state, "daemon-install"), stubs = join(root, "stubs");
+  const recycled = join(root, "recycled"), requested = join(root, "requested"), revivals = join(root, "revivals"), path = join(root, "launcher");
+  for (const dir of [stubs, join(daemon, ".git"), join(daemon, "bin"), join(daemon, "src"), join(install, ".git"), join(install, "deploy"),
+    join(state, "state", "inflight"), join(state, "worktrees")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(daemon, "src", "run-task.ts"), "export {};\n");
+  executable(join(daemon, "bin", "rmd"), `case " $* " in *" --request-restart "*) ${opts.requestFails ? "exit 3" : `echo "$*" >> '${requested}'; echo asked`} ;; esac`);
+  executable(join(install, "deploy", "recycle-container.sh"), `echo ran >> '${recycled}'`);
+  executable(join(stubs, "git"), `if [ "$1" = -C ]; then tree="$2"; shift 2; else tree="$PWD"; fi
+case "$1" in
+  status|fetch|log|show|rev-list) : ;;
+  merge-base|merge) exit 1 ;;
+  symbolic-ref) echo main ;;
+  rev-parse) if [ "$2" = --show-toplevel ]; then echo "$tree"; elif [ "$tree" = '${daemon}' ]; then printf '%040d\\n' 1; else printf '%040d\\n' 2; fi ;;
+  diff) case "$*" in *' -- deploy/recycle-container.sh '*) exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
+  *) exit 2 ;;
+esac`);
+  executable(join(stubs, "docker"), `case "$1" in
+  ps) echo healthy-container ;;
+  top) echo "PID COMMAND"; echo '7 node /tools/claude --output-format stream-json' ;;
+  inspect) echo unknown ;;
+  *) exit 1 ;;
+esac`);
+  const github = ghShim([{ when: "", exit: 1 }]);
+  t.after(() => rmSync(github.dir, { recursive: true, force: true }));
+  const rendered = spawnSync("bash", [INSTALLER, "--install"], { encoding: "utf8", env: { ...process.env, RMD_STATE_DIR: state,
+    RMD_UNIT_DIR: join(root, "units"), RMD_BIN_DIR: join(root, "bin"), RMD_LAUNCHER_PATH: path, RMD_REVIVAL_LOG: revivals, RMD_NODE_MAX_OLD_SPACE_MB: "8192" } });
+  assert.equal(rendered.status, 0, rendered.stderr);
+  const mark = join(state, "state", "deploy-logic-lag"), since = nowS() - 3 * 3600;
+  writeFileSync(mark, `${since} ${DAEMON_HEAD}\n`);
+  return {
+    since, stateDir: join(state, "state"),
+    mark: () => read(mark).trim(), setMark: (text: string) => writeFileSync(mark, `${text}\n`),
+    recycles: () => read(recycled).split("\n").filter(Boolean).length,
+    requests: () => read(requested).split("\n").filter(Boolean),
+    revivals: () => read(revivals),
+    tick: () => {
+      const run = spawnSync("bash", [path], { encoding: "utf8", cwd: root, timeout: 30_000, env: { ...process.env, PATH: `${stubs}:${github.dir}:${process.env.PATH}` } });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      return run.stdout + run.stderr;
+    },
+  };
+}
+
+test("W1-T19450 criterion 1: a lag past its bound asks for one restart in place and runs no recycle", (t) => {
+  const host = laggingHost(t);
+  assert.match(host.tick(), /deploy-logic lag 108\d\ds at 0+1; restart in place requested, no recycle this tick/);
+  assert.deepEqual(host.requests(), [`progress-watchdog --request-restart --state-root ${host.stateDir}`]);
+  assert.match(host.mark(), new RegExp(`^${host.since} ${DAEMON_HEAD} asked \\d+$`));
+  assert.match(host.revivals(), /watchdog-restart-in-place deploy-logic-lag head=0+1 asked/);
+
+  assert.match(host.tick(), /a restart in place was asked for \d+s ago; a recycle waits 1800s for it/);
+  assert.equal(host.requests().length, 1, "the next tick asks no second time");
+  assert.equal(host.recycles(), 0);
+});
+
+test("W1-T19450 criterion 2: a request the daemon has not answered in time is followed by a recycle", (t) => {
+  const host = laggingHost(t);
+  host.setMark(`${host.since} ${DAEMON_HEAD} asked ${nowS() - 1801}`);
+  assert.match(host.tick(), /the daemon never restarted onto it; recycling remudero-daemon/);
+  assert.equal(host.recycles(), 1);
+  assert.deepEqual(host.requests(), []);
+  assert.match(host.mark(), / recycled$/);
+});
+
+test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an unreadable mark each recycle at once", (t) => {
+  for (const [why, opts, flag] of [
+    ["a launch file changed", { launchFileChanged: true }, ""],
+    ["the request could not be written", { requestFails: true }, ""],
+    ["the ask time is unreadable", {}, " asked soon"],
+    ["the ask time is in the future", {}, ` asked ${nowS() + 3600}`],
+  ] as const) {
+    const host = laggingHost(t, opts);
+    host.setMark(`${host.since} ${DAEMON_HEAD}${flag}`);
+    const output = host.tick();
+    assert.equal(host.recycles(), 1, `${why}\n${output}`);
+    assert.deepEqual(host.requests(), [], why);
+  }
+});
+
+test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", () => {
+  const listed = /^DEPLOY_LAUNCH_PATHS=\(([^)]*)\)/m.exec(readFileSync(INSTALLER, "utf8"))?.[1].split(/\s+/).filter(Boolean) ?? [];
+  const recycle = readFileSync(join(REPO_ROOT, "deploy/recycle-container.sh"), "utf8");
+  const loaded = [...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`);
+  assert.ok(loaded.length > 5, "the scripts it loads were found");
+  assert.deepEqual([...listed].sort(), [...new Set(["deploy/recycle-container.sh", ...loaded])].sort());
+});
