@@ -1334,7 +1334,7 @@ export function buildDepReviewEscalation(args: {
   title: string;
   body: string;
   semverLevel: SemverLevel;
-  hold?: { headSha: string; redChecks: string[]; advisoryRed?: string[]; refresh?: DependabotRefreshRecord; progress?: string;
+  hold?: { headSha: string; redChecks: string[]; reason?: string; advisoryRed?: string[]; refresh?: DependabotRefreshRecord; progress?: string;
     /** W1-T16242: the red dependency scans that name advisories this bump introduces, and who to mention. */
     introducedAdvisories?: Record<string, string[]>; operatorLogins?: readonly string[] };
 }): Escalation {
@@ -1382,7 +1382,7 @@ export function buildDepReviewEscalation(args: {
       summary: `Stalled dependency review hold: ${args.title}`,
       detail: [
         `Dependabot PR ${args.prUrl} is held on head ${args.hold.headSha}.`,
-        `Blocker: required check(s) not green: ${args.hold.redChecks.join(", ")}.`,
+        `Blocker: ${args.hold.redChecks.length > 0 ? `required check(s) not green: ${args.hold.redChecks.join(", ")}` : args.hold.reason ?? "check evidence is not green"}.`,
         ...(args.hold.advisoryRed?.length ? [`Advisory red, not holding (still visible on the PR): ${args.hold.advisoryRed.join(", ")}.`] : []),
         ...(refresh === undefined ? [] : refreshEscalationLines(refresh)),
         ...(args.hold.progress === undefined ? [] : [args.hold.progress]),
@@ -1426,7 +1426,7 @@ export function buildDepReviewEscalation(args: {
   };
 }
 
-type HoldRemedyKind = "refresh" | "proposal";
+type HoldRemedyKind = "refresh" | "proposal" | "checks";
 interface HoldRemedyProgress {
   active: boolean;
   evidence: string;
@@ -1480,14 +1480,14 @@ export async function proposalTaskLedgerRows(
 
 function validGaps(gaps: Partial<Record<HoldRemedyKind, number>>): boolean {
   return !!gaps && typeof gaps === "object" && !Array.isArray(gaps) &&
-    Object.entries(gaps).every(([kind, gap]) => ["refresh", "proposal"].includes(kind) &&
+    Object.entries(gaps).every(([kind, gap]) => ["refresh", "proposal", "checks"].includes(kind) &&
       typeof gap === "number" && Number.isFinite(gap) && gap >= 0);
 }
 
 function validHoldProgress(progress: HoldProgress): boolean {
   return !!progress && typeof progress.fingerprint === "string" && Number.isFinite(progress.lastChangedMs) &&
     !!progress.remedies && typeof progress.remedies === "object" && !Array.isArray(progress.remedies) &&
-    Object.entries(progress.remedies).every(([kind, remedy]) => ["refresh", "proposal"].includes(kind) &&
+    Object.entries(progress.remedies).every(([kind, remedy]) => ["refresh", "proposal", "checks"].includes(kind) &&
       !!remedy && typeof remedy.active === "boolean" && typeof remedy.evidence === "string" &&
       Number.isFinite(remedy.lastChangedMs) && Number.isFinite(remedy.longestGapMs) && remedy.longestGapMs >= 0);
 }
@@ -1617,6 +1617,9 @@ export async function reconcileDepReviewHold(args: {
     .sort((a, b) => a.feedbackId.localeCompare(b.feedbackId))
     .map(async p => ({ ...p, progress: await args.proposalProgress?.(p.feedbackId) ?? { evidence: "captured", terminal: false } })));
   const evidence: Partial<Record<HoldRemedyKind, { active: boolean; value: unknown }>> = {};
+  if (args.result.redChecks.length === 0 && Object.keys(args.result.introducedAdvisories ?? {}).length === 0) {
+    evidence.checks = { active: true, value: args.result.reason };
+  }
   if (refresh) evidence.refresh = { active: !refresh.updateFailed && (refresh.answer !== "refused" || refresh.via === "update-branch"), value: refresh };
   if (proposals.length) evidence.proposal = { active: proposals.some(p => !p.progress.terminal), value: proposals };
   const fingerprint = JSON.stringify([args.headSha, [...args.result.redChecks].sort(), attempts, refresh, proposals]);
@@ -1661,7 +1664,7 @@ export async function reconcileDepReviewHold(args: {
   const issueUrl = escalate(buildDepReviewEscalation({
     ...args,
     semverLevel: args.result.semverLevel,
-    hold: { headSha: args.headSha, redChecks: args.result.redChecks, advisoryRed: args.result.advisoryRed, ...refreshFor(state, args.headSha),
+    hold: { headSha: args.headSha, redChecks: args.result.redChecks, reason: args.result.reason, advisoryRed: args.result.advisoryRed, ...refreshFor(state, args.headSha),
       progress: `Fingerprint unchanged since ${fixedClock(state.progress.lastChangedMs).iso()}; remedy state: ${remedyState}.` },
   }), args.escalationDeps());
   if (!issueUrl) throw new Error("dependency hold escalation not delivered; retry after the issue read recovers");
