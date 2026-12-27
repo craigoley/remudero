@@ -38,30 +38,31 @@
 # R148: the gather names 2 recons without a spec (W1-T16439, W1-T18309; R147: 14), yet fourteen harvest items from this window's
 # recons (W1-T14835, W1-T16422, W1-T16438, W1-T16439, W1-T16440, W1-T16453, W1-T16836, W1-T17172, W1-T19192, W1-T19249, W1-T19252,
 # W1-T19273, W1-T19274, W1-T19285) ask a later rung for their own ops-catalog record, so the counter reads a narrower population.
-#
-# W1-T19332 recon report for W1-T14835, checked against origin/main through 08885266f6e85dd45e2d129b3338ae1cbdb1b810.
-# No commit reachable from that tip carries the trailer Remudero-Task: W1-T14835.
-# The recovered console change had not landed by that tip. None of the five locally visible
-# commits carrying the trailer is an ancestor of main, and none of the seven recovered file
-# versions occurs in main's path history. Main still lacks the recovered catalog helpers
-# and the catalog arguments to createTaskView and createWorkstreamsView in the read-model worker.
-# Recovery commit f23c1297e156d1785a06a2a0a42b2c86db38e04e preserves the seven src/lib files:
-#   src/lib/feedback-view.ts
-#   src/lib/panel-graph.ts
-#   src/lib/read-model-slow-lane.ts
-#   src/lib/read-model-worker.ts
-#   src/lib/repo-dashboard-route.ts
-#   src/lib/task-view.ts
-#   src/lib/workstreams-view.ts
-# It also adds test/plan/the-console-views-read-the-composed-catalog.test.ts.
-# Its child 085c9b1395e4471f581bad2faf8b1f78601d29ee revises only that test.
-# Both commits are reviewable from this checkout. The original dirty worktree is unavailable
-# for a byte-for-byte comparison with the recovered patch.
-# typecheck PASS on origin/main at 5cb0eaed36d48ec94d89dc4c1dde44bdc1c40ac2, the tip at the start of this investigation.
-# CI shard 1 ran `npx tsc -p tsconfig.json --noEmit` successfully in GitHub Actions push run 52069435249. No first error line.
-# https://github.com/craigoley/remudero/actions/runs/52069435249
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
 falsifier: 'grep: plan/tasks.d in src/lib/compaction.ts'
 source: 'R44 mint'
+recon_report: |
+  W1-T19332 checked origin/main through 5e38a46d9008367b43b41fe0c7190a869eb99b79.
+  The search for Remudero-Task: W1-T14835 in the recon report found no commit carrying that trailer on origin/main.
+  The recovered console change had not landed by that tip. None of the seven recovered file versions occurs in main's
+  path history from the recovery commit's parent (273563c0fe27522360713c0429625348c01a4771) through that tip.
+  Main still lacks the recovered catalog helpers and the catalog arguments to createTaskView and createWorkstreamsView
+  in the read-model worker.
+
+  Recovered files (seven src/lib in the recon report and one test) from commit f23c1297e156d1785a06a2a0a42b2c86db38e04e:
+    src/lib/feedback-view.ts
+    src/lib/panel-graph.ts
+    src/lib/read-model-slow-lane.ts
+    src/lib/read-model-worker.ts
+    src/lib/repo-dashboard-route.ts
+    src/lib/task-view.ts
+    src/lib/workstreams-view.ts
+    test/plan/the-console-views-read-the-composed-catalog.test.ts
+  Its child 085c9b1395e4471f581bad2faf8b1f78601d29ee revises only that test.
+  Both commits are reviewable from this checkout. Byte-for-byte identity with the original dirty files is unverified.
+
+  The typecheck in the recon report passed at origin/main head 5e38a46d9008367b43b41fe0c7190a869eb99b79.
+  The Typecheck step completed successfully on all eight CI shards in the push run for that commit. There was no first error line.
+  https://github.com/craigoley/remudero/actions/runs/52072074482
