@@ -12386,6 +12386,9 @@ export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): S
     if (run !== undefined && gateRuns.has(run)) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
+    // W1-T19419: the gate reads check runs only, so a commit status (remudero/ci-judge posts one on every red head) can't
+    // change its answer. A restart for one only made the repair wait.
+    if (c.context !== undefined && c.name === undefined) continue;
     if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
     if (!latest || c.startedAt > (latest.startedAt ?? "")) latest = c;
   }
