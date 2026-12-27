@@ -3134,6 +3134,11 @@ export interface TaskFileInput {
   newFile?: true;
   /** Files with the same group key must be staged and published together. */
   atomicGroup?: string;
+  /**
+   * W1-T16453: the blob of `relPath` the caller built this edit from (null for a new file). Staging refuses the edit when
+   * origin/main holds another blob there. Absent, staging reads main's blob as the edit's base.
+   */
+  baseBlob?: string | null;
 }
 
 export interface TaskFileRefusal {
@@ -3773,6 +3778,10 @@ export async function landTaskFilesAsync(root: string, inputs: readonly TaskFile
   return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), releaseGitAsync }), preflight);
 }
 
+/** W1-T16453: why an edit built on `built` is refused while origin/main holds `main` at `relPath`. */
+const movedBaseText = (relPath: string, built: string | null, main: string | null): string =>
+  `origin/main changed ${relPath} after this edit was built (built on ${built ?? "no file"}, main holds ${main ?? "no file"}); the copy on main stands`;
+
 function* taskFilesLandingSteps(
   root: string,
   inputs: readonly TaskFileInput[],
@@ -4099,9 +4108,14 @@ function* taskFilesLandingSteps(
         continue;
       }
       const files: Array<Tested & { content: string; baseBlob: string | null }> = [];
+      let builtOnOldBlob: string | undefined;
       for (const input of members) {
         const baseBlob = yield* mainBlobOf(input.relPath);
         if ((baseBlob === null) !== (input.newFile === true)) break;
+        if (input.baseBlob !== undefined && input.baseBlob !== baseBlob) {
+          builtOnOldBlob = movedBaseText(input.relPath, input.baseBlob, baseBlob);
+          break;
+        }
         const tmpFile = join(scratch, "atomic-input");
         writeFileSync(tmpFile, input.content);
         const blob = (yield* net.git(["hash-object", "-w", tmpFile], { env })).trim();
@@ -4109,7 +4123,7 @@ function* taskFilesLandingSteps(
         files.push({ ...input, blob, baseBlob });
       }
       if (files.length !== members.length) {
-        refusal("origin/main changed a path of the atomic landing");
+        refusal(builtOnOldBlob ?? "origin/main changed a path of the atomic landing");
         continue;
       }
       const verdict = yield* verdictOf(files);
@@ -4156,6 +4170,10 @@ function* taskFilesLandingSteps(
       baseBlob = yield* mainBlobOf(relPath);
       if (baseBlob === null && !input.newFile) {
         yield* refuse(`origin/main does not hold ${relPath}; this landing takes only an edit of a task file that exists`);
+        continue;
+      }
+      if (input.baseBlob !== undefined && input.baseBlob !== baseBlob) {
+        yield* refuse(movedBaseText(relPath, input.baseBlob, baseBlob));
         continue;
       }
       const stagedAbs = queued().find((f) => f.relPath === relPath)?.abs ?? join(taskFilesPendingRoot(stateRoot), relPath);
@@ -4554,6 +4572,31 @@ function* taskFilesLandingSteps(
     // W1-T13209: the preflight takes minutes and another caller may have opened the pull request meanwhile.
     const sealedAfter = yield* sealed();
     if (sealedAfter) return sealedAfter;
+
+    // W1-T16453: the preflight took minutes, and the staging read of main is memoised, so read main again through a fresh
+    // fetch. The push stays leased to this branch only: the interval after this read is narrowed, not closed.
+    const movedOnMain: Array<{ file: (typeof landing)[number]; main: string | null }> = [];
+    yield* net.git(["fetch", "origin", "--quiet"]);
+    const latestMain = (yield* net.git(["rev-parse", "origin/main"])).trim();
+    for (const file of landing) {
+      let main: string | null;
+      try {
+        main = (yield* net.git(["rev-parse", `${latestMain}:${file.relPath}`])).trim();
+      } catch {
+        main = null; // main does not hold the path
+      }
+      if (main !== file.baseBlob) movedOnMain.push({ file, main });
+    }
+    if (movedOnMain.length > 0) {
+      for (const { file, main } of movedOnMain) {
+        yield* setAside(file, {
+          reason: `origin/main changed ${file.relPath} while the plan preflight ran (base ${file.baseBlob}, main ${main ?? "deleted"}); the copy on main stands`,
+        }, main);
+      }
+      const gone = new Set(movedOnMain.map(({ file }) => file.relPath));
+      if (queued().length === 0) return yield* nothingToRebuild();
+      return hold(`origin/main moved ${[...gone].join(", ")} during the plan preflight, so those edits were set aside and nothing is pushed`);
+    }
 
     // ── push once, then open the pull request ──
     const paths = landing.map((f) => f.relPath);
