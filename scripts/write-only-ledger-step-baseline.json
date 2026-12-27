@@ -351,7 +351,6 @@
     "feedback_docket.duplicate",
     "feedback_docket.error",
     "feedback_docket.replay_packets_unavailable",
-    "field-trials.refresh",
     "fix-lane.evidence_unreadable",
     "fix-lane.origins_degraded",
     "flake_incident.gardener_failed",
