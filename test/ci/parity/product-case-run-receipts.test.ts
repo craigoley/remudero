@@ -427,105 +427,115 @@ test("W1-T10865: replay restart and concurrent edits retain one receipt — evid
   for (const id of retained) assert.ok(after.value.stageEvidence.some(item => item.id === id));
 });
 
-test("W1-T10865: failed incomplete foreign and stale evidence cannot pass — hosted controls", async t => {
-  const nativeStatus = (state: string, login = trusted) => ({ context: "remudero-review", state,
-    creator: { login, type: "Bot" } });
-  const green = { statuses: [nativeStatus("success")] };
-  const statusSnapshots = [
-    ["later failure", green, { statuses: [nativeStatus("success"), { context: "test", state: "failure" }] }, "succeeded", "success"],
-    ["later full page", green, { statuses: Array.from({ length: 100 }, () => nativeStatus("success")) }, "succeeded", "success"],
-    ["later truncated total", green, { total_count: 100, statuses: [nativeStatus("success")] }, "succeeded", "success"],
-    ["later unreadable response", green, "unreadable", "succeeded", "success"],
-    ["later forged poster", green, { statuses: [nativeStatus("success", "stranger")] }, "succeeded", "success"],
-    ["forged snapshot cannot borrow later provenance", { statuses: [nativeStatus("success", "stranger")] }, green, "unknown", "absent"],
-    ["failed snapshot cannot borrow later provenance", { statuses: [nativeStatus("failure")] }, green, "failed", "failure"],
-    ["pending snapshot cannot borrow later provenance", { statuses: [nativeStatus("pending")] }, green, "running", "pending"],
-    ["full snapshot cannot borrow later provenance", { statuses: Array.from({ length: 100 }, () => nativeStatus("success")) }, green, "unknown", "unknown"],
-  ] as const;
-  for (const [name, first, later, outcome, review] of statusSnapshots) await t.test(name, async t => {
+const nativeStatus = (state: string, login = trusted) => ({ context: "remudero-review", state,
+  creator: { login, type: "Bot" } });
+const green = { statuses: [nativeStatus("success")] };
+const statusSnapshots = [
+  ["later failure", green, { statuses: [nativeStatus("success"), { context: "test", state: "failure" }] }, "succeeded", "success"],
+  ["later full page", green, { statuses: Array.from({ length: 100 }, () => nativeStatus("success")) }, "succeeded", "success"],
+  ["later truncated total", green, { total_count: 100, statuses: [nativeStatus("success")] }, "succeeded", "success"],
+  ["later unreadable response", green, "unreadable", "succeeded", "success"],
+  ["later forged poster", green, { statuses: [nativeStatus("success", "stranger")] }, "succeeded", "success"],
+  ["forged snapshot cannot borrow later provenance", { statuses: [nativeStatus("success", "stranger")] }, green, "unknown", "absent"],
+  ["failed snapshot cannot borrow later provenance", { statuses: [nativeStatus("failure")] }, green, "failed", "failure"],
+  ["pending snapshot cannot borrow later provenance", { statuses: [nativeStatus("pending")] }, green, "running", "pending"],
+  ["full snapshot cannot borrow later provenance", { statuses: Array.from({ length: 100 }, () => nativeStatus("success")) }, green, "unknown", "unknown"],
+] as const;
+
+const nativeIdentityObservations = ["matching", "foreign head", "foreign repository", "changed state", "missing actor"];
+
+const scenarios = [
+  ["empty required set", "protection/required_status_checks", { contexts: [], checks: [] }, "unknown"],
+  ["truncated check page", "/check-runs", { total_count: 100, check_runs: [] }, "unknown"],
+  ["truncated status page", "/status", { total_count: 100, statuses: [] }, "unknown"],
+  ["truncated reviews", "pulls/8/reviews", Array.from({ length: 100 }, () => ({ state: "COMMENTED", commit_id: "a".repeat(40), user: null })), "unknown"],
+  ["unknown conclusion", "/check-runs", { check_runs: [{ id: 1, name: "test", head_sha: "CURRENT_HEAD", status: "completed", conclusion: "new-unrecognized-result" }] }, "unknown"],
+  ["one arbitrary green", "/check-runs", { check_runs: [] }, "running"],
+  ["missing second required context", "/check-runs", { check_runs: [{ id: 1, name: "test", head_sha: "CURRENT_HEAD", status: "completed", conclusion: "success" }] }, "running"],
+  ["native review absent", "/status", { statuses: [] }, "running"],
+  ["forged native review", "/status", { statuses: [{ context: "remudero-review", state: "success", creator: { login: "stranger", type: "User" } }] }, "unknown"],
+  ["standing old-head human hold", "pulls/8/reviews", [{ state: "CHANGES_REQUESTED", commit_id: "b".repeat(40), user: { login: "alice", type: "User" } },
+    { state: "COMMENTED", commit_id: "a".repeat(40), user: { login: "alice", type: "User" } }], "failed"],
+] as const;
+
+for (const [name, first, later, outcome, review] of statusSnapshots) test(`W1-T10865: hosted controls status snapshot ${name}`, async t => {
+  const f = await fixture(t);
+  const when = `commits/${f.head}/status`;
+  f.shim.addRoute({ when, stdout: JSON.stringify(first) });
+  const priorReads = f.shim.calls().filter(call => call.includes(when)).length;
+  let reads = 0;
+  const reply = await f.request(async (args, options) => {
+    const text = await ghTextAsync(args, options);
+    if (args[1]?.includes(when) && ++reads === 1) {
+      f.shim.addRoute({ when, stdout: typeof later === "string" ? later : JSON.stringify(later) });
+    }
+    return text;
+  });
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  const current = reply.body.evidence.hosted.filter((item: { current: boolean }) => item.current);
+  assert.equal(current.length, 1);
+  assert.equal(current[0].outcome, outcome);
+  assert.equal(current[0].receipt.review, review);
+  assert.equal(reads, 1, "native provenance must not fetch an unchecked second combined-status response");
+  assert.equal(f.shim.calls().filter(call => call.includes(when)).length - priorReads, 1);
+  const stored = f.store.read(actor, f.productId); assert.ok(stored.ok);
+  const receipt = stored.value.stageEvidence.find(item => item.id === current[0].id); assert.ok(receipt);
+  assert.equal(receipt.outcome, outcome);
+  assert.deepEqual(receipt.receipt, current[0].receipt);
+
+});
+
+for (const observation of nativeIdentityObservations) {
+  test(`W1-T10865: hosted controls native identity fallback ${observation}`, async t => {
     const f = await fixture(t);
     const when = `commits/${f.head}/status`;
-    f.shim.addRoute({ when, stdout: JSON.stringify(first) });
     const priorReads = f.shim.calls().filter(call => call.includes(when)).length;
-    let reads = 0;
-    const reply = await f.request(async (args, options) => {
-      const text = await ghTextAsync(args, options);
-      if (args[1]?.includes(when) && ++reads === 1) {
-        f.shim.addRoute({ when, stdout: typeof later === "string" ? later : JSON.stringify(later) });
-      }
-      return text;
-    });
+    f.shim.addRoute({ when, stdout: JSON.stringify({ statuses: [{ context: "remudero-review", state: "success" }] }) });
+    f.shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ data: { repository: {
+      nameWithOwner: observation === "foreign repository" ? "other/repository" : "craigoley/wreckterra",
+      object: { oid: observation === "foreign head" ? "f".repeat(40) : f.head, status: { context: {
+        context: "remudero-review", state: observation === "changed state" ? "FAILURE" : "SUCCESS",
+        creator: observation === "missing actor" ? null : { login: "remudero-reviewer", __typename: "Bot" },
+      } } },
+    } } }) });
+    const reply = await f.request();
     assert.equal(reply.status, 200, JSON.stringify(reply.body));
     const current = reply.body.evidence.hosted.filter((item: { current: boolean }) => item.current);
     assert.equal(current.length, 1);
-    assert.equal(current[0].outcome, outcome);
-    assert.equal(current[0].receipt.review, review);
-    assert.equal(reads, 1, "native provenance must not fetch an unchecked second combined-status response");
+    assert.equal(current[0].outcome, observation === "matching" ? "succeeded" : "unknown");
     assert.equal(f.shim.calls().filter(call => call.includes(when)).length - priorReads, 1);
-    const stored = f.store.read(actor, f.productId); assert.ok(stored.ok);
-    const receipt = stored.value.stageEvidence.find(item => item.id === current[0].id); assert.ok(receipt);
-    assert.equal(receipt.outcome, outcome);
-    assert.deepEqual(receipt.receipt, current[0].receipt);
+    assert.equal(f.shim.calls().filter(call => call.includes("api graphql")).length, 1);
+
   });
-  for (const observation of ["matching", "foreign head", "foreign repository", "changed state", "missing actor"]) {
-    await t.test(`native identity fallback: ${observation}`, async t => {
-      const f = await fixture(t);
-      const when = `commits/${f.head}/status`;
-      const priorReads = f.shim.calls().filter(call => call.includes(when)).length;
-      f.shim.addRoute({ when, stdout: JSON.stringify({ statuses: [{ context: "remudero-review", state: "success" }] }) });
-      f.shim.addRoute({ when: "api graphql", stdout: JSON.stringify({ data: { repository: {
-        nameWithOwner: observation === "foreign repository" ? "other/repository" : "craigoley/wreckterra",
-        object: { oid: observation === "foreign head" ? "f".repeat(40) : f.head, status: { context: {
-          context: "remudero-review", state: observation === "changed state" ? "FAILURE" : "SUCCESS",
-          creator: observation === "missing actor" ? null : { login: "remudero-reviewer", __typename: "Bot" },
-        } } },
-      } } }) });
-      const reply = await f.request();
-      assert.equal(reply.status, 200, JSON.stringify(reply.body));
-      const current = reply.body.evidence.hosted.filter((item: { current: boolean }) => item.current);
-      assert.equal(current.length, 1);
-      assert.equal(current[0].outcome, observation === "matching" ? "succeeded" : "unknown");
-      assert.equal(f.shim.calls().filter(call => call.includes(when)).length - priorReads, 1);
-      assert.equal(f.shim.calls().filter(call => call.includes("api graphql")).length, 1);
-    });
-  }
-  const scenarios = [
-    ["empty required set", "protection/required_status_checks", { contexts: [], checks: [] }, "unknown"],
-    ["truncated check page", "/check-runs", { total_count: 100, check_runs: [] }, "unknown"],
-    ["truncated status page", "/status", { total_count: 100, statuses: [] }, "unknown"],
-    ["truncated reviews", "pulls/8/reviews", Array.from({ length: 100 }, () => ({ state: "COMMENTED", commit_id: "a".repeat(40), user: null })), "unknown"],
-    ["unknown conclusion", "/check-runs", { check_runs: [{ id: 1, name: "test", head_sha: "CURRENT_HEAD", status: "completed", conclusion: "new-unrecognized-result" }] }, "unknown"],
-    ["one arbitrary green", "/check-runs", { check_runs: [] }, "running"],
-    ["missing second required context", "/check-runs", { check_runs: [{ id: 1, name: "test", head_sha: "CURRENT_HEAD", status: "completed", conclusion: "success" }] }, "running"],
-    ["native review absent", "/status", { statuses: [] }, "running"],
-    ["forged native review", "/status", { statuses: [{ context: "remudero-review", state: "success", creator: { login: "stranger", type: "User" } }] }, "unknown"],
-    ["standing old-head human hold", "pulls/8/reviews", [{ state: "CHANGES_REQUESTED", commit_id: "b".repeat(40), user: { login: "alice", type: "User" } },
-      { state: "COMMENTED", commit_id: "a".repeat(40), user: { login: "alice", type: "User" } }], "failed"],
-  ] as const;
-  for (const [name, when, body, outcome] of scenarios) await t.test(name, async t => {
-    const f = await fixture(t);
-    f.shim.addRoute({ when, stdout: JSON.stringify(body).replaceAll("CURRENT_HEAD", f.head) });
-    const reply = await f.request();
-    assert.equal(reply.status, 200, JSON.stringify(reply.body));
-    assert.equal(reply.body.evidence.hosted.filter((item: { current: boolean }) => item.current)[0].outcome, outcome);
-  });
-  await t.test("required policy read unavailable", async t => {
-    const f = await fixture(t);
-    f.shim.addRoute({ when: "protection/required_status_checks", stderr: "permission unavailable", exit: 1 });
-    assert.equal((await f.request()).body.evidence.hosted[0].outcome, "unknown");
-  });
-  await t.test("first PR observation must match the logged head", async t => {
-    const f = await fixture(t);
-    f.configure("success", "f".repeat(40));
-    let reads = 0;
-    const result = await new ProductCaseService({ ...f.options, planText: async (args, options) => {
-      const text = await ghTextAsync(args, options);
-      if (args[1]?.endsWith("/pulls/8") && ++reads === 1) f.configure();
-      return text;
-    } }).execute(actor, f.command);
-    assert.ok(result.ok);
-    assert.equal(result.value.evidence.hosted.filter(item => item.current)[0]?.outcome, "unknown");
-  });
+}
+
+for (const [name, when, body, outcome] of scenarios) test(`W1-T10865: hosted controls scenario ${name}`, async t => {
+  const f = await fixture(t);
+  f.shim.addRoute({ when, stdout: JSON.stringify(body).replaceAll("CURRENT_HEAD", f.head) });
+  const reply = await f.request();
+  assert.equal(reply.status, 200, JSON.stringify(reply.body));
+  assert.equal(reply.body.evidence.hosted.filter((item: { current: boolean }) => item.current)[0].outcome, outcome);
+
+});
+
+test("W1-T10865: hosted controls scenario required policy read unavailable", async t => {
+  const f = await fixture(t);
+  f.shim.addRoute({ when: "protection/required_status_checks", stderr: "permission unavailable", exit: 1 });
+  assert.equal((await f.request()).body.evidence.hosted[0].outcome, "unknown");
+});
+
+test("W1-T10865: hosted controls scenario first PR observation must match the logged head", async t => {
+  const f = await fixture(t);
+  f.configure("success", "f".repeat(40));
+  let reads = 0;
+  const result = await new ProductCaseService({ ...f.options, planText: async (args, options) => {
+    const text = await ghTextAsync(args, options);
+    if (args[1]?.endsWith("/pulls/8") && ++reads === 1) f.configure();
+    return text;
+  } }).execute(actor, f.command);
+  assert.ok(result.ok);
+  assert.equal(result.value.evidence.hosted.filter(item => item.current)[0]?.outcome, "unknown");
+
 });
 
 test("W1-T10865: failed incomplete foreign and stale evidence cannot pass — durable local controls", async t => {

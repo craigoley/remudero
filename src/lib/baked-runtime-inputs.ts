@@ -35,6 +35,7 @@ export const BAKED_RUNTIME_SOURCE_PATHS: readonly string[] = [
   "src/lib/repo-layout.ts",
   "src/lib/selected-registry-consumers.ts",
   "src/lib/self-sync.ts",
+  "src/lib/serve-cpu-level.ts",
   "src/lib/serve-generation.ts",
   "src/lib/serve-slots.ts",
   "src/lib/serve-supervisor-main.ts",

@@ -141,6 +141,9 @@ function parseLedgerJson(raw: string): Record<string, unknown> | null {
   }
 }
 
+/** The one pattern {@link mineVerdictRows} reads the ledger by. */
+export const VERDICT_MINING_LEDGER_PATTERN = /"step":"(?:automerge\.armed|review\.posted)"/;
+
 /**
  * Mine {@link VerdictRow}s from the ledger UNION under `stateDir` (never the live file alone —
  * see the module doc). ONE union read matching both `automerge.armed` and `review.posted` lines,
@@ -148,9 +151,10 @@ function parseLedgerJson(raw: string): Record<string, unknown> | null {
  * archive files matched), this returns zero rows — the same "degrade rather than answer from a
  * live-file-only fragment" discipline lib/rule-efficacy.ts's `ruleEfficacyReport` follows.
  */
-export function mineVerdictRows(stateDir: string, fsDeps?: LedgerGrepFsDeps): VerdictMiningResult {
-  const pattern = /"step":"(?:automerge\.armed|review\.posted)"/;
-  const ledger = resolveLedgerUnion(stateDir, pattern, fsDeps);
+export function mineVerdictRows(stateDir: string, fsDeps?: LedgerGrepFsDeps,
+  /** W1-T19259: the union read, for a caller that answers {@link VERDICT_MINING_LEDGER_PATTERN} from kept digests. */
+  ledgerUnion: (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps) => LedgerUnionResult = resolveLedgerUnion): VerdictMiningResult {
+  const ledger = ledgerUnion(stateDir, VERDICT_MINING_LEDGER_PATTERN, fsDeps);
   if (!ledger.ok) return { ledger, rows: [] };
 
   const armedLines: Record<string, unknown>[] = [];

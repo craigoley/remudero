@@ -145,7 +145,7 @@ async function fixRung(merged: Outcome | undefined, mainTip: string | null = MAI
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const outcome = await runFixRung({
     taskId: "W1-T8008", runId: "W1-T8008-1791773782381", task: { id: "W1-T8008", title: "hand off out-of-scope checkpoints" },
-    prUrl: `https://github.com/acme/remudero/pull/${PR}`, branch: "run-W1-T8008-1791773782381", worktreePath: REPO_ROOT,
+    prUrl: `https://github.com/acme/remudero/pull/${PR}`, branch: "run-W1-T8008-1791773782381", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "implement-session", mount: MOUNT, settingsFile: "/tmp/w1-t8396-settings.json", config: {} as Config,
     budgetUsd: 5, strikeCap: 1, initialReview: review("failure"),
     ciFailures: [{ name: CHECK, logTail: `not ok 3 - checkpoint\n    at file:///workspace/remudero/${FILE}:88:3` }],
