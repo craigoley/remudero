@@ -153,5 +153,18 @@ export function riskExamWeekLine(rows: Iterable<Row>): string | undefined {
   return `safety judge exam, round ${String(newest.round)}: ${outcome}, since ${String(newest.reason)}`;
 }
 
+const isLearnedChange = (row: Row): boolean => row.step === "risk_judge.learned_changed";
+
+/** W1-T19191: one line on the week's last change of a learned judge: it goes live, goes back or no longer fits. */
+export function riskLearnedWeekLine(rows: Iterable<Row>): string | undefined {
+  let newest: Row | undefined;
+  for (const row of rows) if (isLearnedChange(row) && (newest === undefined || String(row.ts) > String(newest.ts))) newest = row;
+  if (newest === undefined) return undefined;
+  const became = newest.to === "live" ? "passed its trial" : newest.to === "back" ? "went back" : "was switched off";
+  const rules = newest.now_rules === "policy" ? "the judge of plan/policy.yaml" : String(newest.now_rules);
+  return `safety judge, learned "${String(newest.learned)}" ${became}, since ${String(newest.reason)}; now ruling: ${rules}`;
+}
+
 /** The rows that the judge's weekly lines are made from. */
-export const isRiskWeekRow = (row: Row): boolean => row.step === RISK_STOP_LABEL_STEP || isRiskExamRow(row) || isOwnRiskRuling(row);
+export const isRiskWeekRow = (row: Row): boolean =>
+  row.step === RISK_STOP_LABEL_STEP || isRiskExamRow(row) || isLearnedChange(row) || isOwnRiskRuling(row);

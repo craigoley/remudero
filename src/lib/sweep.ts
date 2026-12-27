@@ -520,6 +520,7 @@ import {
   readTaskShardAtMain,
   supersededContract,
   taskAwaitsAmendment,
+  openerPagedNobody,
   unwrittenStaleProofEscalation,
   type RefusalAmendmentResult,
   type RefusalCandidate,
@@ -2570,6 +2571,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // W1-T3390 — the plan-only shard-repair rung, dispatched once the body-repair budget above is spent and the caller has wired it (see planCappedRepair, classify.ts).
   "dispatchPlanOnlyRepair",
   "escalate",
+  "escalateRepeat",
   "fixOwnerReclaimableAtHold", // W1-T7998
   "fixDispatchFleetHold", // W1-T11168
   "fixDispatchCauseProbe", // W1-T13750
@@ -3349,6 +3351,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "dispatchFix"
   | "dispatchPlanOnlyRepair"
   | "escalate"
+  | "escalateRepeat"
   | "fixOwnerReclaimableAtHold"
   | "fixDispatchFleetHold"
   | "fixDispatchCauseProbe"
@@ -5359,6 +5362,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return false;
       }
     },
+    escalateRepeat: async (pr, disposition, reason, streak, bound) => {
+      const question = renderRepeatEscalationQuestion(pr, disposition, reason, streak, bound);
+      const summary = `PR ${pr.prUrl} repeat disposition: ${disposition}`;
+      const issues = issuesImpl ?? ghIssueGatewayAsync(owner, repo);
+      await escalateAsync({
+        class: "MANUAL", taskId: escalationTaskIdFor(pr), runId, headSha: pr.headSha, cause: "stage-stall",
+        summary, detail: question.question,
+        options: question.resolutions.map(r => ({ label: r.label, detail: r.detail })),
+        recommendation: question.resolutions[1].label,
+      }, { issues: { ...issues,
+        // Repeat questions never join repair questions or another disposition's thread.
+        ...(issues.listOpen ? { listOpen: async (label: string) => (await issues.listOpen!(label))
+          .filter(issue => issue.title === `[MANUAL] ${escalationTaskIdFor(pr)}: ${summary}`) } : {}),
+      }, ledgerPath, runId });
+    },
     escalate: (pr, reason, question) => {
       const logged = appendQuestion(repoRoot, toQuestionEntry(question, new Date().toISOString()));
       log(logged ? "sweep.question.logged" : "sweep.question.log_failed", {
@@ -7175,7 +7193,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           (outcome === "text_drift" ? "the record no longer holds that proof on exactly one line" :
             outcome === "no_shard" ? "the task's record was not found" : undefined);
         // W1-T17657: the triage's own replacement already has an issue, which its declined receipt leaves open.
-        if (c.proofReplacement === undefined || c.proofReplacement.commentOnly !== true || why === undefined) continue;
+        if (c.proofReplacement === undefined || !openerPagedNobody(c.proofReplacement) || why === undefined) continue;
         await tryEscalateAsync(unwrittenStaleProofEscalation(c.taskId, c.runId, c.proofReplacement, why),
           { issues: openEscalationIssues, ledgerPath, runId });
       }
@@ -18445,8 +18463,7 @@ export function repeatDispositionStreaksFromLedger(lines: ReadonlyArray<Record<s
 
 /** Render the repeat-bound trip as a {@link ClarificationQuestion}: with no single unmet criterion
  *  to point at, the two resolutions name the honest outcomes of a verdict that is not disputed,
- *  only stuck repeating. W1-T2381: NO PRODUCTION CALLER — retained because it is exported and
- *  pinned by a test. */
+ *  only stuck repeating. */
 export function renderRepeatEscalationQuestion(
   pr: OpenPrView,
   disposition: Disposition,
@@ -21162,6 +21179,8 @@ export interface SweepDeps {
    *  {@link ClarificationQuestion}: the real wiring logs it to the §2 backlog AND uses `escalate()`
    *  as the notification transport, carrying the same two resolutions as its options. */
   escalate: (pr: OpenPrView, reason: string, question: ClarificationQuestion) => void | Promise<void>;
+  /** Notify the operator about an unchanged disposition independently of repair questions. */
+  escalateRepeat?: (pr: OpenPrView, disposition: Disposition, reason: string, streak: number, bound: number) => void | Promise<void>;
   /** W1-T7998: re-asks the claim path's local owner decision for a held decline; true = recoverable now. */
   fixOwnerReclaimableAtHold?: (pr: OpenPrView, decline: Record<string, unknown>) => boolean | Promise<boolean>;
   /** W1-T1223 — re-queue ONE cancelled required check's JOB
@@ -33814,15 +33833,11 @@ async function runSweepPinned(
     // already fired this run's escalation, the "stays quiet until the head moves" half of the acceptance criteria.
     if (repeatBoundTripped && !repeatAlreadyEscalated && !deps.dryRun && !isContradictory) {
       try {
-        // W1-T2381: THE LEDGER ROW IS THE WHOLE OUTPUT — no `deps.escalate()` call. The dedup key
-        // is task+head+cause and never the repeat condition, so routing the trip to the issue surface landed comments on issues titled for a different cause. THE SURFACE IS
-        // `digest.ts`. // Why: measured over eight trips — docs/forensics/sweep.md.
+        await deps.escalateRepeat?.(pr, disposition, reason, repeatStreak, policy.repeatDispositionBound);
         log("sweep.repeat_escalated", { pr_number: pr.prNumber, disposition, streak: repeatStreak, head_sha: pr.headSha });
         repeatEscalatedNow = true;
       } catch (e) {
-        // W1-T254 per-PR throw containment, KEPT after the escalate call was removed: the remaining
-        // `log` is a real ledger append and can still throw on I/O, and one PR's failed write must
-        // never take the whole pass. `repeatEscalatedNow` stays false, so the next pass tries again.
+        // Failed delivery or logging stays retryable without aborting other PRs.
         log("sweep.repeat_escalate_failed", { pr_number: pr.prNumber, error: String((e as Error)?.message ?? e) });
       }
     }
@@ -39676,6 +39691,38 @@ function arrivedReviewRowStandDown(arrived: ReadonlyArray<Record<string, unknown
   return held(newest) ? undefined : `review run ${newest.run_id} claimed this exact input during the evidence read`;
 }
 
+/** W1-T19231: which rejected posted reviews already have their ledger row, kept beside the ledger. The in-process
+ *  memory forgets on a daemon restart or in a separate `rmd sweep`, so it wrote the same row again; this file does not.
+ *  The ledger row stays the record. A missing, damaged or unwritable file remembers nothing, so the row is written
+ *  again, never lost. The newest REVIEW_EVIDENCE_REJECTIONS_KEPT entries are kept. */
+const REVIEW_EVIDENCE_REJECTIONS_KEPT = 200;
+const reviewEvidenceRejectionsPath = (ledgerPath: string): string =>
+  join(dirname(ledgerPath), "cache", "review-evidence-rejections.json");
+const reviewEvidenceRejectionKey = (pr: OpenPrView, reason: string): string => [pr.prUrl, pr.headSha, reason].join("|");
+
+function recordedReviewEvidenceRejections(ledgerPath: string): string[] {
+  try {
+    const parsed = JSON.parse(readFileSync(reviewEvidenceRejectionsPath(ledgerPath), "utf8")) as { recorded?: unknown } | null;
+    const recorded = parsed?.recorded;
+    return Array.isArray(recorded) ? recorded.filter((entry): entry is string => typeof entry === "string") : [];
+  } catch {
+    // A missing or damaged file remembers nothing: the rejection is recorded again rather than lost.
+    return [];
+  }
+}
+
+function rememberReviewEvidenceRejection(ledgerPath: string, rejectionKey: string): void {
+  // No ledger directory means no durable place to remember in; the in-process memory still holds it.
+  if (!existsSync(dirname(ledgerPath))) return;
+  const recorded = [...recordedReviewEvidenceRejections(ledgerPath).filter((entry) => entry !== rejectionKey), rejectionKey]
+    .slice(-REVIEW_EVIDENCE_REJECTIONS_KEPT);
+  try {
+    writeAtomic(reviewEvidenceRejectionsPath(ledgerPath), `${JSON.stringify({ schema: 1, recorded })}\n`, { mode: 0o600 });
+  } catch {
+    // An unwritable file costs one more row after the next restart, never a lost one.
+  }
+}
+
 /** W1-T12159, W1-T17913: records the verdict already posted on GitHub for this exact head and input, which runs no
  *  reviewer. Returns what it did, or undefined when the head still needs the fleet's own review. */
 async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostGap: boolean, deps: SweepDeps,
@@ -39699,10 +39746,16 @@ async function adoptPostedReview(pr: OpenPrView, mode: ReviewDispatchMode, hostG
       const known = unadoptedPostedReviews.get(memoryKey);
       const reasons = known?.headSha === pr.headSha ? known.reasons : new Set<string>();
       unadoptedPostedReviews.set(memoryKey, { reading: postedReviewReading(pr), headSha: pr.headSha, reasons });
-      if (rejection !== undefined && !reasons.has(rejection)) {
-        reasons.add(rejection);
+      // W1-T19231: the process-local set avoids repeated writes during one daemon lifetime; the record beside the
+      // ledger carries them across a restart, so the same rejected comment is recorded once per head and reason.
+      const alreadyKnown = rejection !== undefined && reasons.has(rejection);
+      if (rejection !== undefined) reasons.add(rejection);
+      const rejectionKey = rejection === undefined ? undefined : reviewEvidenceRejectionKey(pr, rejection);
+      if (rejection !== undefined && rejectionKey !== undefined && !alreadyKnown &&
+          !recordedReviewEvidenceRejections(deps.ledgerPath).includes(rejectionKey)) {
         appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: reviewOutcomeTaskIdFor(pr), step: "sweep.review_evidence_recovery_failed",
           outcome: "rejected", pr_number: pr.prNumber, head_sha: pr.headSha, reason: rejection });
+        rememberReviewEvidenceRejection(deps.ledgerPath, rejectionKey);
       }
       return undefined;
     }

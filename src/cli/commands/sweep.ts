@@ -40,7 +40,7 @@ import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
 import { completeCutBaseFiles } from "../../lib/local-base-delta.js";
 import type { PlanFilingDiffAtHead } from "../../lib/body-repair.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
-import type { ComposedRealGraph } from "../../lib/composition-root.js";
+import { realReviewWorktreeAsync } from "../../lib/composition-root.js";
 import type { EscalationAnswerGateway } from "../../lib/escalation-answers.js";
 import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
@@ -68,7 +68,7 @@ const readSweepPrAtAct: GhApiFetcher = (args, onRateLimit) => ghJsonAsync(args, 
   /\/commits\/[^/]+\/status(?:es\?|$)/.test(args[1] ?? "") ? { fresh: true } : {});
 
 export interface SweepCommandHost {
-  readonly freshTreeGit?: (args: string[]) => string;
+  readonly freshTreeGit?: (args: string[]) => string | Promise<string>;
   readonly commandViews?: HostFn;
   readonly buildSweepEffects: (deps: Parameters<typeof buildSweepEffects>[1]) => ReturnType<typeof buildSweepEffects>;
   readonly USAGE: string;
@@ -78,7 +78,6 @@ export interface SweepCommandHost {
   readonly buildFreshTreeReviewRunner: HostFn;
   readonly buildReviewerCodeFreshnessGate: HostFn;
   readonly spawnRmdReviewForFreshTree: HostFn;
-  realDeps(): ComposedRealGraph;
   reviewCommandHost(): ReviewCommandHost;
   fixCommandHost(): FixCommandHost;
   readonly materializeReviewWorktree: ReviewCommandHost["materializeReviewWorktree"];
@@ -295,7 +294,7 @@ export function buildSweepEffects(
 } {
   const {
     buildReviewerHealthRoute, buildFreshTreeReviewRunner, buildReviewerCodeFreshnessGate,
-    spawnRmdReviewForFreshTree, realDeps, materializeReviewWorktree,
+    spawnRmdReviewForFreshTree, materializeReviewWorktree,
     reviewPostedDescription,
     buildBaseReproductionProbe, buildImportClosureRead,
     updateBranchViaGh, captureRepairFeedbackWithPriorVerdict, reclaimAbandonedWorker,
@@ -362,7 +361,8 @@ export function buildSweepEffects(
     git: host.freshTreeGit,
     // THE REVIEW PATH'S OWN HELPER, not a fifth raw site. worktree-sites.ts pins exactly four
     // and refuses another; this needs the same throwaway detached tree, at the base revision.
-    addWorktree: realDeps().reviewWorktree.addWorktree,
+    // Awaited: a whole checkout of main is the longest git call here, and it runs on the daemon's loop.
+    addWorktree: realReviewWorktreeAsync().addWorktree,
     worktreeRoot: join(repoRoot, "..", "worktrees"),
     spawnReview: spawnRmdReviewForFreshTree,
     storeFill: { log: deps.log },
