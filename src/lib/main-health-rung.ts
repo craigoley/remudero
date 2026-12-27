@@ -18,7 +18,7 @@ import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
-import { selectAffectedSuites, type AffectedSuitesInput } from "./affected-suites.js";
+import { selectAffectedSuitesInTurns, type AffectedSuitesInput } from "./affected-suites.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressVerdict } from "./fix-progress-judge.js";
 import {
   CHECK_REQUEUE_STEP,
@@ -1887,7 +1887,7 @@ export function buildMainHealthRung(
     } catch (error) {
       return unless(`the affected-suites input is unreadable: ${String((error as Error)?.message ?? error)}`);
     }
-    const selection = selectAffectedSuites(files, input);
+    const selection = await selectAffectedSuitesInTurns(files, input);
     if (selection.fullRun) return unless(selection.reasons[0] ?? "the selector does not model this merge");
     const reached = testFiles.filter((path) => direct.includes(path) || selection.suites.includes(path));
     if (reached.length > 0) return { reachesFailingTests: true, reached };

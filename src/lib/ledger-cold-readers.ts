@@ -185,7 +185,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/replay-harness.ts": "readGoldenReplayLedger",
     "src/lib/report-commands.ts": "ledgerGrepCommand",
     "src/lib/repository-flow.ts": "commitTrailerIndex",
-    "src/lib/retro.ts": "readRetroLedgerNdjson readFixCorpus",
+    "src/lib/retro.ts": "readRetroLedgerNdjson readFixCorpus resolveFollowupEvidence",
     "src/lib/review-reasons-mirror.ts": "mirrorReviewReasons readWholeReviews",
     "src/lib/review-replay-sample.ts": "readReviewReplayLedger",
     "src/lib/review-shadow-pairs.ts": "readShadowPairRows",
