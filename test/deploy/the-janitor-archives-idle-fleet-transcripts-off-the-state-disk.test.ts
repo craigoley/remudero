@@ -3,7 +3,7 @@
  * archive root named, idle transcripts are copied to another disk, verified, listed in a private MANIFEST and only then
  * removed, under the writer lock's exclusive claim, and the active and older stores each keep their own history.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +11,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, uti
 import { dirname, join } from "node:path";
 import { age, enrollTranscriptStore, fixture, run, SCRIPT, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
+import { fixedClock } from "#src/lib/clock.js";
+import { parseHeartbeatPayload, runHostResourcePassAsync } from "#src/lib/host-resource-gardener.js";
 
 assert.ok(existsSync(join(REPO_ROOT, SCRIPT)), "the janitor under test exists");
 
@@ -98,6 +101,79 @@ const sha = (body: string): string => createHash("sha256").update(body).digest("
 const gapOf = (w: World, store: "active" | "older"): number => Number(readFileSync(join(w.archive, store, "resume-gap"), "utf8"));
 /** Resume a transcript: append to it now, as the CLI does when a session is resumed. */
 const resume = (p: string): void => { const t = new Date(); writeFileSync(p, readFileSync(p, "utf8") + '{"resumed":true}\n'); utimesSync(p, t, t); };
+
+test("W1-T18585 criterion 1: a full pass logs its fleet-transcript mode and device IDs once", withWorld(w => {
+  const cases: [Record<string, string>, string, string, string][] = [
+    [{}, "archive", "7", "0:2"],
+    [{ RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS: "0" }, "archive", "0", "0:2"],
+    [{ RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT: "" }, "delete", "7", "none"],
+    [{ RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT: "", RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS: "0" }, "off", "0", "none"],
+  ];
+  for (const [env, mode, days, archive] of cases) {
+    const result = go(w, env);
+    assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("rmd-host-cleanup: fleet-transcripts ")), [
+      `rmd-host-cleanup: fleet-transcripts mode=${mode} transcript_days=${days} store_dev=0:1 archive_dev=${archive} state_dev=0:1 scratch_dev=0:3`,
+    ]);
+  }
+  const unknown = go(w, { RMD_CLEANUP_FSID: "false" });
+  assert.ok(unknown.stdout.includes("fleet-transcripts mode=archive transcript_days=7 store_dev=unknown archive_dev=unknown state_dev=unknown scratch_dev=unknown"));
+  const native = go(w, { RMD_CLEANUP_FSID: "", RMD_CLEANUP_STATE_DISK: w.fx.root });
+  const nativeDev = execFileSync("stat", [process.platform === "darwin" ? "-f" : "-c", "%Hd:%Ld", w.active], { encoding: "utf8" }).trim();
+  assert.ok(native.stdout.includes(`fleet-transcripts mode=archive transcript_days=7 store_dev=${nativeDev} archive_dev=${nativeDev} state_dev=${nativeDev} scratch_dev=${nativeDev}`));
+  assert.equal(go(w, { RMD_CLEANUP_ONLY_TMP: "1" }).stdout.includes("fleet-transcripts mode="), false);
+}));
+
+test("W1-T18585 criterion 4: an archive pass still moves the same idle files and logs the same ARCHIVE and reclaim-total lines", withWorld(w => {
+  w.enroll("active");
+  const body = '{"session":"idle"}\n';
+  const idle = w.session("active", "idle", 20 * DAY, body);
+  const bytes = statSync(idle).blocks * 512;
+  const fresh = w.session("active", "fresh", 2 * DAY);
+  const dest = join(w.archive, "active/files/-home-node-run-a/idle.jsonl");
+  const result = go(w);
+  assert.equal(existsSync(idle), false, result.stdout);
+  assert.equal(existsSync(fresh), true);
+  assert.equal(readFileSync(dest, "utf8"), body);
+  assert.deepEqual(archived(manifest(w, "active")).map(row => row[4]), ["-home-node-run-a/idle.jsonl"]);
+  assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("ARCHIVE ")), [`ARCHIVE ${idle} -> ${dest}: fleet Claude transcript idle past its active window`]);
+  assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("rmd-host-cleanup: reclaim-total ")), [
+    `rmd-host-cleanup: reclaim-total claude-fleet-archive ${join(w.active, "projects")}: reclaimed 0 MB (${bytes} bytes) in 1 entries`,
+  ]);
+  assert.ok(result.stdout.includes("fleet-transcripts mode=archive transcript_days=7 store_dev=0:1 archive_dev=0:2 state_dev=0:1 scratch_dev=0:3"));
+}));
+
+test("W1-T18585 criterion 5: a dry run's fleet-transcripts line is never published as a janitor pass", withWorld(async w => {
+  w.enroll("active");
+  const idle = w.session("active", "dry-idle", 20 * DAY);
+  const dry = go(w, { DRY_RUN: "1" });
+  assert.ok(dry.stdout.includes("fleet-transcripts mode=archive"));
+  assert.equal(existsSync(idle), true);
+  const log = join(w.fx.root, "host-cleanup.log");
+  const rows: Record<string, unknown>[] = [];
+  const publish = async (output: string) => {
+    writeFileSync(log, output);
+    const beat = runBeat({ env: { RMD_JANITOR_LOGS: log }, stateFiles: { "heartbeat-count.txt": "1\n" } });
+    assert.equal(beat.status, 0, beat.stderr);
+    const fields = parseHeartbeatPayload(beat.published);
+    await runHostResourcePassAsync({
+      stateDir: join(w.fx.root, "gardener-state"), clock: fixedClock(Date.parse(fields.beat_ts)),
+      readHeartbeats: async () => [{ host: "azure", payload: beat.published }], planOrigins: () => [],
+      log: (step, row) => { if (step === "host_resource.janitor_pass") rows.push(row!); },
+    });
+    return fields;
+  };
+  const absent = await publish(dry.stdout);
+  assert.equal(absent.janitor_last_ts, "unknown");
+  assert.equal(absent.janitor_fleet_mode, undefined);
+  assert.deepEqual(rows, []);
+  const applied = go(w).stdout;
+  const laterDry = go(w, { DRY_RUN: "1", RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT: "" }).stdout;
+  const fields = await publish(applied + laterDry);
+  assert.equal(fields.janitor_fleet_mode, "archive", "the later delete-mode dry run cannot replace the completed pass");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].fleet_mode, "archive");
+  assert.deepEqual(rows[0].fleet_devices, { store: "0:1", archive: "0:2", state: "0:1", scratch: "0:3" });
+}));
 
 test("W1-T15017 criterion 1: an idle fleet transcript under verified writer exclusion is copied to another disk, verified, listed in the MANIFEST, then removed", withWorld(w => {
   w.enroll("active");
