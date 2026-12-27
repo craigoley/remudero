@@ -1536,6 +1536,8 @@ export function escalationFor(observation: MainHealthObservation, branch: string
 /** What a revert's culprit is proven against: main's push run history and ci-gate's required checks. */
 interface RepairEvidence {
   readonly runHistory?: readonly MainHealthRunHistoryEntry[];
+  /** The same history with the run that decided this red read as red, though its other jobs are still going. */
+  readonly decidedHistory?: readonly MainHealthRunHistoryEntry[];
   readonly required: ReadonlySet<string>;
   /** W1-T9678: the workflows learned to carry the required checks, as the first-red boundary reads them. */
   readonly requiredWorkflows?: ReadonlySet<string>;
@@ -1886,6 +1888,10 @@ export function buildMainHealthRung(
   // W1-T6403: locate, open ONE fix then ONE revert if still red; close out on head green.
   // Ledger rows dedupe across restarts; stall counters belong to this process.
   let repairedSignature: string | undefined;
+  /** The offending merge whose repair holds the red of {@link repairedSignature}. */
+  let heldOffender: string | undefined;
+  /** The green commit below the head whose passing already ended every repair it could. */
+  let greenJudgedAt: string | undefined;
   // The red this observation repairs, and the run history a culprit is proven against: set on each
   // red observation before the lane runs, so a repair the lane already owns is advanced on them too.
   let currentRed: MainRedSignature | undefined;
@@ -2172,9 +2178,13 @@ export function buildMainHealthRung(
     }
     const history = evidence === undefined ? undefined : evidence.runHistory;
     if (history === undefined) return { proven: false, reason: "main's push run history was not read" };
+    // A run still going has proven nothing yet, and a withheld revert is never tried again: ask at the next observation.
+    const stillGoing = (commitSha: string): boolean => history.some((run) => run.headSha === commitSha && mainRunIsInProgress(run) &&
+      (run.workflowName === undefined || !evidence!.requiredWorkflows || evidence!.requiredWorkflows.has(run.workflowName)));
     try {
       const own = await concludedRunOf(sha, history, evidence!.required);
       if (!own) {
+        if (stillGoing(sha)) return { unreadable: `\`${sha}\`'s own run is still going` };
         return { proven: false, reason: `\`${sha}\` has no completed run carrying the required checks in main's push run history (a cancelled run concluded nothing)` };
       }
       if (own.verdict.state !== "red") return { proven: false, reason: `\`${sha}\`'s own completed run ${own.run.runId} is ${own.verdict.state}, not red` };
@@ -2195,6 +2205,7 @@ export function buildMainHealthRung(
       if (typeof parent !== "string") return { unreadable: `GitHub's read of \`${sha}\` named no first parent` };
       const before = await concludedRunOf(parent, history, evidence!.required);
       if (!before) {
+        if (stillGoing(parent)) return { unreadable: `its first parent \`${parent}\`'s run is still going` };
         return { proven: false, reason: `its first parent \`${parent}\` has no completed run carrying the required checks (cancelled, or outside the run-history window)` };
       }
       if (before.verdict.state !== "green") return { proven: false, reason: `its first parent \`${parent}\`'s completed run ${before.run.runId} is ${before.verdict.state}, not green` };
@@ -2408,6 +2419,7 @@ export function buildMainHealthRung(
   /** One step of an existing repair. True while the lane still owns this red; false when it was refused. */
   const advanceRepair = async (lane: MainRepairLane, record: MainRepairRecord, ctx: RepairContext): Promise<boolean> => {
     const { sha, branch, atMs } = ctx;
+    heldOffender = record.offendingSha;
     const revertReason = record.revertWithheld ?? record.revertRefused;
     if (revertReason) {
       withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${revertReason}`;
@@ -2829,7 +2841,10 @@ export function buildMainHealthRung(
       if (fixed?.fixedAt && await isLaterMainCommit(fixed.fixedAt, decidedBySha) &&
           (fixed.fixedAt === sha || await isLaterMainCommit(sha, fixed.fixedAt))) return true;
     }
-    const record = first ? (active.find((r) => r.offendingSha === first.headSha) ?? owning) : (owning ?? active[active.length - 1]);
+    // With no first red named, only the repair that held this same red last pass, or one that recorded no red, may
+    // take it: from 2026-12-26 on, withheld repairs of ended reds took eight later ones and paged for each.
+    const record = first ? (active.find((r) => r.offendingSha === first.headSha) ?? owning)
+      : (owning ?? active.findLast((r) => r.red === undefined || (repairedSignature !== undefined && r.offendingSha === heldOffender)));
     if (record) {
       if (waiting.has(record.offendingSha)) return true;
       if (first && record.offendingSha !== first.headSha) {
@@ -2872,7 +2887,7 @@ export function buildMainHealthRung(
     const alreadyOwned = active.find((r) => r.offendingSha === located.sha);
     if (alreadyOwned) return advanceRepair(lane, alreadyOwned, ctx);
     // The backstop for any path that hands the writer a commit whose CI never concluded red.
-    const refusal = locatedWriterRefusal(located.sha, ctx.evidence?.runHistory, located.probeVerdicts);
+    const refusal = locatedWriterRefusal(located.sha, ctx.evidence?.decidedHistory ?? ctx.evidence?.runHistory, located.probeVerdicts);
     if (refusal) {
       repairRow("main.repair.unlocated", { head_sha: sha, failing_checks: observation.failingChecks, first_red_sha: first.headSha, refused_sha: located.sha, reason: refusal });
       return false;
@@ -2891,6 +2906,7 @@ export function buildMainHealthRung(
     reason: string,
   ): Promise<boolean> => {
     const request = await fixRequestFor(observation, sha, branch, located.sha, located.pr, failures, reason);
+    heldOffender = located.sha;
     repairRow("main.repair.located", {
       head_sha: sha,
       offending_sha: located.sha,
@@ -3067,7 +3083,7 @@ export function buildMainHealthRung(
       if (!url || pr?.state !== "open" || (keptFiles && url === record.fixPrUrl)) continue;
       const reason = evidence
         ? `Superseded by main commit \`${evidence.sha}\`, where ${evidence.method === "ci" ? "main CI passed the repair's checks" : "base reproduction passed the repair's test files"}.`
-        : `\`${owner}/${repo}\` is green on its own head \`${sha}\` again (resolved by ${by}), so this repair of \`${record.offendingSha}\` is redundant.`;
+        : `\`${owner}/${repo}\` is green again at \`${sha}\` (resolved by ${by}), so this repair of \`${record.offendingSha}\` is redundant.`;
       await closeRepairPr(url, `Closed by the red-main repair lane (W1-T6403): ${reason}`);
       closed.push(url);
     }
@@ -3134,6 +3150,21 @@ export function buildMainHealthRung(
       }
     }
     return { waiting, failing };
+  };
+  /** Main passed at a commit below its head: close each repair of a red that ended there. Steady merges cancel most
+   *  head runs, so waiting for a green head left one such repair active for 18 hours (2026-12-27). */
+  const resolveRepairsBelowHead = async (green: { sha: string; checks: readonly string[] }): Promise<void> => {
+    if (!repairsMayBeActive || greenJudgedAt === green.sha) return;
+    let unfinished = false;
+    for (const record of mainRepairRecordsFromLedger(await readMainRepairHistory(dirname(deps.ledgerPath))).values()) {
+      if (record.resolved || record.inherited?.testFiles.length) continue;
+      // The tripwire runs a part of these same checks, only sooner.
+      const checks = mainRedSignature(record.failingChecks.filter((name) => name !== MAIN_TRIPWIRE_CHECK_NAME), undefined).checks;
+      if (!checks.every((check) => green.checks.includes(check))) continue;
+      if (record.offendingSha !== green.sha && !await isLaterMainCommit(green.sha, record.offendingSha)) continue;
+      if (!await resolveRepair(record, green.sha)) unfinished = true;
+    }
+    if (!unfinished) greenJudgedAt = green.sha;
   };
   /** Main is green on its own head: close the repairs that did not come from inherited test failures, except a fix
    *  whose files nothing has changed since the red (W1-T11314). */
@@ -3407,7 +3438,7 @@ export function buildMainHealthRung(
       if (learned && learned.carries.size === 0) {
         for (const run of runHistory!) {
           const workflow = run.workflowName;
-          if (run.headSha !== decidedBySha || workflow === undefined || mainRunIsInProgress(run) || learned.carriesNone.has(workflow)) continue;
+          if (run.headSha !== decidedBySha || workflow === undefined || learned.carriesNone.has(workflow)) continue;
           try {
             learnWorkflow(learned, run, await jobsOf(run, required), required);
           } catch (error) {
@@ -3454,8 +3485,14 @@ export function buildMainHealthRung(
         metPrCache = { sha: decidedBySha, lookup };
       }
       const metLookup = observation.state === "red" ? metPrCache?.lookup : undefined;
+      // A required check that failed is final, so its commit is red before the rest of its run ends. On 2026-12-27 the
+      // repair waited 18 minutes for a run whose verdict could no longer change.
+      const redWhileGoing = (run: MainHealthRunHistoryEntry): boolean => ciState === "red" && run.headSha === ciSha &&
+        mainRunIsInProgress(run) && (run.workflowName === undefined || workflowEvidence?.carries.has(run.workflowName) === true);
+      const decidedHistory = runHistory?.map((run) => redWhileGoing(run) ? { ...run, conclusion: "failure" } : run);
       repairEvidence = {
         ...(runHistory ? { runHistory } : {}),
+        ...(decidedHistory ? { decidedHistory } : {}),
         required,
         ...(workflowEvidence && workflowEvidence.carries.size > 0 ? { requiredWorkflows: workflowEvidence.carries } : {}),
       };
@@ -3511,6 +3548,7 @@ export function buildMainHealthRung(
       }
       if (!deps.readCiFailures && observation.state === "red") ciFailuresUnavailable = "no CI failure reader configured";
       const inheritedRepairs = deps.repair ? await reconcileInheritedRepairs(sha, green, redChecksAtHead, redFilesAtHead) : undefined;
+      if (deps.repair && green && green.sha !== sha) await resolveRepairsBelowHead(green);
 
       if (observation.state === "red") {
         resolvedSignature = undefined;
@@ -3556,7 +3594,7 @@ export function buildMainHealthRung(
           requiredWorkflows: workflowEvidence?.carries ?? new Set<string>(),
           ...(failures ? { ciFailures: failures } : {}),
           ...(ciFailuresUnavailable ? { ciFailuresUnavailable } : {}),
-          ...(runHistory ? { runHistory } : {}),
+          ...(decidedHistory ? { runHistory: decidedHistory } : {}),
           ...(runHistoryUnavailable ? { runHistoryUnavailable } : {}),
         });
         const failingNames = [...observation.failingChecks].sort();
@@ -3652,11 +3690,15 @@ export function buildMainHealthRung(
           }
           const shardNames = shards.map((entry) => entry.name ?? entry.context ?? "unknown");
           repairFailures = [...repairFailures, ...shardFailures];
-          currentRed = mainRedSignature(
-            [...observation.failingChecks, ...shardNames],
-            shards.length > 0 && shardFailures.length > 0 ? shardFailures : failures,
-          );
+          currentRed = {
+            ...mainRedSignature(
+              [...observation.failingChecks, ...shardNames],
+              shards.length > 0 && shardFailures.length > 0 ? shardFailures : failures,
+            ),
+            ...(runHistory?.some(redWhileGoing) ? { partial: true } : {}),
+          };
         }
+        repairedSignature = undefined;
         if (headReproduction === "pending") reproduceRedAtHead(sha, decidedBySha, baseReproductionFiles(repairFailures));
         answerHints(sha, "red", { signature: mainRedSignature([...observation.failingChecks], repairFailures), failures: repairFailures });
         if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction))) {

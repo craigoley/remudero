@@ -40,20 +40,22 @@ async function rung(t: TestContext, edits: readonly string[], { strikeCap, prior
   };
   write(".gitignore", "state/\n");
   write("README.md", "fixture\n");
+  write(path, before);
   repo.git("add", "-A");
   repo.git("commit", "-qm", "main");
   repo.addRemote("origin", remote.dir);
   repo.git("push", "-q", "origin", "main");
   repo.git("checkout", "-qb", branch);
-  write(path, before);
-  repo.git("add", "--", path);
-  repo.git("commit", "-qm", "add a dispatch assertion");
+  write("README.md", "fixture branch\n");
+  repo.git("add", "--", "README.md");
+  repo.git("commit", "-qm", "open a proof repair");
   repo.git("push", "-q", "origin", branch);
   const start = repo.git("rev-parse", "HEAD");
   const remoteHead = () => remote.git("rev-parse", `refs/heads/${branch}`);
   const rows: Row[] = [...priorRows];
   const pushed: string[] = [];
   const prompts: string[] = [];
+  const issues: string[] = [];
   const review = {
     state: "failure", criteria: [{ ...acceptance[0]!, met: false, reason: "red", proof_exec: "not_executable" }],
     summary: "red", headSha: start, reviewerOutcome: "failure", capped: false, floorDegraded: false,
@@ -100,16 +102,24 @@ async function rung(t: TestContext, edits: readonly string[], { strikeCap, prior
         writeFile: noWrite, gitAdd: noWrite, gitCommit: noWrite, gitPush: noWrite,
         createPr: noWrite, recordIdentity: noWrite, updateBranch: noWrite,
       },
-      issues: { create: () => "https://github.com/craigoley/remudero/issues/8", listOpen: () => [], comment: () => {} },
+      issues: { create: () => { issues.push("needs-human"); return "https://github.com/craigoley/remudero/issues/8"; },
+        listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "state", "ledger.ndjson"), ledgerLines: () => rows,
       log: (step, fields) => rows.push({ step, task_id: taskId, pr_number: 8, ...fields }),
       say: () => {}, account: (worker) => worker,
     },
   }, fixCommandHost());
-  return { result, rows, pushed, prompts, start, remote: remoteHead() };
+  return { result, rows, pushed, prompts, issues, start, remote: remoteHead() };
 }
 
-test("W1-T16626 criterion 1: a removed proof assertion spends the strike, pushes nothing, and the rung goes on", async (t) => {
+test("W1-T16626 criterion 1: a removed proof assertion spends the strike, pushes nothing, and the rung goes on; a removed proof assertion spends a strike and lets the next strike repair it", async (t) => {
+  const final = await rung(t, [weakened], { strikeCap: 1 });
+  assert.equal(final.result.outcome, "stood_down");
+  assert.equal(final.result.reason, "assertion-removed");
+  assert.deepEqual(final.pushed, []);
+  assert.equal(final.remote, final.start);
+  assert.deepEqual(final.issues, []);
+
   const run = await rung(t, [weakened, restored], { strikeCap: 2 });
   assert.equal(run.prompts.length, 2, JSON.stringify(run.rows));
   assert.equal(run.rows.some((row) => row.step === "fix.stood_down"), false);
@@ -121,6 +131,32 @@ test("W1-T16626 criterion 1: a removed proof assertion spends the strike, pushes
   assert.equal(run.pushed.length, 1, JSON.stringify(run.rows));
   assert.equal(run.remote, run.pushed[0]);
   assert.notEqual(run.result.reason, "assertion-removed");
+  assert.equal(run.result.outcome, "fixed");
+  assert.deepEqual(run.issues, []);
+});
+
+test("a final-strike proof-assertion refusal parks the pull request without opening a needs-human issue", async (t) => {
+  const run = await rung(t, [weakened, weakened + "// reworded\n"], { strikeCap: 2 });
+  assert.deepEqual(run.pushed, []);
+  assert.equal(run.remote, run.start);
+  assert.equal(run.prompts.length, 2);
+  assert.deepEqual(run.issues, []);
+  assert.equal(run.result.outcome, "stood_down");
+  assert.equal(run.result.reason, "assertion-removed");
+  assert.equal(run.result.strikes, 2);
+  assert.equal(run.rows.filter(row => row.step === "fix.stood_down").length, 1);
+  const hold = run.rows.find(row => row.step === "fix.stood_down");
+  assert.deepEqual([hold?.site, hold?.reason, hold?.strike, hold?.head_sha, hold?.read_head_sha],
+    ["rung.strike", "assertion-removed", 2, run.start, run.start]);
+  assert.equal(typeof hold?.read_contract_revision, "string");
+  assert.deepEqual(run.rows.filter(row => row.step === "fix.commit_refused").map(row => row.strike), [1, 2]);
+  const refusal = run.rows.findLast(row => row.step === "fix.commit_refused");
+  assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
+    ["assertion-removed", path, title, 1]);
+  assert.deepEqual([hold?.round_id, hold?.round, hold?.mode],
+    [refusal?.round_id, refusal?.round, refusal?.mode]);
+  assert.equal(run.rows.find(row => row.step === "fix.done")?.subtype, "commit_refused");
+  assert.equal(run.rows.some(row => row.step === "fix.exhausted"), false);
 });
 
 test("W1-T16626 criterion 2: the next strike's prompt names the file, the test title and the count", async (t) => {

@@ -4,6 +4,9 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: W1-T14671, W1-T15158, W1-T15466 and others ship from a later run while an earlier run's trailer is
 # refused.
+# R154: one blocked_inflight run, which the gather does not name, is mapped to MAST 'inter-agent'. W1-T16392, W1-T19438 and
+# W1-T19441 each have a run whose trailer is refused against a sibling run's PR (#24801, #24847, #24843). #24843 merged as
+# W1-T19441 yet appears in neither list. The falsifier does not match.
 id: P62
 title: 'The same task is dispatched again while its own run is in flight, and the duplicate''s merge is called foreign'
 status: open
