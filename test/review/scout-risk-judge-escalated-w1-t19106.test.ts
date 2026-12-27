@@ -28,16 +28,21 @@ test("W1-T19106: the symptom is still recorded when its failure occurs", async (
       reasons: ["An unjudged head could merge."],
     }),
     escalate: async () => issueUrl,
-    log: (step, extra) => appendLedger(ledgerPath, { ...extra, run_id: "TEST", task_id: "W1-T19106", step }),
+    log: (step, extra) => appendLedger(ledgerPath, {
+      ...(step === "risk_judge.decision" ? { pr_number: prNumber, head_sha: headSha } : {}),
+      ...extra, run_id: "TEST", task_id: "W1-T19106", step,
+    }),
   }, { judgeUnavailableAction: "proceed" });
 
   assert.equal(result.action.kind, "escalate");
   assert.equal(result.escalationUrl, issueUrl);
   const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(rows.map((row) => row.step), ["risk_judge.decision", "risk_judge.escalated"]);
-  const [, receipt] = rows;
+  const [decision, receipt] = rows;
   assert.equal(receipt.pr_number, prNumber);
   assert.equal(receipt.head_sha, headSha);
   assert.equal(receipt.issue_url, issueUrl);
+  assert.deepEqual(riskJudgmentAtHead([decision], { prNumber, prUrl, headSha }), { state: "unjudged", handoff: "stop_not_filed" });
+  assert.deepEqual(riskJudgmentAtHead([receipt], { prNumber, prUrl, headSha }), { state: "stopped", issueUrl });
   assert.deepEqual(riskJudgmentAtHead(rows, { prNumber, prUrl, headSha }), { state: "stopped", issueUrl });
 });
