@@ -3997,7 +3997,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: ownSocketDir, platform });
       args = { ...args, settingsFile: spawnSettingsFile };
     }
-    validateWorkerSettingsFile(args.settingsFile);
+    if (selectedPolicy === undefined) validateWorkerSettingsFile(args.settingsFile); // a captured policy has its own recheck
     const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
     // A selected registry's policy is not read from that file; the private policy file the SDK gets is serialized from this
