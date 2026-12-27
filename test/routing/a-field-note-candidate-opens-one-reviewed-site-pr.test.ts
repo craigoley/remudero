@@ -15,7 +15,8 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
-import { appWriteProof, SITE_CONSENTED_DATA_BRANCH, SITE_IMPORT_BRANCH, SITE_IMPORT_GRANT, syncFieldNoteSiteImport, type FieldNoteExport, type SiteWriteProof }
+import { appWriteProof, SITE_CONSENTED_DATA_BRANCH, SITE_IMPORT_BRANCH, SITE_IMPORT_GRANT, SITE_VERIFIED_OUTCOME_FILE, SITE_VERIFIED_OUTCOME_SCRIPT,
+  syncFieldNoteSiteImport, type FieldNoteExport, type SiteWriteProof }
   from "#src/lib/field-trials-site-import.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import { taskIdFromHeadRef } from "#src/lib/body-repair.js";
@@ -43,7 +44,8 @@ type Mode = "staged" | "unchanged" | "refused" | "no-daily-stage" | "absent" | "
   | "staged-nothing" | "dir-script" | "git-hook" | "git-config-refused";
 
 /** A real site repository on `main` with the history it has released and a stage stub in `mode`. */
-function stageFixture(scope: Pick<TestContext, "after">, root: string, mode: Mode, released: Record<string, unknown>[] = []) {
+function stageFixture(scope: Pick<TestContext, "after">, root: string, mode: Mode, released: Record<string, unknown>[] = [],
+  scripts: Record<string, string> = {}) {
   const repo = gitRepo({ scope, seedCommit: false, kind: "site-origin" });
   const dir = repo.dir;
   const seen = join(root, "seen-candidates.ndjson");
@@ -102,6 +104,7 @@ writeFileSync(summaryPath, "## Daily field note candidate: " + note.releaseId + 
   + note.windowEnd + " UTC\\n- Review: the owner merge of this PR is the review.\\n");
 console.log(JSON.stringify({ outcome: "staged", releaseId: note.releaseId }));
 `);
+  for (const [path, text] of Object.entries(scripts)) writeFileSync(join(dir, path), text);
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "site main");
   return { url: pathToFileURL(dir).href, seen, stagedNote };
@@ -168,8 +171,8 @@ function rowsFor(days: number[]): Record<string, unknown>[] {
 /** The SERVICE App installation proved it can write the site (a fake of the scoped-token proof). */
 const granted: SiteWriteProof = async () => ({ ok: true });
 
-/** One full daily `rmd field-trials` refresh pass, online against fakes, with the owner's consent file. */
-async function dailyPass(root: string, nowIso: string, days: number[], siteImport: SiteImportOptions) {
+/** One full daily `rmd field-trials` refresh pass, online against fakes, with the owner's consent file and, by default, the note on. */
+async function dailyPass(root: string, nowIso: string, days: number[], siteImport: SiteImportOptions, note = ["--daily-field-note"]) {
   const stateDir = join(root, "state"), outDir = join(stateDir, "field-trials");
   mkdirSync(outDir, { recursive: true });
   const consent = join(root, "consent.json");
@@ -177,7 +180,7 @@ async function dailyPass(root: string, nowIso: string, days: number[], siteImpor
     repos: [{ repo: "craigoley/remudero", rights: "aggregate-opt-in", receipt: "owner-2026-08-27-test" }] }));
   const lines: string[] = [];
   const code = await fieldTrialsCommand(["--source", "core=craigoley/remudero", "--ledger", `core=${stateDir}`, "--out-dir", outDir,
-    "--consent", consent, "--refresh-step", "routing-review=0", "--refresh-step", "case-files=0", "--refresh-script-blob", BLOB],
+    "--consent", consent, "--refresh-step", "routing-review=0", "--refresh-step", "case-files=0", "--refresh-script-blob", BLOB, ...note],
   buildFieldTrialsFlowSnapshot, { nowIso, print: (line) => lines.push(line), printError: () => {},
     resolveConfig: () => ({ root }), fetch: async () => ({ ok: true, items: [] }),
     refreshIssues: { create: () => { throw new Error("no alert expected"); }, listOpen: () => [] },
@@ -316,6 +319,30 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
     const next = seenCandidates(merged.seen).at(-1)!;
     assert.deepEqual([next.windowStart, next.windowEnd], [DAY(5), DAY(6)], "a window from the last RELEASED windowEnd");
     assert.equal(github.state.prs.filter((candidate) => candidate.open).length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19424 criterion 1: the daily pass sends its other data and builds no field note", async (t) => {
+  const root = tempRoot("no-note");
+  try {
+    const site = stageFixture(t, root, "staged", [], { [SITE_VERIFIED_OUTCOME_SCRIPT]:
+      'import { writeFileSync } from "node:fs"; writeFileSync(process.argv[4], JSON.stringify({ asOf: "2026-09-04T07:00:00.000Z" }));' });
+    const github = siteRest();
+    mkdirSync(join(root, "state"), { recursive: true });
+    writeFileSync(join(root, "state", "benchmark-cohort-index.json"), "{}");
+    const pass = await dailyPass(root, DAY(4, 7), [1, 2, 3], { fetch: github.fetch, siteUrl: site.url }, []);
+    assert.equal(pass.row.state, "staged", JSON.stringify(pass.row));
+    assert.deepEqual(github.state.trees[0]!.tree.map((entry) => entry.path), [SITE_VERIFIED_OUTCOME_FILE], "the other data still ships, without a note");
+    assert.match(github.state.prs[0]!.body, /No field note this pass \(daily-field-note-dropped\)/);
+    assert.deepEqual(seenCandidates(site.seen), [], "the site is handed no note");
+    for (const file of ["field-note-candidate-latest.json", "field-trials-field-note-windows.json"]) {
+      assert.equal(existsSync(join(pass.outDir, file)), false, `no ${file} is written`);
+    }
+    // The same pass with the switch builds the note, so the choice can be undone.
+    await dailyPass(root, DAY(4, 7), [1, 2, 3], { fetch: siteRest().fetch, siteUrl: site.url });
+    assert.equal(seenCandidates(site.seen).length, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,52 +1,52 @@
 # ORIENTATION
 
-_MAINTAINED BY `rmd retro` — regenerated 2026-12-27T04:00:04.498Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
+_MAINTAINED BY `rmd retro` — regenerated 2026-12-27T16:02:58.967Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
 
 A fresh Architect session should be able to orient from THIS doc alone plus the plan index —
 not by re-deriving state from the full plan and ledger.
 
 ## Current state
 
-40 run(s) since the last retro marker. Verdicts: {"blocked_containment":1,"failed":2,"handed_off":32,"incomplete":3,"no_pr":2}.
+40 run(s) since the last retro marker. Verdicts: {"failed":4,"handed_off":25,"incomplete":11}.
 
 ### Shipped since marker
-- W1-T14224 → https://github.com/craigoley/remudero/pull/24578 (gate-side merge; run ended handed_off)
-- W1-T14471 → https://github.com/craigoley/remudero/pull/24562 (gate-side merge; run ended handed_off)
-- W1-T15825 → https://github.com/craigoley/remudero/pull/24534 (gate-side merge; run ended handed_off)
-- W1-T15954 → https://github.com/craigoley/remudero/pull/24508 (gate-side merge; run ended handed_off)
-- W1-T15970 → https://github.com/craigoley/remudero/pull/24478 (gate-side merge; run ended handed_off)
-- W1-T15998 → https://github.com/craigoley/remudero/pull/24568 (gate-side merge; run ended handed_off)
-- W1-T16320 → https://github.com/craigoley/remudero/pull/24591 (gate-side merge; run ended failed)
-- W1-T16370 → https://github.com/craigoley/remudero/pull/24459 (gate-side merge; run ended handed_off)
-- W1-T16400 → https://github.com/craigoley/remudero/pull/24574 (gate-side merge; run ended handed_off)
-- W1-T16420 → https://github.com/craigoley/remudero/pull/24481 (gate-side merge; run ended handed_off)
-- W1-T16422 → https://github.com/craigoley/remudero/pull/24530 (gate-side merge; run ended handed_off)
-- W1-T16425 → https://github.com/craigoley/remudero/pull/24550 (gate-side merge; run ended handed_off)
-- W1-T16429 → https://github.com/craigoley/remudero/pull/24577 (gate-side merge; run ended handed_off)
-- W1-T16438 → https://github.com/craigoley/remudero/pull/24554 (gate-side merge; run ended handed_off)
-- W1-T16439 → https://github.com/craigoley/remudero/pull/24587 (gate-side merge; run ended handed_off)
-- W1-T16440 → https://github.com/craigoley/remudero/pull/24553 (gate-side merge; run ended handed_off)
-- W1-T16443 → https://github.com/craigoley/remudero/pull/24536 (gate-side merge; run ended handed_off)
-- W1-T16836 → https://github.com/craigoley/remudero/pull/24559 (gate-side merge; run ended handed_off)
-- W1-T17074 → https://github.com/craigoley/remudero/pull/24593 (gate-side merge; run ended failed)
-- W1-T17075 → https://github.com/craigoley/remudero/pull/24586 (gate-side merge; run ended handed_off)
-- W1-T17174 → https://github.com/craigoley/remudero/pull/24582 (gate-side merge; run ended handed_off)
-- W1-T17188 → https://github.com/craigoley/remudero/pull/24585 (gate-side merge; run ended handed_off)
-- W1-T18309 → https://github.com/craigoley/remudero/pull/24572 (gate-side merge; run ended handed_off)
-- W1-T18855 → https://github.com/craigoley/remudero/pull/24517 (gate-side merge; run ended handed_off)
-- W1-T19082 → https://github.com/craigoley/remudero/pull/24545 (gate-side merge; run ended handed_off)
-- W1-T19149 → https://github.com/craigoley/remudero/pull/24458 (gate-side merge; run ended handed_off)
-- W1-T19152 → https://github.com/craigoley/remudero/pull/24561 (gate-side merge; run ended handed_off)
-- W1-T19192 → https://github.com/craigoley/remudero/pull/24548 (gate-side merge; run ended handed_off)
-- W1-T19193 → https://github.com/craigoley/remudero/pull/24566 (gate-side merge; run ended handed_off)
-- W1-T19194 → https://github.com/craigoley/remudero/pull/24576 (gate-side merge; run ended handed_off)
-- W1-T19206 → https://github.com/craigoley/remudero/pull/24538 (gate-side merge; run ended handed_off)
-- W1-T19230 → https://github.com/craigoley/remudero/pull/24528 (gate-side merge; run ended handed_off)
-- W1-T19245 → https://github.com/craigoley/remudero/pull/24531 (gate-side merge; run ended handed_off)
-- W1-T19249 → https://github.com/craigoley/remudero/pull/24540 (gate-side merge; run ended handed_off)
-- W1-T19252 → https://github.com/craigoley/remudero/pull/24580 (gate-side merge; run ended handed_off)
-- W1-T19272 → https://github.com/craigoley/remudero/pull/24565 (gate-side merge; run ended handed_off)
-- W1-T19285 → https://github.com/craigoley/remudero/pull/24579 (gate-side merge; run ended handed_off)
+- W1-T11255 → https://github.com/craigoley/remudero/pull/24710 (gate-side merge; run ended handed_off)
+- W1-T13686 → https://github.com/craigoley/remudero/pull/24770 (gate-side merge; run ended handed_off)
+- W1-T15859 → https://github.com/craigoley/remudero/pull/24701 (gate-side merge; run ended handed_off)
+- W1-T16249 → https://github.com/craigoley/remudero/pull/24717 (gate-side merge; run ended handed_off)
+- W1-T16266 → https://github.com/craigoley/remudero/pull/24751 (gate-side merge; run ended handed_off)
+- W1-T16267 → https://github.com/craigoley/remudero/pull/24749 (gate-side merge; run ended handed_off)
+- W1-T16380 → https://github.com/craigoley/remudero/pull/24757 (gate-side merge; run ended handed_off)
+- W1-T16931 → https://github.com/craigoley/remudero/pull/24670 (gate-side merge; run ended handed_off)
+- W1-T17084 → https://github.com/craigoley/remudero/pull/24711 (gate-side merge; run ended handed_off)
+- W1-T17144 → https://github.com/craigoley/remudero/pull/24668 (gate-side merge; run ended handed_off)
+- W1-T17337 → https://github.com/craigoley/remudero/pull/24767 (gate-side merge; run ended handed_off)
+- W1-T17365 → https://github.com/craigoley/remudero/pull/24750 (gate-side merge; run ended handed_off)
+- W1-T17395 → https://github.com/craigoley/remudero/pull/24715 (gate-side merge; run ended handed_off)
+- W1-T17396 → https://github.com/craigoley/remudero/pull/24765 (gate-side merge; run ended handed_off)
+- W1-T17596 → https://github.com/craigoley/remudero/pull/24764 (gate-side merge; run ended handed_off)
+- W1-T17840 → https://github.com/craigoley/remudero/pull/24773 (gate-side merge; run ended handed_off)
+- W1-T17915 → https://github.com/craigoley/remudero/pull/24726 (gate-side merge; run ended handed_off)
+- W1-T18585 → https://github.com/craigoley/remudero/pull/24699 (gate-side merge; run ended handed_off)
+- W1-T18586 → https://github.com/craigoley/remudero/pull/24755 (gate-side merge; run ended handed_off)
+- W1-T18617 → https://github.com/craigoley/remudero/pull/24738 (gate-side merge; run ended handed_off)
+- W1-T18639 → https://github.com/craigoley/remudero/pull/24719 (gate-side merge; run ended handed_off)
+- W1-T18710 → https://github.com/craigoley/remudero/pull/24718 (gate-side merge; run ended handed_off)
+- W1-T18875 → https://github.com/craigoley/remudero/pull/24762 (gate-side merge; run ended handed_off)
+- W1-T19048 → https://github.com/craigoley/remudero/pull/24769 (gate-side merge; run ended handed_off)
+- W1-T19077 → https://github.com/craigoley/remudero/pull/24771 (gate-side merge; run ended handed_off)
+- W1-T19092 → https://github.com/craigoley/remudero/pull/24698 (gate-side merge; run ended handed_off)
+- W1-T19101 → https://github.com/craigoley/remudero/pull/24735 (gate-side merge; run ended handed_off)
+- W1-T19301 → https://github.com/craigoley/remudero/pull/24696 (gate-side merge; run ended handed_off)
+- W1-T19323 → https://github.com/craigoley/remudero/pull/24737 (gate-side merge; run ended handed_off)
+- W1-T19340 → https://github.com/craigoley/remudero/pull/24713 (gate-side merge; run ended handed_off)
+- W1-T19341 → https://github.com/craigoley/remudero/pull/24732 (gate-side merge; run ended handed_off)
+- W1-T19384 → https://github.com/craigoley/remudero/pull/24728 (gate-side merge; run ended handed_off)
+- W1-T19389 → https://github.com/craigoley/remudero/pull/24739 (gate-side merge; run ended handed_off)
+- W1-T19404 → https://github.com/craigoley/remudero/pull/24774 (gate-side merge; run ended handed_off)
+- W1-T19406 → https://github.com/craigoley/remudero/pull/24758 (gate-side merge; run ended handed_off)
+- W1-T19414 → https://github.com/craigoley/remudero/pull/24761 (gate-side merge; run ended handed_off)
+- W1-T19415 → https://github.com/craigoley/remudero/pull/24768 (gate-side merge; run ended handed_off)
 
 ## Next runnable task
 

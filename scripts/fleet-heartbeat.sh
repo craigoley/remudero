@@ -719,7 +719,7 @@ fi
 # Select the newest completed result across Azure and the two Mac jobs.
 JANITOR_LOGS="${RMD_JANITOR_LOGS:-${HOME}/host-cleanup.log:/tmp/remudero-janitor-*.log:${HOME}/Library/Logs/remudero/janitor.log:${HOME}/Library/Logs/remudero/tmp-reclaim.log}"
 JANITOR_LOG=none; JANITOR_TS=unknown; JANITOR_BEFORE=unknown; JANITOR_AFTER=unknown; JANITOR_FREED=unknown
-JANITOR_REMOVED=unknown; JANITOR_BYTES=unknown; JANITOR_PHASE_LINES=""
+JANITOR_REMOVED=unknown; JANITOR_BYTES=unknown; JANITOR_PHASE_LINES=""; JANITOR_FLEET_LINES=""
 JANITOR_STATE="${RMD_ROOT}/state/heartbeat-janitor.txt"
 read_janitor_pass() {
   LC_ALL=C awk '
@@ -742,6 +742,7 @@ read_janitor_pass() {
     function reset(   key) {
       for (key in phase_entries) { delete phase_entries[key]; delete phase_bytes[key] }
       kind = stamp = session_root = ""; dry = 0
+      fleet = " - - - - -"
       before = after = freed = removed = total = "unknown"
       tally_count = tally_bytes = tsx_count = tsx_bytes = 0
       tallied = 0
@@ -749,7 +750,7 @@ read_janitor_pass() {
     function finish(complete,   key, b) {
       if (kind != "" && !dry && (!awaiting_end || complete)) {
         if (kind == "azure" && tallied) { removed = tally_count; total = tally_bytes }
-        saved = line " " (stamp == "" ? "mtime" : stamp) " " before " " after " " freed " " removed " " total "\n"
+        saved = line " " (stamp == "" ? "mtime" : stamp) " " before " " after " " freed " " removed " " total fleet "\n"
         for (key in phase_entries) {
           b = phase_bytes[key]
           saved = saved (b == "unknown" ? -1 : b) "\t" key "|" phase_entries[key] "|" b "\n"
@@ -771,6 +772,9 @@ read_janitor_pass() {
       }
       if (msg ~ /^rmd-host-cleanup: retention idle /) { finish(); awaiting_end = 1 }
       else if (msg ~ /^rmd-host-cleanup: decision-report /) finish(1)
+      else if (msg ~ /^rmd-host-cleanup: fleet-transcripts mode=/) {
+        fleet = " " field("mode", msg) " " field("store_dev", msg) " " field("archive_dev", msg) " " field("state_dev", msg) " " field("scratch_dev", msg)
+      }
       else if (msg ~ /^rmd-host-cleanup: DRY_RUN=1/) dry = 1
       else if (msg ~ /^rmd-host-cleanup: [^ ]+ ([0-9]+%|unknown) -> ([0-9]+%|unknown)( |$)/) {
         start("azure")
@@ -853,7 +857,7 @@ while IFS= read -r _file; do
   [ "$JANITOR_LOG" != none ] || JANITOR_LOG="$_file"
   _result="$(read_janitor_pass "$_file")" || continue
   [ -n "$_result" ] || continue
-  read -r _line _stamp _before _after _freed _removed _bytes <<< "$_result"
+  read -r _line _stamp _before _after _freed _removed _bytes _fleet_mode _fleet_store _fleet_archive _fleet_state _fleet_scratch <<< "$_result"
   _key=""
   case "$_stamp" in
     mtime)
@@ -870,6 +874,10 @@ while IFS= read -r _file; do
   _janitor_latest="$_epoch"; _janitor_key="$_key"; JANITOR_LOG="$_file"
   JANITOR_TS="$_iso"; JANITOR_BEFORE="$_before"; JANITOR_AFTER="$_after"; JANITOR_FREED="$_freed"
   JANITOR_REMOVED="$_removed"; JANITOR_BYTES="$_bytes"
+  JANITOR_FLEET_LINES=""
+  if [ "$_fleet_mode" != - ]; then
+    JANITOR_FLEET_LINES="$(printf 'janitor_fleet_mode=%s\njanitor_fleet_store_dev=%s\njanitor_fleet_archive_dev=%s\njanitor_fleet_state_dev=%s\njanitor_fleet_scratch_dev=%s' "$_fleet_mode" "$_fleet_store" "$_fleet_archive" "$_fleet_state" "$_fleet_scratch")"
+  fi
   JANITOR_PHASE_LINES="$(printf '%s\n' "$_result" | sed '1d' | LC_ALL=C sort -nr | awk 'NR <= 8 { sub(/^[^\t]*\t/, ""); print "janitor_phase_" NR "=" $0 }')"
 done <<< "$_janitor_files"
 if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != 1 ] && [ -n "$_janitor_key" ] && [ "$_janitor_key" != "${_saved_key:-}" ] \
@@ -1614,8 +1622,10 @@ fi
 # Docker restart budget (W1-T483, W1-T3411). on-failure:N counts each nonzero exit, including
 # routine daemonExitCode freshness restarts. A healthy interval does not replenish the budget.
 # The host can still inspect a stopped container until it is removed.
-# At cap, a running container is AT_LIMIT and a nonrunning one is STOPPED_RETRY_EXHAUSTED.
-# An unavailable or invalid read leaves the numbers absent and the verdict unknown.
+# A clean exit (exited, not running, code 0) is operator_stopped, whatever the count (W1-T13178).
+# Otherwise at cap a running container is AT_LIMIT and a nonrunning one is STOPPED_RETRY_EXHAUSTED.
+# An unavailable or malformed read leaves the readings absent. It reads unknown unless the count
+# and maximum parsed at the cap, which stays alarming. A short answer never reads ok.
 # restart_source explains the failed read. A zero count would imply an intact budget.
 RESTART_CONTAINER="${RMD_HEARTBEAT_CONTAINER:-remudero-daemon}"
 # Allow an explicit runtime path or a compatible Podman runtime. A nonexistent override
@@ -1625,6 +1635,8 @@ RESTART_COUNT=""
 RESTART_MAX=""
 RESTART_POLICY=""
 RESTART_VERDICT="unknown"
+CONTAINER_STATE=""
+CONTAINER_EXIT_CODE=""
 if [ "$RESTART_CONTAINER" = "none" ]; then
   RESTART_SOURCE="skipped — RMD_HEARTBEAT_CONTAINER=none"
   RESTART_VERDICT="skipped"
@@ -1632,38 +1644,68 @@ elif ! command -v "$RESTART_RUNTIME" >/dev/null 2>&1; then
   RESTART_SOURCE="unavailable — no ${RESTART_RUNTIME} on this host"
 else
   RESTART_RAW="$("$RESTART_RUNTIME" inspect "$RESTART_CONTAINER" \
-    --format '{{.RestartCount}} {{.HostConfig.RestartPolicy.MaximumRetryCount}} {{.HostConfig.RestartPolicy.Name}} {{.State.Status}}' \
+    --format '{{.RestartCount}} {{.HostConfig.RestartPolicy.MaximumRetryCount}} {{.HostConfig.RestartPolicy.Name}} {{.State.Status}} {{.State.Running}} {{.State.ExitCode}}' \
     2>/dev/null)"
   if [ -z "$RESTART_RAW" ]; then
     RESTART_SOURCE="unavailable — ${RESTART_RUNTIME} inspect ${RESTART_CONTAINER} returned nothing"
   else
-    read -r RESTART_COUNT RESTART_MAX RESTART_POLICY RESTART_STATE <<<"$RESTART_RAW"
-    # A non-numeric count is a parse failure, not a reading. Clearing BOTH numbers here is what
-    # keeps the absent-never-zero rule true for a malformed answer as well as for a missing one.
-    case "${RESTART_COUNT:-}" in
-      '' | *[!0-9]*)
-        RESTART_COUNT=""
-        RESTART_MAX=""
-        RESTART_SOURCE="unavailable — ${RESTART_RUNTIME} inspect ${RESTART_CONTAINER} gave no numeric RestartCount"
-        ;;
+    read -r RESTART_COUNT RESTART_MAX RESTART_POLICY RESTART_STATE RESTART_RUNNING RESTART_EXIT_CODE <<<"$RESTART_RAW"
+    # Each token is checked before use. The reason names the first bad field, never the raw answer.
+    # The last three may be absent (a short answer) but may not be junk.
+    RESTART_BAD=""
+    case "${RESTART_COUNT:-}" in '' | *[!0-9]*) RESTART_BAD="no numeric RestartCount" ;; esac
+    case "${RESTART_MAX:-}" in '' | *[!0-9]*) RESTART_BAD="${RESTART_BAD:-no numeric MaximumRetryCount}" ;; esac
+    case "${RESTART_POLICY:-}" in
+      no | always | unless-stopped | on-failure) ;;
+      *) RESTART_BAD="${RESTART_BAD:-no known RestartPolicy.Name}" ;;
+    esac
+    case "${RESTART_STATE:-}" in
+      '' | created | configured | restarting | running | removing | paused | stopping | stopped | exited | dead) ;;
+      *) RESTART_BAD="${RESTART_BAD:-no known State.Status}" ;;
+    esac
+    case "${RESTART_RUNNING:-}" in '' | true | false) ;; *) RESTART_BAD="${RESTART_BAD:-no boolean State.Running}" ;; esac
+    case "${RESTART_EXIT_CODE:-}" in
+      '' | [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) ;;
+      *) RESTART_BAD="${RESTART_BAD:-no numeric State.ExitCode}" ;;
+    esac
+    if [ -n "$RESTART_BAD" ]; then
+      RESTART_SOURCE="unavailable — ${RESTART_RUNTIME} inspect ${RESTART_CONTAINER} gave ${RESTART_BAD}"
+    elif [ -z "${RESTART_EXIT_CODE:-}" ]; then
+      RESTART_SOURCE="incomplete — ${RESTART_RUNTIME} inspect ${RESTART_CONTAINER} answered without every state field"
+    else
+      RESTART_SOURCE="${RESTART_RUNTIME} inspect ${RESTART_CONTAINER}"
+      CONTAINER_STATE="$RESTART_STATE"
+      CONTAINER_EXIT_CODE="$RESTART_EXIT_CODE"
+    fi
+    case "${RESTART_COUNT:-}/${RESTART_MAX:-}" in
+      /* | */ | *[!0-9/]*) ;;
       *)
-        RESTART_SOURCE="${RESTART_RUNTIME} inspect ${RESTART_CONTAINER}"
+        if [ "$CONTAINER_STATE" = "exited" ] && [ "$RESTART_RUNNING" = "false" ] && [ "$CONTAINER_EXIT_CODE" = "0" ]; then
+          RESTART_VERDICT="operator_stopped"
         # Docker reports MaximumRetryCount=0 for uncapped policies. Publish unlimited in words.
-        if [ "$RESTART_POLICY" != "on-failure" ] || [ "$RESTART_MAX" = "0" ]; then
+        elif [ -z "$RESTART_BAD" ] && { [ "$RESTART_POLICY" != "on-failure" ] || [ "$RESTART_MAX" = "0" ]; }; then
           RESTART_VERDICT="unlimited"
-          RESTART_MAX="unlimited"
-        elif [ "$RESTART_COUNT" -ge "$RESTART_MAX" ]; then
-          # At cap, only an explicit running status supports AT_LIMIT.
+        elif [ "$RESTART_MAX" != "0" ] && [ "$RESTART_COUNT" -ge "$RESTART_MAX" ]; then
+          # At cap, only an explicit running status or flag supports AT_LIMIT.
           if [ "$RESTART_STATE" = "running" ]; then
+            RESTART_VERDICT="AT_LIMIT"
+          elif [ "${RESTART_RUNNING:-}" = "true" ]; then
             RESTART_VERDICT="AT_LIMIT"
           else
             RESTART_VERDICT="STOPPED_RETRY_EXHAUSTED"
           fi
-        else
+        elif [ -n "$CONTAINER_STATE" ]; then
           RESTART_VERDICT="ok"
         fi
         ;;
     esac
+    # A malformed answer publishes no number: a lone bound is not a budget, and zero is never invented.
+    if [ -n "$RESTART_BAD" ]; then
+      RESTART_COUNT=""
+      RESTART_MAX=""
+    elif [ "$RESTART_POLICY" != "on-failure" ] || [ "$RESTART_MAX" = "0" ]; then
+      RESTART_MAX="unlimited"
+    fi
   fi
 fi
 
@@ -2313,6 +2355,7 @@ janitor_last_after=${JANITOR_AFTER}
 janitor_last_freed=${JANITOR_FREED}
 janitor_last_removed=${JANITOR_REMOVED}
 janitor_last_freed_bytes=${JANITOR_BYTES}
+${JANITOR_FLEET_LINES}
 ${JANITOR_PHASE_LINES}
 prev_beat_ts=${PREV_BEAT_TS:-none}
 since_prev_beat_s=${SINCE_PREV_S:-unknown}
@@ -2407,6 +2450,12 @@ restart_count=${RESTART_COUNT}
 restart_max=${RESTART_MAX}
 restart_policy=${RESTART_POLICY}"
 fi
+# The state readings come only from a complete parse, so their absence means nothing was read.
+if [ -n "$CONTAINER_STATE" ]; then
+  PAYLOAD="${PAYLOAD}
+container_state=${CONTAINER_STATE}
+container_exit_code=${CONTAINER_EXIT_CODE}"
+fi
 
 # Always publish image_build_sha_source. Append image_build_sha only after validating it.
 if [ -n "$IMAGE_BUILD_SHA" ]; then
@@ -2429,6 +2478,10 @@ ${FLEET_CPU_LINES}"
 # opening anything. Both verdicts ride in it, because the two failures it separates (a dead
 # daemon on a healthy host, a broken install on a healthy host) call for different responses.
 SUBJECT="heartbeat ${NOW_ISO}: daemon ${DAEMON_VERDICT%% *} | build ${DISPATCH_VERDICT%% *} | rmd ${RMD_VERDICT%%:*}"
+# A spent restart budget is named too, so the branch listing is not green on it (W1-T13178).
+case "$RESTART_VERDICT" in
+  AT_LIMIT | STOPPED_RETRY_EXHAUSTED) SUBJECT="${SUBJECT} | restart ${RESTART_VERDICT}" ;;
+esac
 
 # ── publish ───────────────────────────────────────────────────────────────────────────────────
 # An explicit identity so an unattended run never dies on an unset user.name/user.email; these are

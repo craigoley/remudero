@@ -22,7 +22,7 @@ import { CODE_HEALTH_VIEW_NAME, createCodeHealthView } from "./code-health-view.
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { AGENT_QUALIFICATION_GENERATION, AGENT_VIEW_NAME, createAgentView } from "./agent-view.js";
 import { ANALYTICS_VIEW_NAME, ANALYTICS_SOURCE_CONSOLE_V1, createAnalyticsView, type HostModelApprovalConfig } from "./analytics-view.js";
-import { captureRepositoryFlow } from "./repository-flow.js";
+import { captureRepositoryFlow, unavailableRepositoryFlow, type RepositoryFlow } from "./repository-flow.js";
 import { createGithubKeepWarm, type GithubKeepWarm } from "./github-refresh-pacer.js";
 import { ghIssueGateway, tryEscalate, type EscalateDeps, type Escalation, type IssueGateway } from "./escalate.js";
 import { createHostView, HOST_VIEW_NAME, hostViewConfig, type HostViewConfig } from "./host-view.js";
@@ -104,6 +104,19 @@ export const READ_MODEL_SWITCH_RECHECK_MS = 5_000;
 export const READ_MODEL_MAX_BACKOFF_MS = 60_000;
 /** BACKSTOP: how long a stopping serve waits for the worker to release its leases. */
 export const READ_MODEL_STOP_WAIT_MS = 2_000;
+
+/** Classifies the earliest incomplete phase from observations of a read-model request and refetch. */
+export function classifyReadModelWait(facts: {
+  workerReady: boolean;
+  bodyArrived: boolean;
+  firstEtag: string | null | undefined;
+  refetchEtag: string | null | undefined;
+}): "worker-startup" | "body-delivery" | "etag-publication" | "ok" {
+  if (!facts.workerReady) return "worker-startup";
+  if (!facts.bodyArrived) return "body-delivery";
+  if (!facts.refetchEtag || facts.refetchEtag === facts.firstEtag) return "etag-publication";
+  return "ok";
+}
 /**
  * W1-T13205: "on" runs serve's read-model worker as a child process instead of a thread, so its view builds, projector
  * and their garbage collection stop sharing serve's heap and memory lock. Default off: the thread path is unchanged.
@@ -2886,10 +2899,10 @@ export function readModelLaneViews(
     readModelStatusView,
     { name: NOW_VIEW_NAME, perInstance: true, readPaced: true, savedIsOld: nowBoardIsOld, create: () => createNowView({ instances, ledgerSource, clock, log, catalogs }) },
     { name: INSTANCES_VIEW_NAME, qualificationGeneration: INSTANCES_QUALIFICATION_GENERATION, create: () => createInstancesView({ instances, ...data.registry, ledgerSource }) },
-    { name: TASK_VIEW_NAME, demand: true, create: () => createTaskView({ instances, ledgerSource, clock, demand, log }) },
+    { name: TASK_VIEW_NAME, demand: true, create: () => createTaskView({ instances, ledgerSource, clock, demand, log, catalogs }) },
     { name: INBOX_THREAD_VIEW_NAME, demand: true, create: () => createInboxThreadView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), clock, demand, log }) },
     { name: INBOX_THREADS_VIEW_NAME, create: () => createInboxThreadsView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), log }) },
-    { name: WORKSTREAMS_VIEW_NAME, create: () => createWorkstreamsView({ instances, ledgerSource, clock, log }) },
+    { name: WORKSTREAMS_VIEW_NAME, create: () => createWorkstreamsView({ instances, ledgerSource, clock, log, catalogs }) },
     { name: ACTIONS_VIEW_NAME, create: () => createActionsView({ instances, ledgerSource }) },
     { name: CHANGES_VIEW_NAME, create: () => createChangesView({ instances }) },
     { name: HOST_VIEW_NAME, create: () => createHostView({ ...(data.host ? { config: data.host } : {}), ledgerSource, clock }) },
@@ -3518,7 +3531,13 @@ export function runReadModelWorker(
       if (stopRequested()) return;
       const instance = data.instances.find(i => i.name === write.instance);
       if (!write.ok || !instance || !write.bodies.some(body => body.name === ANALYTICS_SOURCE_CONSOLE_V1)) return views.snapshot(write);
-      const repositoryFlow = await captureRepositoryFlow(dirname(instance.ledgerDir), instance.ledgerDir, instance.repo, clock);
+      let repositoryFlow: RepositoryFlow | undefined;
+      try {
+        repositoryFlow = await captureRepositoryFlow(instance.boardRoot ?? dirname(instance.ledgerDir), instance.ledgerDir, instance.repo, clock);
+      } catch (error) {
+        log("read_model.source_snapshot_failed", { instance: instance.name, source: "repository-flow", error: error instanceof Error ? error.name : "unknown" });
+        if (instance.repo) repositoryFlow = unavailableRepositoryFlow(instance.repo, clock.iso());
+      }
       if (stopRequested()) return;
       views.snapshot({ ...write, bodies: write.bodies.map(body => body.name === ANALYTICS_SOURCE_CONSOLE_V1
         ? { ...body, body: { ...(body.body as object),

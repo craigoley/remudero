@@ -182,6 +182,12 @@
       "grepHint": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22"
     },
     {
+      "path": "docs/audits/plan-move-ownership-inputs.md",
+      "title": "Plan-move ownership inputs",
+      "summary": "The plan mover reads each open PR's changed files, but ownership compares them with the task record's own path, not its declared `files:`.",
+      "grepHint": "Plan-move ownership inputs"
+    },
+    {
       "path": "docs/audits/pr-20794-stage-timing.md",
       "title": "PR #20794 flow gardener stage timing",
       "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
@@ -276,6 +282,12 @@
       "title": "W1-T12826 authoritative task record and recovered scope",
       "summary": "W1-T12826-record-verdict: FOUND in `craigoley/remudero-ops`, path `plan/tasks.d/W1-T12826-record-whether-any-contract-constrains-the-review-posted-decision-ver…",
       "grepHint": "W1-T12826 authoritative task record and recovered scope"
+    },
+    {
+      "path": "docs/audits/w1-t13212-ops-record-live-verification.md",
+      "title": "W1-T13212 ops record: live verification before restoration",
+      "summary": "record-verdict: FOUND",
+      "grepHint": "W1-T13212 ops record: live verification before restoration"
     },
     {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
@@ -1263,9 +1275,9 @@
     },
     {
       "path": "docs/forensics/sweep-quiet-poll-drain.md",
-      "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
+      "title": "Does the sweep quiet poll still guard late gh calls at zero gap? The restart and views-timing loops wait 20 quiet rounds.",
       "summary": "Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
-      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
+      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap? The restart and views-timing loops wait 20 quiet rounds."
     },
     {
       "path": "docs/forensics/sweep.md",
@@ -1628,6 +1640,12 @@
       "grepHint": "Origin of `wt-sbx-7`"
     },
     {
+      "path": "docs/gate-garden-filing-failed-post-fix.md",
+      "title": "Gate filing failures after the scout regression",
+      "summary": "Evidence checked on 2026-12-27 at `d551d6d67a46774accb38898b0acb1660d062b52`.",
+      "grepHint": "Gate filing failures after the scout regression"
+    },
+    {
       "path": "docs/gate-garden-log.md",
       "title": "Gate garden log",
       "summary": "Each section is one pass of the gate gardener (W1-T4116).",
@@ -1678,7 +1696,7 @@
     {
       "path": "docs/model-routing.md",
       "title": "Model routing and cost evidence",
-      "summary": "",
+      "summary": "The daily model watch also reads each managed repository's committed `.remudero/mounts.yaml` on its default",
       "grepHint": "Model routing and cost evidence"
     },
     {
@@ -2152,7 +2170,7 @@
     {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
-      "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
+      "summary": "The 2026-12-27 ledger re-verification below supersedes the earlier runtime verdicts.",
       "grepHint": "Host janitor and transcript archive placement"
     },
     {
@@ -2262,6 +2280,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t14813-record-locate.md",
+      "title": "W1-T14813 refusal-cluster acceptance record",
+      "summary": "The `craigoley/remudero-ops` catalog holds the authoritative W1-T14813 record and all six acceptance criteria.",
+      "grepHint": "W1-T14813 refusal-cluster acceptance record"
     },
     {
       "path": "docs/research/w1-t15250-authoritative-task-record.md",

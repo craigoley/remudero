@@ -493,7 +493,7 @@ test("fleet heartbeat never substitutes the container init or namespace pid for 
 });
 
 test("the beat carries the container restart budget ALONGSIDE daemon liveness — both, or the field is worthless", () => {
-  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("1 5 on-failure") });
+  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("1 5 on-failure running true 0") });
   assert.equal(beat.status, 0, "a beat that reads a budget must still publish");
   assert.equal(field(beat.published, "restart_count"), "1");
   assert.equal(field(beat.published, "restart_max"), "5");
@@ -520,14 +520,14 @@ test("an UNREADABLE restart budget is ABSENT, never zero — the reassuring valu
 });
 
 test("a runtime that answers with JUNK publishes no count either — a parse failure is a failed read", () => {
-  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("notanumber 5 on-failure") });
+  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("notanumber 5 on-failure running true 0") });
   assert.equal(field(beat.published, "restart_count"), undefined, "a non-numeric count must be dropped");
   assert.equal(field(beat.published, "restart_max"), undefined, "and the maximum with it — a lone bound is not a budget");
   assert.match(String(field(beat.published, "restart_source")), /gave no numeric RestartCount/);
 });
 
 test("an UNCAPPED policy says `unlimited` — docker reports 0 there, which would read as no restarts left", () => {
-  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("3 0 unless-stopped") });
+  const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("3 0 unless-stopped running true 0") });
   assert.equal(field(beat.published, "restart_count"), "3");
   assert.equal(field(beat.published, "restart_max"), "unlimited", "0 means NO CAP for unless-stopped, not an exhausted one");
   assert.equal(field(beat.published, "restart_policy"), "unless-stopped");
@@ -549,6 +549,129 @@ test("MUTANT: defaulting the restart count to 0 when the read fails is caught", 
   );
 });
 
+// ── W1-T13178: A CLEAN STOP IS NOT A SPENT BUDGET ─────────────────────────────────────────────
+
+const budgetBeat = (line: string, opts: BeatOpts = {}): Beat =>
+  runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub(line), ...opts });
+
+/** The subject the beat committed, read off the recorded `commit-tree -m`. */
+function subject(beat: Beat): string {
+  const argv = beat.calls.find((c) => sub(c) === "commit-tree")?.argv ?? [];
+  return argv[argv.indexOf("-m") + 1] ?? "";
+}
+
+test("W1-T13178 criterion 1: a container that exited 0 reads operator_stopped whatever its restart count, never exhausted", () => {
+  for (const line of [
+    "5 5 on-failure exited false 0",
+    "7 5 on-failure exited false 0",
+    "0 5 on-failure exited false 0",
+    "2 0 unless-stopped exited false 0",
+  ]) {
+    const beat = budgetBeat(line);
+    assert.equal(beat.status, 0, beat.stderr);
+    assert.equal(field(beat.published, "restart_verdict"), "operator_stopped", line);
+    assert.equal(field(beat.published, "container_state"), "exited", line);
+    assert.equal(field(beat.published, "container_exit_code"), "0", line);
+    assert.equal(field(beat.published, "daemon_verdict"), "live", "the ledger verdict is separate");
+    assert.doesNotMatch(subject(beat), /restart/, line);
+  }
+  // The same budget after a NON-ZERO exit is still the fleet-down case.
+  const crashed = budgetBeat("5 5 on-failure exited false 134");
+  assert.equal(field(crashed.published, "restart_verdict"), "STOPPED_RETRY_EXHAUSTED");
+  assert.equal(field(crashed.published, "container_exit_code"), "134");
+  // A running container reports exit code 0 too, and is not stopped. The running FLAG alone keeps
+  // a paused container at its cap out of the stopped verdict.
+  for (const line of ["5 5 on-failure running true 0", "5 5 on-failure paused true 0"]) {
+    assert.equal(field(budgetBeat(line).published, "restart_verdict"), "AT_LIMIT", line);
+  }
+});
+
+test("W1-T13178 criterion 2: a missing or malformed runtime answer publishes a bounded reason and no healthy or exhausted value", () => {
+  const readings = ["restart_count", "restart_max", "restart_policy", "container_state", "container_exit_code"];
+  const malformed: ReadonlyArray<readonly [line: string, reason: RegExp]> = [
+    ["", /returned nothing$/],
+    ["junk 5 on-failure exited false 0", /gave no numeric RestartCount$/],
+    ["1 junk on-failure running true 0", /gave no numeric MaximumRetryCount$/],
+    ["1 5 junk running true 0", /gave no known RestartPolicy\.Name$/],
+    ["1 5 on-failure junk true 0", /gave no known State\.Status$/],
+    ["1 5 on-failure exited junk 0", /gave no boolean State\.Running$/],
+    ["1 5 on-failure exited false junk", /gave no numeric State\.ExitCode$/],
+    ["1 5 on-failure exited false 0 junk", /gave no numeric State\.ExitCode$/],
+    // An empty policy name shifts every later token one place to the left.
+    ["0 0 exited false 0", /gave no known RestartPolicy\.Name$/],
+  ];
+  for (const [line, reason] of malformed) {
+    const beat = budgetBeat(line);
+    assert.equal(beat.status, 0, beat.stderr);
+    assert.equal(field(beat.published, "restart_verdict"), "unknown", line);
+    assert.match(field(beat.published, "restart_source") ?? "", reason, line);
+    assert.doesNotMatch(field(beat.published, "restart_source") ?? "", /junk/, "the raw answer is never echoed");
+    for (const key of readings) assert.equal(field(beat.published, key), undefined, `${line}: ${key}`);
+  }
+  // A SHORT answer keeps the count it did read, but no state, and is never ok or operator_stopped.
+  for (const [line, verdict] of [
+    ["1 5 on-failure", "unknown"],
+    ["1 5 on-failure exited false", "unknown"],
+    ["5 5 on-failure exited false", "STOPPED_RETRY_EXHAUSTED"],
+  ] as const) {
+    const beat = budgetBeat(line);
+    assert.equal(field(beat.published, "restart_verdict"), verdict, line);
+    assert.match(field(beat.published, "restart_source") ?? "", /^incomplete — .* without every state field$/, line);
+    assert.equal(field(beat.published, "container_state"), undefined, line);
+    assert.equal(field(beat.published, "container_exit_code"), undefined, line);
+  }
+  // Count and maximum parsed at the cap but a later token did not: the alarming default stays.
+  const atCap = budgetBeat("5 5 on-failure junk false 0");
+  assert.equal(field(atCap.published, "restart_verdict"), "STOPPED_RETRY_EXHAUSTED");
+  for (const key of readings) assert.equal(field(atCap.published, key), undefined, key);
+});
+
+test("W1-T13178 criterion 3: one inspect supplies state, running flag, exit code, count, maximum and policy", () => {
+  const asked = [
+    ".RestartCount",
+    ".HostConfig.RestartPolicy.MaximumRetryCount",
+    ".HostConfig.RestartPolicy.Name",
+    ".State.Status",
+    ".State.Running",
+    ".State.ExitCode",
+  ];
+  const beat = budgetBeat("3 5 on-failure exited false 1");
+  const reads = beat.dockerCalls.filter((argv) => argv.some((a) => /RestartCount|RestartPolicy|\.State\./.test(a)));
+  assert.equal(reads.length, 1, `one runtime call reads the container: ${JSON.stringify(reads)}`);
+  assert.equal(reads[0]![0], "inspect");
+  assert.equal(reads[0]!.at(-1), asked.map((name) => `{{${name}}}`).join(" "));
+  // The one exec the beat already made reads the image's build sha; the verdict adds none.
+  assert.deepEqual(beat.dockerCalls.filter(([verb]) => verb === "exec"), [["exec", "remudero-daemon", "cat", "/etc/rmd-build-sha"]]);
+  assert.equal(field(beat.published, "restart_count"), "3");
+  assert.equal(field(beat.published, "restart_max"), "5");
+  assert.equal(field(beat.published, "restart_policy"), "on-failure");
+  assert.equal(field(beat.published, "container_state"), "exited");
+  assert.equal(field(beat.published, "container_exit_code"), "1");
+  assert.equal(field(beat.published, "restart_verdict"), "ok");
+});
+
+test("W1-T13178 criterion 4: the subject names AT_LIMIT and STOPPED_RETRY_EXHAUSTED and no other restart verdict", () => {
+  const plain = /^heartbeat \S+: daemon live \| build [^|]+ \| rmd [^|]+$/;
+  for (const [line, verdict] of [
+    ["5 5 on-failure running true 0", "AT_LIMIT"],
+    ["5 5 on-failure exited false 134", "STOPPED_RETRY_EXHAUSTED"],
+  ] as const) {
+    const named = subject(budgetBeat(line));
+    assert.ok(named.endsWith(` | restart ${verdict}`), named);
+    assert.match(named.slice(0, -` | restart ${verdict}`.length), plain, "the rest of the subject is unchanged");
+  }
+  for (const [verdict, beat] of [
+    ["ok", budgetBeat("0 5 on-failure running true 0")],
+    ["unlimited", budgetBeat("9 0 unless-stopped running true 0")],
+    ["operator_stopped", budgetBeat("5 5 on-failure exited false 0")],
+    ["unknown", budgetBeat("junk")],
+    ["skipped", budgetBeat("", { env: { RMD_HEARTBEAT_CONTAINER: "none" } })],
+  ] as const) {
+    assert.equal(field(beat.published, "restart_verdict"), verdict);
+    assert.match(subject(beat), plain, verdict);
+  }
+});
+
 // ── W1-T483: THE BEAT MUST NAME THE HOST IT RUNS ON ───────────────────────────────────────────
 // The live defect was not a missing beat. It was a beat that was ENTIRELY TRUTHFUL about a
 // different machine: `beat_host=Craigs-Mac-mini` while the Azure fleet was down for 2h56m. So the
@@ -558,7 +681,7 @@ test("the beat names the host it runs on AND carries that host's own ledger read
   const beat = runBeat({
     ledger: timestampRows(FRESH_ROWS),
     hostnameStub: "#!/usr/bin/env bash\nprintf 'test-host-alpha\\n'\n",
-    dockerStub: runtimeStub("2 5 on-failure"),
+    dockerStub: runtimeStub("2 5 on-failure running true 0"),
   });
   assert.equal(field(beat.published, "beat_host"), "test-host-alpha", "the beat must say which machine is speaking");
   // A ledger-DERIVED field, not merely the presence of a beat: this is what separates "a beat
@@ -585,7 +708,7 @@ test("A DEAD DAEMON STILL PUBLISHES — the beat is the reporter, and a reporter
   const beat = runBeat({
     ledger: timestampRows([[8_040_000, { step: "daemon.iteration", task: "W1-T1" }]]),
     hostnameStub: "#!/usr/bin/env bash\nprintf 'test-host-alpha\\n'\n",
-    dockerStub: runtimeStub("5 5 on-failure"),
+    dockerStub: runtimeStub("5 5 on-failure running true 0"),
   });
   assert.equal(beat.status, 0, "a beat reporting a dead daemon is a SUCCESSFUL beat — the verdict rides in the payload");
   assert.ok(
@@ -1272,6 +1395,45 @@ function w1t4804Scratch(files: Record<string, string>): { dir: string; path: (na
   for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body, { mode: 0o755 });
   return { dir, path: (name) => join(dir, name) };
 }
+
+test("W1-T18585 criterion 2: the beat publishes the latest full pass's fleet mode and devices and omits them when no such line exists", () => {
+  const scratch = w1t4804Scratch({ "host-cleanup.log": "" });
+  const path = scratch.path("host-cleanup.log");
+  const retention = "rmd-host-cleanup: retention idle 6 h, scratch 6 h, tsx 6 h (tiered)\n";
+  const pass = (ts: string, mode: string) => retention +
+    (mode ? `rmd-host-cleanup: fleet-transcripts mode=${mode} transcript_days=7 store_dev=8:1 archive_dev=${mode === "archive" ? "8:2" : "none"} state_dev=8:3 scratch_dev=8:4\n` : "") +
+    `${ts} rmd-host-cleanup: / 70% -> 69% (1 MB reclaimed this pass)\n` +
+    "rmd-host-cleanup: reclaim-total tsx /tmp/cache: reclaimed 0 MB (123 bytes) in 2 entries\n" +
+    "rmd-host-cleanup: decision-report /var/log/receipt\n";
+  const read = (log: string) => {
+    writeFileSync(path, log);
+    const beat = runBeat({ env: { RMD_JANITOR_LOGS: path } });
+    assert.equal(beat.status, 0, beat.stderr);
+    return beat.published;
+  };
+  const keys = ["mode", "store_dev", "archive_dev", "state_dev", "scratch_dev"].map(key => `janitor_fleet_${key}`);
+  try {
+    const older = pass("2026-11-23T10:00:00Z", "archive");
+    const latest = pass("2026-11-23T11:00:00Z", "delete");
+    const unfinished = retention + "rmd-host-cleanup: fleet-transcripts mode=off transcript_days=0 store_dev=unknown archive_dev=none state_dev=unknown scratch_dev=unknown\n";
+    const published = read(older + latest + unfinished);
+    assert.deepEqual(keys.map(key => field(published, key)), ["delete", "8:1", "none", "8:3", "8:4"]);
+    assert.equal(field(published, "janitor_last_ts"), "2026-11-23T11:00:00Z");
+    assert.equal(field(published, "janitor_last_removed"), "2");
+    assert.equal(field(published, "janitor_last_freed_bytes"), "123");
+    assert.equal(field(published, "janitor_phase_1"), "tsx|/tmp/cache|2|123");
+    const absent = read(older + pass("2026-11-23T11:00:00Z", "") + unfinished);
+    assert.deepEqual(keys.map(key => field(absent, key)), Array(5).fill(undefined));
+    assert.equal(field(absent, "janitor_last_ts"), "2026-11-23T11:00:00Z");
+    const other = scratch.path("newer.log");
+    writeFileSync(path, older);
+    writeFileSync(other, pass("2026-11-23T12:00:00Z", ""));
+    const acrossLogs = runBeat({ env: { RMD_JANITOR_LOGS: `${path}:${other}` } });
+    assert.equal(acrossLogs.status, 0, acrossLogs.stderr);
+    assert.deepEqual(keys.map(key => field(acrossLogs.published, key)), Array(5).fill(undefined));
+    assert.equal(field(acrossLogs.published, "janitor_last_ts"), "2026-11-23T12:00:00Z");
+  } finally { rmSync(scratch.dir, { recursive: true, force: true }); }
+});
 
 test("W1-T4804: the heartbeat publishes swap inode and janitor fields or unknown", () => {
   const scratch = w1t4804Scratch({

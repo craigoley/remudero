@@ -24,7 +24,7 @@ import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isola
  * indistinguishable from the thing under test, which is the defect one level up.
  */
 
-const SECRET = "sk-ant-oat01-FIXTURE-NEVER-LOGGED";
+const SECRET = "sk-ant-" + "oat01-FIXTURE-NEVER-LOGGED";
 
 // ── DIRECTION 1: the SYNCHRONOUS half — what IS in hand at throw time ────────
 

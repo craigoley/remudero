@@ -19,6 +19,10 @@
 # R141: W1-T15569's census rerun is harvested from its run and again from its fix round; one more item matched only an open title.
 # R142: W1-T17715's parseOpenAiPricing check and its PR-body correction are each harvested from two fix rounds of the one task;
 # one more item matched only an open title.
+# R150: one pass repeats a task across sibling runs: W1-T19231 (six items over two runs), W1-T2867 (six items over one run) and
+# W1-T16452 (three items over two runs).
+# R152: one pass repeats a task across items: W1-T16441 (six items, one fix round), W1-T19378 (five items over two fix
+# rounds), W1-T17596 and W1-T18586 (one research request twice each) and W1-T17365/W1-T19378 (one census rerun).
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open

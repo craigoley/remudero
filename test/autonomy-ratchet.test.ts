@@ -23,7 +23,6 @@ import {
   mineAutonomyLedgerLines,
   parseTrailerMerges,
   zeroTouchMergeRate,
-  CURRENT_ARMING_POSTURE,
   type AutonomyLedgerMining,
 } from "#src/lib/autonomy.js";
 import type { LedgerUnionResult } from "#src/lib/ledger-grep.js";
@@ -376,12 +375,25 @@ test("a merge with no review.posted line lands in the 'unclassified' bucket, nev
   assert.equal(unclassified.total, 1);
 });
 
-test("the current arming posture travels with every report, measured or unmeasured", () => {
+test("CURRENT_ARMING_POSTURE is module-private", async () => {
+  const autonomy = await import("#src/lib/autonomy.js");
+  assert.equal(Object.hasOwn(autonomy, "CURRENT_ARMING_POSTURE"), false);
+});
+
+test("measured and unmeasured reports retain the current arming posture", () => {
+  const expectedPosture =
+    "decideAutoMergeArm arms unconditionally on a full-PASS verdict; also arms — naming the partial " +
+    "shape in its reason, never asserting a full PASS — on a PARTIAL-PASS verdict (some but not all " +
+    "executable criteria observed, partially_executed) rather than refusing; a CAPPED (zero-proof) " +
+    "verdict arms only for a structurally plan-only PR or an explicit, ledgered operator override " +
+    "(automerge.capped_override_granted) — otherwise it refuses. This report measures against " +
+    "that posture; it changes nothing about it.";
   const measured = zeroTouchMergeRate([], mining({}));
   const unmeasured = zeroTouchMergeRate([], mining({}, { ok: false }));
-  assert.equal(measured.armingPosture, CURRENT_ARMING_POSTURE);
-  assert.equal(unmeasured.armingPosture, CURRENT_ARMING_POSTURE);
-  assert.match(measured.armingPosture, /decideAutoMergeArm/);
+  assert.equal(measured.status, "measured");
+  assert.equal(unmeasured.status, "unmeasured");
+  assert.equal(measured.armingPosture, expectedPosture);
+  assert.equal(unmeasured.armingPosture, expectedPosture);
 });
 
 // ── (iii) autonomyRateCommand ────────────────────────────────────────────────────────────────

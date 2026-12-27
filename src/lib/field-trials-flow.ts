@@ -495,7 +495,7 @@ export interface FieldTrialsSource {
 }
 
 type StageState =
-  | { state: "reached"; at: string | null; humanTouched: boolean }
+  | { state: "reached"; at: string | null; humanReviewed: boolean }
   | { state: "missing-join"; reason: string }
   | { state: "censored" }
   | { state: "not-reached" };
@@ -527,7 +527,11 @@ export interface FunnelStageCell {
   reached: number;
   missingJoin: number;
   censored: number;
-  humanTouched: number;
+  /** Reached tasks whose pull request a person reviewed on GitHub, as far as its reviews were read. */
+  humanReviewed: number;
+  /** Always null, which means not recorded. No ledger row says that a person ran a command: hand commands and host jobs
+   *  both log the actor `unknown`, so a count would read as 0 for a task that a person did touch. */
+  humanTouched: null;
   missingReasons: Record<string, number>;
 }
 
@@ -542,10 +546,10 @@ function funnelCells(units: FunnelUnit[]): { tasks: number; stages: Record<strin
   for (const stage of STAGES) {
     const follows = STAGE_FOLLOWS[stage];
     const entering = follows === null ? units : units.filter((unit) => unit.stages[follows].state === "reached");
-    const cell: FunnelStageCell = { denominator: entering.length, reached: 0, missingJoin: 0, censored: 0, humanTouched: 0, missingReasons: {} };
+    const cell: FunnelStageCell = { denominator: entering.length, reached: 0, missingJoin: 0, censored: 0, humanReviewed: 0, humanTouched: null, missingReasons: {} };
     for (const unit of entering) {
       const state = unit.stages[stage];
-      if (state.state === "reached") { cell.reached += 1; if (state.humanTouched) cell.humanTouched += 1; }
+      if (state.state === "reached") { cell.reached += 1; if (state.humanReviewed) cell.humanReviewed += 1; }
       else if (state.state === "missing-join") { cell.missingJoin += 1; cell.missingReasons[state.reason] = (cell.missingReasons[state.reason] ?? 0) + 1; }
       else if (state.state === "censored") cell.censored += 1;
     }
@@ -815,11 +819,7 @@ function deploymentOf(ctx: SourceContext, pull: GithubPull): StageState {
       && boot.ts >= pull.mergedAt!).map((boot) => boot.ts),
   ];
   const at = earliest(times);
-  return at === null ? { state: "censored" } : { state: "reached", at, humanTouched: false };
-}
-
-function touchedBy(operatorTimes: string[], at: string | null): boolean {
-  return operatorTimes.some((ts) => at === null || ts <= at);
+  return at === null ? { state: "censored" } : { state: "reached", at, humanReviewed: false };
 }
 
 function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls: GithubPull[],
@@ -827,9 +827,8 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
   const at = (step: string) => earliest(rows.filter((row) => row.step === step).map((row) => row.ts));
   const start = earliest(rows.filter((row) => row.step === "run.start" || row.step === "worker.assignment").map((row) => row.ts))
     ?? earliest(rows.map((row) => row.ts));
-  const operatorTimes = rows.filter((row) => row.actor === "operator" && row.ts !== null).map((row) => row.ts!);
   const humanReviewed = pulls.some((pull) => pull.detail.state === "observed" && pull.detail.reviews.human > 0);
-  const reached = (when: string | null, human = false): StageState => ({ state: "reached", at: when, humanTouched: human || touchedBy(operatorTimes, when) });
+  const reached = (when: string | null, reviewed = false): StageState => ({ state: "reached", at: when, humanReviewed: reviewed });
   const assignments = rows.filter((row) => row.step === "worker.assignment");
   const calls = rows.filter((row) => (row.step === "worker.attempt" || row.step === "verdict") && row.success !== null);
   const githubRead = ctx.store !== undefined && ctx.store.cursors.pulls.state !== "never-read" && ctx.store.cursors.pulls.state !== "unavailable";
@@ -853,7 +852,7 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
   stages.merge = merged.length > 0 ? reached(merged[0]!.mergedAt, humanReviewed) : open ? { state: "censored" } : { state: "not-reached" };
   const deployed = merged.length > 0 ? deploymentOf(ctx, merged[0]!) : { state: "not-reached" as const };
   stages.deployment = deployed.state === "reached" ? reached(deployed.at, humanReviewed) : deployed;
-  stages.verified = verifiedStage(taskId, rows, caseFiles, ctx.asOf, humanReviewed, operatorTimes);
+  stages.verified = verifiedStage(taskId, rows, caseFiles, ctx.asOf, humanReviewed);
   const duration = (state: StageState, from: string | null): Duration => {
     if (from === null) return { excluded: "no-start" };
     if (state.state === "reached") return state.at === null ? { excluded: "missing-join" } : { ms: spanMs(from, state.at) ?? 0, observed: true };
@@ -873,13 +872,13 @@ function evaluateTask(ctx: SourceContext, taskId: string, rows: FlowRow[], pulls
 
 /** Verification is W1-T4608's join over a case-file snapshot. No merge, check or deployment awards it. */
 function verifiedStage(taskId: string, rows: FlowRow[], caseFiles: readonly TaskCaseFile[] | undefined, asOf: string,
-  humanReviewed: boolean, operatorTimes: string[]): StageState {
+  humanReviewed: boolean): StageState {
   if (caseFiles === undefined) return { state: "missing-join", reason: "no-case-file-snapshot" };
   const assignments: VerifiedAssignment[] = rows.filter((row) => row.step === "worker.assignment" && row.assignmentId !== null)
     .map((row) => ({ assignmentId: row.assignmentId!, taskId, runId: row.runId, assignedAt: row.ts, taskClass: row.taskClass,
       selectedModel: row.selectedModel, servedModel: null, billingMode: null, costUsd: null, attempted: true }));
   const { coverage } = joinVerifiedTaskOutcomes(assignments, caseFiles.filter((file) => file.taskId === taskId), asOf);
-  if (coverage.completed > 0) return { state: "reached", at: null, humanTouched: humanReviewed || operatorTimes.length > 0 };
+  if (coverage.completed > 0) return { state: "reached", at: null, humanReviewed };
   if (coverage.censored > 0) return { state: "censored" };
   if (coverage.reasons["closed-unmerged-unadjudicated"]) return { state: "not-reached" };
   return { state: "missing-join", reason: Object.keys(coverage.reasons)[0] ?? "no-assignment-to-verify" };
@@ -1496,7 +1495,7 @@ function releaseCells(snapshot: FieldTrialsFlowSnapshot, included: Set<string>, 
     // A stage's denominator IS the reached count of the stage it follows, so releasing it would
     // reveal a withheld count; readers take it from `funnelStageFollows` instead.
     for (const [stage, stageCell] of Object.entries(value.stages)) {
-      for (const field of ["reached", "missingJoin", "censored", "humanTouched"] as const) counts[`${stage}.${field}`] = stageCell[field];
+      for (const field of ["reached", "missingJoin", "censored", "humanReviewed"] as const) counts[`${stage}.${field}`] = stageCell[field];
       for (const reason of Object.keys(stageCell.missingReasons)) reasons.add(`${stage}:${reason}`);
     }
     add({ family: "funnel", source: pseudonym(label!), stratum: { period: period!, taskClass: safeLabel(taskClass!) }, n: value.tasks,
@@ -1561,6 +1560,22 @@ function releaseStrings(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/** Index each distinct text once; matching end runs only admit a key to the full substring check. */
+export function findPrivateReleaseKey(keys: readonly string[], texts: readonly string[]): string | undefined {
+  const uniqueTexts = new Set(texts);
+  const runs = new Set<string>();
+  for (const value of uniqueTexts) {
+    for (let i = 0; i <= value.length - 6; i += 1) runs.add(value.slice(i, i + 6));
+  }
+  for (const key of keys) {
+    if (key.length < 6) continue;
+    if (uniqueTexts.has(key)) return key;
+    if (!runs.has(key.slice(0, 6)) || !runs.has(key.slice(-6))) continue;
+    for (const value of uniqueTexts) if (value.length >= key.length && value.includes(key)) return key;
+  }
+  return undefined;
+}
+
 /**
  * The only export path. Includes a source only while its repository carries a live aggregate or
  * public-benchmark consent; pseudonymises sources and instances with the local salt; withholds small
@@ -1619,7 +1634,7 @@ export function buildFieldTrialsRelease(snapshot: FieldTrialsFlowSnapshot, conse
       causalEffect: "observational-only-no-randomized-allocation" } };
   body.releaseId = sha256(JSON.stringify(body)).slice(0, 16);
   const strings = releaseStrings({ ...body, sources: body.sources.map(({ publicSourceUrl, ...scanned }) => (void publicSourceUrl, scanned)) });
-  const leak = snapshot.privateKeys.find((key) => key.length >= 6 && strings.some((value) => value.includes(key)));
+  const leak = findPrivateReleaseKey(snapshot.privateKeys, strings);
   if (leak !== undefined) return { state: "refused", reason: "private-join-key-in-release" };
   return { state: "candidate", release: body, consentReceipts: receipts };
 }
@@ -1847,7 +1862,7 @@ function checkpointEvery(intervalMs: number, write: () => void, clock: Clock = s
 const USAGE = "usage: rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] "
   + "[--consent <file>] [--case-files <file>] [--finding-evidence <file>] [--finding-evidence-keys <file>] "
   + "[--controlled-registered <epoch-id> | --controlled-epoch <file>] [--controlled-protocol <file>] [--site-parser-commit <sha>] "
-  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] "
+  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] "
   + "[--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]";
 
 /**
@@ -1895,14 +1910,18 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
   return result.state === "refused" ? 1 : 0;
 }
 
+/** W1-T19424: the owner dropped the daily field note on 2026-12-27; `--daily-field-note` brings it back. */
+const DAILY_FIELD_NOTE_DROPPED = "daily-field-note-dropped";
+
 /**
- * W1-T10832: after a good daily refresh, the field-note candidate and its ONE open site import PR. No
+ * W1-T10832: after a good daily refresh, the day's aggregates and, with `--daily-field-note`, the field-note
+ * candidate, in one open site import PR per publication lane. No
  * consent file, an invalid one or an offline pass withholds without touching the site; otherwise
  * {@link syncFieldNoteSiteImport} lets the site's stage mode decide. The outcome is included in
  * the pass's field-trials.refresh row; it never changes the refresh's exit code.
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
-  cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
+  fieldNote: boolean; cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
   crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
   modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
@@ -1918,6 +1937,7 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       // W1-T17712: the registered model trials, from core's own ledger only.
       ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
+        if (!args.fieldNote) return { state: "withheld", reason: DAILY_FIELD_NOTE_DROPPED };
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
           nowIso: args.nowIso, consent: args.consent, registryPath: undefined, released });
         return result.state === "candidate" ? { state: "candidate", note: result.candidate.note } : { state: result.state, reason: result.reason };
@@ -2030,7 +2050,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       "controlled-registered": { type: "string" }, "controlled-protocol": { type: "string" }, "site-parser-commit": { type: "string" },
       "refresh-step": { type: "string", multiple: true }, "refresh-script-blob": { type: "string" }, "refresh-record-only": { type: "boolean" },
       offline: { type: "boolean" }, revoke: { type: "string" }, json: { type: "boolean" },
-      "field-note": { type: "string" }, "site-registry": { type: "string" } } }).values;
+      "field-note": { type: "string" }, "daily-field-note": { type: "boolean" }, "site-registry": { type: "string" } } }).values;
   } catch {
     const reason = "arguments-invalid";
     print(`${USAGE} (${reason})`);
@@ -2219,7 +2239,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     print("  observational only: no causal claim, no routing change, nothing published");
   }
   if (refreshSteps && snapshot.state !== "unavailable") {
-    const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, deps: input.siteImport,
+    const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, fieldNote: values["daily-field-note"] === true, deps: input.siteImport,
       cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),

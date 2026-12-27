@@ -175,7 +175,7 @@ import { startLoopStallProfiler, type LoopStallProfiler, type LoopStallProfilerO
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { asyncGit, checkServiceFreshness } from "./self-sync.js";
 import { boundGitCall, GATEWAY_FETCH_TIMEOUT_MS } from "./git-fetch-retry.js";
-import { reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
+import { serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
 import { publishThreadPlan } from "./thread-plan.js";
 import { serveOnlyAdvanceIn, serveOnlyVerdict, type ServeOnlyAdvanceReader } from "./serve-own-code.js";
 import { changedPathsSince, serveRestartRelevant, touchesPerRequestPath, type ChangedPathsRead, type ChangedPathsReader } from "./serve-restart-relevance.js";
@@ -189,7 +189,7 @@ import {
   writeProviderRoutingPolicyOverride,
   type ProviderRoutingPolicyOverrideInput,
 } from "./provider-routing-policy.js";
-import { appendLedger, setLedgerRotationRole, type LedgerRotationRole } from "./ledger.js";
+import { appendLedger, holdLedgerRotationBackstop } from "./ledger.js";
 import { createServeDemand, recordServeRequest, type ServeDemandOptions } from "./serve-demand.js";
 import { committedViewBody, createReadDeadline, readDeadlineConfig, withReadDeadline } from "./serve-read-deadline.js";
 import { startServeThreadLoad, type ServeThreadLoadOptions } from "./serve-thread-load.js";
@@ -197,6 +197,7 @@ import {
   buildAnalyticsRoute,
   coldAnalyticsSnapshot,
   createAnalyticsSnapshotCache,
+  endAnalyticsWorkers,
   type AnalyticsSnapshot,
   type AnalyticsSnapshotCache,
   type AnalyticsSnapshotCacheDeps,
@@ -3012,6 +3013,10 @@ function assembleServeRoutes(
   // W1-T5886: panel routes and the inbox view's legacy side share ONE deps object: the classification memo is keyed
   // by it, and a copy answered "not classified yet". W1-T5897: under the slow lane no inbox read classifies here.
   const coreInbox = deps.readModel?.slowLane?.inbox;
+  const readConsolePlan = (): PlanSourceHolder["plan"] => {
+    const catalog = serveBoardCatalogs(deps.board);
+    return catalog?.outcome === "ok" ? catalog.plan ?? deps.board.plan : deps.board.plan;
+  };
   const panelReadDeps: PanelGraphDeps = { ...panelGraphDeps, readPlanSnapshot: () => deps.board.plan, readPlanSource: () => deps.board.planSource,
     ...(coreInbox ? { inboxFromSlowLane: true, inboxBuildOffLoop: true, inboxAuditScope: panelGraphDeps.inboxAuditScope ?? { instance: CORE_INSTANCE, repository: coreInbox.repository } } : {}) };
   // W1-T13692: the boot read and its lanes are built in place, before any request, so a generation starts from the file
@@ -3118,7 +3123,7 @@ function assembleServeRoutes(
       [CHANGES_VIEW_NAME]: (params, source) => validateChangesRequest(params, source),
     },
     // W1-T13180: the agent view's legacy side runs the worker's own readers over each instance's ledger and analytics.
-    legacy: [navBadge, analyticsLegacy, inboxLegacyView(panelReadDeps), feedbackLegacyView(panelGraphDeps, () => deps.board.plan), hostLegacy, agentLegacyView({ scopes: navBadgeScopes })] });
+    legacy: [navBadge, analyticsLegacy, inboxLegacyView(panelReadDeps), feedbackLegacyView(panelGraphDeps, readConsolePlan), hostLegacy, agentLegacyView({ scopes: navBadgeScopes })] });
   const served = { ...shadowed, legacy: shadowed.legacy.map((view) => view === navBadge ? navBadgeWithDecisions(navBadge, needsYouGates) : view) };
   const rawRoutes = [
     ...makeNewPathApprovalIssuerRoutes({ binding: deps.newPathApprovalIssuer, repository: deps.assistantRepository,
@@ -3149,6 +3154,7 @@ function assembleServeRoutes(
       incidentsDir: deps.incidents?.stateDir ?? dirname(deps.ledgerPath),
       ledgerPath: deps.ledgerPath,
       planPath: deps.panelGraph.planPath,
+      readPlanSnapshot: readConsolePlan,
     }),
     buildRecentRoute(deps.board),
     ...buildReadModelViewRoutes(served).map((route): Route => route.path !== "/v1/views/repositories" || selectedRegistryObserver === undefined ? route : { ...route,
@@ -3524,15 +3530,9 @@ export function startIncidentInvariantsMonitor(
   }, { stallProfiler });
 }
 
-let activeServeAssemblies = 0;
-let priorRotationRole: LedgerRotationRole;
-
 function assembleServeServer(deps: ServeDeps): ServeServerAssembly {
   // W1-T13236: standby can append during assembly, before the main listener starts.
-  if (activeServeAssemblies++ === 0) priorRotationRole = setLedgerRotationRole("backstop-only");
-  const releaseRotationRole = (): void => {
-    if (--activeServeAssemblies === 0) setLedgerRotationRole(priorRotationRole);
-  };
+  const releaseRotationRole = holdLedgerRotationBackstop();
   try {
     return wireServeServer(deps, releaseRotationRole);
   } catch (error) {
@@ -3822,10 +3822,13 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   // W1-T9508, memory tier 2: the read-model worker and board projection exit while a memory-deferred handoff waits;
   // serve answers from held bodies with their as-of. `pause` is a non-blocking `stop` that also pauses a pending
   // respawn. Each thread's heap is read BEFORE exit, so the reply sizes what was shed.
+  // W1-T19390: asked before every fork, so no analytics refresh of this generation runs beside its successor's start.
+  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   const shedWorkers = async (): Promise<WorkerShedOutcome> => {
+    for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
     const heaps = await Promise.all(before.map((worker) => readWorkerHeaps([worker], WORKER_SHED_HEAP_READ_MS)));
-    await Promise.all([readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
+    await Promise.all([endAnalyticsWorkers(), readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
     const left = new Set(liveThreads().map((worker) => worker.thread));
     const shed = heaps.filter((_, i) => !left.has(before[i]!.thread)).flat();
     const outcome = { workers: shed.reduce((n, reading) => n + reading.entries, 0), heapBytes: shed.reduce((n, reading) => n + reading.bytes, 0) };
@@ -3861,6 +3864,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     restoreWorkers: (reason) => {
       readModel?.resume?.();
       deps.boardSnapshotSource?.resume?.();
+      for (const cache of analyticsCaches) cache.resume();
       deps.log?.("serve.workers_restored", { reason });
     },
     probes: [planLoadedProbe(() => deps.board.plan, consoleSha), githubAuthProbe(() => githubAuth.settled), gatewayPrimedProbe(github), readModelWarmProbe(readModel)],

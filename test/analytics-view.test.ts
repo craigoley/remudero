@@ -3,7 +3,7 @@
 // in core. These tests drive the real ticker over real SQLite stores, the real refresh over a real ledger, and
 // the real worker with its slow lane and view threads.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -619,7 +619,8 @@ test("W1-T9523: slow-lane bounded legs resume to the same complete analytics fol
       writeAnalyticsCheckpoint(f.stateDir, first.checkpoint);
       if (mode === "rewritten") writeFileSync(join(f.stateDir, f.names[0]!), gzipSync(f.row("rewritten-extra") + "\n"));
       if (mode === "live-replaced") writeFileSync(join(f.stateDir, "ledger.ndjson"), f.row("replaced") + "\n");
-      if (mode === "live-missing") rmSync(join(f.stateDir, "ledger.ndjson"));
+      // Moved away and back, so the very file the checkpoint read returns.
+      if (mode === "live-missing") renameSync(join(f.stateDir, "ledger.ndjson"), join(f.stateDir, "away"));
     }
     const { clock, advance } = boundedClock();
     const l = lane({ analytics: { instances: [{ name: "core", stateDir: f.stateDir }], intervalMs: MINUTE } }, undefined, clock);
@@ -636,7 +637,7 @@ test("W1-T9523: slow-lane bounded legs resume to the same complete analytics fol
       if (mode === "live-missing" && i === 2) {
         assert.equal(l.snapshots().length, 0, "missing live evidence retains the prior successful source clock");
         assert.ok(l.posted.some(m => m.type === "log" && m.extra.progress_refused === "live-missing"));
-        writeFileSync(join(f.stateDir, "ledger.ndjson"), f.row(`${mode}-delta`) + "\n");
+        renameSync(join(f.stateDir, "away"), join(f.stateDir, "ledger.ndjson"));
       }
     }
     const writes = l.snapshots();
@@ -648,7 +649,8 @@ test("W1-T9523: slow-lane bounded legs resume to the same complete analytics fol
     if (mode === "cold") assert.equal(complete.snapshot.invocationsByVerb["new-rotation"], 1);
     const progress = l.posted.filter(m => m.type === "log" && m.step === "analytics.source_snapshot_progress");
     assert.ok(progress.length > 0);
-    assert.ok(progress.some(m => m.type === "log" && m.extra.scan_mode === "continue"));
+    // W1-T19413: once the live log is back, the complete checkpoint is usable again and has read further than the first leg.
+    assert.equal(progress.some(m => m.type === "log" && m.extra.scan_mode === "continue"), mode !== "live-missing");
     if (mode === "rewritten") assert.ok(progress.some(m => m.type === "log" && m.extra.scan_reason === "archive-rewritten"));
   }
 });

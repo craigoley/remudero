@@ -35,8 +35,7 @@ import {
 } from "./verdict-calibration.js";
 import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
-import { readGoldenReplayLedger } from "./replay-harness.js";
+import { completedFixLineageRows, FIX_LINEAGE_PROPOSAL_STEP, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineageInputsSince, fixLineagePairs, fixLineageSample, readFixLineageLedger } from "./fix-lineage-replay.js";
 import { appendLedger } from "./ledger.js";
 import { WorkerNotStartedError } from "./worker.js";
 import { finishedUtcDays, isSpendPerMergedInput, paidSpendPerMergedDay, SPEND_PER_MERGED_DAILY_STEP } from "./spend-per-merged.js";
@@ -89,6 +88,7 @@ import {
 import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput, type CiFailurePair } from "./ci-failure-corpus.js";
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { interventionFromLedgerRow, interventionKey, mostChangedFile, OPERATOR_INTERVENTION_STEP, type OperatorInterventionRow } from "./operator-interventions.js";
 import { foldKnowledgeGaps, KNOWLEDGE_MEASURED_STEP, type KnowledgeGapReport } from "./knowledge-gaps.js";
 import { foldLearningOutcomes, type LearningOutcomeReport } from "./knowledge-outcome.js";
@@ -116,7 +116,6 @@ import {
   type InjectCoverageImprovementDeps,
   type InjectCoverageImprovementResult,
 } from "./coverage-improvement.js";
-import { HAND_RUN_OPERATOR_LEDGER_PATTERN, handRunCensus, type HandRunCensusCadenceOpts, type HandRunCensusCadenceResult } from "./hand-run-census.js";
 import { lintPlan, type LintResult } from "./task-linter.js";
 import { machineShardDesign, machineShardFilingRefusal, machineShardHeaderLines, machineShardLint } from "./machine-filing.js";
 import { mechanicalRulingRow, type MechanicalDecision } from "./mechanical-rulings.js";
@@ -1489,19 +1488,28 @@ export function mintAdoptionProposals(
 
 /** PRIMARY CONTROL: an arm pair files its proposal only when its exact McNemar p-value is below this. */
 export const FIX_LINEAGE_SIGNIFICANCE_P = 0.05;
-/** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
-const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
-/** The one step a run enters after its report, so a finished run ends on this or on `spend_per_merged`. */
-const FIX_LINEAGE_PHASE = "fix_lineage_replay";
 
 export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
+  /** The cases the replay could take when it began (W1-T19364: within its sample). */
   pendingCases: number;
+  /** W1-T19364: the sample when it ended. Without these a refused replay could not read its rows. */
+  sample?: {
+    /** Recent cases not replayed yet: they wait for a later run, or stay out once the sample is complete. */
+    waitingCases: number;
+    /** Cases not replayed because their failed review is older than the window, as far back as the read goes. */
+    tooOldCases: number;
+    /** W1-T19396: cases skipped, over all runs, because the read held no build of their task. */
+    buildNotReadCases: number;
+    startedCases: number;
+    fullSets: number;
+  };
   mintedProposalIds: string[];
   supersededProposalIds: string[];
 }
 
 export interface FixLineageCadencePorts {
   stateDir: string;
+  clock?: Clock;
   /** The `rmd fix-lineage-replay` entry over its production ports. */
   replay: (argv: string[]) => number | Promise<number>;
 }
@@ -1556,41 +1564,66 @@ function mintFixLineageProposals(rows: readonly Record<string, unknown>[], state
   return { mintedProposalIds, supersededProposalIds };
 }
 
-/** Replay every case with no case row, then file what the readout over all case rows supports. Never throws: a failure
+/** Replay the sample's next cases, then file what the readout over all case rows supports. Never throws: a failure
  *  is named on this member, so the fire's other measurements still reach their row. */
 export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promise<FixLineageCadenceResult> {
-  const read = () => readGoldenReplayLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP]);
   let pendingCases = 0;
   try {
+    const now = (ports.clock ?? systemClock).now();
+    const read = () => readFixLineageLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP], fixLineageInputsSince(now));
     let rows = await read();
-    pendingCases = pendingFixLineageCases(rows, 0, []).length;
+    let sample = fixLineageSample(rows, now);
+    pendingCases = sample.cases.length;
     let code = 0;
     if (pendingCases > 0) {
       // The cadence is the opt-in: it sets the flag a hand run must pass.
-      code = await ports.replay(["--since", "1970-01-01", "--confirm-spend"]);
+      code = await ports.replay(["--sample", "--confirm-spend"]);
       rows = await read();
+      sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
       ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
-      pendingCases, ...mintFixLineageProposals(rows, ports.stateDir) };
+      pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
+        fullSets: sample.fullSets, buildNotReadCases: sample.buildNotRead }, ...mintFixLineageProposals(rows, ports.stateDir) };
   } catch (error) {
     return { status: "refused", refusedReason: String((error as Error)?.message ?? error), pendingCases,
       mintedProposalIds: [], supersededProposalIds: [] };
   }
 }
 
-/** Runs {@link runFixLineageCadence} after a fire's other measurements: a replay is long, and they must not wait on it. */
-export function withFixLineageCadence(
-  hooks: { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> },
-  ports: () => FixLineageCadencePorts,
-): { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> } {
-  return {
-    runMeasurementCadence: async () => {
-      const result = await hooks.runMeasurementCadence();
-      noteMeasurementCadencePhase(FIX_LINEAGE_PHASE);
-      return { ...result, fixLineage: await runFixLineageCadence(ports()) };
-    },
-  };
+/** W1-T19365: the replay's own row, once per measurement run. The run's row is written before the replay starts. */
+export const FIX_LINEAGE_RUN_STEP = "fix.lineage_replay.run";
+
+/** W1-T19365: OBSERVED 2026-12-27: the replay was the run's last step, core restarted 24 minutes into it, and the finished
+ *  report was discarded with the run. A run therefore records its result first, and its process goes on with the replay. The
+ *  daemon may start the next run meanwhile, so a lock keeps two replays from paying for the same case. Never throws: the
+ *  run's exit code is its own. */
+export async function measurementThenFixLineage(runId: string, measure: () => Promise<number>, ports: () => FixLineageCadencePorts): Promise<number> {
+  const code = await measure();
+  if (code !== 0) return code;
+  try {
+    const { stateDir, ...rest } = ports();
+    const started = systemClock.now();
+    let lock: ReturnType<typeof acquireDrainLock> | undefined;
+    let outcome: FixLineageCadenceResult;
+    try {
+      lock = acquireDrainLock(join(stateDir, "fix-lineage-replay.lock"));
+      outcome = await runFixLineageCadence({ stateDir, ...rest });
+    } catch (e) {
+      if (!(e instanceof DrainLockError)) throw e;
+      outcome = { status: "refused", refusedReason: `another replay is working (pid ${e.holder.pid})`, pendingCases: 0,
+        mintedProposalIds: [], supersededProposalIds: [] };
+    } finally {
+      lock?.release();
+    }
+    const row: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(outcome)) row[cadenceRowKeyName(key)] = value;
+    appendLedger(join(stateDir, LEDGER_FILENAME), { ...row, run_id: runId, task_id: "measurement-cadence", lane: "measurement-cadence",
+      step: FIX_LINEAGE_RUN_STEP, duration_ms: systemClock.now() - started });
+  } catch (e) {
+    process.stderr.write(`fix-lineage replay not run or not recorded: ${String((e as Error)?.message ?? e)}\n`); // the run stands
+  }
+  return code;
 }
 
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
@@ -2154,9 +2187,6 @@ export interface MeasurementCadenceRunResult {
   wipeTest?: WipeTestCadenceReportResult;
   /** The coverage-improvement rung, set when the daemon supplies the repo/artifact reader input. */
   coverageImprovement?: CoverageImprovementCadenceResult;
-  /** The hand-run census (W1-T2697), set when `opts.handRunCensus` is supplied — see
-   *  {@link handRunCensus}. */
-  handRunCensus?: HandRunCensusCadenceResult;
   /** The verify-human backlog's judged cadence, set when the daemon supplies its async result. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
@@ -2164,8 +2194,6 @@ export interface MeasurementCadenceRunResult {
   knowledge?: KnowledgeMeasurementResult;
   /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
   stepHeapPeakMb?: Record<string, number>;
-  /** W1-T16370: the fix-lineage replay this fire ran, set by {@link withFixLineageCadence}. */
-  fixLineage?: FixLineageCadenceResult;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -2241,8 +2269,6 @@ export interface MeasurementCadenceReportOpts {
   /** coverage-improvement's CI artifact reader + producer input. Optional for old tests; the
    *  daemon hook supplies it in production. */
   coverageImprovement?: Omit<CoverageImprovementCadenceOpts, "stateDir">;
-  /** W1-T2697: opt-in census writer; like `coverageImprovement`, needs a caller-supplied run id. */
-  handRunCensus?: Omit<HandRunCensusCadenceOpts, "stateDir">;
   /** W1-T3271's async verify-human cadence result. Optional: omitted skips the row member. */
   verifyHuman?: VerifyHumanCadenceResult;
   /** W1-T3082: `classifyVerdictDrift`'s per-class rate ceilings; production uses policy's
@@ -3028,14 +3054,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     ? runCoverageImprovementCadence({ ...opts.coverageImprovement, stateDir: opts.stateDir, landingStateRoot: opts.landingStateRoot })
     : undefined;
 
-  // ── hand-run census (W1-T2697): census the operator's own ledger rows, propose a routine for
-  // each verb sequence that recurs across the policy floor of distinct days — see
-  // hand-run-census.ts's module doc for the full design. Opt-in like coverageImprovement above,
-  // for the same reason: its own ledger marker needs a caller-supplied run_id.
-  noteMeasurementCadencePhase("hand_run_census");
-  const handRunCensusResult = opts.handRunCensus ? handRunCensus({ ...opts.handRunCensus, stateDir: opts.stateDir,
-    landingStateRoot: opts.landingStateRoot }) : undefined;
-
   // ── the adoption report's mint — gated on `opts.escalate` like rule-efficacy's write above;
   // off, it reports the measured status without touching the registry.
   const adoptionMint: AdoptionMintCadenceResult = opts.escalate
@@ -3148,7 +3166,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     wipeTest,
     ...(coverageImprovement ? { coverageImprovement } : {}),
     verbCensus,
-    ...(handRunCensusResult ? { handRunCensus: handRunCensusResult } : {}),
     ...(planReconcile ? { planReconcile } : {}),
     ...(opts.verifyHuman ? { verifyHuman: opts.verifyHuman } : {}),
     ...(knowledge ? { knowledge } : {}),
@@ -3263,7 +3280,6 @@ const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
 // W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
 const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
-const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
 export type MeasurementCadenceLedgerUnion = (
@@ -3311,9 +3327,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   const groups: DigestGroup[] = [
     group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
       ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
-    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern(),
-      HAND_RUN_OPERATOR_LEDGER_PATTERN]),
+      COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern()]),
   ];
   let fallbacks = 0;
   const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
@@ -3387,7 +3402,6 @@ function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: Measurem
     ledgerUnion: union,
     ...(opts.knowledge ? { knowledge: { ...opts.knowledge,
       ledgerUnion: opts.knowledge.ledgerUnion ?? ((dir, pattern, o) => union(dir, pattern, undefined, o)) } } : {}),
-    ...(opts.handRunCensus ? { handRunCensus: { ...opts.handRunCensus, ledgerUnion: opts.handRunCensus.ledgerUnion ?? union } } : {}),
     ...(opts.coverageImprovement
       ? { coverageImprovement: { ...opts.coverageImprovement, ledgerUnion: opts.coverageImprovement.ledgerUnion ?? union } } : {}),
   };
@@ -4584,6 +4598,17 @@ interface CadenceChildState<Result, Input = undefined> {
   finishedAt?: string;
   history?: MeasurementRunHistory;
   firstDeath?: CadenceChildDeath;
+  /** W1-T19261: the measurement run's complete report, kept for the attempt after this one. */
+  kept?: KeptReport;
+}
+
+/** W1-T19261: OBSERVED 2026-12-27: a restart 2 h 46 min into a run came when only the last closing step was left, and the
+ *  second attempt began at the first step. The report is therefore kept as soon as it is complete, with the attempt that made
+ *  it and each closing step that has ended since. */
+interface KeptReport extends Pick<CadenceChildState<unknown>, "pid" | "attempt" | "startedAt" | "phase" | "peakHeapCommittedMb"> {
+  result: MeasurementCadenceRunResult;
+  at: string;
+  closed: string[];
 }
 
 interface CadenceChildDeath { cause: "recycled" | "unexplained"; detail: string }
@@ -4612,6 +4637,26 @@ export function noteMeasurementCadencePhase(verb: string): void {
   cadencePhaseSink?.(verb);
 }
 
+let keptReport: { read: () => KeptReport | undefined; write: (result: MeasurementCadenceRunResult, closed: string[]) => void } | undefined;
+
+/** W1-T19261: the run's report: the one an earlier attempt of the same run completed, else a new one, kept at once. */
+export async function measurementReportOnce(build: () => Promise<MeasurementCadenceRunResult>): Promise<MeasurementCadenceRunResult> {
+  const before = keptReport?.read();
+  if (before) return before.result;
+  const result = await build();
+  keptReport?.write(result, []);
+  return result;
+}
+
+/** W1-T19261: a step after the report, whose result is its own ledger rows. One that ended in an earlier attempt of the run is not run again. */
+export async function closingStepOnce(verb: string, work: () => Promise<unknown>): Promise<void> {
+  if (keptReport?.read()?.closed.includes(verb)) return;
+  noteMeasurementCadencePhase(verb);
+  await work();
+  const kept = keptReport?.read();
+  if (kept) keptReport!.write(kept.result, [...kept.closed, verb]);
+}
+
 function phaseAccount(phase: MeasurementCadencePhase | undefined): string {
   return phase === undefined
     ? "it died before the report's first verb"
@@ -4629,7 +4674,8 @@ export type MeasurementCadenceChildSpawn = (runId: string, statePath: string) =>
 type CadenceChildOutcome<Result> =
   | { kind: "none" }
   | {
-      kind: "started" | "adopted" | "restarted" | "discarded";
+      /** W1-T19261, `kept_report`: the last attempt died after its report was complete, and that report is the run's result. */
+      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report";
       runId: string;
       pid: number;
       attempt: number;
@@ -4692,12 +4738,13 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
   return { runId, pid, attempt, startedAt, reportedAt };
 }
 
-function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+function doneMeasurementCompletion(finished: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
+  // W1-T19261: the attempt that made the report is the one that completed it, whichever attempt ended the run.
+  const state = finished.kept === undefined ? finished : { ...finished, ...finished.kept };
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
   // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
-  // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
   const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at
-    : state.phase?.stepStartedAt?.spend_per_merged ?? (state.phase?.verb === FIX_LINEAGE_PHASE ? state.phase.at : undefined);
+    : state.phase?.stepStartedAt?.spend_per_merged;
   if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
   return parseMeasurementCompletion({ ...state, reportedAt });
 }
@@ -4800,7 +4847,7 @@ function cadenceChildRunner<Result, Input = undefined>(
       look();
     });
 
-  type Carried = Pick<CadenceChildState<Result, Input>, "previousMeasurementCompletion" | "history" | "firstDeath">;
+  type Carried = Pick<CadenceChildState<Result, Input>, "previousMeasurementCompletion" | "history" | "firstDeath" | "kept">;
   const launch = (runId: string, attempt: number, input: Input | undefined, carried: Carried): { pid: number; settled: Promise<Result> } => {
     const pid = opts.spawn(runId, opts.statePath, input, attempt);
     writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input, ...carried });
@@ -4839,9 +4886,15 @@ function cadenceChildRunner<Result, Input = undefined>(
         const attempt = state.attempt + 1;
         const { pid, settled } = launch(state.runId, attempt, state.input, {
           previousMeasurementCompletion: previousMeasurementCompletion(state), history: state.history,
-          firstDeath: { cause, detail: accountOf(state, cause, detail) },
+          firstDeath: { cause, detail: accountOf(state, cause, detail) }, kept: state.kept,
         });
         return { kind: "restarted", runId: state.runId, pid, attempt, settled, previous: { runId: state.runId, pid: state.pid, rule: "restart_once", cause, detail } };
+      }
+      if (state.kept) {
+        // W1-T19261: the report is complete, so the run counts. The closing steps it did not reach wait for the next run.
+        const { result, at, peakHeapCommittedMb } = state.kept;
+        writeChildState(opts.statePath, { ...state, status: "done", result: result as Result, finishedAt: at, peakHeapCommittedMb });
+        return { kind: "kept_report", runId: state.runId, pid: state.pid, attempt: state.attempt, settled: Promise.resolve(result as Result) };
       }
       const history = withUnfinishedRun(state.history ?? {}, deadRun(state, { cause, detail: accountOf(state, cause, detail) }));
       writeChildState(opts.statePath, { ...state, status: "discarded", history, error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
@@ -4865,7 +4918,7 @@ export async function measurementCadenceChildMain(
   // does not shrink between collections, so its max bounds the live peak from above; a tighter limit makes V8 commit
   // less, so the derived limit descends run by run instead of aborting.
   const committedBytes = heap.committedBytes ?? (() => process.memoryUsage().heapTotal);
-  let peakHeapCommittedMb = 0;
+  let peakHeapCommittedMb = recordedChildState(statePath, runId).kept?.peakHeapCommittedMb ?? 0; // the run's, over its attempts
   let step: string | undefined;
   const stepPeaksMb: Record<string, number> = {};
   const stepStartedAt: Record<string, string> = {};
@@ -4898,12 +4951,23 @@ export async function measurementCadenceChildMain(
     const stats = getHeapStatistics();
     writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: stepStartedAt[verb]!, stepPeaksMb, stepStartedAt } });
   };
+  const withPeaks = (result: MeasurementCadenceRunResult): MeasurementCadenceRunResult =>
+    ({ ...result, stepHeapPeakMb: { ...result.stepHeapPeakMb, ...stepPeaksMb } });
+  keptReport = {
+    read: () => recordedChildState(statePath, runId).kept,
+    write: (result, closed) => {
+      sampleCommitted();
+      const state = recordedChildState(statePath, runId);
+      const { pid, attempt, startedAt, phase, at } = state.kept ?? { ...state, at: systemClock.iso() };
+      writeChildState(statePath, { ...state, kept: { result: withPeaks(result), at, closed, pid, attempt, startedAt, phase, peakHeapCommittedMb } });
+    },
+  };
   const measured = async (): Promise<MeasurementCadenceRunResult> => {
     try {
       const result = await run();
       sampleCommitted();
       recordStepEnd("ended");
-      return { ...result, stepHeapPeakMb: stepPeaksMb };
+      return withPeaks(result);
     } catch (e) {
       sampleCommitted();
       recordStepEnd("failed");
@@ -4918,6 +4982,7 @@ export async function measurementCadenceChildMain(
   } finally {
     clearInterval(sampler);
     cadencePhaseSink = undefined;
+    keptReport = undefined;
   }
 }
 

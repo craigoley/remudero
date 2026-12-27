@@ -35,7 +35,7 @@
 import { spawnSync } from "node:child_process";
 import { parse, parseExpressionAt } from "acorn";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism, homedir, loadavg, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, posix, resolve } from "node:path";
@@ -66,6 +66,7 @@ import {
   listMeasuredFiles,
 } from "./comment-load-ratchet.mjs";
 import { DEPS_INTERFACE_BASELINE, DEPS_INTERFACE_CEILING_KEYS, depsInterfaceCounts } from "./deps-interface-census.mjs";
+import { BOUND_KIND_BASELINE, boundDeclarations } from "./bound-kind.mjs";
 import { HOUSE_LITERALS, houseLiteralCounts, listHouseLayoutSrcFiles, qualifiedRunTaskLayoutSplit } from "./house-layout-census.mjs";
 import {
   FIXTURE_COPY_CENSUS_FILENAME,
@@ -314,8 +315,35 @@ export function evaluateCensusPrecheck(input) {
     ...depsInterfaceViolations(input),
     ...scriptRatchetViolations(input),
     ...testRepoRootViolations(input),
+    ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
+}
+
+/** W1-T19397: a changed source file's bound-shaped constants, and the baseline rows that name it, as the bound-kind census
+ *  reads them (test/bound-kind-declared.test.ts). A finding the merge base already had is main's. */
+function boundKindViolations({ changed, readHead, readBase }) {
+  const listed = (read) => {
+    const rows = parseOr(read(BOUND_KIND_BASELINE), JSON.parse, null)?.grandfathered;
+    return Array.isArray(rows) ? rows.map(String) : null;
+  };
+  const head = listed(readHead);
+  if (head === null) return [];
+  const base = listed(readBase) ?? [];
+  const files = new Set(changed.filter((p) => p.startsWith("src/") && p.endsWith(".ts")));
+  if (changed.includes(BOUND_KIND_BASELINE)) for (const row of [...head, ...base]) files.add(row.split(":")[0]);
+  const findings = (read, rows) => [...files].flatMap((path) => {
+    const declared = new Map(boundDeclarations(path, read(path) ?? "").map((d) => [`${path}:${d.name}`, d.declaresKind]));
+    return [
+      ...[...declared].filter(([key, kind]) => !kind && !rows.includes(key)).map(([key]) =>
+        `bound-kind: ${key} does not say which kind of bound it is — write BACKSTOP or PRIMARY CONTROL in the comment directly above it, ` +
+        "or, if it bounds nothing, drop its export or rename it"),
+      ...rows.filter((key) => key.startsWith(`${path}:`) && declared.get(key) !== false).map((key) =>
+        `bound-kind: ${BOUND_KIND_BASELINE} lists ${key}, which ${declared.has(key) ? "now says its kind" : "is gone"} — remove that row`),
+    ];
+  });
+  const inherited = new Set(findings(readBase, base));
+  return findings(readHead, head).filter((finding) => !inherited.has(finding));
 }
 
 const CI_YAML_PATH = ".github/workflows/ci.yml";
@@ -516,6 +544,20 @@ const PRECHECK_MODULE_IMPORTS = {
   "rule-suites.ts": () => import("../src/lib/rule-suites.ts"),
 };
 
+function configureTsxCache() {
+  if (process.env.TSX_DISABLE_CACHE) return;
+  const directory = tmpdir();
+  try {
+    if (statSync(directory).isDirectory()) {
+      accessSync(directory, constants.W_OK | constants.X_OK);
+      return;
+    }
+  } catch (error) {
+    if (!["EACCES", "EPERM", "ENOENT", "ENOTDIR", "EROFS"].includes(error?.code)) throw error;
+  }
+  process.env.TSX_DISABLE_CACHE = "1";
+}
+
 async function importPrecheckModule(moduleName) {
   const url = pathToFileURL(join(SCRIPT_REPO, "src", "lib", moduleName)).href;
   // An active tsx resolver remaps the graph's .js imports to .ts, including API-registered loaders.
@@ -526,6 +568,8 @@ async function importPrecheckModule(moduleName) {
   return tsImport(url, import.meta.url);
 }
 
+// tsx chooses its cache on import. A worker with an unusable TMPDIR can still compile in memory.
+configureTsxCache();
 // Use one source-map shape for the census scanners even when the precheck starts under plain Node.
 const { isTrustRootPath, scanTrustRootText, trustRootFor } = await importPrecheckModule("trust-root-text.ts");
 const { isRuleSuitePath } = await importPrecheckModule("rule-suites.ts");
@@ -1738,6 +1782,20 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => {
+      // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
+      // installation requirements even though the package name stays the same.
+      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[0]));
+      return changed.some((p) => {
+        if (p === "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts" ||
+            /^\.github\/workflows\/.*\.yml$/.test(p)) return true;
+        if (!/^(?:scripts|src|packages)\//.test(p)) return false;
+        const head = specifiers(readHead?.(p)), base = specifiers(readBase?.(p));
+        return head.size !== base.size || [...head].some((spec) => !base.has(spec));
+      }) && readHead?.("test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts") != null;
+    },
+    remedy: "load packages lazily inside functions in CI scripts that can run before installation" },
   // A changed test file with an await can put it below its first test; ask the rule suite before the push.
   { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2481,7 +2539,8 @@ export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet })
   const { status, stdout } = runRatchet();
   if (status === 0) return [];
   if (status !== 1) throw new Error(`write-only-ledger-step could not measure (exit ${status}): ${String(stdout).trim().split("\n").pop()}`);
-  const lines = String(stdout).split("\n");
+  // The report's FELL and INHERITED sections refuse nothing, and a worker told a step from them repairs what it did not break.
+  const lines = String(stdout).split(/^(?:FELL|INHERITED) — /m)[0].split("\n");
   const headline = lines.find((l) => l.includes("BLOCKED")) ?? "write-only-ledger-step: BLOCKED";
   return [`${headline.trim()} — run \`npm run write-only-ledger-step\`; steps: ${lines.filter((l) => /^ {2}\S/.test(l)).map((l) => l.trim()).join(", ")}`];
 }
@@ -2994,6 +3053,37 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
   }
 }
 
+/**
+ * W1-T19382: runs `count` while git also lists the tree's new files, which `git diff` and `git ls-files` leave out until they
+ * are added. A build worker saves its edits and the harness commits them later, so without this a count over them reads OK.
+ * The names go into a copy of the index that this process and its children read. The checkout's own index is not written, nor
+ * any object: each entry names the empty blob, and every counter reads the file itself.
+ *
+ * @template T
+ * @param {string} root
+ * @param {() => T} count
+ * @returns {T}
+ */
+export function withNewFilesListed(root, count) {
+  const added = gitOut(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")
+    .filter((p) => p && lstatSync(join(root, p)).isFile());
+  if (added.length === 0) return count();
+  const dir = mkdtempSync(join(tmpdir(), "rmd-census-index-"));
+  const before = process.env.GIT_INDEX_FILE;
+  try {
+    const index = join(dir, "index");
+    writeFileSync(index, readFileSync(resolve(root, gitOut(root, ["rev-parse", "--git-path", "index"]).trim())));
+    process.env.GIT_INDEX_FILE = index;
+    const empty = gitOut(root, ["hash-object", "--stdin"], { input: "" }).trim();
+    gitOut(root, ["update-index", "-z", "--index-info"], { input: added.map((p) => `100644 ${empty}\t${p}\0`).join("") });
+    return count();
+  } finally {
+    if (before === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = before;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** W1-T11940: the line census-precheck prints when --skip-when-unread skips the full pass. */
 export const CENSUS_FULL_PASS_SKIPPED_LABEL = "census-precheck: full pass SKIPPED (no census-read file changed)";
 
@@ -3020,8 +3110,16 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     ({ values } = parseArgs({
       args: argv,
       options: { root: { type: "string", default: "." }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
-        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false } },
+        "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false },
+        uncommitted: { type: "boolean", default: false } },
     }));
+    // The suites run on what git holds, so only the counts can be asked of files it does not hold yet.
+    if (values.uncommitted && !values["counts-only"]) throw new Error("--uncommitted needs --counts-only");
+    // A snapshot already names the tree's new files.
+    if (values.uncommitted && !process.env[CENSUS_SNAPSHOT_ENV]) {
+      return withNewFilesListed(resolve(values.root), () => main(argv.filter((arg) => arg !== "--uncommitted"),
+        { measure, admitted, runSuites, suiteHistoryPath, platform }));
+    }
   } catch (e) {
     console.error(`census-precheck: could not measure — ${String(e.message ?? e)}`);
     return 2;

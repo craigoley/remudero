@@ -722,8 +722,8 @@ function failed(verb: string, res: PlanSafetyGitResult): string {
   return `${verb} exited ${res.status === null ? `null${res.signal ? ` (${res.signal})` : ""}` : res.status}${res.stderr ? `: ${res.stderr}` : ""}`;
 }
 
-/** The judge's inputs for one PR: fetch main and refs/pull/N/head into the clone (FETCH_HEAD, never a
- *  local branch), merge-tree them, and read the measured paths either side changed since the merge base. */
+/** The judge's inputs for one PR: main and refs/pull/N/head as origin names them, brought into the clone without a local
+ *  branch, merge-tree'd, and the measured paths either side changed since the merge base. */
 export function* readMergedRatchetInputsSteps(
   target: { owner: string; repo: string; prNumber: number },
   rest: (args: string[]) => unknown,
@@ -736,15 +736,11 @@ export function* readMergedRatchetInputsSteps(
     const pr = (yield* step(() => rest(singlePrRestArgs(target.owner, target.repo, target.prNumber)))) as { base?: { ref?: unknown } } | undefined;
     const baseRef = pr?.base?.ref;
     if (typeof baseRef !== "string") return { error: "the pull read named no base ref" };
-    const fetched: string[] = [];
-    for (const ref of [baseRef, `refs/pull/${target.prNumber}/head`]) {
-      const fetch = yield* git(run, ["fetch", "--no-tags", "--quiet", "origin", ref]);
-      if (fetch.status !== 0) return { error: failed(`git fetch ${ref}`, fetch) };
-      const sha = (yield* git(run, ["rev-parse", "FETCH_HEAD"])).stdout.trim();
-      if (!/^[0-9a-f]{40,64}$/.test(sha)) return { error: `FETCH_HEAD after fetching ${ref} named no commit` };
-      fetched.push(sha);
-    }
-    const [mainSha, headSha] = fetched as [string, string];
+    const tips = yield* originTipsSteps(run, baseRef, target.prNumber);
+    if ("error" in tips) return { error: tips.error };
+    const missing = yield* tipsInCloneSteps(run, tips, baseRef, target.prNumber);
+    if (missing !== undefined) return { error: missing };
+    const { mainSha, headSha } = tips;
     const mergeBase = yield* git(run, ["merge-base", mainSha, headSha]);
     if (mergeBase.status !== 0) return { error: failed("git merge-base", mergeBase), mainSha, headSha };
     const mb = mergeBase.stdout.trim();
@@ -884,7 +880,8 @@ export async function judgeWriteOnlyBaseline(input: WriteOnlyBaselineInputs): Pr
 export type OriginTips = { mainSha: string; headSha: string } | { error: string };
 
 /** The base branch's tip and the PR's head as origin holds them now, each read by name: FETCH_HEAD is shared by every
- *  fetch in the clone. */
+ *  fetch in the clone. OBSERVED 2026-12-24 to 12-27: read after another lane's fetch it named no commit for 57 merges,
+ *  and another pull request's commit for 11. */
 export function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
   const refs = [`refs/heads/${baseRef}`, `refs/pull/${prNumber}/head`] as const;
   const listed = yield* git(run, ["ls-remote", "origin", ...refs]);
@@ -894,15 +891,23 @@ export function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: 
   return mainSha && headSha ? { mainSha, headSha } : { error: `origin names no ${mainSha ? refs[1] : refs[0]}` };
 }
 
+/** Both tips' commits in the clone, fetched only when absent and never through FETCH_HEAD; the reason when one is not there. */
+function* tipsInCloneSteps(run: PlanSafetyGit, tips: { mainSha: string; headSha: string }, baseRef: string,
+  prNumber: number): Steps<string | undefined> {
+  for (const [sha, ref] of [[tips.mainSha, `refs/heads/${baseRef}`], [tips.headSha, `refs/pull/${prNumber}/head`]] as const) {
+    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status === 0) continue;
+    const fetched = yield* git(run, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", ref]);
+    if (fetched.status !== 0) return failed(`git fetch ${ref}`, fetched);
+    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status !== 0) return `${sha} is not in the clone after fetching ${ref}`;
+  }
+  return undefined;
+}
+
 function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: string; headSha: string }, baseRef: string,
   prNumber: number): Steps<WriteOnlyBaselineInputs | { error: string }> {
   const { mainSha, headSha } = tips;
-  for (const [sha, ref] of [[mainSha, `refs/heads/${baseRef}`], [headSha, `refs/pull/${prNumber}/head`]] as const) {
-    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status === 0) continue;
-    const fetched = yield* git(run, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", ref]);
-    if (fetched.status !== 0) return { error: failed(`git fetch ${ref}`, fetched) };
-    if ((yield* git(run, ["cat-file", "-e", `${sha}^{commit}`])).status !== 0) return { error: `${sha} is not in the clone after fetching ${ref}` };
-  }
+  const missing = yield* tipsInCloneSteps(run, tips, baseRef, prNumber);
+  if (missing !== undefined) return { error: missing };
   const base = yield* git(run, ["merge-base", mainSha, headSha]);
   if (base.status !== 0) return { error: failed("git merge-base", base) };
   // The causes again, at the tips judged here: main may have moved since the caller read its lists.

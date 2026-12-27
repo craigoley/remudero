@@ -186,7 +186,7 @@ export const TRANSCRIPT_WRITER_PIN = `${TRANSCRIPT_WRITER_LOCK}-id`;
  * simulate only the root-owned 0444 and immutable metadata of files with those two names
  * (`TEST_MUTABLE_LOCK=1` drops the lock's immutable bit). The identities and the kernel lock stay real.
  */
-export function enrollTranscriptStore(fx: Pick<Fixture, "root">, store: string) {
+export function enrollTranscriptStore(fx: Pick<Fixture, "root">, store: string, receipt?: { archiveRoot: string; label: string; bootIdFile: string }) {
   mkdirSync(store, { recursive: true });
   const lock = join(store, TRANSCRIPT_WRITER_LOCK);
   const pin = join(store, TRANSCRIPT_WRITER_PIN);
@@ -194,13 +194,24 @@ export function enrollTranscriptStore(fx: Pick<Fixture, "root">, store: string) 
   const config = statSync(store);
   const inode = statSync(lock);
   writeFileSync(pin, `${config.dev}:${config.ino} ${inode.dev}:${inode.ino}\n`, { mode: 0o444 });
+  if (receipt) {
+    const dir = join(receipt.archiveRoot, receipt.label);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const [storeId, lockId] = readFileSync(pin, "utf8").trim().split(" ");
+    const issued = Math.floor(Date.now() / 1000);
+    writeFileSync(join(dir, "enrollment-receipt"), [
+      "rmd-enrollment-receipt v1", `store=${storeId}`, `lock=${lockId}`,
+      `boot=${readFileSync(receipt.bootIdFile, "utf8").trim()}`, `runtime=${"a".repeat(64)}`,
+      `issued=${issued}`, `expires=${issued + 3600}`, "",
+    ].join("\n"), { mode: 0o600 });
+  }
   const probes = join(fx.root, "writer-probes");
   const names = `${TRANSCRIPT_WRITER_LOCK}|${TRANSCRIPT_WRITER_PIN}`;
   if (!existsSync(probes)) {
     mkdirSync(probes);
     writeFileSync(join(probes, "stat"), [
       "#!/bin/bash",
-      `if [ "$1" = -c ] && [ "$2" = %u:%a ]; then case "\${4##*/}" in ${names}) echo 0:444; exit 0 ;; esac; fi`,
+      `if [ "$1" = -c ] && [ "$2" = %u:%a ]; then case "\${4##*/}" in enrollment-receipt) echo 0:600; exit 0 ;; ${names}) echo 0:444; exit 0 ;; esac; fi`,
       // The one GNU-only form the janitor reads with no BSD fallback of its own: mtime and name, for the resume history.
       ...(process.platform === "darwin"
         ? [`if [ "$1" = -c ] && [ "$2" = '%Y %n' ]; then shift 2; PATH="$TEST_HOST_PATH" exec stat -f '%m %N' "$@"; fi`] : []),

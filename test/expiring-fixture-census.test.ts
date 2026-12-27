@@ -37,6 +37,7 @@ const {
   listJsonFixtureFiles,
   main,
   proveNearCrossings,
+  readTrackedJsonFixtureIsoCounts: scanTrackedJsonFixtureIsoCounts,
   refusePopulationDrop,
 } = (await import(pathToFileURL(SCRIPT).href)) as {
     AGED_FIELDS: ReadonlyArray<{ field: string; threshold: string; source: string; evidence: string[]; offsetDays: number | string; consumers?: readonly string[] }>;
@@ -48,6 +49,10 @@ const {
     assertFieldListComplete: (o: { files: string[]; readFile: (p: string) => string; agedFields?: ReadonlyArray<{ field: string }> }) => unknown;
     isBlocked: (o: { reported: Array<{ inherited?: boolean }>; populationDrop?: Array<unknown> }) => boolean;
     listJsonFixtureFiles: () => string[];
+    readTrackedJsonFixtureIsoCounts: (o: {
+      execFile: (cmd: string, args: string[], opts: { encoding: "utf8"; stdio: "pipe" }) => string;
+      readFile: (file: string) => string;
+    }) => Map<string, number>;
     assertFieldsStillAged: (readFile?: (p: string) => string) => void;
     discoverClockAgedFields: (o: { files: string[]; readFile: (p: string) => string }) => Array<{ field: string; source: string; line: number; waived: boolean }>;
     censusExpiringFixtures: (o: {
@@ -570,6 +575,7 @@ test("W1-T3272: main reads the real test-file population and sweep staleDays pol
     "node --import tsx -e import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));",
     "git rev-parse --verify origin/main^{commit}",
     "git merge-base origin/main HEAD",
+    "git ls-files -z -- test/**/*.json contracts/*-fixtures.json",
   ]);
   assert.match(output.join("\n"), /OK -- 1 fixture stamp/);
 });
@@ -1155,6 +1161,7 @@ test("W1-T14578: the census bound is unchanged", () => {
 });
 
 const CONTRACT_JSON_FIXTURE = "contracts/automation-flow-v1-fixtures.json";
+const JSON_FIXTURE_ISO_MANIFEST = "scripts/json-fixture-iso-classification.json";
 const JSON_FIXTURE_ISO_CLASSIFICATIONS = new Set(["threshold-live", "exempt-by-design", "inert"]);
 
 interface JsonFixtureIsoRow {
@@ -1165,21 +1172,122 @@ interface JsonFixtureIsoRow {
 }
 
 function readJsonFixtureIsoManifest(): JsonFixtureIsoRow[] {
-  return JSON.parse(readFileSync(joinPath(PROJECT_ROOT, "scripts/json-fixture-iso-classification.json"), "utf8"));
+  return JSON.parse(readFileSync(joinPath(PROJECT_ROOT, JSON_FIXTURE_ISO_MANIFEST), "utf8"));
 }
 
-function readTrackedJsonFixtureIsoCounts(): Map<string, number> {
-  const paths = execFileSync("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
-    cwd: PROJECT_ROOT,
-    encoding: "utf8",
+const INERT_SHIFT_DAYS = 400;
+const INERT_CONSUMERS_BY_FIXTURE: Readonly<Record<string, readonly string[]>> = {
+  "test/fixtures/account-usage/claude-json.json": [
+    "test/account-usage.test.ts",
+    "test/account-identity-is-readable.test.ts",
+    "test/host-view.test.ts",
+    "test/every-view-body-matches-its-schema.test.ts",
+    "test/a-credit-edge-is-ledgered-with-no-reader.test.ts",
+    "test/the-capacity-read-cannot-say-which-account-it-measured.test.ts",
+    "test/the-fleet-cannot-tell-it-has-crossed-into-credits.test.ts",
+  ],
+  "test/fixtures/rest-pulls-list/pulls-state-closed.json": ["test/rest-list-merged-at.test.ts"],
+  "test/fixtures/onboard/expected-inventory.json": ["test/onboard-inventory.test.ts"],
+};
+
+function assertInertConsumerGreen(file: string, passed: boolean): void {
+  assert.equal(passed, true, `${file}: inert consumer went red at +${INERT_SHIFT_DAYS} days; record for threshold-live follow-up`);
+}
+
+let inertMeasurement: {
+  results: Array<{ file: string; passed: boolean }>;
+  replayPassed: boolean;
+  before: Map<string, Buffer>;
+  after: Map<string, Buffer>;
+} | undefined;
+
+function measureInertConsumers(): NonNullable<typeof inertMeasurement> {
+  // Either proof can run alone; a full-file run shares the expensive child runs.
+  if (inertMeasurement) return inertMeasurement;
+  const rows = readJsonFixtureIsoManifest();
+  assertJsonFixtureIsoManifest(rows, readTrackedJsonFixtureIsoCounts());
+  const inertRows = rows.filter(row => row.classification === "inert");
+  assert.deepEqual(inertRows.map(row => row.file).sort(), Object.keys(INERT_CONSUMERS_BY_FIXTURE).sort());
+  const files = [...new Set(inertRows.flatMap(row => {
+    const consumers = INERT_CONSUMERS_BY_FIXTURE[row.file]!;
+    for (const evidence of row.evidence) {
+      assert.ok(consumers.includes(evidence.split(":")[0]!), `${row.file}: unmeasured consumer ${evidence}`);
+    }
+    return consumers;
+  }))];
+  assert.equal(files.length, 9, "all nine inert consumers must actually run");
+  const fixtures = execFileSync("git", ["ls-files", "-z", "--", "test/fixtures", "contracts/*-fixtures.json"], {
+    cwd: REPO_ROOT, encoding: "utf8",
   }).split("\0").filter(Boolean);
-  const counts = new Map<string, number>();
-  for (const file of paths) {
-    const text = readFileSync(joinPath(PROJECT_ROOT, file), "utf8");
-    const count = text.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g)?.length ?? 0;
-    if (count > 0) counts.set(file, count);
+  assert.ok(rows.every(row => fixtures.includes(row.file)), "the byte comparison includes every manifest fixture");
+  const snapshot = () => new Map(fixtures.map(file => [file, readFileSync(joinPath(REPO_ROOT, file))]));
+  const before = snapshot();
+  const results = files.map(file => ({ file, passed: runSuiteShifted(REPO_ROOT, file, INERT_SHIFT_DAYS) }));
+  assert.equal(rows.find(row => row.file === CONTRACT_JSON_FIXTURE)?.classification, "exempt-by-design");
+  const replayPassed = runSuiteShifted(REPO_ROOT, "test/contract-manifest-fixtures.test.ts", 0);
+  inertMeasurement = { results, replayPassed, before, after: snapshot() };
+  return inertMeasurement;
+}
+
+test("W1-T17396 criterion 1: every inert consumer suite stays green under a +400 day shift", () => {
+  const { results, replayPassed } = measureInertConsumers();
+  for (const { file, passed } of results) assertInertConsumerGreen(file, passed);
+  assert.equal(replayPassed, true, "the exempt-by-design contract replay stays green unshifted");
+});
+
+test("W1-T17396 criterion 2: a shifted-red inert consumer fails the check and names the file", () => {
+  const file = "test/inert-red.test.ts";
+  const root = shiftedRoot({ [file]: [
+    'import { test } from "node:test";',
+    'import assert from "node:assert/strict";',
+    `test("inert consumer becomes clock-sensitive", () => assert.ok(Date.now() - performance.timeOrigin < ${DAY}));`,
+  ].join("\n") });
+  try {
+    assertInertConsumerGreen(file, runSuiteShifted(root, file, 0));
+    const passed = runSuiteShifted(root, file, INERT_SHIFT_DAYS);
+    assert.throws(() => assertInertConsumerGreen(file, passed), {
+      name: "AssertionError",
+      message: /test\/inert-red\.test\.ts: inert consumer went red at \+400 days/,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
-  return counts;
+});
+
+test("W1-T17396 criterion 3: a temporary fixture stamped 400 days back goes red under the same shift", () => {
+  const file = "test/clock-aged.test.ts";
+  // Children shift from the host clock, even when this enclosing suite is itself shifted.
+  const stamp = new Date(performance.timeOrigin + performance.now() - INERT_SHIFT_DAYS * DAY).toISOString();
+  const root = shiftedRoot({
+    "test/dated.json": JSON.stringify({ lastActivityAt: stamp }),
+    [file]: [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { readFileSync } from "node:fs";',
+      'const fixture = JSON.parse(readFileSync(new URL("./dated.json", import.meta.url), "utf8"));',
+      `test("fixture has not crossed its age threshold", () => assert.ok(Date.now() - Date.parse(fixture.lastActivityAt) < ${(INERT_SHIFT_DAYS + 1) * DAY}));`,
+    ].join("\n"),
+  });
+  try {
+    const before = readFileSync(joinPath(root, "test/dated.json"));
+    assert.deepEqual(runSuiteShifted(root, file, 0, { measure: true }), { passed: true, pass: 1, tests: 1 });
+    assert.deepEqual(runSuiteShifted(root, file, INERT_SHIFT_DAYS, { measure: true }), { passed: false, pass: 0, tests: 1 });
+    assert.deepEqual(readFileSync(joinPath(root, "test/dated.json")), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17396 criterion 4: the shifted runs leave every fixture byte-identical", () => {
+  const { before, after } = measureInertConsumers();
+  for (const [file, bytes] of before) assert.deepEqual(after.get(file), bytes, `${file}: shifted runs changed fixture bytes`);
+});
+
+function readTrackedJsonFixtureIsoCounts(): Map<string, number> {
+  return scanTrackedJsonFixtureIsoCounts({
+    execFile: (cmd, args, options) => execFileSync(cmd, args, { ...options, cwd: PROJECT_ROOT }),
+    readFile: (file) => readFileSync(joinPath(PROJECT_ROOT, file), "utf8"),
+  });
 }
 
 function assertJsonFixtureIsoManifest(rows: readonly JsonFixtureIsoRow[], liveCounts: ReadonlyMap<string, number>): void {
@@ -1254,6 +1362,135 @@ test("W1-T17394 criterion 4: an unknown classification value fails the test", ()
   assert.throws(() => assertJsonFixtureIsoManifest(rows, counts), {
     message: `${CONTRACT_JSON_FIXTURE}: unknown classification unknown`,
   });
+});
+
+const JSON_ISO_REPORT_PREFIX = "expiring-fixture-census: JSON ISO report (report-only) ";
+type FlaggedJsonRow = Omit<JsonFixtureIsoRow, "evidence">;
+
+function parseJsonIsoReport(output: string[]) {
+  const line = output.find((message) => message.startsWith(JSON_ISO_REPORT_PREFIX));
+  assert.ok(line, "the census must emit its JSON ISO report");
+  return JSON.parse(line.slice(JSON_ISO_REPORT_PREFIX.length)) as {
+    flaggedFiles: number;
+    classifiedOccurrences: number;
+    actionablePositiveOccurrences: number;
+    falsePositiveOccurrences: number;
+    actionablePositives: FlaggedJsonRow[];
+    falsePositives: FlaggedJsonRow[];
+    unclassified: { file: string; observedCount: number }[];
+  };
+}
+
+async function runJsonFixtureCensus({
+  tests = {},
+  json,
+  manifest,
+}: {
+  tests?: Record<string, string>;
+  json?: Record<string, string>;
+  manifest?: FlaggedJsonRow[];
+} = {}) {
+  const output: string[] = [];
+  const code = await main({
+    execFile: (cmd, args, options) => {
+      if (cmd === "node") return JSON.stringify({ staleDays: THRESHOLD });
+      if (args[1] === "test/*.test.ts") return Object.keys(tests).join("\n");
+      if (json === undefined) return execFileSync(cmd, args, { ...options, cwd: PROJECT_ROOT });
+      assert.deepEqual(args, ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"]);
+      return Object.keys(json).join("\0");
+    },
+    readFile: (file) => {
+      if (file in tests) return tests[file];
+      if (json === undefined) return readFileSync(joinPath(PROJECT_ROOT, file), "utf8");
+      if (file === JSON_FIXTURE_ISO_MANIFEST && manifest !== undefined) return JSON.stringify(manifest);
+      assert.ok(file in json, `${file} is absent from the fixture tree`);
+      return json[file];
+    },
+    listJsonFixtures: () => [],
+    assertAged: () => undefined,
+    assertComplete: () => undefined,
+    recordedPopulationByFile: {},
+    now: () => NOW,
+    env: { CENSUS_MAIN_BRANCH_RUN: "1", RMD_CI_REPORT: "1" },
+    log: (message) => output.push(message),
+  });
+  return { code, output };
+}
+
+const INERT_JSON_ROW = { file: "test/snapshots/history.json", count: 1, classification: "inert" };
+const LIVE_JSON_ROW = { file: "test/fixtures/aged/clock.json", count: 2, classification: "threshold-live" };
+
+function jsonWithIsoStamps(count: number) {
+  return JSON.stringify(Array.from({ length: count }, () => ({ observedAt: at(-12 * DAY) })));
+}
+
+test("W1-T17395 criterion 1: the census verdict and exit code over test/*.test.ts are unchanged by the JSON arm", async () => {
+  for (const { age, code } of [{ age: 1, code: 0 }, { age: 12, code: 1 }]) {
+    const tests = { "test/fixture.test.ts": `lastActivityAt: "${at(-age * DAY)}",` };
+    const control = await runJsonFixtureCensus({ tests, json: {}, manifest: [] });
+    const measured = await runJsonFixtureCensus({
+      tests,
+      json: { [LIVE_JSON_ROW.file]: jsonWithIsoStamps(LIVE_JSON_ROW.count) },
+      manifest: [LIVE_JSON_ROW],
+    });
+    assert.equal(parseJsonIsoReport(control.output).flaggedFiles, 0);
+    assert.deepEqual(parseJsonIsoReport(measured.output).actionablePositives, [LIVE_JSON_ROW]);
+    assert.equal(control.code, code);
+    assert.equal(measured.code, control.code);
+    assert.equal(control.output.some((message) => message.startsWith("::error")), code === 1);
+    assert.deepEqual(measured.output.slice(0, -1), control.output.slice(0, -1));
+  }
+});
+
+test("W1-T17395 criterion 2: the naive ISO rule's false-positive set is the non-threshold-live manifest rows", async () => {
+  const manifest = readJsonFixtureIsoManifest().map(({ file, count, classification }) => ({ file, count, classification }));
+  const expected = manifest.filter(({ classification }) => classification !== "threshold-live");
+  assert.ok(expected.some(({ file }) => file === CONTRACT_JSON_FIXTURE), "the sample must include a contract fixture");
+  const { output } = await runJsonFixtureCensus();
+  const report = parseJsonIsoReport(output);
+  assert.equal(report.flaggedFiles, manifest.length);
+  assert.deepEqual(report.unclassified, []);
+  assert.deepEqual(new Set(report.falsePositives), new Set(expected));
+  assert.equal(report.falsePositiveOccurrences, expected.reduce((total, row) => total + row.count, 0));
+  assert.equal(report.classifiedOccurrences, manifest.reduce((total, row) => total + row.count, 0));
+});
+
+test("W1-T17395 criterion 3: a threshold-live row is an actionable positive, not a false positive", async () => {
+  const noDate = "test/fixtures/no-date.json";
+  const { output } = await runJsonFixtureCensus({
+    json: {
+      [LIVE_JSON_ROW.file]: jsonWithIsoStamps(1),
+      [INERT_JSON_ROW.file]: jsonWithIsoStamps(INERT_JSON_ROW.count),
+      [noDate]: "{}",
+    },
+    manifest: [LIVE_JSON_ROW, INERT_JSON_ROW, { ...LIVE_JSON_ROW, file: noDate }],
+  });
+  const report = parseJsonIsoReport(output);
+  assert.equal(report.flaggedFiles, 2);
+  assert.deepEqual(report.actionablePositives, [LIVE_JSON_ROW]);
+  assert.equal(report.actionablePositiveOccurrences, LIVE_JSON_ROW.count);
+  assert.deepEqual(report.falsePositives, [INERT_JSON_ROW]);
+  assert.equal(report.falsePositiveOccurrences, INERT_JSON_ROW.count);
+  assert.equal(report.classifiedOccurrences, LIVE_JSON_ROW.count + INERT_JSON_ROW.count);
+});
+
+test("W1-T17395 criterion 4: a flagged JSON fixture leaves the census exit code at 0", async () => {
+  const unclassified = "test/fixtures/unclassified.json";
+  const { code, output } = await runJsonFixtureCensus({
+    json: { [INERT_JSON_ROW.file]: jsonWithIsoStamps(INERT_JSON_ROW.count), [unclassified]: jsonWithIsoStamps(1) },
+    manifest: [INERT_JSON_ROW],
+  });
+  const report = parseJsonIsoReport(output);
+  assert.deepEqual(report.falsePositives, [INERT_JSON_ROW]);
+  assert.deepEqual(report.unclassified, [{ file: unclassified, observedCount: 1 }]);
+  assert.equal(code, 0);
+  assert.ok(output.every((message) => !message.startsWith("::error")));
+});
+
+test("an unreadable JSON classification is reported without blocking the census", async () => {
+  const { code, output } = await runJsonFixtureCensus({ json: {} });
+  assert.match(output.at(-1) ?? "", /JSON ISO report \(report-only\) unavailable: .*json-fixture-iso-classification\.json/);
+  assert.equal(code, 0);
 });
 
 

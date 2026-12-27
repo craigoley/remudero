@@ -24,6 +24,10 @@
 # on its own non-execution, this record's mirror. The degraded-success miner printed nothing that cycle.
 # R148: W1-T19239-1798322682026 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), containment's first
 # fire since R130 and the same non-execution text; the gather counts it as an infrastructure event, never a task defect.
+# R149: W1-T18212-1798343938273 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), R148's non-execution text
+# again; the gather counts it as an infrastructure event, never a task defect.
+# R150: W1-T19185-1798353270404 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148/R149 text a third
+# cycle; its task merged on a sibling run (#24679), so the fire is a retry, not a verdict.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open

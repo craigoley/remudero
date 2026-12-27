@@ -19,12 +19,13 @@
  * pass or fail is the child's exit status. Step names come from a summary in a harness-made directory outside
  * the worktree; a `coverage/preflight-summary.json` inside the worktree is never read. No sandbox, no run:
  * the gate is unmeasured with the reason, never run with the daemon's environment.
+ * A typecheck blocked by a build-info write can recover when the compiler exits successfully in the same sandbox.
  */
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { CENSUS_COUNTS_STEP_JOB, LIGHT_GATE_SKIPPED_JOBS } from "./ci-parity.js";
@@ -36,6 +37,7 @@ import { ledgerPathFor } from "./ledger-path.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { PROOF_ENV_ALLOWLIST, PROOF_SANDBOX_BINARY, parseWhitelistedProof, proofChildEnv, proofLinkedModuleRoots, proofSandboxArgv, type SuiteRegistryTarget } from "./review.js";
 import type { AcceptanceCriterion } from "./plan.js";
+import { SAVED_EDITS_COUNTS_COMMAND } from "./compaction.js";
 import type { AsyncOpenPullRequestProofRunner } from "./pr-open.js";
 import { redactProofOutput } from "./proofExecutor.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
@@ -49,6 +51,9 @@ import { acquireInflightLock, InflightLockError, type InflightLockHandle } from 
 import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
 import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict, type HostedSuites } from "./preopen-gate-hosted.js";
 import { HOSTED_LIMITS, type FailingSuite } from "./nearby-suites.js";
+import { worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
+import { WORKTREE_BUILDINFO_NAME } from "./typecheck-run.js";
+import { readWorktreeBase } from "./worker.js";
 
 export const PREOPEN_GATE_STEP = "implement.preopen_gate";
 export const PREOPEN_UNMEASURED_ALERT_AT = 3;
@@ -144,6 +149,7 @@ export type PreopenGateResult = (
   | ({ kind: "unmeasured"; reason: string; durationMs: number; deadlineEnforcedBy?: GateDeadlineEnforcer; containment?: GateContainmentMode } & GateStepDetail)
   | { kind: "skipped"; reason: "gate-unhealthy"; durationMs: number }
 ) & { sandboxMetrics?: GateSandboxMeasurement; containment?: GateContainmentMode; backstopMs?: number; backstopBasis?: PreopenGateHealth["backstopBasis"]; canary?: boolean; light?: LightGateShadow; gateMode?: "light";
+  typecheckRecovered?: true;
   /** W1-T17901: what the gate was in and what it waited for, from its step log. */
   progress?: GateProgress;
   /** W1-T17962: the same gate's answer from GitHub's runner. W1-T18857: `decidedBy` says whether this result is that answer. */
@@ -167,6 +173,8 @@ export interface GateRun {
   containment?: GateContainmentMode;
   /** W1-T9619: the failing steps read from the harness-owned summary, or why it could not be read. */
   summary?: GateSummary;
+  /** A fresh, sandboxed compiler run passed after the original could not write its build info. */
+  typecheckRecovered?: true;
   /** W1-T11105: the step log the child appended as it went, read on every exit, a backstop kill included. */
   stepLog?: PreflightStepRecord[] | { unreadable: string };
   sandboxMetrics?: GateSandboxMeasurement;
@@ -182,7 +190,7 @@ export const PREOPEN_GATE_MODE_ENV = "RMD_PREOPEN_GATE";
  * ({@link gateDetailTail}); `environmentSteps` are the failed steps the gate's own sandbox broke ({@link gateStepIsEnvironment}),
  * judged on the FULL detail before it is cut; `offlineSteps` are those that need the network it does not have ({@link gateStepNeedsNetwork}).
  */
-export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[] } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
+export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[]; lintPlanMergeBase?: string } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
 
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
@@ -690,6 +698,7 @@ export function deriveLightGate(
   log: PreflightStepRecord[] | { unreadable: string },
   full: Exclude<PreopenGateResult, { kind: "skipped" }>,
   lightMode = false,
+  typecheckRecovered = false,
 ): LightGateShadow {
   if (!Array.isArray(log)) return { unmeasured: log.unreadable };
   const plan = log.find((record) => record.plan !== null && typeof record.plan === "object")?.plan as
@@ -726,8 +735,9 @@ export function deriveLightGate(
     if (typeof record.ms === "number" && Number.isFinite(record.ms)) durationMs += record.ms;
     if (record.ok) continue;
     const named = Array.isArray(record.failed) ? record.failed.map(String) : [];
-    if (named.length > 0 && named.every((step) => offline.includes(step))) continue;
-    failed.push(...(unit.startsWith("phase:") && named.length > 0 ? named : [unit]));
+    const outstanding = unit === "phase:default" && typecheckRecovered ? named.filter((step) => step !== "typecheck") : named;
+    if (named.length > 0 && outstanding.every((step) => offline.includes(step))) continue;
+    failed.push(...(unit.startsWith("phase:") && named.length > 0 ? outstanding : [unit]));
   }
   const result = failed.length > 0 ? "fail" : unreached.length > 0 ? "unreached" : "pass";
   const miss = result === "pass" && full.kind === "fail" && full.failedSteps.some((step) => LIGHT_GATE_SKIPPED_JOBS.includes(step));
@@ -776,6 +786,67 @@ export function lightGateLedgerFields(light: LightGateShadow | undefined): Recor
 /** The unmeasured reason of a gate its caller stopped. */
 export const GATE_STOPPED_EARLY = "the fast gate was stopped before it finished";
 
+/** #10645 recorded TS5033 on the gitdir build info. Only compiler output consisting entirely of these write errors qualifies. */
+function unwritableTypecheckBuildInfo(detail: string): string[] | undefined {
+  const [header, ...diagnostics] = detail.trimEnd().split("\n");
+  if (header !== "typecheck: FAIL — tsc -p tsconfig.json --noEmit" || diagnostics.length === 0) return undefined;
+  const paths = diagnostics.map((line) => /^error TS5033: Could not write file '([^']+)': .*\b(?:EACCES|EPERM|EROFS|permission denied|read-only file system)\b/i.exec(line)?.[1]);
+  return paths.every((path) => path !== undefined) ? paths : undefined;
+}
+
+function isOwnTypecheckBuildInfo(cwd: string, path: string): boolean {
+  const stem = path.replace(/(?:\.\d+of\d+)?\.tsbuildinfo$/, ".tsbuildinfo");
+  return stem === worktreeBuildInfoPath(cwd) || stem === join(cwd, WORKTREE_BUILDINFO_NAME);
+}
+
+/** Run the whole program cold through the normal preflight admission and compiler, with a private build-info path. */
+const RECHECK_TYPECHECK = `
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+const { typecheckStep, defaultPreflightSpawn } = await import(process.argv[1]);
+const cache = mkdtempSync(join(process.env.HOME, "typecheck-"));
+const result = typecheckStep(process.cwd(), (file, args, options) =>
+  defaultPreflightSpawn(file, [...args, "--incremental", "--tsBuildInfoFile", join(cache, "recheck.tsbuildinfo")], options), {}, () => false);
+process.exitCode = result.ok ? 0 : 1;
+`;
+
+const LINT_PLAN_STEP = "lint-plan";
+const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
+const LINT_PLAN_SCRIPT = ["node", ...LINT_PLAN_ARGS, "--base", "origin/main", "--merge-base"].join(" ");
+
+/** The worktree cut records its main SHA before the worker runs. Use it only to move a stale comparison forward. */
+async function lintPlanRecheckBase(cwd: string, compared: string, signal?: AbortSignal): Promise<string | undefined> {
+  const cut = readWorktreeBase(cwd);
+  if (!cut || !/^[a-f0-9]{40}$/.test(cut) || cut.startsWith(compared)) return undefined;
+  const git = (args: string[]) => hostWorktreeGitAsync(cwd, args, { signal, timeout: 2_000, configReadTimeoutMs: 2_000 });
+  try {
+    const previousFork = await git(["merge-base", compared, cut]);
+    if (!previousFork.trim().startsWith(compared)) return undefined;
+    const cutFork = await git(["merge-base", cut, "HEAD"]);
+    if (cutFork.trim() !== cut) return undefined;
+    const manifest = JSON.parse(await git(["show", "HEAD:package.json"]));
+    if (manifest?.scripts?.["lint-plan:fast"] === LINT_PLAN_SCRIPT) return cut;
+  } catch (error) {
+    // An unreadable base or manifest leaves the original lint verdict in force.
+    process.stderr.write(`preopen gate: could not verify the lint-plan recheck base (${(error as Error).name})\n`);
+  }
+  return undefined;
+}
+
+function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+  const otherSteps = (steps: string[]) => steps.filter((step) => step !== LINT_PLAN_STEP);
+  const failedSteps = otherSteps(summary.failedSteps);
+  const failedDetail = { ...summary.failedDetail };
+  delete failedDetail[LINT_PLAN_STEP];
+  return {
+    ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
+    summary: { ...summary, failedSteps, failedDetail,
+      environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
+    stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => record.job === LINT_PLAN_STEP && record.ok === false
+      ? { ...record, ok: true } : record) : run.stepLog,
+  };
+}
+
 /**
  * `harnessRmd` given means the caller chose the launcher (tests): it is run as given and no bundle is considered.
  *
@@ -811,18 +882,35 @@ export function defaultRunGate(
       }, extraArgs)
       : preopenGateCommand(cwd, harnessRmd, extraArgs);
     // A stop is a SIGTERM to the deadline runner, which ends the gate's whole process group before it exits.
-    return execFileRouted(process.execPath, deadlineRunnerArgs(sandbox.file, [...sandbox.argv, file, ...args], deadlineAt, timeoutBin),
-      { cwd, env, encoding: "utf8", timeout: backstopMs + 2 * GATE_KILL_GRACE_MS, maxBuffer: 64 * 1024 * 1024, stop: deadline.signal }).then(
+    const launch = (file: string, args: string[]) => execFileRouted(process.execPath, deadlineRunnerArgs(sandbox.file, [...sandbox.argv, file, ...args], deadlineAt, timeoutBin),
+      { cwd, env, encoding: "utf8", timeout: backstopMs + 2 * GATE_KILL_GRACE_MS, maxBuffer: 64 * 1024 * 1024, stop: deadline.signal });
+    return launch(file, args).then(
       () => classifyGateExit(null, ""),
       (error: Error & { code?: unknown; killed?: boolean; stderr?: unknown }) => deadline.signal?.aborted
         ? { exitCode: null, error: GATE_STOPPED_EARLY } : classifyGateExit(error, String(error.stderr ?? "")),
-    ).then((exited) => {
+    ).then(async (exited) => {
       const read = readGateSummary(summaryFile, startedAt, containment.readFile);
       const summary = exited.exitCode === 1 && exited.error === undefined ? read : undefined;
       const sandboxMetrics = read.sandboxMetrics ?? { sandbox_unmeasured: "unreadable" in read ? read.unreadable : "the child wrote no sandbox measurement" };
       // W1-T11105: read on every exit, so a gate the backstop ended still says which units finished.
       const stepLog = harnessRmd === undefined ? readPreflightStepLog(stepLogFile, containment.readFile) : undefined;
-      return { ...exited, containment: "sandboxed" as const, sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" as const } : {}) };
+      let result: GateRun = { ...exited, containment: "sandboxed", sandboxMetrics, ...(summary ? { summary } : {}), ...(stepLog ? { stepLog } : {}), ...(lightMode ? { gateMode: "light" } : {}) };
+      const stopped = () => deadline.signal?.aborted === true;
+      if (!summary || "unreadable" in summary || stopped()) return result;
+      if (summary.lintPlanMergeBase && harnessRmd === undefined) {
+        const base = await lintPlanRecheckBase(cwd, summary.lintPlanMergeBase, deadline.signal);
+        if (base && !stopped()) {
+          const passed = await launch(process.execPath, [...LINT_PLAN_ARGS, "--base", base])
+            .then(() => true, () => false);
+          if (passed && !stopped()) result = applyLintPlanRecheck(result, summary);
+        }
+      }
+      const paths = summary.unwritableTypecheckBuildInfo;
+      if (paths === undefined || paths.some((path) => !isOwnTypecheckBuildInfo(cwd, path))) return result;
+      const rechecked = await launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
+        "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
+        .then(() => true, () => false); // A refused or interrupted recheck leaves the original failure intact.
+      return rechecked && !stopped() ? { ...result, typecheckRecovered: true } : result;
     });
   };
   let env: NodeJS.ProcessEnv = {};
@@ -864,11 +952,19 @@ export function readGateSummary(
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
   const offlineSteps: string[] = [];
+  let lintPlanMergeBase: string | undefined;
+  const typechecks = failed.filter((step) => step.name === "typecheck");
+  const typecheckDetail = typechecks.length === 1 ? typechecks[0]?.detail : undefined;
+  const unwritableBuildInfo = typeof typecheckDetail === "string" ? unwritableTypecheckBuildInfo(typecheckDetail) : undefined;
   const failedSteps = failed.map((s) => {
     const name = typeof s.name === "string" && s.name ? s.name : "(unnamed step)";
+    if (name === "project:unavailable") environmentSteps.push(name);
     if (typeof s.detail === "string" && s.detail.trim() !== "") {
+      if (name === LINT_PLAN_STEP && s.detail.startsWith("lint-plan: FAIL — npm run --silent lint-plan:fast\n")) {
+        lintPlanMergeBase = /^rmd lint-plan: \d+ task\(s\) checked \(\d+ new\/changed vs origin\/main at merge-base ([a-f0-9]{12})\)/m.exec(s.detail)?.[1];
+      }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
+      else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
       let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
       if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
       failedDetail[name] = gateDetailTail(detail);
@@ -880,6 +976,8 @@ export function readGateSummary(
     ...(Object.keys(failedDetail).length > 0 ? { failedDetail } : {}),
     ...(environmentSteps.length > 0 ? { environmentSteps } : {}),
     ...(offlineSteps.length > 0 ? { offlineSteps } : {}),
+    ...(unwritableBuildInfo ? { unwritableTypecheckBuildInfo: unwritableBuildInfo } : {}),
+    ...(lintPlanMergeBase ? { lintPlanMergeBase } : {}),
     ...(parsed.sandboxMetrics === undefined ? {} : { sandboxMetrics: parseGateSandboxMeasurement(parsed.sandboxMetrics) }),
   };
 }
@@ -1096,12 +1194,15 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   // W1-T11818: when the child ran the light job set, that run is the gate and the step log decides whether it passed.
   const lightMode = run.gateMode === "light";
   // W1-T11105: the light gate's shadow is judged against the fast gate alone, before procfs or the push gate add steps.
-  const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified, lightMode);
+  const derived = run.stepLog === undefined ? undefined : deriveLightGate(run.stepLog, classified, lightMode, run.typecheckRecovered);
   const fast = lightMode ? lightGateVerdict(classified, derived) : classified;
   if (beside && given === undefined) beside.hostResult = fast.kind;
   const light = lightMode ? lightModeShadow(derived) : derived;
   const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
-  const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
+  const lightShadow = <R extends PreopenGateResult>(result: R): R => ({
+    ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}),
+    ...(progress === undefined ? {} : { progress }), ...(run.typecheckRecovered ? { typecheckRecovered: true } : {}),
+  });
   if (fast.kind === "unmeasured") return lightShadow(fast);
   if (beside) {
     beside.suites = beside.gate.suites({ waitMs: beside.suitesWaitMs!, lookEveryMs: deps.hostedLooks?.lookEveryMs,
@@ -1191,10 +1292,32 @@ export function withFiledProofCheck(
   };
 }
 
+/**
+ * W1-T19391: the filed text proofs {@link withFiledProofCheck} asks for, each as the command it runs, for the worker to ask
+ * first. The match is exact, down to the quote marks in a proof such as `test("…"`, and a miss sends the build back for a
+ * whole round. `criteria` are the ones the worker may see; a task with no such proof gets no lines.
+ */
+export function filedTextProofLines(criteria: readonly AcceptanceCriterion[], target?: SuiteRegistryTarget): string[] {
+  const commands = criteria.flatMap((criterion) => {
+    if (criterion.satisfied_by) return [];
+    const proof = parseWhitelistedProof(criterion.proof, target);
+    if (proof?.kind !== "grep" || proof.command !== "grep" || proof.authorSelectedArgv || proof.requiredGrep) return [];
+    const [flags, end, pattern, path] = proof.args as [string, string, string, string];
+    const wanted = proof.absent ? "  # must print nothing" : proof.minMatches ? `  # at least ${proof.minMatches} lines` : "";
+    return [`    grep ${flags} ${end} '${pattern.replaceAll("'", "'\\''")}' ${path}${wanted}`];
+  });
+  return commands.length === 0 ? [] : [
+    "- YOUR TASK'S TEXT PROOFS are checked before the pull request opens, and one that fails hands the build back to you.",
+    "  When your edits are done, run each command below, or ask the same with Grep if you have no shell. Unless it says",
+    "  otherwise, it must print a line. The text must match exactly, quote marks included, on one line of that file:",
+    ...commands,
+  ];
+}
+
 /** The failing step a push-gate refusal is handed back under, with the hook's own words after it. */
 export const PUSH_GATE_STEP_NAME = "push-gate";
 
-/** Pass and fail are the child's exit status (0 and 1) as the harness observed it; anything else is unmeasured. */
+/** Classify the observed exit, crediting a typecheck recovery only after the separate compiler child exited successfully. */
 function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateResult, { kind: "skipped" }> {
   const containment = { ...(run.containment ? { containment: run.containment } : {}), ...(run.sandboxMetrics ? { sandboxMetrics: run.sandboxMetrics } : {}) };
   if (run.error !== undefined) {
@@ -1209,9 +1332,12 @@ function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateR
   const environment = read.environmentSteps ?? [];
   // W1-T19005: a step that needs the network is left to hosted CI and named on the row; the other steps decide.
   const offline = read.offlineSteps ?? [];
-  const asked = read.failedSteps.filter((step) => !offline.includes(step));
-  if (offline.length > 0 && asked.length === 0) return { kind: "pass", durationMs, offlineSteps: offline, ...containment };
-  const detail = { ...(offline.length > 0 ? { offlineSteps: offline } : {}), ...(read.failedDetail ? { failedDetail: read.failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}) };
+  const asked = read.failedSteps.filter((step) => !offline.includes(step) && !(run.typecheckRecovered && step === "typecheck"));
+  const noNetwork = offline.length > 0 ? { offlineSteps: offline } : {};
+  if ((offline.length > 0 || run.typecheckRecovered) && asked.length === 0) return { kind: "pass", durationMs, ...noNetwork, ...containment };
+  const failedDetail = run.typecheckRecovered && read.failedDetail
+    ? Object.fromEntries(Object.entries(read.failedDetail).filter(([name]) => name !== "typecheck")) : read.failedDetail;
+  const detail = { ...noNetwork, ...(failedDetail ? { failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}) };
   const own = asked.filter((step) => !environment.includes(step));
   if (asked.length > 0 && own.length === 0) return { kind: "unmeasured", reason: `environment: ${environment.join(", ")}`, durationMs, ...detail, ...containment };
   return { kind: "fail", failedSteps: own.length > 0 ? own : [GATE_FAILED_NO_STEP_NAMED], durationMs, ...detail, ...containment };
@@ -1237,6 +1363,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...gateProgressLedgerFields(result.progress),
     ...(result.gateMode === "light" ? { gate_mode: "light", light_skipped_jobs: [...LIGHT_GATE_SKIPPED_JOBS] } : {}),
     ...hostedGateLedgerFields(result.hosted),
+    ...(result.typecheckRecovered ? { typecheck_recovered: true } : {}),
     ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
       push_gate: push.outcome,
@@ -1255,6 +1382,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
  * An older test the build broke ({@link BROKEN_SUITE_STEP}) is listed by itself, with the choice between the change and the test.
+ * W1-T19382: a failed count names the command that also counts files the worker has not committed.
  * W1-T19217: `mayAskForTests` says the harness will ask for such a test when the task does not declare it (build-test-scope.ts).
  */
 export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = [], mayAskForTests = false): string {
@@ -1296,6 +1424,7 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
     "Fix each one in your own change (never by lowering a baseline your change did not move). Then run",
     "`rmd preflight --fast --light` until it passes: it is the check the harness runs again after you. Do not run it",
     "without `--light`: the rule suites it would add run on the pull request.",
+    ...(steps.includes("census-precheck") ? [`It does not count a file you add now, so run \`${SAVED_EDITS_COUNTS_COMMAND}\` as well.`] : []),
     ...(notInLight.length === 0 ? [] : [
       `\`--light\` leaves out ${notInLight.join(" and ")}, which failed above: re-run what its output names as well, by itself.`,
     ]),

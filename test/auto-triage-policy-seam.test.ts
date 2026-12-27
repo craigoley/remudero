@@ -76,6 +76,7 @@ test("an injected disabled policy governs, whatever the checked-in policy says",
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       policy: policyFixture({ enabled: false, minIntervalMinutes: 60, maxPerDay: 4 }),
     });
 
@@ -158,6 +159,7 @@ test("an injected enabled policy is not refused for being disabled", async () =>
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       policy: policyFixture({ enabled: true, minIntervalMinutes: 60, maxPerDay: 4 }),
     });
 
@@ -189,6 +191,7 @@ test("the injected maxPerDay bound is the one enforced", async () => {
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       now,
       policy: policyFixture({ enabled: true, minIntervalMinutes: 1, maxPerDay: 2 }),
     });
@@ -200,6 +203,7 @@ test("the injected maxPerDay bound is the one enforced", async () => {
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       now,
       policy: policyFixture({ enabled: true, minIntervalMinutes: 1, maxPerDay: 9 }),
     });
@@ -221,6 +225,7 @@ test("the injected minIntervalMinutes bound is the one enforced", async () => {
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       now,
       policy: policyFixture({ enabled: true, minIntervalMinutes: 60, maxPerDay: 9 }),
     });
@@ -232,6 +237,7 @@ test("the injected minIntervalMinutes bound is the one enforced", async () => {
     dispatchCount: 1,
     laneBudget: 1,
       config,
+      feedbackRoot: config.root,
       now,
       policy: policyFixture({ enabled: true, minIntervalMinutes: 5, maxPerDay: 9 }),
     });
@@ -266,7 +272,7 @@ test("production passes no policy, so the checked-in file still governs", async 
   // than with a number, so this test cannot itself become the coupling it was written to remove.
   const { config, cleanup } = tmpConfig();
   try {
-    const decision = await autoTriageCheck({ config });
+    const decision = await autoTriageCheck({ config, feedbackRoot: config.root });
     const shipped = loadPolicy(policyPath(REPO_ROOT)).values.autoTriage;
 
     if (!shipped.enabled) {

@@ -20,9 +20,11 @@ export interface RunUntilPush {
   claudeBin: string;
   /** Stands in for the pre-push checks; absent, the run asks its own. */
   runPushGate?: PreopenGateOptions["runPushGate"];
+  /** Stands in for the light gate over the build's worktree; absent, it passes. */
+  runGate?: PreopenGateOptions["runGate"];
 }
 
-export function runUntilPush(taskId: string, options: Record<string, unknown>, { root, installRoot, claudeBin, runPushGate }: RunUntilPush): Promise<RunResult> {
+export function runUntilPush(taskId: string, options: Record<string, unknown>, { root, installRoot, claudeBin, runPushGate, runGate = async () => ({ exitCode: 0 }) }: RunUntilPush): Promise<RunResult> {
   return runTask(taskId, {
     ...options,
     owner: "acme",
@@ -37,7 +39,7 @@ export function runUntilPush(taskId: string, options: Record<string, unknown>, {
     implementPush: async () => { throw new Error(STOP_AT_PUSH); },
     preopenGateRunner: (path, deps) => {
       writeFileSync(join(root, "gated-head"), execFileSync("git", ["-C", path, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
-      return runPreopenGate(path, { ...deps, runGate: async () => ({ exitCode: 0 }), ...(runPushGate ? { runPushGate } : {}) });
+      return runPreopenGate(path, { ...deps, runGate, ...(runPushGate ? { runPushGate } : {}) });
     },
   });
 }

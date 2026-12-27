@@ -18,6 +18,9 @@
 # R145: W1-T16637's fix rounds (twice) and W1-T19111's say they could run none of `rmd census-membership`,
 # `comment-load-signal`, `source-size-ratchet` or the census prechecks the prompt names; W1-T15885 asks that
 # `renderFixPrompt` (src/lib/prompt-render.ts:691) stop telling shell-less rounds to run `rmd census-membership`.
+# R152: W1-T17396 (#24765) asks for criteria 1 and 4 on a runner that permits local test servers, because the sandbox
+# blocked their consumer runs; W1-T16441 (#24745) and W1-T19378 (#24742) fix rounds say the targeted tests,
+# `comment-load-signal`, `source-size-ratchet` and `rmd census-membership` did not run that round.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

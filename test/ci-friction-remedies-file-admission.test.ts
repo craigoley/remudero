@@ -136,7 +136,7 @@ test("every drafted remedy claims a mechanism a review can judge from the diff, 
     rung: 1, owner: { files: [owner, "src/cli/commands/fix.ts"], why: ["names body-coverage"] }, rounds }, "W1-T99987");
   const task = loadPlanFromYaml(yaml, "mechanism claim").tasks[0]!;
   const claim = task.acceptance![0]!.claim;
-  assert.equal(claim, `a recorded ${key} round, replayed through the real code path in ${owner}, is prevented or self-healed without dispatching a fix round`);
+  assert.equal(claim, `the ${key} round of pull request #13946, as recorded in the rationale, replayed through the real code path in ${owner}, is prevented or self-healed without dispatching a fix round`);
   assert.doesNotMatch(claim, /no longer/, "the outcome over future windows is the gardener's measurement, not the build's claim");
   assert.equal(task.acceptance![0]!.proof, `unit test: ${ciFrictionRemedyTestTitle("W1-T99987", key)}`, "the proof title is unchanged");
   assert.match(task.note!, /replay one recorded round of this cause through the real owner path/);

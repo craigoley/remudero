@@ -14,7 +14,7 @@ import fs from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
-import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
+import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, loadPlan, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
 import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
@@ -38,7 +38,7 @@ import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
-import { placeTest } from "./test-placement.js";
+import { placeTest, type PlacementConfidence } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
@@ -2695,25 +2695,26 @@ function draftCreatedPaths(task: import("./plan.js").Task): Set<string> {
 }
 
 /** W1-T9875: the path a draft's slug-named new test belongs at, computed by placeTest from the src modules it declares. */
-function draftExpectedTestPath(files: readonly string[], slug: string): string {
+function draftExpectedTestPath(files: readonly string[], slug: string): { path: string; confidence: PlacementConfidence } {
   const placed = placeTest({ imports: placementImports(files), name: slug, kind: "unit" }, placementSubsystemMap());
-  return `test/${placed.folder}/${slug}.test.ts`;
+  return { path: `test/${placed.folder}/${slug}.test.ts`, confidence: placed.confidence };
 }
 
 function draftMissingPathViolations(task: import("./plan.js").Task, facts: DraftRepoFacts): DraftLintViolation[] {
   const slug = draftShardSlug(task.title);
   const creates = draftCreatedPaths(task);
-  const expected = draftExpectedTestPath(task.files ?? [], slug);
+  const { path: expected, confidence } = draftExpectedTestPath(task.files ?? [], slug);
   const missing = missingDeclaredPaths(task, { pathExists: facts.moduleExists, pathExistsAtBase: facts.pathExistsAtBase },
     (path) => path === expected || creates.has(path));
   const out: DraftLintViolation[] = missing.map((path) => ({ check: "draft-path-missing", severity: "block",
     message: `${task.id}: files path ${JSON.stringify(path)} exists in neither the checkout nor origin/main; use an existing path, the slug-named test at ${JSON.stringify(expected)}, or a CREATES: declaration` }));
   // A NEW test lands in its computed folder, whether the slug names it or a CREATES: line does; an existing one keeps its path.
   for (const path of task.files ?? []) {
-    if (!/^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(path) || isPlacedTestPath(path)) continue;
+    if (!/^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(path)) continue;
+    if (isPlacedTestPath(path) && (confidence === "none" || path === expected)) continue;
     if (facts.moduleExists(path) || facts.pathExistsAtBase?.(path) === true) continue;
     out.push({ check: "draft-test-unplaced", severity: "block",
-      message: `${task.id}: new test ${JSON.stringify(path)} sits directly under test/ or in a folder scripts/test-placement/subsystem-map.json does not name; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
+      message: `${task.id}: new test ${JSON.stringify(path)} does not match its computed placement; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
   }
   return out;
 }
@@ -2894,7 +2895,7 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
     pathExists: (path) => moduleExists(path) || atBase(path),
     pathIsDirectory: isDirectory,
     grepProofTargetKind: draftGrepTargetReader(moduleExists, isDirectory),
-    expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)),
+    expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)).path,
   });
   const approved = repairRatificationFragment(fixed.fragmentYaml, proposalId);
   const repairedYaml = approved.ok ? approved.fragmentYaml : fixed.fragmentYaml;
@@ -4935,20 +4936,25 @@ export function writeRatificationShards(
 
 /** W1-T4700: `rmd approve` refused a materialized fragment that fails the draft linter WITH its stamp. */
 export class RatificationDraftRefusedError extends RmdError {
-  constructor(proposalId: string, violations: readonly string[]) {
-    super("plan", 1, `rmd approve: refusing to file ${proposalId} — ${violations.join("; ")}`, { proposalId, violations });
+  /** Every draft this run refused, with the words a run over that draft alone would use. */
+  readonly refusals: ReadonlyMap<string, string>;
+  constructor(proposalId: string, violations: readonly string[], others: ReadonlyMap<string, readonly string[]> = new Map()) {
+    const refusals = new Map([[proposalId, violations] as const, ...others].map(([id, why]) =>
+      [id, `rmd approve: refusing to file ${id} — ${why.join("; ")}`]));
+    super("plan", 1, [...refusals.values()].join("\n"), { proposalId, violations });
     this.name = "RatificationDraftRefusedError";
+    this.refusals = refusals;
   }
 }
 
-/** Throws {@link RatificationDraftRefusedError} unless the repaired fragment lints clean WITH its stamp (#7608). */
-export function assertRatificationDraftFileable(
+/** Why the repaired fragment does not lint clean WITH its stamp (#7608); empty when it does. */
+function ratificationDraftViolations(
   fragmentYaml: string,
   proposalId: string,
   stampLine: string,
   knownRepos: ReadonlySet<string> | undefined,
-  worktreePath = process.cwd(),
-): void {
+  worktreePath: string,
+): string[] {
   const facts = checkoutRepoFacts(worktreePath);
   const relinted = relintRatificationFragment(fragmentYaml, proposalId, facts);
   const linted = lintDraftedFragment(relinted.ok ? relinted.fragmentYaml : fragmentYaml, proposalId, stampLine, knownRepos,
@@ -4957,6 +4963,18 @@ export function assertRatificationDraftFileable(
     facts.pathExistsAtBase, facts.baseTestTitles);
   const violations = linted.map((v) => `[${v.check}] ${v.message}`);
   if (!relinted.ok && violations.length === 0) violations.push(relinted.reason);
+  return violations;
+}
+
+/** Throws {@link RatificationDraftRefusedError} unless the draft can be filed as it stands. */
+export function assertRatificationDraftFileable(
+  fragmentYaml: string,
+  proposalId: string,
+  stampLine: string,
+  knownRepos: ReadonlySet<string> | undefined,
+  worktreePath = process.cwd(),
+): void {
+  const violations = ratificationDraftViolations(fragmentYaml, proposalId, stampLine, knownRepos, worktreePath);
   if (violations.length > 0) throw new RatificationDraftRefusedError(proposalId, violations);
 }
 
@@ -4970,7 +4988,28 @@ export function fileRatificationDraft(
   factsRoot = worktreePath,
 ): string[] {
   assertRatificationDraftFileable(payload.fragmentYaml, payload.proposalId, payload.stampLine, knownRepos, factsRoot);
-  const written = writeRatificationShards(worktreePath, payload.fragmentYaml, payload.proposalId, fs, joinPath, payload.proposal, payload.stampLine);
+  let fragmentYaml = payload.fragmentYaml;
+  if (factsRoot !== worktreePath) {
+    const localIds = new Set(loadPlan(joinPath(worktreePath, "plan", "tasks.yaml")).byId.keys());
+    const doc = parseDocument(fragmentYaml);
+    if (isSeq(doc.contents)) {
+      for (const record of doc.contents.items) {
+        if (isMap(record)) localIds.add(String(record.get("id")));
+      }
+      for (const record of doc.contents.items) {
+        if (!isMap(record)) continue;
+        const deps = record.get("depends_on");
+        if (!isSeq(deps)) continue;
+        const external = deps.items.map(dep => String(dep)).filter(id => !localIds.has(id));
+        if (external.length === 0) continue;
+        const refs = record.get("plan_refs");
+        record.setIn(["plan_refs"], [...new Set([...(isSeq(refs) ? refs.items.map(ref => String(ref)) : []), ...external])]);
+        record.setIn(["depends_on"], deps.items.filter(dep => localIds.has(String(dep))));
+      }
+    }
+    fragmentYaml = doc.toString({ lineWidth: 0 });
+  }
+  const written = writeRatificationShards(worktreePath, fragmentYaml, payload.proposalId, fs, joinPath, payload.proposal, payload.stampLine);
   const masterPlanPath = joinPath(worktreePath, "MASTER-PLAN.md");
   const before = fs.readFileSync(masterPlanPath, "utf8");
   const after = applyStampToMasterPlan(before, payload.proposalId, payload.stampLine);
@@ -4996,7 +5035,7 @@ export function ratificationPrBody(
 }
 
 /** W1-T4706: every batch member is checked before any mint or write, then filed by {@link fileRatificationDraft}.
- *  Returns all paths written. */
+ *  Returns all paths written. One refusal names every member that can't be filed, not only the first. */
 export function fileRatificationBatch(
   worktreePath: string,
   payloads: readonly RatificationPayload[],
@@ -5006,7 +5045,10 @@ export function fileRatificationBatch(
   knownRepos: ReadonlySet<string> | undefined = knownPlanRepos(worktreePath),
   factsRoot = worktreePath,
 ): { writtenPaths: string[]; filedIds: string[] } {
-  for (const p of payloads) assertRatificationDraftFileable(p.fragmentYaml, p.proposalId, p.stampLine, knownRepos, factsRoot);
+  const [firstRefused, ...othersRefused] = payloads
+    .map((p) => [p.proposalId, ratificationDraftViolations(p.fragmentYaml, p.proposalId, p.stampLine, knownRepos, factsRoot)] as const)
+    .filter(([, violations]) => violations.length > 0);
+  if (firstRefused) throw new RatificationDraftRefusedError(...firstRefused, new Map(othersRefused));
   const written = new Set<string>();
   const filedIds: string[] = [];
   for (const payload of payloads) {

@@ -1,5 +1,13 @@
 # Model routing and cost evidence
 
+The daily model watch also reads each managed repository's committed `.remudero/mounts.yaml` on its default
+branch. It names differing Claude alias leads and Codex leads for each capability and effort, showing the
+repository's model beside core's. A delivered alert repeats only when the repository's table blob or core's
+leads change; delivery history lives in `state/routing-table-copies.json`. Only HTTP 404 means no table.
+Other read failures are recorded as unread and retried on the next daily pass. A table rejected by core's
+validator raises no difference because workers fall back to core. These are reports: a repository may pin
+models on purpose, and the watch edits neither table and opens no repository pull request.
+
 ## Decision
 
 **2026-10-27 Terra 6.1 cash switch (W1-T10839).** `gpt-6.1-terra` uses the East US deployment

@@ -574,89 +574,6 @@ export interface components {
       required_scope?: "write";
       required_tier?: "high";
     };
-    ProductRunnerConfigProposal: {
-      path: ".remudero/mounts.yaml";
-      bytes: string;
-      digest: string;
-      targetHead: string;
-      source: {
-        kind: "serving_instance_mounts";
-        commit: string;
-      };
-      validation: {
-        valid: true;
-        g17: true;
-      };
-      changes: ({
-        operation: "add";
-        path: ".remudero/mounts.yaml";
-      })[];
-    };
-    /** Only confirmed absence carries a proposal. The preview grants no mutation authority. */
-    ProductRunnerConfigPreview: ({
-      version: "product-runner-config-preview-v1";
-      productId: ProductId;
-      revision: ProductRevision;
-      objectiveRevision: ProductRevision;
-      path: ".remudero/mounts.yaml";
-      state: "absent";
-      head: string;
-      proposal: ProductRunnerConfigProposal;
-    }) | ({
-      version: "product-runner-config-preview-v1";
-      productId: ProductId;
-      revision: ProductRevision;
-      objectiveRevision: ProductRevision;
-      path: ".remudero/mounts.yaml";
-      state: "present";
-      head: string;
-      digest: string;
-    }) | ({
-      version: "product-runner-config-preview-v1";
-      productId: ProductId;
-      revision: ProductRevision;
-      objectiveRevision: ProductRevision;
-      path: ".remudero/mounts.yaml";
-      state: "invalid" | "unreadable" | "source_unavailable" | "stale_target" | "repository_missing" | "repository_conflict";
-      head?: string;
-      reason?: string;
-    });
-    ProductRunnerConfigPreviewError: {
-      version: "product-runner-config-preview-v1";
-      error: "invalid_identity" | "invalid_input" | "not_found" | "stale_revision" | "idempotency_conflict" | "capacity" | "busy" | "corrupt" | "unavailable" | "outcome_unknown" | "recovery_required";
-    };
-    /** Binds the exact head and digest an operator accepted from the preview; carries no bytes or paths. */
-    ProductRunnerConfigProposalCommand: {
-      version: "product-runner-config-proposal-v1";
-      requestId: string;
-      productId: ProductId;
-      expectedRevision: ProductRevision;
-      expectedObjectiveRevision: ProductRevision;
-      targetHead: string;
-      configDigest: string;
-    };
-    /** One add-only pull request for the runner configuration. merged counts only after an approving review and identical bytes at the merge commit. */
-    ProductRunnerConfigProposalReceipt: {
-      version: "product-runner-config-proposal-v1";
-      productId: ProductId;
-      state: "open" | "merged" | "merged_unreviewed" | "merged_drifted" | "closed_unmerged" | "unknown";
-      replayed: boolean;
-      proposal: {
-        path: ".remudero/mounts.yaml";
-        branch: string;
-        targetHead: string;
-        configDigest: string;
-        sourceCommit: string;
-        pullRequest: {
-          number: number;
-          url: string;
-        };
-      };
-    };
-    ProductRunnerConfigProposalError: {
-      version: "product-runner-config-proposal-v1";
-      error: "invalid_identity" | "invalid_input" | "request_too_large" | "not_found" | "stale_revision" | "idempotency_conflict" | "capacity" | "busy" | "corrupt" | "unavailable" | "outcome_unknown" | "recovery_required" | "repository_missing" | "repository_conflict" | "provider_unreadable" | "stale_preview" | "runner_config_present" | "runner_config_invalid" | "source_unavailable" | "branch_conflict";
-    };
     /** A server observation of the exact repository a create or adopt would act on, taken at observedAt. It is informational: it writes nothing and authorizes nothing, and the mutation rechecks every prerequisite itself. state ready means the exact adoption target exists, or the creation target is absent and the owner namespace allows creation. absent, conflict, stale, denied and unavailable are never ready; reasons name why. creation reports the provider's answer for the owner namespace and is not_checked when the repository read did not succeed or a product-level state decided first. */
     ProductRepositoryPreview: {
       version: "product-repository-preview-v1";
@@ -4292,6 +4209,64 @@ export interface components {
       repairedPrs: number | null;
       repairRounds: number | null;
     };
+    /** PRs created within the window, including open PRs. Counts require publication-head evidence. */
+    RepositoryFlowFirstPass: {
+      reason: "missing_initial_head_evidence";
+      cohort: number;
+      open: number;
+      coverage: "complete" | "observed" | "unknown";
+      eligible: number;
+      passing: number;
+      unknown: number;
+    };
+    /** Milliseconds from an observed required failure to verified green. Unresolved observations are censored. */
+    RepositoryFlowRepairLatency: {
+      reason: "missing_source" | "invalid_source" | "over_budget" | "write_failed" | null | null;
+      observedAt: string | null;
+      samples: number;
+      censored: number;
+      openCensored: number;
+      p50Ms: number | null;
+      p90Ms: number | null;
+      withExactRound: number;
+    };
+    /** One complete observed open inventory. Reasons can overlap. A null reason count means coverage was unavailable. */
+    RepositoryFlowBacklogSample: {
+      observedAt: string;
+      coveredFrom: string;
+      open: number;
+      oldestMs: number | null;
+      missingCreatedAt: number;
+      awaitingReview: number | null;
+      requiredRed: number | null;
+      conflict: number | null;
+      blocked: number | null;
+    };
+    /** Retained daily open inventories. A null sample is a gap. */
+    RepositoryFlowBacklog: {
+      reason: "missing_source" | "invalid_source" | "over_budget" | "write_failed" | null | null;
+      days: ({
+        date: string;
+        sample: (RepositoryFlowBacklogSample) | (null);
+      })[];
+    };
+    /** Observed build-producer coverage by delivered PR merge window. Money figures are separate known-priced subtotals. */
+    RepositoryFlowEfficiency: {
+      reason: "missing_source" | "partial_source" | "over_budget" | null | null;
+      receiptsFrom: string;
+      deliveredPrs: number | null;
+      linkedPrs: number | null;
+      unlinkedPrs: number | null;
+      linkedReceipts: number | null;
+      unlinkedReceipts: number | null;
+      pricedReceipts: number | null;
+      unpricedReceipts: number | null;
+      providerCashUsd: number | null;
+      modeledUsd: number | null;
+      inputTokens: number | null;
+      outputTokens: number | null;
+      tokenReceipts: number | null;
+    };
     /** Optional cached repository-flow-v1. PR events use GitHub clocks and native structured delivery credit, never worker verdicts. Repair counts are observed retained receipts, not verified historical absence or proof of recovery. Null is unknown, not zero. Source observation clocks are independent of materialization; absent on older producers. */
     RepositoryFlow: {
       version: "repository-flow-v1";
@@ -4335,6 +4310,10 @@ export interface components {
           repairs: "observed" | "unknown";
           partialCounts: "observed lower bounds; not complete historical totals";
         };
+        firstPass?: RepositoryFlowFirstPass;
+        repairLatency?: RepositoryFlowRepairLatency;
+        backlog?: RepositoryFlowBacklog;
+        efficiency?: RepositoryFlowEfficiency;
         buckets: (RepositoryFlowBucket)[];
         summary: {
           opened: number | null;
@@ -7630,33 +7609,6 @@ export interface paths {
           "409": ProductRepositoryError;
           "413": ProductRepositoryError;
           "503": ProductRepositoryError;
-        };
-    };
-  };
-  "/v1/products/runner-config-proposal": {
-    post: {
-      responses: {
-          "200": ProductRunnerConfigProposalReceipt;
-          "400": ProductRunnerConfigProposalError;
-          "401": ProductRepositoryAccessError;
-          "403": (ProductRunnerConfigProposalError) | (ProductRepositoryAccessError);
-          "404": ProductRunnerConfigProposalError;
-          "409": ProductRunnerConfigProposalError;
-          "413": ProductRunnerConfigProposalError;
-          "503": ProductRunnerConfigProposalError;
-        };
-    };
-  };
-  "/v1/products/runner-config-preview": {
-    get: {
-      responses: {
-          "200": ProductRunnerConfigPreview;
-          "400": ProductRunnerConfigPreviewError;
-          "401": ProductAccessError;
-          "403": (ProductRunnerConfigPreviewError) | (ProductAccessError);
-          "404": ProductRunnerConfigPreviewError;
-          "409": ProductRunnerConfigPreviewError;
-          "503": ProductRunnerConfigPreviewError;
         };
     };
   };

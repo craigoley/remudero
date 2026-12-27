@@ -3,8 +3,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { WORKER_PROVIDER_IDS, isWorkerProviderId, type WorkerProviderId } from "./config.js";
+import { WORKER_PROVIDER_IDS, isWorkerProviderId, type Config, type WorkerProviderId } from "./config.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
+import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
 import { mcnemarExact } from "./paired-trial.js";
 import { DEFAULT_RISK, type TaskRisk } from "./plan.js";
 import { renderFixPrompt, type FixReviewFinding } from "./prompt-render.js";
@@ -14,10 +15,10 @@ import { evaluatorModel } from "./reviewer-calibration.js";
 import { shadowProviderOf, shadowReviewArgs } from "./review-shadow-pairs.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { withTempDir } from "./tmp.js";
-import { cacheTokenLedgerFields, linkWorktreeNodeModules, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
-import { systemClock, type Clock } from "./clock.js";
+import { cacheTokenLedgerFields, linkWorktreeNodeModules, type spawnWorker, type SpawnWorkerArgs, type TokenUsage, type WorkerResult } from "./worker.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
-import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { comparisonEligibility, type ProviderCapacity } from "./worker-provider.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 type Row = Record<string, unknown>;
@@ -28,10 +29,17 @@ const armStep = "fix.lineage_replay";
 const caseStep = "fix.lineage_replay.case";
 /** A case still short of provider headroom: not its case row, so a later run finishes it. */
 const heldStep = "fix.lineage_replay.held";
+const notClaudeBuilt = "builder-provider-is-not-claude";
+const buildNotRead = "build-row-not-read";
 export const FIX_LINEAGE_INPUT_STEPS = ["fix.done", "review.posted", "implement.done", "review.finding"];
 export const FIX_LINEAGE_RESULT_STEPS = [armStep];
 /** The inputs plus what was already replayed. */
 export const FIX_LINEAGE_REPLAY_STEPS = [...FIX_LINEAGE_INPUT_STEPS, armStep, caseStep];
+/** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
+export const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
+/** The rows the replay writes itself, and the day its first code landed (W1-T16367): none can be older. */
+const FIX_LINEAGE_OWN_STEPS = [armStep, caseStep, FIX_LINEAGE_PROPOSAL_STEP];
+const FIX_LINEAGE_FIRST_DAY = "2026-12-12T00:00:00.000Z";
 const shaPattern = /^[0-9a-f]{40,64}$/;
 const prPattern = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/;
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -49,6 +57,8 @@ export interface FixLineageCase {
   fixer?: ModelPin;
   reviewer?: ModelPin;
   builderSession?: string;
+  /** False when the read held no build of this task: it bounds how old one may be ({@link fixLineageInputsSince}). */
+  buildRead: boolean;
 }
 
 function workerModelOf(row: Row | undefined): ModelPin | undefined {
@@ -93,7 +103,8 @@ export function fixLineageCases(rows: readonly Row[], since: number, tasks: read
     const reviewer = evaluatorModel(review);
     cases.set(key, { key, owner: pr[1]!, repo: pr[2]!, prNumber: Number(pr[3]), prUrl, taskId, failedHead,
       review, fixer, reviewer: reviewer && isWorkerProviderId(reviewer.provider) ?
-        { provider: reviewer.provider, model: reviewer.model } : undefined, builderSession: textOf(builder?.session_id) });
+        { provider: reviewer.provider, model: reviewer.model } : undefined, builderSession: textOf(builder?.session_id),
+      buildRead: builder !== undefined });
   }
   return [...cases.values()];
 }
@@ -103,6 +114,72 @@ export function pendingFixLineageCases(rows: readonly Row[], since: number, task
   const replayed = new Set(rows.flatMap(row => row.step === caseStep ? [row.case_key] : []));
   return fixLineageCases(rows, since, tasks).filter(trial => !replayed.has(trial.key))
     .sort((a, b) => Date.parse(String(a.review.ts)) - Date.parse(String(b.review.ts)));
+}
+
+/** W1-T19364: the size of the measurement run's replay. The operator chose a paired replay of 60 to 120 cases on 2026-12-08;
+ *  the ledger held 388 older cases when the replay first ran, on 2026-12-27. The window is also how long the host keeps the
+ *  builder transcript that arm C needs (W1-T16297). */
+export const FIX_LINEAGE_SAMPLE = Object.freeze({ windowMs: 7 * 86_400_000, casesPerRun: 3, fullSets: 120, startedCases: 180 });
+
+/** How far back the sample reads the input rows: its window, and as long again for the build before the failed review. */
+export const fixLineageInputsSince = (nowMs: number): number => nowMs - 2 * FIX_LINEAGE_SAMPLE.windowMs;
+
+/** W1-T19396: `steps` from the ledger, the replay's own rows from their first day and its inputs from `inputsSinceMs`, else
+ *  whole. OBSERVED 2026-12-27: each run read every archive three times, about 20 minutes a time; compaction merged eight
+ *  archives away under the second read, which refused the replay, and a restart began at the oldest archive again. So the
+ *  bounded reads keep each archive's lines, and an archive merged away is found again. One still listed but unread throws. */
+export async function readFixLineageLedger(stateDir: string, steps: readonly string[], inputsSinceMs?: number): Promise<Row[]> {
+  const unread: string[] = [];
+  const onUnread = (path: string) => unread.push(path);
+  const read = async (kept: readonly string[], holder: string, since?: string): Promise<Row[]> => {
+    const step = steps.filter(name => kept.includes(name));
+    return step.length === 0 ? [] : await readLedgerUnionRecords(stateDir, { step, since,
+      ...(since === undefined ? {} : { rotationLines: ledgerLineDigests(stateDir, { holder, version: "1", steps: kept }) }),
+      onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread });
+  };
+  const rows = [
+    ...await read(FIX_LINEAGE_INPUT_STEPS, "fix-lineage-inputs", inputsSinceMs === undefined ? undefined : fixedClock(inputsSinceMs).iso()),
+    ...await read(FIX_LINEAGE_OWN_STEPS, "fix-lineage-rows", FIX_LINEAGE_FIRST_DAY),
+  ];
+  if (unread.length > 0) throw new Error(`unread ledger source(s): ${unread.join(", ")}`);
+  return rows;
+}
+
+export interface FixLineageSample {
+  /** The cases a run may take, in order: those partly paid for first, then the newest failed review. */
+  cases: FixLineageCase[];
+  /** Pending cases inside the window, also once a total is reached and `cases` takes no new one. */
+  recent: number;
+  /** Pending cases left out because their failed review is older than the window, as far back as the read goes. */
+  tooOld: number;
+  /** Cases with a verdict from every arm they can have. */
+  fullSets: number;
+  /** Cases in which at least one arm's worker ran. */
+  startedCases: number;
+  /** Cases skipped because the read held no build of their task. */
+  buildNotRead: number;
+}
+
+/** Arm C forks a Claude session, so a build by another provider has a full set without it. */
+function isFullSet(caseArms: readonly Row[]): boolean {
+  return arms.every(arm => caseArms.some(row => row.arm === arm && (row.shadow_verdict === "pass" || row.shadow_verdict === "fail" ||
+    (arm === "C" && row.skipped_reason === notClaudeBuilt))));
+}
+
+/** W1-T19364: what the measurement run may replay now. The comparison is made within a case, so the order favours no arm. A
+ *  partly run case goes first: newer ones would otherwise pass it until it left the window, and its paid arms would be lost. */
+export function fixLineageSample(rows: readonly Row[], nowMs: number): FixLineageSample {
+  const completed = new Map<unknown, Row[]>();
+  for (const row of completedFixLineageRows(rows)) completed.set(row.case_key, [...completed.get(row.case_key) ?? [], row]);
+  const fullSets = [...completed.values()].filter(isFullSet).length;
+  const started = new Set(rows.flatMap(row => row.step === armStep && row.arm_attempted === true ? [row.case_key] : []));
+  const pending = pendingFixLineageCases(rows, 0, []).reverse();
+  const recent = pending.filter(trial => Date.parse(String(trial.review.ts)) >= nowMs - FIX_LINEAGE_SAMPLE.windowMs);
+  const partlyRun = recent.filter(trial => started.has(trial.key));
+  const fresh = started.size < FIX_LINEAGE_SAMPLE.startedCases ? recent.filter(trial => !started.has(trial.key)) : [];
+  return { cases: fullSets < FIX_LINEAGE_SAMPLE.fullSets ? [...partlyRun, ...fresh] : [],
+    recent: recent.length, tooOld: pending.length - recent.length, fullSets, startedCases: started.size,
+    buildNotRead: new Set(rows.flatMap(row => row.step === armStep && row.skipped_reason === buildNotRead ? [row.case_key] : [])).size };
 }
 
 function reviewCriteria(review: Row): CriterionVerdict[] | undefined {
@@ -178,11 +255,11 @@ type FixReceipt = Pick<WorkerResult, "provider" | "sessionId" | "servedModel" | 
 type ShadowGrade = { verdict: "pass" | "fail"; criteria: readonly Pick<CriterionVerdict, "claim" | "proof" | "met">[] };
 
 export interface FixLineagePorts {
-  readRows: (steps: readonly string[]) => Promise<readonly Row[]>;
+  /** {@link readFixLineageLedger} over the ledger the replay belongs to. */
+  readRows: (steps: readonly string[], inputsSinceMs?: number) => Promise<readonly Row[]>;
   writeRow: (row: Row & { step: string; task_id: string; run_id: string }) => void;
   findings: (rows: readonly Row[], trial: FixLineageCase) => FixReviewFinding[];
   reservePercent: () => number;
-  timing?: () => ProviderHeadroomTiming;
   capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
   otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => string | undefined;
   transcript: (sessionId: string) => string | undefined;
@@ -251,11 +328,28 @@ Pick<SpawnWorkerArgs, "cwd" | "prompt" | "model" | "mountProvider" | "tools" | "
   };
 }
 
+/** Every worker a replay starts, an arm's fixer and its shadow reviewer alike: no GitHub credential, the pinned model, and
+ *  (W1-T19364) a place in the memory queue behind live work. It is still measured and charged as its own class. */
+export function lineageSpawn(spawn: typeof spawnWorker, config: () => Config): typeof spawnWorker {
+  return (args) => {
+    const activeConfig = args.config ?? config();
+    return spawn({
+      ...args, workerClass: args.workerClass ?? "fix", memoryRankAs: "garden",
+      env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
+      config: args.mountProvider === "codex"
+        ? { ...activeConfig, workerProviders: { ...activeConfig.workerProviders, codexModel: args.model } }
+        : activeConfig,
+    });
+  };
+}
+
 async function headroomReason(pin: ModelPin, ports: FixLineagePorts): Promise<string | undefined> {
   const short = await ports.capacity(pin.provider).then(capacity => {
     if (!capacity || capacity.provider !== pin.provider) return "capacity-unread";
-    const eligibility = providerEligibility(capacity, ports.reservePercent(), ports.timing?.());
-    return eligibility.eligible ? undefined : eligibility.reason;
+    // W1-T19364: a replay is a comparison, so it stops before live work does and never spends a credits lane.
+    const eligibility = comparisonEligibility(capacity, ports.reservePercent());
+    if (!eligibility.eligible) return eligibility.reason;
+    return eligibility.lane === undefined ? undefined : "below-reserve";
   }, () => "capacity-unread");
   return short === undefined ? undefined : `${pin.provider}:${short}`;
 }
@@ -280,13 +374,14 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
   return { shadow_verdict: after.verdict, unmet_after: unmet.map(c => c.id), regressed_criteria: regressions };
 }
 
-/** An arm an earlier run settled is kept, under that run's id so its pairs still join. Returns false when headroom still
- * holds an arm back. */
-async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<boolean> {
+/** An arm an earlier run settled is kept, under that run's id so its pairs still join. `held`: headroom still holds an arm
+ * back. `ran`: a worker was started for an arm now. */
+async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<{ held: boolean; ran: boolean }> {
   const earlier = rows.filter(row => row.step === armStep && row.case_key === trial.key);
   const caseRun = textOf(earlier.at(-1)?.run_id) ?? runId;
   const settled = new Map(earlier.filter(row => row.run_id === caseRun && row.headroom_short !== true).map(row => [row.arm, row]));
   let held = false;
+  let ran = false;
   const common = { run_id: caseRun, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
     reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
   const clock = ports.clock ?? systemClock;
@@ -300,7 +395,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
     ? await ports.prepare(trial).then(value => ({ value, reason: undefined }), error => ({
         value: undefined, reason: `case-setup: ${errorMessage(error)}`,
       }))
-    : { value: undefined, reason: !trial.fixer ? "builder-model-unavailable" :
+    : { value: undefined, reason: !trial.buildRead ? buildNotRead : !trial.fixer ? "builder-model-unavailable" :
       !trial.reviewer ? "reviewer-model-unavailable" : "failed-review-criteria-unavailable" };
   const data = prepared.value;
   const prompt = data && indexed && unmet && renderFixPrompt({
@@ -331,7 +426,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       }
       let fork: LineageArmRequest["fork"];
       if (!reason && arm === "C") {
-        if (pin?.provider !== "claude") reason = "builder-provider-is-not-claude";
+        if (pin?.provider !== "claude") reason = notClaudeBuilt;
         else {
           const transcript = trial.builderSession && ports.transcript(trial.builderSession);
           if (!transcript) reason = "builder-transcript-absent";
@@ -348,6 +443,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
             fork ? { provider: pin.provider, contextPrompt: "Continue from the sealed copy of the builder session." } : undefined;
           const request = { arm, pin, prompt, continuation, fork };
           attempted.push(arm);
+          ran = true;
           await ports.attempt(trial, request, data, async (head, result) => {
             receipt = result;
             lineageHead = head?.sha;
@@ -384,7 +480,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       wall_ms: clock.now() - started });
   }
   ports.writeRow({ ...common, step: held ? heldStep : caseStep, arms_run: attempted, skipped_arms: skipped });
-  return !held;
+  return { held, ran };
 }
 
 function median(values: number[]): number | string {
@@ -455,10 +551,10 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
   try {
     const { values } = parseArgs({ args: [...argv], options: {
       "confirm-spend": { type: "boolean" }, since: { type: "string" },
-      task: { type: "string", multiple: true }, readout: { type: "boolean" },
+      task: { type: "string", multiple: true }, readout: { type: "boolean" }, sample: { type: "boolean" },
     } });
     if (values.readout) {
-      if (values.since || values.task) throw new Error("--readout takes no case filters");
+      if (values.since || values.task || values.sample) throw new Error("--readout takes no case filters");
       for (const line of renderFixLineageReadout(await ports.readRows(FIX_LINEAGE_RESULT_STEPS))) log(line);
       return 0;
     }
@@ -466,16 +562,38 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
     if (!optIn.enabled) throw new Error(optIn.reason);
     const date = values.since ?? "";
     const since = Date.parse(date);
-    if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(date) || !Number.isFinite(since)) {
+    if (values.sample) {
+      if (values.since || values.task) throw new Error("--sample takes no other case filters");
+    } else if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(date) || !Number.isFinite(since)) {
       throw new Error("--since requires an ISO date or timestamp with timezone");
     }
-    const rows = await ports.readRows(FIX_LINEAGE_REPLAY_STEPS);
-    const cases = pendingFixLineageCases(rows, since, values.task ?? []);
     const runId = (ports.runId ?? randomUUID)();
-    let recorded = 0;
-    for (const trial of cases) if (await replayCase(trial, rows, runId, ports)) recorded++;
-    log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` +
-      (recorded < cases.length ? `; ${cases.length - recorded} held for headroom` : ""));
+    const read = await ports.readRows(FIX_LINEAGE_REPLAY_STEPS,
+      values.sample ? fixLineageInputsSince((ports.clock ?? systemClock).now()) : undefined);
+    let recorded = 0, held = 0, ran = 0;
+    if (values.sample) {
+      // A case that needs no worker (its evidence is missing) is recorded at no cost and takes no place. A held one takes a
+      // place: the provider that is short for it is short for the next case too. This run's own rows count at once, so the
+      // totals over all runs bound it as well.
+      const rows = [...read];
+      const own: FixLineagePorts = { ...ports, writeRow: row => { ports.writeRow(row); rows.push(row); } };
+      const seen = new Set<string>();
+      while (ran < FIX_LINEAGE_SAMPLE.casesPerRun) {
+        const trial = fixLineageSample(rows, (ports.clock ?? systemClock).now()).cases.find(({ key }) => !seen.has(key));
+        if (!trial) break;
+        seen.add(trial.key);
+        const outcome = await replayCase(trial, rows, runId, own);
+        if (outcome.held) held++;
+        else recorded++;
+        if (outcome.held || outcome.ran) ran++;
+      }
+    } else {
+      for (const trial of pendingFixLineageCases(read, since, values.task ?? [])) {
+        if ((await replayCase(trial, read, runId, ports)).held) held++;
+        else recorded++;
+      }
+    }
+    log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` + (held > 0 ? `; ${held} held for headroom` : ""));
     return 0;
   } catch (error) {
     // stderr by default: a detached cadence child keeps only that stream.

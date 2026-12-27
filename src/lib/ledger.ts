@@ -178,7 +178,7 @@ export function deriveLedgerActor(
 export type LedgerRowActor = LedgerActor;
 
 /** Missing/malformed actor is unknown, never inferred from other fields.
- * Falsifier: test/hand-run-census.test.ts. */
+ * Falsifier: test/the-operator-is-a-positive-signal.test.ts. */
 export function ledgerRowActor(line: { actor?: unknown }): LedgerRowActor {
   switch (line.actor) {
     case "daemon": case "worker": case "service": case "host_automation": case "test":
@@ -422,7 +422,7 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
   if (behind.length > 0) reappendBehindSeal(path, behind);
   // W1-T209: check growth here via stat/sidecar; read and rewrite only above the effective ceiling.
   // W1-T13236: a backstop-only process (serve) rotates only past the backstop; below it the daemon rotates.
-  const due = rotationRole === "backstop-only"
+  const due = ledgerRotationRole() === "backstop-only"
     ? ledgerExceedsRotationBackstop(path, opts.ceilingBytes)
     : ledgerExceedsRotationCeiling(path, opts.ceilingBytes);
   if (due) {
@@ -446,18 +446,25 @@ function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
  * because rotation blocks the caller's thread, which there is the request loop.
  */
 export type LedgerRotationRole = "rotator" | "backstop-only";
-let rotationRole: LedgerRotationRole = "rotator";
+/** Everything in this process that has asked for "backstop-only" and not let go of it. */
+const rotationBackstopHolders = new Set<symbol>();
 
-/** W1-T13236: sets this process's {@link LedgerRotationRole} and returns the one it replaces. */
-export function setLedgerRotationRole(role: LedgerRotationRole): LedgerRotationRole {
-  const prior = rotationRole;
-  rotationRole = role;
-  return prior;
+/** W1-T13236: makes this process {@link LedgerRotationRole} "backstop-only" until the returned release is called. The
+ *  role lasts while anyone holds it. A release that comes late or twice ends only its own hold. */
+export function holdLedgerRotationBackstop(): () => void {
+  const holder = Symbol("backstop-only");
+  rotationBackstopHolders.add(holder);
+  return () => { rotationBackstopHolders.delete(holder); };
 }
 
 /** W1-T13236: this process's {@link LedgerRotationRole}. */
 export function ledgerRotationRole(): LedgerRotationRole {
-  return rotationRole;
+  return rotationBackstopHolders.size > 0 ? "backstop-only" : "rotator";
+}
+
+/** Forgets every hold, as a fresh process has none. For tests: a closed server lets go only once its connections end. */
+export function resetLedgerRotationRole(): void {
+  rotationBackstopHolders.clear();
 }
 
 /** W1-T13236: true iff `path` is past the backstop, ceiling x {@link LEDGER_ROTATION_BACKSTOP_MULTIPLIER}. */
@@ -658,7 +665,7 @@ export function isDispatchPickWait(value: unknown): value is number {
 /** W1-T15362: the once-per-dispatch row saying no task record path resolved; it names the task and the resolver, never a path. */
 export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
 
-export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed"]);
+export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed"]);
 
 /** Deciding readers' steps: retained through rotation, bounded by MAX_RETAINED_LINES_PER_STEP. Losing them resets
  * breakers and dedup. Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* also have
@@ -1068,8 +1075,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "coverage.improvement.filed",
   // W1-T2862: the source-size follow-up consumer dedups filings by this signature.
   "source_size.followup.filed",
-  // W1-T2697: `handRunCensus`'s dedup marker, lest a routine be re-proposed after every rotation.
-  "hand_run.census_proposed",
   // W1-T949: the reservation-refusal record per id-filing lane; a human reads it, so the
   // derived-from-consumers test never sees these.
   "triage.id_reservation_failed",

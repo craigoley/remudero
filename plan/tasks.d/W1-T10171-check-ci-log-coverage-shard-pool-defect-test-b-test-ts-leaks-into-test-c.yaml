@@ -27,6 +27,20 @@
       proof: 'grep: test("W1-T10171: a fast-tier fixture run sends its pool lines to its log sink, never the process stderr" in test/a-hung-leak-locate-probe-ends-inside-the-shard-budget.test.ts'
   note: "Filed by the ci-friction gardener (W1-T4435) at rung 1; REWRITTEN 2026-10-21 by an operator-approved hand investigation to the proven cause. The filed scope (.github/workflows/ci.yml) was never involved. After its build merges, the gardener measures this cause's share of all fix rounds in equal windows before and after; a share that does not fall reopens the cause at rung 2."
   rationale: |
+    Recon verdict (W1-T10249 follow-up): PR #12892's b.test.ts leaks into c.test.ts line is not a separate cause.
+    It is a passing fixture's print already covered by W1-T10171; no new task is needed.
+    test/pure-test-files-share-one-process.test.ts exercises the same b/c fixture in
+    "unit test: a pool failure re-runs the pool isolated and names the file that leaks", capturing its
+    POOL DEFECT output in a log sink. The historical CI-log emitter was instead
+    test/a-hung-leak-locate-probe-ends-inside-the-shard-budget.test.ts's passing
+    "W1-T9426: the fast tier hands every locate probe a SIGKILL deadline".
+    Checked-in evidence below and test/gardeners/a-fixture-pool-defect-line-is-never-a-shards-failure.test.ts
+    identify coverage-shard (8/8), job 117963751028: fixture output at log lines 4767-4794, followed by
+    route-wiring's actual failure, not ok 2631, at log line 22852. Commit 900ef18d11 (#13509) added
+    fixture filtering to both signature readers and a log sink for the deadline fixture. The regression
+    tests retain that log shape and preserve signatures for real runner pool defects.
+    This verdict uses repository evidence; the original hosted job log was not independently retrieved.
+
     PROVEN 2026-10-21, read-only (the ci-friction gardener filed this against ci.yml; the cause is elsewhere).
 
     THE SIGNATURE IS FIXTURE TEXT. Neither test/b.test.ts nor test/c.test.ts exists on main. The line

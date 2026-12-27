@@ -15,7 +15,7 @@ import { ledgerRowsFor } from "./ledger-union.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
 import { loadPlan, type AcceptanceCriterion } from "./plan.js";
-import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
 import { FINISHED_BUILD_KEPT_NOTE, STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
@@ -374,17 +374,19 @@ export function recordRefusedPrOpen(
   const proposed = at.proofCorrection?.proposedProof;
   // W1-T17680: a comment-only stale proof whose replacement the opener verified is written by the refusal-amendment pass
   // from this row (commentOnlyStaleProofCandidates), so nobody is paged for an amendment the harness can make itself.
-  // W1-T18389: so is the replacement for a test the branch edited, which is a grep; a proposed title (W1-T10355) still pages.
+  // W1-T18389: so is the replacement for a test the branch edited, which is a grep, and the one for a guard task's new test.
+  // A proposed title (W1-T10355) still pages.
   const editedTest = at.proofCorrection?.editedTest;
   const editedLine = editedTest !== undefined && proposed?.startsWith("grep:") === true;
-  if ((at.proofCorrection?.commentOnly === true || editedLine) && proposed !== undefined && err.refusedProof !== undefined) {
+  const guardLine = at.proofCorrection?.guardTest !== undefined;
+  if ((at.proofCorrection?.commentOnly === true || editedLine || guardLine) && proposed !== undefined && err.refusedProof !== undefined) {
     log(PR_OPEN_STALE_PROOF_AMENDMENT_STEP, {
       task_id: at.taskId,
       branch: at.branch,
       head_sha: at.headSha,
       proof: err.refusedProof.proof,
       proposed_proof: proposed,
-      ...(editedLine ? { edited_test: true } : { comment_only: true }),
+      ...(guardLine ? { guard_test: true } : editedLine ? { edited_test: true } : { comment_only: true }),
     });
     return null;
   }
@@ -507,6 +509,9 @@ export interface StaleProofCorrection {
   /** W1-T18389: the declared test file, edited by the branch, that already held the refused title at the merge base. With
    *  `proposed`, the replacement greps a line the branch added inside that test. */
   editedTest?: string;
+  /** The new test file of a guard task (it declares only tests) that holds the refused title. Its test passes at the merge
+   *  base too, because the base run copies added test files, so the replacement greps the title in that file. */
+  guardTest?: string;
   /** The qualifying titles: literal, unique at head, absent at the merge base. */
   candidates: readonly string[];
 }
@@ -546,8 +551,8 @@ async function titleLinesAt(repoRoot: string, rev: string, title: string): Promi
  * test corpus and on none at the merge base. Exactly one candidate whose `unit test: <title>` passes
  * `rmd check-proof --base <merge-base>` is proposed; zero or several propose nothing. The proposal is returned for the
  * amend-proof escalation only — it never reaches a PR body or the build branch, and no claim is touched.
- * Undefined when the refusal is not one that escalates (another class, a guard task, a test-only build retired as
- * satisfied by main), so no proof is run for it.
+ * Undefined when the refusal is not one that escalates (another class, a test-only build retired as satisfied by main), so
+ * no proof is run for it. A guard task gets {@link proposeGuardTestReplacement}, or undefined where that finds none.
  */
 export async function proposeStaleProofReplacement(
   err: PrOpenRefusedError,
@@ -557,7 +562,9 @@ export async function proposeStaleProofReplacement(
   baseRef = "origin/main",
   target?: SuiteRegistryTarget,
 ): Promise<StaleProofCorrection | undefined> {
-  if (err.refusalClass !== "stale-proof" || isTestOnlyDiff(at.declaredFiles) || isTestOnlyDiff(at.changedFiles)) return undefined;
+  if (err.refusalClass !== "stale-proof") return undefined;
+  if (isTestOnlyDiff(at.declaredFiles)) return proposeGuardTestReplacement(err, at, repoRoot, runProofAsync, baseRef, target);
+  if (isTestOnlyDiff(at.changedFiles)) return undefined;
   const headCommentOnly = commentOnlyStaleGrep(err);
   const base = await gitAt(repoRoot, ["merge-base", baseRef, "HEAD"]);
   const mergeBase = base.status === 0 ? base.stdout.trim() : "";
@@ -650,7 +657,7 @@ async function proposeEditedTestReplacement(
   runProofAsync: AsyncOpenPullRequestProofRunner,
   target?: SuiteRegistryTarget,
 ): Promise<StaleProofCorrection | undefined> {
-  const title = /^unit test:\s*(\S.*)$/i.exec(err.refusedProof?.proof.trim() ?? "")?.[1]?.trim();
+  const title = refusedTestTitle(err);
   if (title === undefined) return undefined;
   const changed = new Set(at.changedFiles ?? []);
   for (const file of at.declaredFiles ?? []) {
@@ -671,6 +678,43 @@ async function proposeEditedTestReplacement(
     return { outcome: "no-candidate", candidates, editedTest: file };
   }
   return undefined;
+}
+
+/**
+ * The replacement for a guard task's stale `unit test:` proof. A new test of behaviour main already has passes at the merge
+ * base, so its title can never tell the build from main; the file that holds it can. The title is grepped in the declared
+ * test file this branch added, and proposed only when `rmd check-proof --base` fails it at the merge base and passes it at
+ * head. The test itself still runs in the repository's required checks. Undefined when no such file holds the title.
+ */
+async function proposeGuardTestReplacement(
+  err: PrOpenRefusedError,
+  at: Pick<RefusedPrOpenBranch, "changedFiles" | "declaredFiles">,
+  repoRoot: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  baseRef: string,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection | undefined> {
+  const title = refusedTestTitle(err);
+  if (title === undefined) return undefined;
+  const base = await gitAt(repoRoot, ["merge-base", baseRef, "HEAD"]);
+  const mergeBase = base.status === 0 ? base.stdout.trim() : "";
+  if (!mergeBase) return undefined;
+  const changed = new Set(at.changedFiles ?? []);
+  for (const file of at.declaredFiles ?? []) {
+    if (!changed.has(file) || !ANY_TEST_FILE.test(file)) continue;
+    const head = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
+    if (head.status !== 0 || !head.stdout.includes(title)) continue;
+    const proof = scopedGrepProof(escapeGrepLiteral(title), file);
+    if (proof !== undefined && !proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
+      return { outcome: "proposed", proposedProof: proof, candidates: [proof], guardTest: file };
+    }
+  }
+  return undefined;
+}
+
+/** The title a refused `unit test:` proof names, or undefined for every other proof. PURE. */
+function refusedTestTitle(err: PrOpenRefusedError): string | undefined {
+  return /^unit test:\s*(\S.*)$/i.exec(err.refusedProof?.proof.trim() ?? "")?.[1]?.trim();
 }
 
 /**
@@ -893,6 +937,49 @@ export function failingWithoutLeftOutFiles(
     const asked = parsed?.kind === "grep" ? parsed.args.at(-1) : undefined;
     if (asked === undefined || !leftOutPaths().includes(normalize(asked)) || existsSync(join(repoRoot, asked))) return run;
     return { ...run, status: EXECUTED_PROOF_FAILURE, stdout: `${run.stdout ?? ""}\ncause:      left-out - the commit does not hold ${asked}` };
+  };
+}
+
+/** A build's own passing suite proofs, kept from its self-check for the open that follows (see {@link keepSuiteProofPasses}). */
+export interface SuiteProofPasses {
+  /** Runs `proof` through `run`, and keeps the result when the open could use it. The caller always gets a fresh run. */
+  keeping: (proof: string, mergeBase: string | undefined, repoRoot: string, run: () => Promise<OpenPullRequestProofResult>) => Promise<OpenPullRequestProofResult>;
+  /** `runProof`, answered from a kept pass when the committed files, the proof and its merge base are all unchanged. */
+  reusing: (runProof: AsyncOpenPullRequestProofRunner) => AsyncOpenPullRequestProofRunner;
+}
+
+/** The files a proof reads here, as git's tree id, or undefined when an uncommitted change means no commit names them. */
+async function committedTree(repoRoot: string): Promise<string | undefined> {
+  try {
+    if ((await hostWorktreeGitAsync(repoRoot, ["status", "--porcelain", "--untracked-files=all"])).trim() !== "") return undefined;
+    return (await hostWorktreeGitAsync(repoRoot, ["rev-parse", "HEAD^{tree}"])).trim();
+  } catch (error) { /* git cannot name the files, so nothing is kept or reused and the proof runs as it always did */ return undefined; }
+}
+
+/**
+ * The self-check runs every filed proof minutes before the open runs them again, usually on the same files. A suite proof that
+ * passed there is not run a second time. Only a pass is kept: a failure is always run again, so a refusal carries its own
+ * evidence. The tree id, not the commit id, names the files, because adding the task trailer rewrites only the message.
+ */
+export function keepSuiteProofPasses(log: (step: string, extra: Record<string, unknown>) => void): SuiteProofPasses {
+  const passes = new Map<string, OpenPullRequestProofResult>();
+  const passKey = (tree: string, mergeBase: string | undefined, proof: string): string => JSON.stringify([tree, mergeBase ?? null, proof]);
+  return {
+    keeping: async (proof, mergeBase, repoRoot, run) => {
+      const before = await committedTree(repoRoot);
+      const result = await run();
+      const passed = !proofFailed(result) && !result.signal && /^verdict:\s+pass$/m.test(result.stdout ?? "");
+      // Read again: a file changed while the suite ran leaves nobody able to say which files passed.
+      if (passed && before !== undefined && await committedTree(repoRoot) === before) passes.set(passKey(before, mergeBase, proof), result);
+      return result;
+    },
+    reusing: (runProof) => async (proof, mergeBase, repoRoot, target) => {
+      const tree = passes.size === 0 || parseWhitelistedProof(proof, target)?.kind === "grep" ? undefined : await committedTree(repoRoot);
+      const kept = tree === undefined ? undefined : passes.get(passKey(tree, mergeBase, proof));
+      if (kept === undefined) return runProof(proof, mergeBase, repoRoot, target);
+      log("pr_open.check_proof_child", { kind: "reused", reason: "self-check-pass" });
+      return kept;
+    },
   };
 }
 
@@ -1151,4 +1238,18 @@ export async function readOtherOpenPrForTask(
     else if (changed.paths.some((path) => !path.startsWith("plan/"))) return { state: "found", ...candidate };
   }
   return filesError === undefined ? { state: "none" } : { state: "unreadable", error: filesError };
+}
+
+/** The owned run-task publication row binds delivery spend to a PR. The same producer can adopt a
+ * PR and reads the local head after publication, so this receipt cannot attest the initial head. */
+export function repositoryFlowPublication(row: Record<string, unknown>) {
+  if (row.step !== "pr.opened" || row.lane !== "run-task" || row.plan_only === true) return undefined;
+  const { pr_url: url, task_id: task, run_id: run } = row;
+  if (typeof url !== "string" || typeof task !== "string" || typeof run !== "string" ||
+      task.length > 160 || !TASK_ID_SHAPE.test(task) || run.length === 0 || run.length > 160) return undefined;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  if (!match || match[1]!.length > 240) return undefined;
+  const prNumber = Number(match[2]);
+  if (!Number.isSafeInteger(prNumber)) return undefined;
+  return { repository: match[1]!, prNumber, task, run };
 }
