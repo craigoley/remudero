@@ -39,7 +39,7 @@ export function writeTierSatisfies(granted: WriteTier | undefined, required: Wri
 
 /** Every write-scoped route in `routes` with no declared {@link Route.tier} (design iii) — the
  *  completeness check against the REAL assembled table. Empty ⇒ every write route is classified. */
-export function writeRoutesMissingTier(routes: readonly Route[]): string[] {
+function writeRoutesMissingTier(routes: readonly Route[]): string[] {
   return routes.filter((r) => r.scope === "write" && !r.tier).map((r) => `${r.method} ${r.path}`);
 }
 
