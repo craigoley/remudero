@@ -18,8 +18,7 @@ import { defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, flowWo
 import { enterKeptRead } from "./kept-reads.js";
 import type { LedgerRecord } from "./retro.js";
 import type { ReleaseEvidence } from "./operator-release.js";
-/** Scheduler core (W1-T12a): headless loop; launchd lives in lib/launchd.ts (W1-T12b). Crash recovery's `reconstructOrphan` is W1-T12c; runRecoverability in
- * src/run-task.ts superseded reconstructState (W1-T361). Live commissioning is W1-T12d. Forensics: docs/forensics/daemon.md. */
+/** Headless scheduler (W1-T12a); launchd: lib/launchd.ts (W1-T12b). Recovery: src/run-task.ts runRecoverability (W1-T361, superseding W1-T12c). Commissioning: W1-T12d. Forensics: docs/forensics/daemon.md. */
 
 import type { AutoTriageDecision } from "./auto-triage.js";
 import { startPlainBackfill, type PlainBackfillDeps } from "./inbox-plain.js";
@@ -382,8 +381,7 @@ export type SignalDrain = (signal: NodeJS.Signals) => Promise<void>;
 
 export type DaemonStopReason = "stopped" | "blocked" | "max_reached" | "error" | "stale" | "heap_pressure" | "idle_starved";
 
-/** Filesystem-free idle fallback; daemonCommand supplies the live value (W1-T253). daemon-health.ts uses the leaf poll-interval.ts: dependency-cruiser
- * counts even the type-only return edge as a cycle. Keep this export canonical rather than re-exporting it (W1-T2895). */
+/** Filesystem-free fallback; daemonCommand supplies the live value (W1-T253). Keep this export canonical: daemon-health.ts uses poll-interval.ts to avoid even a type-only cycle (W1-T2895). */
 export const DEFAULT_POLL_INTERVAL_MS = 60_000;
 /** W1-T14532: the row a cycle writes when it skips the move tick because an earlier one has not settled. */
 export const PLAN_TASK_MOVE_IN_FLIGHT_STEP = "plan.move.tick_in_flight";
@@ -400,8 +398,7 @@ export interface IntakeRungRunResult {
   [key: string]: unknown;
 }
 
-/** Default cold-start bound on the full reconciliation pass and the review-drain bound, mirroring `plan/policy.yaml`'s `sweepWallClockBoundMs` row, which
- * carries the derivation. Same fs-free fallback reasoning as {@link DEFAULT_POLL_INTERVAL_MS} above (W1-T1044, W1-T9563). */
+/** Filesystem-free cold-start full-pass and review-drain bound; derivation: plan/policy.yaml `sweepWallClockBoundMs` (W1-T1044, W1-T9563). */
 export const DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS = 559_000;
 
 /** PRIMARY CONTROL (W1-T9563): the full pass's bound is learned from SETTLED passes, abandoned-then-settled included: the healthy-slow population a fixed
@@ -417,8 +414,7 @@ export const SWEEP_BOUND_WINDOW = 40;
 /** BACKSTOP: fewest settled passes the quantile is read from; below it nearest-rank p90 is only the newest few maxima. */
 export const SWEEP_BOUND_MIN_SAMPLES = 5;
 
-/** The learner's state: the policy cold-start value and the most recent settled full-pass durations, oldest first;
- *  `seededFrom` is the boot seed's source, logged once with the first pass (W1-T9632). */
+/** Policy cold-start bound and recent settled durations, oldest first. `seededFrom` is logged with the first pass (W1-T9632). */
 export interface SweepBoundLearner { fallbackMs: number; settledMs: number[]; seededFrom?: "ledger_union" | "live_ledger" }
 
 export interface LearnedSweepBound { boundMs: number; basis: "observed_passes" | "settled_max_fallback" | "no_history_fallback"; samples: number }
@@ -426,8 +422,7 @@ export interface LearnedSweepBound { boundMs: number; basis: "observed_passes" |
 /** The step every settled full pass writes, and the restart-history union read carries for the boot seed (W1-T9632). */
 export const SWEEP_SETTLED_STEP = "daemon.sweep.settled";
 
-/** W1-T9632: below {@link SWEEP_BOUND_MIN_SAMPLES} the bound never falls under the longest held pass x the headroom (`settled_max_fallback`), else the
- * policy value (`no_history_fallback`). On 10-15 the learner had 0-2 samples per boot and every 1,384-4,995 s pass was abandoned at 559 s. */
+/** W1-T9632: below {@link SWEEP_BOUND_MIN_SAMPLES}, use max(policy, longest settled pass x headroom). On 10-15, 0-2 samples left 1,384-4,995 s passes abandoned at 559 s. */
 export function learnedSweepBound(learner: SweepBoundLearner): LearnedSweepBound {
   const samples = learner.settledMs.length;
   if (samples < SWEEP_BOUND_MIN_SAMPLES) {
@@ -502,8 +497,7 @@ export const DISPATCH_PHASE_REFILL_BOUND_MS = 20 * 60_000;
 /** One measured run: its task (when the start row names one) and its length. */
 export interface MeasuredRun { taskId?: string; ms: number }
 
-/** Pair starts and verdicts by run id; missing, torn or non-positive measurements contribute nothing. Each
- *  measured run is also appended to `runs` when given, so a caller can read per-task lengths (W1-T8514). */
+/** Pair starts/verdicts by run id; ignore missing, torn or non-positive measurements. Optionally append per-task lengths to `runs` (W1-T8514). */
 export function dispatchRunHistory(rawLines: readonly string[], runs?: MeasuredRun[]): { totalMs: number; samples: number } {
   const starts = new Map<string, { at: number; taskId?: string }>();
   let totalMs = 0;
@@ -526,8 +520,7 @@ export function dispatchRunHistory(rawLines: readonly string[], runs?: MeasuredR
   return { totalMs, samples };
 }
 
-/** W1-T8172: the median review run length (W1-T11148: of the reviews whose `plan_only` matches `planOnly` when given), or
- *  undefined with none measured. Torn rows and unpaired or reversed ends contribute nothing. */
+/** Median review length, optionally filtered by `planOnly`; undefined without measurements. Ignore torn rows and unpaired/reversed ends (W1-T8172, W1-T11148). */
 export function medianReviewRunMs(rawLines: readonly string[], planOnly?: boolean): number | undefined {
   return medianOf(reviewRunLengthsMs(rawLines, planOnly));
 }
@@ -846,8 +839,7 @@ const BOOT_GATED_CADENCES = [
   "checkRetroTrigger", "checkWipeTestCadence", "checkAutoTriage",
 ] as const satisfies ReadonlyArray<keyof DaemonDeps>;
 
-/** Freshness restart uses EX_TEMPFAIL (75), distinct from crash 1 (W1-T490). Keep deploy/entrypoint.sh's duplicate in sync: test/entrypoint-boot.test.ts is
- * the falsifier. Forensics: docs/forensics/daemon.md. */
+/** Freshness uses EX_TEMPFAIL (75), crashes 1 (W1-T490). Sync deploy/entrypoint.sh; proof: test/entrypoint-boot.test.ts. Forensics: docs/forensics/daemon.md. */
 export const DAEMON_EXIT_STALE = 75;
 
 /** Blocked passes preserve docker's crash budget; genuine errors keep 1 (W1-T2537). A red board once exhausted it: docs/forensics/daemon.md. */
@@ -859,12 +851,10 @@ export const DAEMON_EXIT_ENVIRONMENTAL = 77;
 /** A positively empty dedicated queue hands control to the zero-token shell supervisor. */
 export const DAEMON_EXIT_IDLE_STARVED = DAEMON_PARK_EXIT_CODE;
 
-/** W1-T14546: the daemon handed its run to a standby it started; the entrypoint watches that successor by pid.
- * Keep deploy/entrypoint-supervise.sh's duplicate in sync: test/entrypoint-boot.test.ts is the falsifier. */
+/** Standby handoff: entrypoint watches the successor pid (W1-T14546). Sync deploy/entrypoint-supervise.sh; proof: test/entrypoint-boot.test.ts. */
 export const DAEMON_EXIT_HANDED_OFF = 79;
 
-/** Restart at a fraction of V8's reported limit so NODE_OPTIONS changes cannot stale a byte bound. The remaining quarter lets the detecting tick allocate to
- * log and return (W1-T3335). Forensics: docs/forensics/daemon.md. */
+/** Restart at a fraction of V8's limit, following NODE_OPTIONS; leave a quarter to log and return (W1-T3335). Forensics: docs/forensics/daemon.md. */
 export const HEAP_PRESSURE_RESTART_FRACTION = 0.75;
 
 /** W1-T3335: pure pressure decision, no test heap allocated. Unreadable/non-positive limits are not pressure, else it would restart forever. */
@@ -888,8 +878,7 @@ export function v8HeapStatistics(): { used_heap_size: number; heap_size_limit: n
   return { used_heap_size: s.used_heap_size, heap_size_limit: s.heap_size_limit };
 }
 
-/** Pure exit mapping, testable without spawning (operator 2026-07-21; Rule 18). Deliberate stops use 0; other reasons restart. Pause/headroom must idle
- * instead (DaemonStopReason). Routine restarts once spent docker's crash budget (W1-T490): docs/forensics/daemon.md. */
+/** Pure exit mapping (operator 2026-07-21; Rule 18): deliberate stops use 0, others restart; pause/headroom idle (DaemonStopReason). Preserve docker's crash budget (W1-T490): docs/forensics/daemon.md. */
 export function daemonExitCode(stopReason: DaemonStopReason): number {
   if (stopReason === "stopped" || stopReason === "max_reached") return 0;
   if (stopReason === "stale") return DAEMON_EXIT_STALE;
@@ -901,13 +890,10 @@ export function daemonExitCode(stopReason: DaemonStopReason): number {
   return 1;
 }
 
-/** Match task prefix AND `Command failed: `; a prefix alone includes daemon defects (W1-T2546). Both drain.ts worker-failure sites emit `${taskId}:
- * ${message}`; phase-bearing admission/reporting faults and unprefixed errors keep exit 1. W1-T3319 replaces an anchored banner match that missed GitHub
- * read failures. */
+/** Match task prefix AND `Command failed: ` in drain.ts's `${taskId}: ${message}` failures. Admission/reporting faults and unprefixed errors keep exit 1 (W1-T2546). Unanchored to catch GitHub read failures (W1-T3319). */
 export const PER_TASK_FAILURE_RE = /^W\d+-T[0-9A-Za-z]+: Command failed: /;
 
-/** Kept apart from daemonExitCode's point-free callers, where a second parameter would receive an array index (W1-T2546). Transients take 77 before task
- * failures take 76; daemon defects and unknown errors keep 1. 75/76/77 still reach docker after 100 retries: docs/forensics/daemon.md. */
+/** Separate from daemonExitCode's point-free callers to avoid an array-index argument (W1-T2546). Transients take 77 before task failures' 76; defects/unknowns keep 1. Docker receives 75/76/77 after 100 retries: docs/forensics/daemon.md. */
 export function daemonExitCodeForSummary(summary: Pick<DaemonSummary, "stopReason" | "stopDetail" | "handedOff">): number {
   if (summary.handedOff) return DAEMON_EXIT_HANDED_OFF;
   if (summary.stopReason !== "error") return daemonExitCode(summary.stopReason);
@@ -929,12 +915,10 @@ function to24Hour(h: number, ampm: string): number {
   return /pm/i.test(ampm) ? hour + 12 : hour;
 }
 
-/** Parse reset text to the nearest instant at/after now; unknown shapes return null without throwing (numeric percent stays the safety gate). Takes
- * month/day clocks, bare clocks/weekdays, and ISO-8601 offsets; human forms reject ISO's T/offset (W1-T482). */
+/** Nearest reset at/after now; unknown shapes return null, leaving numeric percent as safety gate. Accept month/day clocks, clocks/weekdays and ISO offsets; human forms reject ISO's T/offset (W1-T482). */
 const UNRECOGNISED_RESET_MAX_LEN = 200;
 
-/** Windows a previous process already announced an unrecognised reset for, from the ledger (no new state file). Keyed on `window`, not `raw`: a
- * microsecond-precision reset defeats a raw key, so nothing was ever suppressed (W1-T482). Forensics: docs/forensics/daemon.md. */
+/** Ledgered unrecognised resets, keyed by `window`: microsecond-varying `raw` defeated dedup (W1-T482). Forensics: docs/forensics/daemon.md. */
 export function priorUnrecognisedResetStrings(lines: ReadonlyArray<Record<string, unknown>>): ReadonlySet<string> {
   const out = new Set<string>();
   for (const l of lines) {
@@ -943,8 +927,7 @@ export function priorUnrecognisedResetStrings(lines: ReadonlyArray<Record<string
   return out;
 }
 
-/** W1-T3691: rebuild stale-reviewer recurrence after restart from readLedgerLines (W1-T3216). A restart on unchanged code must retain its streak (design v's
- * fourth-test falsifier). Scan the whole ledger like priorUnrecognisedResetStrings; skip torn rows without failing. */
+/** Rebuild stale-reviewer streaks across unchanged-code restarts from all readLedgerLines rows; skip torn rows (W1-T3691, W1-T3216). */
 export function priorStaleReviewerRecurrenceState(rawLedgerLines: readonly string[]): StaleReviewerRecurrenceState | undefined {
   let requestedForSha: string | undefined;
   for (const raw of rawLedgerLines) {
@@ -962,8 +945,7 @@ export function priorStaleReviewerRecurrenceState(rawLedgerLines: readonly strin
   return requestedForSha === undefined ? undefined : { codeSha: requestedForSha, streak: 1, restartRequested: true };
 }
 
-/** W1-T9124: a completed pass's open PRs whose body was edited with no new head since their last delivered verdict, read via `DaemonDeps.readLedgerLines`;
- * torn lines are skipped. Empty when the pass reported no PR views. */
+/** Open PR bodies edited since their last delivered verdict without a new head, via `DaemonDeps.readLedgerLines`; skip torn rows. Empty without pass PR views (W1-T9124). */
 export function staleBodyFindingsForTick(
   views: readonly StaleBodyPrView[] | undefined,
   readLedgerLines: (() => readonly string[]) | undefined,
@@ -981,12 +963,10 @@ export function staleBodyFindingsForTick(
   return detectStaleBody(views, rows);
 }
 
-/** The ledger lines a restart score reads: refused review posts, and the incidents a waiting fix may end. The score is
- *  taken on every refill decision while main is ahead, up to 775 times an hour on 2026-12-26. */
+/** Restart-score rows: refused reviews and incidents a waiting fix may end. Read per refill while behind main: up to 775/hour on 2026-12-26. */
 export const RESTART_SCORE_LINE = /"review\.post_refused"|"incident\./;
 
-/** W1-T5476: count postReviewStatusGuarded's terminal stale-code refusals since sinceMs via DaemonDeps.readLedgerLines, the only record of them. Count torn
- * lines; distinguish failed reads. W1-T5530: unreadable freshness adds no restart pressure, since a restart cannot fix fetch races. */
+/** Count postReviewStatusGuarded stale-code refusals since sinceMs via DaemonDeps.readLedgerLines, including torn rows; distinguish failed reads (W1-T5476). Unreadable freshness adds no restart pressure: fetch races survive restarts (W1-T5530). */
 export function withheldReviewsSince(
   readLedgerLines: () => readonly string[],
   sinceMs: number,
@@ -1020,12 +1000,10 @@ export function withheldReviewsSince(
   return { kind: "counted", withheld, unreadable, unparseable };
 }
 
-/** W1-T5344 — the first park after one task's delivery failure. Policy (design): long enough that the next tick does not re-pick a task whose push a gate
- * just refused, short enough that a fix merged meanwhile is picked up within the hour. Forensics: docs/forensics/daemon.md. */
+/** First delivery-failure park: avoid next-tick retries of refused pushes, but retry within an hour for merged fixes (W1-T5344). Forensics: docs/forensics/daemon.md. */
 export const LANE_DELIVERY_BACKOFF_FLOOR_MS = 30 * 60_000;
 
-/** W1-T5344 — BACKSTOP: the ceiling the doubling park stops at. It binds only once a task has already failed delivery five times running, so a task that
- * fails every attempt is still re-offered a few times a day rather than never. */
+/** BACKSTOP (W1-T5344): cap doubling after five consecutive delivery failures, still retrying a few times daily. */
 export const LANE_DELIVERY_BACKOFF_CEILING_MS = 6 * 60 * 60_000;
 
 /** W1-T5344: the park for the Nth consecutive delivery failure: the floor, doubled per repeat, capped. A non-positive streak takes the first rung. */
@@ -1041,8 +1019,7 @@ export interface LaneDeliveryPark {
   revision: string | undefined;
 }
 
-/** Rebuild delivery parks/streaks from daemon.lane_failed across restarts, avoiding the four-boot W1-T3116 retry loop (W1-T5344). A FULFILLED
- * dispatch.settled_set ends the streak. Skip torn or nonnumeric streak/instant rows; use priorStaleReviewerRecurrenceState's raw-line contract. */
+/** Restore parks/streaks from daemon.lane_failed across restarts (W1-T5344, W1-T3116). FULFILLED dispatch.settled_set clears them. Skip torn/nonnumeric streaks or instants; same raw-line contract as priorStaleReviewerRecurrenceState. */
 export function priorLaneDeliveryParks(rawLedgerLines: readonly string[]): Map<string, LaneDeliveryPark> {
   const parks = new Map<string, LaneDeliveryPark>();
   for (const raw of rawLedgerLines) {
@@ -1091,8 +1068,7 @@ export function parseResetInstant(raw: string, now: Date): Date | null {
     const hour = to24Hour(Number(timeOnly[1]), timeOnly[3]);
     const minute = timeOnly[2] ? Number(timeOnly[2]) : 0;
     let candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
-    // Roll to tomorrow at the same LOCAL CALENDAR time using Date's day + 1 normalization. Adding 24h crosses DST an hour off (spring-forward makes 3pm become
-    // 4pm); the calendar constructor resolves the target date's UTC offset.
+    // Advance the local calendar day: adding 24h shifts the clock time across DST.
     if (candidate.getTime() < now.getTime()) {
       candidate = new Date(candidate.getFullYear(), candidate.getMonth(), candidate.getDate() + 1, hour, minute, 0, 0);
     }
@@ -1105,14 +1081,12 @@ export function parseResetInstant(raw: string, now: Date): Date | null {
     if (target === -1) return null;
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     let deltaDays = (target - startOfToday.getDay() + 7) % 7;
-    // A bare weekday matching TODAY, with no time of day given, is read as NEXT week's occurrence, not "already
-    // underway" — the conservative (larger hours-to-reset, never-relax-on-ambiguity) reading.
+    // A bare weekday matching today means next week: conservatively keep the larger hours-to-reset.
     if (deltaDays === 0) deltaDays = 7;
     return new Date(startOfToday.getTime() + deltaDays * 24 * 3_600_000);
   }
 
-  // A strict shape check first, never handing the text straight to `Date.parse`: that accepts a wide, engine-dependent grab-bag of non-ISO strings, and this
-  // function's `null` contract is load-bearing for the conservative fallback in `resolveHeadroomLimitPct`.
+  // Validate shape before Date.parse's engine-dependent non-ISO parsing; null preserves resolveHeadroomLimitPct's conservative fallback.
   const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.exec(text);
   if (iso) {
     const parsed = new Date(text);
@@ -1122,15 +1096,13 @@ export function parseResetInstant(raw: string, now: Date): Date | null {
   return null;
 }
 
-/** Round an instant to the nearest hour. The upstream has phrased the same intended reset two ways a minute apart across consecutive boots ("Jul 21 at 12am"
- * versus "Jul 20 at 11:59pm"), and sub-hour jitter is meaningless for these windows, so rounding it away is what makes the two render alike. */
+/** Round resets to the nearest hour: upstream's "Jul 21 at 12am" and "Jul 20 at 11:59pm" describe the same window across boots. */
 export function canonicalizeResetInstant(d: Date): Date {
   const hourMs = 3_600_000;
   return new Date(Math.round(d.getTime() / hourMs) * hourMs);
 }
 
-/** Canonical rendering of a resolved reset instant as a fixed UTC ISO string, so the same instant renders identically on every boot however the upstream
- * phrased it. Used for logging and display; the raw `UsageWindow.resetsAt` is untouched everywhere else. */
+/** Canonical UTC ISO for logs/display across boots, independent of upstream phrasing; preserve raw `UsageWindow.resetsAt`. */
 export function formatResetInstant(d: Date): string {
   return canonicalizeResetInstant(d).toISOString();
 }
@@ -1145,29 +1117,24 @@ interface ResolvedWindow {
   limitPct: number;
 }
 
-/** The daemon's own per-window headroom resolution, applying the time-aware ceiling per window because a session window and a weekly cap reset on different
- * clocks. Returns every window most-burned first, so telemetry and enforcement share one resolution. Not `headroom.ts`'s flat predicate. */
+/** Apply time-aware ceilings per reset window, most-burned first; telemetry and enforcement share this resolution rather than headroom.ts's flat predicate. */
 function resolveHeadroomWindows(
   snap: UsageSnapshot,
   now: Date,
   policy: HeadroomPolicy,
-  /** Called for state (b) only — a reset clause was present and unrecognised. Appended last and optional, so no existing caller shifts. Emission lives at the
-   * call site rather than inside `parseResetInstant`, whose purity is why it is testable and why it must not learn about ledgers. */
+  /** Optional last callback for present-but-unrecognised resets (state b). Emit here to keep parseResetInstant pure and ledger-free. */
   onUnrecognisedReset?: (window: string, raw: string) => void,
 ): ResolvedWindow[] {
-  // `resetsAt` is OPTIONAL on a `UsageWindow` (headroom.ts): the CLI emits weekly lines with no `· resets …` clause at all. Carried through as possibly-absent
-  // rather than coerced here, so the two distinct cases below stay distinguishable.
+  // Preserve absent resetsAt: CLI weekly lines may omit `· resets …`, distinct from an unrecognised clause.
   const windows: Array<{ window: string; percentUsed: number; resetsAt?: string }> = [
     ...(snap.session ? [{ window: "session (5h)", percentUsed: snap.session.percentUsed, resetsAt: snap.session.resetsAt }] : []),
     ...snap.weekly.map((w) => ({ window: `weekly (${w.label})`, percentUsed: w.percentUsed, resetsAt: w.resetsAt })),
   ];
   return windows
     .map((w) => {
-      // Three states, and the ceiling treats the last two identically on purpose: (a) reset present and parseable -> a real hoursToReset; the time-aware curve
-      // applies. (b) reset present but unparseable -> null, per parseResetInstant's own contract.
+      // Present/parseable resets use hoursToReset; unparseable or absent resets share the null ceiling.
       const instant = w.resetsAt !== undefined ? parseResetInstant(w.resetsAt, now) : null;
-        // State (b) only. An absent clause is the normal shape for a weekly line and must never fire this: recon-FH measured 184 legitimate "unknown" sentinels
-        // against 56 raw passthroughs. The two are separable only here — four lines down the distinction collapses into the sentinel.
+        // State (b) only: absent weekly clauses must not fire (recon-FH: 184 legitimate unknowns vs 56 passthroughs). Distinguish before sentinel coercion.
         if (w.resetsAt !== undefined && instant === null) onUnrecognisedReset?.(w.window, w.resetsAt);
       const hoursToReset = instant ? (instant.getTime() - now.getTime()) / 3_600_000 : null;
       return {
@@ -1182,8 +1149,7 @@ function resolveHeadroomWindows(
     .sort((a, b) => b.percentUsed - a.percentUsed); // most-burned first
 }
 
-/** Degrade to the confirmed-breach idle heartbeat after consecutive unreadable usage reads. Immediate closure would halt the ~78% unreadable R-7 population.
- * Share UNREADABLE_DEGRADED_LIMIT with drain (W1-T290). Forensics: docs/forensics/daemon.md. */
+/** Repeated unreadable usage degrades to breach-idle; immediate closure would halt ~78% of R-7 reads. Share drain's UNREADABLE_DEGRADED_LIMIT (W1-T290). Forensics: docs/forensics/daemon.md. */
 export const DEFAULT_UNREADABLE_DEGRADED_LIMIT = UNREADABLE_DEGRADED_LIMIT;
 
 /** The park ceiling is {@link DEPLOY_IDLE_DEFER_CEILING_MS}, as two literals drift: a never-idle fleet gets through after 30 min, ledgered forced. */
@@ -1199,8 +1165,7 @@ export interface HeadroomParkGate {
   waitedMs: number;
 }
 
-/** Bound the degraded park, matching evaluateIdleGate. Previously an unrecoverable probe parked the fleet four minutes after boot despite green liveness.
- * Undefined parkedSinceMs starts a fresh park; callers without a clock retain unbounded parking. Forensics: docs/forensics/daemon.md. */
+/** Bound degraded parking like evaluateIdleGate; undefined parkedSinceMs starts a fresh park, callers without a clock remain unbounded. Forensics: docs/forensics/daemon.md. */
 export function evaluateHeadroomPark(
   consecutiveUnreadable: number,
   degradedLimit: number,
