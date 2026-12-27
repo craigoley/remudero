@@ -786,11 +786,11 @@ export function lightGateLedgerFields(light: LightGateShadow | undefined): Recor
 /** The unmeasured reason of a gate its caller stopped. */
 export const GATE_STOPPED_EARLY = "the fast gate was stopped before it finished";
 
-/** #10645 recorded TS5033 on the gitdir build info. Only compiler output consisting entirely of these write errors qualifies. */
+/** A build-info path can reject writes even when the parent directory passes the write probe. */
 function unwritableTypecheckBuildInfo(detail: string): string[] | undefined {
   const [header, ...diagnostics] = detail.trimEnd().split("\n");
   if (header !== "typecheck: FAIL — tsc -p tsconfig.json --noEmit" || diagnostics.length === 0) return undefined;
-  const paths = diagnostics.map((line) => /^error TS5033: Could not write file '([^']+)': .*\b(?:EACCES|EPERM|EROFS|permission denied|read-only file system)\b/i.exec(line)?.[1]);
+  const paths = diagnostics.map((line) => /^error TS5033: Could not write file '([^']+)': .*\b(?:EACCES|EPERM|EROFS|EISDIR|permission denied|read-only file system|is a directory)\b/i.exec(line)?.[1]);
   return paths.every((path) => path !== undefined) ? paths : undefined;
 }
 
@@ -965,6 +965,7 @@ export function readGateSummary(
   const failed = steps.filter((s) => s && s.ok === false);
   // W1-T10920: the summary sits in the gate's throwaway HOME; its path names nothing the row should keep.
   const home = dirname(summaryFile);
+  const hostHome = homedir();
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
   const offlineSteps: string[] = [];
@@ -981,7 +982,9 @@ export function readGateSummary(
       }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
       else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
-      failedDetail[name] = retainedGateDetail(s.detail, home);
+      let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
+      if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
+      failedDetail[name] = gateDetailTail(detail);
     }
     return name;
   });

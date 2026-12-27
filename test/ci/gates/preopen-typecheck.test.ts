@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
+import { typecheckStep } from "#src/lib/commit-message.js";
 import { preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate } from "#src/lib/preopen-gate.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -12,7 +13,12 @@ const EMITTER_FAILURE = { name: "emitter-checks", ok: false, detail: "emitter-ch
 
 const cacheError = (path: string) => `error TS5033: Could not write file '${path}': open ${path}: permission denied.`;
 
-async function replay(t: TestContext, options: { extraFailure?: boolean; source?: string; originalError?: (buildInfo: string) => string } = {}) {
+async function replay(t: TestContext, options: {
+  extraFailure?: boolean;
+  source?: string;
+  originalError?: (buildInfo: string) => string;
+  cacheIsDirectory?: boolean;
+} = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "rmd-preopen-typecheck-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, ".git"));
@@ -22,8 +28,14 @@ async function replay(t: TestContext, options: { extraFailure?: boolean; source?
   writeFileSync(join(cwd, "source.ts"), options.source ?? "export const value: string = 'ok';\n");
   // #10645 records TS5033 on a linked checkout's gitdir build info. Rebase its path onto the fixture.
   const buildInfo = join(cwd, ".git", "rmd-typecheck.tsbuildinfo");
-  const diagnostic = (options.originalError ?? cacheError)(buildInfo);
-  const steps = [{ name: "typecheck", ok: false, detail: `${TYPECHECK_HEADER}\n${diagnostic}` }, ...(options.extraFailure ? [EMITTER_FAILURE] : [])];
+  let typecheck = { name: "typecheck", ok: false, detail: `${TYPECHECK_HEADER}\n${(options.originalError ?? cacheError)(buildInfo)}` };
+  if (options.cacheIsDirectory) {
+    mkdirSync(buildInfo);
+    typecheck = typecheckStep(cwd);
+    assert.equal(typecheck.ok, false);
+    assert.match(typecheck.detail, /error TS5033: Could not write file .*: (?:EISDIR: |.*: )?is a directory/);
+  }
+  const steps = [typecheck, ...(options.extraFailure ? [EMITTER_FAILURE] : [])];
   const runner = join(cwd, "replay.mjs");
   const calls = join(cwd, "calls.txt");
   writeFileSync(runner, `
@@ -59,7 +71,7 @@ process.exit(1);
     scanProcfsWrites: () => [],
   });
   assert.equal(existsSync(home), false, "the gate removed its private compiler cache");
-  assert.equal(existsSync(buildInfo), false, "the recheck never wrote the original cache");
+  assert.equal(existsSync(buildInfo), options.cacheIsDirectory === true, "the recheck left the original cache path alone");
   return { result, calls: readFileSync(calls, "utf8").trimEnd().split("\n") };
 }
 
@@ -81,14 +93,27 @@ test("W1-T19389: a failure the remedy does not heal still goes back to the worke
   assert.doesNotMatch(prompt, /TS5033/);
 });
 
+test("W1-T19458: preopen:typecheck is prevented, not retried", async (t) => {
+  const { result, calls } = await replay(t, { cacheIsDirectory: true });
+  assert.equal(result.kind, "pass");
+  assert.equal(preopenGateLedgerFields(result).typecheck_recovered, true);
+  assert.equal(preopenGateLedgerFields(result).light_result, "pass");
+  assert.deepEqual(calls, ["preflight", "typecheck"]);
+});
+
 test("W1-T19458: a failure the remedy does not heal still goes back to the worker", async (t) => {
-  const { result, calls } = await replay(t, { source: "export const value: string = 1;\n" });
+  // #24818 passed a callback with a possibly synchronous return to assert.rejects.
+  const { result, calls } = await replay(t, { source: `
+declare function rejects(callback: () => Promise<unknown>): Promise<void>;
+declare function create(): string | Promise<string>;
+void rejects(() => create());
+` });
   assert.equal(result.kind, "fail");
   assert.deepEqual(result.failedSteps, ["typecheck"]);
   assert.equal(result.typecheckRecovered, undefined);
   assert.match(result.failedDetail?.typecheck ?? "", /TS5033/);
   const prompt = renderPreopenGatePrompt(result.failedSteps, true, result.failedDetail);
-  assert.match(prompt, /source\.ts\(1,14\): error TS2322/);
+  assert.match(prompt, /source\.ts\(4,.*\): error TS2322/);
   assert.deepEqual(calls, ["preflight", "typecheck"]);
 });
 
