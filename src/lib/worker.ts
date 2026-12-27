@@ -3985,11 +3985,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
+    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
+      { root: config.root, operatorHome: realHome });
     // W1-T16452: the sandboxed command's TMPDIR is the CLI's claude-<uid> root, not this process's TMPDIR.
-    const workerPolicy = grantWorkerTmpdirUnixSockets(
-      resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
-        { root: config.root, operatorHome: realHome }),
-      claudeScratchRoot({ env: childEnv, platform }) ?? undefined, platform);
+    grantWorkerTmpdirUnixSockets(workerPolicy, claudeScratchRoot({ env: childEnv, platform }) ?? undefined, platform);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -5374,13 +5373,13 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/** W1-T16452: on darwin, grant unix-socket binds under `workerTmpdir` and nowhere else. Every other platform gets the
- * input back: the SDK ignores `allowUnixSockets` on Linux, and `allowAllUnixSockets` would open every socket. */
-function grantWorkerTmpdirUnixSockets(settings: unknown, workerTmpdir: string | undefined, platform: NodeJS.Platform): unknown {
-  const policy = settings as { sandbox?: { network?: Record<string, unknown> } } | null;
-  const sandbox = policy?.sandbox;
-  if (platform !== "darwin" || workerTmpdir === undefined || !sandbox) return settings;
-  return { ...policy, sandbox: { ...sandbox, network: { ...sandbox.network, allowUnixSockets: [workerTmpdir] } } };
+/** W1-T16452: on darwin, grant unix-socket binds under `workerTmpdir` and nowhere else, writing into the caller's own
+ * `settings` and returning whether it wrote. Not elsewhere: the SDK ignores `allowUnixSockets` on Linux. */
+function grantWorkerTmpdirUnixSockets(settings: unknown, workerTmpdir: string | undefined, platform: NodeJS.Platform): boolean {
+  const sandbox = (settings as { sandbox?: { network?: Record<string, unknown> } } | null)?.sandbox;
+  if (platform !== "darwin" || workerTmpdir === undefined || !sandbox) return false;
+  sandbox.network = { ...sandbox.network, allowUnixSockets: [workerTmpdir] };
+  return true;
 }
 
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
@@ -5404,8 +5403,8 @@ export function renderWorkerSettings(opts: {
       throw new WorkerSettingsError("`sandbox.network.allowAllUnixSockets` must not be true, so this settings file is not rendered.");
     }
     const platform = opts.platform ?? process.platform; // the spawn re-grants from the child's own env
-    const granted = grantWorkerTmpdirUnixSockets(parsed, opts.workerTmpdir ?? claudeScratchRoot({ platform }) ?? undefined, platform);
-    if (granted !== parsed) rendered = JSON.stringify(granted, null, 2);
+    const tmpdir = opts.workerTmpdir ?? claudeScratchRoot({ platform }) ?? undefined;
+    if (grantWorkerTmpdirUnixSockets(parsed, tmpdir, platform)) rendered = JSON.stringify(parsed, null, 2);
   } catch (error) {
     if (runtimeInstanceRegistryPrivateFile() !== undefined) throw new InstanceRegistryRuntimeError("worker_policy_unqualified");
     throw error;
