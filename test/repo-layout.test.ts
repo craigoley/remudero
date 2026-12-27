@@ -1,6 +1,6 @@
 // @census-reads: src/
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 import { RepoLayoutError, resolveRepoLayout } from "../src/lib/repo-layout.js";
-import { loadPlanForLayout } from "../src/lib/plan.js";
+import { loadPlanForLayout, readBlobsAtRef } from "../src/lib/plan.js";
 import { loadLearningsCorpus, projectLearningsHome } from "../src/lib/learnings.js";
 import { loadAlertPolicyForRepo } from "../src/lib/alert-lane.js";
 
@@ -225,18 +225,17 @@ function listSrcFilesAtRef(root: string, ref: string): string[] {
     .filter((p) => p.endsWith(".ts"));
 }
 
-/** `path`'s content at `ref`, or `undefined` when it did not exist there — a brand-new file is not
- *  an error, it simply contributes nothing to the base count. `maxBuffer` is raised past node's
- *  1 MiB default (matching scripts/lib/git.mjs's own 64 MiB) — src/run-task.ts alone is over
- *  2 MiB, and a silently truncated `git show` used to read back as ENOBUFS (`status: null`) and
- *  get counted here as "did not exist at the base", manufacturing a phantom new site on every
- *  literal in that one file every single run. */
-function readFileAtRef(root: string, ref: string, relPath: string): string | undefined {
-  const res = spawnSync("git", ["-C", root, "show", `${ref}:${relPath}`], {
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  return res.status === 0 ? res.stdout : undefined;
+/** Every `src/*.ts` text tracked at `ref`, keyed by path, through one `git cat-file --batch`: a `git show` per file
+ *  started git over a thousand times. A listed file git cannot give back throws with its path, so it can never read as
+ *  "did not exist at the base" and manufacture a phantom new site. */
+function readSrcFilesAtRef(root: string, ref: string): Map<string, string> {
+  const paths = listSrcFilesAtRef(root, ref);
+  const texts = readBlobsAtRef(
+    (args, input, opts) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", input, maxBuffer: opts?.maxBuffer ?? 64 * 1024 * 1024 }),
+    ref,
+    paths,
+  );
+  return new Map(paths.map((path, i) => [path, texts[i]!]));
 }
 
 test("W1-T3701 ratchet: non-test src's house-layout literal count is judged against the merge base's own count, never a frozen ceiling", (t) => {
@@ -244,10 +243,8 @@ test("W1-T3701 ratchet: non-test src's house-layout literal count is judged agai
     .map((p): [string, string] => [p, readFileSync(join(REPO_ROOT, p), "utf8")]));
   const currentCounts = houseLiteralCounts(currentByPath.values());
   const base = resolveMergeBase(REPO_ROOT);
-  // Preserve listed-but-unreadable entries so they cannot qualify as an absent moved owner.
-  const baseByPath = new Map(listSrcFilesAtRef(REPO_ROOT, base)
-    .map((p): [string, string | undefined] => [p, readFileAtRef(REPO_ROOT, base, p)]));
-  const baseCounts = houseLiteralCounts([...baseByPath.values()].filter((c): c is string => c !== undefined));
+  const baseByPath = readSrcFilesAtRef(REPO_ROOT, base);
+  const baseCounts = houseLiteralCounts(baseByPath.values());
   const split = qualifiedRunTaskLayoutSplit(baseByPath, currentByPath);
   for (const [literal, count] of Object.entries(split)) {
     t.diagnostic(`W1-T9332 qualified structural split: '${literal}' raw physical files ${currentCounts[literal]}, base ${baseCounts[literal]}; excluding ${count} conserved split duplicate`);
