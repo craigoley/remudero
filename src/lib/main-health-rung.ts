@@ -891,10 +891,9 @@ export function mainRepairHistoryLineDigests(stateDir: string): LedgerRotationLi
 export async function readMainRepairHistory(
   stateDir: string,
   rotationLines?: LedgerRotationLineStore | null,
-  since?: string,
 ): Promise<Array<Record<string, unknown>>> {
   const store = rotationLines === undefined ? mainRepairHistoryLineDigests(stateDir) : rotationLines;
-  const history = await ledgerRowsFor(stateDir, { steps: [...MAIN_REPAIR_HISTORY_STEPS], ...(since === undefined ? {} : { since }) },
+  const history = await ledgerRowsFor(stateDir, { steps: [...MAIN_REPAIR_HISTORY_STEPS] },
     { refuseIncomplete: true, ...(store === null ? {} : { rotationLines: store }) });
   if (!history.ok) throw new Error(`main repair history is incomplete: ${history.unread.join(", ")}`);
   return history.rows;
@@ -3150,8 +3149,7 @@ export function buildMainHealthRung(
   const resolveRepairsBelowHead = async (green: { sha: string; checks: readonly string[] }): Promise<void> => {
     if (!repairsMayBeActive || greenJudgedAt === green.sha) return;
     let unfinished = false;
-    const since = new Date(now() - MAIN_REPAIR_KEEP_MS).toISOString();
-    for (const record of mainRepairRecordsFromLedger(await readMainRepairHistory(dirname(deps.ledgerPath), undefined, since)).values()) {
+    for (const record of mainRepairRecordsFromLedger(await readMainRepairHistory(dirname(deps.ledgerPath))).values()) {
       if (record.resolved || record.inherited?.testFiles.length) continue;
       // The tripwire runs a part of these same checks, only sooner.
       const checks = mainRedSignature(record.failingChecks.filter((name) => name !== MAIN_TRIPWIRE_CHECK_NAME), undefined).checks;
