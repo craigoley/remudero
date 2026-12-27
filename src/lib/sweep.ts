@@ -43159,7 +43159,8 @@ export async function runEscalationReconcile(
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
-    if (c.requiresOperator || (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
+    if ((c.requiresOperator && !c.derived.merged && !c.derived.closed) ||
+        (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
