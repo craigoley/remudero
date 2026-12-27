@@ -314,7 +314,7 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     const plan = threadPlan(path);
     publicPlans.set(instance.name, plan);
     const catalog = opts.catalogs ? opts.catalogs.current(plan, instance.ledgerDir)
-      : serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, "ledger.ndjson") });
+      : serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, LEDGER_FILENAME) });
     return catalog?.outcome === "ok" ? catalog.plan ?? plan : plan;
   });
   const planKey = (instance: NowInstance): string => {
@@ -322,7 +322,7 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     const path = nowPlanPath(instance);
     const plan = publicPlans.get(instance.name);
     const revision = opts.catalogs?.revision(instance.ledgerDir)
-      ?? (plan ? serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, "ledger.ndjson") })?.observedAt : undefined);
+      ?? (plan ? serveBoardCatalogs({ plan, ledgerPath: join(instance.ledgerDir, LEDGER_FILENAME) })?.observedAt : undefined);
     return path ? `${planStamp(path)}${threadPlanPin(path)}:${revision ?? "off"}` : "none";
   };
   const github = opts.github ?? ((instance: NowInstance): Gateway => snapshotGithub(dirname(instance.ledgerDir), ...ownerRepo(instance)));

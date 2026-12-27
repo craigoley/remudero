@@ -19,6 +19,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { snapshotGeneration, snapshotGithub, type NowInstance } from "./now-view.js";
 import type { AcceptanceCriterion, Plan, Task } from "./plan.js";
 import { serveBoardCatalogs, type BoardCatalogClient } from "./serve-plan-reload.js";
@@ -300,7 +301,7 @@ export function createTaskView(opts: TaskViewOptions): {
     let held = plans.get(instance.name);
     if (held?.stamp !== stamp) plans.set(instance.name, (held = { stamp, plan: threadPlan(path) }));
     const catalog = opts.catalogs ? opts.catalogs.current(held.plan, instance.ledgerDir)
-      : serveBoardCatalogs({ plan: held.plan, ledgerPath: join(instance.ledgerDir, "ledger.ndjson") });
+      : serveBoardCatalogs({ plan: held.plan, ledgerPath: join(instance.ledgerDir, LEDGER_FILENAME) });
     const task = (catalog?.outcome === "ok" ? catalog.plan ?? held.plan : held.plan).byId.get(id);
     return { ...(task ? { task } : {}), source: { asOf: fixedClock(mtime).iso(), state: "fresh" as const } };
   });

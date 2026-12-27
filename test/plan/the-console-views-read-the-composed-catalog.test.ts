@@ -92,7 +92,6 @@ test("W1-T14835 criterion 1: the console task, workstreams and repository views 
   assert.match(JSON.stringify(f.materialize("workstreams")), /OPS-T1/);
   const telemetry = f.telemetry();
   assert.equal(telemetry.ok, true);
-  if (!telemetry.ok) throw new Error(telemetry.reason);
   assert.equal(telemetry.telemetry[0]!.queuedtasks, 2);
   assert.ok(telemetry.telemetry[0]!.shadow?.counts["health.queuedtasks"].includes("OPS-T1"));
   const trace = await body(buildTraceRoute(f.deps, () => f.plan), "/v1/trace?id=OPS-T1");
