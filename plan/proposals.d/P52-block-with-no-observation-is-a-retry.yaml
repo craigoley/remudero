@@ -28,6 +28,8 @@
 # again; the gather counts it as an infrastructure event, never a task defect.
 # R150: W1-T19185-1798353270404 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148/R149 text a third
 # cycle; its task merged on a sibling run (#24679), so the fire is a retry, not a verdict.
+# R154: W1-T17671-1798398059470 ended blocked_containment (outside-cwd-denial, observed write-never-attempted): a guard
+# block on a write the worker never attempted, the cycle's one containment fire (R153: 0). The falsifier does not match.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open
