@@ -296,6 +296,12 @@
       "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
     },
     {
+      "path": "docs/audits/w1-t13212-restoration-draft.md",
+      "title": "W1-T13212 ops shard restoration draft",
+      "summary": "This draft updates the existing W1-T13212 shard in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T13212 ops shard restoration draft"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -396,6 +402,12 @@
       "title": "CI friction remedies",
       "summary": "The ci-friction gardener prices observed fix rounds and files governed implementation work only against a located repair subject. For a cause eligible for a ne…",
       "grepHint": "CI friction remedies"
+    },
+    {
+      "path": "docs/ci-timing/timed-out-shard-per-test-timings.md",
+      "title": "Timed-out shard per-test timings",
+      "summary": "Whether the slowdown extended beyond the named tests: UNKNOWN. The specified head has no timed-out CI or coverage shard jobs, so it supplies no timed-out per-t…",
+      "grepHint": "Timed-out shard per-test timings"
     },
     {
       "path": "docs/cli-reference.md",

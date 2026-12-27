@@ -49,7 +49,7 @@
   { "file": "src/lib/scout-gardener.ts", "catalog": "gap", "reason": "Scout coverage and draft advice use the local plan inventory. Ops coverage evidence is deferred." },
   { "file": "src/lib/selector-shadow-gardener.ts", "catalog": "gap", "task": "W1-T14834" },
   { "file": "src/lib/serve-plan-reload.ts", "catalog": "two-catalog", "reason": "The serve reload composes the public plan with the pinned ops snapshot." },
-  { "file": "src/lib/skill-eval-command.ts", "catalog": "public-by-design", "reason": "The skill evaluation uses the plan corpus in the repository selected for the run." },
+  { "file": "src/lib/skill-eval-command.ts", "catalog": "two-catalog", "reason": "The skill evaluation joins the public plan with the instance's ops catalog to select held-out tasks." },
   { "file": "src/lib/status-board.ts", "catalog": "two-catalog", "reason": "The board reads both catalogs and includes ops rows and referents." },
   { "file": "src/lib/stuck-state-gardener.ts", "catalog": "two-catalog", "reason": "The gardener follows release holds to their current public or ops task record." },
   { "file": "src/lib/sweep.ts", "catalog": "two-catalog", "reason": "Sweep resolves task scope and fix contracts through public and ops readers." },

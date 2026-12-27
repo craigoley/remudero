@@ -3217,6 +3217,11 @@ const TASK_FILE_META_SUFFIX = ".meta.json";
 const taskFilesPendingRoot = (stateRoot: string): string => join(stateRoot, TASK_FILES_PENDING_REL_DIR);
 const taskFilesRefusedRoot = (stateRoot: string): string => join(stateRoot, TASK_FILES_REFUSED_REL_DIR);
 
+function removeLandedTaskFile(file: StagedTaskFile): void {
+  rmSync(file.abs, { force: true });
+  rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
+}
+
 function readStagedTaskFiles(stateRoot: string): StagedTaskFile[] {
   const root = taskFilesPendingRoot(stateRoot);
   const staged: StagedTaskFile[] = [];
@@ -3827,6 +3832,10 @@ function* taskFilesLandingSteps(
     const freshMain = function* (): Generator<LandingAsk, string, AskReply> {
       mainSha ??= yield* fetchMain();
       return mainSha;
+    };
+    const mainBlobAt = function* (main: string, relPath: string): Generator<LandingAsk, string | null, AskReply> {
+      // ls-tree succeeds with empty output for an absent path. A failed read leaves the batch waiting.
+      return (yield* net.git(["--literal-pathspecs", "ls-tree", "--format=%(objectname)", main, "--", relPath])).trim() || null;
     };
     const mainBlobOf = function* (relPath: string): Generator<LandingAsk, string | null, AskReply> {
       const main = yield* freshMain();
@@ -4456,8 +4465,7 @@ function* taskFilesLandingSteps(
       const blob = (yield* net.git(["hash-object", "-w", file.abs], { env })).trim();
       const mainBlob = yield* mainBlobOf(file.relPath);
       if (mainBlob === blob) {
-        rmSync(file.abs, { force: true });
-        rmSync(`${file.abs}${TASK_FILE_META_SUFFIX}`, { force: true });
+        removeLandedTaskFile(file);
         continue; // main holds the edit: it landed
       }
       const answer = answered.get(file.relPath);
@@ -4533,10 +4541,34 @@ function* taskFilesLandingSteps(
       if (batch.length === 0) return yield* nothingToRebuild();
     }
 
+    // A proof can start passing on main while the preflight judges the pinned tree.
+    const landedWhileJudged = function* (failures: PlanPrPreflightResult["failures"], files: typeof batch): Generator<LandingAsk, boolean, AskReply> {
+      const namesStagedPath = failures.some(failure => failure.check === PROOF_DISCRIMINATION_RULE &&
+        [failure.firstLine, ...(failure.lines ?? [])].some(line => {
+          const path = /^grep:\s+.+\s+in\s+(\S+)\s*$/.exec(provedOfLine(line) ?? "")?.[1];
+          return files.some(file => file.relPath === path);
+        }));
+      if (!namesStagedPath) return false;
+      const latest = yield* fetchMain();
+      if (latest === mainSha) return false;
+      const remaining: typeof batch = [];
+      for (const file of files) {
+        if ((yield* mainBlobAt(latest, file.relPath)) === file.blob) removeLandedTaskFile(file);
+        else remaining.push(file);
+      }
+      if (remaining.length === files.length) return false;
+      files.splice(0, files.length, ...remaining);
+      return true;
+    };
     const batchPaths = batch.map((file) => file.relPath);
     if (new Set(batchPaths).size !== batchPaths.length) return hold("two staged edits share an atomic landing path");
     let landing = batch;
     let verdict = yield* verdictOf(landing);
+    if (!verdict.ok && (yield* landedWhileJudged(verdict.failures, batch))) {
+      yield* discardIncompleteGroups(batch);
+      if (batch.length === 0) return yield* nothingToRebuild();
+      verdict = yield* verdictOf(batch);
+    }
     if (!verdict.ok) {
       const green: typeof batch = [];
       let mainRed = false;
@@ -4590,9 +4622,7 @@ function* taskFilesLandingSteps(
     if (latestMain !== mainSha) {
       const movedOnMain: Array<{ file: (typeof landing)[number]; main: string | null }> = [];
       for (const file of landing) {
-        // ls-tree succeeds with empty output for an absent path. A failed read leaves the batch waiting.
-        const object = (yield* net.git(["--literal-pathspecs", "ls-tree", "--format=%(objectname)", latestMain, "--", file.relPath])).trim();
-        const main = object || null;
+        const main = yield* mainBlobAt(latestMain, file.relPath);
         if (main !== file.baseBlob) movedOnMain.push({ file, main });
       }
       if (movedOnMain.length > 0) {
