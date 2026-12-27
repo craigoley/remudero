@@ -408,7 +408,7 @@ export function parsePlanVerdict(text: string): PlanVerdict | null {
 // `plan-scope.ts` — this was the `review.ts` -> `plan-architect.ts` -> `plan-pr-emitter.ts` ->
 // `review.ts` cycle's edge. Re-exported here unchanged for every consumer that isn't `review.ts`.
 export { ORIENTATION_DOC, isInPlanScope, outOfPlanScopeFiles } from "./plan-scope.js";
-import { isInPlanScope, outOfPlanScopeFiles } from "./plan-scope.js";
+import { outOfPlanScopeFiles } from "./plan-scope.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /** Out-of-scope paths touched by a unified diff (mirrors {@link "./triage.js".nonPlanFilesInDiff}). */

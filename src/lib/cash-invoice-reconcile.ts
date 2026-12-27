@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { readLedgerUnionRecords } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
 import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
 

@@ -6,7 +6,6 @@ import { decideGatePosture, type GatePostureFinding, type GatePostureInput } fro
 import {
   planRiskJudgeAction,
   scrubRiskJudgeInput,
-  type RiskJudgeResult,
   type RiskJudgeVerdict,
 } from "./risk-judge.js";
 

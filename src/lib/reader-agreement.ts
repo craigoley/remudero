@@ -7,7 +7,7 @@ import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, 
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
   buildBatchedGithub, buildLedgerIndex, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
-  orphanedRunIds, PROJECTION_STEP_READS, projectPlan, readLedgerUnionBounded, STATUS_BOARD_MIN_ROTATIONS,
+  orphanedRunIds, PROJECTION_STEP_READS, projectPlan, STATUS_BOARD_MIN_ROTATIONS,
   STATUS_BOARD_WINDOW_MS, type GitHub, type LedgerLines,
 } from "./status.js";
 

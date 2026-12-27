@@ -3,7 +3,7 @@ import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { realArmDeps, type ArmDeps } from "./arm-auto-merge.js";
 import { realDeployDeps, type DeployDeps, type RealDeployOpts } from "./deployer.js";
 import { realSharedPauseGitDeps, type SharedPauseGitDeps } from "./fleet-control.js";
-import { loadConfig, type Config } from "./config.js";
+import { loadConfig } from "./config.js";
 import {
   realGitRemoteDeps,
   realOnboardFsDeps,

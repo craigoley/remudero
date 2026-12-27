@@ -1,7 +1,7 @@
 import { INBOX_VERBS, validatedInboxAction, type InboxVerbActions, type InboxVerbActor, type InboxVerbName, type InboxVerbRespond } from "./inbox-verdict-command.js";
 import { expiredSnoozeDetail, INBOX_TERMINAL_VERDICT_HEADER } from "./inbox-cli-serve.js";
 import { withSettledDraftFailure } from "./inbox-draft-settled.js";
-import { readInboxGardenerStore, inboxGardenerPath, inboxRetirementFor, inboxOperatorIntent, mechanicalAskPurpose } from "./inbox-retirement.js";
+import { readInboxGardenerStore, inboxGardenerPath, inboxRetirementFor, inboxOperatorIntent } from "./inbox-retirement.js";
 /** Control-panel plan→task→PR routes (MASTER-PLAN §7B, api-client §7A).
  * Reuse feedback/trace/drain; only the daemon writes durably. `replyTo` files fresh feedback;
  * re-prioritization has no schema support. History: docs/forensics/panel-graph.md. */
@@ -72,7 +72,6 @@ import {
   type FeedbackExpanderDeps,
   type FeedbackExpansion,
   type FeedbackOrigin,
-  type FeedbackStatus,
   type CanonicalGrillContinuation,
 } from "./feedback.js";
 import {
@@ -137,7 +136,7 @@ import {
   createInboxThreadListView, readInboxThreadListView, warmInboxThreadListView, pageInboxThreads,
   type ThreadListClassification, type ThreadListRefreshSettled, type ThreadListSources,
 } from "./inbox-thread-list-view.js";
-import { appendThreadMessage, appendThreadReplyOnce, captureInboxInput, verifiedInboxInput, inboxThreadId, inboxThreadIdentity, proposalIdOfThread, readAllThreads, readThread, type InboxCausalScope, type InboxInputReference } from "./inbox-thread.js";
+import { appendThreadReplyOnce, captureInboxInput, verifiedInboxInput, inboxThreadId, inboxThreadIdentity, proposalIdOfThread, readAllThreads, readThread, type InboxCausalScope, type InboxInputReference } from "./inbox-thread.js";
 import {
   beginFragmentPass,
   cachedAnchorGrep,
@@ -168,7 +167,6 @@ import {
   type PredicateFailure,
   type Proposal,
   releasedHumanTaskIds,
-  deriveTaskReferent,
   askTaskPlan,
   missingAskTasks,
 } from "./inbox.js";

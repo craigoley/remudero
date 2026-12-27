@@ -200,7 +200,7 @@ export function countScoutStepLiterals(path: string, text: string, step: string,
     if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) &&
         /^(?:=|\(|\[|\{|,|:|\?|return|case|=>|!|&&|\|\||\?\?)$/.test(previous)) token = scanner.reScanSlashToken();
     if (token === SyntaxKind.PrivateIdentifier && scanner.getTokenEnd() === scanner.getTokenStart()) {
-      token = scanner.reScanHashToken();
+      scanner.reScanHashToken();
       // A bare hash is a script comment; private identifiers already advance normally.
       const newline = text.indexOf("\n", scanner.getTokenEnd());
       scanner.resetTokenState(newline < 0 ? text.length : newline + 1);

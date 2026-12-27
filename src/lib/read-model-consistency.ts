@@ -204,12 +204,6 @@ function keyOf(id: IdentityKey): string {
   return `${id.tsMs}:${id.h}`;
 }
 
-function newlines(buf: Buffer): number {
-  let n = 0;
-  for (let at = buf.indexOf(0x0a); at >= 0; at = buf.indexOf(0x0a, at + 1)) n++;
-  return n;
-}
-
 function formOf(path: string): LedgerForm {
   if (basename(path) === LEDGER_FILENAME) return "live";
   return path.endsWith(".gz") ? "gzip" : "plain";

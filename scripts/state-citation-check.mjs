@@ -25,7 +25,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { git } from "./lib/git.mjs";
 
 // A citation is a literal `state/` path ending in `.md` — the predicate separating durable

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import { preflightSummaryPath, type PreflightSummary } from "./ci-parity.js";
+import { preflightSummaryPath } from "./ci-parity.js";
 import { stageFeedbackCapture, type CaptureFeedbackOptions, type FeedbackEntry } from "./feedback.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionResult } from "./ledger-grep.js";

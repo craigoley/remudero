@@ -4,7 +4,7 @@ import {
   type OperatorMessageSlot,
 } from "./operator-message.js";
 import {
-  hasUsableTypecheckBuildInfo, installedTypescriptVersion, lowMemoryTypecheckArgs, measuredTypecheckInvocation,
+  lowMemoryTypecheckArgs, measuredTypecheckInvocation,
   measuredTypecheckResult, recordTypecheckPeak, typecheckEnv, watchTypecheckReuse, type TypecheckObservation,
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics } from "./typecheck-parts.js";
