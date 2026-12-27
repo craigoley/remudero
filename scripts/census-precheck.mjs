@@ -1754,6 +1754,18 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => {
+      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[2]));
+      return changed.some((p) => {
+        if (p === "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts" ||
+            /^\.github\/workflows\/.*\.yml$/.test(p)) return true;
+        if (!/^(?:scripts|src|packages)\//.test(p)) return false;
+        const head = specifiers(readHead?.(p)), base = specifiers(readBase?.(p));
+        return head.size !== base.size || [...head].some((spec) => !base.has(spec));
+      }) && readHead?.("test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts") != null;
+    },
+    remedy: "load packages lazily inside functions in CI scripts that can run before installation" },
   // A changed test file with an await can put it below its first test; ask the rule suite before the push.
   { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
     // A fixture tree that never had the suite starts no child.
