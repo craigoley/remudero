@@ -4508,6 +4508,10 @@ export interface components {
         totalDurationMs: number;
         totalCostUsd: number;
         unpricedCostRows?: number;
+        /** Sum of observed API-equivalent prices in USD. */
+        notionalCostUsd?: number;
+        /** Terminal receipts without an observed API-equivalent price. */
+        unpricedNotionalRows?: number;
         fallbackReasons: ({
           reason: string;
           count: number;
@@ -4519,6 +4523,10 @@ export interface components {
         totalTokens: number;
         totalCostUsd: number;
         unpricedCostRows?: number;
+        /** Sum of observed API-equivalent prices in USD. */
+        notionalCostUsd?: number;
+        /** Terminal receipts without an observed API-equivalent price. */
+        unpricedNotionalRows?: number;
       })[];
       stepUps: {
         total: number;
