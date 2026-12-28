@@ -67,11 +67,20 @@ test("W1-T19762: a merge that replaces a file the read has finished is read, and
 
 test("W1-T19762: an archive that keeps being merged away ends as missing, not as an endless read", async (t) => {
   const { dir, archive } = ledger(t);
-  // A link to nothing is listed and cannot be opened, like a file that is gone at every look.
+  const looks = async (): Promise<[LogRequestAnswer, number]> => {
+    const { signal } = new AbortController();
+    let asked = 0;
+    Object.defineProperty(signal, "throwIfAborted", { value: () => { asked++; } });
+    const [answer] = await answerLogRequests(dir, [count()], signal) as [LogRequestAnswer];
+    return [answer, asked];
+  };
   rmSync(archive(1));
+  const [, without] = await looks();
+  // A link to nothing is listed and cannot be opened, like a file that is gone at every look.
   symlinkSync(join(dir, "nowhere"), archive(1));
-  const [{ read }] = await answerLogRequests(dir, [count()]) as [LogRequestAnswer];
+  const [{ read }, asked] = await looks();
   assert.deepEqual([read.rows, read.unread, read.files], [3, 1, 3]);
+  assert.equal(asked - without, 6, "the read asks its signal before each file, so it tried the missing one six times and then ended");
 });
 
 test("W1-T19762: an incomplete answer says so before anything else, with how many files are missing and from when", () => {
