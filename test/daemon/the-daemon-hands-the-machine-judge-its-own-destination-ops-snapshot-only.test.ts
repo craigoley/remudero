@@ -1,3 +1,4 @@
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,6 +22,7 @@ import { buildRegisteredGarden, daemonCommand, gardenCommand } from "#test/helpe
 // W1-T15247. The daemon hands the machine judge its own destination's cached ops snapshot, and no other.
 
 const SLUG = "fixture-private/ops";
+confirmPrivateRepositories(SLUG);
 const JUDGE = "machine-judge";
 const REFUSED_STEP = "machine_judge.ops_composition_refused";
 const PUBLIC_PLAN = "- id: PUB-A\n  title: public A\n  repo: remudero\n  type: implement\n  verify: auto\n  depends_on: []\n  status: queued\n";

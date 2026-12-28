@@ -26,6 +26,7 @@
 // this task's concern (its own scope fence: "this wires an EXISTING judge onto an EXISTING call
 // site" — singular).
 
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,7 +49,7 @@ import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { ghShim } from "./helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 // ── fixture plumbing — the same recipe test/daemon-crashloop-wiring.test.ts already established
 // for driving daemonCommand's real self-target boot path without a live daemon loop ──────────────
