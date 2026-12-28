@@ -73,6 +73,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  fixtureCopySignaturesThatMayRise,
   isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
@@ -189,6 +190,12 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
   if (scoped.length === 0 && !changed.includes(FIXTURE_COPY_BASELINE)) return [];
   const headBaseline = parseOr(readHead(FIXTURE_COPY_BASELINE), JSON.parse, {});
   const baseBaseline = parseOr(readBase(FIXTURE_COPY_BASELINE), JSON.parse, {});
+  // A text both trees hold is read once. Under unchanged ceilings only a count that rose can be refused, so a branch
+  // whose changed files add nothing to any count is answered from those files alone (the full count took 5 s of CPU).
+  const known = new Map();
+  const texts = (read) => scoped.map(read).filter((text) => text !== null);
+  if (FIXTURE_COPY_SIGNATURES.every((sig) => (headBaseline[sig] ?? 0) === (baseBaseline[sig] ?? 0)) &&
+      fixtureCopySignaturesThatMayRise(texts(readBase), texts(readHead), known).length === 0) return [];
   const headTexts = new Map();
   for (const name of testFiles) {
     const text = readHead(`test/${name}`);
@@ -203,8 +210,8 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
     if (text === null) baseTexts.delete(name);
     else baseTexts.set(name, text);
   }
-  const head = countFixtureCopiesInTexts(headTexts);
-  const base = countFixtureCopiesInTexts(baseTexts);
+  const head = countFixtureCopiesInTexts(headTexts, known);
+  const base = countFixtureCopiesInTexts(baseTexts, known);
   return FIXTURE_COPY_SIGNATURES.filter((sig) =>
     caused(head[sig], headBaseline[sig] ?? 0, base[sig], baseBaseline[sig] ?? 0),
   ).map(

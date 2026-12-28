@@ -225,6 +225,25 @@ export function countFixtureCopiesInTexts(texts, known = new Map()) {
   };
 }
 
+/**
+ * The signatures that `after` can count more of than `before`, each a list of one changed file's texts. The files outside
+ * the change are the same on both sides, so a signature that no changed file adds to can't rise, whatever the rest holds.
+ * A new name is reported even when an unchanged file also declares it: only a full count can tell.
+ *
+ * @param {Iterable<string>} before
+ * @param {Iterable<string>} after
+ * @param {Map<string, ReturnType<typeof fixtureCopyFacts>>} [known] facts by text, as in {@link countFixtureCopiesInTexts}
+ */
+export function fixtureCopySignaturesThatMayRise(before, after, known = new Map()) {
+  const pairs = (texts) => Array.from(texts, (text) => ["", text]);
+  const [was, added] = [pairs(before), pairs(after)];
+  const base = countFixtureCopiesInTexts(was, known);
+  const both = countFixtureCopiesInTexts([...was, ...added], known);
+  const head = countFixtureCopiesInTexts(added, known);
+  const names = new Set(["repoBuilderFunctionNames", "fakeGithubBuilderNames", "ledgerHelperNames"]);
+  return FIXTURE_COPY_SIGNATURES.filter((sig) => (names.has(sig) ? both[sig] : head[sig]) > base[sig]);
+}
+
 /** Scan `<root>/test` and return the seven signature counts. In a git checkout, require the
  *  complete tracked suite population; synthetic directory-only fixtures need no git index. */
 export function countFixtureCopies(root) {

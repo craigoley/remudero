@@ -23,6 +23,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 import {
   decideDispatchClaimRelease,
   dispatchClaimRef,
@@ -212,7 +213,7 @@ test("W1-T2784: parseClaimAnchorMessage round-trips a real anchor and refuses ev
 // ── the I/O seams, against real /proc, so the default leaves are not left to fakes ────────────
 
 test("W1-T2784: readNamespaceBootMs reads THIS namespace's init start from real /proc", {
-  skip: process.platform !== "linux" ? "the real /proc assertion is Linux-only" : false,
+  skip: requiresLinux("the namespace boot assertion reads real /proc"),
 }, () => {
   // The all-fakes trap: every decision test above injects its liveness, so without this the
   // production reader is never executed. Asserts falsifiable properties, not merely that it
@@ -280,7 +281,7 @@ test("W1-T2784: pidIsPresent reports PRESENT on any doubt — absence is half th
 });
 
 test("W1-T2784: pidIsPresent's default leaf reads Linux /proc", {
-  skip: process.platform !== "linux" ? "the default /proc leaf is Linux-only" : false,
+  skip: requiresLinux("the default pid-presence leaf reads /proc"),
 }, () => {
   assert.equal(pidIsPresent(1), true, "pid 1 really exists here — the default leaf runs");
 });
