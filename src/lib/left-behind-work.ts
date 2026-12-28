@@ -3,15 +3,17 @@
  * whose answer never came. For hours no pass could start a repair or ask the safety judge, because that pass still ran.
  * A caller that stops waiting calls {@link LeavableWork.leave}. From then on a GitHub write, a git push, a worker's start
  * and a safety ruling asked for inside that work's scope are refused at their own boundary, however late it wakes up.
- * This module loads nothing outside Node, because the transport and the live-write guard both read it.
+ * This module loads only the error envelope, because the transport and the live-write guard both read it.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
+
 /** Thrown at a boundary: the work that asked was left behind, and another run may own its subject now. */
-export class LeftBehindWorkError extends Error {
-  override name = "LeftBehindWorkError";
-  constructor(readonly effect: string, readonly reason: string) {
-    super(`${effect} refused: this work was left behind (${reason})`);
+export class LeftBehindWorkError extends RmdError {
+  constructor(effect: string, reason: string) {
+    super("github", GENERIC_EXIT_CODE, `${effect} refused: this work was left behind (${reason})`, { effect, reason });
+    this.name = "LeftBehindWorkError";
   }
 }
 
