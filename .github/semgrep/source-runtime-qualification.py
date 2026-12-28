@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROFILE = {"python": "3.12.15", "platform": "linux", "machine": "x86_64", "zlib": "1.3"}
 AUDIT_SOURCES = {
-    "runtime-compatibility-audit.py": "b7c1e59e67235f2e38800f96d1aa600ecd5fef0ab4329a1f54fb56c6f20a3389",
+    "runtime-compatibility-audit.py": "4518a8f32197bfe8dd6113d2fb071a1fc2f534ddff4eb3c6b1992992d46c805b",
     "runtime_source_recipe.py": "0357ee2d39195294e5b498796b880780f317076161337576e11ec21382478b3d",
     "prepare-source-build-1.190.py": "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b",
     "source-build-policy-1.190.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
