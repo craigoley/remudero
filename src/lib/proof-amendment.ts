@@ -1324,6 +1324,8 @@ export function readBuildScopeRecovery(path: string, taskId: string): BuildScope
 export async function saveBuildScopeRecovery(input: {
   root: string; taskId: string; branch: string; amendmentUrl: string; worktreePath: string; headSha: string;
   companions: readonly string[]; git: (args: string[]) => string; io?: ScopeWorkIo;
+  /** Why the files were not granted, for the build that goes on with this work. */
+  refusal?: string;
 }): Promise<string> {
   const { taskId, branch, amendmentUrl, headSha, git } = input;
   for (const path of input.companions) if (!safeRecoveryPath(path)) throw new Error(`unsafe recovery path: ${path}`);
@@ -1359,18 +1361,55 @@ export async function saveBuildScopeRecovery(input: {
   git(["update-ref", ref, headSha]);
   if (git(["rev-parse", ref]).trim() !== headSha) throw new Error(`scope recovery commit did not verify: ${ref}`);
   const pointer = join(directory, "latest.json");
-  writeFileSync(`${pointer}.tmp`, JSON.stringify({ path, amendmentUrl, paths: [...data.committedPaths, ...companions.map((c) => c.path)] }), { mode: 0o600 });
+  writeFileSync(`${pointer}.tmp`, JSON.stringify({ path, amendmentUrl, paths: [...data.committedPaths, ...companions.map((c) => c.path)],
+    ...(input.refusal ? { refusal: input.refusal } : {}) }), { mode: 0o600 });
   renameSync(`${pointer}.tmp`, pointer);
   return path;
 }
 
+/** bound kind: physical — a clash's diff goes into a worker's prompt, which has to leave room for the task itself. */
+const SCOPE_CLASH_PROMPT_CHARS = 24_000;
+
+/** What the next worker is told beside "your tree holds the earlier work": the edits that clashed with main and have to be
+ *  made again, and the files the build asked for and was not given. Empty when all of it was restored. */
+export function scopeRecoveryNotes(clashes: readonly BuildScopeClash[], ungranted: readonly string[], refusal: string): string {
+  const notes: string[] = [];
+  if (clashes.length > 0) {
+    let room = SCOPE_CLASH_PROMPT_CHARS;
+    const diffs = clashes.map(({ path, diff }) => {
+      if (diff.length > room) return `${path}: its earlier edit is too long to show here; work it out from the task.`;
+      room -= diff.length;
+      return `${path}:\n${diff.trimEnd()}`;
+    });
+    notes.push(`Main has changed the same places in: ${clashes.map((c) => c.path).join(", ")}. The edits below are not in your tree. ` +
+      `Make each one again, on top of what the file holds now:\n${diffs.join("\n")}`);
+  }
+  if (ungranted.length > 0) {
+    notes.push(`The earlier build also changed ${ungranted.join(", ")}, which this task may not change, and its request for that was ` +
+      `not granted (${refusal}). Those edits are not in your tree. Finish within the task's own files. ` +
+      "If the task cannot be done without one of them, change it again and say why in your report.");
+  }
+  return notes.map((note) => `${note}\n`).join("");
+}
+
+/** Keep a build's {@link scopeRecoveryNotes} with the save, for a run that goes on from that build's checkpoint. */
+export function keepScopeRecoveryNotes(pointer: string, notes: string): void {
+  writeFileSync(`${pointer}.tmp`, JSON.stringify({ ...JSON.parse(readFileSync(pointer, "utf8")), notes }), { mode: 0o600 });
+  renameSync(`${pointer}.tmp`, pointer);
+}
+
+/** A saved edit that did not apply, because main has changed the same place. */
+export interface BuildScopeClash { path: string; diff: string }
+
 /** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took.
  *  W1-T19216: most builds ask for a file that main already holds. Its saved edit is measured against the saved commit's copy and
  *  merged onto main's, as the committed files are, so a build is never thrown away because the file it asked for exists. A
- *  companion the build itself created is still refused when main has gained that path since. */
+ *  companion the build itself created is still refused when main has gained that path since.
+ *  One file that clashes with main does not cost the others: its edit is left out and returned, as
+ *  {@link restoreScopeAmendmentWork} leaves a file for a fix round. */
 export async function restoreBuildScopeRecovery(
   saved: BuildScopeRecovery, worktreePath: string, git: (args: string[]) => string, io: ScopeWorkIo = scopeWorkIo,
-): Promise<void> {
+): Promise<BuildScopeClash[]> {
   const entries = saved.companions.map((c) => ({ path: c.path, data: c.bytes, mode: c.mode }));
   const before = await scopeWorkFiles(worktreePath, entries.map(({ path }) => ({ path, data: null, mode: 0 })), false, io);
   const onMain = new Set(before.filter((entry) => entry.data !== null).map((entry) => entry.path));
@@ -1383,9 +1422,29 @@ export async function restoreBuildScopeRecovery(
   }
   const absent = created.map(({ path }) => ({ path, data: null, mode: 0 }));
   const patchPath = join(worktreePath, ".rmd-build-scope.patch");
-  const apply = () => {
-    git(["apply", "--check", "--3way", patchPath]);
-    git(["apply", "--3way", patchPath]);
+  const clashes: BuildScopeClash[] = [];
+  /** Apply one patch whole, or leave the index and the files as they were. */
+  const applies = (patch: Buffer): boolean => {
+    writeFileSync(patchPath, patch);
+    const tree = git(["write-tree"]).trim();
+    try {
+      git(["apply", "--check", "--3way", patchPath]);
+      git(["apply", "--3way", patchPath]);
+      return true;
+    } catch (error) {
+      void error; // the clash is the answer; a tree that cannot be put back throws from the next line
+      git(["read-tree", "--reset", "-u", tree]);
+      return false;
+    }
+  };
+  const apply = (patch: Buffer) => {
+    if (patch.length === 0 || applies(patch)) return;
+    // Latin-1 holds every byte as one character, so a file in another encoding is split and applied unchanged.
+    for (const part of patch.toString("latin1").split(/(?<=^|\n)(?=diff --git )/)) {
+      const diff = Buffer.from(part, "latin1");
+      if (applies(diff)) continue;
+      clashes.push({ path: git(["apply", "--numstat", "-z", patchPath]).split("\t").slice(2).join("\t").replace(/\0$/, ""), diff: diff.toString("utf8") });
+    }
   };
   try {
     if (edited.length > 0) {
@@ -1393,10 +1452,9 @@ export async function restoreBuildScopeRecovery(
       await scopeWorkFiles(worktreePath, edited, true, io);
       git(["--literal-pathspecs", "diff", "--binary", `--output=${patchPath}`, saved.headSha, "--", ...paths]);
       git(["--literal-pathspecs", "checkout", "HEAD", "--", ...paths]);
-      apply();
+      apply(readFileSync(patchPath));
     }
-    writeFileSync(patchPath, saved.patch);
-    apply();
+    apply(Buffer.from(saved.patch));
     if (created.length > 0) await scopeWorkFiles(worktreePath, created, true, io);
     git(["reset", "--mixed", "HEAD"]);
   } catch (error) {
@@ -1410,6 +1468,7 @@ export async function restoreBuildScopeRecovery(
   } finally {
     rmSync(patchPath, { force: true });
   }
+  return clashes;
 }
 
 export interface ScopeAmendmentWork {

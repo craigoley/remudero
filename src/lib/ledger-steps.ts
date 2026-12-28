@@ -550,7 +550,8 @@ const SEED_ROWS: readonly SeedRow[] = [
       "One merged head's outcome after its merge, from the same git read as the verdict calibration " +
       "report: the task id, the head, the merge commit and the window in days. reverted is a revert " +
       "inside the window, followup_fixed is a follow-up fix inside the window, and clean is a merge " +
-      "older than the window with neither. A head and kind already recorded gets no second row, and a " +
+      "older than the window with neither. A followup_fixed row says in fix_cites_task whether the fix names " +
+      "the task. A head and kind already recorded gets no second row unless a naming fix lands later, and a " +
       "head with a reverted or followup_fixed row never gets clean. No gate, route or judge reads it.",
     writer: ["runMeasurementCadenceReport"],
     outcomes: ["reverted", "followup_fixed", "clean"],
