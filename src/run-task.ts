@@ -6,6 +6,7 @@ import { copyPlayReportIntoLane } from "./lib/play-reports.js";
 import { defaultOpsCatalogApi, readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
+import { runCampaignVerb } from "./cli/commands/campaign.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
 import {
   buildSweepEffects as buildSweepEffectsFromModule,
@@ -42101,6 +42102,12 @@ export async function cashReconcileCommand(rest: string[], host: { config?: () =
 
 const COMMANDS: readonly CommandSpec[] = [
   {
+    name: "campaign",
+    syntax: "rmd campaign list | rmd campaign shadow <id>",
+    summary: "List campaigns or preview the shards a campaign would file.",
+    detail: "Read campaign specs in plan/campaigns and the managed repository list from the checkout. List prints each campaign ID and its repository count after opt-outs. Shadow prints the selected campaign's digest and appends one campaign.shadow_pass row to the instance ledger without filing anything.",
+  },
+  {
     name: "run-task",
     syntax: "rmd run-task <task-id> [--allow-stale] [--rerun]",
     summary: "Dispatch one task from the origin/main plan blob, fetching first.",
@@ -43196,6 +43203,14 @@ function existingCliRootWithoutConfig(): { state: "present" | "missing" | "unrea
   }
 }
 
+function campaignStateRoot(): string {
+  const instance = existingCliRootWithoutConfig();
+  if (instance.state === "unreadable" || instance.state === "corrupt") {
+    throw new Error(`rmd campaign: ${instance.reason}`);
+  }
+  return instance.root ?? join(homedir(), "Remudero");
+}
+
 function cliLedgerPathWithoutConfig(): string {
   // Keep the diagnostic sink's exact old fallback/string semantics; admission validates separately.
   const root = existingCliRootWithoutConfig().root ?? join(homedir(), "Remudero");
@@ -43412,6 +43427,7 @@ export function benchmarkAaReadinessRuntime(stateDir: string, workerAbandonMs?: 
  * used to land on the SAME bottom-of-ladder fallback. None of these closures runs at module load — building this Map only captures references to the
  * functions it calls (`runTask`, `reviewCommand`, ...), so it is safe regardless of where in this file each referenced function is itself declared. */
 const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHandler>([
+  ["campaign", (rest) => runCampaignVerb(rest, { root: repoRoot, stateRoot: campaignStateRoot, usage: usageOf("campaign") })],
   [
     "note",
     async (rest) => {
@@ -43758,9 +43774,9 @@ async function main(
 ): Promise<void> {
   // W1-T12075: installed before the early read verbs below, because `rmd gh` and `rmd pr-state` spawn gh too.
   // It writes nothing until a gh call finds no credential; then the row names the sources tried, never a value.
-  // Explicit preview precedes invocation logging, housekeeping and credential diagnostics.
+  // Preview verbs precede invocation logging, housekeeping and credential diagnostics.
   const previewArgv = stripRepoRootFlag(process.argv.slice(2));
-  if (previewArgv[0] === "migration-preview" || previewArgv[0] === "move-task" ||
+  if (previewArgv[0] === "campaign" || previewArgv[0] === "migration-preview" || previewArgv[0] === "move-task" ||
     (previewArgv[0] === "plan-destination" && isOpsTaskPrBody(previewArgv.slice(1)))) {
     if (previewArgv.includes("--help") || previewArgv.includes("-h")) {
       console.log(commandHelp(commandSpec(previewArgv[0])));
