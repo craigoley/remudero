@@ -60,8 +60,10 @@ test("every report the Console sends is accepted and reaches the SRE lane under 
 });
 
 test("a console template is refused from any other source", async (t) => {
-  const { statuses } = await post(t, [{ ...report("exception", "console.server-error"), source: "gateway" }]);
-  assert.deepEqual(statuses, [422]);
+  const own = report("exception", "console.server-error");
+  const { statuses } = await post(t, [own, { ...own, source: "gateway" }]);
+  assert.equal(statuses[0]! < 300, true, "the same body from the Console is taken");
+  assert.equal(statuses[1], 422);
 });
 
 test("one refused report files an incident that names its source, kind and reason, for an hour", async (t) => {
