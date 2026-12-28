@@ -13,6 +13,7 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { policyPath } from "#src/lib/policy.js";
 import { examineRiskJudge, learnedJudgeForHead, type RiskExamHost } from "#src/lib/risk-judge-exam-run.js";
+import { TRIAL_MIN_LABELS } from "#src/lib/risk-judge-trial.js";
 import { buildRiskJudgePrompt, parseRiskJudgeResponse, readRiskPolicy, resolveRiskJudgeRoleMount, riskJudgeSpendCollector, runRiskJudge } from "#src/lib/risk-judge.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -105,6 +106,8 @@ test("W1-T19755 criterion 3: the loop learns a limit from its own ledger, puts i
   assert.equal(state().learned?.phase, "trial");
   await live(3, ["sound", "unsure"]);
   assert.equal(state().learned?.phase, "live");
+  const passed = rows("risk_judge.learned_changed").at(-1)!;
+  assert.deepEqual([passed.to, passed.stops_labelled as number >= TRIAL_MIN_LABELS], ["live", true], "the row says on how many labels the trial ended well");
   assert.equal(rows("risk_judge.learned_checked").some((row) => row.result === "held"), true);
   // It lets go what policy's limit stopped, and the gate says whose ruling that was.
   const newest = rows("risk_judge.decision").at(-1)!;
