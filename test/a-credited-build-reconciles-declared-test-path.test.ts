@@ -8,8 +8,8 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MISSING = "test/w1-t3747-does-not-exist.test.ts";
 const PROOF = `unit test: ${MISSING}`;
-const gateModule = "#scripts/acceptance-author-gate.mjs";
-const gate = (await import(gateModule)) as {
+// @ts-expect-error The gate script is outside the TypeScript project.
+const gate = await import("#scripts/acceptance-author-gate.mjs") as {
   evaluateGate: (input: Record<string, unknown>) => { ok: boolean; defect?: string; message: string };
   main: (argv: string[], opts: { root: string }) => void | Promise<void>;
 };
