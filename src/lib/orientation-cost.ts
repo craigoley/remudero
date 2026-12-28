@@ -8,6 +8,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { TASK_ARM_UNIT, taskArmWithheld } from "./task-arm.js";
+import { prUrlKey } from "./ledger-carry.js";
 
 // ── One run's transcripts
 
@@ -247,6 +248,17 @@ export interface ArmTrial {
   /** The fall in input tokens that is worth keeping, and the one the number of builds was sized for. Without this the
    *  trial is judged on scope stops alone, and tokens must only not rise. */
   readonly tokens?: { readonly keepFall: number; readonly expectedFall: number };
+  /** Set for something every build gets today: it goes only when builds are shown to do without it. See {@link decideRemoval}. */
+  readonly removal?: RemovalRule;
+}
+
+export interface RemovalRule {
+  /** The most that first-time passes may fall without it, as a share of builds, for it to go. */
+  readonly loss: number;
+  /** From this many builds on, a loss or more harm beyond {@link HARM_Z} standard errors ends the trial at once. */
+  readonly harmAfter: number;
+  /** The share without it until a look at `harmAfter` builds found nothing wrong. */
+  readonly firstShare: number;
 }
 
 /** W1-T19588: the basis of the numbers is in that task's record. */
@@ -263,8 +275,16 @@ export const RECON_BRIEF_TRIAL: ArmTrial = {
   from: "2026-12-28T08:45:00.000Z", builds: 1_800, days: 28,
 };
 
+/** W1-T19748: the list of CLAUDE.md's rules that a builder is given, against one line that says where they are. At 2,500 builds
+ *  the limits of the first-time difference lie at most 4 points either side, so a loss of 5 can be ruled out. */
+export const RULE_LIST_TRIAL: ArmTrial = {
+  unit: "rule-list", epoch: "rule-list-v1", share: 0.5, label: "the rule list in the prompt",
+  steps: ["prompt.manifest"], verdictStep: "rule_list.verdict",
+  from: "2026-12-29T00:00:00.000Z", builds: 2_500, days: 28, removal: { loss: 0.05, harmAfter: 200, firstShare: 0.25 },
+};
+
 /** Every trial that the weekly report takes further. */
-export const ARM_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL, RECON_BRIEF_TRIAL];
+export const ARM_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL, RECON_BRIEF_TRIAL, RULE_LIST_TRIAL];
 
 export interface TrialBuild {
   task: string;
@@ -278,6 +298,14 @@ export interface TrialBuild {
   gap?: string;
   scopeStop?: true;
   firstReview?: "pass" | "fail";
+  /** Kept for a removal trial: the model of the first attempt, and whether this very run opened its pull request. */
+  model?: string;
+  opened?: true;
+  /** That pull request, because the risk judge's row names it and not the task. */
+  pr?: string;
+  /** Kept for a removal trial too: the share that its side was drawn at, and what went wrong with the build. */
+  drawnAt?: number;
+  harms?: BuildHarm[];
   /** The sessions of the build's attempts: without the transcript of each one the run isn't measured. */
   sessions?: string[];
   /** Codex threads of the run, its recon included, to find their rollouts by. */
@@ -285,6 +313,9 @@ export interface TrialBuild {
   found?: OrientationTotals;
   unread?: string;
 }
+
+/** What the review doesn't see: a commit or pull request that was refused, a stop by the risk judge, a secret found in a push. */
+export type BuildHarm = "refused" | "risk_stop" | "secret";
 
 export interface TrialVerdict {
   verdict: "keep" | "remove";
@@ -300,6 +331,8 @@ export interface TrialState {
   readThrough: string;
   builds: TrialBuild[];
   verdict?: TrialVerdict;
+  /** For a removal trial: when a look found nothing wrong, so that the full share began. */
+  cleared?: string;
 }
 
 export type TrialStateRead = { kind: "absent" } | { kind: "read"; state: TrialState } | { kind: "unreadable"; reason: string };
@@ -332,13 +365,18 @@ export function writeArmTrial(stateDir: string, unit: string, state: TrialState)
 
 /** The share without it once a verdict is in: a tenth, so that a later loss still shows, or every task. */
 const SHARE_AFTER = { keep: 0.1, remove: 1 } as const;
+/** A removal trial that ends in keep gives it back to every build. */
+const shareAfter = (trial: ArmTrial, verdict: TrialVerdict["verdict"]): number =>
+  verdict === "keep" && trial.removal !== undefined ? 0 : SHARE_AFTER[verdict];
 
 /** The side a task is on, and the fields that record it. A verdict is followed from the next draw on. While the trial's
  *  file can't be read, tasks are drawn as if there were no verdict, and the row says so. */
 export function drawTrialArm(stateDir: string, trial: ArmTrial, taskId: string): { withheld: boolean; fields: Row } {
   const read = readArmTrial(stateDir, trial);
-  const verdict = read.kind === "read" ? read.state.verdict?.verdict : undefined;
-  const share = verdict === undefined ? trial.share : SHARE_AFTER[verdict];
+  const state = read.kind === "read" ? read.state : undefined;
+  const verdict = state?.verdict?.verdict;
+  const during = trial.removal !== undefined && state?.cleared === undefined ? trial.removal.firstShare : trial.share;
+  const share = verdict === undefined ? during : shareAfter(trial, verdict);
   const withheld = taskArmWithheld({ taskId, unit: trial.unit, share, epoch: trial.epoch });
   return { withheld, fields: { arm: withheld ? "withheld" : "offered", arm_unit: TASK_ARM_UNIT, arm_epoch: trial.epoch, arm_share: share,
     ...(verdict === undefined ? {} : { trial_verdict: verdict }), ...(read.kind === "unreadable" ? { trial_unread: read.reason } : {}) } };
@@ -348,16 +386,32 @@ const BUILD_STEPS = new Set(["implement.done", "implement.resumed"]);
 /** What else says something about a build. The weekly read opens the archives too, so none of these needs to outlive a rotation. */
 const OUTCOME_STEPS = new Set([...BUILD_STEPS, "recon.done", "implement.scope_needed", "review.posted"]);
 
+/** What a row says went wrong. The judge also rules on task files, which no build wrote, and a push that held a secret
+ *  fails its run with the scan's own words. */
+function harmOf(row: Row): BuildHarm | undefined {
+  if (row.step === "risk_judge.decision") {
+    if (row.action !== "escalate" || row.evidence_tier === "filing") return undefined;
+    return row.evidence_tier === "credential-scan" ? "secret" : "risk_stop";
+  }
+  if (/secret-scan REFUSED this push/.test(text(row.reason))) return "secret";
+  if (row.step === "implement.harness_commit_refused" || row.step === "pr.open_refused") return "refused";
+  return row.step === "verdict" && row.stage === "pr_open.refused" ? "refused" : undefined;
+}
+
 /** Whether a ledger row says something about a trial's builds. */
 export const isTrialRow = (row: Row, trial: ArmTrial): boolean => typeof row.step === "string" &&
-  (trial.steps.includes(row.step) || OUTCOME_STEPS.has(row.step));
+  (trial.steps.includes(row.step) || OUTCOME_STEPS.has(row.step) || (trial.removal !== undefined && (row.step === "pr.opened" || harmOf(row) !== undefined)));
 
 /** The fields of such a row that the trial reads. A posted review carries its whole verdict, which is not kept. */
 export function trialRow(row: Row, trial: ArmTrial): Row {
   const kept: Row = {};
-  for (const field of ["ts", "step", "run_id", "task_id", "arm", "arm_unit", "arm_epoch", trial.laneField ?? "", "provider", "session_id", "tokens", "token_usage_state", "usage_refused", "state"]) {
+  for (const field of ["ts", "step", "run_id", "task_id", "arm", "arm_unit", "arm_epoch", trial.laneField ?? "", "provider", ...(trial.removal === undefined ? [] : ["model", "served_model", "arm_share"]), "session_id", "tokens", "token_usage_state", "usage_refused", "state"]) {
     if (row[field] !== undefined) kept[field] = row[field];
   }
+  const harm = trial.removal === undefined ? undefined : harmOf(row);
+  if (harm !== undefined) kept.harm = harm;
+  const pr = trial.removal === undefined ? undefined : prUrlKey(row.pr_url);
+  if (pr !== undefined) kept.pr = pr;
   return kept;
 }
 
@@ -380,22 +434,33 @@ export function foldTrialRows(builds: readonly TrialBuild[], rows: readonly Row[
     if (trial.steps.includes(step)) {
       const own = row.arm_unit === TASK_ARM_UNIT && row.arm_epoch === trial.epoch && (trial.laneField === undefined || row[trial.laneField] === undefined);
       if (own && task !== "" && !byTask.has(task)) {
-        byTask.set(task, { task, run: text(row.run_id), at: text(row.ts), offered: row.arm === "offered" });
+        byTask.set(task, { task, run: text(row.run_id), at: text(row.ts), offered: row.arm === "offered",
+          ...(trial.removal !== undefined && typeof row.arm_share === "number" ? { drawnAt: row.arm_share } : {}) });
       }
     }
-    const build = byTask.get(task);
+    // The judge rules in the build's run or in the sweep, whose row names the pull request.
+    const build = step === "risk_judge.decision" ? [...byTask.values()].find((b) => b.run === row.run_id || (b.pr !== undefined && b.pr === row.pr)) : byTask.get(task);
     if (build === undefined) continue;
     if (step === "review.posted") {
       if (build.firstReview === undefined && (row.state === "success" || row.state === "failure")) build.firstReview = row.state === "success" ? "pass" : "fail";
       continue;
     }
+    if (row.harm !== undefined && (step === "risk_judge.decision" || row.run_id === build.run)) {
+      build.harms = [...new Set([...(build.harms ?? []), row.harm as BuildHarm])];
+      continue;
+    }
     // A refused attempt did no work: the account was out of quota before it began.
     if (row.run_id !== build.run || row.usage_refused === true) continue;
     if (step === "implement.scope_needed") build.scopeStop = true;
+    else if (step === "pr.opened") {
+      build.opened = true;
+      if (typeof row.pr === "string") build.pr = row.pr;
+    }
     else {
       if (row.provider === "codex" && text(row.session_id) !== "") build.threads = [...new Set([...(build.threads ?? []), text(row.session_id)])];
       if (!BUILD_STEPS.has(step)) continue;
       build.provider ??= text(row.provider) || "claude";
+      if (trial.removal !== undefined) build.model ??= text(row.served_model) || text(row.model) || "unknown";
       build.sessions = [...(build.sessions ?? []), text(row.session_id)];
       const input = attemptInput(row);
       if (input === undefined) build.gap = "token usage not reported";
@@ -422,8 +487,14 @@ const differenceOf = (value: number, variance: number): Difference => {
   return { value, low: value - half, high: value + half };
 };
 
+const standardError = (d: Difference): number => (d.high - d.value) / Z95;
+
 export interface ProviderComparison { provider: string; offered: number; withheld: number; tokens?: Difference }
 export interface ShareComparison { offered: number; withheld: number; offeredBuilds: number; withheldBuilds: number; difference?: Difference }
+
+/** The difference is taken inside each model, and inside the builds drawn at one share, and weighted by its builds. So a
+ *  model or a day that lands more often on one side doesn't pass for an effect. `models` says how the builds fell. */
+export interface FirstTimeComparison extends ShareComparison { models: Array<{ model: string; offered: number; withheld: number }> }
 
 export interface TrialComparison {
   builds: number;
@@ -432,6 +503,10 @@ export interface TrialComparison {
   providers: ProviderComparison[];
   scopeStops: ShareComparison;
   firstReviews: ShareComparison;
+  /** For a removal trial: builds that opened a pull request and passed its first review. */
+  firstTime?: FirstTimeComparison;
+  /** For a removal trial: builds that something went wrong with, and how many of them had a secret in a push. */
+  harms?: ShareComparison & { offeredSecrets: number; withheldSecrets: number };
   /** Builds a verdict needs for the expected fall, from the spread found. */
   buildsNeeded?: number;
   unmeasured: Map<string, number>;
@@ -450,6 +525,35 @@ function compareShares(builds: readonly TrialBuild[], happened: (build: TrialBui
   const variance = offered.share * (1 - offered.share) / offered.n + withheld.share * (1 - withheld.share) / withheld.n;
   return { offered: offered.share, withheld: withheld.share, offeredBuilds: offered.n, withheldBuilds: withheld.n,
     ...(offered.n > 1 && withheld.n > 1 ? { difference: differenceOf(offered.share - withheld.share, variance) } : {}) };
+}
+
+const passedFirstTime = (build: TrialBuild): boolean => build.opened === true && build.firstReview === "pass";
+
+const modelOf = (build: TrialBuild): string => build.model ?? "unknown";
+
+function groupsBy(builds: readonly TrialBuild[], keyOf: (build: TrialBuild) => string): Array<{ key: string; own: TrialBuild[] }> {
+  return [...new Set(builds.map(keyOf))].sort().map((key) => ({ key, own: builds.filter((build) => keyOf(build) === key) }));
+}
+
+function compareFirstTime(builds: readonly TrialBuild[]): FirstTimeComparison {
+  const compared = groupsBy(builds, (build) => `${modelOf(build)} ${build.drawnAt ?? ""}`).map(({ own }) => compareShares(own, passedFirstTime))
+    .flatMap((share) => share.difference === undefined ? [] : [{ ...share, difference: share.difference }]);
+  const all = compared.reduce((sum, share) => sum + share.offeredBuilds + share.withheldBuilds, 0);
+  let value = 0;
+  let variance = 0;
+  for (const share of compared) {
+    const weight = (share.offeredBuilds + share.withheldBuilds) / all;
+    value += weight * share.difference.value;
+    variance += (weight * standardError(share.difference)) ** 2;
+  }
+  const { difference: _pooled, ...pooled } = compareShares(builds, passedFirstTime);
+  return { ...pooled, ...(all > 0 ? { difference: differenceOf(value, variance) } : {}),
+    models: groupsBy(builds, modelOf).map(({ key, own }) => ({ model: key, offered: own.filter((b) => b.offered).length, withheld: own.filter((b) => !b.offered).length })) };
+}
+
+function compareHarms(builds: readonly TrialBuild[]): NonNullable<TrialComparison["harms"]> {
+  const secrets = (offered: boolean): number => builds.filter((b) => b.offered === offered && b.harms?.includes("secret")).length;
+  return { ...compareShares(builds, (build) => build.harms !== undefined), offeredSecrets: secrets(true), withheldSecrets: secrets(false) };
 }
 
 /** Compare the sides. Tokens are compared inside each provider first, because providers differ far more than sides do. */
@@ -488,6 +592,7 @@ export function compareTrial(builds: readonly TrialBuild[], trial: ArmTrial): Tr
     // A build that never reported a result can't have stopped for scope, and says nothing about the map.
     scopeStops: compareShares(builds.filter((b) => b.provider !== undefined || b.scopeStop), (b) => b.scopeStop === true),
     firstReviews: compareShares(builds.filter((b) => b.firstReview !== undefined), (b) => b.firstReview === "pass"),
+    ...(trial.removal === undefined ? {} : { firstTime: compareFirstTime(builds), harms: compareHarms(builds) }),
   };
 }
 
@@ -498,6 +603,28 @@ const percent = (logDifference: number): string => {
 const points = (share: number): string => `${share > 0 ? "+" : ""}${(share * 100).toFixed(1)}`;
 const tokenChange = (d: Difference): string => `${percent(d.value)} (95% ${percent(d.low)} to ${percent(d.high)})`;
 const pointChange = (d: Difference): string => `${points(d.value)} points (95% ${points(d.low)} to ${points(d.high)})`;
+
+/** How far beyond chance a loss must be to end a trial early. Strict, because the trial is looked at every day. */
+const HARM_Z = 3;
+
+/** Whether builds without it already do worse beyond doubt: fewer pass the first time, or more go wrong. A difference is with
+ *  minus without. */
+const harmShown = ({ firstTime, harms }: TrialComparison): boolean =>
+  (firstTime?.difference !== undefined && firstTime.difference.value - HARM_Z * standardError(firstTime.difference) > 0) ||
+  (harms?.difference !== undefined && harms.difference.value + HARM_Z * standardError(harms.difference) < 0);
+
+/** More secrets without it than with it end the trial, whatever chance could explain. */
+const moreSecrets = (harms: TrialComparison["harms"]): boolean => harms !== undefined && harms.withheldSecrets > harms.offeredSecrets;
+
+/** Something that every build gets goes only when the interval rules out a loss of `loss` first-time passes, and builds
+ *  without it neither read more tokens, nor stop more often for scope, nor go wrong more often. Too few builds to tell keeps it. */
+function decideRemoval({ tokens, scopeStops, firstTime, harms }: TrialComparison, removal: RemovalRule): TrialVerdict["verdict"] {
+  const noLoss = firstTime?.difference !== undefined && firstTime.difference.high < removal.loss;
+  const savesTokens = tokens !== undefined && tokens.high < 0;
+  const savesStops = scopeStops.difference !== undefined && scopeStops.difference.high < 0;
+  const preventsHarm = (harms?.difference !== undefined && harms.difference.high < 0) || moreSecrets(harms);
+  return noLoss && !savesTokens && !savesStops && !preventsHarm ? "remove" : "keep";
+}
 
 /** Keep only what is shown to help: fewer scope stops, or fewer tokens by the trial's own bar where it has one. Never with
  *  more failed first reviews, nor with more tokens where tokens are not what it is for. */
@@ -511,7 +638,10 @@ export function decideTrial(comparison: TrialComparison, trial: ArmTrial): Pick<
     `input tokens ${tokens === undefined ? "not comparable" : tokenChange(tokens)}`,
     `scope stops ${scopeStops.difference === undefined ? "not comparable" : pointChange(scopeStops.difference)}`,
     `first reviews passed ${firstReviews.difference === undefined ? "not comparable" : pointChange(firstReviews.difference)}`,
+    ...(trial.removal === undefined ? [] : [`passed the first time ${comparison.firstTime?.difference === undefined ? "not comparable" : pointChange(comparison.firstTime.difference)}`,
+      `went wrong ${comparison.harms?.difference === undefined ? "not comparable" : pointChange(comparison.harms.difference)}`]),
   ].join("; ");
+  if (trial.removal !== undefined) return { verdict: decideRemoval(comparison, trial.removal), reason: found };
   return { verdict: (fewerTokens || fewerStops) && !worseReviews && !moreTokens ? "keep" : "remove", reason: found };
 }
 
@@ -551,6 +681,12 @@ function comparisonLines(comparison: TrialComparison, trial: ArmTrial): string[]
       (comparison.buildsNeeded === undefined ? "" : `; the spread found asks for ${comparison.buildsNeeded} builds`)]),
     shares("stopped for missing scope", comparison.scopeStops),
     shares("first review passed", comparison.firstReviews),
+    ...(comparison.firstTime === undefined ? [] : [
+      shares("opened a pull request and passed its first review", comparison.firstTime),
+      `  builds by model, with and without: ${comparison.firstTime.models.map((m) => `${m.model} ${m.offered} and ${m.withheld}`).join(", ") || "none"}`,
+    ]),
+    ...(comparison.harms === undefined ? [] : [shares("commit or pull request refused, stopped by the risk judge, or a secret found", comparison.harms),
+      `  secrets found in a push: ${comparison.harms.offeredSecrets} with and ${comparison.harms.withheldSecrets} without`]),
     ...(comparison.unmeasured.size === 0 ? [] : [`  unmeasured, on neither side: ${[...comparison.unmeasured].map(([why, n]) => `${n} ${why}`).join(", ")}`]),
   ];
 }
@@ -562,25 +698,36 @@ export function reportTrial(state: TrialState, trial: ArmTrial, now: Date): Tria
   if (verdict?.verdict === "remove") {
     return { state: { ...state, builds: [] }, lines: [`${trial.label}: REMOVED on ${verdict.at.slice(0, 10)}, no task gets it: ${verdict.reason}`] };
   }
+  const { removal } = trial;
+  if (verdict !== undefined && removal !== undefined) {
+    return { state: { ...state, builds: [] }, lines: [`${trial.label}: KEPT on ${verdict.at.slice(0, 10)}, every build gets it: ${verdict.reason}`] };
+  }
   const began = Date.parse(trial.from);
-  if (verdict === undefined && (state.builds.length >= trial.builds || now.getTime() - began >= trial.days * DAY_MS)) {
-    const counted = state.builds.slice(0, trial.builds);
+  // A removal trial counts the builds that got a result.
+  const own = removal === undefined ? state.builds : state.builds.filter((b) => b.provider !== undefined);
+  const looked = verdict === undefined && removal !== undefined ? compareTrial(own, trial) : undefined;
+  const enough = removal !== undefined && own.length >= removal.harmAfter;
+  // A secret is not left to wait for enough builds.
+  const harmed = looked !== undefined && (moreSecrets(looked.harms) || (enough && harmShown(looked)));
+  if (verdict === undefined && (harmed || own.length >= trial.builds || now.getTime() - began >= trial.days * DAY_MS)) {
+    const counted = own.slice(0, trial.builds);
     const comparison = compareTrial(counted, trial);
-    const written: TrialVerdict = { ...decideTrial(comparison, trial), at: now.toISOString(), builds: counted.length };
+    const written: TrialVerdict = { ...decideTrial(comparison, trial), ...(harmed ? { verdict: "keep" as const } : {}), at: now.toISOString(), builds: counted.length };
     const { tokens, scopeStops, firstReviews } = comparison;
     return {
       state: { ...state, builds: [], verdict: written }, written,
       row: { step: trial.verdictStep, verdict: written.verdict, reason: written.reason, builds: written.builds, arm_unit: TASK_ARM_UNIT, arm_epoch: trial.epoch,
         unmeasured: Object.fromEntries(comparison.unmeasured), tokens_log_difference: tokens ?? null,
         scope_stop_difference: scopeStops.difference ?? null, first_review_difference: firstReviews.difference ?? null },
-      lines: [`${trial.label}: VERDICT ${written.verdict} after ${written.builds} first builds; the next build follows it`,
+      lines: [`${trial.label}: VERDICT ${written.verdict} after ${written.builds} first builds; the next build follows it${harmed ? " (ended early: builds without it did worse)" : ""}`,
         ...comparisonLines(comparison, trial), ...orientationLines(counted, trial.label)],
     };
   }
   const since = now.getTime() - trial.days * DAY_MS;
-  const builds = verdict === undefined ? state.builds : state.builds.filter((b) => Date.parse(b.at) >= since);
+  const builds = verdict === undefined ? own : own.filter((b) => Date.parse(b.at) >= since);
   const head = verdict === undefined
     ? `${trial.label} trial: ${builds.length} of ${trial.builds} first builds since ${trial.from.slice(0, 10)}. These figures are not yet a result:`
     : `${trial.label}: kept on ${verdict.at.slice(0, 10)}; first builds of the last ${trial.days} days, a tenth of them without it:`;
-  return { state: { ...state, builds }, lines: [head, ...comparisonLines(compareTrial(builds, trial), trial), ...orientationLines(builds, trial.label)] };
+  const cleared = removal !== undefined && enough ? { cleared: state.cleared ?? now.toISOString() } : {};
+  return { state: verdict === undefined ? { ...state, ...cleared } : { ...state, builds }, lines: [head, ...comparisonLines(compareTrial(builds, trial), trial), ...orientationLines(builds, trial.label)] };
 }
