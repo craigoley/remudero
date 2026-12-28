@@ -40,12 +40,18 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
  * spend). A step some live reader still counts over ended work is left out, and says so by its absence:
  * `sweep.base_reproduction` (main's known reds), `sweep.review_admitted` and `review.pending_posted` (measured waits),
  * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
+ * W1-T19725: nor may `ratify.approved` leave, by which a proposal is known to be filed, nor `fix.scope_amendment`, by
+ * which a task's amendment is found again after its pull request merged.
  * A CLOSED pull request keeps its rows: it can be reopened on the same head.
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
   "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
+  // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
+  "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
+  "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
