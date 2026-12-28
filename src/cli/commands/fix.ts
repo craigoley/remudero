@@ -1363,6 +1363,7 @@ async function runGeneratorFixForCiFailures(opts: {
       try {
         return { ...refused, discardedPaths: await discardGeneratorOutput(opts.worktreePath, carried) };
       } catch (discardError) {
+        // The refusal row names this failure, and the next gate still stands down on what is left in the tree.
         return { ...refused, discardError: String(discardError) };
       }
     }
