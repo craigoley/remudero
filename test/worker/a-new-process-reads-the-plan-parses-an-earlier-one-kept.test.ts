@@ -1,7 +1,7 @@
 // A run child parsed the whole plan again although the child before it had parsed the same bytes: the parses are now kept
 // on disk, by content hash and engine. Each test makes a new cache for each "process", as a new process has.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -144,6 +144,8 @@ test("a revision store with a name keeps its parses, and one without a name keep
   } finally { stop(); }
 });
 
+const readConfig = (): string | undefined => existsSync(configPath()) ? readFileSync(configPath(), "utf8") : undefined;
+let configBefore: string | undefined;
 const noSignals = { on() {}, off() {} };
 const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) };
 const RESULT: RunResult = { taskId: "W1-T1", runId: "r1", merged: false, costUsd: 0, verdict: "no_pr" };
@@ -170,6 +172,9 @@ test("a run child fills the store under its instance's state and stops using it 
     return errors.join("");
   };
   mkdirSync(dirname(configPath()), { recursive: true });
+  // The fast tests share one process: a config left behind here would be read by the test files after this one.
+  configBefore = readConfig();
+  t.after(() => { if (configBefore === undefined) rmSync(configPath(), { force: true }); else writeFileSync(configPath(), configBefore); });
   writeFileSync(configPath(), JSON.stringify({ claudeBin: "/bin/true", root }));
   await child("run-kept", () => loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml"));
   assert.deepEqual(readdirSync(kept), ["house%20plan%2Ftasks.yaml.v8"]);
@@ -180,4 +185,8 @@ test("a run child fills the store under its instance's state and stops using it 
   writeFileSync(configPath(), "{");
   const said = await child("run-unkept", () => loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml"));
   assert.match(said, /the kept plan parses are not used: SyntaxError/);
+});
+
+test("W1-T19779: the config a run child test wrote is gone before the next test file reads it", () => {
+  assert.equal(readConfig(), configBefore);
 });
