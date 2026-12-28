@@ -25,10 +25,13 @@ import type {
  *
  * No fixed threshold. Two signals, each judged against the fleet's own history with `ownHistoryBound`:
  *   - STRANDED: time since the first start of the task's current episode with no `pr.opened` or merge, while every
- *     terminal verdict since then is non-worker. Bound: the p90 of start-to-PR spans of tasks that reached a PR.
+ *     terminal verdict since then is non-worker. Bound: the p99 of start-to-PR spans of tasks that were interrupted
+ *     the same way and still reached a PR. While too few of those are known, of every task that reached one.
  *   - PASSED OVER: fresh implement starts of equal-or-lower-priority tasks while the task was resumable (its last
- *     verdict a handoff or yield) or its breaker was tripped. Bound: the p90 pass-over count of resumable tasks that
+ *     verdict a handoff or yield) or its breaker was tripped. Bound: the p99 pass-over count of resumable tasks that
  *     did resume.
+ * MEASURED 2026-12-28: the bound was the p90 of every task that reached a PR. Few of those are ever interrupted, so it fired
+ * on ordinary recovery: 25 alarms in 5 days, all with the breaker clear, and the fleet then merged 20 of the 25 itself.
  * A task with any attributable worker failure is out of scope: the breaker and the lifetime judge own that case.
  *
  * The bound is computed from the ledger rows the detector is handed, not from a learned store: the population (PR
@@ -49,6 +52,9 @@ export const STRANDED_TASK_POLICY: FleetFlowPolicy = {
   maxSamples: 288,
   longMs: 7 * DAY_MS,
 };
+
+/** One recovered task in a hundred may exceed the bound: a p90 alarms on one in ten, however healthy the fleet is. */
+const STRANDED_QUANTILE = 0.99;
 
 /** Every ledger step this detector reads. */
 export const STRANDED_TASK_INPUTS = [
@@ -123,6 +129,7 @@ export function strandedTaskDetector(options: StrandedTaskOptions = {}): FleetFl
         .sort((a, b) => rowMs(a) - rowMs(b));
       const open = new Map<string, Episode>();
       const spans: number[] = [];
+      const recovered: number[] = [];
       const gaps: number[] = [];
       const fresh: { ms: number; task: string }[] = [];
       const priorityOf = options.priorityOf ?? (() => undefined);
@@ -150,7 +157,11 @@ export function strandedTaskDetector(options: StrandedTaskOptions = {}): FleetFl
             break;
           }
           case "pr.opened":
-            if (episode) spans.push((ms - episode.startMs) / MS_PER_MINUTE);
+            if (episode) {
+              const span = (ms - episode.startMs) / MS_PER_MINUTE;
+              spans.push(span);
+              if (episode.causes.size > 0 && !episode.worker) recovered.push(span);
+            }
             open.delete(task);
             break;
           case "verdict.merged":
@@ -189,8 +200,8 @@ export function strandedTaskDetector(options: StrandedTaskOptions = {}): FleetFl
         }
       }
 
-      const strandedBound = ownHistoryBound(spans, policy);
-      const passBound = ownHistoryBound(gaps, policy);
+      const strandedBound = ownHistoryBound(recovered, policy, STRANDED_QUANTILE) ?? ownHistoryBound(spans, policy, STRANDED_QUANTILE);
+      const passBound = ownHistoryBound(gaps, policy, STRANDED_QUANTILE);
       const out: FleetFlowFinding[] = [];
       for (const [task, episode] of open) {
         if (episode.worker || episode.causes.size === 0) continue;

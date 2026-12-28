@@ -1301,6 +1301,31 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
   return prerequisiteOutcomeBlock === "" ? reconPrompt : `${reconPrompt}\n\n${prerequisiteOutcomeBlock}`;
 }
 
+/** W1-T19589: how a run's recon is briefed. Without one the worker is asked for the repository's remote, history and shape. */
+export interface TaskReconBrief {
+  /** The prompt ends with the line that names the code map. */
+  codeMap: boolean;
+}
+
+/** W1-T19589: ask for what the builder can't print for itself in one command: the code around this task. The three
+ *  headings stay, because `parseReconReport` reads them and only OBSERVED and COULDN'T-VERIFY reach the builder. */
+function renderTaskReconBrief(brief: TaskReconBrief): string {
+  return "You are a RECON worker. Do NOT modify anything. A builder starts on the task below as soon as you " +
+    "report, and may change only the files that the task's record lists. Read the task's record first, then this " +
+    "checkout, READ-ONLY, and put under OBSERVED, one finding per line with its path and line number:\n" +
+    "1. CHANGES: every file the task has to change, and which symbol in it.\n" +
+    "2. IMPORTERS: for each of those files, the files that import it or call the symbol.\n" +
+    "3. TESTS: the tests that cover those files, and any test or script that pins their text, their size or a count of them.\n" +
+    "4. LEFT OUT: every file from 1 to 3 that has to change with the task and that the record's own `files:` list leaves " +
+    "out, with the reason it has to change. Write `LEFT OUT: none` when there is none.\n" +
+    "5. CITED: check every file, line and symbol that the record cites against this checkout. Name each one that has " +
+    "moved, changed or gone, and where it is now. Write `CITED: all hold` when all of them do.\n" +
+    (brief.codeMap ? "The CODE MAP named at the end of this prompt lists every importer, tests included: search it for 2 and 3 before anything else.\n" : "") +
+    "Report only what you read here, and put what you could not settle under COULDN'T-VERIFY. The builder can print the " +
+    "remote, the history and the file tree itself, so leave them out. Use whichever of your available tools does this — " +
+    "do not assume a shell.";
+}
+
 /**
  * Render the RECON worker's prompt (W1-T37, W1-T2632): fixed read-only instructions, optional
  * task identity, optional task-record context, the generated PLAN INDEX, and operator notes.
@@ -1316,6 +1341,7 @@ export function renderReconPrompt(
   task?: Pick<Task, "id" | "title"> & { catalog?: "public" | "ops" },
   recordPath?: string,
   contract?: TaskRecordContract,
+  brief?: TaskReconBrief,
 ): string {
   return [
     // W1-T3656: NAME WHAT TO OBSERVE, NEVER WHICH BINARY TO RUN. This used to say "git remote
@@ -1323,10 +1349,10 @@ export function renderReconPrompt(
     // the allowlisted check-runner instead of a shell cannot follow literally, and which
     // therefore pinned this lane to Claude. The observations are identical; each provider
     // satisfies them with the tools it has (a shell, or run_check plus Glob for the tree).
-    "You are a RECON worker. Do NOT modify anything. Inspect the current git " +
+    (brief !== undefined ? renderTaskReconBrief(brief) : "You are a RECON worker. Do NOT modify anything. Inspect the current git " +
       "repository READ-ONLY and report what you observe: its remote, its recent commit " +
       "history, and the shape of the working tree. Use whichever of your available tools " +
-      "does that — do not assume a shell. Output one report:\n" +
+      "does that — do not assume a shell.") + " Output one report:\n" +
       "RECON REPORT\nOBSERVED: <commands + key output>\nINFERRED: <conclusions>\n" +
       "COULDN'T-VERIFY: <unconfirmed>\n" +
       // W1-T105: recon is read-only and out-of-scope by construction, so a genuine

@@ -1,6 +1,7 @@
 /**
  * W1-T17998: a research follow-up whose draft would only write a note is declined by the fleet lane, with its question
- * in the row, instead of being handed to `rmd approve` and built.
+ * in the row, instead of being handed to `rmd approve` and built. Its criteria 2 and 4, below, now hold for every draft
+ * but a recon: one that owes no test is declined whatever its words, its kind or the files it lists.
  */
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,10 +30,10 @@ const followup = (n: number, text: string, files?: string[], type = "research"):
   ...(files ? { files } : {}),
 });
 
-const draftYaml = (files?: string[]) => [
-  "- id: W1-T90001", "  title: a drafted follow-up", "  repo: remudero", "  depends_on: []", "  type: implement", "  verify: auto", "  risk: low",
+const draftYaml = (files?: string[], type = "implement", proof = "grep: written") => [
+  "- id: W1-T90001", "  title: a drafted follow-up", "  repo: remudero", "  depends_on: []", `  type: ${type}`, "  verify: auto", "  risk: low",
   "  status: queued", ...(files ? ["  files:", ...files.map((file) => `    - ${file}`)] : []),
-  "  acceptance:", '    - claim: "it is written"', '      proof: "grep: written"', "",
+  "  acceptance:", '    - claim: "it is written"', `      proof: "${proof}"`, "",
 ].join("\n");
 
 function lane(t: TestContext, findings: Finding[], mergedLastDay = 50) {
@@ -123,6 +124,7 @@ test("W1-T17998 criterion 4: every other finding is filed as before", (t) => {
     ["a draft that lists a code file", followup(403, QUESTION, [...note, "src/lib/shards.ts"])],
     ["a draft that lists a test file", followup(404, QUESTION, [...note, "test/daemon/shards.test.ts"])],
     ["a draft with no file list", followup(405, QUESTION)],
+    ["a draft that holds no task", { ...followup(410, QUESTION), yaml: "[]\n" }],
     ["a draft nobody can read", { ...followup(406, QUESTION), yaml: "- id: [" }],
     ["a summary in another shape", { ...followup(407, QUESTION, note), summary: QUESTION }],
     ["a nested Markdown file outside the note folders", followup(408, QUESTION, ["src/lib/README.md"])],
@@ -133,4 +135,51 @@ test("W1-T17998 criterion 4: every other finding is filed as before", (t) => {
     assert.deepEqual([pass.filed, pass.notes], [[finding.id], undefined], name);
   }
   assert.equal(noteOnlyQuestion(followup(409, QUESTION), draftYaml(note)), QUESTION, "positive control: only the draft's files differ");
+});
+
+test("a follow-up whose draft is only a recon is declined, whatever its words, its kind or the code it reads", (t) => {
+  const note = ["docs/recon/note.md"];
+  const recons: Array<[string, Finding]> = [
+    ["a module's name reads as a fault word", { ...followup(501, "locate the conflict-gardener and the refused-edit code", note), yaml: draftYaml(note, "recon") }],
+    ["a task follow-up", { ...followup(502, QUESTION, note, "task"), yaml: draftYaml(note, "recon") }],
+    ["a draft that lists the code it reads", { ...followup(503, QUESTION), yaml: draftYaml([...note, "src/lib/shards.ts"], "recon") }],
+    ["a draft with no file list", { ...followup(504, QUESTION), yaml: draftYaml(undefined, "recon") }],
+  ];
+  for (const [name, finding] of recons) {
+    const l = lane(t, [finding]);
+    const pass = triageFleetLane(l.deps());
+    assert.deepEqual([pass.filed, pass.notes], [[], [finding.id]], name);
+    l.append("panel.proposal_restored", finding.id, T0 + MIN);
+    assert.deepEqual(triageFleetLane(l.deps(T0 + 2 * MIN)).filed, [finding.id], `${name}: a restore still files it`);
+  }
+});
+
+test("a drafted recon is still filed when it writes a test, comes with other work, or is no follow-up", (t) => {
+  const note = ["docs/recon/note.md"];
+  const kept: Array<[string, Finding]> = [
+    ["a recon that lists a test", { ...followup(601, QUESTION), yaml: draftYaml([...note, "test/daemon/shards.test.ts"], "recon") }],
+    ["a recon that owes a test and lists only the code", { ...followup(605, QUESTION), yaml: draftYaml(["src/lib/shards.ts"], "recon", "unit test: the shard rows have one writer") }],
+    ["a recon drafted with a build", { ...followup(602, QUESTION), yaml: draftYaml(note, "recon") + draftYaml(["src/lib/shards.ts"]).replace("W1-T90001", "W1-T90002") }],
+    ["another kind of finding", { id: "proof-debt:W1-T2", summary: "follow-up harvest [research]: x — from W1-T2 (run r)", yaml: draftYaml(note, "recon") }],
+    ["a summary in another shape", { ...followup(603, QUESTION), summary: QUESTION, yaml: draftYaml(note, "recon") }],
+    ["a diagnosis of a fault", { ...followup(604, "trace why the shard test fails on a busy host"), yaml: draftYaml(note, "diagnose") }],
+  ];
+  for (const [name, finding] of kept) {
+    const l = lane(t, [finding]);
+    const pass = triageFleetLane(l.deps());
+    assert.deepEqual([pass.filed, pass.notes], [[finding.id], undefined], name);
+  }
+});
+
+test("work that a later recon restates is filed, and only the recon is declined", (t) => {
+  const path = "src/lib/shards.ts";
+  const from = (n: number, text: string) => ({ id: `followup:W1-T7-179700000000${n}:2026-12-22T00:00:00.000Z:0`,
+    summary: `follow-up harvest [task]: ${text} — from W1-T7 (run W1-T7-179700000000${n}, https://github.com/o/r/pull/7)` });
+  const build: Finding = { ...from(0, `fix the retry count in ${path}`), yaml: draftYaml([path]) };
+  const recon: Finding = { ...from(1, `find why the retry count in ${path} drifts`), yaml: draftYaml(["docs/recon/note.md"], "recon") };
+  const again: Finding = { ...from(2, `count retries once in ${path}`), yaml: draftYaml([path]) };
+  const l = lane(t, [build, recon]);
+  const pass = triageFleetLane(l.deps());
+  assert.deepEqual([pass.filed, pass.notes, pass.merged], [[build.id], [recon.id], []]);
+  assert.deepEqual(triageFleetLane(lane(t, [build, again]).deps()).merged, [build.id], "positive control: two builds on one path still merge");
 });

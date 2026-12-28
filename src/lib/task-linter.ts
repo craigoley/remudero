@@ -7,6 +7,7 @@ import { PlanError, RETIREMENT_REASONS, machineFilingAdmissionViolations, mergeP
 import { isInPlanScope } from "./plan-architect.js";
 import {
   isDemonstrationProof,
+  explainGrepProofRefusal,
   explainUnitTestProofRefusal,
   grepProofTargetRefusal,
   grepProofCanOnlyCertifyComments,
@@ -320,8 +321,11 @@ export function exportsWithoutProductionCaller(
 // ── SIZING (Rule 19) ─────────────────────────────────────────────────────────
 // Count concerns from `files:` and outside modules named in criteria, never criteria (W1-T4, W1-T3E).
 
-/** Extensionless basename with `.test` folded away: a test and its module share one name. */
+/** Extensionless basename with `.test` folded away: a test and its module share one name. A golden verdict is
+ *  always `criteria.yaml`, so its folder names it: a lesson and its own verdict are one concern. */
 export function moduleIdFromPath(path: string): string | undefined {
+  const verdict = /^test\/fixtures\/golden-verdicts\/([^/]+)\/criteria\.yaml$/.exec(path)?.[1];
+  if (verdict !== undefined) return verdict.toLowerCase();
   const m = path.match(/([^/\\]+)\.[A-Za-z0-9]+$/);
   if (!m) return undefined;
   return m[1].replace(/\.test$/, "").toLowerCase();
@@ -802,8 +806,8 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
     let why: string;
     if (/^grep-absent:/i.test(trimmed)) {
-      // W1-T15604: the inverted-verdict sibling of `grep:` shares its parse, so it is refused for the same causes.
       why =
+        explainGrepProofRefusal(trimmed, opts.grepProofTargetKind) ??
         "a `grep-absent:` proof needs an explicit `in <path>` clause naming an in-checkout file " +
         "(no `..` traversal, absolute path, or glob) — not executable as written";
     } else if (isDialectPrefixed(trimmed)) {
@@ -919,11 +923,12 @@ export function proofResolvabilityViolations(
     if (dialect === "unit test" && !looksLikeScenarioNarrative(body)) return; // a plausible single test title
     const claimHead = (c.claim ?? "").slice(0, 60);
     const head = trimmed.slice(0, 80) + (trimmed.length > 80 ? "…" : "");
+    const grepRefusal = prefix === "grep-absent" ? explainGrepProofRefusal(trimmed, opts.grepProofTargetKind) : undefined;
     const remedy =
       dialect === "unit test"
         ? 'name the whole test file ("unit test: test/foo.test.ts") or one exact test title on its own ' +
           '("unit test: exact test title") — never the two joined by ::, which proof-dialect refuses'
-        : 'name a pattern with an `in <path>` clause (e.g. "grep: TODO in src/lib/foo.ts")';
+        : grepRefusal ?? 'name a pattern with an `in <path>` clause (e.g. "grep: TODO in src/lib/foo.ts")';
     violations.push({
       check: "proof-resolvability",
       severity,

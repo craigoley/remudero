@@ -21,6 +21,7 @@ import { COVERAGE_SOURCE_FILE } from "../src/lib/coverage-narrow.ts";
 import { diffWords, emptyReport, NEARBY_TEST_FILE, planSuites, rankByWords, repeatedReds, runPlan } from "../src/lib/nearby-suites.ts";
 import { gateDetailTail, gateTimeoutBin } from "../src/lib/preopen-gate.ts";
 import { redactProofOutput } from "../src/lib/proofExecutor.ts";
+import { discoverSourceTextReaders, readerJoins } from "../src/lib/source-text-readers.ts";
 import { isMainModule, parseArgv } from "./lib/argv.mjs";
 import { ruleSuiteConcurrency, runRuleSuitesConcurrently, spawnSuiteCaptured, suiteCommand } from "./list-rule-suites.mjs";
 import { loadManifest } from "./test-tier-manifest.mjs";
@@ -33,7 +34,7 @@ const DAY_MS = 24 * 60 * 60_000;
 const NO_LIMIT = { lastStartMs: DAY_MS, endMs: DAY_MS };
 
 /** What this checkout's suites are, by its diff with its merge base. Reads git and files, and runs nothing of the head. */
-export function planCheckout(repo, main, part) {
+export function planCheckout(repo, main, part, reds = JSON.parse(readFileSync(RECENT_REDS, "utf8"))) {
   const git = (...args) => {
     const result = spawnSync("git", args, { cwd: repo, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
     if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${(result.stderr || String(result.error?.message ?? result.status)).trim()}`);
@@ -48,10 +49,14 @@ export function planCheckout(repo, main, part) {
   const words = sources.length === 0 ? new Set() : diffWords(git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", base_sha, head_sha, "--", ...sources));
   const texts = function* () { for (const suite of tests) yield [suite, readFileSync(join(repo, suite), "utf8")]; };
   const present = new Set(tests);
+  // A suite may read a workflow or a document too, so its reads are compared with every path of the diff.
+  const touched = git("diff", "--name-only", "-z", "--no-renames", base_sha, head_sha).split("\0").filter(Boolean);
   return planSuites({
     head_sha, base_sha, part, manifest: loadManifest(MANIFEST),
     own: changed.filter((path) => present.has(path)), ranked: words.size === 0 ? [] : rankByWords(words, texts()), rule: listRuleSuites(repo),
-    recent: repeatedReds(JSON.parse(readFileSync(RECENT_REDS, "utf8"))).filter((path) => present.has(path)),
+    recent: repeatedReds(reds).filter((path) => present.has(path)),
+    readers: discoverSourceTextReaders(repo).filter(({ testFile }) => testFile in reds.suites)
+      .filter((reader) => touched.some((path) => readerJoins(reader, path))).map(({ testFile }) => testFile),
     atBase: new Set(paths("ls-tree", "-r", "-z", "--name-only", base_sha)),
   });
 }

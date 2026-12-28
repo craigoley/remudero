@@ -39,6 +39,12 @@ async function withGh<T>(t: TestContext, routes: GhShimRoute[], fn: (calls: () =
   try { return await fn(() => shim.calls()); } finally { process.env.PATH = saved; }
 }
 
+/** One page of the pull request list; `next` is the cursor of the page after it. */
+const listAnswer = (nodes: ListedPullRequest[], next?: string) => JSON.stringify({ data: { repository: { pullRequests: {
+  pageInfo: { hasNextPage: next !== undefined, endCursor: next ?? "end" }, nodes: nodes.map(({ files: _files, ...p }) => p) } } } });
+const filesAnswer = (files: Record<number, ListedPullRequest["files"]>) =>
+  JSON.stringify({ data: { repository: Object.fromEntries(Object.entries(files).map(([pr, nodes]) => [`p${pr}`, { files: { nodes } }])) } });
+
 const commit = (oid: string, committedDate: string, login: string, extra: Record<string, unknown> = {}) =>
   ({ commit: { oid, committedDate, message: "fix(ci): hand fix", parents: { totalCount: 1, nodes: [{ oid: SHA("f") }] }, author: { name: login, user: { login } }, ...extra } });
 
@@ -147,17 +153,43 @@ test("W1-T12836 criterion 2: a merged session PR on a run branch of a task the f
     actor: "craigoley", cause_class: "fleet-run:failed", source: "github", evidence: undefined });
   assert.deepEqual(row.evidence!.files, ["src/lib/sweep.ts", "test/sweep.test.ts"]);
 
-  // The real reader derives it from the PR list it already reads, with the ledger handed in.
+  // The real reader derives it from the pull requests it lists, with the ledger handed in, and reads the files of that one alone.
   const read = await withGh(t, [
+    { when: "files(first:100)", stdout: filesAnswer({ 18001: SESSION_PR.files! }) },
+    { when: "pullRequests(first:100", stdout: listAnswer([SESSION_PR, { ...SESSION_PR, number: 18002, headRefName: "claude/other" }]) },
     { when: "api graphql", stdout: JSON.stringify({ data: { repository: { p7: { ...FLEET_NODE, commits: { nodes: [] } } } } }) },
-    { when: "pr list", stdout: JSON.stringify([SESSION_PR]) },
   ], async (calls) => {
     const r = await readOperatorInterventions({ owner: "acme", repo: "remudero" }, [7], 0, [FLEET_FAILED]);
     assert.match(calls().find((c) => c.includes("api graphql"))!, /additions deletions parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
-    assert.match(calls().find((c) => c.includes("pr list"))!, /number,headRefName,author,createdAt,files,state,mergedAt,mergeCommit/);
+    assert.deepEqual(calls().filter((c) => c.includes("files(first:100)")).map((c) => c.match(/number:\d+/g)), [["number:18001"]]);
     return r;
   });
   assert.deepEqual(read.ok && read.interventions.map((i) => [i.pr, i.kind, i.cause_class]), [[18001, "hand-build", "fleet-run:failed"]]);
+  assert.deepEqual(read.ok && read.interventions[0]!.evidence, found[0]!.evidence, "with the merge commit and the files");
+});
+
+test("the hand-work count reads every pull request opened in its window, not only the newest hundred", async (t) => {
+  const since = Date.parse(T("00:00"));
+  const opened = (number: number, createdAt: string, over: Partial<ListedPullRequest> = {}): ListedPullRequest =>
+    ({ number, headRefName: `run-W1-T1-${number}`, author: { login: "remudero-fleet[bot]" }, createdAt, state: "OPEN", mergedAt: null, ...over });
+  const hand = (number: number, createdAt: string) => opened(number, createdAt, { headRefName: `run-unfiled-${number}`, author: { login: "craigoley" } });
+  const newest = Array.from({ length: 100 }, (_, i) => opened(500 - i, T("11:00")));
+  // The second page ends before the window opened, so no third page is read although there is one.
+  const older = [hand(300, T("02:00")), ...Array.from({ length: 98 }, (_, i) => opened(299 - i, T("01:00"))), hand(200, "2026-11-14T10:00:00Z")];
+  const answers = (files: Record<number, ListedPullRequest["files"]>) => [
+    { when: 'after:"second"', stdout: listAnswer(older, "third") },
+    { when: "pullRequests(first:100, orderBy", stdout: listAnswer(newest, "second") },
+    { when: "files(first:100)", stdout: filesAnswer(files) },
+  ];
+  const read = await withGh(t, answers({ 300: [{ path: "src/lib/sweep.ts" }] }), () => readOperatorInterventions({ owner: "acme", repo: "remudero" }, [], since));
+  assert.deepEqual(read.ok && read.interventions.map((i) => [i.pr, i.kind]), [[300, "unfiled-pr"]], "found on the second page; the one before the window is not counted");
+
+  // A read that did not answer is unknown, never a smaller count.
+  const unread = await withGh(t, answers({}), () => readOperatorInterventions({ owner: "acme", repo: "remudero" }, [], since));
+  assert.deepEqual(unread, { ok: false, reason: "fix-lane PR #300: its changed files are unreadable" });
+  const refused = await withGh(t, [{ when: 'after:"second"', stdout: JSON.stringify({ errors: [{ message: "rate limited" }] }) }, ...answers({})],
+    () => readOperatorInterventions({ owner: "acme", repo: "remudero" }, [], since));
+  assert.deepEqual(refused, { ok: false, reason: "fix-lane pull request page 2 is unreadable" });
 });
 
 test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to the reader and fills new hand pushes' files", async () => {

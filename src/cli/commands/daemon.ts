@@ -14,7 +14,7 @@ import { judgeDiskHeadroom, readDiskFreeBytes } from "../../lib/doctor.js";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileRouted } from "../../lib/spawn-helper.js";
-import { repositoryMaintenanceRunning } from "../../lib/object-reaper.js";
+import { maintenanceRetryDueAt, repositoryMaintenanceRunning } from "../../lib/object-reaper.js";
 import { startedProcessStillRunning } from "../../lib/started-processes.js";
 import { GATEWAY_FETCH_TIMEOUT_MS, setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../lib/sweep.js";
@@ -3716,6 +3716,7 @@ export async function daemonCommand(
         // W1-T117/W1-T356: per-poll half of the boot's orphan sweep.
         sweepOrphans,
         repositoryMaintenanceRunning: () => repositoryMaintenanceRunning(),
+        maintenanceRetryDueAtMs: () => maintenanceRetryDueAt(config.root, policy.values.objectReap),
         repositoryMaintenance: (context) => runRepositoryMaintenanceRung(config, log, context, policy.values.objectReap),
         // W1-T530: per-poll feedback-landing sweep, off the loop (W1-T5620).
         answerLogRequests,

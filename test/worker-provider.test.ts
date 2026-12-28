@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1150,6 +1150,21 @@ function writeCodexHookProfileFixture(root: string, preToolUse: unknown): string
   return settingsFile;
 }
 
+test("a Codex worker's safety hook refuses the tool call when the hook itself fails", () => {
+  const profile = codexPreToolUseProfile(join(REPO_ROOT, "settings", "worker.json")).find((arg) => arg.startsWith("hooks.PreToolUse="))!;
+  const count = (text: string) => profile.split(text).length - 1;
+  assert.ok(count('{type="command",') > 0);
+  assert.equal(count(',timeout=30,onFailure="block"}'), count('{type="command",'), "every handler carries the policy");
+});
+
+test("a Codex run given the committed worker policy gets a hook that exists", () => {
+  // Several judges pass the template itself. Its hook path is a placeholder that no shell can run, so the hook always failed.
+  const profile = codexPreToolUseProfile(join(REPO_ROOT, "settings", "worker.json")).find((arg) => arg.startsWith("hooks.PreToolUse="))!;
+  assert.ok(profile.includes(`bash ${join(REPO_ROOT, "hooks", "deny-floor.sh")} `));
+  assert.ok(!profile.includes("HOOKS_DIR"));
+  assert.ok(existsSync(join(REPO_ROOT, "hooks", "deny-floor.sh")));
+});
+
 test("Codex hook profile fails closed on a PreToolUse entry with an unreadable matcher", () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-codex-hook-profile-"));
   try {
@@ -1167,7 +1182,7 @@ test("Codex hook profile fails closed on a PreToolUse hook that is not a command
   const root = mkdtempSync(join(tmpdir(), "rmd-codex-hook-profile-"));
   try {
     const settingsFile = writeCodexHookProfileFixture(root, [
-      { matcher: "Bash", hooks: [{ type: "prompt", command: "" }] },
+      { matcher: "Bash", hooks: [{ type: "prompt", command: "", onFailure: "block" }] },
     ]);
     assert.throws(
       () => codexPreToolUseProfile(settingsFile),
@@ -1182,7 +1197,7 @@ test("Codex hook profile fails closed on a PreToolUse hook with an invalid timeo
   const root = mkdtempSync(join(tmpdir(), "rmd-codex-hook-profile-"));
   try {
     const settingsFile = writeCodexHookProfileFixture(root, [
-      { matcher: "Bash", hooks: [{ type: "command", command: "./deny-floor.sh", timeout: -5 }] },
+      { matcher: "Bash", hooks: [{ type: "command", command: "./deny-floor.sh", timeout: -5, onFailure: "block" }] },
     ]);
     assert.throws(
       () => codexPreToolUseProfile(settingsFile),
