@@ -160,7 +160,7 @@ const UNRECORDABLE_RATCHET_LINES: readonly string[] = [
  * to close fleet PRs (#4330, #4324, #4343, #4333); workers need the rule in their prompt
  * because spawnWorker uses settingSources: [] rather than loading CLAUDE.md.
  */
-export function ratchetContractLines(): string[] {
+export function ratchetContractLines({ shellless = false }: { shellless?: boolean } = {}): string[] {
   /*
    * Keep baseline-recording gates separate from no-allowlist gates: the latter need repairs,
    * not recorded debt. Name all three; source-text-assertion-census was missed in #4351.
@@ -177,6 +177,12 @@ export function ratchetContractLines(): string[] {
     "  recording 'an ordinary, reviewed outcome, not a defeat'. Record it in THIS commit and re-run",
     "  until both print OK. Deliberate growth is expected; leaving it unrecorded is not.",
     ...UNRECORDABLE_RATCHET_LINES,
+    // W1-T19509: a worker without a shell cannot run the verb, so it is told who does and what that leaves unmeasured.
+    ...(shellless ? [
+      "- YOU HAVE NO SHELL THIS ROUND, so you cannot find or run the census suites your diff joins. The",
+      "  harness runs its census precheck on your saved edits before it commits them. A census you could",
+      "  not run is NOT MEASURED, which is not a pass: say so in your report.",
+    ] : [
     "- THEN ASK WHICH CENSUS SUITES YOUR DIFF JOINS, and run the ones it names:",
     "    rmd census-membership",
     "  A census suite WALKS a population — every tracked src file, every test file, every COMMANDS",
@@ -190,6 +196,7 @@ export function ratchetContractLines(): string[] {
     "  src/lib/dep-review.ts -> negative-reachability-census, a new test/ file -> source-text-census.",
     "  Four of the five, each one a CI cycle that need not have been spent. The fifth,",
     "  instrument-surface, is not in this map — so this narrows the gap, it does not close it.",
+    ]),
     "- IF YOUR DIFF TOUCHES `plan/` AT ALL, ask this before pushing — it costs milliseconds:",
     "    npm run --silent rule15-precheck",
     "  Standing rule 15 makes criteria text Architect-only: a diff that ADDS or EDITS a claim/proof",
