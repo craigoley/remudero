@@ -22946,8 +22946,19 @@ async function retroCommand(
   // W1-T9240: the real attempt owns cancellation; waiting yields to a live async holder.
   // Publication precedes harvest acknowledgements and remains below the dry-run/integrity guards.
   const followupRegistryPath = join(config.root, "state", "inbox-proposals.json");
+  let recordResolvesDependency: ((taskId: string) => boolean) | undefined;
+  try {
+    const plan = await loadPlanAtRefAsync(checkoutRoot, "plan/tasks.yaml", "origin/main");
+    function recordResolves(taskId: string): boolean { return plan.byId.has(taskId); }
+    recordResolvesDependency = recordResolves;
+  } catch (error) {
+    appendLedger(ledgerPath, {
+      run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step: "followup.record_check_unavailable",
+      error: String((error as Error)?.message ?? error),
+    });
+  }
   await withRetroPublicationCancellation(signal => publishFollowupHarvestAsync(gather.followups,
-    { registryPath: followupRegistryPath, ledgerPath }, { signal,
+    { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
 
