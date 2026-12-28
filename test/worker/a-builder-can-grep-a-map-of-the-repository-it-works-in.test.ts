@@ -153,9 +153,14 @@ test("W1-T19586 criterion 5: a map that can't be built leaves the prompt as befo
 
   const outside = ownedFixtureDir(t, "code-map-no-git").dir;
   const rows: unknown[] = [];
-  assert.equal(await prepareCodeMapLine({ id: MAPPED }, { stateDir: outside, worktreePath: outside, repo: "acme/thing" }, (step, fields) => rows.push([step, fields.reason])), "");
+  const notAFolder = join(outside, "file");
+  writeFileSync(notAFolder, "");
+  for (const worktreePath of [outside, notAFolder]) {
+    assert.equal(await prepareCodeMapLine({ id: MAPPED }, { stateDir: outside, worktreePath, repo: "acme/thing" }, (step, fields) => rows.push([step, fields.reason])), "");
+  }
   assert.deepEqual([f.rows.map((row) => [row.step, row.arm, row.reason]), rows],
-    [[["code_map.unavailable", "offered", "git is away"]], [["code_map.unavailable", "git exclude not written"]]]);
+    [[["code_map.unavailable", "offered", "git is away"]], Array(2).fill(["code_map.unavailable", "git exclude not written"])],
+    "a place with no repository, and one where not even the clean-up can work, only lose the map");
 });
 
 test("a new tree's map reads only the files that changed, and says the same as one read from nothing", async (t) => {
