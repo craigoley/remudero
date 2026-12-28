@@ -1799,8 +1799,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       ...(unit.raisedRun ? { raisedRun: true } : {}) });
     if (value === unit.storedCost && home.ino === unit.storedCostIno) return;
     try {
-      const db = home.db;
-      withWriteTransaction(db, home.lease, () => db.prepare("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(costKey(unit), value));
+      const { db, lease } = home;
+      retryBusy(() => withWriteTransaction(db, lease, () => db.prepare("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(costKey(unit), value)));
       unit.storedCost = value;
       unit.storedCostIno = home.ino;
     } catch (error) {
