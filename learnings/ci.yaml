@@ -633,7 +633,8 @@
 
 - id: coverage-ratchet-refusals-repaired-by-hand
   subsystem: ci
-  lifecycle: active
+  # knowledge gardener: retire coverage-ratchet-refusals-repaired-by-hand
+  lifecycle: superseded
   files:
     - "scripts/coverage-ratchet.mjs"
     - "scripts/coverage-baseline.json"
