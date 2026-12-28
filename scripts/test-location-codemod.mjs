@@ -30,11 +30,9 @@ import { randomUUID } from "node:crypto";
 import { posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSync } from "@swc/core";
-import { tsImport } from "tsx/esm/api";
+import { require as tsxRequire } from "tsx/cjs/api";
 import { repoRoot } from "./lib/repo-root.mjs";
 import { rewriteSource as rewriteRepoRoot } from "./test-repo-root-codemod.mjs";
-
-const { loadPlacementData, populationFor, placeFeatures } = await tsImport("../src/lib/test-placement.ts", import.meta.url);
 
 /** The specifier of a static `from "x"`, a side-effect `import "x"`, or a dynamic `import("x")`. */
 const SPECIFIER_RE = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])(\.{1,2}\/[^"'\n]*)\2/g;
@@ -333,6 +331,7 @@ export function folderMembers(folder, root = repoRoot()) {
   }
   const map = resolve(root, "scripts/test-placement/subsystem-map.json");
   if (!existsSync(map)) return members.filter((file) => existsSync(resolve(root, file)));
+  const { loadPlacementData, populationFor, placeFeatures } = tsxRequire(resolve(root, "src/lib/test-placement.ts"), import.meta.url);
   const data = loadPlacementData(root);
   const { population, features } = populationFor(root, data, randomUUID());
   const reviewed = new Map(data.folders.map((row) => [posix.basename(row.testPath), row.folder]));
