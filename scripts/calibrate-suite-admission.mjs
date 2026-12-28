@@ -103,7 +103,7 @@ function defaultPath() {
 }
 
 function readJson(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
     if (!fstatSync(fd).isFile()) throw new Error('expected a regular JSON file');
     return JSON.parse(readFileSync(fd, 'utf8'));
