@@ -177,3 +177,9 @@ test("W1-T19217 criterion 4: the worker that commits its own work, and every cal
   assert.match(asked, /Never delete, skip or weaken a test to make it pass\./);
   assert.match(renderPreopenGatePrompt(step, true), /make the older test pass with a change inside a declared file/);
 });
+
+test("a build may ask for an older test it broke until 15 January 2027", () => {
+  const build = { files: [CODE], harnessOwnsGit: true, askedBefore: false };
+  assert.equal(buildMayAskForTests(build, Date.parse("2027-01-15T21:04:59Z")), true);
+  assert.equal(buildMayAskForTests(build, Date.parse("2027-01-15T21:05:00Z")), false);
+});

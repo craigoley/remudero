@@ -38,7 +38,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } f
 import { copyFile, lstat, mkdtemp, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
@@ -93,6 +93,7 @@ import { currentStallDepth, economicsGaps, economicsRedSet, fixRoundEconomics, r
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FIX_TASK_TYPE, SKILL_WITHHOLDING_SHARE, skillWithheldUnderRetirement, stagedSkillRetirements } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
+import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
@@ -5429,6 +5430,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           ...(generatorResult.discardedPaths ? { discarded_paths: generatorResult.discardedPaths } : {}),
           ...(generatorResult.discardError ? { discard_error: generatorResult.discardError } : {}) });
         deps.log("fix.done", { site: "rung.generator_fix", head_sha: gateRoundStartSha, subtype: "commit_refused" });
+        // Request reviewed scope for this learning lifecycle repair; never publish the refused output directly.
+        const learningDir = relative(opts.worktreePath, resolveRepoLayout(opts.worktreePath).learningsDir);
+        const learningPath = join(learningDir, "testing.yaml");
+        if (!unfiledScope && prNumber !== undefined && gateRoundStartSha !== undefined &&
+            learningDir === "learnings" &&
+            generatorResult.scopeRefusal === new GeneratorScopeRefusedError([learningPath]).message &&
+            generatorResult.discardError === undefined && generatorResult.discardedPaths?.includes(learningPath)) {
+          const amendment = await amendScope([learningPath], generatorResult.discardedPaths, gateRoundStartSha);
+          if (amendment.kind !== "refused") {
+            deps.log("fix.done", { site: "rung.generator_fix", head_sha: gateRoundStartSha, subtype: "scope_amendment_pending" });
+            return finish({ outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" });
+          }
+        }
       }
       if (generatorPush === "refused") continue;
       if (generatorPush) return generatorPush;

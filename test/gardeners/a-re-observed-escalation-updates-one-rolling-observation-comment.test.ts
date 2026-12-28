@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ import {
 import { clockFromIsoFn } from "#src/lib/clock.js";
 import { conditionReobserved, parseIssueCommentsRest } from "#src/lib/issue-revalidation-garden.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 /** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
  *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the

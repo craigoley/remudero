@@ -59,3 +59,14 @@ test(".claude/settings.json registers the session-start hook", () => {
   const ignored = spawnSync("git", ["check-ignore", "-q", ".claude/hooks/session-start.sh"], { cwd: REPO_ROOT });
   assert.equal(ignored.status, 1, ".claude/hooks/session-start.sh must not be git-ignored");
 });
+
+test("an interactive session's safety hook refuses the tool call when the hook itself fails", () => {
+  const { hooks } = JSON.parse(readFileSync(join(REPO_ROOT, ".claude", "settings.json"), "utf8")) as {
+    hooks: Record<string, Array<{ hooks: Array<{ command: string; timeout: number; onFailure?: string }> }>> };
+  const safety = hooks.PreToolUse!.flatMap((entry) => entry.hooks);
+  assert.ok(safety.some((hook) => hook.command.includes("deny-floor.sh")), "the safety hook is still registered");
+  assert.deepEqual(safety.map((hook) => hook.onFailure), safety.map(() => "block"));
+  // A slow check now refuses the call, so its limit leaves room for a stalled machine.
+  assert.ok(safety.every((hook) => hook.timeout >= 30));
+  assert.ok(hooks.SessionStart!.flatMap((entry) => entry.hooks).every((hook) => hook.onFailure === undefined), "a failed set-up step never stops a session");
+});

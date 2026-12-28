@@ -5,6 +5,7 @@
  * fixture rows are the 2026-09-23 console crash loop's own shapes: each boot wrote `cli.invoked`
  * (verb daemon), `daemon.target`, `daemon.paths` and `github_app.token_refreshed`, and no sweep.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ import { LIVENESS_CHECK_MS, livenessInstances, watchInstanceLiveness } from "../
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero-console.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-console";
+escalateIntoPrivate("craigoley/remudero-console");
 
 const HOST = "57f3f3b98b48";
 const LAST_SWEEP = "2026-09-23T21:14:42.000Z";
@@ -173,7 +174,7 @@ test("a registered instance with a stale sweep and repeated boots is escalated o
   assert.deepEqual(opened.map((r) => [r.task_id, r.issue_url]), [["FLEET-console", ISSUE]]);
 });
 
-test("a healthy instance raises nothing", (t) => {
+test("a healthy instance raises nothing", async (t) => {
   const rows: LivenessRow[] = [...healthyBoot(NOW - 50 * 60_000)];
   for (let ms = NOW - 60_000; ms >= NOW - 48 * 60_000; ms -= 80_000) rows.push(sweep(new Date(ms).toISOString()));
   const f = fleet(t, { live: rows });
@@ -184,6 +185,7 @@ test("a healthy instance raises nothing", (t) => {
 
   // W1-T17725: a gateway that just started asks once whether an earlier one left this instance's page open.
   w.tick();
+  await new Promise((resolve) => setImmediate(resolve)); // The async gateway confirms the repository before it lists.
   assert.deepEqual(calls.map((args) => args[0]), ["api"], "one read of the open pages, and no write");
   assert.deepEqual(ledgerSteps(f.ledgerPath), []);
   const [judged] = evaluateFleetLiveness(livenessInstances({ registryPath: f.registryPath, stateBase: f.stateBase }), readLivenessRows, NOW);

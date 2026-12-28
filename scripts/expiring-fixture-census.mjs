@@ -1188,7 +1188,7 @@ export const KNOWN_UNCOVERED_CLOCK_FIELDS = Object.freeze([
  * Pure: callers supply the file list, the reader and the clock, so the suite drives it over a
  * fixture tree with a pinned clock and no repo state.
  */
-export function censusExpiringFixtures({ files, readFile, now, thresholdDays, marginDays = MARGIN_DAYS, readBaseFile }) {
+export function censusExpiringFixtures({ files, sourceFiles = files, readFile, now, thresholdDays, marginDays = MARGIN_DAYS, readBaseFile }) {
   const reported = [];
   const exempt = [];
   const unread = [];
@@ -1198,15 +1198,20 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const jsonRowsByFile = new Map();
   const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
-  // A suite that names a JSON fixture holds this ending, and few suites do.
-  const jsonReaders = [...testTexts].filter(([, source]) => source.includes(".json"));
+  // Reader-only sources do not add their own stamps to the measured population.
+  const jsonReaders = files.some(file => file.startsWith("test/fixtures/") && file.endsWith(".json"))
+    ? [...new Set([...testTexts.keys(), ...sourceFiles])]
+      .filter(file => /^(?:test|scripts|src|contracts)\/.*\.(?:tsx?|mjs|c?js)$/.test(file))
+      .map(file => [file, testTexts.get(file) ?? readFile(file)])
+      .filter(([, source]) => source?.includes(".json"))
+    : [];
 
   for (const file of new Set(files)) {
     const text = testTexts.get(file) ?? readFile(file);
     if (!mayHoldStamp(text)) continue;
     const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
-    const readers = json ? jsonReaders.filter(([suite, source]) =>
-      source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
+    const readers = json ? jsonReaders.filter(([, source]) =>
+      source.includes(file) || source.includes(posix.basename(file))) : [];
     const jsonExempt = json && readers.length > 0 && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const readerSuites = jsonExempt ? readers.map(([suite]) => suite) : undefined;
     const lines = text.split("\n");
@@ -1408,7 +1413,11 @@ export function formatReport({ population, reported, exempt, unread = [], alread
     } else {
       out.push(`expiring-fixture-census: CLEAR -- no crossing met its blocking rule; ${reported.length} crossing(s) reported below:`);
     }
-    for (const r of [...reported].sort((a, b) => a.daysLeft - b.daysLeft)) {
+    if (introduced.length > 0 && inherited.length > 0) {
+      out.push(`  This diff added ${introduced.length} of these ${reported.length}, listed first; the base already had the other ${inherited.length}.`);
+    }
+    const byDate = (a, b) => a.daysLeft - b.daysLeft;
+    for (const r of [...introduced.sort(byDate), ...inherited.sort(byDate)]) {
       const owner = r.inherited === true ? "  [inherited from the base -- NOT this diff]" : "";
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
@@ -1540,6 +1549,14 @@ export function listJsonFixtureFiles(root = "test/fixtures") {
     .sort();
 }
 
+function listFixtureSourceFiles() {
+  return ["test", "scripts", "src", "contracts"].flatMap(root => existsSync(root)
+    ? readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && /\.(?:tsx?|mjs|c?js)$/.test(entry.name))
+      .map(entry => posix.join(entry.parentPath.split("\\").join("/"), entry.name))
+    : []).sort();
+}
+
 /** Tracked ISO-bearing JSON population checked against the classification manifest. */
 export function readTrackedJsonFixtureIsoCounts({ execFile, readFile }) {
   const files = execFile("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
@@ -1608,6 +1625,7 @@ export async function main({
   // The aging scan keeps its filesystem population. The separate ISO report reads tracked paths
   // through execFile, whose exact calls W1-T3272 pins.
   listJsonFixtures = () => listJsonFixtureFiles(),
+  listSourceFiles = () => listFixtureSourceFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
   log = (message) => console.log(message),
@@ -1648,6 +1666,7 @@ export async function main({
   const readBaseFile = baseRef ? baseFileReader(execFile, baseRef, { fromMergeBase: baseRefOverride === undefined }) : undefined;
   const result = censusExpiringFixtures({
     files,
+    sourceFiles: files.some(file => file.endsWith(".json")) ? listSourceFiles() : [],
     readFile,
     now: now(),
     thresholdDays: policy.staleDays,

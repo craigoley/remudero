@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // The registry names a shared repository for a product's alerts, and its visibility is asked first; this file files none.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-console";
+escalateIntoPrivate("craigoley/remudero-console");
 
 const OWNER = "craigoley";
 const PUBLIC = "remudero";

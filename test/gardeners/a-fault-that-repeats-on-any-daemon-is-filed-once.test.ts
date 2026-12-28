@@ -319,6 +319,17 @@ test("W1-T19001: an error step that ended, or that core's own ledger already sho
   assert.deepEqual(judged([failed("site"), ...own])[0], ["deploy.failed"]);
 });
 
+test("an error step that a parked daemon saw last is not filed once another daemon answered later without it", () => {
+  const parked = errors("wild", 135, 11);
+  assert.deepEqual(judged([parked, errors("ops", 953, 11)]), [["repeat.escalation-not-filed"], [undefined]], "both still saw it");
+  const later = (rows: number, newest: number) => errors("ops", rows, newest, { through_hour: 18 });
+  assert.deepEqual(judged([parked, later(953, 11)]), [[], ["stopped"]], "it ended on the daemon that answered for later hours");
+  assert.deepEqual(judged([parked, later(953, 17)]), [["repeat.escalation-not-filed"], [undefined]], "it goes on there");
+  const newDay = errors("ops", 0, 0, { day: "2026-12-24", through_hour: 6 });
+  assert.deepEqual(judged([parked, errors("ops", 953, 11), newDay]), [[], ["no-newer-ends"]], "the new day has not reached the limit");
+  assert.deepEqual(judged([parked, errors("ops", 0, 0, { through_hour: 18 })]), [["repeat.escalation-not-filed"], [undefined]], "a daemon that never had it says nothing about it");
+});
+
 test("a merged task that only mentions an error step covers it for a day, not for a week", () => {
   const rows = [errors("site", 80, 11)];
   const covered = (fields: Partial<Task>, ageMs: number, open = false) => {

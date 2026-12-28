@@ -11,24 +11,28 @@ import { join } from "node:path";
 
 const RUN_TASK = pathToFileURL(join(process.cwd(), "src", "run-task.ts")).href;
 
-function scan(content: string, titles: string[]): { status: number | null; signal: string | null; out: string; err: string } {
+// The limit only has to end a scan that never finishes. Loading run-task.ts takes seconds of CPU before a scan starts, and
+// several times that on a busy host, so all the scans share one child and one generous limit.
+const SCAN_LIMIT_MS = 60_000;
+
+function scanAll(cases: readonly (readonly [content: string, titles: readonly string[]])[]): boolean[] {
   const { NODE_TEST_CONTEXT: _omit, ...env } = process.env;
-  const code = `const m = await import(${JSON.stringify(RUN_TASK)}); process.stdout.write(String(m.declaresProofTitle(${JSON.stringify(content)}, ${JSON.stringify(titles)})));`;
-  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { encoding: "utf8", env, timeout: 10_000 });
-  return { status: run.status, signal: run.signal, out: run.stdout, err: run.stderr.slice(-400) };
+  const code = `const m = await import(${JSON.stringify(RUN_TASK)}); process.stdout.write(JSON.stringify(${JSON.stringify(cases)}.map(([content, titles]) => m.declaresProofTitle(content, titles))));`;
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { encoding: "utf8", env, timeout: SCAN_LIMIT_MS });
+  assert.equal(run.status, 0,
+    `the scan did not finish (signal ${run.signal}, error ${run.error?.message}); its stderr ends: ${run.stderr.slice(-2000)}`);
+  return JSON.parse(run.stdout) as boolean[];
 }
 
 const HANG = 'for (const prefix of ["<!-- note"]) {\n  const body = `${prefix}\\n## Acceptance\\n${REAL}`;\n  assert.ok(body);\n}\n';
 
 test("a proof-title scan finishes on a template whose text holds ## after an expression, and still finds a real title", () => {
-  const stuck = scan(HANG, ["anything"]);
-  assert.equal(stuck.signal, null, `the scan must terminate, not be killed by the timeout: ${stuck.err}`);
-  assert.equal(stuck.out, "false");
-
-  const found = scan(`${HANG}test("the real title", () => {});\n`, ["the real title"]);
-  assert.equal(found.signal, null, found.err);
-  assert.equal(found.out, "true", "a title declared after the template is still found");
-
-  const inTemplate = scan('const t = `${a} test("only text", () => {})`;\n', ["only text"]);
-  assert.equal(inTemplate.out, "false", "a title inside a template's text is not a declaration");
+  const [stuck, found, inTemplate] = scanAll([
+    [HANG, ["anything"]],
+    [`${HANG}test("the real title", () => {});\n`, ["the real title"]],
+    ['const t = `${a} test("only text", () => {})`;\n', ["only text"]],
+  ]);
+  assert.equal(stuck, false);
+  assert.equal(found, true, "a title declared after the template is still found");
+  assert.equal(inTemplate, false, "a title inside a template's text is not a declaration");
 });

@@ -26,18 +26,26 @@
 //   (5) "settled-question" is a named member of the routing outcome (grep-provable directly).
 
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
+  buildGather,
   findSettledQuestion,
   mineFollowups,
+  parseLedger,
+  publishFollowupHarvestAsync,
+  renderGather,
   routeFollowupsToRegistry,
   SETTLED_QUESTIONS,
   TASK_STATUS_FIELD_WRITE_RE,
   type FollowupCandidate,
   type LedgerRecord,
   type SettledQuestionRow,
-} from "../src/lib/retro.js";
-import type { Proposal } from "../src/lib/inbox.js";
+} from "#src/lib/retro.js";
+import type { Proposal } from "#src/lib/inbox.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 /** Same in-memory `updateProposalRegistry`-shaped fake the other followup-family test files use —
  *  read-current/apply-update/return-next-or-null, never touching disk. */
@@ -352,4 +360,138 @@ test("a second routing pass over an already-routed candidate adds nothing (idemp
   assert.equal(second.length, 1);
   assert.equal(second[0]!.routed, true, "still reported as routed (already present), never as a decline");
   assert.equal(reg.state().length, 1, "no duplicate added");
+});
+
+test("record correction naming an absent id is declined as target-record-absent", () => {
+  for (const verb of ["correct", "repair", "re-point", "re-path"]) {
+    const candidate = { ...ORDINARY_CANDIDATE, type: "task" as const,
+      text: `${verb} the plan records for W1-T12a, W1-T2631 and OPS-T42b; plan/tasks.d/W1-T2631-wrong-path.yaml is wrong` };
+    const checked: string[] = [];
+    const reg = fakeRegistry();
+    const outcomes = routeFollowupsToRegistry({ candidates: [candidate], deduped: [], harvestLines: [] }, {
+      registryPath: "/state/inbox-proposals.json", updateRegistry: reg.updateRegistry,
+      recordResolves: id => { checked.push(id); return id === "W1-T12a"; },
+    });
+    assert.equal(outcomes.length, 1);
+    const outcome = outcomes[0]!;
+    assert.equal(outcome.routed, false, verb);
+    assert.ok(!outcome.routed);
+    assert.equal(outcome.arm, "target-record-absent");
+    assert.deepEqual(checked, ["W1-T12a", "W1-T2631", "OPS-T42b"]);
+    for (const id of ["W1-T2631", "OPS-T42b"]) assert.ok(outcome.reason.includes(id));
+    assert.ok(!outcome.reason.includes("W1-T12a"), "only absent ids are named as absent");
+    assert.match(outcome.reason, /no plan record.*origin\/main/);
+    assert.ok(outcome.reason.includes("plan/tasks.yaml"));
+    assert.ok(outcome.reason.includes("plan/tasks.d/<id>-<slug>.yaml"));
+    assert.match(outcome.reason, /re-proposed.*record is filed.*id is fixed by an operator/);
+    assert.equal(reg.calls(), 0);
+  }
+});
+
+test("follow-up naming an absent task without a record correction still routes", () => {
+  for (const text of [
+    "audit the plan record for W1-T2631 before investigating the timeout",
+    "correct the retry timeout in W1-T2631",
+    "repair the notification retry contract after W1-T2631",
+    "repair the plan loader after W1-T2631",
+    "re-point the notification endpoint introduced by W1-T2631",
+    "re-path the notification handler introduced by W1-T2631",
+    "correct the plan record with the wrong path",
+  ]) {
+    const candidate = { ...ORDINARY_CANDIDATE, text };
+    const reg = fakeRegistry();
+    const outcomes = routeFollowupsToRegistry({ candidates: [candidate], deduped: [], harvestLines: [] }, {
+      registryPath: "/state/inbox-proposals.json", updateRegistry: reg.updateRegistry, recordResolves: () => false,
+    });
+    assert.deepEqual(outcomes, [{ candidate, routed: true, proposalId: `followup:${candidate.entryId}` }], text);
+    assert.equal(reg.state().length, 1);
+  }
+});
+
+test("record correction naming only resolvable ids routes as before", () => {
+  const candidate = { ...ORDINARY_CANDIDATE,
+    text: "re-path the plan records for W1-T12a and OPS-T42b to their filed shards" };
+  const harvest = { candidates: [candidate], deduped: [], harvestLines: [] };
+  const before = fakeRegistry();
+  const after = fakeRegistry();
+  const checked: string[] = [];
+  const baseline = routeFollowupsToRegistry(harvest, {
+    registryPath: "/state/inbox-proposals.json", updateRegistry: before.updateRegistry,
+  });
+  const outcomes = routeFollowupsToRegistry(harvest, {
+    registryPath: "/state/inbox-proposals.json", updateRegistry: after.updateRegistry,
+    recordResolves: id => { checked.push(id); return ["W1-T12a", "OPS-T42b"].includes(id); },
+  });
+  assert.deepEqual(checked, ["W1-T12a", "OPS-T42b"]);
+  assert.equal(outcomes[0]!.routed, true);
+  assert.deepEqual(outcomes, baseline);
+  assert.deepEqual(after.state(), before.state());
+});
+
+test("record correction routes exactly as before without a recordResolves dependency", () => {
+  const correction = { ...ORDINARY_CANDIDATE, entryId: "correction",
+    text: "correct the plan record for W1-T2631" };
+  const harvest = {
+    candidates: [correction, SETTLED_QUESTION_CANDIDATE, ACTION_CANDIDATE, ORDINARY_CANDIDATE,
+      { ...ORDINARY_CANDIDATE, entryId: "dispatch", text: "W1-T9103 is ready to implement" },
+      { ...ORDINARY_CANDIDATE, entryId: "lookup", text: "locate the W1-T2631 record" },
+      { ...ORDINARY_CANDIDATE, entryId: "self", text: "implement W1-T9103" }],
+    deduped: [TITLE_DEDUP_CANDIDATE], harvestLines: [],
+  };
+  const without = fakeRegistry();
+  const resolving = fakeRegistry();
+  const outcomes = routeFollowupsToRegistry(harvest, {
+    registryPath: "/state/inbox-proposals.json", updateRegistry: without.updateRegistry,
+  });
+  const baseline = routeFollowupsToRegistry(harvest, {
+    registryPath: "/state/inbox-proposals.json", updateRegistry: resolving.updateRegistry, recordResolves: () => true,
+  });
+  assert.deepEqual(outcomes, baseline, "outcomes include every pre-existing arm and its exact reason");
+  assert.deepEqual(outcomes.map(o => o.routed ? o.proposalId : o.arm), [
+    "title-dedup", "settled-question", "type-not-plan-shaped", "dispatch-only", "record-lookup", "self-referential",
+    "followup:correction", `followup:${ORDINARY_CANDIDATE.entryId}`,
+  ]);
+  assert.deepEqual(without.state(), resolving.state());
+});
+
+test("target-record-absent decline stays in outcomes with routed false and no registry row", async t => {
+  const root = ownedFixtureDir(t, "target-record-absent").dir;
+  const ledgerPath = join(root, "ledger.ndjson");
+  const registryPath = join(root, "inbox-proposals.json");
+  const records: LedgerRecord[] = [{ run_id: "record-correction", task_id: "W1-T9103", ts: new Date().toISOString(),
+    step: "report.followups", entries: [{ type: "task", text: "repair the plan record for W1-T2631" }] }];
+  const harvest = mineFollowups(records, []);
+  assert.equal(harvest.candidates.length, 1);
+  const outcomes = await publishFollowupHarvestAsync(harvest, {
+    registryPath, ledgerPath, recordResolves: () => false,
+  }, { signal: new AbortController().signal });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0]!.candidate, harvest.candidates[0]);
+  assert.equal(outcomes[0]!.routed, false);
+  assert.ok(!outcomes[0]!.routed);
+  assert.equal(outcomes[0]!.arm, "target-record-absent");
+  assert.equal(existsSync(registryPath), false);
+  const marks = parseLedger(readFileSync(ledgerPath, "utf8"));
+  assert.equal(marks.filter(row => row.step === "followup.harvested").length, 1);
+  assert.equal(mineFollowups([...records, ...marks], []).candidates.length, 0);
+});
+
+test("a record check read failure is visible in the next retro report without declining work", t => {
+  const ledgerPath = join(ownedFixtureDir(t, "record-check-retention").dir, "ledger.ndjson");
+  const ts = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  appendLedger(ledgerPath, { run_id: "record-check", task_id: "RETRO", ts,
+    step: "followup.record_check_unavailable", error: "cannot read origin/main:plan/tasks.yaml: missing ref" });
+  appendLedger(ledgerPath, { run_id: "noise", task_id: "RETRO", step: "ci.polling", detail: "x".repeat(4096) });
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2048 }).rotated, true);
+  const ledgerNdjson = readFileSync(ledgerPath, "utf8");
+  assert.ok(!parseLedger(ledgerNdjson).some(row => row.step === "ci.polling"), "positive control: noise was archived");
+  const gather = buildGather({ ledgerNdjson,
+    followupLedgerNdjson: "", learningsMd: "" });
+  assert.deepEqual(gather.followupRecordCheckErrors, [`${ts}: cannot read origin/main:plan/tasks.yaml: missing ref`]);
+  const report = renderGather(gather);
+  assert.match(report, /absent-record routing arm was inactive/);
+  assert.ok(report.includes("cannot read origin/main:plan/tasks.yaml: missing ref"));
+  assert.deepEqual(buildGather({ ledgerNdjson: JSON.stringify({ ts, step: "followup.record_check_unavailable",
+    error: "old read failure" }), sinceTs: ts, learningsMd: "" }).followupRecordCheckErrors, [`${ts}: old read failure`],
+    "publication advances the marker after the failure; its diagnostic must survive that advance");
 });

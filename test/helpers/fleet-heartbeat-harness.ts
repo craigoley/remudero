@@ -6,11 +6,13 @@
 import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installFixtureDuGuard, type FixtureDuCall } from "./fixture-du.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const REAL_SCRIPT = join(REPO_ROOT, "scripts", "fleet-heartbeat.sh");
@@ -83,6 +85,8 @@ export interface BeatOpts {
   prevBeat?: boolean;
   /** The previous beat's timestamp, when `prevBeat` is seeded. Default 2020-01-01T00:00:00Z. */
   prevBeatTs?: string;
+  /** A caller-owned root for successive beats that share the heartbeat's state files. */
+  stateRoot?: string;
   /** Files written under `<root>/state/`, keyed by their path relative to it. */
   stateFiles?: Record<string, string>;
   env?: Record<string, string>;
@@ -122,12 +126,14 @@ export function runBeat(opts: BeatOpts = {}): Beat {
   const rec = mkdtempSync(join(tmpdir(), "fleet-heartbeat-rec-"));
   const binDir = join(dir, "stubbin");
   const scriptsDir = join(dir, "scripts");
-  const root = join(dir, "root");
+  const root = opts.stateRoot ?? join(dir, "root");
   mkdirSync(binDir, { recursive: true });
   mkdirSync(scriptsDir, { recursive: true });
   mkdirSync(join(root, "state"), { recursive: true });
   mkdirSync(join(dir, "home"), { recursive: true });
-  const du = installFixtureDuGuard(binDir, [dir, rec]);
+  const du = opts.stateRoot
+    ? installFixtureDuGuard(binDir, [dir, rec, root])
+    : installFixtureDuGuard(binDir, [dir, rec]);
 
   // THE SUBJECT IS THE COMMITTED FILE. Copied only so INSTALL_DIR is controllable and mutants have
   // something to edit; equality is asserted below so a drifted copy cannot quietly pass.
@@ -145,6 +151,8 @@ export function runBeat(opts: BeatOpts = {}): Beat {
   const scriptPath = join(scriptsDir, "fleet-heartbeat.sh");
   writeFileSync(scriptPath, source, { mode: 0o755 });
   chmodSync(scriptPath, 0o755);
+  mkdirSync(join(dir, "deploy"));
+  copyFileSync(join(REPO_ROOT, "deploy", "scratch-mounts.sh"), join(dir, "deploy", "scratch-mounts.sh"));
 
   if (opts.tsx !== false) {
     mkdirSync(join(dir, "node_modules", ".bin"), { recursive: true });
@@ -266,4 +274,51 @@ export function runBeat(opts: BeatOpts = {}): Beat {
   rmSync(dir, { recursive: true, force: true });
   rmSync(rec, { recursive: true, force: true });
   return beat;
+}
+
+/** Docker answers only the container list and Mounts projections, never full inspect. */
+export function mountTableStub(mounts: Record<string, ReadonlyArray<readonly [source: string, destination: string]>>): string {
+  const quote = (arg: string) => "'" + arg.replaceAll("'", "'\"'\"'") + "'";
+  const ps = Object.keys(mounts).map((name, i) => quote(`id-${i} ${name}`)).join(" ");
+  const tables = Object.entries(mounts).map(([name, rows]) =>
+    `${quote(name)}) printf '%s\\n' ${rows.map((row) => quote(row.join("\t"))).join(" ")} ;;`);
+  return `
+case "$1" in
+  ps) printf '%s\\n' ${ps} ;;
+  inspect)
+    [ "$#" = 4 ] && [ "$3" = --format ] &&
+      [ "$4" = '{{range .Mounts}}{{printf "%s\\t%s\\n" .Source .Destination}}{{end}}' ] || exit 1
+    case "$2" in
+      ${tables.join("\n      ")}
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+`;
+}
+
+export function mountedGcFixture(scope: FixtureScope) {
+  const tree = gitRepo({ scope, kind: "heartbeat-gc-tree" });
+  const { dir: root } = ownedFixtureDir(scope, "heartbeat-gc-root");
+  const repos = join(root, "managed repos");
+  mkdirSync(repos);
+  const registry = join(root, "registry.yaml");
+  writeFileSync(registry, `instances:
+  core:
+    container_name: remudero-daemon
+    state_dir: ${root}
+`);
+  const mounts = {
+    "remudero-daemon": [
+      [tree.dir, "/home/node/Remudero/remudero"],
+      [repos, "/home/node/Remudero/repos"],
+    ],
+  } satisfies Parameters<typeof mountTableStub>[0];
+  const opts: BeatOpts = {
+    dockerStub: mountTableStub(mounts),
+    stateRoot: root,
+    prevBeat: false,
+    env: { RMD_INSTANCE_REGISTRY: registry },
+  };
+  return { tree, repos, root, opts, mounts };
 }
