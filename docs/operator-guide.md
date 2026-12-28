@@ -1287,7 +1287,8 @@ What to watch in the ledger:
 
 - `daemon.spawn_helper`, one row for each boot. `started: true` with the helper's `pid`, or `started: false`
   with a `reason`: `switch_off`, or `start_failed: <message>`. `value` is the switch value (`unset` when none).
-- `spawn.routed`, one row for each routed spawn. `via: helper` is the normal path. `via: direct` with a `reason`
+- `spawn.routed`, one row a minute that counts the ordinary starts through the helper: `starts`, and `by` command, git
+  command and caller. A start that failed, or ran `via: direct`, has a row of its own. `via: direct` with a `reason`
   such as `helper_exited: SIGKILL` means the helper is gone and spawns fork from the daemon again. That costs
   time on the loop but no spawn fails. A request that was in flight when the helper died settles as failed
   with `helper_died_in_flight` and is never run again.
