@@ -234,7 +234,7 @@ export interface ArmTrial {
   /** What the side that is given something gets, for the report. */
   readonly label: string;
   /** The rows that record a side. One that carries `laneField` belongs to another lane, not to a build. */
-  readonly armSteps: readonly string[];
+  readonly steps: readonly string[];
   readonly laneField: string;
   readonly verdictStep: string;
   /** When the first row could be written: the first report reads back to it. */
@@ -315,7 +315,7 @@ const BUILD_STEPS = new Set(["implement.done", "implement.resumed"]);
 
 /** Whether a ledger row says something about a trial's builds. */
 export const isTrialRow = (row: Row, trial: ArmTrial): boolean => typeof row.step === "string" &&
-  (trial.armSteps.includes(row.step) || BUILD_STEPS.has(row.step) || row.step === "recon.done" || row.step === "implement.scope_needed" || row.step === "review.posted");
+  (trial.steps.includes(row.step) || BUILD_STEPS.has(row.step) || row.step === "recon.done" || row.step === "implement.scope_needed" || row.step === "review.posted");
 
 /** The fields of such a row that the trial reads. A posted review carries its whole verdict, which is not kept. */
 export function trialRow(row: Row, trial: ArmTrial): Row {
@@ -342,7 +342,7 @@ export function foldTrialRows(builds: readonly TrialBuild[], rows: readonly Row[
   for (const row of rows) {
     const step = text(row.step);
     const task = text(row.task_id);
-    if (trial.armSteps.includes(step)) {
+    if (trial.steps.includes(step)) {
       const own = row.arm_unit === TASK_ARM_UNIT && row.arm_epoch === trial.epoch && row[trial.laneField] === undefined;
       if (own && task !== "" && !byTask.has(task)) {
         byTask.set(task, { task, run: text(row.run_id), at: text(row.ts), offered: row.arm === "offered" });
