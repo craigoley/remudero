@@ -25853,7 +25853,7 @@ export function buildCiLearningCadenceRunner(deps: {
     try {
       destination = deps.fileShards || deps.landShards ? undefined : ciLearningDestination(deps.root);
     } catch (e) {
-      filingError = String((e as Error)?.message ?? e);
+      filingError = String((e as Error)?.message ?? e); // the run still measures its window; its row says why nothing was filed
     }
     // With a destination, a draft queued for the public plan can never land, so it holds no check back.
     const pendingOrigins = destination ? ciLearningStagedOrigins(deps.root) : (deps.pendingOrigins ?? ciLearningPendingOrigins)(deps.root, deps.checkoutRoot);

@@ -149,6 +149,10 @@ test("a lesson filed in the private plan is judged with the public ones", async 
   const own = { findingId: "ci-learning:1:lint", gate: "lint", watermarkPr: 1 } as never;
   const both = await withDestinationLessons({ status: "measured", lessons: [own] }, h.at);
   assert.deepEqual(both.status === "measured" && both.lessons.map((l) => l.findingId), ["ci-learning:1:lint", "ci-learning:9801:ci-gate"]);
+  const reopened: string[] = [];
+  await run(h.dir, { planOrigins: ["ci-learning:9801:ci-gate"], loadWindow: () => window(9805) as never,
+    fileInDestination: async (drafts) => (reopened.push(...drafts.map((d) => d.findingId)), { filed: [], skipped: [], refused: [] }) });
+  assert.deepEqual(reopened, ["ci-learning:9805#r1:ci-gate"], "its check failed again after it, so the daily run reopens it");
   assert.equal((await withDestinationLessons({ status: "unreadable" }, h.at)).status, "unreadable");
   assert.equal((await withDestinationLessons({ status: "measured", lessons: [] }, { ...h.at, checkoutDir: join(h.dir, "absent") })).status, "unreadable");
 });
