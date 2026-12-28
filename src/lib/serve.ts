@@ -3401,9 +3401,10 @@ export function startIncidentInvariantsMonitor(
   deps: NonNullable<ServeDeps["incidentInvariants"]> & { log?: ServiceOptions["log"] } = {},
 ): (() => void) & { stallProfiler: LoopStallProfiler } {
   const readLedger = deps.readLedger;
-  // W1-T13828: the tail parses and holds only the lines some rule reads.
+  // W1-T13828: the tail parses and holds only the lines some rule reads. It keeps its window across a rotation, which
+  // archives most of those rows: the rules look back minutes to hours, and a busy file rotates every few minutes.
   const liveRows = readLedger ? () => readLedger(ledgerPath)
-    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE });
+    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE, keepAcrossRotation: true });
   const writeLedger = deps.writeLedger ?? appendLedger;
   const eventLoopLag = deps.eventLoopLag
     ?? createEventLoopLagMonitor(systemClock, () => monitorEventLoopDelay({ resolution: SERVE_LOOP_LAG_RESOLUTION_MS }));

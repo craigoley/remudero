@@ -56,6 +56,7 @@ deny() {
 hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\037<word>\037...; heredoc body = \036<body>
   # Mode 0 serves rule 16 and argv readers. Mode 1 also emits substitutions inside double quotes
   # and tags heredoc bodies as quoted (\036Q) or unquoted (\036U). H starts in an unquoted body.
+  # R marks local input redirects (\034) and attaches each heredoc to its own redirect.
   # In modes 1 and H, a trailing ! marks unfinished quoting, heredocs or substitutions.
   awk -v mode="${1:-0}" '
     function endtok() { if (have) { seg = seg US tok; segn++ } tok = ""; have = 0 }
@@ -72,21 +73,25 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
       from = fq[nf]; seg = sseg[nf]; segn = ssegn[nf]; sep = ssep[nf]; tok = stok[nf]; have = 1; nf--
       if (from == 1) q = "\""; else if (from == 2) q = "H"; else q = ""
     }
-    BEGIN { US = "\037"; HB = "\036"; NL = "\035"; q = ""; tok = ""; have = 0; seg = ""; segn = 0; sep = "-"; no = 0; nh = 0; hi = 0; body = ""
-            S = (mode != "0"); nf = 0; if (mode == "H") q = "H" }
+    BEGIN { US = "\037"; HB = "\036"; NL = "\035"; IR = "\034"; q = ""; tok = ""; have = 0; seg = ""; segn = 0; sep = "-"; no = 0; nh = 0; hi = 0; body = ""
+            R = (mode == "R"); S = (mode != "0" && !R); nf = 0; if (mode == "H") q = "H" }
     {
       L = $0
       if (hi) {
         line = L; if (htab[hi]) sub(/^\t+/, "", line)
         if (line == hword[hi]) {
-          attach((S ? (hq[hi] ? "Q" : "U") : "") body); body = ""
+          if (R) {
+            k = hseg[hi]; marker = IR "<<" hi IR; p = index(out[k], marker)
+            out[k] = substr(out[k], 1, p - 1) HB (hq[hi] ? "" : IR) body substr(out[k], p + length(marker))
+          } else attach((S ? (hq[hi] ? "Q" : "U") : "") body)
+          body = ""
           if (++hi > nh) { hi = 0; nh = 0; if (q == "") emit() }
-        } else body = body (body == "" ? "" : NL) L
+        } else body = body (body == "" ? "" : NL) (R ? line : L)
         next
       }
       r = L
       if (S && q == "H") r = ""
-      while ((p = match(r, /<<-?[ \t]*[\047"\\]*[A-Za-z_][A-Za-z0-9_]*/)) > 0) {
+      while (!R && (p = match(r, /<<-?[ \t]*[\047"\\]*[A-Za-z_][A-Za-z0-9_]*/)) > 0) {
         if (p > 1 && substr(r, p - 1, 1) == "<") { r = substr(r, p + RLENGTH); continue }
         w = substr(r, p, RLENGTH); t = (w ~ /^<<-/); qd = (w ~ /^<<-?[ \t]*[\047"\\]/); sub(/^<<-?[ \t]*[\047"\\]*/, "", w)
         hword[++nh] = w; htab[nh] = t; hq[nh] = qd
@@ -114,6 +119,30 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
         if (c == " " || c == "\t") { endtok(); continue }
         if (c == "#" && !have) break
         if (substr(L, i, 3) == "<<<") { endtok(); tok = "<<<"; have = 1; endtok(); i += 2; continue }
+        if (R && c == "<") {
+          fdin = ""
+          if (tok ~ /^[0-9]+$/) { fdin = tok; tok = ""; have = 0 }
+          endtok(); op = substr(L, i, 2)
+          if (op == "<<") {
+            j = i + 2; htab[nh + 1] = (substr(L, j, 1) == "-"); if (htab[nh + 1]) j++
+            while (substr(L, j, 1) ~ /[ \t]/) j++
+            delim = ""; dq = ""; quoted = 0
+            for (; j <= n; j++) {
+              d = substr(L, j, 1)
+              if (d == dq) { dq = ""; continue }
+              if (dq == "" && d ~ /[ \t;&|()<>]/) break
+              if (dq == "" && (d == "\047" || d == "\"")) { dq = d; quoted = 1; continue }
+              if (dq != "\047" && d == "\\" && j < n) { d = substr(L, ++j, 1); quoted = 1 }
+              delim = delim d
+            }
+            hword[++nh] = delim; hseg[nh] = no + 1; hq[nh] = quoted
+            tok = (fdin == "" || fdin == "0" ? "" : IR fdin) IR "<<" nh IR; i = j - 1
+          } else {
+            if (op == "<&" || op == "<>") i++; else op = "<"
+            tok = IR fdin op
+          }
+          have = 1; endtok(); continue
+        }
         if (substr(L, i, 2) == "<<") {
           endtok(); tok = "<<"; have = 1; endtok()
           j = i + 2; if (substr(L, j, 1) == "-") j++
@@ -133,7 +162,7 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
       }
       if (q != "") tok = tok NL
       else if (cont) endtok()
-      else flush("-")
+      else if (!R || sep != "|" || segn || have) flush("-")
       if (nh) hi = 1
       else if (q == "" && !cont) emit()
     }
@@ -175,10 +204,13 @@ hr_skip_prefix() {  # step the caller's i past t[i..]'s assignments, keywords an
 hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, which it leaves in hr_ssh_dest
   local w k c
   hr_ssh_dest=""
+  hr_ssh_no_stdin=0
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
     case "$w" in
+      $'\034'*$'\036'*|$'\036'*|$'\034<<'*) ;;
+      $'\034'*|'<<<') i=$((i + 1)) ;;
       --) ;;
       -?*)
         k=1
@@ -186,6 +218,7 @@ hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, w
           c="${w:$k:1}"
           k=$((k + 1))
           case "$c" in [BbcDEeFIiJLlmOoPpQRSWw]) if [ "$k" -ge "${#w}" ]; then i=$((i + 1)); fi; break ;; esac
+          case "$c" in n|f) hr_ssh_no_stdin=1 ;; esac
         done ;;
       *) hr_ssh_dest="$w"; break ;;
     esac
@@ -194,7 +227,7 @@ hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, w
 }
 gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emits executed gh argv
   local -a t
-  local n i=1 w prog remote="" start arg
+  local n i=1 w prog remote="" start arg waiter=0 j candidate
   t=()
   IFS=$'\037' read -r -a t <<< "$1"
   n=${#t[@]}
@@ -208,6 +241,17 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
   done
   [ "$i" -lt "$n" ] || return 0
   w="${t[$i]}"
+  case "$w" in node|*/node)
+    j=$((i + 1))
+    case "${t[$j]-}" in --import) j=$((j + 2)) ;; --import=*) j=$((j + 1)) ;; esac
+    candidate="${t[$j]-}"
+    case "$candidate" in /*) ;; *) candidate="${hook_cwd:-$PWD}/$candidate" ;; esac
+    if [ "$candidate" -ef "$(dirname "$0")/../scripts/gh-when-eligible.mjs" ] && [ "${t[$((j + 1))]-}" = -- ]; then
+      waiter=1
+      i=$((j + 1))
+      w=gh
+    fi ;;
+  esac
   if [ "${gh_safety_argv:-0}" -eq 1 ]; then
     start=$i
     case "$w" in
@@ -215,8 +259,9 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
       rmd|*/rmd) if [ "${t[$((i + 1))]-}" = gh ]; then start=$((i + 1)); else start=$n; fi ;;
       *) start=$n ;;
     esac
+    [ "$waiter" -eq 0 ] || start=$((i + 1))
     if [ "$start" -lt "$n" ]; then
-      printf '%s' '-'
+      if [ "$waiter" -eq 1 ]; then printf 'waiter\037gh'; else printf '%s' '-'; fi
       for arg in "${t[@]:$start}"; do
         case "$arg" in $'\036'*) continue ;; esac
         printf '\037%s' "$arg"
@@ -224,7 +269,7 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
       printf '\n'
     fi
   else
-    printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"
+    if [ "$waiter" -eq 1 ]; then printf 'gh-waiter\037\n'; else printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"; fi
   fi
   prog="${w##*/}"
   i=$((i + 1))
@@ -293,7 +338,7 @@ invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
   fi
   while IFS=$'\037' read -r w nx rest; do
     case "$w" in
-      gh|*/gh) return 0 ;;
+      gh|*/gh|gh-waiter) return 0 ;;
       rmd|*/rmd|'$'*) if [ "$nx" = gh ]; then return 0; fi ;;
     esac
   done <<< "$gh_exec_argv"
@@ -1158,10 +1203,10 @@ hr_refuse() {  # $1 = rule (stash|no-verify|host), $2 = message. deny exits; an 
   deny "$2"
 }
 hr_host_refuse() {  # $1 = the destructive command as parsed
-  hr_refuse host "destructive process control sent to the fleet host over ssh (\`$1\`): $HR_HOST. Read-only queries (ps, docker ps/inspect/logs, systemctl status, journalctl, cat, ls) still run. Report to the operator with the exact command you would have run, and stop."
+  hr_refuse host "destructive process control sent to the fleet host over ssh (${hr_host_call-}\`$1\`): $HR_HOST. Read-only queries (ps, docker ps/inspect/logs, systemctl status, journalctl, cat, ls) still run. Report to the operator with the exact command you would have run, and stop."
 }
 hr_host_write_refuse() {
-  hr_refuse host "file write on the fleet host over ssh (\`$1\`): $HR_HOST, no \`>\` or \`tee\` into /tmp, /dev/shm, ~ or anywhere else there. Stream the output back to the Mac instead (\`ssh remudero '<query>' > <local file>\`); if a host write is truly needed, report the exact command to the operator, and stop."
+  hr_refuse host "file write on the fleet host over ssh (${hr_host_call-}\`$1\`): $HR_HOST, no \`>\` or \`tee\` into /tmp, /dev/shm, ~ or anywhere else there. Stream the output back to the Mac instead (\`ssh remudero '<query>' > <local file>\`); if a host write is truly needed, report the exact command to the operator, and stop."
 }
 hr_host_redirects() {
   local k=1 w r rest tgt dup
@@ -1330,12 +1375,13 @@ hr_env_check() {  # inspect env argv, expanding split-string options as literal 
   return 0
 }
 hr_check() {  # $1 = shell text, $2 = local|host, $3 = depth
-  local hr_line hr_prev=""
+  local hr_line hr_prev="" token_mode=0
+  if [ "$2" = local ]; then token_mode=R; fi
   [ "$3" -le 4 ] || return 0
   while IFS= read -r hr_line; do
     hr_segment "$hr_line" "$hr_prev" "$2" "$3"
     hr_prev="$hr_line"
-  done < <(printf '%s\n' "$1" | hr_tokens)
+  done < <(printf '%s\n' "$1" | hr_tokens "$token_mode")
   return 0
 }
 hr_git_c() {  # one `git -c key[=value]`
@@ -1445,41 +1491,169 @@ hr_git() {  # $1 = mode, $2 = depth; the caller's t[i..] are git's words after t
   esac
   return 0
 }
+hr_stdin_kind() {  # classify programs that inherit stdin in the remote command
+  local line prog kind="" found w i n stdin_args interactive sub sub2
+  local -a t=()
+  [ -n "$1" ] || { printf '%s' shell; return 0; }
+  while IFS= read -r line; do
+    IFS=$'\037' read -r -a t <<< "$line"
+    [ "${t[0]}" != '|' ] || continue
+    case "$line" in *$'\037\034<'*|*$'\037\0340<'*|*$'\037\036'*|*$'\037<<<'*) continue ;; esac
+    i=1; n=${#t[@]}
+    hr_skip_prefix
+    prog="${t[$i]-}"; i=$((i + 1))
+    if [ "${prog##*/}" = docker ]; then
+      hr_docker_subcommand
+      [ "$sub2" = exec ] || continue
+      hr_docker_exec_args
+      [ "$interactive" -eq 1 ] || continue
+      prog="${t[$i]-}"; i=$((i + 1))
+    fi
+    case "${prog##*/}" in
+      sh|bash|dash|zsh|ksh) found=shell ;;
+      node) found=node ;;
+      python|python3) found=python ;;
+      python3.*) if [[ "${prog##*/}" =~ ^python3\.[0-9]+$ ]]; then found=python; else found=unknown; fi ;;
+      ash|fish|csh|tcsh|busybox|perl|ruby|php|lua|deno|bun|R|Rscript|julia|*'`'*|*'$'*) found=unknown ;;
+      *) continue ;;
+    esac
+    stdin_args=0
+    while [ "$i" -lt "$n" ]; do
+      w="${t[$i]}"; i=$((i + 1))
+      case "$found:$w" in
+        shell:--init-file|shell:--rcfile|shell:-o|shell:-O|node:-r|node:--require|node:--import|node:--loader|python:-W|python:-X)
+          i=$((i + 1)); continue ;;
+        shell:--*) ;;
+        shell:-) break ;;
+        shell:-*c*|node:-e*|node:--eval*|node:-p*|node:--print*|python:-c*|python:-m*) found=""; break ;;
+        shell:-*s*) stdin_args=1 ;;
+      esac
+      case "$w" in
+        --) break ;;
+        -|[0-9]'>'*|'>'*|'<'*) i=$((i - 1)); break ;;
+        -*) ;;
+        *) i=$((i - 1)); break ;;
+      esac
+    done
+    if [ "$stdin_args" -eq 0 ]; then
+      case "${t[$i]-}" in ''|-|[0-9]'>'*|'>'*|'<'*) ;; *) found="" ;; esac
+    fi
+    [ -n "$found" ] || continue
+    if [ -n "$kind" ] && [ "$kind" != "$found" ]; then kind=unknown; break; fi
+    kind="$found"
+  done < <(printf '%s\n' "$1" | hr_tokens R)
+  printf '%s' "$kind"
+}
+hr_stdin_refuse() {
+  hr_refuse host "cannot inspect stdin program sent to the fleet host over ssh: $1. $HR_HOST. Report to the operator with the exact command you would have run, and stop."
+}
+hr_stdin_file() {
+  local file="$1"
+  case "$file" in
+    '~/'*) [ -n "${HOME-}" ] || return 1; file="$HOME/${file#\~/}" ;;
+    '~'*|'') return 1 ;;
+    /*) ;;
+    *) case "$hook_cwd" in /*) file="$hook_cwd/$file" ;; *) return 1 ;; esac ;;
+  esac
+  [ -f "$file" ] && [ -r "$file" ] && cat -- "$file" 2>/dev/null
+}
+hr_stdin_code() {  # scan calls without running the program or expanding its arguments
+  local language="$1" body="$2" depth="$3" call literal hr_host_call
+  local node_write='(^|[^[:alnum:]_$])((writeFile|appendFile|unlink|rm|rmdir|rename|mkdir|copyFile|cp|createWriteStream)(Sync)?)[[:space:]]*\('
+  local node_fs_write='(^|[^[:alnum:]_$])(fs([[:space:]]*\.[[:space:]]*promises)?[[:space:]]*\.[[:space:]]*(write|writev)(Sync)?)[[:space:]]*\('
+  local node_child='(^|[^[:alnum:]_$])(exec|execSync|spawn|spawnSync)[[:space:]]*\('
+  local python_call='(^|[^[:alnum:]_])(os[[:space:]]*\.[[:space:]]*(remove|unlink|rmdir|kill|rename)|shutil[[:space:]]*\.[[:space:]]*(rmtree|move)|subprocess[[:space:]]*\.[[:space:]]*[[:alpha:]_][[:alnum:]_]*)[[:space:]]*\('
+  local python_open="(^|[^[:alnum:]_])(open)[[:space:]]*\([^;]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?(['\"])([wax][bt+]*|r[bt]?\+|r\+[bt]?)['\"]"
+  local string_arg="^[[:space:]]*('([^']*)'|\"([^\"]*)\"|\`([^\`]*)\`)"
+  case "$language" in
+    node)
+      if [[ "$body" =~ $node_write || "$body" =~ $node_fs_write ]]; then
+        call="${BASH_REMATCH[2]}"
+      elif [[ "$body" =~ (^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\( ]]; then
+        call="${BASH_REMATCH[2]}"
+      elif [[ "$body" = *child_process* && "$body" =~ $node_child ]]; then
+        call="child_process.${BASH_REMATCH[2]}"
+      else return 0
+      fi ;;
+    python)
+      if [[ "$body" =~ $python_call || "$body" =~ $python_open ]]; then call="${BASH_REMATCH[2]}"; else return 0; fi ;;
+  esac
+  literal="${body#*"${BASH_REMATCH[0]}"}"
+  case "$call" in
+    child_process.*|subprocess*)
+      if [[ "$literal" =~ $string_arg ]]; then
+        hr_host_call="$language call $call: " hr_check "${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}" host "$depth"
+      fi ;;
+  esac
+  hr_refuse host "$language call $call in stdin sent over ssh: $HR_HOST. Report to the operator with the exact command you would have run, and stop."
+}
 hr_ssh() {  # $1 = depth, $2 = the previous segment; the caller's t[i..] are ssh's words
-  local w dest="" host remote="" j
-  local -a p
+  local w dest host remote="" source="" body="" kind file="" hr_ssh_no_stdin
+  local depth=$(( $1 + 1 )) start="$i" remote_start
+  local -a p=()
   hr_ssh_skip
   dest="$hr_ssh_dest"
   host="${dest#ssh://}"; host="${host##*@}"; host="${host%%:*}"
   [ "$host" = remudero ] || return 0
+  remote_start="$i"; i="$start"
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
     case "$w" in
-      $'\036'*) hr_check "$(hr_decode "${w#?}")" host $(( $1 + 1 )) ;;
+      $'\036\034'*) source=expanding-body; body="$(hr_decode "${w:2}")" ;;
+      $'\036'*) source=body; body="$(hr_decode "${w#?}")" ;;
+      $'\034<<'*) source=unfinished ;;
+      $'\034<'|$'\0340<') source=file; file="$(hr_decode "${t[$i]-}")"; i=$((i + 1)) ;;
+      $'\034<'*|$'\0340<'*) source=unresolved; i=$((i + 1)) ;;
+      $'\034'*$'\036'*) ;;  # heredoc on a different descriptor
+      $'\034'*) i=$((i + 1)) ;;
       '<<') ;;
-      '<<<') hr_check "$(hr_decode "${t[$i]-}")" host $(( $1 + 1 )); i=$((i + 1)) ;;
+      '<<<') hr_check "$(hr_decode "${t[$i]-}")" host "$depth"; source=here-string; i=$((i + 1)) ;;
       '<'|'>'|'>>'|[0-9]'>'|[0-9]'>>'|'&>') i=$((i + 1)) ;;
       '<'*|'>'*|[0-9]'>'*|'&>'*) ;;
-      *) remote="$remote $w" ;;
+      *) if [ "$i" -gt "$remote_start" ]; then remote="$remote $w"; fi ;;
     esac
   done
-  if [ -n "$remote" ]; then hr_check "$(hr_decode "$remote")" host $(( $1 + 1 )); fi
-  case "${t[0]}" in
-    '|')
-      [ -n "$2" ] || return 0
-      IFS=$'\037' read -r -a p <<< "$2"
-      j=1
-      while [ "$j" -lt "${#p[@]}" ]; do
-        w="${p[$j]}"
-        hr_check "$(hr_decode "${w#$'\036'}")" host $(( $1 + 1 ))
-        j=$((j + 1))
-      done ;;
+  remote="$(hr_decode "${remote# }")"
+  if [ -n "$remote" ]; then hr_check "$remote" host "$depth"; fi
+  if [ -z "$source" ] && [ "${t[0]}" = '|' ]; then source=pipe; fi
+  case "$source" in ''|here-string) return 0 ;; esac
+  [ "$hr_ssh_no_stdin" -eq 0 ] || return 0
+  kind="$(hr_stdin_kind "$remote")"
+  case "$kind" in
+    '') return 0 ;;
+    unknown) hr_stdin_refuse 'unsupported or ambiguous stdin interpreter'; return 0 ;;
+  esac
+  case "$source" in
+    unfinished) hr_stdin_refuse 'unfinished heredoc'; return 0 ;;
+    unresolved) hr_stdin_refuse 'stdin redirect does not name a local file'; return 0 ;;
+    expanding-body) case "$body" in *'$'*|*'`'*) hr_stdin_refuse 'unresolved expansion in stdin heredoc'; return 0 ;; esac ;;
+    pipe)
+      if [ -n "$2" ]; then IFS=$'\037' read -r -a p <<< "$2"; fi
+      if [ "${p[1]-}" = cat ] || [[ "${p[1]-}" = */cat ]]; then
+        case "${#p[@]}:${p[2]-}" in
+          3:[!-]*) file="${p[2]}" ;;
+          4:--|4:$'\034<') file="${p[3]}" ;;
+        esac
+      fi
+      if [ -z "$file" ] || [ "$file" = - ]; then hr_stdin_refuse 'pipe producer must be cat of one local file'; return 0; fi ;;
+  esac
+  if [ "$source" = file ] || [ "$source" = pipe ]; then
+    case "$file" in
+      *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) hr_stdin_refuse 'unresolved expansion in stdin file path'; return 0 ;;
+    esac
+    if ! body="$(hr_stdin_file "$file")"; then hr_stdin_refuse 'stdin file is missing, unreadable or not a regular file'; return 0; fi
+  fi
+  if [ "$depth" -gt 4 ]; then hr_stdin_refuse 'stdin program exceeds the parser nesting limit'; return 0; fi
+  case "$kind" in
+    shell) hr_check "$body" host "$depth" ;;
+    node|python) hr_stdin_code "$kind" "$body" "$depth" ;;
   esac
   return 0
 }
-hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's words
-  local w sub="" sub2=""
+hr_docker_subcommand() {  # advance i past docker's subcommand, leaving sub and sub2 in the caller
+  local w
+  sub=""; sub2=""
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
@@ -1502,18 +1676,30 @@ hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's wo
       done ;;
     *) sub2="$sub"; sub="" ;;
   esac
+}
+hr_docker_exec_args() {  # advance i past docker exec's options and container
+  local w
+  interactive=0
+  while [ "$i" -lt "$n" ]; do
+    w="${t[$i]}"; i=$((i + 1))
+    case "$w" in
+      -e|--env|--env-file|-u|--user|-w|--workdir|--detach-keys|--index) i=$((i + 1)) ;;
+      --interactive|--interactive=true|--interactive=1) interactive=1 ;;
+      --interactive=false|--interactive=0) interactive=0 ;;
+      --*) ;;
+      -[itd]*i*|-i*) interactive=1 ;;
+      -*) ;;
+      *) break ;;
+    esac
+  done
+}
+hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's words
+  local sub sub2 interactive
+  hr_docker_subcommand
   case "$sub2" in
     restart|stop|kill|rm|rmi|down|prune|pause|remove) hr_host_refuse "docker ${sub:+$sub }$sub2" ;;
     exec)
-      while [ "$i" -lt "$n" ]; do
-        w="${t[$i]}"
-        i=$((i + 1))
-        case "$w" in
-          -e|--env|--env-file|-u|--user|-w|--workdir|--detach-keys|--index) i=$((i + 1)) ;;
-          -*) ;;
-          *) break ;;
-        esac
-      done
+      hr_docker_exec_args
       hr_check "$(hr_decode "$(hr_rest)")" host $(( $1 + 1 )) ;;
   esac
   return 0
@@ -1542,6 +1728,7 @@ hr_segment() {  # $1 = one hr_tokens line, $2 = the previous line, $3 = local|ho
         w="${t[$i]}"
         i=$((i + 1))
         case "$w" in
+          $'\036\034'*) hr_check "$(hr_decode "${w:2}")" "$3" $(( $4 + 1 )) ;;
           $'\036'*) hr_check "$(hr_decode "${w#?}")" "$3" $(( $4 + 1 )) ;;
           '<<<') hr_check "$(hr_decode "${t[$i]-}")" "$3" $(( $4 + 1 )); i=$((i + 1)) ;;
           --*) ;;
@@ -1596,6 +1783,9 @@ esac
 # untouched. Pace reads. Writes retain their own rules, and rate_limit and auth status are exempt.
 # W1-T10279: a live Mac broker heartbeat (age under twice its interval) routes raw reads to rmd's gh verb.
 # Otherwise use the local 180-second floor. Writes append <repo|*> <number> to invalidate cached reads.
+# Refusals name next eligible at stamp mtime + window in UTC. For one bounded read use
+# node --import tsx scripts/gh-when-eligible.mjs -- <gh args>: one pause, then locked admission.
+# A newer stamp refuses with exit 75 and its updated instant; the helper never waits a second window.
 # Keep gh_api_is_write aligned with ghArgvIsWrite in src/lib/github-transport.ts. Explicit methods
 # override the POST default for field or input flags. GraphQL is read-only only when its query
 # can be verified as such. Unreadable, stdin and empty queries are treated as writes.
@@ -1807,12 +1997,15 @@ gh_exec_tally() {
   local -a av
   local gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
   local gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+  local gh_av_waiter=0 gh_av_direct=0
+  gh_floor_deferred=0
   while IFS= read -r line; do
     IFS=$'\037' read -r -a av <<< "$line"
     # Safety mode prefixes each executed gh argv with a marker, then emits gh and its arguments.
-    [ "${av[0]-}" = - ] || continue
+    case "${av[0]-}" in -) gh_av_direct=1 ;; waiter) gh_av_waiter=1 ;; *) continue ;; esac
     gh_argv_classify ${av[@]+"${av[@]:2}"}
   done <<< "$1"
+  if [ "$gh_av_waiter" -eq 1 ] && [ "$gh_av_direct" -eq 0 ]; then gh_floor_deferred=1; fi
   gh_is_write="$gh_av_write"
   gh_is_exempt="$gh_av_exempt"
   if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then gh_is_exempt=1; fi
@@ -1848,6 +2041,7 @@ gh_floor_legacy_flags() {
 
 if [ -n "$cmd" ] && invokes_gh "$cmd"; then
   gh_floor_fallback=0
+  gh_floor_deferred=0
   if [ "$have_jq" -eq 1 ] && [ "$gh_argv_ready" -eq 1 ]; then
     gh_exec_tally "$gh_safety_exec_argv"
   else
@@ -1911,7 +2105,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       printf '  It answers exactly as gh would, from cache when GitHub says the answer is fresh.\n' >&2
       exit 2
     fi
-  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ]; then
+  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_floor_deferred" -eq 0 ]; then
     # Fail open on cadence bookkeeping errors. Inline RMD_GH_COOLDOWN_S lives in the command
     # text because the hook runs in a separate process. The session environment also works.
     gh_window="${RMD_GH_COOLDOWN_S-180}"
@@ -1976,6 +2170,10 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
           printf '  `gh api rate_limit` still reads 5000/5000. Report what you already know and stop -- a wait\n' >&2
           printf '  is the operator to schedule. Writes (create/merge/review/POST) are never refused, and\n' >&2
           printf '  `gh api rate_limit` is exempt. Deliberate burst: RMD_GH_COOLDOWN_S=0, a choice on the record.\n' >&2
+          gh_eligible=$(( gh_prev + gh_window ))
+          gh_eligible_iso="$(date -u -d "@$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ')"
+          printf '  next eligible at %s\n' "$gh_eligible_iso" >&2
+          printf '  One bounded read-only wait: node --import tsx scripts/gh-when-eligible.mjs -- <gh args>\n' >&2
           # W1-T12938: a stale or missing heartbeat in an existing broker directory gets the
           # broker-down diagnostic and recovery command (2026-11-11 to 11-15 outage).
           if [ -d "$gh_broker_dir" ]; then
