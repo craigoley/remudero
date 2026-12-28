@@ -2,6 +2,7 @@
  * The two production entries of the live-edit ladder: `rmd live-edits` (the host watchdog's, which
  * never escalates) and the daemon's wiring, which escalates and comments through `gh` as the fleet.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ import { liveEditLadderWiring, liveEditsCommand } from "../src/run-task.js";
 import { ghShim } from "./helpers/gh-shim.js";
 import { gitRepo } from "./helpers/git-repo.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for example/fleet.
-process.env.RMD_ESCALATION_REPOSITORY ??= "example/fleet";
+escalateIntoPrivate("example/fleet");
 
 test("rmd live-edits refuses a missing or unknown tree, and prints one JSON verdict for a real one", async (t) => {
   const errors = t.mock.method(console, "error", () => {});

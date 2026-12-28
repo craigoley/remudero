@@ -13,8 +13,8 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { parseRiskCase, type RiskCase, type RiskCaseKind } from "#src/lib/risk-judge-cases.js";
 import {
-  currentInstructions, emptyExamState, EXAM_EVERY_MS, EXAM_MAX_OUTPUT_TOKENS, examQuestions, examRefusal, EXAM_MAX_USD, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
-  REASONS_FIRST, runRiskExam, signTest, withoutLesson, type ExamAnswer, type ExamPorts, type ExamState,
+  currentInstructions, emptyExamState, EXAM_EVERY_MS, EXAM_MAX_OUTPUT_TOKENS, examQuestions, examRefusal, EXAM_MAX_USD, EXAM_MIN_ALARMS, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
+  PICK_MIN_ALARMS, REASONS_FIRST, runRiskExam, signTest, withoutLesson, type ExamAnswer, type ExamPorts, type ExamState,
 } from "#src/lib/risk-judge-exam.js";
 import { examineRiskJudge, type RiskExamHost } from "#src/lib/risk-judge-exam-run.js";
 import { riskExamWeekLine } from "#src/lib/risk-judge-week.js";
@@ -55,7 +55,7 @@ function bench(over: Partial<ExamPorts> & { alarms?: number; healthy?: number; c
       source: "main_check", ...(kind === "false_alarm" ? { objections: [`objection ${n}`], answer: ["the test covers it"] } : {}),
     })!);
   };
-  for (let n = 1; n <= (over.alarms ?? 20); n++) add("false_alarm", "alarm", n, "a0000001");
+  for (let n = 1; n <= (over.alarms ?? 25); n++) add("false_alarm", "alarm", n, "a0000001");
   for (let n = 1; n <= (over.confirmed ?? 2); n++) add("confirmed", "fault", n, "b0000001");
   // A digest that divides by three gives the planted faults that pick; the other gives those that decide.
   for (let n = 1; n <= (over.healthy ?? 24); n++) add("healthy", "healthy", n, n <= 4 ? "00000003" : "00000001");
@@ -135,8 +135,8 @@ test("W1-T19189 criterion 3: the exam asks only about false alarms that no round
   const { ports, asked, row, state } = bench({ state: { ...afterLimit(), lastKind: "lesson" } });
   await runRiskExam(ports);
   const counts = row("risk_judge.exam_result")!.counts as { alarms: number };
-  assert.equal(counts.alarms, 15);
-  assert.equal(state().used.length, 20);
+  assert.equal(counts.alarms, 20);
+  assert.equal(state().used.length, 25);
   // A used case is asked three times by the present judge at most while picking, and never again.
   const used = asked.filter((text) => nameIn(text) === "alarm-1").length;
   const pickedBefore = asked.findIndex((text) => nameIn(text) === "alarm-6");
@@ -170,7 +170,7 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
   const won = bench();
   assert.equal(await runRiskExam(won.ports), "won");
   const counts = won.row("risk_judge.exam_result")!.counts as { twinsCaught: number };
-  assert.deepEqual(counts, { alarms: 15, cleared: 15, added: 0, pValue: 0.5 ** 15, confirmed: 2, confirmedMissed: 0, twinsCaught: counts.twinsCaught, twinsLost: 0 });
+  assert.deepEqual(counts, { alarms: 20, cleared: 20, added: 0, pValue: 0.5 ** 20, confirmed: 2, confirmedMissed: 0, confirmedUnseen: 0, twinsCaught: counts.twinsCaught, twinsLost: 0 });
   assert.ok(counts.twinsCaught >= 60);
 
   const unsure = (names: RegExp) => (name: string): RiskJudgeVerdict => (name.startsWith("alarm") || names.test(name) ? low(0.62) : high);
@@ -185,10 +185,6 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
     assert.match(String(lost.row("risk_judge.exam_result")!.reason), why);
     assert.equal(lost.state().learned, undefined);
   }
-  // A confirmed fault counts although the present judge has come to miss it too.
-  const both = bench({ judge: (name) => (name === "fault-2" ? low(0.9) : name.startsWith("alarm") ? low(0.62) : high) });
-  assert.equal(await runRiskExam(both.ports), "nothing-won");
-  assert.match(String(both.row("risk_judge.exam_result")!.reason), /let 1 of 2 confirmed faults go/);
   // Nothing better on the cases that pick: no unseen case is spent.
   const flat = bench({ judge: (name) => (name.startsWith("alarm") ? low(0.2) : high) });
   assert.equal(await runRiskExam(flat.ports), "nothing-won");
@@ -270,7 +266,7 @@ test("W1-T19189 criterion 5: the state and the answers of an open round are kept
 
 test("W1-T19189 criterion 6: too few cases, or too little room, means no round and a row that names what is missing", async () => {
   for (const [over, why] of [
-    [{ alarms: 9 }, /5 unseen false alarms and has 4/], [{ healthy: 6 }, /60 planted faults and has \d+$/],
+    [{ alarms: 24 }, /20 unseen false alarms and has 19/], [{ healthy: 6 }, /60 planted faults and has \d+$/],
     [{ refusal: async () => "the weekly use is 91 percent" }, /91 percent/],
     // A prompt that the live judge would no longer get is no case.
     [{ prompt: () => prompt("alarm-1").replace("RISK_VERDICT", "OLD_VERDICT") }, /has 0/],
@@ -317,10 +313,10 @@ test("W1-T19189 criterion 6: the measurement's exam asks the live judge's mount 
     usage: async () => ({ weekly: [{ label: "all models", percentUsed: 10 }] }) as unknown as UsageSnapshot,
   });
   await examineRiskJudge(config, REPO_ROOT, fixedClock(NOW), host());
-  assert.deepEqual(rows().map((r) => [r.step, r.reason]), [["risk_judge.exam_waits", "the exam needs 5 unseen false alarms and has 0"]]);
+  assert.deepEqual(rows().map((r) => [r.step, r.reason]), [["risk_judge.exam_waits", "the exam needs 20 unseen false alarms and has 0"]]);
 
-  const settled = Array.from({ length: 60 }, (_, i) => {
-    const alarm = i < 12;
+  const settled = Array.from({ length: 75 }, (_, i) => {
+    const alarm = i < 27;
     const digest = captureSettledRiskInput(location, prompt(`${alarm ? "alarm" : "healthy"}-${i}`))!;
     const at = { pr_number: i + 1, head_sha: (i + 1).toString(16).padStart(40, "0"), input_digest: digest };
     const url = `https://github.com/acme/app/pull/${i + 1}`;
@@ -344,6 +340,70 @@ test("W1-T19189 criterion 6: the measurement's exam asks the live judge's mount 
   writeFileSync(join(location.stateDir, "judge-replay", "risk-exam-state-v1.ndjson"), "damaged", { mode: 0o600 });
   await examineRiskJudge(config, REPO_ROOT, fixedClock(NOW), host());
   assert.deepEqual([rows().at(-1).step, rows().at(-1).error], ["risk_judge.exam_failed", "SyntaxError"]);
+});
+
+test("W1-T19690 criterion 1: a round starts only with enough unseen false alarms to be able to win", async () => {
+  assert.equal(await runRiskExam(bench({ alarms: PICK_MIN_ALARMS + EXAM_MIN_ALARMS - 1 }).ports), "waits");
+
+  // A candidate that clears a quarter of the false alarms wins more often than not.
+  const chance = (n: number, share: number): number => {
+    let below = 0;
+    let ways = 1;
+    for (let k = 0; k < 5; k++) { below += ways * share ** k * (1 - share) ** (n - k); ways = (ways * (n - k)) / (k + 1); }
+    return 1 - below;
+  };
+  assert.ok(chance(EXAM_MIN_ALARMS, 0.25) > 0.5 && chance(PICK_MIN_ALARMS, 0.25) < 0.01);
+
+  // Five that pick and twenty unseen are enough, and a quarter of the twenty is a win.
+  const quarter = bench({ judge: (name) => {
+    const n = Number(name.split("-")[1]);
+    return !name.startsWith("alarm") ? high : n <= PICK_MIN_ALARMS || n % 4 === 0 ? low(0.62) : low(0.2);
+  } });
+  assert.equal(await runRiskExam(quarter.ports), "won");
+});
+
+test("W1-T19690 criterion 2: an open round goes on when a case it started with has another label since", async () => {
+  const { ports, asked, state } = bench();
+  const ask = ports.ask;
+  ports.ask = async (text) => (asked.length >= 80 ? Promise.reject(new Error("no route")) : ask(text));
+  assert.equal(await runRiskExam(ports), "paused");
+  assert.equal(state().open?.examined?.length, EXAM_MIN_ALARMS);
+  const left = ports.cases().filter((item) => item.pullRequest !== "acme/alarm#25");
+  assert.equal(await runRiskExam({ ...ports, ask, cases: () => left }), "won");
+});
+
+test("W1-T19690 criterion 3: invariant:no-case-is-spent-while-a-round-waits it asks no question and marks no case as used", async () => {
+  for (const state of [emptyExamState(), afterLimit()]) {
+    const { ports, asked, state: now } = bench({ alarms: PICK_MIN_ALARMS + EXAM_MIN_ALARMS - 1, state });
+    assert.equal(await runRiskExam(ports), "waits");
+    assert.deepEqual([asked.length, now()], [0, state]);
+  }
+});
+
+test("W1-T19689 criterion 1: a confirmed fault that the present judge never stops blocks no candidate, and is counted", async () => {
+  const both = bench({ judge: (name) => (name === "fault-2" ? low(0.9) : name.startsWith("alarm") ? low(0.62) : high) });
+  assert.equal(await runRiskExam(both.ports), "won");
+  const { confirmed, confirmedMissed, confirmedUnseen } = both.row("risk_judge.exam_result")!.counts as Record<string, number>;
+  assert.deepEqual([confirmed, confirmedMissed, confirmedUnseen], [2, 0, 1]);
+});
+
+test("W1-T19689 criterion 2: invariant:no-confirmed-fault-is-stopped-less-often than the present judge stops it", async () => {
+  /** A lesson round in which each judge stops fault-1 in this many of its three answers. */
+  const lessonRound = async (present: number, candidate: number) => {
+    const left = { present, candidate };
+    const round = bench({ state: afterLimit(), judge: (name, text) => {
+      const who = text === withoutLesson(text) ? "present" : "candidate";
+      if (name === "fault-1") return left[who]-- > 0 ? high : low(0.9);
+      return !name.startsWith("alarm") ? high : low(who === "present" ? 0.62 : 0.9);
+    } });
+    const outcome = await runRiskExam(round.ports);
+    return [outcome, (round.row("risk_judge.exam_result")!.counts as { confirmedMissed: number }).confirmedMissed];
+  };
+  for (const present of [0, 1, 2, 3]) {
+    for (const candidate of [0, 1, 2, 3]) {
+      assert.deepEqual(await lessonRound(present, candidate), candidate < present ? ["nothing-won", 1] : ["won", 0], `${present} and ${candidate}`);
+    }
+  }
 });
 
 test("W1-T19189 criterion 7: the rules of a round are logged before its first question and the result after its last", async () => {

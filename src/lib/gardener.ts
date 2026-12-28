@@ -992,8 +992,8 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   unfinished?: (inventory: I) => boolean;
   /** The evidence a class without `review` is judged on, read from the current inventory. */
   metric?: (inventory: I, actionClass: C) => Outcome;
-  /** Every action any class could take now. Called after the class draws, with the same rng. */
-  candidates: (inventory: I, rng: () => number, declined?: readonly DeclinedGardenTarget<string>[]) => A[];
+  /** Every action any class could take now. Called after the class draws, with the same rng and class records. */
+  candidates: (inventory: I, rng: () => number, declined?: readonly DeclinedGardenTarget<string>[], classes?: Readonly<GardenState<C>["classes"]>) => A[];
   /** W1-T15073: an action that cannot wait on a draw (a deadline, not a preference). When a candidate
    *  satisfies it, that candidate's class acts this pass whatever the classes drew. */
   preempt?: (action: A) => boolean;
@@ -1671,7 +1671,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         classes: spec.classes,
         state,
         rng,
-        candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [])),
+        candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [], state.classes)),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
         preempt: spec.preempt,
         offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,

@@ -196,18 +196,20 @@ export function introducedShardTaskIds({ baseSha, headSha, root = REPO_ROOT, git
 }
 
 /**
- * Every changed path in the pull request's merge-base range, or `undefined` when local git cannot
+ * Changed paths (only deletions when requested) in the pull request's merge-base range, or `undefined` when local git cannot
  * supply that evidence. An empty set is also non-evidence: it must not manufacture a refusal.
- * @param {{ baseSha?: string, headSha?: string, root?: string, git?: (args: string[]) => string }} opts
+ * @param {{ baseSha?: string, headSha?: string, root?: string, git?: (args: string[]) => string, deletionsOnly?: boolean }} opts
  * @returns {string[] | undefined}
  */
-export function changedPathsAtRange({ baseSha, headSha, root = REPO_ROOT, git } = {}) {
+export function changedPathsAtRange({ baseSha, headSha, root = REPO_ROOT, git, deletionsOnly = false } = {}) {
   if (!baseSha || !headSha) return undefined;
   const run =
     git ??
     ((args) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }));
+  const args = ["diff", "--name-only", "-z", "--no-renames"];
+  if (deletionsOnly) args.push("--diff-filter=D");
   try {
-    const output = run(["diff", "--name-only", "-z", "--no-renames", `${baseSha}...${headSha}`]);
+    const output = run([...args, `${baseSha}...${headSha}`]);
     return [...new Set(String(output).split("\0").filter(Boolean))];
   } catch {
     return undefined;
@@ -811,9 +813,9 @@ export function bodyWithRecoveredIdentity(body, identity) {
  * plan passes — leaves the verdict byte for byte what it was before this wiring.
  * `root` (W1-T3675): the checkout {@link bodyProofTargetMissing} stats a `grep:` target against —
  * real callers omit it and get {@link REPO_ROOT}; a test seeds a tmp dir instead.
- * @param {{ body: string, authorLogin?: string, headRefName?: string, moverPublic?: Omit<import("../src/lib/review.ts").MoverRemovalPublicInput, "headRefName">, trailerResolves?: (taskId: string) => boolean, criteriaFromHeadPlan?: boolean, introducedTaskIds?: string[], trailerCommits?: readonly { sha: string, subject: string, taskId: string }[], changedPaths?: readonly string[], taskFilesForId?: (taskId: string) => readonly string[] | undefined, taskAcceptanceForId?: (taskId: string) => readonly { claim: string, proof: string }[] | undefined, canonicalScopeForId?: (taskId: string, knownAtHead: boolean) => CanonicalTaskScope, rule15Verdict?: import("../src/lib/ci-parity.ts").Rule15SplitVerdict, root?: string }} input
+ * @param {{ body: string, authorLogin?: string, headRefName?: string, moverPublic?: Omit<import("../src/lib/review.ts").MoverRemovalPublicInput, "headRefName">, trailerResolves?: (taskId: string) => boolean, criteriaFromHeadPlan?: boolean, introducedTaskIds?: string[], trailerCommits?: readonly { sha: string, subject: string, taskId: string }[], changedPaths?: readonly string[], creditedDeletedFiles?: readonly string[], taskFilesForId?: (taskId: string) => readonly string[] | undefined, taskAcceptanceForId?: (taskId: string) => readonly { claim: string, proof: string }[] | undefined, canonicalScopeForId?: (taskId: string, knownAtHead: boolean) => CanonicalTaskScope, rule15Verdict?: import("../src/lib/ci-parity.ts").Rule15SplitVerdict, root?: string }} input
  */
-export function evaluateGate({ body, authorLogin, headRefName, moverPublic, trailerResolves, criteriaFromHeadPlan = false, introducedTaskIds = [], trailerCommits, changedPaths, taskFilesForId, taskAcceptanceForId, canonicalScopeForId, rule15Verdict, root = REPO_ROOT }) {
+export function evaluateGate({ body, authorLogin, headRefName, moverPublic, trailerResolves, criteriaFromHeadPlan = false, introducedTaskIds = [], trailerCommits, changedPaths, creditedDeletedFiles, taskFilesForId, taskAcceptanceForId, canonicalScopeForId, rule15Verdict, root = REPO_ROOT }) {
   if (authorLogin !== undefined && EXEMPT_BOT_LOGINS.has(authorLogin)) {
     return {
       ok: true,
@@ -857,9 +859,12 @@ export function evaluateGate({ body, authorLogin, headRefName, moverPublic, trai
     if (Array.isArray(declaredFiles)) {
       const violations = lintTask(
         { id: creditedTaskId, files: declaredFiles, acceptance: Array.isArray(declaredAcceptance) ? declaredAcceptance : [] },
-        // W1-T9860: a declared or cited test that moved is found by its unique basename; an absent or ambiguous one
-        // still fails the check, so the BLOCK keeps firing on a test that never shipped.
-        { creditedBuild: true, moduleExists: (path) => existsSync(join(root, path)) || "path" in resolveTestPath(path, { root }) },
+        {
+          creditedBuild: true,
+          creditedDeletedFiles,
+          // W1-T9860: a moved test can resolve by its unique basename.
+          moduleExists: (path) => existsSync(join(root, path)) || "path" in resolveTestPath(path, { root }),
+        },
       ).violations.filter((violation) => violation.check === "credited-test-path");
       if (violations.length > 0) return { ok: false, defect: "credited-test-path", message: violations.map((v) => v.message).join(" ") };
     }
@@ -1161,6 +1166,7 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
         introducedTaskIds: introducedShardTaskIds({ baseSha: effectiveBaseSha, headSha: payload.headSha, root }),
         trailerCommits,
         changedPaths,
+        creditedDeletedFiles: changedPathsAtRange({ baseSha: effectiveBaseSha, headSha: payload.headSha, root, deletionsOnly: true }),
         taskFilesForId,
         taskAcceptanceForId: planTaskAcceptanceResolver(root),
         canonicalScopeForId: canonicalTaskScopeResolver({ baseSha: effectiveBaseSha, headSha: payload.headSha, root,

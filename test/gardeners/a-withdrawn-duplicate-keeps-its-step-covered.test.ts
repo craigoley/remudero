@@ -16,8 +16,8 @@ const task = (id: string, over: Partial<Task>): Task =>
   ({ id, title: id, repo: "remudero", status: "queued", priority: 1, files: [`src/${id}.ts`], depends_on: [], acceptance: [], ...over }) as unknown as Task;
 
 /** The steps the scout would file, given a duplicate withdrawn for W1-T201 and what became of W1-T201. */
-function uncovered(successor: Partial<Task> | undefined, open: boolean, merged: Record<string, number> = {}): string[] {
-  const withdrawn = task("W1-T200", { origin: `scout:${STEP}`, status: "blocked", retirement: "withdrawn", superseded_by: "W1-T201" });
+function uncovered(successor: Partial<Task> | undefined, open: boolean, merged: Record<string, number> = {}, filing: Partial<Task> = { superseded_by: "W1-T201" }): string[] {
+  const withdrawn = task("W1-T200", { origin: `scout:${STEP}`, status: "blocked", retirement: "withdrawn", ...filing });
   const next = successor === undefined ? [] : [task("W1-T201", successor)];
   const rows = [STEP, STEP, CONTROL].flatMap((step) => [120, 5].map((hours) => ({ step, ts: new Date(NOW - hours * HOUR).toISOString() })));
   const clock = fixedClock(NOW);
@@ -39,4 +39,12 @@ test("a withdrawn duplicate whose successor can't end the failure covers nothing
   assert.deepEqual(uncovered({ status: "blocked", retirement: "withdrawn" }, false), REFILED, "the successor was withdrawn too");
   assert.deepEqual(uncovered({ retirement: "withdrawn" }, false, RECENT), REFILED, "a withdrawn successor never covers");
   assert.deepEqual(uncovered(undefined, false), REFILED, "the successor is in no plan");
+});
+
+test("a scout filing withdrawn without a successor keeps its step covered for a week", () => {
+  const judged = (hoursAgo: number): Partial<Task> => ({ risk_ruling: { verdict: "low", action: "proceed", judged_at: new Date(NOW - hoursAgo * HOUR).toISOString() } as unknown as Task["risk_ruling"] });
+  assert.deepEqual(uncovered(undefined, false, {}, judged(5)), [CONTROL], "a person withdrew it since its ruling");
+  assert.deepEqual(uncovered(undefined, false, {}, judged(SCOUT_MERGED_COVERAGE_MS / HOUR + 1)), REFILED, "the rows still come a week later");
+  assert.deepEqual(uncovered(undefined, false, {}, {}), REFILED, "an undated withdrawal covers nothing");
+  assert.deepEqual(uncovered(undefined, false, {}, { ...judged(5), retirement: "retired" }), REFILED, "the judge's own retirement of a stopped symptom does not");
 });
