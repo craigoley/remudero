@@ -235,29 +235,36 @@ export interface ArmTrial {
   readonly share: number;
   /** What the side that is given something gets, for the report. */
   readonly label: string;
-  /** The rows that record a side. One that carries `laneField` belongs to another lane, not to a build. */
+  /** The rows that record a side. One that carries `laneField`, when the trial has it, belongs to another lane, not to a build. */
   readonly steps: readonly string[];
-  readonly laneField: string;
+  readonly laneField?: string;
   readonly verdictStep: string;
   /** When the first row could be written: the first report reads back to it. */
   readonly from: string;
   /** First builds the verdict waits for, and the days after which it is written with what there is. */
   readonly builds: number;
   readonly days: number;
-  /** The fall in input tokens that is worth keeping, and the one the number of builds was sized for. */
-  readonly keepFall: number;
-  readonly expectedFall: number;
+  /** The fall in input tokens that is worth keeping, and the one the number of builds was sized for. Without this the
+   *  trial is judged on scope stops alone, and tokens must only not rise. */
+  readonly tokens?: { readonly keepFall: number; readonly expectedFall: number };
 }
 
 /** W1-T19588: the basis of the numbers is in that task's record. */
 export const CODE_MAP_TRIAL: ArmTrial = {
   unit: "code-map", epoch: "code-map-v1", share: 0.5, label: "the code map",
   steps: ["code_map.staged", "code_map.unavailable"], laneField: "map_lane", verdictStep: "code_map.verdict",
-  from: "2026-12-28T07:43:00.000Z", builds: 2_500, days: 28, keepFall: 0.1, expectedFall: 0.2,
+  from: "2026-12-28T07:43:00.000Z", builds: 2_500, days: 28, tokens: { keepFall: 0.1, expectedFall: 0.2 },
+};
+
+/** W1-T19589: a recon asked about the code its task touches. Sized for scope stops that fall from 7% of the builds to 4%. */
+export const RECON_BRIEF_TRIAL: ArmTrial = {
+  unit: "recon-brief", epoch: "recon-brief-v1", share: 0.5, label: "the recon brief about the task's code",
+  steps: ["recon.done"], verdictStep: "recon_brief.verdict",
+  from: "2026-12-28T08:45:00.000Z", builds: 1_800, days: 28,
 };
 
 /** Every trial that the weekly report takes further. */
-export const ARM_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL];
+export const ARM_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL, RECON_BRIEF_TRIAL];
 
 export interface TrialBuild {
   task: string;
@@ -348,7 +355,7 @@ export const isTrialRow = (row: Row, trial: ArmTrial): boolean => typeof row.ste
 /** The fields of such a row that the trial reads. A posted review carries its whole verdict, which is not kept. */
 export function trialRow(row: Row, trial: ArmTrial): Row {
   const kept: Row = {};
-  for (const field of ["ts", "step", "run_id", "task_id", "arm", "arm_unit", "arm_epoch", trial.laneField, "provider", "session_id", "tokens", "token_usage_state", "usage_refused", "state"]) {
+  for (const field of ["ts", "step", "run_id", "task_id", "arm", "arm_unit", "arm_epoch", trial.laneField ?? "", "provider", "session_id", "tokens", "token_usage_state", "usage_refused", "state"]) {
     if (row[field] !== undefined) kept[field] = row[field];
   }
   return kept;
@@ -371,7 +378,7 @@ export function foldTrialRows(builds: readonly TrialBuild[], rows: readonly Row[
     const step = text(row.step);
     const task = text(row.task_id);
     if (trial.steps.includes(step)) {
-      const own = row.arm_unit === TASK_ARM_UNIT && row.arm_epoch === trial.epoch && row[trial.laneField] === undefined;
+      const own = row.arm_unit === TASK_ARM_UNIT && row.arm_epoch === trial.epoch && (trial.laneField === undefined || row[trial.laneField] === undefined);
       if (own && task !== "" && !byTask.has(task)) {
         byTask.set(task, { task, run: text(row.run_id), at: text(row.ts), offered: row.arm === "offered" });
       }
@@ -477,7 +484,7 @@ export function compareTrial(builds: readonly TrialBuild[], trial: ArmTrial): Tr
   return {
     builds: builds.length, providers, unmeasured,
     ...(weights > 0 ? { tokens: differenceOf(weighted / weights, 1 / weights),
-      buildsNeeded: Math.ceil(4 * POWER80 * (squares / freedom) / Math.log(1 - trial.expectedFall) ** 2) } : {}),
+      ...(trial.tokens === undefined ? {} : { buildsNeeded: Math.ceil(4 * POWER80 * (squares / freedom) / Math.log(1 - trial.tokens.expectedFall) ** 2) }) } : {}),
     // A build that never reported a result can't have stopped for scope, and says nothing about the map.
     scopeStops: compareShares(builds.filter((b) => b.provider !== undefined || b.scopeStop), (b) => b.scopeStop === true),
     firstReviews: compareShares(builds.filter((b) => b.firstReview !== undefined), (b) => b.firstReview === "pass"),
@@ -492,10 +499,12 @@ const points = (share: number): string => `${share > 0 ? "+" : ""}${(share * 100
 const tokenChange = (d: Difference): string => `${percent(d.value)} (95% ${percent(d.low)} to ${percent(d.high)})`;
 const pointChange = (d: Difference): string => `${points(d.value)} points (95% ${points(d.low)} to ${points(d.high)})`;
 
-/** Keep only what is shown to help: fewer tokens by the trial's own bar or fewer scope stops, and no more failed first reviews. */
+/** Keep only what is shown to help: fewer scope stops, or fewer tokens by the trial's own bar where it has one. Never with
+ *  more failed first reviews, nor with more tokens where tokens are not what it is for. */
 export function decideTrial(comparison: TrialComparison, trial: ArmTrial): Pick<TrialVerdict, "verdict" | "reason"> {
   const { tokens, scopeStops, firstReviews } = comparison;
-  const fewerTokens = tokens !== undefined && tokens.high < 0 && tokens.value <= Math.log(1 - trial.keepFall);
+  const fewerTokens = trial.tokens !== undefined && tokens !== undefined && tokens.high < 0 && tokens.value <= Math.log(1 - trial.tokens.keepFall);
+  const moreTokens = trial.tokens === undefined && tokens !== undefined && tokens.low > 0;
   const fewerStops = scopeStops.difference !== undefined && scopeStops.difference.high < 0;
   const worseReviews = firstReviews.difference !== undefined && firstReviews.difference.high < 0;
   const found = [
@@ -503,7 +512,7 @@ export function decideTrial(comparison: TrialComparison, trial: ArmTrial): Pick<
     `scope stops ${scopeStops.difference === undefined ? "not comparable" : pointChange(scopeStops.difference)}`,
     `first reviews passed ${firstReviews.difference === undefined ? "not comparable" : pointChange(firstReviews.difference)}`,
   ].join("; ");
-  return { verdict: (fewerTokens || fewerStops) && !worseReviews ? "keep" : "remove", reason: found };
+  return { verdict: (fewerTokens || fewerStops) && !worseReviews && !moreTokens ? "keep" : "remove", reason: found };
 }
 
 export interface TrialReport { state: TrialState; lines: string[]; written?: TrialVerdict; row?: Row & { step: string } }
@@ -538,7 +547,8 @@ function comparisonLines(comparison: TrialComparison, trial: ArmTrial): string[]
     (s.difference === undefined ? "" : `, ${pointChange(s.difference)}`);
   return [
     ...comparison.providers.map((p) => `  input tokens, ${p.provider}: ${p.tokens === undefined ? "too few to compare" : `${tokenChange(p.tokens)} with ${label}`}, ${p.offered} build(s) with and ${p.withheld} without`),
-    ...(comparison.tokens === undefined ? [] : [`  input tokens, all providers: ${tokenChange(comparison.tokens)} with ${label}; the spread found asks for ${comparison.buildsNeeded} builds`]),
+    ...(comparison.tokens === undefined ? [] : [`  input tokens, all providers: ${tokenChange(comparison.tokens)} with ${label}` +
+      (comparison.buildsNeeded === undefined ? "" : `; the spread found asks for ${comparison.buildsNeeded} builds`)]),
     shares("stopped for missing scope", comparison.scopeStops),
     shares("first review passed", comparison.firstReviews),
     ...(comparison.unmeasured.size === 0 ? [] : [`  unmeasured, on neither side: ${[...comparison.unmeasured].map(([why, n]) => `${n} ${why}`).join(", ")}`]),

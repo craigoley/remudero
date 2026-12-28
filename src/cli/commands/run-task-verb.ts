@@ -48,6 +48,7 @@ import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, host
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareCodeMapLine } from "../../lib/code-map.js";
+import { drawTrialArm, RECON_BRIEF_TRIAL } from "../../lib/orientation-cost.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
@@ -6256,6 +6257,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T19586: half of the tasks find a map of the repository in their checkout. Shared by recon and implement.
     const codeMapLine = await prepareCodeMapLine(task, { stateDir: dirname(ledgerPath), worktreePath, repo: `${owner}/${task.repo}` },
       (step, fields) => log(step, fields));
+    // W1-T19589: half of the tasks get a recon that is asked about the code they touch.
+    const reconBriefArm = drawTrialArm(dirname(ledgerPath), RECON_BRIEF_TRIAL, task.id);
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6277,7 +6280,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract,
+          reconBriefArm.withheld ? undefined : { codeMap: codeMapLine !== "" }) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock) + withPrerequisiteOutcomes("", codeMapLine),
       });
@@ -6343,6 +6347,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           num_turns: recon.numTurns,
           subtype: recon.subtype,
           attempt: 1,
+          ...reconBriefArm.fields,
           // W1-T6: every worker call ledgers the standard telemetry shape.
           ...workerLedgerFields(recon),
         });
@@ -6365,6 +6370,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             num_turns: recon.numTurns,
             subtype: recon.subtype,
             attempt: 2,
+            ...reconBriefArm.fields,
             ...workerLedgerFields(recon),
           });
           const reconVerdict2 = workerErrorVerdict(recon, costUsd, "recon");
