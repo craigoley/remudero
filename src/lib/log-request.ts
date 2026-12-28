@@ -22,6 +22,7 @@ import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
+import { routedStarts } from "./spawn-helper.js";
 import { SERVE_HEAP_PROFILE_FAILED_STEP, SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
 
 type Row = Record<string, unknown>;
@@ -864,15 +865,16 @@ export function logRequestFolds(requests: readonly LogRequest[]): { windows: Log
     windows: requests.map(requestWindow),
     add(row, line) {
       let replay: boolean | undefined;
-      for (const fold of folds) {
-        const ms = fold.wants(row);
+      // W1-T19727: a summary row of started programs counts as the starts it stands for.
+      for (const one of routedStarts(row)) for (const fold of folds) {
+        const ms = fold.wants(one);
         if (ms === undefined) continue;
         if (replay === undefined) {
           const print = createHash("sha256").update(line).digest().toString("latin1", 0, 12);
           replay = lines.has(print);
           if (!replay) lines.add(print);
         }
-        fold.add(row, ms, replay);
+        fold.add(one, ms, replay);
       }
     },
     answers: (readOf) => folds.map((fold, i) => fold.answer(readOf(requests[i]!))),

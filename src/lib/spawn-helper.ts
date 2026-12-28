@@ -109,7 +109,7 @@ export interface SpawnHelperEnd {
 }
 
 export interface SpawnHelperOptions {
-  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms, any fallback reason, and a git child's
+  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms, any fallback reason or failure, and a git child's
    *  command as `kind` ({@link gitCommandName}). A start that `caller` names carries it as `asked_by`. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
@@ -319,20 +319,22 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     });
   }
   refs();
-  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined, args: readonly string[] | undefined, by: string | undefined): void {
+  function row(file: string, { via, sync_ms, reason, error, timedOut }: Pick<SpawnResult, "via" | "sync_ms" | "reason" | "error" | "timedOut">,
+    args: readonly string[] | undefined, by: string | undefined): void {
     try {
       const command = file.split("/").pop();
-      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command,
+      options.log?.(SPAWN_ROUTED_STEP, { via, sync_ms: hundredths(sync_ms), command,
         ...(command === "git" && args !== undefined ? { kind: gitCommandName(args) } : {}),
-        ...(reason === undefined ? {} : { reason }), ...(by === undefined ? {} : { asked_by: by }) });
-    } catch (error) {
-      void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
+        ...(reason === undefined ? {} : { reason }), ...(error === undefined ? {} : { error }), ...(timedOut === true ? { timed_out: true } : {}),
+        ...(by === undefined ? {} : { asked_by: by }) });
+    } catch (thrown) {
+      void thrown; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }
   }
   function routed(result: Promise<SpawnResult>, { file, args }: SpawnRequest, by: string | undefined): Promise<SpawnResult> {
     if (!options.log) return result;
     return result.then((settledResult) => {
-      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason, args ?? [], by);
+      row(file, settledResult, args ?? [], by);
       return settledResult;
     });
   }
@@ -363,7 +365,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         waiting.syncMs = now() - began;
       }), request, by);
     },
-    noteDirect: (file, syncMs, reason, args) => row(file, "direct", syncMs, reason, args, options.caller?.()),
+    noteDirect: (file, syncMs, reason, args) => row(file, { via: "direct", sync_ms: syncMs, reason }, args, options.caller?.()),
     stop() {
       stopped = true;
       die("helper_stopped");
@@ -371,6 +373,72 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       child.kill();
     },
   };
+}
+
+export const SPAWN_ROUTED_STEP = "spawn.routed";
+const hundredths = (ms: number): number => Math.round(ms * 100) / 100;
+
+type RowLog = (step: string, extra?: Record<string, unknown>) => void;
+/** One kind of start in a summary row: command, git command, what asked, how many, and their loop ms, summed and longest. */
+type StartGroup = [command: string, kind: string | null, askedBy: string | null, starts: number, syncMs: number, maxSyncMs: number];
+
+/** How often the ordinary starts of a process are written down. */
+export const SPAWN_SUMMARY_MS = 60_000;
+
+/**
+ * W1-T19727 — one `spawn.routed` row a minute for the ordinary starts, in place of one row for each. INVARIANT
+ * an-unusual-start-keeps-its-own-row: a start that ran directly, gave a reason, never started, was stopped at its budget or lost
+ * its answer is written at once, as before. A summary row counts starts through the helper only, so with the rows of the direct
+ * ones it still says that every start came through this one door. A process that is killed loses its last minute of them.
+ */
+export function summarizeRoutedStarts(log: RowLog, everyMs: number = SPAWN_SUMMARY_MS, clock: Clock = monotonicClock()): { log: RowLog; flush(): void } {
+  let groups = new Map<string, StartGroup>();
+  let since = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = (): void => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (groups.size === 0) return;
+    const by = [...groups.values()].sort((a, b) => b[3] - a[3]).map((group): StartGroup => [group[0], group[1], group[2], group[3], hundredths(group[4]), group[5]]);
+    groups = new Map();
+    try {
+      log(SPAWN_ROUTED_STEP, { via: "helper", starts: by.reduce((n, group) => n + group[3], 0), window_ms: Math.round(clock.now() - since),
+        sync_ms: hundredths(by.reduce((ms, group) => ms + group[4], 0)), by });
+    } catch (error) {
+      void error; // Reason: the row is observability; a throwing logger must never cost the process its timer or its stop.
+    }
+  };
+  return {
+    flush,
+    log(step, extra) {
+      if (step !== SPAWN_ROUTED_STEP || extra === undefined || extra.via !== "helper" || extra.reason !== undefined ||
+        extra.error !== undefined || extra.timed_out !== undefined) return log(step, extra);
+      const command = String(extra.command), kind = extra.kind === undefined ? null : String(extra.kind);
+      const askedBy = extra.asked_by === undefined ? null : String(extra.asked_by), ms = Number(extra.sync_ms);
+      const key = JSON.stringify([command, kind, askedBy]);
+      const group = groups.get(key) ?? [command, kind, askedBy, 0, 0, 0];
+      group[3] += 1;
+      group[4] += ms;
+      group[5] = Math.max(group[5], ms);
+      groups.set(key, group);
+      if (timer !== undefined) return;
+      since = clock.now();
+      timer = setTimeout(flush, everyMs);
+      timer.unref();
+    },
+  };
+}
+
+/**
+ * The starts that a `spawn.routed` row stands for, each in the form of a row of its own, so a count reads old and new rows
+ * alike. A group's sum and longest time are exact; the times between are its average. Any other row stands for itself.
+ */
+export function routedStarts(row: Record<string, unknown>): Record<string, unknown>[] {
+  if (row.step !== SPAWN_ROUTED_STEP || !Array.isArray(row.by)) return [row];
+  const { by, starts: _starts, window_ms: _windowMs, ...shared } = row;
+  return (by as StartGroup[]).flatMap(([command, kind, askedBy, starts, syncMs, maxSyncMs]) => Array.from({ length: starts }, (_, i) => ({ ...shared,
+    command, ...(kind === null ? {} : { kind }), ...(askedBy === null ? {} : { asked_by: askedBy }),
+    sync_ms: i === 0 ? maxSyncMs : hundredths((syncMs - maxSyncMs) / (starts - 1)) })));
 }
 
 /** A helper that lived this long was healthy: the next one starts at once. */
@@ -465,7 +533,8 @@ export const SPAWN_HELPER_SWITCH = "RMD_SPAWN_HELPER";
 /**
  * W1-T13664 — the one boot routine the daemon and serve share: starts a helper while this process is still small and
  * installs it, unless the switch is exactly "off". One `<step>` row either way (`started`, and the reason when not); a
- * start that throws leaves the direct path with that named row. {@link keepSpawnHelper} starts it again. Returns the helper it installed, if any.
+ * start that throws leaves the direct path with that named row. {@link keepSpawnHelper} starts it again, and
+ * {@link summarizeRoutedStarts} writes its ordinary starts down once a minute. Returns the helper it installed, if any.
  */
 export function bootSpawnHelper(
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -481,7 +550,15 @@ export function bootSpawnHelper(
   }
   try {
     installedSpawnHelper()?.stop();
-    const helper = keepSpawnHelper(step, { log }, start);
+    const summary = summarizeRoutedStarts(log);
+    const helper = keepSpawnHelper(step, { log: summary.log }, start);
+    const stop = helper.stop;
+    process.once("exit", summary.flush);
+    helper.stop = () => {
+      stop();
+      process.off("exit", summary.flush);
+      summary.flush();
+    };
     installSpawnHelper(helper);
     log(step, { started: true, pid: helper.pid, ...helperRow });
     return helper;
