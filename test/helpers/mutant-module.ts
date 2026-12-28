@@ -53,12 +53,18 @@ const LIB_DIR = join(TEST_DIR, "..", "src", "lib") + "/";
 
 const created: string[] = [];
 
-// Cleanup runs on EXIT rather than in each caller's `finally`, so a failing assertion — the normal
-// outcome while a falsifier is being written — does not leave the tree dirty. `.gitignore` carries
-// `test/mutants-*/` as the backstop for a run killed outright.
-process.on("exit", () => {
+// Clean up failed assertions and bounded children alike. SIGKILL leftovers are excluded by tsconfig.
+function cleanup(): void {
   for (const dir of created) rmSync(dir, { recursive: true, force: true });
-});
+}
+process.on("exit", cleanup);
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.once(signal, () => {
+    cleanup();
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+  });
+}
 
 /**
  * Matches every RELATIVE module specifier a copy can carry: `from "./x"` (import and re-export),
