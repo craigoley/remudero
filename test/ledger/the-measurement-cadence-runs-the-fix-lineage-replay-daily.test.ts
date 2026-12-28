@@ -634,7 +634,8 @@ test("W1-T19396 criterion 2: the replay's totals equal a full read's, and lost o
 test("W1-T19396 criterion 3: a run opens no archive older than it needs, and a later read opens none again", async () => {
   await withTempDir("t19396", async dir => {
     const { early, late } = replayedHistory(dir);
-    garble(archive(dir, 90, failedCase("W1-T9", 0)));
+    // A fixed day, before the first day the replay reads its own rows from: "90 days ago" passes that day in March 2027.
+    garble(archive(dir, (NOW - Date.parse("2026-09-28T00:00:00.000Z")) / 86_400_000, failedCase("W1-T9", 0)));
     const first = await sampleRead(dir);
     for (const file of [early, late]) garble(file);
     assert.deepEqual(await sampleRead(dir), first);

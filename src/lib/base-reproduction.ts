@@ -12,6 +12,8 @@ export interface BaseProbeFile {
 export type BaseProbeResult = readonly BaseProbeFile[] & { setup_error?: string; reason?: string };
 export const BASE_REPRODUCTION_MAX_FILES = 64; // PRIMARY CONTROL: bound probe work and row size.
 export const BASE_PROBE_REASON_MAX_LENGTH = 512; // PRIMARY CONTROL: bound recorded diagnostics.
+/** The reason on a file that failed on main once and passed when it ran again: main is not red on it. */
+export const BASE_PROBE_FAILED_ONCE = "failed once, then passed on a second run";
 
 export function boundedBaseProbeReason(reason: unknown): string {
   return String(reason).slice(0, BASE_PROBE_REASON_MAX_LENGTH);

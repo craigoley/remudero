@@ -187,6 +187,38 @@ export async function fetchOriginRetryingRefLockAsync(
   }
 }
 
+/** Whether a failed git call was a fetch that met a ref another process was moving, so asking again is enough. */
+function lostRefRace(args: readonly string[], error: unknown): boolean {
+  return isFetchArgv(args) && isRefLockFailure(error);
+}
+
+/** W1-T19671: runs git's `args`, and a fetch that met a ref another process was moving runs again, as often and with the
+ *  same waits as {@link fetchOriginRetryingRefLock}. For a caller whose fetch names its own refs. Anything else throws at once. */
+export function retryFetchRefLock<T>(args: readonly string[], run: () => T, sleep: (ms: number) => void = blockingSleep, attempts = 3): T {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return run();
+    } catch (error) {
+      if (attempt >= attempts || !lostRefRace(args, error)) throw error;
+      sleep(1_000 * attempt);
+    }
+  }
+}
+
+/** {@link retryFetchRefLock} with an awaited call and a timer backoff. */
+export async function retryFetchRefLockAsync<T>(
+  args: readonly string[], run: () => Promise<T>, sleep: (ms: number) => Promise<void> = timerSleep, attempts = 3,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (error) {
+      if (attempt >= attempts || !lostRefRace(args, error)) throw error;
+      await sleep(1_000 * attempt);
+    }
+  }
+}
+
 // ── W1-T13409: a fetch that meets a ref naming a missing object repairs that ref and retries once. ──
 
 /** BACKSTOP: at most this many dangling tracking refs are repaired in one call; more are reported only (2026-11-17 had 1). */
