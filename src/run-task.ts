@@ -254,7 +254,7 @@ import { bootSpawnHelper, execFileRouted, stopBootedSpawnHelper } from "./lib/sp
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
-import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
+import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
 import { importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
@@ -2717,14 +2717,28 @@ export function buildBaseReproductionProbe(
             continue;
           }
           try {
-            const proof = parseWhitelistedProof(`unit test: ${file}`);
-            if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
-            const outcome = await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
-              refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
-            });
+            const run = async () => {
+              const proof = parseWhitelistedProof(`unit test: ${file}`);
+              if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
+              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
+                refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
+              });
+            };
+            const first = await run();
+            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
+            // gives no answer leaves the first one standing and says why.
+            let second: Awaited<ReturnType<typeof run>> | undefined;
+            let unanswered: string | undefined;
+            if (first === "fail") {
+              try { second = await run(); }
+              catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
+            }
+            const outcome = second === "pass" ? second : first;
+            const reason = second === "pass" ? BASE_PROBE_FAILED_ONCE
+              : unanswered !== undefined ? boundedBaseProbeReason(`its second run gave no answer: ${unanswered}`)
+              : outcome === "no-match" ? "proof executed no matching test" : undefined;
             results.set(file, { file, outcome: outcome === "fail" ? "fails" : outcome === "pass" ? "passes" : "unrunnable",
-              duration_ms: clock.now() - fileStarted, cached: false,
-              ...(outcome === "no-match" ? { reason: "proof executed no matching test" } : {}) });
+              duration_ms: clock.now() - fileStarted, cached: false, ...(reason === undefined ? {} : { reason }) });
           } catch (error) {
             results.set(file, unreadable(file, { reason: String(error) }));
           }
