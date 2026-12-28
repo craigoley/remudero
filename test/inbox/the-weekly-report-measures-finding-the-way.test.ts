@@ -232,6 +232,9 @@ test("W1-T19588 criterion 4: a run whose transcript can't be read is unmeasured"
   const seen: unknown[] = [];
   reportTokenWaste([{ runId: "W1-T1-1", taskClass: "x" }], { transcriptsDir: f.transcripts, maxBytes: 1, onTranscripts: (id, read) => void seen.push([id, read]) });
   assert.deepEqual(seen, [["W1-T1-1", { reason: "past the transcript byte cap" }]]);
+  const config = join(f.dir, "home", ".config", "remudero");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "config.json"), "{torn");
   assert.equal(workerCodexHome(), f.codexHome);
 });
 
