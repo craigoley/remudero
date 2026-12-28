@@ -7,7 +7,7 @@ import test from "node:test";
 import { daemonBoot, SPAWN_HELPER_SWITCH } from "#src/lib/daemon.js";
 import { execFileLoopBounded } from "#src/lib/loop-bounded-child.js";
 import { defaultMergeProbeGit } from "#src/lib/merge-probe.js";
-import { installedSpawnHelper, installSpawnHelper, runDirect, runRouted, startSpawnHelper,
+import { installedSpawnHelper, installSpawnHelper, routedStarts, runDirect, runRouted, startSpawnHelper,
   type SpawnResult } from "#src/lib/spawn-helper.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -174,11 +174,11 @@ test("W1-T13437 criterion 5: the default changes whether the helper runs, not wh
     assert.ok(installedSpawnHelper(), "the default boot installed a helper");
     const version = await defaultMergeProbeGit(REPO_ROOT)(["--version"]);
     assert.equal(version.status, 0);
-    assert.deepEqual(routedRows(booted.rows).map((row) => [row.via, row.command]), [["helper", "git"]],
-      "a caller that already routes rides the helper");
     const direct = await execFileLoopBounded("git", ["--version"], { encoding: "utf8" });
     assert.match(direct.stdout, /^git version /);
-    assert.equal(routedRows(booted.rows).length, 1, "a direct execFileLoopBounded call is not routed and writes no row");
+    stopInstalled(); // W1-T19727: the row that counts the ordinary starts is written at the stop.
+    assert.deepEqual(routedRows(booted.rows).flatMap(routedStarts).map((row) => [row.via, row.command]), [["helper", "git"]],
+      "a caller that already routes rides the helper, and a direct execFileLoopBounded call is not routed and writes no row");
   } finally {
     stopInstalled();
   }

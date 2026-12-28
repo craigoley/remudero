@@ -135,8 +135,8 @@ test("W1-T5454: the class is judged by whether the symptom stopped not by the me
   const inv = spec.inventory();
   const verdicts = Object.fromEntries(inv.tracked.map((x) => [x.task, x.verdict]));
   assert.deepEqual(verdicts, { "W1-T901": "credit", "W1-T902": "debit", "W1-T903": "debit", "W1-T904": "pending" });
-  // Four merges, but only a symptom that fell is a credit; a merge alone earns nothing.
-  assert.deepEqual(spec.metric!(inv, "file-uncovered-symptom"), { trials: 3, successes: 1 });
+  // These counts are a report. The class is judged once its fix is measured, so a merge alone earns nothing (W1-T19759).
+  assert.deepEqual([spec.metric, spec.measuredLater], [undefined, ["file-uncovered-symptom"]]);
 });
 
 test("W1-T5454: the default ledger read keeps only failure-shaped rows inside the window", (t) => {
