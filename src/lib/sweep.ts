@@ -163,6 +163,7 @@ import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./cont
 import { isOwnerMergeOnlyHead, observeContributorAdmission, readOutsideRunModeAsync, readPrAuthorAsync, type BeforeReviewRefresh } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
 import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
+import { captureCodeqlSummaryWording } from "./code-scanning-summary-wording-capture.js";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
@@ -22912,7 +22913,7 @@ export interface CodeqlConfigurationWarningReceipt {
 export interface SecurityMergeObservation {
   headSha?: string;
   decision: { state: string; mergeAllowed: boolean; reason: string };
-  observation?: { checksComplete?: boolean; latest?: { id?: number }; configurationWarning?: CodeqlConfigurationWarningReceipt };
+  observation?: { checksComplete?: boolean; latest?: { id?: number }; configurationWarning?: CodeqlConfigurationWarningReceipt; unrecognizedSummary?: CodeqlConfigurationWarningReceipt };
 }
 
 export function codeqlConfigurationWarningWait(pr: OpenPrView): boolean {
@@ -33750,6 +33751,7 @@ async function runSweepPinned(
       !deps.dryRun && deps.repairAdmissionSurface !== "light" && securityPolicyPendingAfterCodeqlWait(pr)) {
       reason = await observeSecurityPolicyPendingAfterCodeql(deps, ledgerLines, pr, reason);
     }
+    if (!deps.dryRun && deps.repairAdmissionSurface !== "light") await captureCodeqlSummaryWording(pr, ledgerLines, deps.readSecurityMergeObservation, deps.ledgerPath, deps.runId, deps.appendLine);
     byDisposition[disposition]++;
     const isContradictory = disposition === "blocked-ambiguous" && reason === CONTRADICTORY_REASON && !strikeLadderDue && !sloLadderDue;
     const contradictionKey = isContradictory ? contradictoryKey(pr, ledgerLines) : undefined;
