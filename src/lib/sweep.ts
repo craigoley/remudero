@@ -328,7 +328,7 @@ import { parseReviewDecisionRecord, recordedDecisionRefusal, REVIEW_POST_RECORD_
 import { fetchPrDiff, prDiffSourceAsync } from "./pr-diff.js";
 import { ORPHANED_REVIEW_OWNER_SILENCE_MS, UNSEEN_REVIEW_CLAIM_SILENCE_MS, reviewOwnerOrphaned, type ReviewOwnerOrphanedOpts } from "./review.js";
 import { readReviewClaimHeartbeats, reviewClaimBeatText, reviewClaimHeartbeat, reviewClaimHeartbeats, type ReviewClaimHeartbeats } from "./review.js";
-import type { PlanLintOutcome, SuiteRegistryTarget } from "./review.js";
+import { releaseLaneDecisionLocks, type PlanLintOutcome, type SuiteRegistryTarget } from "./review.js";
 import { targetProfileFor, type SuiteRoot } from "./target-profiles.js";
 import type {
   ArmDecision,
@@ -8511,6 +8511,12 @@ type SweepPrView = OpenPrView & {
    *  bound, or (W1-T18199) past it while this process still runs that review, so the claim is not stale however old
    *  (invariant live-claim-waits). The value is the reading's text. */
   reviewPendingHeartbeatFresh?: string;
+  /** W1-T16241 — sweep-local, set beside it when the beat is past its bound and only this process's running review holds the
+   *  claim. The pending ceiling still judges that review, by its run's own rows. */
+  reviewPendingSilentHere?: true;
+  /** W1-T16241 — sweep-local, set only by {@link reclaimStuckInProcessReviews}: what this process's review of the head, past
+   *  the pending ceiling, waits on. Its run wrote a row within the ceiling, so the claim is left alone. */
+  reviewPendingWaitingOn?: string;
   /** W1-T16985 — sweep-local, set only by {@link requeueAdmissionView}: the pending showing is a reviewer-code requeue's own
    *  announcement and no review holds the head, so a light pass may admit the review it announces. */
   requeuePendingUnreviewed?: true;
@@ -8621,7 +8627,7 @@ export function reviewOfHeadRunningHere(pr: Pick<OpenPrView, "prNumber" | "headS
 /** Hold the head through review completion. Production reviews share the hold through their ledger. */
 export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, scope?: ReviewHeadHoldScope): () => void {
   const release = holdReviewHead(pr, scope);
-  noteLaneReviewHead(pr.headSha);
+  noteLaneReviewHead(pr.headSha, scope?.runId);
   return release;
 }
 
@@ -15710,6 +15716,12 @@ function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number):
   if ((pr as SweepPrView).reviewCappedPassHeld === true) return false;
   // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
   if ((pr as SweepPrView).reviewPendingHeartbeatFresh !== undefined) return false;
+  // W1-T16241: nor one whose review runs in this process and wrote a row within the ceiling.
+  if ((pr as SweepPrView).reviewPendingWaitingOn !== undefined) return false;
+  return reviewPendingPastLimit(pr, policy, now);
+}
+
+function reviewPendingPastLimit(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
   const age = reviewPendingAgeMinutes(pr, now);
   return age === undefined || age >= reviewPendingLimitMinutes(pr, policy);
 }
@@ -16866,10 +16878,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     blocker: "awaiting-review",
     reason: (pr, policy, _ageDays, now) => {
       const age = reviewPendingAgeMinutes(pr, now);
-      const fresh = (pr as SweepPrView).reviewPendingHeartbeatFresh;
+      const { reviewPendingHeartbeatFresh: fresh, reviewPendingWaitingOn: waitingOn } = pr as SweepPrView;
       return (
         `checks green, remudero-review pending ${age !== undefined ? `${Math.floor(age)}m` : "0m"} ` +
-        (fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${reviewPendingLimitMinutes(pr, policy)}m ceiling)`) +
+        (waitingOn !== undefined ? `waiting on ${waitingOn}`
+          : fresh !== undefined ? `and its reviewer's ${fresh}` : `(< ${reviewPendingLimitMinutes(pr, policy)}m ceiling)`) +
         " — a review is already in flight, waiting"
       );
     },
@@ -21907,7 +21920,7 @@ export function heartbeatRetryView<T extends SweepPrView>(pr: T, heartbeats: Rev
   // W1-T18199: a judge can be quiet past its bound while its review runs here. This process's review mutex would refuse a
   // second review of this input anyway, so the claim is held, not called orphaned; the settled review releases the key.
   if (beat.state === "silent" && inFlightReviewKeys.has(reviewOutcomeKeyForPr(pr))) {
-    return { ...pr, reviewPendingHeartbeatFresh: `${reviewClaimBeatText(beat)}, its review still running here` };
+    return { ...pr, reviewPendingHeartbeatFresh: `${reviewClaimBeatText(beat)}, its review still running here`, reviewPendingSilentHere: true };
   }
   return { ...pr, reviewPendingOwnerDead: true, reviewPendingOwnerGoneReason: reviewClaimBeatText(beat),
     reviewPendingOwnerGone: beat.state === "silent" ? "heartbeat-silent" : "reviewer-checkout-vanished" };
@@ -25433,6 +25446,8 @@ interface ReviewRegistration {
   // W1-T18330: every head this attempt took a hold on. The command reads the PR's head itself, so it can judge a newer one
   // than the head the lane was admitted for.
   heldHeads?: Set<string>;
+  // W1-T16241: the run ids this attempt's rows carry, newest last: the lane's attempt id, then the review command's own.
+  runIds?: Set<string>;
   // W1-T18330: the verdict is posted. What still runs is its follow-up, which a moved head does not make useless.
   posted?: true;
 }
@@ -25463,11 +25478,14 @@ const reviewCancellation = reviewLaneCancellation;
 const inFlightReviewStops = new Map<Promise<void>, AbortController>();
 const laneRegistrations = new WeakMap<AbortSignal, ReviewRegistration>();
 
-/** W1-T18330: tells the lane this call runs in which head its review holds. Outside a lane it does nothing. */
-function noteLaneReviewHead(headSha: string): void {
+/** W1-T18330: tells the lane this call runs in which head its review holds, and (W1-T16241) under which run id. Outside a
+ *  lane it does nothing. */
+function noteLaneReviewHead(headSha: string, runId: string | undefined): void {
   const signal = reviewCancellation.getStore();
   if (signal === undefined) return;
-  laneRegistrations.get(signal)?.heldHeads?.add(headSha);
+  const registration = laneRegistrations.get(signal);
+  registration?.heldHeads?.add(headSha);
+  if (runId !== undefined) registration?.runIds?.add(runId);
 }
 
 /** The cancellation owned by the admitting review lane, carried through reviewCommand's awaits. */
@@ -25526,7 +25544,7 @@ export function restartDrainInventory(opts: { children?: boolean } = {}): Restar
 /** Hand one review attempt to {@link inFlightReviewRuns}; returns `work` unchanged for the caller to await. */
 export function trackInFlightReview(start: Promise<void> | ((registration: ReviewRegistration) => Promise<void>),
   review?: Omit<ReviewRegistration, "admittedAtMs"> & { admittedAtMs?: number }): Promise<void> {
-  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set() };
+  const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set(), runIds: new Set() };
   const stop = new AbortController();
   laneRegistrations.set(stop.signal, registration);
   const childPids = new LaneChildPids();
@@ -25630,22 +25648,32 @@ function inFlightFullReviewRoots(): Map<number, string | undefined>[] {
   return [...running.values()];
 }
 
-/** W1-T11340: abort this process's in-process review of `prNumber` once it has run `ceilingMs` or longer, returning its
- *  settlement and age. `undefined` when none is registered (a child review, or none) or it is under the ceiling. */
-export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: number, now: number):
-  { settled: Promise<void>; ageMs: number } | undefined {
+/** This process's in-process review of `prNumber` once it has run `ceilingMs` or longer. `undefined` when none is registered
+ *  (a child review, or none) or it is under the ceiling. */
+function inProcessReviewPastCeiling(prNumber: number, ceilingMs: number, now: number):
+  { settled: Promise<void>; review: ReviewRegistration; ageMs: number } | undefined {
   for (const [settled, review] of inFlightReviewRuns) {
     if (review.prNumber !== prNumber) continue;
     const ageMs = now - review.admittedAtMs;
-    if (ageMs < ceilingMs) return undefined;
-    inFlightReviewStops.get(settled)?.abort();
-    return { settled, ageMs };
+    return ageMs < ceilingMs ? undefined : { settled, review, ageMs };
   }
   return undefined;
 }
 
+/** W1-T11340: abort the {@link inProcessReviewPastCeiling} review of `prNumber`, returning its settlement and age. W1-T16241:
+ *  its decision locks are released with it, since an aborted review that never settles would refuse its own re-run. */
+export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: number, now: number):
+  { settled: Promise<void>; ageMs: number; decisionLocksReleased: number } | undefined {
+  const stuck = inProcessReviewPastCeiling(prNumber, ceilingMs, now);
+  if (stuck === undefined) return undefined;
+  const stop = inFlightReviewStops.get(stuck.settled);
+  stop?.abort();
+  return { settled: stuck.settled, ageMs: stuck.ageMs, decisionLocksReleased: releaseLaneDecisionLocks(stop?.signal) };
+}
+
 /** W1-T11340: forget an aborted review that never settled, so a restart drain and the review count stop waiting on it. */
 export function abandonInProcessReview(settled: Promise<void>): void {
+  releaseLaneDecisionLocks(inFlightReviewStops.get(settled)?.signal); // W1-T16241: one it took after its abort
   if (inFlightReviewRuns.has(settled)) reviewLaneTransition(() => inFlightReviewRuns.delete(settled));
   inFlightReviewStops.delete(settled);
 }
@@ -38861,10 +38889,46 @@ interface ReclaimedInProcessReview {
 }
 export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 
+/** W1-T16241: the newest row a review run wrote, its age, and what it says the run waits on. */
+interface ReviewRunRow { runId: string; step: string; ts: string; ageMs: number; waitingOn: string }
+
+function newestReviewRunRow(rows: Iterable<Readonly<Record<string, unknown>>>, runIds: ReadonlySet<string>, now: number): ReviewRunRow | undefined {
+  let newest: Readonly<Record<string, unknown>> | undefined;
+  let newestAt = Number.NEGATIVE_INFINITY;
+  for (const row of rows) {
+    if (typeof row.run_id !== "string" || !runIds.has(row.run_id)) continue;
+    const at = Date.parse(String(row.ts));
+    if (at >= newestAt) { newest = row; newestAt = at; }
+  }
+  if (newest === undefined) return undefined;
+  const runId = String(newest.run_id), step = String(newest.step), ageMs = now - newestAt;
+  const minutes = Math.max(0, Math.floor(ageMs / 60_000));
+  const holders = Array.isArray(newest.holders) && newest.holders.length > 0 ? ` held by ${newest.holders.join("; ")}` : "";
+  const waitingOn = step === "test_slot.waiting" ? `a test slot${holders} (run ${runId}, for ${minutes}m)`
+    : `its running review ${runId} (last row ${step}, ${minutes}m ago)`;
+  return { runId, step, ts: String(newest.ts), ageMs, waitingOn };
+}
+
+/** W1-T16241: the newest row of a review's runs, or `unread` when a ledger file that could hold a newer one was not read. The
+ *  pass's live rows answer first. Only a silent run reads the rotations cut within the ceiling and the live file again. */
+async function reviewRunProgress(runIds: ReadonlySet<string>, liveRows: ReadonlyArray<Readonly<Record<string, unknown>>>,
+  deps: Pick<SweepDeps, "ledgerPath" | "readLedger">, ceilingMs: number, now: number): Promise<{ row?: ReviewRunRow; unread?: true }> {
+  if (runIds.size === 0) return {};
+  const live = newestReviewRunRow(liveRows, runIds, now);
+  if (deps.readLedger !== undefined || (live !== undefined && live.ageMs < ceilingMs)) return { row: live };
+  const read = await readReviewClaimHeartbeats(deps.ledgerPath, liveRows, now, { ids: runIds, windowMs: ceilingMs });
+  return read === undefined ? { row: live, unread: true } : { row: newestReviewRunRow([...liveRows, ...read.runRows ?? []], runIds, now) };
+}
+
 /** W1-T11340: a stale pending held by this process is reclaimed, not stood down (#16763/#16764 stood down as "already in flight" (W1-T7955); W1-T8088's dead-owner
- * takeover cannot fire on a live owner). Runs before the pass reads its reservations, so a freed head is admitted as usual. */
+ * takeover cannot fire on a live owner). Runs before the pass reads its reservations, so a freed head is admitted as usual.
+ * W1-T16241: the review's own rows decide. A run that wrote one within the ceiling works or waits, so its claim is left alone
+ * and named in `waitingOn`; a silent run is aborted and its decision locks released. `freed` names the heads reclaimed here. */
 async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: readonly OpenPrView[], deps: SweepDeps,
-  policy: SweepPolicy, now: number): Promise<void> {
+  policy: SweepPolicy, now: number, liveRows: ReadonlyArray<Readonly<Record<string, unknown>>>,
+): Promise<{ waitingOn: Map<string, string>; freed: Set<string> }> {
+  const waitingOn = new Map<string, string>();
+  const freed = new Set<string>();
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
   // W1-T18990: a row names the ABORTED review's own head, since a reader ends that head's claims on it. The listed head stands
   // in only for a review that names none.
@@ -38892,7 +38956,9 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
   }
   for (const pr of openPrs) {
     const key = lightPassHeadKey(pr);
-    if (!lightPassReservedHeads.has(key)) { reclaimedInProcessReviews.delete(key); continue; }
+    // W1-T16241: a full pass reserves no head, and its in-process review can hold a claim just as long.
+    const runsHere = [...inFlightReviewRuns.values()].some((review) => review.prNumber === pr.prNumber);
+    if (!lightPassReservedHeads.has(key) && !runsHere) { reclaimedInProcessReviews.delete(key); continue; }
     const aborted = reclaimedInProcessReviews.get(key);
     if (aborted !== undefined) {
       // Aborted a pass ago and still unsettled: free the head now. Its late post meets the pending-owner guard.
@@ -38900,24 +38966,39 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
       // W1-T513's review-key mutex releases only when an attempt settles; this one never did.
       inFlightReviewKeys.delete(reviewOutcomeKeyForPr(pr));
       freeHead(key);
+      freed.add(key);
       record(pr, aborted.headSha, { outcome: "released-unsettled" });
       continue;
     }
-    if (pr.reviewState !== "pending" || !reviewPendingIsStale(pr, policy, now)) continue;
+    // A beat past its bound holds the claim only because its review runs here, and that is the review judged below.
+    const stale = reviewPendingIsStale(pr, policy, now) ||
+      ((pr as SweepPrView).reviewPendingSilentHere === true && reviewPendingPastLimit(pr, policy, now));
+    if (pr.reviewState !== "pending" || !stale) continue;
+    const past = inProcessReviewPastCeiling(pr.prNumber, ceilingMs, now);
+    if (past === undefined) continue;
+    const { row, unread } = await reviewRunProgress(past.review.runIds ?? new Set(), liveRows, deps, ceilingMs, now);
+    if (row !== undefined && row.ageMs < ceilingMs) { waitingOn.set(key, row.waitingOn); continue; }
+    // An unread file may hold the run's newest row, so silence is not proven and the next pass reads again.
+    if (unread === true) { waitingOn.set(key, "a read of its review's ledger rows (a ledger file is unread)"); continue; }
+    // The read awaited: the review may have settled, or an overlapping pass aborted it, meanwhile.
+    if (!inFlightReviewRuns.has(past.settled) || reclaimedInProcessReviews.has(key)) continue;
     const stuck = abortInProcessReviewPastCeiling(pr.prNumber, ceilingMs, now);
     if (stuck === undefined) continue;
     // The abort finds its review by PR number, so the review may be an older head's: keep what that review itself holds.
     const review = inFlightReviewRuns.get(stuck.settled);
     reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, headSha: review?.headSha, reviewKey: review?.reviewKey,
       releaseHead: lightPassHeadReleases.get(`${pr.prNumber}@${review?.headSha}`) });
-    record(pr, review?.headSha, { outcome: "aborted", run_age_ms: stuck.ageMs });
+    record(pr, review?.headSha, { outcome: "aborted", run_age_ms: stuck.ageMs, review_run_id: row?.runId ?? [...(review?.runIds ?? [])].at(-1) ?? null,
+      last_step: row?.step ?? null, last_row_at: row?.ts ?? null, decision_locks_released: stuck.decisionLocksReleased });
     // The head frees when the REVIEW settles, not when its admitting pass finishes disposing of it.
     void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key)?.settled === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.
     await Promise.race([stuck.settled, new Promise<void>((resolve) => setImmediate(resolve))]);
+    if (!reclaimedInProcessReviews.has(key)) freed.add(key);
   }
   await reclaimStuckOffListReviews(queuePrs, deps, policy, now, freeHead);
   await stopChildReviewsLeftBehind(queuePrs, deps, now);
+  return { waitingOn, freed };
 }
 
 /** W1-T18330 — A REVIEW CHILD LEFT BEHIND BY A PUSH IS STOPPED TOO. The three reviews of 2026-12-23 ran as run children, which
@@ -39762,7 +39843,17 @@ async function runSweepLightPassCore(
     : reviewAdmissionQueueDepth(queuePrs, policy, now, outcomes, selectionLedgerLines);
   // W1-T11340: free a head whose in-process review outlived its pending ceiling before reading the reservations.
   note({ step: "review_reclaim" });
-  await reclaimStuckInProcessReviews(openPrs, queuePrs, deps, policy, now);
+  const reclaim = await reclaimStuckInProcessReviews(openPrs, queuePrs, deps, policy, now, selectionLedgerLines);
+  const asReclaimed = (pr: SweepPrView): SweepPrView => {
+    const key = lightPassHeadKey(pr);
+    const waitingOn = reclaim.waitingOn.get(key);
+    if (waitingOn !== undefined) return { ...pr, reviewPendingWaitingOn: waitingOn };
+    // The silent beat held this claim for the review just given up, so it is read again without that review.
+    return pr.reviewPendingSilentHere !== true || !reclaim.freed.has(key) ? pr
+      : heartbeatRetryView({ ...pr, reviewPendingHeartbeatFresh: undefined, reviewPendingSilentHere: undefined }, claimHeartbeats, now);
+  };
+  queuePrs = queuePrs.map(asReclaimed);
+  openPrs = openPrs.map(asReclaimed);
   note({ step: "selection" });
   // W1-T7095: candidates for the host-memory demand row, read BEFORE this pass reserves its own spawning heads.
   const demandCandidates = openPrs.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
