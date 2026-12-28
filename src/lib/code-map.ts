@@ -7,7 +7,7 @@
 // the prompt says only where it is (W1-T19586).
 
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { isAbsolute, join, posix, relative } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
 import { systemClock } from "./clock.js";
 import { citation } from "./provenance.js";
@@ -358,7 +358,7 @@ async function keptFacts(cache: string): Promise<Map<string, FileFacts>> {
 export interface BuiltCodeMap extends CodeMap { readonly tree: string; readonly cacheHit: boolean; readonly filesRead: number; readonly kept: boolean }
 
 /** The map of `HEAD`'s tree: the kept one, or a new one that reads only the files the newest kept tree did not have. */
-async function codeMapOfHead(git: TreeGit, cache: string): Promise<BuiltCodeMap> {
+async function codeMapOfHead(git: TreeGit, cache: string, mayKeep: boolean): Promise<BuiltCodeMap> {
   const tree = (await git(["rev-parse", "HEAD^{tree}"])).trim();
   const at = join(cache, tree);
   try {
@@ -381,7 +381,7 @@ async function codeMapOfHead(git: TreeGit, cache: string): Promise<BuiltCodeMap>
     else facts.set(file.sha, readFileFacts(file.path, text));
   });
   const map = await renderCodeMap(listed, facts, configs);
-  const kept = await keepTree(cache, tree, map, facts).then(() => true, (error: unknown) => {
+  const kept = mayKeep && await keepTree(cache, tree, map, facts).then(() => true, (error: unknown) => {
     void error; // Reason: this build has its map; only the next one reads more, and the row says so.
     return false;
   });
@@ -440,7 +440,10 @@ export async function prepareCodeMapLine(
     const excluded = excludeNodeModulesFromGit(context.worktreePath,
       { commonDir: () => { if ("error" in commonDir) throw commonDir.error; return commonDir.out; } }, `/${CODE_MAP_DIR}/`);
     if (excluded === "failed") throw new Error("git exclude not written");
-    const map = await codeMapOfHead(git, join(context.stateDir, "cache", "code-map", CACHE_VERSION, encodeURIComponent(context.repo)));
+    // A state directory inside the checkout would leave the kept map there as a stray file for the round to commit.
+    const toState = relative(context.worktreePath, context.stateDir);
+    const map = await codeMapOfHead(git, join(context.stateDir, "cache", "code-map", CACHE_VERSION, encodeURIComponent(context.repo)),
+      toState.startsWith("..") || isAbsolute(toState));
     await mkdir(dir, { recursive: true });
     await Promise.all([writeFile(join(dir, "files.txt"), map.files), writeFile(join(dir, "edges.txt"), map.edges)]);
     log("code_map.staged", {

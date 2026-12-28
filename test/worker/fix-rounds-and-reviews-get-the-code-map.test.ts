@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { CODE_MAP_ARM, CODE_MAP_DIR, renderCodeMapLine } from "#src/lib/code-map.js";
+import { CODE_MAP_ARM, CODE_MAP_DIR, prepareCodeMapLine, renderCodeMapLine } from "#src/lib/code-map.js";
 import type { Config } from "#src/lib/config.js";
 import { buildReviewPrompt } from "#src/lib/review.js";
 import { taskArmWithheld } from "#src/lib/task-arm.js";
@@ -131,4 +131,15 @@ test("W1-T19587 criterion 3: the cleanliness check after a review passes with th
   assert.equal(clean.rows.find((row) => row.step === "review.posted")?.state, "success");
   const dirty = await reviewed(t, MAPPED, (cwd) => writeFileSync(join(cwd, "src/left-behind.ts"), ""));
   assert.notEqual(integrity(dirty.rows).length, 0, "control: a file the reviewer leaves behind is still seen");
+});
+
+test("a checkout that holds the state directory gets its map and no kept copy", async (t) => {
+  const repo = source(t);
+  const rows: Row[] = [];
+  const line = await prepareCodeMapLine({ id: MAPPED }, { stateDir: join(repo.dir, "state"), worktreePath: repo.dir, repo: "acme/remudero", lane: "fix" },
+    (step, fields) => rows.push({ ...fields, step }));
+  assert.equal(line, renderCodeMapLine(MAPPED));
+  assert.notEqual(mapIn(repo.dir), null);
+  assert.equal(rows[0]?.kept, false);
+  assert.equal(repo.git("status", "--porcelain", "--untracked-files=all"), "", "nothing is left for the round to commit");
 });
