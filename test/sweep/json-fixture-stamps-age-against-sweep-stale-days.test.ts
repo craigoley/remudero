@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -14,7 +14,7 @@ type SuiteRunner = (files: string[], days: number) => Map<string, { passed: bool
 // @ts-expect-error The executable JavaScript gate has no declaration file.
 const { censusExpiringFixtures, EXEMPT_MARKER, formatReport, isBlocked, main, RECORDED_POPULATION_BY_FILE } = await import("#scripts/expiring-fixture-census.mjs") as {
   censusExpiringFixtures: (input: {
-    files: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
+    files: string[]; sourceFiles?: string[]; readFile: (file: string) => string; now: number; thresholdDays: number;
     readBaseFile?: (file: string) => string | undefined;
   }) => Census;
   EXEMPT_MARKER: string;
@@ -25,6 +25,7 @@ const { censusExpiringFixtures, EXEMPT_MARKER, formatReport, isBlocked, main, RE
     now: () => number; log: (message: string) => void; env: NodeJS.ProcessEnv;
     execFile?: (command: string, args: string[]) => string;
     listJsonFixtures?: () => string[];
+    listSourceFiles?: () => string[];
     readFile?: (file: string) => string; assertAged?: () => void; assertComplete?: () => void;
     recordedPopulationByFile?: Record<string, number>;
     runSuites?: SuiteRunner;
@@ -54,6 +55,7 @@ async function cli(tree: Record<string, string>, now = NOW, runSuites?: SuiteRun
       return Object.keys(tree).filter(file => file.endsWith(".test.ts")).join("\n");
     },
     listJsonFixtures: () => Object.keys(tree).filter(file => file.startsWith("test/fixtures/") && file.endsWith(".json")),
+    listSourceFiles: () => Object.keys(tree).filter(file => /\.(?:tsx?|mjs|c?js)$/.test(file)),
     readFile: file => tree[file], now: () => now, log: message => output.push(message),
     assertAged: () => {}, assertComplete: () => {}, recordedPopulationByFile: {},
     env: { CENSUS_MAIN_BRANCH_RUN: "1" },
@@ -61,6 +63,115 @@ async function cli(tree: Record<string, string>, now = NOW, runSuites?: SuiteRun
   });
   return { code, report: output.join("\n") };
 }
+
+test("W1-T19078 criterion 1: a JSON fixture read only by a test helper is reported, not unread", async () => {
+  const tree = {
+    [FIXTURE]: JSON.stringify({ updated_at: freshStamp(2) }),
+    "test/helpers/read-pulls.ts": `export const readPulls = () => readFileSync("${FIXTURE}", "utf8");`,
+  };
+  const result = census(tree);
+  assert.deepEqual(result.unread, []);
+  assert.deepEqual(result.exempt, []);
+  assert.deepEqual(result.reported.map(({ file, expiresAt }) => ({ file, expiresAt })), [
+    { file: FIXTURE, expiresAt: NOW + 2 * DAY },
+  ]);
+  const output = await cli(tree);
+  assert.equal(output.code, 1);
+  assert.match(output.report, /BLOCKED/);
+  assert.doesNotMatch(output.report, /unread:/);
+});
+
+test("W1-T19078 criterion 2: a basename-only reader in scripts/ keeps the JSON stamp strict", async () => {
+  for (const root of ["scripts", "src", "contracts", "test/helpers"]) {
+    for (const extension of ["ts", "tsx", "mjs", "js", "cjs"]) {
+      const tree = {
+        [FIXTURE]: JSON.stringify({ updated_at: freshStamp(2) }),
+        [`${root}/read-pulls.${extension}`]: `readFileSync(join(fixtureDir, "${basename(FIXTURE)}"), "utf8");`,
+      };
+      const output = await cli(tree);
+      assert.equal(output.code, 1, `${root}/read-pulls.${extension}: the basename reader must keep the crossing strict`);
+      assert.doesNotMatch(output.report, /unread:/);
+    }
+  }
+});
+
+test("W1-T19078 criterion 3: a literal-path reader's marker still decides its JSON stamp", async () => {
+  const tree = {
+    [FIXTURE]: JSON.stringify({ updated_at: freshStamp(2) }),
+    [READER]: `readFileSync("${FIXTURE}", "utf8");`,
+  };
+  assert.equal(census(tree).reported.length, 1);
+  assert.equal((await cli(tree)).code, 1);
+  tree[READER] = `// ${EXEMPT_MARKER} -- shape only\n${tree[READER]}`;
+  const marked = census(tree);
+  assert.deepEqual(marked.unread, []);
+  assert.deepEqual(marked.reported, []);
+  assert.equal(marked.exempt.length, 1);
+  assert.equal((await cli(tree)).code, 0);
+
+  const withHelper = { ...tree, "test/helpers/strict-reader.ts": `loadJson("${basename(FIXTURE)}");` };
+  assert.equal(census(withHelper).reported.length, 1, "the literal reader's marker cannot waive another reader");
+  assert.equal((await cli(withHelper)).code, 1);
+});
+
+test("W1-T19078 criterion 4: a TypeScript fixture stamp is measured exactly as before the reader pool widened", () => {
+  for (const extension of ["ts", "mjs"]) {
+    const fixture = `test/fixtures/stamps.${extension}`;
+    const tree = {
+      [fixture]: `const rows = [\n{ updated_at: "${freshStamp(2)}" },\n// ${EXEMPT_MARKER} -- shape only\n{ updatedAt: "${freshStamp(3)}" },\n{ lastActivityAt: "${freshStamp(-1)}" },\n];`,
+    };
+    const before = census(tree);
+    assert.equal(before.population, 3);
+    assert.equal(before.reported.length, 1);
+    assert.equal(before.exempt.length, 1);
+    assert.equal(before.alreadyExpired.length, 1);
+    const helper = "test/helpers/strict-reader.ts";
+    const texts: Record<string, string> = {
+      ...tree, [FIXTURE]: JSON.stringify({ updated_at: freshStamp(4) }),
+      [helper]: `loadJson("${basename(FIXTURE)}");\nconst ownStamp = { updated_at: "${freshStamp(1)}" };`,
+    };
+    const after = censusExpiringFixtures({
+      files: [...Object.keys(tree), FIXTURE], sourceFiles: [helper], readFile: file => texts[file],
+      now: NOW, thresholdDays: STALE_DAYS,
+    });
+    assert.equal(after.reported.filter(row => row.file === FIXTURE).length, 1, "the wider reader pool is active");
+    assert.equal(after.population, 4, "reader-only source stamps are not added to the measured population");
+    assert.deepEqual(after.populationByFile, { ...before.populationByFile, [FIXTURE]: 1 });
+    for (const bucket of ["reported", "exempt", "unread", "alreadyExpired"] as const) {
+      assert.deepEqual(after[bucket].filter(row => row.file === fixture), before[bucket]);
+    }
+  }
+});
+
+test("the CLI discovers a JSON fixture's helper through the default source-file walk", async () => {
+  const dir = mkdtempSync(join(REPO_ROOT, "test/.tmp-w1-t19078-probe-"));
+  try {
+    mkdirSync(join(dir, "nested"));
+    const fixtureName = `${basename(dir)}.json`;
+    const fixture = `test/fixtures/${fixtureName}`;
+    writeFileSync(join(dir, fixtureName), JSON.stringify({ updated_at: freshStamp(2) }));
+    writeFileSync(join(dir, "notes.txt"), `// ${EXEMPT_MARKER}\n${fixtureName}`);
+    const output: string[] = [];
+    const run = () => main({
+      execFile: command => command === "node" ? JSON.stringify({ staleDays: STALE_DAYS }) : "",
+      listJsonFixtures: () => [fixture], now: () => NOW, log: message => output.push(message),
+      readFile: file => file === fixture
+        ? readFileSync(join(dir, fixtureName), "utf8")
+        : readFileSync(join(REPO_ROOT, file), "utf8"),
+      assertAged: () => {}, assertComplete: () => {}, recordedPopulationByFile: {},
+      env: { CENSUS_MAIN_BRANCH_RUN: "1" },
+    });
+    assert.equal(await run(), 0, "a text file naming the fixture is not a source reader");
+    assert.match(output.join("\n"), /1 fixture stamp\(s\) unread:/);
+    output.length = 0;
+    writeFileSync(join(dir, "nested/reader.cjs"), `readFileSync(join(fixtureDir, "${fixtureName}"), "utf8");`);
+    assert.equal(await run(), 1);
+    assert.ok(output.join("\n").includes(`${fixture}:1`));
+    assert.doesNotMatch(output.join("\n"), /unread:/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("W1-T19077 criterion 1: a JSON fixture no suite reads is reported as unread, not as an exemption", () => {
   const tree = {

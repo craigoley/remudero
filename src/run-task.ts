@@ -254,7 +254,7 @@ import { bootSpawnHelper, execFileRouted, stopBootedSpawnHelper } from "./lib/sp
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
-import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
+import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
 import { importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
@@ -2717,14 +2717,28 @@ export function buildBaseReproductionProbe(
             continue;
           }
           try {
-            const proof = parseWhitelistedProof(`unit test: ${file}`);
-            if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
-            const outcome = await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
-              refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
-            });
+            const run = async () => {
+              const proof = parseWhitelistedProof(`unit test: ${file}`);
+              if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
+              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
+                refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
+              });
+            };
+            const first = await run();
+            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
+            // gives no answer leaves the first one standing and says why.
+            let second: Awaited<ReturnType<typeof run>> | undefined;
+            let unanswered: string | undefined;
+            if (first === "fail") {
+              try { second = await run(); }
+              catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
+            }
+            const outcome = second === "pass" ? second : first;
+            const reason = second === "pass" ? BASE_PROBE_FAILED_ONCE
+              : unanswered !== undefined ? boundedBaseProbeReason(`its second run gave no answer: ${unanswered}`)
+              : outcome === "no-match" ? "proof executed no matching test" : undefined;
             results.set(file, { file, outcome: outcome === "fail" ? "fails" : outcome === "pass" ? "passes" : "unrunnable",
-              duration_ms: clock.now() - fileStarted, cached: false,
-              ...(outcome === "no-match" ? { reason: "proof executed no matching test" } : {}) });
+              duration_ms: clock.now() - fileStarted, cached: false, ...(reason === undefined ? {} : { reason }) });
           } catch (error) {
             results.set(file, unreadable(file, { reason: String(error) }));
           }
@@ -22998,8 +23012,19 @@ async function retroCommand(
   // W1-T9240: the real attempt owns cancellation; waiting yields to a live async holder.
   // Publication precedes harvest acknowledgements and remains below the dry-run/integrity guards.
   const followupRegistryPath = join(config.root, "state", "inbox-proposals.json");
+  let recordResolvesDependency: ((taskId: string) => boolean) | undefined;
+  try {
+    const plan = await loadPlanAtRefAsync(checkoutRoot, "plan/tasks.yaml", "origin/main");
+    function recordResolves(taskId: string): boolean { return plan.byId.has(taskId); }
+    recordResolvesDependency = recordResolves;
+  } catch (error) {
+    appendLedger(ledgerPath, {
+      run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step: "followup.record_check_unavailable",
+      error: String((error as Error)?.message ?? error),
+    });
+  }
   await withRetroPublicationCancellation(signal => publishFollowupHarvestAsync(gather.followups,
-    { registryPath: followupRegistryPath, ledgerPath }, { signal,
+    { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
 
@@ -27585,8 +27610,16 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const d = deps("queue-judge", raiseDuplicate);
       // W1-T17743: the plan case's ops source: the pass ranks ops records too, each re-rank through the ops plan landing.
       const judge = productionQueueJudgeGarden(d, { repoRoot, stateDir, stateRoot: config.root, log }, queueJudgeRunTaskPorts({ owner, repo, repoRoot, stateDir, root: config.root, log }));
-      const pass = gardenPass(judge.spec, d);
-      return withDue(async () => { await pass(); await judge.settled(); }, pass.due!);
+      const spec = judge.spec;
+      const pass = gardenPass(spec, d);
+      return withDue(async () => {
+        await pass();
+        try {
+          await judge.settled();
+        } catch (error) {
+          log(`${spec.name}.gardener_failed`, { error: String((error as Error)?.message ?? error) });
+        }
+      }, pass.due!);
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.

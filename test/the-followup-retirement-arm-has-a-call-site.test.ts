@@ -54,7 +54,7 @@ test("the retirement arm HAS a production call site — the defect was that it h
   );
   // And it must run beside its producer, against the SAME registry path — a retirement pointed at a
   // different file would silently retire nothing forever, which is the defect wearing a fix's coat.
-  assert.match(runTaskSrc, /await withRetroPublicationCancellation\(signal => publishFollowupHarvestAsync\(gather\.followups,\s*\{ registryPath: followupRegistryPath, ledgerPath \}/);
+  assert.match(runTaskSrc, /await withRetroPublicationCancellation\(signal => publishFollowupHarvestAsync\(gather\.followups,\s*\{ registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency \}/);
   const producerAt = runTaskSrc.indexOf("publishFollowupHarvestAsync(gather.followups");
   const retireAt = runTaskSrc.indexOf("retireSettledFollowups(followupReferentRead");
   assert.ok(producerAt > 0 && retireAt > producerAt, "retirement must run AFTER this pass routes its own candidates");

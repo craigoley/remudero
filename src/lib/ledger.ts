@@ -1156,6 +1156,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan_move.stalled", // The mover uses these receipts to suppress duplicate stall reports.
   // W1-T14536: PLAN_TASK_MOVE_IN_FLIGHT_STEP (daemon.ts) names an unsettled tick's phase and age.
   "plan.move.tick_in_flight",
+  // buildGather reports why absent-record checks were inactive, including after a retro marker advances.
+  "followup.record_check_unavailable",
   // KEEP THE W1-T964 TRIO LAST: test/ledger-rotation.test.ts anchors its mutation check on those three lines
   // followed by `]);`, and needs them EXACTLY once.
   // W1-T964: `mineFollowups` (retro.ts) matches harvest marks to source entries. All three land together:

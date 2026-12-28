@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import type { Plan, Task } from "#src/lib/plan.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for fixture/loop.
-process.env.RMD_ESCALATION_REPOSITORY ??= "fixture/loop";
+escalateIntoPrivate("fixture/loop");
 
 function cache() {
   const root = mkdtempSync(join(tmpdir(), "rmd-loop-gh-"));

@@ -11,6 +11,7 @@
  * implementation cannot pass: it holds the loop until the child exits, so no tick observes it in
  * flight. No wall clock is read; the only number asserted is a count of ticks.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,7 +45,7 @@ import {
 } from "../src/run-task.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
-process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+escalateIntoPrivate("o/r");
 
 type Row = Record<string, unknown>;
 const HEAD = "a".repeat(40);

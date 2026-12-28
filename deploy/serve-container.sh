@@ -201,7 +201,7 @@ SERVE_SUPERVISOR_ENTRY="/app/src/lib/serve-supervisor-main.ts"
 SERVE_SUPERVISOR_RESOLVER="/app/scripts/build-child-entries.mjs"
 SERVE_NETWORK_ENV_VALUE="container"
 
-BANNER_WAIT_S="${RMD_SERVE_BANNER_WAIT_S:-60}"
+BANNER_WAIT_S="${RMD_SERVE_BANNER_WAIT_S+${RMD_SERVE_BANNER_WAIT_S:-60}}"
 BANNER_POLL_S="${RMD_SERVE_BANNER_POLL_S:-3}"
 DOCKERENV_PATH="${RMD_SERVE_DOCKERENV_PATH:-/.dockerenv}"
 
@@ -579,6 +579,7 @@ SERVE_NEXT_NAME="${CONTAINER_NAME}-next"
 SERVE_COLOR_LABEL="rmd.serve.color"
 # BACKSTOP: the supervisor's STANDBY_READY_BOUND_MS (330 s), about 5x the slowest boot measured.
 SERVE_BLUE_GREEN_READY_S="${RMD_SERVE_BLUE_GREEN_READY_S:-330}"
+SERVE_STANDBY_READY_S=330
 SERVE_BLUE_GREEN_POLL_S="${RMD_SERVE_BLUE_GREEN_POLL_S:-3}"
 SERVE_BLUE_GREEN_WARM_NETWORK="${RMD_SERVE_BLUE_GREEN_WARM_NETWORK:-bridge}"
 # The supervisor's SMOKE_PATHS (src/lib/serve-supervisor.ts); a test holds the two lists equal.
@@ -1093,6 +1094,11 @@ serve_phase_row() {
   SERVE_PHASE_AT_S="${SECONDS}"
 }
 
+serve_boot_started() {
+  SERVE_BOOT_STARTED_S="${SECONDS}"
+  SERVE_BOOT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
 if [ ! -d "${SERVE_REPO_DIR}" ]; then
   mkdir -p "${SERVE_REPO_DIR}"
 fi
@@ -1221,6 +1227,7 @@ serve_blue_green_swap() {
   registry_shadow_observe serve "$INSTANCE_NAME" "${INSTANCE_GITHUB_REPO:-}" host "$STATE_DIR|$SERVE_NEXT_NAME"
   foreign_repos_recheck
   SERVE_PHASE_AT_S="${SECONDS}"
+  serve_boot_started
   docker "${RUN_ARGS[@]}" >/dev/null
   serve_phase_row start_replacement
   while :; do
@@ -1309,6 +1316,7 @@ echo "serve-container: docker run -d --name ${CONTAINER_NAME} ${REF}"
 if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then selected_registry_recheck; fi
 registry_shadow_observe serve "$INSTANCE_NAME" "${INSTANCE_GITHUB_REPO:-}" host "$STATE_DIR|$CONTAINER_NAME"
 foreign_repos_recheck
+serve_boot_started
 docker "${RUN_ARGS[@]}" >/dev/null
 serve_phase_row start
 fi # W1-T13278: the classic replace
@@ -1340,27 +1348,148 @@ if [ "${ON_NET}" != "yes" ]; then
   FAIL=1
 fi
 
-# THE BANNER IS MATCHED, NEVER ECHOED. `rmd serve`'s startup banner prints the console URL WITH the
-# read token in the query string; this greps for the bind line and prints only its own verdict. The
-# operator guide's own rule — a token that reached a terminal transcript is compromised and must be
-# rotated — applies to this script as much as to a human.
+# The banner is evidence of a bind. Keep the log private, including on images whose banner carried the read token.
 BANNER_RE="listening on http://${SERVE_BIND_HOST}:${SERVE_PORT}"
-waited=0
-BANNER_SEEN=0
-while [ "${waited}" -lt "${BANNER_WAIT_S}" ]; do
-  if docker logs "${CONTAINER_NAME}" 2>&1 | grep -qF "${BANNER_RE}"; then
-    BANNER_SEEN=1
-    break
-  fi
-  sleep "${BANNER_POLL_S}"
-  waited=$((waited + BANNER_POLL_S))
-done
-if [ "${BANNER_SEEN}" -eq 1 ]; then
-  echo "serve-container: bound ${SERVE_BIND_HOST}:${SERVE_PORT} (banner matched, not printed — it carries the read token)"
-else
+
+serve_bound() {
+  echo "serve-container: bound ${SERVE_BIND_HOST}:${SERVE_PORT} ($1) after $((SECONDS - SERVE_BOOT_STARTED_S))s"
+}
+
+serve_banner_override() {
+  local waited=0
+  while [ "${waited}" -lt "${BANNER_WAIT_S}" ]; do
+    if docker logs "${CONTAINER_NAME}" 2>&1 | grep -F -- "${BANNER_RE}" >/dev/null; then
+      serve_bound "banner matched, not printed — it carries the read token"
+      return 0
+    fi
+    sleep "${BANNER_POLL_S}" || return 1
+    waited=$((waited + BANNER_POLL_S))
+  done
   echo "serve-container: FAILED — no \"${BANNER_RE}\" in the log after ${BANNER_WAIT_S}s." >&2
   echo "  Read the log yourself, and treat anything you see there as exposed:  docker logs ${CONTAINER_NAME}" >&2
-  FAIL=1
+  return 1
+}
+
+serve_boot_ledger_matches() {
+  local mode="$1" pattern="$2" dir="${STATE_DIR}/state" archive
+  local oldest="ledger.${SERVE_BOOT_AT%Z}"
+  oldest="${oldest//:/-}"
+  grep -aF -- "${pattern}" "${dir}/ledger.ndjson" 2>/dev/null || true
+  for archive in "${dir}"/ledger.*.ndjson "${dir}"/ledger.*.ndjson.gz; do
+    [ -r "${archive}" ] || continue
+    if [ "${mode}" = boot ] && [[ "${archive##*/}" < "${oldest}" ]]; then continue; fi
+    case "${archive}" in
+      *.gz) gzip -cd -- "${archive}" 2>/dev/null | grep -aF -- "${pattern}" || true ;;
+      *) grep -aF -- "${pattern}" "${archive}" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+serve_boot_ledger() {
+  local mode="$1" host="${2:-}" pattern='"step":"serve.cold_start_ready"'
+  local parser=(node)
+  if ! command -v node >/dev/null 2>&1; then parser=(docker exec -i "${CONTAINER_NAME}" node); fi
+  if [ "${mode}" = boot ]; then pattern="\"host\":\"${host}\""; fi
+  serve_boot_ledger_matches "${mode}" "${pattern}" | "${parser[@]}" -e '
+    const [mode, bootAt, host] = process.argv.slice(1);
+    const cutoff = Date.parse(bootAt);
+    const lines = new Set();
+    let readyMs = 0;
+    let ready = "";
+    let failure = "";
+    for (const line of require("node:fs").readFileSync(0, "utf8").split("\n")) {
+      if (!line) continue;
+      let row;
+      try { row = JSON.parse(line); } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        continue;
+      }
+      if (mode === "history") {
+          if (row?.step === "serve.cold_start_ready" && Number.isSafeInteger(row.readyMs)) {
+          readyMs = Math.max(readyMs, row.readyMs);
+        }
+      } else if (row?.host === host && row.task_id === "SERVE" && row.lane === "serve" &&
+                 typeof row.run_id === "string" && row.run_id.startsWith("SERVE-SUPERVISOR-") && Date.parse(row.ts) > cutoff) {
+        lines.add(line);
+        if (row.step === "serve.cold_start_ready" || row.step === "serve.cold_start_degraded") ready = row.step;
+        if (row.step === "serve.cold_start_failed" || row.step === "serve.generation_restart_failed") failure = row.step;
+      }
+    }
+    if (mode === "history") console.log(Math.ceil(readyMs / 1000));
+    else console.log(lines.size, failure || ready || "pending");
+  ' "${mode}" "${SERVE_BOOT_AT}" "${host}"
+}
+
+serve_wait_for_boot() {
+  local last_progress="${SERVE_BOOT_STARTED_S}" window="" elapsed silent moved
+  local state running restarting host log_sample bytes banner memory ledger rows verdict history
+  local last_bytes=0 last_rows=0 last_memory=""
+  while :; do
+    moved=""
+    state="$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.Config.Hostname}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
+    read -r running restarting host <<< "${state}"
+    if [ "${restarting}" = true ] || [ "${running}" = false ]; then
+      state="stopped"
+      if [ "${restarting}" = true ]; then state="restarting"; fi
+      echo "serve-container: FAILED — ${CONTAINER_NAME} is ${state}." >&2
+      return 1
+    fi
+
+    if log_sample="$(docker logs "${CONTAINER_NAME}" 2>&1 | LC_ALL=C awk -v banner="${BANNER_RE}" '
+      { bytes += length($0) + 1; if (index($0, banner)) bound = 1 }
+      END { printf "%.0f %d\n", bytes, bound }')"; then
+      read -r bytes banner <<< "${log_sample}"
+      if [ "${banner}" = 1 ]; then
+        serve_bound "banner matched, not printed — it carries the read token"
+        return 0
+      fi
+      if [ "${bytes}" -gt "${last_bytes}" ]; then moved="log grew"; fi
+      last_bytes="${bytes}"
+    fi
+
+    # appendLedger stamps the container hostname; the blue-green pair can share this ledger during a swap.
+    if [ "${SERVE_SUPERVISOR}" = on ] && [ -n "${host}" ] &&
+       ledger="$(serve_boot_ledger boot "${host}" 2>/dev/null)"; then
+      read -r rows verdict <<< "${ledger}"
+      case "${verdict}" in
+        serve.cold_start_failed|serve.generation_restart_failed)
+          echo "serve-container: FAILED — supervisor recorded ${verdict}." >&2
+          return 1 ;;
+        serve.cold_start_ready|serve.cold_start_degraded)
+          serve_bound "supervisor recorded ${verdict}"
+          return 0 ;;
+      esac
+      if [ "${rows}" -gt "${last_rows}" ]; then moved="${moved:+${moved}, }supervisor ledger advanced"; fi
+      last_rows="${rows}"
+    fi
+
+    if memory="$(docker stats --no-stream --format '{{.MemUsage}}' "${CONTAINER_NAME}" 2>/dev/null)" && [ -n "${memory}" ]; then
+      memory="${memory%% *}"
+      if [ -n "${last_memory}" ] && [ "${memory}" != "${last_memory}" ]; then moved="${moved:+${moved}, }memory use changed"; fi
+      last_memory="${memory}"
+    fi
+
+    elapsed=$((SECONDS - SERVE_BOOT_STARTED_S))
+    if [ -n "${moved}" ]; then last_progress="${SECONDS}"; fi
+    silent=$((SECONDS - last_progress))
+    if [ -n "${window}" ] && [ "${silent}" -ge "${window}" ]; then
+      echo "serve-container: UNDETERMINED — still booting, no progress for ${silent}s." >&2
+      echo "  Check for new boot output: docker logs --follow ${CONTAINER_NAME}" >&2
+      return 2
+    fi
+    echo "serve-container: still booting after ${elapsed}s (${moved:-no change this poll})"
+    if [ -z "${window}" ]; then
+      window="${SERVE_STANDBY_READY_S}"
+      if history="$(serve_boot_ledger history 2>/dev/null)" && [ "${history}" -gt 0 ]; then window="${history}"; fi
+    fi
+    sleep "${BANNER_POLL_S}" || return 1
+  done
+}
+
+if [ -n "${BANNER_WAIT_S}" ]; then
+  serve_banner_override || FAIL=1
+elif [ "${FAIL}" -eq 0 ]; then
+  serve_wait_for_boot || exit "$?"
 fi
 
 # The tunnel is reported, never managed. cloudflared is configured remotely (it runs from a tunnel
