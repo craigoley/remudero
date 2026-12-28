@@ -46,6 +46,7 @@ function run(args: string[], env: Record<string, string>, root: string, script =
       // The fixture must render the cap on both Linux and Mac, without reading host identity/RAM.
       RMD_SERVICE_UID: SESSION_UID,
       RMD_MEMINFO_PATH: MEMINFO,
+      RMD_MEMORY_WEIGHTS: "remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2",
       ...env,
     },
   });
