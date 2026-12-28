@@ -84,6 +84,7 @@ import {
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
 } from "./base-reproduction.js";
+import { dropDerivativeAggregateCiFailure } from "./derivative-ci-failure.js";
 import { isRuleSuitePath } from "./rule-suites.js";
 import { failedRuleSuiteFields } from "./operator-interventions.js";
 export { failingTestFilesFromCiFailures } from "./base-reproduction.js";
@@ -14003,6 +14004,20 @@ export function baseFixedRefreshRow(
 /** W1-T8396 — the checks of a red whose failure names a probeable test file. */
 function testFileChecks(failures: readonly CiFailure[]): string[] {
   return [...new Set(failures.filter((failure) => baseReproductionFiles([failure]).length > 0).map((failure) => failure.name))];
+}
+
+/** The red a no-commit round's refresh is taken on: the failing test files with their checks, else every failing check. */
+function noCommitRed(pr: OpenPrView): { check_names: string[]; test_files: string[] } {
+  const failures = dropDerivativeAggregateCiFailure(pr.ciFailures ?? []);
+  const files = baseReproductionFiles(failures);
+  const checks = files.length > 0 ? testFileChecks(failures) : [...new Set(failures.map((failure) => failure.name))];
+  return { check_names: checks.filter((name) => name !== CI_GATE_CHECK_NAME), test_files: files };
+}
+
+/** The refresh history row of a no-commit round's refresh, read by {@link refreshRecordsFromLedger} so no arm repeats it on the head it made. */
+function noCommitRefreshedRow(row: Record<string, unknown>): LedgerLine {
+  return { run_id: String(row.run_id), task_id: String(row.task_id), step: "fix.base_refreshed", pr_number: row.pr_number, head_sha: row.head_sha,
+    main_sha: row.main_sha, red_checks: row.check_names ?? [], test_files: row.test_files ?? [], method: "merge", cause: NO_COMMIT_MOVED_MAIN_CAUSE };
 }
 
 /** W1-T17605 — the text of each failing test a log tail shows, with the location it names: the column-0 TAP blocks, and
@@ -30440,6 +30455,13 @@ async function runSweepPinned(
   const recordRefresh = (pr: OpenPrView, checks: readonly string[], testFiles: readonly string[], outcome: string) => {
     if (outcome === "updated") refreshRecords.set(pr.prNumber, [...(refreshRecords.get(pr.prNumber) ?? []), { checks: [...checks], testFiles: [...testFiles] }]);
   };
+  /** W1-T8396's rule 3 for a round that committed nothing: a refresh that already left this red is repeated only when a trial merge clears it. */
+  const noCommitRefreshRepeats = async (pr: OpenPrView, mainSha: string): Promise<boolean> => {
+    const { check_names: checks, test_files: files } = noCommitRed(pr);
+    await readRefreshHistory(pr);
+    return refreshedOnSameRed(refreshRecords, pr.prNumber, checks, files) &&
+      !(await admissionClearance(pr, "fix-rung", checks, files, mainSha)).refresh;
+  };
   const refreshAdmission = createRefreshAdmission(refreshAdmissionReading(openPrs, ledgerLines), deps.repairAdmissionSurface ?? "full", openPrs,
     postRefreshHeadReader(deps));
   const admissionReasons = new Map<number, string>();
@@ -34840,16 +34862,21 @@ async function runSweepPinned(
               });
               // W1-T8041: an "unavailable" rerun answers nothing, so its pass still reaches the requeue arms.
               let unavailableRerunStandDown: string | undefined;
-              if (noCommitRound !== undefined && !rerunAttempted && !pendingDeferral &&
-                  flakeClaimsForHead(ledgerLines, pr.taskId, pr.headSha, pr.prNumber).length === 0) {
-                acted = false;
-                let runBaseSha: string | undefined;
+              const noCommitDue = noCommitRound !== undefined && !rerunAttempted && !pendingDeferral &&
+                flakeClaimsForHead(ledgerLines, pr.taskId, pr.headSha, pr.prNumber).length === 0;
+              let runBaseSha: string | undefined;
+              if (noCommitDue) {
                 try {
                   if (mainTipSha) runBaseSha = await deps.readFailedRunBase?.(pr);
                 } catch (error) {
                   log("sweep.no_commit_run_base.error", { pr_number: pr.prNumber, error: String(error) });
                 }
-                const refresh = runBaseSha !== undefined && mainTipSha !== undefined && runBaseSha !== mainTipSha;
+              }
+              const refresh = runBaseSha !== undefined && mainTipSha !== undefined && runBaseSha !== mainTipSha;
+              // A refresh makes a new head, so the once-per-head receipt cannot stop the next one (core #25008 took main four times).
+              const refreshRepeats = refresh && await noCommitRefreshRepeats(pr, mainTipSha!);
+              if (noCommitDue && !refreshRepeats) {
+                acted = false;
                 if (refresh && !deps.updateBranch) {
                   if (handsRefreshToLightAdmission) {
                     // W1-T13156: a light pass presses nothing; it names the head, and the pass's one admission presses it.
@@ -34857,7 +34884,8 @@ async function runSweepPinned(
                     extraDisposedFields = { ...extraDisposedFields, [LIGHT_REFRESH_HANDOFF_FIELD]: { cause: NO_COMMIT_MOVED_MAIN_CAUSE,
                       refresh_row: { run_id: deps.runId, task_id: taskId, step: "sweep.disposed", pr_number: pr.prNumber, head_sha: pr.headSha,
                         disposition: "wait", acted: true, no_commit_refresh_attempted: true, run_base_sha: runBaseSha, main_sha: mainTipSha,
-                        no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound, cause: NO_COMMIT_MOVED_MAIN_CAUSE } } };
+                        no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound, cause: NO_COMMIT_MOVED_MAIN_CAUSE,
+                        ...noCommitRed(pr) } } };
                     standDownReason = `no-commit CI fix: the branch refresh for the moved main ${mainTipSha} — ${LIGHT_REFRESH_HANDOFF_HOLD}`;
                     break;
                   }
@@ -34885,6 +34913,11 @@ async function runSweepPinned(
                   let result: { outcome: string; reason?: string };
                   try { result = { outcome: await deps.updateBranch!(pr) }; }
                   catch (error) { result = { outcome: "failed", reason: String(error) }; }
+                  if (result.outcome === "updated") {
+                    const red = noCommitRed(pr);
+                    appendLine(deps.ledgerPath, noCommitRefreshedRow({ ...receipt, ...red }));
+                    recordRefresh(pr, red.check_names, red.test_files, result.outcome);
+                  }
                   extraDisposedFields = { ...extraDisposedFields,
                     no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound,
                     no_commit_refresh_attempted: true, run_base_sha: runBaseSha, main_sha: mainTipSha,
@@ -34914,8 +34947,15 @@ async function runSweepPinned(
                 standDownReason = "no-commit CI fix: the light pass's refresh admission requested the branch refresh (updated) — awaiting the refreshed head";
                 break;
               }
-              if (noCommitRound !== undefined && rerunAttempted && deps.fixProgressJudge) {
-                progressParkedReason = "rerun-still-red: failed-job rerun left this head red";
+              // A red main itself held or fixed is the base-red arms' below, never this judge's.
+              const ownRepeat = refreshRepeats && decideBaseRed(pr, mainLatestRun, baseRedHistory).kind === "own";
+              if (ownRepeat) {
+                extraDisposedFields = { ...extraDisposedFields, no_commit_rerun_attempted: true, no_commit_rerun_round_id: noCommitRound,
+                  no_commit_refresh_repeat: true, run_base_sha: runBaseSha, main_sha: mainTipSha };
+              }
+              if (noCommitRound !== undefined && (rerunAttempted || ownRepeat) && deps.fixProgressJudge) {
+                progressParkedReason = ownRepeat ? "rerun-still-red: a branch refresh already left this red, and merging main again would not clear it"
+                  : "rerun-still-red: failed-job rerun left this head red";
                 if (!await askProgress()) break;
               }
               // W1-T3980 — the CodeQL-blocker route: the same hold, claim and host admission as the
@@ -38626,6 +38666,7 @@ export async function runLightPassRefreshAdmission(
         // pressed nothing and spends nothing; a base-red value-skip is recorded once per head, as the full pass records it.
         if (noCommit) {
           if (outcome !== REFRESH_VALUE_SKIP) appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
+          if (outcome === "updated") appendLine(deps.ledgerPath, noCommitRefreshedRow(row));
         } else if (ownRecord ? outcome !== REFRESH_VALUE_SKIP : refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
         return outcome;
       } });
