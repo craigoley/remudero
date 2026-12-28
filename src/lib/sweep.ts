@@ -25097,7 +25097,7 @@ export function refusedTwiceOverride(
 /** W1-T2981 widened this from the single `"fix-dispatch"` literal: the registry was always a
  *  DAEMON-LIFETIME seam (the freshness exit drains it), and the retro is the loop's other long await. */
 export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-learning" | "measurement-cadence" | "benchmark-cohort"
-  | "light-pass-action" | "plan-task-move";
+  | "light-pass-action" | "plan-task-move" | "test-probe";
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
@@ -25274,6 +25274,11 @@ const baseProbeRunningAt = (pr: Pick<OpenPrView, "prUrl" | "headSha">, files: re
 };
 /** The stand-down a light pass writes while its pull request's base-reproduction probe runs detached. */
 export const BASE_PROBE_RUNNING_REASON = "base reproduction running";
+/** The trial merge each pull request's light-pass walk asked for, one per refresh arm, until a later pass takes its answer
+ *  (W1-T19785). The answer is taken at whatever main it was asked for, as a walk that waited for it took it. */
+const trialMerges = new Map<string, { headSha: string; files: string; mainSha: string; answer?: RefreshClearance }>();
+/** The stand-down a light pass writes while its pull request's trial merge with main runs detached. */
+export const TRIAL_MERGE_RUNNING_REASON = "trial merge running";
 
 export function detachSweepAction(
   work: Promise<unknown> | ((onPhase: DetachedFixPhaseObserver) => Promise<unknown>),
@@ -29557,7 +29562,7 @@ async function runSweepPinned(
           row: baseFixedRefreshRow(deps.runId, pr, mainTipSha, fixedFiles, undefined, checks) };
         if (refreshAdmission.has(pr.prNumber)) return;
         const clearance = await admissionClearance(pr, "stalled-stage", checks, fixedFiles, mainTipSha);
-        if (clearance.refresh && refreshAdmission.hold(admit) !== undefined) return;
+        if ("runningAt" in clearance || (clearance.refresh && refreshAdmission.hold(admit) !== undefined)) return;
         if (clearance.refresh) {
           await refreshAdmission.enter({ ...admit, settle: (verdict) => { if ("outcome" in verdict && (verdict.outcome === "updated" || verdict.outcome === "head-moved")) refreshed(verdict.outcome); },
             refresh: () => pressRefresh(pr, admit.row, (done) => { if (!refreshSpentNothing({ outcome: done })) baseRedHistory.refreshed.add(refreshKey); recordRefresh(pr, checks, fixedFiles, done); }) });
@@ -30300,7 +30305,7 @@ async function runSweepPinned(
           if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey);
           if (baseProbeOfHead.get(headKey)?.work === settledWork) baseProbeOfHead.delete(headKey);
         });
-        detachSweepAction(settledWork, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+        detachSweepAction(settledWork, { actionKind: "test-probe", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
       }
       // Not a time bound: a probe the host already answered (a cached file) settles before the next macrotask, and this
       // pass acts on it as before; one that must build a tree and run tests is left running for a later pass.
@@ -30413,10 +30418,19 @@ async function runSweepPinned(
   };
   /** W1-T8396 — may merging main clear this head's red? Main's delta since the head's merge base, each
    *  failing test's import closure, the refresh history and a trial merge decide; one row records it.
-   *  A refusal already recorded for this head and main is reused, never re-read or re-probed. */
+   *  A refusal already recorded for this head and main is reused, never re-read or re-probed.
+   *  W1-T19785: a light pass does not wait for the trial merge. It answers with the running one, and a later pass takes the answer. */
   const assessRefresh = async (
     pr: OpenPrView, arm: RefreshArm, checks: readonly string[], testFiles: readonly string[], mainSha: string,
-  ): Promise<RefreshClearance> => {
+  ): Promise<RefreshClearance | { runningAt: string }> => {
+    const trialKey = `${pr.prUrl}@${arm}`;
+    const files = [...testFiles].sort().join("\n");
+    const asked = trialMerges.get(trialKey);
+    if (deps.detachBaseProbe === true && asked?.headSha === pr.headSha && asked.files === files) {
+      if (asked.answer === undefined) return { runningAt: asked.mainSha };
+      trialMerges.delete(trialKey);
+      return asked.answer;
+    }
     const history = await readRefreshHistory(pr);
     const memo = refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, testFiles);
     const decided = refusedClearances.get(memo);
@@ -30439,28 +30453,42 @@ async function runSweepPinned(
     // the head's change cannot reach it. A base-red head's red reproduced on main itself, so its diff decides nothing.
     const prChangedFiles = arm === "base-red" || facts?.prAddedLines === undefined ? undefined : Object.keys(facts.prAddedLines);
     const ownReach = mainPathsReachingRed({ failingTestFiles: testFiles, mainChangedFiles: prChangedFiles, closure, isHarnessPath: isCiHarnessPath });
-    const clearance = await assessRefreshClearance({
+    const assessed = assessRefreshClearance({
       failingTestFiles: testFiles,
       reach: mainPathsReachingRed({ failingTestFiles: testFiles, mainChangedFiles: facts?.baseChangedFiles, closure, isHarnessPath: isCiHarnessPath }),
       priorRefresh: refreshedOnSameRed(refreshRecords, pr.prNumber, checks, testFiles) ? true
         : history.source === "unreadable" ? undefined : false,
       ...(ownReach === undefined ? {} : { ownReach: ownReach.counted }),
-    }, deps.reproduceFailingTestsOnMerge ? () => deps.reproduceFailingTestsOnMerge!(pr, testFiles, mainSha) : undefined);
-    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: REFRESH_CLEARANCE_STEP,
-      ...refreshClearanceFields({ arm, pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainSha, checks, test_files: testFiles },
-        clearance, history.source, history.unread) });
-    if (!clearance.refresh) refusedClearances.set(memo, clearance.evidence);
-    return clearance;
+    }, deps.reproduceFailingTestsOnMerge ? () => deps.reproduceFailingTestsOnMerge!(pr, testFiles, mainSha) : undefined).then((clearance) => {
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: REFRESH_CLEARANCE_STEP,
+        ...refreshClearanceFields({ arm, pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainSha, checks, test_files: testFiles },
+          clearance, history.source, history.unread) });
+      if (!clearance.refresh) refusedClearances.set(memo, clearance.evidence);
+      return clearance;
+    });
+    if (deps.detachBaseProbe !== true) return assessed;
+    // Not a time bound, as in probeMain: an answer that needs no test run settles before the next macrotask.
+    const settled = await Promise.race([assessed, new Promise<undefined>((resolve) => { setImmediate(() => resolve(undefined)); })]);
+    if (settled !== undefined) return settled;
+    const trial: { headSha: string; files: string; mainSha: string; answer?: RefreshClearance } = { headSha: pr.headSha, files, mainSha };
+    trialMerges.set(trialKey, trial);
+    detachSweepAction(assessed.then((clearance) => { trial.answer = clearance; }, (error: unknown) => {
+      // No answer was recorded, so the next pass asks again.
+      if (trialMerges.get(trialKey) === trial) trialMerges.delete(trialKey);
+      log("sweep.base_reproduction.queue_failed", { pr_number: pr.prNumber, head_sha: pr.headSha, main_sha: mainSha, reason: boundedBaseProbeReason(error) });
+    }), { actionKind: "test-probe", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
+    return { runningAt: mainSha };
   };
   const recordRefresh = (pr: OpenPrView, checks: readonly string[], testFiles: readonly string[], outcome: string) => {
     if (outcome === "updated") refreshRecords.set(pr.prNumber, [...(refreshRecords.get(pr.prNumber) ?? []), { checks: [...checks], testFiles: [...testFiles] }]);
   };
   /** W1-T8396's rule 3 for a round that committed nothing: a refresh that already left this red is repeated only when a trial merge clears it. */
-  const noCommitRefreshRepeats = async (pr: OpenPrView, mainSha: string): Promise<boolean> => {
+  const noCommitRefreshRepeats = async (pr: OpenPrView, mainSha: string): Promise<boolean | { runningAt: string }> => {
     const { check_names: checks, test_files: files } = noCommitRed(pr);
     await readRefreshHistory(pr);
-    return refreshedOnSameRed(refreshRecords, pr.prNumber, checks, files) &&
-      !(await admissionClearance(pr, "fix-rung", checks, files, mainSha)).refresh;
+    if (!refreshedOnSameRed(refreshRecords, pr.prNumber, checks, files)) return false;
+    const clearance = await admissionClearance(pr, "fix-rung", checks, files, mainSha);
+    return "runningAt" in clearance ? clearance : !clearance.refresh;
   };
   const refreshAdmission = createRefreshAdmission(refreshAdmissionReading(openPrs, ledgerLines), deps.repairAdmissionSurface ?? "full", openPrs,
     postRefreshHeadReader(deps));
@@ -34876,6 +34904,11 @@ async function runSweepPinned(
               const refresh = runBaseSha !== undefined && mainTipSha !== undefined && runBaseSha !== mainTipSha;
               // A refresh makes a new head, so the once-per-head receipt cannot stop the next one (core #25008 took main four times).
               const refreshRepeats = refresh && await noCommitRefreshRepeats(pr, mainTipSha!);
+              if (typeof refreshRepeats === "object") {
+                acted = false;
+                standDownReason = `no-commit CI fix: ${TRIAL_MERGE_RUNNING_REASON} at main ${refreshRepeats.runningAt} — the branch refresh waits for the answer, no fix dispatched`;
+                break;
+              }
               if (noCommitDue && !refreshRepeats) {
                 acted = false;
                 if (refresh && !deps.updateBranch) {
@@ -35289,6 +35322,10 @@ async function runSweepPinned(
                     const redFiles = baseReproductionFiles(pr.ciFailures ?? []);
                     const clearance = handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainSha, redFiles)) ? { refresh: true as const }
                       : await admissionClearance(pr, "base-red", (pr.ciFailures ?? []).map(failure => failure.name), redFiles, mainSha);
+                    if ("runningAt" in clearance) {
+                      standDownReason = `base red: ${TRIAL_MERGE_RUNNING_REASON} at main ${clearance.runningAt} — the branch refresh waits for the answer, no fix dispatched`;
+                      return;
+                    }
                     if (!clearance.refresh) {
                       if (!handOff) refreshAdmission.refuse(admit, clearance.evidence);
                       standDownReason = `base red refresh refused: ${clearance.evidence} — ${clearance.reason}`;
@@ -35360,9 +35397,15 @@ async function runSweepPinned(
                   break;
                 }
                 if (decideBaseReproduction(files, probed) === "clear") {
-                  const cleared = clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, files)) ||
-                    (await admissionClearance(pr, "base-red", failures.map((failure) => failure.name), files, mainTipSha)).refresh;
-                  if (cleared) {
+                  const clearance = clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, files)) ? { refresh: true as const }
+                    : await admissionClearance(pr, "base-red", failures.map((failure) => failure.name), files, mainTipSha);
+                  if ("runningAt" in clearance) {
+                    baseRedStandDownPrs.add(pr.prNumber);
+                    acted = false;
+                    standDownReason = `base red: ${TRIAL_MERGE_RUNNING_REASON} at main ${clearance.runningAt} — ${baseRed.check} was held, and its branch refresh waits for the answer; no fix dispatched`;
+                    break;
+                  }
+                  if (clearance.refresh) {
                     await standDownBaseRed(baseRed, true);
                     break;
                   }
@@ -35792,6 +35835,12 @@ async function runSweepPinned(
                 const clearance = refreshable && (deps.updateBranch || handOff)
                   ? (handOff && clearedRefreshKeys.has(refreshClearanceKey(pr.prNumber, pr.headSha, mainTipSha, reproductionFiles)) ? { refresh: true as const }
                     : await admissionClearance(pr, arm, refreshChecks, reproductionFiles, mainTipSha)) : undefined;
+                if (clearance !== undefined && "runningAt" in clearance) {
+                  acted = false;
+                  const reason = `${TRIAL_MERGE_RUNNING_REASON} at main ${clearance.runningAt}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
+                  if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
+                  break;
+                }
                 if (clearance?.refresh === false && !handOff) refreshAdmission.refuse(admit, clearance.evidence);
                 if (refreshable && clearance?.refresh !== false) {
                   acted = false;
