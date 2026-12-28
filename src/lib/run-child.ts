@@ -49,7 +49,7 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "./installation-budget-start.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { keptOpsCatalogBlobsForChild, OPS_CATALOG_MAX_OFFER_BYTES } from "./ops-catalog-source.js";
+import { keptOpsCatalogBlobsForChildUncapped, OPS_CATALOG_MAX_OFFER_BYTES } from "./ops-catalog-source.js";
 import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { withRunChildAllocator } from "./run-child-allocator.js";
 import { workerSpawnRetiredBy } from "./worker.js";
@@ -727,7 +727,7 @@ export interface SpawnRunChildPorts {
   /** W1-T10001: the fleet STOP/PAUSE hold, read again once the reservation admits and before the spawn. Default: the local flag files under `input.root`. */
   workerAdmissionHold?: () => { control: "STOP" | "PAUSE"; detail: string } | undefined;
   probe?: RunChildProbe;
-  /** W1-T15145: the ops catalog blobs offered a child for a task the public plan lacks; default {@link keptOpsCatalogBlobsForChild}. */
+  /** The framed ops catalog blobs for a task the public plan lacks. Defaults to {@link keptOpsCatalogBlobsForChildUncapped}. */
   opsOffer?: (taskId: string) => Buffer | undefined;
   env?: NodeJS.ProcessEnv;
   clock?: () => number;
@@ -1046,8 +1046,8 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     const admitted = await input.plan();
     // W1-T13691: a task the public plan holds never reads the ops catalog, so its child is offered nothing.
     const kept = admitted.plan.tasks.some((task) => (task as { id?: unknown } | null)?.id === input.taskId)
-      ? undefined : (ports.opsOffer ?? keptOpsCatalogBlobsForChild)(input.taskId);
-    // W1-T15145: the offer ceiling is judged here too, before the spec says a pipe is offered or any byte reaches the child.
+      ? undefined : (ports.opsOffer ?? keptOpsCatalogBlobsForChildUncapped)(input.taskId);
+    // W1-T15145: judge the offer ceiling before the spec says a pipe is offered or any byte reaches the child.
     // A refused offer is ledgered once with the ceiling it breached, and the child reads the catalog from GitHub as it would
     // with no offer (W1-T14368).
     const offer = kept && kept.length > OPS_CATALOG_MAX_OFFER_BYTES ? undefined : kept;

@@ -12,12 +12,12 @@
  * `container_cpu` {@link printable}.
  */
 import { createHash } from "node:crypto";
-import { isBuiltin } from "node:module";
 import { automationRedactionViolation } from "./automation-action.js";
 import { fixedClock } from "./clock.js";
 import { CONTAINER_CPU_LINES, CONTAINER_CPU_STEP, ENDED_CHILDREN } from "./container-cpu-census.js";
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
+import { framePlace } from "./frame-place.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
@@ -555,33 +555,13 @@ function repeatsFold(): Fold {
   };
 }
 
-/** The folder this code was started from, as a URL: a profile names a source file in full when no bundle was built. */
-const OWN_ROOT = new URL("../../", import.meta.url).href;
 const OTHER_CODE = "(other code)";
 const FRAME_NAME = /^(?:(?:async|static|get|set) )*#?[A-Za-z_$][\w$]*(?:\.#?[\w$]+)*$/;
-const REPO_FILE = /^(?:src|scripts|packages)(?:\/\w[\w.-]*)+\.[cm]?[jt]sx?$/;
-const PACKAGE_FILE = /^(?:.*\/)?node_modules\/((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)\//;
 
 /** A profiled function's name when it has the shape of one, so nothing else that a row holds there is printed. */
 function frameName(value: unknown): string {
   if (value === "(anonymous)") return value;
   return typeof value === "string" && value.length <= 80 && FRAME_NAME.test(value) && automationRedactionViolation(value) === undefined ? value : "(unnamed)";
-}
-
-/**
- * The public file a profiled frame ran in: a file of this repository, a package or a Node builtin; undefined for anything else.
- * The row's line number is left out, because it counts lines of the compiled file, not of the source.
- */
-export function framePlace(frame: Row): string | undefined {
-  const full = typeof frame.url === "string" ? frame.url.split(/[?#]/, 1)[0]! : "";
-  const url = full.startsWith(OWN_ROOT) ? full.slice(OWN_ROOT.length) : full;
-  const file = typeof frame.module === "string" ? frame.module : url;
-  if (url.length > 400 || file.length > 160) return undefined;
-  // The package goes first: the comments of a package's own bundle can name its modules `src/…` too.
-  const pkg = PACKAGE_FILE.exec(url)?.[1] ?? PACKAGE_FILE.exec(file)?.[1];
-  if (pkg !== undefined) return `node_modules/${pkg}`;
-  if (file.startsWith("node:")) return isBuiltin(file) ? file : file.startsWith("node:internal/") ? "node:internal" : undefined;
-  return REPO_FILE.test(file) ? file : undefined;
 }
 
 const seconds = (ms: number): string => (ms / 1_000).toFixed(1);

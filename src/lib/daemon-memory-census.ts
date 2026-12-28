@@ -24,7 +24,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { constants as perfConstants, performance, PerformanceObserver } from "node:perf_hooks";
+import { constants as perfConstants, performance, PerformanceObserver, type PerformanceObserverEntryList } from "node:perf_hooks";
 import { GCProfiler, getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
 import { contentsOf, distinctItems, keptReadOf, taskItems, type keptLedgerReads, type KeptContents, type KeptRead } from "./kept-reads.js";
@@ -465,7 +465,7 @@ export function createLiveSetKeeper(clock: Clock = systemClock): { keep<R extend
 /** The newest of several live-set readers: a reclaim's forced-by-policy collection or a major collection V8 ran on its
  *  own, whichever measured last. */
 export function newestLiveSet(...readers: ReadonlyArray<() => LiveSetReading | undefined>): () => LiveSetReading | undefined {
-  return () => {
+  function readNewestLiveSet(): LiveSetReading | undefined {
     let newest: LiveSetReading | undefined;
     for (const read of readers) {
       const reading = read();
@@ -473,7 +473,8 @@ export function newestLiveSet(...readers: ReadonlyArray<() => LiveSetReading | u
       if (reading && (!newest || reading.atMs > newest.atMs)) newest = reading;
     }
     return newest;
-  };
+  }
+  return readNewestLiveSet;
 }
 
 /** One major collection as the gc observer saw it: when it ended (epoch ms) and how long it took. */
@@ -509,7 +510,7 @@ export function addGcTally(a: GcTally, b: GcTally): GcTally {
  *  in epoch milliseconds and its duration, oldest first: V8 can deliver several in one batch. `onEach`, given, gets every
  *  collection of the same batch whose kind is one of {@link GcKind}, from the same observer. */
 export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void, onEach?: (collections: ObservedGc[]) => void): () => void {
-  const observer = new PerformanceObserver((list) => {
+  const onGcEntries = (list: PerformanceObserverEntryList) => {
     // On the wall clock every other reading uses (Date.now), anchored now: performance.timeOrigin drifts from it. Floored
     // to that clock's whole milliseconds, so a collection that ended before a reading was stamped never reads as newer.
     const wallNow = systemClock.now();
@@ -522,9 +523,11 @@ export function observeMajorGc(onMajors: (majors: ObservedMajorGc[]) => void, on
     if (onEach && collections.length > 0) onEach(collections);
     const majors = collections.filter((c) => c.kind === "major").map(({ endAtMs, durationMs }) => ({ endAtMs, durationMs }));
     if (majors.length > 0) onMajors(majors);
-  });
+  };
+  const observer = new PerformanceObserver(onGcEntries);
   observer.observe({ entryTypes: ["gc"] });
-  return () => observer.disconnect();
+  const disconnectGcObserver = () => observer.disconnect();
+  return disconnectGcObserver;
 }
 
 /** Each mark-compact collection since the last call, oldest first, from V8's own per-collection statistics
@@ -537,8 +540,9 @@ export function majorGcAfterSizes(): { take(): MeasuredMajorGc[]; stop(): void }
       const statistics = profiler.stop()?.statistics ?? [];
       profiler = new GCProfiler();
       profiler.start();
-      return statistics.filter((s) => s.gcType === "MarkSweepCompact")
-        .map((s) => ({ bytes: s.afterGC.heapStatistics.usedHeapSize, durationMs: s.cost / 1000 }));
+      const isMarkSweepCompact = (s: (typeof statistics)[number]) => s.gcType === "MarkSweepCompact";
+      const toMeasuredMajorGc = (s: (typeof statistics)[number]) => ({ bytes: s.afterGC.heapStatistics.usedHeapSize, durationMs: s.cost / 1000 });
+      return statistics.filter(isMarkSweepCompact).map(toMeasuredMajorGc);
     },
     stop: () => void profiler.stop(),
   };
@@ -580,7 +584,7 @@ export function createMajorGcLiveSet(opts: {
       tally[kind].ms += durationMs;
     }
   };
-  const stopObserving = (opts.observe ?? observeMajorGc)((majors) => {
+  function onMajorGcBatch(majors: ObservedMajorGc[]): void {
     ended.push(...majors);
     measured.push(...sizes.take());
     if (ended.length > measured.length) ended = ended.slice(ended.length - measured.length);
@@ -597,7 +601,8 @@ export function createMajorGcLiveSet(opts: {
     }
     ended = [];
     measured = measured.slice(pairs);
-  }, onEach);
+  }
+  const stopObserving = (opts.observe ?? observeMajorGc)(onMajorGcBatch, onEach);
   const takeGc = (): GcTally => {
     const taken = tally;
     tally = emptyGcTally();
@@ -866,8 +871,10 @@ export interface DaemonMemoryCensusOptions extends DaemonMemorySampleContext {
 export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => void {
   const intervalMs = opts.intervalMs ?? DAEMON_MEMORY_SAMPLE_MS;
   const monotonicMs = opts.io?.monotonicMs ?? (() => performance.now());
-  const setTimer = opts.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
-  const clearTimer = opts.clearTimer ?? ((timer: { unref?: () => unknown }) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+  const defaultSetTimer = (fn: () => void, ms: number) => setTimeout(fn, ms);
+  const defaultClearTimer = (timer: { unref?: () => unknown }) => clearTimeout(timer as ReturnType<typeof setTimeout>);
+  const setTimer = opts.setTimer ?? defaultSetTimer;
+  const clearTimer = opts.clearTimer ?? defaultClearTimer;
   let stopped = false;
   let timer: { unref?: () => unknown } | undefined;
   const majorGc = (opts.majorGcLiveSet ?? createMajorGcLiveSet)();
@@ -878,7 +885,8 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
   const schedule = (): void => {
     if (stopped) return;
     const due = monotonicMs() + intervalMs;
-    timer = setTimer(() => void tick(due), intervalMs);
+    const censusTick = () => void tick(due);
+    timer = setTimer(censusTick, intervalMs);
     timer.unref?.();
   };
   const tick = async (due: number): Promise<void> => {
@@ -910,11 +918,12 @@ export function startDaemonMemoryCensus(opts: DaemonMemoryCensusOptions): () => 
     schedule();
   };
   schedule();
-  return () => {
+  const stopCensus = (): void => {
     stopped = true;
     majorGc.stop();
     if (timer) clearTimer(timer);
   };
+  return stopCensus;
 }
 
 // ── the offline census ───────────────────────────────────────────────────────────────────────────────────────────

@@ -7,9 +7,10 @@ import { daemonBoot } from "#src/lib/daemon.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 import { gitMemoryHistory, MEMORY_WASTE_OFF } from "#src/lib/memory-waste.js";
 import { readServeCpuLevel } from "#src/lib/serve-cpu-level.js";
-import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "#src/lib/serve-supervisor.js";
+import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "#src/lib/serve-cpu-meter.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const HOUR = 3_600_000;
@@ -19,7 +20,7 @@ const LANDING = "src/lib/feedback-landing.ts";
 const LEDGER = "src/lib/ledger-union.ts";
 
 /** One day of the fleet: seconds of the daemon's main thread an hour by function, and the runs and passes it started. */
-interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; trials?: number; bootEvery?: number }
+interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; trials?: number; bootEvery?: number; supervisor?: string }
 const NORMAL = { [`sweep ${LANDING}`]: 300, [`parse ${LEDGER}`]: 600 };
 
 function fleet(t: TestContext) {
@@ -39,14 +40,14 @@ function fleet(t: TestContext) {
     },
   };
   const add = ({ daemon = NORMAL, load = 80, triage = 16, triageMs = 30_000, garden = 60_000, container = { "daemon / daemon": 900, "builds / test file": 1500 },
-    serve = 0.2, trials = 9_000_000, bootEvery = 24 }: Day = {}): void => {
+    serve = 0.2, trials = 9_000_000, bootEvery = 24, supervisor = days === 0 ? "sup0" : undefined }: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (ms: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + ms).toISOString(), step, ...fields });
     const frames = (seconds: Record<string, number>, share: number): Row[] => Object.entries(seconds).sort((a, b) => b[1] - a[1])
       .map(([name, s]) => ({ function: name.split(" ")[0], url: name.split(" ")[1], line: 1, self_ms: s * 1_000 * share }));
     const total = (seconds: Record<string, number>): number => Object.values(seconds).reduce((sum, s) => sum + s, 0) * 1_000;
     // The daemon, the engine of its children and serve each run a commit of their own, and serve's supervisor stays up.
-    if (days === 0) row(0, "serve.supervisor_start", { sha: "sup0" });
+    if (supervisor !== undefined) row(0, "serve.supervisor_start", { sha: supervisor });
     row(1, "serve.handoff_done", { fromSha: `srv${days - 1}`, toSha: `srv${days}` });
     for (let hour = 0; hour < 24; hour++) {
       if (hour % bootEvery === 0) row(hour * HOUR, "daemon.boot", { head_sha: `sha${days}` });
@@ -180,8 +181,40 @@ test("W1-T19182: days counted by older code are forgotten for that kind alone", 
   other.control.changed = changedIn("eng", profiler);
   assert.deepEqual((await other.next()).recounted, ["child: triage to 2026-12-08"]);
   // A newer serve does not count itself: its supervisor does, and that one still runs its old commit.
-  other.control.changed = changedIn("srv", "src/lib/serve-supervisor.ts");
+  other.control.changed = changedIn("srv", "src/lib/serve-cpu-meter.ts");
   assert.deepEqual((await other.next()).recounted, []);
+});
+
+/** A code change between the seventh and the eighth commit of every program; serve's supervisor was replaced that day too. */
+const everyProgramChanged = (...changed: string[]) => async (from: string, to: string, files: readonly string[]): Promise<boolean> =>
+  files.some((file) => changed.includes(file)) && Number(from.slice(3)) < 8 && Number(to.slice(3)) >= 8;
+
+test("W1-T19541: a change to serve's supervisor or to the log request form forgets no day of any kind", async (t) => {
+  const { control, next, settle } = fleet(t);
+  await settle();
+  control.changed = everyProgramChanged("src/lib/serve-supervisor.ts", "src/lib/log-request.ts");
+  assert.deepEqual((await next({ supervisor: "sup8" })).recounted, []);
+});
+
+test("W1-T19541: a change to serve's meter or to the naming of a frame's file still forgets the days before it", async (t) => {
+  const serve = fleet(t);
+  await serve.settle();
+  serve.control.changed = everyProgramChanged("src/lib/serve-cpu-meter.ts");
+  assert.deepEqual((await serve.next({ supervisor: "sup8" })).recounted, ["serve to 2026-12-08"]);
+  const places = fleet(t);
+  await places.settle();
+  places.control.changed = everyProgramChanged("src/lib/frame-place.ts");
+  assert.deepEqual((await places.next()).recounted, ["child: triage to 2026-12-08", "daemon to 2026-12-08"]);
+});
+
+test("W1-T19541: every file whose change forgets days exists, so a moved file cannot silently stop counting", async (t) => {
+  const { control, next, settle } = fleet(t);
+  await settle();
+  const watched = new Set<string>();
+  control.changed = async (_from, _to, files) => { for (const file of files) watched.add(file); return false; };
+  await next({ supervisor: "sup8" });
+  assert.ok(watched.has("src/lib/loop-stall-profiler.ts"), "positive control: the watched files were seen");
+  assert.deepEqual([...watched].filter((file) => !existsSync(join(REPO_ROOT, file))), []);
 });
 
 test("W1-T19182: each kind of work names the commit that ran it, from the rows the programs write", async () => {

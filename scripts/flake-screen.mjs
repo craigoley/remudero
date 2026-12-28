@@ -123,7 +123,7 @@ async function measuredRun(file, runFile, freeMemory) {
  * With `freeMemory`, each file first runs alone and `concurrency` narrows to what memory holds; those
  * solo runs stop after a quarter of the budget, and every file still runs on the slots.
  */
-export async function screen({ files, budgetMs, concurrency, runFile, now = Date.now, freeMemory, onNarrow }) {
+export async function screen({ files, budgetMs, concurrency, runFile, now = Date.now, freeMemory, onNarrow, log = console.log }) {
   const passes = new Map(files.map((f) => [f, 0]));
   // #15638: a run started whenever any budget was left, so a ~67 s suite (far longer under the screen's own load)
   // overran the budget into the job's 35-minute cancel. A repeat starts only if that file's slowest run still fits.
@@ -131,6 +131,17 @@ export async function screen({ files, budgetMs, concurrency, runFile, now = Date
   const started = now();
   let next = 0;
   let failure;
+  let live = 0;
+  const run = async (file) => {
+    const free = (freeMemory ?? freemem)();
+    log(`flake-screen: starting ${file} — ${Math.round(free / 2 ** 20)} MiB free, ${live + 1} live copies.`);
+    live++;
+    try {
+      return await runFile(file);
+    } finally {
+      live--;
+    }
+  };
   const record = (file, result, runStarted) => {
     slowestMs.set(file, Math.max(slowestMs.get(file), now() - runStarted));
     if (result.ok) passes.set(file, passes.get(file) + 1);
@@ -141,7 +152,7 @@ export async function screen({ files, budgetMs, concurrency, runFile, now = Date
     for (const [i, file] of files.entries()) {
       if (failure !== undefined || (i > 0 && now() - started >= budgetMs / 4)) break;
       const runStarted = now();
-      const { result, free, bytes } = await measuredRun(file, runFile, freeMemory);
+      const { result, free, bytes } = await measuredRun(file, run, freeMemory);
       record(file, result, runStarted);
       const fits = memoryWidth(concurrency, free, bytes);
       if (fits < width) {
@@ -156,7 +167,7 @@ export async function screen({ files, budgetMs, concurrency, runFile, now = Date
       if (next >= files.length && now() - started + slowestMs.get(file) > budgetMs) break;
       next++;
       const runStarted = now();
-      record(file, await runFile(file), runStarted);
+      record(file, await run(file), runStarted);
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, width) }, slot));
@@ -193,6 +204,7 @@ export async function main(argv, deps = {}) {
     files,
     budgetMs,
     concurrency,
+    log,
     runFile: deps.runFile ?? ((f) => runTestFile(f, root)),
     now: deps.now,
     freeMemory: deps.freeMemory ?? freemem,

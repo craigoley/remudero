@@ -17,6 +17,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 export const MAC_BROKER_INSTALLER = join(REPO_ROOT, "deploy/mac/install-gh-read-broker.sh");
 export const MAC_BROKER_LABEL = "com.remudero.gh-read-broker";
+const FIXTURE_LOADER_PATH = "node_modules/fixture-broker.mjs";
 
 /** In the stub's state directory: how many more `launchctl print` calls a stopped service stays listed for, one
  *  line per stop (the last line serves every later stop); `never` keeps it listed for good. Absent: a stop is instant. */
@@ -169,39 +170,72 @@ esac
 exit 0
 `;
 
-// The fixture checkout's bin/rmd is the real launcher's last line: it runs the entry through node_modules.
+// Mirror bin/rmd's final exec with the fixture's own loader and no cache preload.
 const FIXTURE_RMD = `#!/bin/bash
 DIR="$(cd -P "$(dirname "$0")/.." && pwd -P)"
-exec "$DIR/node_modules/.bin/tsx" "$DIR/src/run-task.ts" "$@"
+RMD_CACHE_PRELOAD=
+RMD_TSX_LOADER="$(node -pe 'require("node:url").pathToFileURL(process.argv[1]).href' "$DIR/${FIXTURE_LOADER_PATH}")" || exit 1
+exec node \${RMD_CACHE_PRELOAD:+--require "$RMD_CACHE_PRELOAD"} --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"
 `;
 
 // Stands in for tsx running the broker: it needs the policy file the real CLI reads as it loads, refuses an
 // entry marked BROKEN, and writes the heartbeat the way the broker does (a new file renamed into place).
 // W1-T13841: `status` and `stop` answer from this world's state alone, so no socket is ever opened: a broker
 // answers while launchd's is up or one was started by hand, and `serve` refuses while that one holds the socket.
-const FIXTURE_TSX = `#!/bin/bash
-entry="$1"
-root="$(cd -P "$(dirname "$entry")/.." && pwd -P)"
-hand="$STUB_STATE/${WORLD.handBroker}"
-case "\${2:-} \${3:-}" in
-  "gh-broker serve") ;;
-  "gh-broker status")
-    [ ! -f "$STUB_STATE/${WORLD.socketSilent}" ] || exit 1
-    if [ -f "$hand" ] || [ -f "$STUB_STATE/launchd-broker" ]; then echo '{ "type": "status" }'; exit 0; fi
-    echo "gh-broker: not running (no live heartbeat)"; exit 1 ;;
-  "gh-broker stop")
-    printf '%s\\n' "$root" >> "$STUB_STATE/stop-asked-from"
-    if [ -f "$hand" ] && [ ! -f "$STUB_STATE/${WORLD.handBrokerStays}" ]; then rm -f "$hand" "$HOME/.cache/remudero/gh-broker/heartbeat"; fi
-    echo '{ "type": "stopped" }'; exit 0 ;;
-  *) exit 64 ;;
-esac
-if [ -f "$hand" ]; then echo "gh-broker: a broker is already serving" >&2; exit 1; fi
-[ -f "$root/plan/policy.yaml" ] || { echo "no policy file in $root" >&2; exit 1; }
-if grep -q BROKEN "$entry"; then echo "the broker cannot start" >&2; exit 1; fi
-mkdir -p "$HOME/.cache/remudero/gh-broker"
-printf '${GH_BROKER_HEARTBEAT_INTERVAL_S}\\n' > "$HOME/.cache/remudero/gh-broker/heartbeat.tmp"
-mv -f "$HOME/.cache/remudero/gh-broker/heartbeat.tmp" "$HOME/.cache/remudero/gh-broker/heartbeat"
-printf '%s\\n' "$root" >> "$STUB_STATE/served-from"
+const FIXTURE_LOADER = String.raw`
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+const [, entry, command, action] = process.argv;
+if (command !== "gh-broker") process.exit(64);
+
+const root = realpathSync(join(dirname(entry), ".."));
+const state = process.env.STUB_STATE;
+const brokerDir = join(process.env.HOME, ".cache/remudero/gh-broker");
+const heartbeat = join(brokerDir, "${GH_BROKER_HEARTBEAT}");
+const hand = join(state, "${WORLD.handBroker}");
+const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile();
+
+switch (action) {
+  case "status":
+    if (isFile(join(state, "${WORLD.socketSilent}"))) process.exit(1);
+    if (isFile(hand) || isFile(join(state, "launchd-broker"))) {
+      writeSync(1, '{ "type": "status" }\n');
+      process.exit(0);
+    }
+    writeSync(1, "gh-broker: not running (no live heartbeat)\n");
+    process.exit(1);
+  case "stop":
+    appendFileSync(join(state, "stop-asked-from"), root + "\n");
+    if (isFile(hand) && !isFile(join(state, "${WORLD.handBrokerStays}"))) {
+      rmSync(hand, { force: true });
+      rmSync(heartbeat, { force: true });
+    }
+    writeSync(1, '{ "type": "stopped" }\n');
+    process.exit(0);
+  case "serve":
+    break;
+  default:
+    process.exit(64);
+}
+
+if (isFile(hand)) {
+  writeSync(2, "gh-broker: a broker is already serving\n");
+  process.exit(1);
+}
+if (!isFile(join(root, "plan/policy.yaml"))) {
+  writeSync(2, "no policy file in " + root + "\n");
+  process.exit(1);
+}
+if (readFileSync(entry, "utf8").includes("BROKEN")) {
+  writeSync(2, "the broker cannot start\n");
+  process.exit(1);
+}
+mkdirSync(brokerDir, { recursive: true });
+writeFileSync(heartbeat + ".tmp", "${GH_BROKER_HEARTBEAT_INTERVAL_S}\n");
+renameSync(heartbeat + ".tmp", heartbeat);
+appendFileSync(join(state, "served-from"), root + "\n");
+process.exit(0);
 `;
 
 export interface BrokerInstallWorld {
@@ -267,7 +301,9 @@ export function brokerInstallWorld(t: TestContext): BrokerInstallWorld {
 export function brokerSource(t: TestContext): GitRepo {
   const source = gitRepo({ scope: t, kind: "broker-source", seedCommit: false });
   executable(join(source.dir, "bin/rmd"), FIXTURE_RMD);
-  executable(join(source.dir, "node_modules/.bin/tsx"), FIXTURE_TSX);
+  const loader = join(source.dir, FIXTURE_LOADER_PATH);
+  mkdirSync(dirname(loader), { recursive: true });
+  writeFileSync(loader, FIXTURE_LOADER);
   for (const [path, text] of [
     ["src/run-task.ts", "// v1\n"], ["plan/policy.yaml", "values: {}\n"], ["test/a.test.ts", "// never copied\n"],
     ["package.json", "{}\n"], [".gitignore", "node_modules\n"],

@@ -1,9 +1,10 @@
-// @census-reads: src/ test/ledger-rotation.test.ts — the ledger source it copies and mutates, and its own text.
+// @census-reads: src/ test/ledger-rotation.test.ts — all literal step readers, the ledger source it copies and mutates, and its own text.
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import {
   copyFileSync,
   cpSync,
+  globSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -163,22 +164,8 @@ test("dispatch.claim_unrenewed retention is capped at the newest MAX_RETAINED_LI
     "only the oldest excess rows are dropped, with no age window on the retained rows");
 });
 
-// ── "DERIVED FROM ITS CONSUMERS RATHER THAN HARDCODED TO A STALE LIST" (this task's own
-// acceptance claim, plan/tasks.yaml). A hand-maintained comment asserting "this is every
-// deciding read, verified at the time this task was implemented" is exactly the stale-list
-// failure mode the claim warns against — and it already happened once: "review.posted" (read
-// by run-task.ts's currentStrikeRegimeFor and review.ts's priorReviewVerdictFromLedger /
-// lastPostedReviewStatusFromLedger) and "automerge.capped_override_granted" (review.ts's
-// cappedOverrideFromLedger) were both real deciding reads the original hardcoded set omitted.
-// This test re-derives the expected step set from the ACTUAL SOURCE of every file this
-// module's own doc names as a deciding reader, on every run — not from a copy of the
-// constant, and not from the doc comment above it — so a future consumer that reads a new
-// `.step === "..."` (or a new `case "...":` in a `switch (line.step)`) without updating
-// DECISION_RELEVANT_LEDGER_STEPS fails HERE, rather than shipping a breaker/dedup that
-// silently resets on the next rotation. ───────────────────────────────────────────────────
-// Every file this module's own doc names as reading a ledger `step` to decide something
-// (the dispatch breaker, escalation/credit/ratify/sweep dedup, the fix-strike amnesty
-// regime, and the review verdict-stability / capped-override reads).
+// The old "thirteen-file" census actually lists twelve (also recorded by W1-T18819).
+// Keep every one as a floor; the falsifier below now discovers all src/**/*.ts readers.
 const consumerFiles = [
   "src/lib/status.ts",
   "src/run-task.ts",
@@ -194,51 +181,1168 @@ const consumerFiles = [
   "src/lib/main-health-rung.ts",
 ];
 
-test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
-  // VERIFIED non-deciding despite living in a deciding-reader file: status.ts's
-  // deriveRunState reads these only to label a cosmetic phase/elapsedMs for the
-  // board/status display. daemon.ts's reconstructOrphan proves they never gate a real
-  // decision on their own — its `&& projection.prUrl` guard is a no-op for any case a
-  // run.start/pr.opened line (both already decision-relevant, independently) did not
-  // already establish. See DECISION_RELEVANT_LEDGER_STEPS's own doc comment for the proof.
-  // W1-T1110: "fix.resolved" used to sit here too — status.ts's own read of it is still
-  // cosmetic, but sweep.ts's fixRungStalledWithoutNewHead now reads it too, and THAT read
-  // decides whether a stalled fix dispatch re-arms — a real decision, so it moved to
-  // DECISION_RELEVANT_LEDGER_STEPS instead (see that Set's own doc for the citation).
-  const verifiedDisplayOnly = new Set(["recon.done", "implement.resumed", "implement.done"]);
+const verifiedDisplayOnly = new Set(["recon.done", "implement.resumed", "implement.done"]);
 
+// W1-T18819 residue, rechecked against this tree. Render-only retention and later literal
+// readers are named too: this falsifier requires DECISION_RELEVANT_LEDGER_STEPS membership.
+// Shrink this baseline when a membership decision lands or a reader disappears. Never
+// regenerate it to accept growth: a new exception needs an explicit operator-reviewed diff.
+const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
+  readers: readonly string[];
+  reason: string;
+  membershipDecision: string;
+}>> = {
+  "aa_prospective.decision": {
+    readers: ["src/lib/benchmark-aa-readiness.ts"],
+    reason: "An admitted task reads as not yet run.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "aa_prospective.pair": {
+    readers: ["src/lib/benchmark-aa-readiness.ts"],
+    reason: "A paired task looks orphaned or unrun to the readiness report.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "alert-lane.dispatched": {
+    readers: ["src/lib/alert-lane.ts"],
+    reason: "The same alert is dispatched to a second fix run.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "approve.release_refused": {
+    readers: ["src/lib/approval-jobs.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "approve.shards_written": {
+    readers: ["src/lib/inbox-replay.ts"],
+    reason: "A filed proposal is counted as never filed.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "automerge.direct_merge_preflight_refused": {
+    readers: ["src/lib/arm-auto-merge.ts", "src/lib/flow-gardener.ts"],
+    reason: "The refusal is recorded and said again for the same head.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "automerge.plan_pr_held": {
+    readers: ["src/lib/arm-auto-merge.ts"],
+    reason: "The sweep no longer sees the PR as held, and the unknown-mergeability clock restarts at zero so the operator escalation is deferred.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "automerge.plan_pr_mergeability_unknown_escalated": {
+    readers: ["src/lib/arm-auto-merge.ts"],
+    reason: "The same head is escalated to the operator again.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "backlog.scorecard": {
+    readers: ["src/lib/queue-judge-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "board_review.ran": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "branch.update_requested": {
+    readers: ["src/lib/flow-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "campaign.promoted": {
+    readers: ["src/lib/campaign-progress.ts", "src/lib/campaigns.ts"],
+    reason: "Campaign progress and promotion dedup read the promotion receipt.",
+    membershipDecision: "decide decision retention versus archive coverage for promotion dedup",
+  },
+  "campaign.shadow_pass": {
+    readers: ["src/lib/campaign-progress.ts", "src/lib/campaigns.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "campaign.shard": {
+    readers: ["src/lib/campaign-progress.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "cash_trial.decided": {
+    readers: ["src/lib/cash-trial.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ci-friction.remedy_below_ladder": {
+    readers: ["src/lib/ci-friction-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ci-friction.remedy_escalated": {
+    readers: ["src/lib/ci-friction-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ci-friction.remedy_in_ladder": {
+    readers: ["src/lib/ci-friction-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ci-friction.remedy_released": {
+    readers: ["src/lib/ci-friction-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ci-friction.scorecard": {
+    readers: ["src/lib/ci-friction-gardener.ts", "src/lib/gardener-overseer.ts", "src/lib/goals.ts", "src/lib/prevention-source-evidence.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "cli.completed": {
+    readers: ["src/lib/operator-interventions.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "cli.invoked": {
+    readers: ["src/lib/analytics-route.ts", "src/lib/bakeoff-trigger.ts", "src/lib/fleet-liveness.ts", "src/lib/operator-interventions.ts", "src/lib/routing-quarantine-resolution.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "codex_experiment.assignment": {
+    readers: ["src/lib/routing-experiments.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "codex_experiment.excluded": {
+    readers: ["src/lib/routing-experiments.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "codex_experiment.receipt": {
+    readers: ["src/lib/routing-experiments.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "complete": {
+    readers: ["src/lib/plan-task-move-janitor.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "console.ceiling_override_written": {
+    readers: ["src/lib/account-usage.ts"],
+    reason: "Usage view reads override history; current policy comes from the override file.",
+    membershipDecision: "confirm render retention suffices",
+  },
+  "console.kick_dispatched": {
+    readers: ["src/lib/recent-projection.ts"],
+    reason: "Recent projection labels a dispatched operator kick, currently render-retained.",
+    membershipDecision: "confirm render retention suffices",
+  },
+  "console.kick_refused": {
+    readers: ["src/lib/recent-projection.ts"],
+    reason: "Recent projection labels a refused operator kick, currently render-retained.",
+    membershipDecision: "confirm render retention suffices",
+  },
+  "contributor_disposition.shadow": {
+    readers: ["src/lib/flow-gardener.ts"],
+    reason: "None: the view reads the archives.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "copy": {
+    readers: ["src/lib/plan-task-move.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "daemon.alive": {
+    readers: ["src/lib/doctor.ts"],
+    reason: "Doctor judges the phase history without the rotated beats.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "daemon.boot_first_dispatch": {
+    readers: ["src/lib/status-board.ts"],
+    reason: "None: the view reads the archives.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "daemon.cost_governor": {
+    readers: ["src/lib/account-usage.ts"],
+    reason: "Usage view reads the cost governor heartbeat, retained only for rendering.",
+    membershipDecision: "confirm render retention suffices",
+  },
+  "daemon.freshness_drain.started": {
+    readers: ["src/lib/run-child.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.freshness_not_stale": {
+    readers: ["src/lib/human-gate.ts", "src/lib/now-view.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.headroom.degraded": {
+    readers: ["src/lib/status-board.ts"],
+    reason: "Status board reads degraded headroom samples, currently render-retained.",
+    membershipDecision: "confirm render retention suffices",
+  },
+  "daemon.iteration": {
+    readers: ["src/lib/daemon.ts", "src/lib/escalation-catalogue.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.lane_failed": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "Parks are forgotten and the consecutive-failure count restarts.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "daemon.memory": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "A lifetime whose boot aged out loses its heap evidence.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "daemon.memory_drain.started": {
+    readers: ["src/lib/run-child.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.memory_governor": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.memory_policy": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "A lifetime whose boot aged out loses its policy evidence.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "daemon.memory_pressure": {
+    readers: ["src/lib/stuck-state-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.paths": {
+    readers: ["src/lib/progress-watchdog.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.pause": {
+    readers: ["src/lib/efficiency-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.process.exit": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "An ended process is classified as abnormal for lack of its exit row.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "daemon.pulse": {
+    readers: ["src/lib/progress-watchdog.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.queue_governor": {
+    readers: ["src/lib/account-usage.ts", "src/lib/escalation-catalogue.ts"],
+    reason: "Usage and escalation views read the queue governor heartbeat, retained only for rendering.",
+    membershipDecision: "decide whether the escalation reader needs decision retention",
+  },
+  "daemon.start": {
+    readers: ["src/lib/fleet-liveness.ts", "src/lib/run-child-mode.ts"],
+    reason: "Fleet liveness and run-child evidence read daemon starts, currently render-retained.",
+    membershipDecision: "decide whether these liveness readers need decision retention",
+  },
+  "daemon.sweep.abandoned": {
+    readers: ["src/lib/progress-watchdog.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.sweep.settled": {
+    readers: ["src/lib/progress-watchdog.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.sweep.started": {
+    readers: ["src/lib/progress-watchdog.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.target": {
+    readers: ["src/lib/escalation-catalogue.ts", "src/lib/flow-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "daemon.tick": {
+    readers: ["src/lib/efficiency-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "decision.answered": {
+    readers: ["src/lib/field-trials-decision-models.ts", "src/lib/judge-calibration.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "deploy.ok": {
+    readers: ["src/lib/reader-agreement.ts", "src/lib/state-reconciler.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "dispatch.expedite_past_wip_settled": {
+    readers: ["src/lib/retro.ts"],
+    reason: "Retro groups the settlement receipt with its build run.",
+    membershipDecision: "decide decision retention versus archive coverage for settlement grouping",
+  },
+  "dispatch.indeterminate": {
+    readers: ["src/lib/status-board.ts"],
+    reason: "None: the view reads the archives.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "dispatch.lane_target": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "dispatch.lane_target_held": {
+    readers: ["src/lib/escalation-catalogue.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "dispatch.ops_catalog_held": {
+    readers: ["src/lib/stuck-state-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "dispatch.refused_already_merged": {
+    readers: ["src/lib/daemon.ts", "src/lib/dispatch-value.ts"],
+    reason: "A refused already-merged result is not recognised.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "dispatch.rerun_override": {
+    readers: ["src/lib/dispatch-claim.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "dispatch.settled_set": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "Parks are forgotten and an undeliverable lane is dispatched again without delay.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "dispatch.task_record": {
+    readers: ["src/lib/retro.ts"],
+    reason: "Retro measures task-record visibility for in-scope runs.",
+    membershipDecision: "decide decision retention versus archive coverage for visibility measurements",
+  },
+  "dispatch_hold.release": {
+    readers: ["src/lib/log-request.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "draft.routing.outcome": {
+    readers: ["src/lib/draft-routing.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "efficiency.filed": {
+    readers: ["src/lib/garden-registry.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "efficiency.sample": {
+    readers: ["src/lib/garden-registry.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "escalation.auto_resolved": {
+    readers: ["src/lib/queue-judge-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "escalation.superseded": {
+    readers: ["src/lib/queue-judge-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "escalation_answer.ignored": {
+    readers: ["src/lib/escalation-answers.ts"],
+    reason: "A refused answer is not counted, or an ignored comment is examined again.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "escalation_answer.refusal_alarm": {
+    readers: ["src/lib/escalation-answers.ts"],
+    reason: "The same refused login or issue is alarmed again.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "evidence_coverage.filed": {
+    readers: ["src/lib/field-trials-flow.ts"],
+    reason: "None: the view reads the archives.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "external_effect.reconciled": {
+    readers: ["src/lib/action-results.ts"],
+    reason: "None: the view reads the archives.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "fallback_push.cause": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "feedback_docket.empty": {
+    readers: ["src/lib/doctor.ts"],
+    reason: "The capture surface can be judged silent.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "feedback_docket.published": {
+    readers: ["src/lib/doctor.ts"],
+    reason: "The capture surface can be judged silent.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "fix.economy_escalated": {
+    readers: ["src/cli/commands/fix.ts"],
+    reason: "The same failed round can be escalated again.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "fix.finding_disposition": {
+    readers: ["src/lib/field-trials-flow.ts", "src/lib/review-finding-outcomes.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "fix.partial_repair_refused": {
+    readers: ["src/lib/fix-progress-judge.ts"],
+    reason: "The round looks incomplete and the refusal signal is lost.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "fix.round_skipped": {
+    readers: ["src/cli/commands/fix.ts"],
+    reason: "A base-inherited red on the same head is recorded as skipped a second time.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "fix.scope_needed": {
+    readers: ["src/lib/fix-progress-judge.ts"],
+    reason: "A scope request is not matched to its round.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "fix.step_up": {
+    readers: ["src/lib/analytics-route.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "fix.update_merge_adopted": {
+    readers: ["src/lib/fix-lane-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "fixlane.report": {
+    readers: ["src/lib/gardener-overseer.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "flake_incident.filed": {
+    readers: ["src/lib/flake-incident-gardener.ts", "src/lib/test-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "fleet.pause": {
+    readers: ["src/lib/operator-interventions.ts"],
+    reason: "The hold ending is labelled unrecorded-hold.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "fleet_lane.decided": {
+    readers: ["src/lib/fleet-lane.ts", "src/lib/inbox-view.ts"],
+    reason: "A decision rotated out of a live-only caller reappears as undecided.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "garden.due_failed": {
+    readers: ["src/lib/gardener-overseer.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "garden.lifecycle": {
+    readers: ["src/lib/gardener-spend.ts"],
+    reason: "Spend is attributed to no gardener pass.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "garden.pass": {
+    readers: ["src/lib/gardener-overseer.ts", "src/lib/gardener-spend.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "gardener_overseer.effect_verdict": {
+    readers: ["src/lib/opportunity-outcomes.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "gate.fire_rate": {
+    readers: ["src/lib/ci-friction-gardener.ts", "src/lib/gate-fire-rate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "gate.fire_rates": {
+    readers: ["src/lib/gate-fire-rate.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "goal.moved": {
+    readers: ["src/lib/retro.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "goal.unmeasured": {
+    readers: ["src/lib/goals.ts"],
+    reason: "The observation is dropped from the goal series.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "implement.kimi_canary": {
+    readers: ["src/lib/kimi-build-canary.ts"],
+    reason: "Kimi canary outcome folding reads the assigned arm for each run.",
+    membershipDecision: "decide decision retention versus archive coverage for canary arms",
+  },
+  "implement.kimi_canary_escalated": {
+    readers: ["src/lib/kimi-build-canary.ts"],
+    reason: "Kimi canary outcome folding deduplicates prior escalations.",
+    membershipDecision: "decide decision retention versus archive coverage for canary dedup",
+  },
+  "implement.luna_canary": {
+    readers: ["src/lib/luna-build-canary.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "implement.luna_canary_escalated": {
+    readers: ["src/lib/luna-build-canary.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "implement.preopen_continued": {
+    readers: ["src/lib/ci-friction-gardener.ts"],
+    reason: "CI friction pairs failed preopen gates with their later continuation receipts.",
+    membershipDecision: "decide decision retention versus archive coverage for gate remedies",
+  },
+  "implement.step_up": {
+    readers: ["src/lib/analytics-route.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "implement.unfinished": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "inbox.bakeoff": {
+    readers: ["src/lib/bakeoff-trigger.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "inbox.draft_error": {
+    readers: ["src/lib/draft-routing.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "inbox.draft_synthesized": {
+    readers: ["src/lib/draft-routing.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "inbox.polled": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "inbox.thread_replied": {
+    readers: ["src/lib/panel-graph.ts"],
+    reason: "None found.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "isolation.probe": {
+    readers: ["src/lib/isolation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "issues.polled": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "judge_replay.corpus_grown": {
+    readers: ["src/lib/judge-replay-batch.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "judge_shadow.compared": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/judge-shadow.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "judge_shadow.paired": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/judge-shadow.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "judge_shadow.refused": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/judge-shadow.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "judge_shadow.skipped": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/judge-calibration.ts", "src/lib/judge-shadow.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "judge_shadow.unavailable": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/judge-calibration.ts", "src/lib/judge-shadow.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "knowledge.measured": {
+    readers: ["src/lib/digest.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "lane.idle_changed": {
+    readers: ["src/lib/escalation-catalogue.ts", "src/lib/flow-snapshot.ts", "src/lib/foreign-pause-detector.ts", "src/lib/idle-capacity-detector.ts", "src/lib/idle-lane-accounting.ts"],
+    reason: "Idle-lane accounting can restart from an empty last record.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "lane.idle_checkpoint": {
+    readers: ["src/lib/idle-lane-accounting.ts"],
+    reason: "Idle-lane accounting restarts from an empty last record.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "learnings.injected": {
+    readers: ["src/lib/config-gardener.ts", "src/lib/digest.ts", "src/lib/knowledge-gaps.ts", "src/lib/knowledge-outcome.ts", "src/lib/retro.ts"],
+    reason: "A fold handed only live rows would undercount exposure.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "learnings.used": {
+    readers: ["src/lib/digest.ts", "src/lib/knowledge-value.ts", "src/lib/measurement-cadence.ts", "src/lib/retro.ts"],
+    reason: "A fold handed only live rows would undercount use.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "local.qualification": {
+    readers: ["src/lib/local-qualification-receipt.ts", "src/lib/product-case.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "loop.decision": {
+    readers: ["src/lib/loop-decision.ts"],
+    reason: "The loop outcome is decided a second time.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "main.health.escalated": {
+    readers: ["src/lib/escalation-debounce.ts"],
+    reason: "Escalation debounce reconstructs the current main-health episode.",
+    membershipDecision: "decide decision retention versus archive coverage for health episodes",
+  },
+  "main.health.resolved": {
+    readers: ["src/lib/escalation-debounce.ts"],
+    reason: "Escalation debounce closes the main-health episode from its resolution.",
+    membershipDecision: "decide decision retention versus archive coverage for health resolutions",
+  },
+  "measurement_cadence.child": {
+    readers: ["src/lib/bakeoff-trigger.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "measurement_cadence.ran": {
+    readers: ["src/lib/measurement-cadence.ts", "src/lib/refusal-clusters.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "none": {
+    readers: ["src/lib/plan-task-move-janitor.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "opportunity_outcome.effect_observed": {
+    readers: ["src/lib/daily-progress-collector.ts"],
+    reason: "An observed effect drops from the daily progress record.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "ops.alerts_polled": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "panel.escalation_marked_handled": {
+    readers: ["src/lib/escalate.ts", "src/lib/escalation-precision.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "panel.escalation_replied": {
+    readers: ["src/lib/escalation-answers.ts"],
+    reason: "Escalation answer dedup reads whether the issue already received a reply.",
+    membershipDecision: "decide decision retention versus archive coverage for answer dedup",
+  },
+  "panel.manual_approved": {
+    readers: ["src/lib/escalate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "panel.operator_note_added": {
+    readers: ["src/lib/autonomy.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "plan.start": {
+    readers: ["src/lib/product-notes.ts", "src/lib/product-plan-operation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "plan.verdict": {
+    readers: ["src/lib/product-plan-operation.ts"],
+    reason: "Product-plan retry context reads the grill verdict for the opened plan run.",
+    membershipDecision: "decide decision retention versus archive coverage for plan retries",
+  },
+  "plan_pr.preflight_refused": {
+    readers: ["src/lib/gardener-overseer.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "pr.merged": {
+    readers: ["src/lib/cash-trial.ts", "src/lib/daemon.ts"],
+    reason: "The daemon misses the owning run's merge time when judging a refused-already-merged dispatch.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "primary_shadow.observation": {
+    readers: ["src/lib/escalate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "product_plan.drained_queue": {
+    readers: ["src/lib/product-plan-operation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "prompt.manifest": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "ratify.cli_exited": {
+    readers: ["src/lib/approval-jobs.ts", "src/lib/product-plan-operation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ratify.cli_started": {
+    readers: ["src/lib/product-plan-operation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "ratify.handoff_failed": {
+    readers: ["src/lib/product-plan-operation.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "read_model.consistency": {
+    readers: ["src/lib/issue-revalidation-garden.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "read_model.stopped": {
+    readers: ["src/lib/read-model-worker.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "read_model.switch": {
+    readers: ["src/lib/view-retirement-gate.ts"],
+    reason: "View retirement gate reconstructs serving intervals from switch receipts.",
+    membershipDecision: "decide decision retention versus archive coverage for serving intervals",
+  },
+  "read_model.switch_absent": {
+    readers: ["src/lib/view-retirement-gate.ts"],
+    reason: "View retirement gate ends a serving interval when the switch is absent.",
+    membershipDecision: "decide decision retention versus archive coverage for serving intervals",
+  },
+  "read_model.switch_unreadable": {
+    readers: ["src/lib/view-retirement-gate.ts"],
+    reason: "View retirement gate ends a serving interval when the switch is unreadable.",
+    membershipDecision: "decide decision retention versus archive coverage for serving intervals",
+  },
+  "reconcile.escalated": {
+    readers: ["src/lib/state-reconciler.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "reconcile.repair_failed": {
+    readers: ["src/lib/state-reconciler.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "reconcile.repaired": {
+    readers: ["src/lib/state-reconciler.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "retro.marker.advanced": {
+    readers: ["src/lib/recap.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "retro.preflight_failed": {
+    readers: ["src/lib/gardener-overseer.ts", "src/lib/retro.ts"],
+    reason: "Strikes restart, so the publication escalation is delayed.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "retry.success": {
+    readers: ["src/lib/kimi-build-canary.ts", "src/lib/luna-build-canary.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "review.capacity": {
+    readers: ["src/lib/fix-progress-judge.ts", "src/lib/review-precedence.ts"],
+    reason: "The fix rung judges progress without the last capacity row.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "review.downgrade_suppressed": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "review.reviewer.rerun": {
+    readers: ["src/lib/efficiency-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "review.reviewer.untasked_defaults": {
+    readers: ["src/lib/review-replay-sample.ts"],
+    reason: "The legacy row is dropped from the sample.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "review.semantic_mode": {
+    readers: ["src/lib/reviewer-accuracy-preference.ts", "src/lib/reviewer-calibration.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "review.stale_reviewer_held": {
+    readers: ["src/lib/human-gate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "review.stale_reviewer_needs_human": {
+    readers: ["src/lib/human-gate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "review.stale_reviewer_restart_requested": {
+    readers: ["src/lib/daemon.ts", "src/lib/human-gate.ts"],
+    reason: "The daemon forgets it already requested a restart for that sha and can request another.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "review.start_phases": {
+    readers: ["src/lib/reviewer-health.ts"],
+    reason: "None: a changed inode or smaller size already answers \"started\".",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "reviewer.regression_extended": {
+    readers: ["src/lib/review-replay-sample.ts"],
+    reason: "A regressed build re-enters the sample.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "reviewer.regression_opened": {
+    readers: ["src/lib/review-replay-sample.ts"],
+    reason: "A regressed build re-enters the sample.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "risk_judge.exam_result": {
+    readers: ["src/lib/risk-judge-week.ts"],
+    reason: "Weekly risk-judge report reads the latest exam result.",
+    membershipDecision: "confirm report-only archive coverage or render retention",
+  },
+  "risk_judge.exam_waits": {
+    readers: ["src/lib/risk-judge-week.ts"],
+    reason: "Weekly risk-judge report reads the latest exam deferral.",
+    membershipDecision: "confirm report-only archive coverage or render retention",
+  },
+  "risk_judge.learned_changed": {
+    readers: ["src/lib/risk-judge-week.ts"],
+    reason: "Weekly risk-judge report reads learned-policy changes.",
+    membershipDecision: "confirm report-only archive coverage or render retention",
+  },
+  "rollback": {
+    readers: ["src/lib/plan-task-move.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "routing.experiment.result": {
+    readers: ["src/lib/routing-experiment-result.ts", "src/lib/routing-experiments.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "run.phase": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "rung.unratified": {
+    readers: ["src/lib/human-gate.ts", "src/lib/now-view.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "scope_guard.overrun": {
+    readers: ["src/lib/work-integrity.ts"],
+    reason: "Overruns are undercounted.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "serve.stop": {
+    readers: ["src/lib/host-memory-shadow.ts"],
+    reason: "The label or count changes; no decision does.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "settled": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "shadow.verdict": {
+    readers: ["src/lib/onboarding-golive.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "shadow_judge.paired": {
+    readers: ["src/lib/judge-calibration.ts", "src/lib/risk-judge-cases.ts", "src/lib/shadow-judge.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "shadow_judge.unavailable": {
+    readers: ["src/lib/shadow-judge.ts"],
+    reason: "The unavailable share is understated.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "skills.selection": {
+    readers: ["src/lib/skill-workshop.ts"],
+    reason: "None found.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "skills.used": {
+    readers: ["src/lib/knowledge-gardener.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "sweep.fix.claim_yielded": {
+    readers: ["src/lib/ledger.ts"],
+    reason: "None for the child-admission surface, which rotation retains.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "sweep.fix_capacity": {
+    readers: ["src/lib/adaptive-wip.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "sweep.repair_filing_suppressed": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "sweep.repeat_escalated": {
+    readers: ["src/lib/digest.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "sweep.resequence_close.dropped": {
+    readers: ["src/lib/fix-round-economics.ts"],
+    reason: "A dropped close stays counted as closed.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "sweep.resequence_close_reversed": {
+    readers: ["src/lib/fix-round-economics.ts"],
+    reason: "A reversed close stays counted as closed.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "sweep.review_started": {
+    readers: ["src/lib/daemon.ts"],
+    reason: "Review length estimates lose old pairs and fall back to unmeasured.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "test.flake_retry": {
+    readers: ["src/lib/ci-friction-gardener.ts", "src/lib/remedy-effect.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "test_slot.waiting": {
+    readers: ["src/lib/retro-preflight.ts"],
+    reason: "None: no ledger row is read.",
+    membershipDecision: "confirm exclusion of this non-ledger step property",
+  },
+  "triage.error": {
+    readers: ["src/lib/auto-triage.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "triage.grill_opened": {
+    readers: ["src/lib/human-gate.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "triage.relint_refused": {
+    readers: ["src/lib/auto-triage.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "triage.start": {
+    readers: ["src/lib/board-projection.ts", "src/lib/human-gate.ts"],
+    reason: "Human gate and board projection read triage claim timestamps, currently render-retained.",
+    membershipDecision: "decide whether triage claims need decision retention",
+  },
+  "typecheck.peak": {
+    readers: ["src/lib/typecheck-buildinfo.ts", "src/lib/worker-provider.ts"],
+    reason: "Admission falls back to the cold peak until a warm run is recorded again.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "verify_human.release_escalated": {
+    readers: ["src/lib/verify-human-release.ts"],
+    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
+    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
+  },
+  "view.auto_promoted": {
+    readers: ["src/lib/view-retirement-gate.ts"],
+    reason: "View retirement gate starts a serving interval from the promotion receipt.",
+    membershipDecision: "decide decision retention versus archive coverage for serving intervals",
+  },
+  "worker.activity": {
+    readers: ["src/lib/recent-projection.ts"],
+    reason: "The view or report can lose the row; no decision changes.",
+    membershipDecision: "confirm display-only exemption or render retention",
+  },
+  "worker.assignment": {
+    readers: ["src/lib/analytics-route.ts", "src/lib/benchmark-aa.ts", "src/lib/benchmark-cohort.ts", "src/lib/benchmark-paid-pilot.ts", "src/lib/benchmark-run.ts", "src/lib/cash-trial.ts", "src/lib/ci-remedy-execution.ts", "src/lib/evidence-coverage-gardener.ts", "src/lib/expiring-budget.ts", "src/lib/field-trials-case-files.ts", "src/lib/field-trials-cohorts.ts", "src/lib/field-trials-flow.ts", "src/lib/field-trials-site-aggregates.ts", "src/lib/gardener-spend.ts", "src/lib/goals.ts", "src/lib/judge-calibration.ts", "src/lib/model-trial.ts", "src/lib/prevention-source-evidence.ts", "src/lib/quiet-worker-watchdog.ts", "src/lib/repair-cost-evidence.ts", "src/lib/repo-dashboard-route.ts", "src/lib/repo-ledger-index.ts", "src/lib/routing-experiment-result.ts", "src/lib/routing-experiments.ts", "src/lib/routing-policy-estimate.ts", "src/lib/spend-per-merged.ts", "src/lib/task-case-file.ts", "src/lib/work-integrity.ts"],
+    reason: "Expiring-budget admission can undercount assignments when it falls back to the live lines.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "worker.attempt": {
+    readers: ["src/lib/analytics-route.ts", "src/lib/benchmark-aa-prospective.ts", "src/lib/benchmark-aa-readiness.ts", "src/lib/benchmark-cohort.ts", "src/lib/benchmark-paid-pilot.ts", "src/lib/benchmark-run.ts", "src/lib/ci-remedy-execution.ts", "src/lib/evidence-coverage-gardener.ts", "src/lib/field-trials-cohorts.ts", "src/lib/field-trials-flow.ts", "src/lib/fix-routing-learner.ts", "src/lib/gardener-spend.ts", "src/lib/goals.ts", "src/lib/model-trial.ts", "src/lib/prevention-source-evidence.ts", "src/lib/repair-cost-evidence.ts", "src/lib/repo-dashboard-route.ts", "src/lib/spend-per-merged.ts", "src/lib/task-case-file.ts"],
+    reason: "A fold handed only live rows would count an assignment as unterminated or unpriced.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+  "worker.state": {
+    readers: ["src/lib/quiet-worker-watchdog.ts"],
+    reason: "The bound is learned from fewer gaps.",
+    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
+  },
+  "worktree.add": {
+    readers: ["src/lib/bakeoff-trigger.ts", "src/lib/worker.ts"],
+    reason: "The unreadable streak restarts, so the warning threshold is reached later.",
+    membershipDecision: "decide decision retention versus an archive fallback for live readers",
+  },
+};
+
+function literalStepReads(src: string): Set<string> {
   const equalityRead = /\.step\s*(?:===|!==)\s*["']([^"']+)["']/g;
   const switchOnStep = /switch\s*\(\s*(?:line|l|record)\.step\s*\)\s*\{([\s\S]*?)\n\}/g;
   const caseLiteral = /case\s*["']([^"']+)["']\s*:/g;
+  const discovered = new Set<string>();
+  for (const m of src.matchAll(equalityRead)) {
+    // Shape guards are not step literals, including nested parsed.row.step guards.
+    const member = m[0].split(/\s/, 1)[0];
+    const prefix = src.slice(0, (m.index ?? 0) + member.length);
+    if (/typeof\s+[A-Za-z_$][\w$]*(?:\?\.[A-Za-z_$][\w$]*|\.[A-Za-z_$][\w$]*)*\s*$/.test(prefix)) continue;
+    discovered.add(m[1]);
+  }
+  for (const sw of src.matchAll(switchOnStep)) {
+    for (const m of sw[1].matchAll(caseLiteral)) discovered.add(m[1]);
+  }
+  return discovered;
+}
 
-  // mainRepairRecordsFromLedger also compares against this named step.
-  const discovered = new Set<string>([sweepModule.MAIN_INHERITED_RED_STEP]);
-  for (const rel of consumerFiles) {
-    const src = readFileSync(join(REPO_ROOT, rel), "utf8");
-    for (const m of src.matchAll(equalityRead)) {
-      // `typeof row.step === "string"` validates a row shape; it does not consult a ledger
-      // step to make a decision. The source census must not turn that type guard into a literal
-      // step named `string` when a consumer happens to use the same property name.
-      const member = m[0].split(/\s/, 1)[0];
-      const prefix = src.slice(Math.max(0, m.index ?? 0) - 32, (m.index ?? 0) + member.length);
-      if (/typeof\s+[A-Za-z_$][\w$]*(?:\?\.[A-Za-z_$][\w$]*|\.[A-Za-z_$][\w$]*)?\s*$/.test(prefix)) continue;
-      discovered.add(m[1]);
-    }
-    for (const sw of src.matchAll(switchOnStep)) {
-      for (const m of sw[1].matchAll(caseLiteral)) discovered.add(m[1]);
+function sourceStepCensus(root: string): Map<string, Set<string>> {
+  const files = globSync("src/**/*.ts", { cwd: root }).map((rel) => rel.replaceAll("\\", "/")).sort();
+  return new Map(files.map((rel) =>
+    [rel, literalStepReads(readFileSync(join(root, rel), "utf8"))]));
+}
+
+function assertRetainedStepReads(census: ReadonlyMap<string, ReadonlySet<string>>): void {
+  const missing: string[] = [];
+  for (const [file, steps] of census) {
+    for (const step of steps) {
+      if (verifiedDisplayOnly.has(step) || DECISION_RELEVANT_LEDGER_STEPS.has(step)) continue;
+      if (Object.hasOwn(LEDGER_RESIDUE_BASELINE, step)) continue;
+      missing.push(`${file}: ${step}`);
     }
   }
-  assert.ok(discovered.size > 10, "sanity: the scan actually found reads, not an empty/broken pattern");
-  assert.ok(discovered.has("main.repair.revert_opened"), "the scan found the repair fold's revert PR step");
+  assert.deepEqual(missing, [], `unretained literal step reads absent from LEDGER_RESIDUE_BASELINE: ${missing.join(", ")}`);
+}
 
-  const expectedDecisionRelevant = [...discovered].filter((step) => !verifiedDisplayOnly.has(step));
-  const missing = expectedDecisionRelevant.filter((step) => !DECISION_RELEVANT_LEDGER_STEPS.has(step));
-  assert.deepEqual(
-    missing,
-    [],
-    `DECISION_RELEVANT_LEDGER_STEPS is missing step(s) a real consumer reads to decide ` +
-      `something (derived from source, not from the hardcoded list itself): ${missing.join(", ")}`,
-  );
+test("W1-T15081 criterion 2: every folded repair step is retained — DECISION_RELEVANT_LEDGER_STEPS is derived from consumers", () => {
+  const census = sourceStepCensus(REPO_ROOT);
+  assertRetainedStepReads(census);
+  const discovered = new Set([...census.values()].flatMap((steps) => [...steps]));
+  assert.ok(discovered.size > 10, "positive control: the scan actually found reads");
+  assert.ok(discovered.has("main.repair.revert_opened"), "the scan found the repair fold's revert PR step");
+  // This named constant is not visible to the literal patterns.
+  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(sweepModule.MAIN_INHERITED_RED_STEP));
+});
+
+test("W1-T18820 criterion 1: an unlisted src file with an unretained deciding read fails the census", (t) => {
+  const root = ownedFixtureDir(t, "retained-step-census").dir;
+  const file = "src/new-consumer/nested/decision.ts";
+  mkdirSync(dirname(join(root, file)), { recursive: true });
+  writeFileSync(join(root, file), 'export const decide = (row) => row.step === "run.start";\n');
+  assert.ok(!consumerFiles.includes(file), "the fixture reader is outside the old floor");
+  assertRetainedStepReads(sourceStepCensus(root));
+
+  const step = "unretained.new_deciding_read";
+  assert.ok(!DECISION_RELEVANT_LEDGER_STEPS.has(step));
+  assert.ok(!Object.hasOwn(LEDGER_RESIDUE_BASELINE, step));
+  writeFileSync(join(root, file), `export const decide = (row) => row.step === "${step}";\n`);
+  assert.throws(() => assertRetainedStepReads(sourceStepCensus(root)), (error: unknown) => {
+    assert.ok(error instanceof assert.AssertionError);
+    assert.ok(error.message.includes(`${file}: ${step}`));
+    return true;
+  });
+  // A switch read in a second, newly discovered file must also fail.
+  writeFileSync(join(root, "src", "switch-reader.ts"), `switch (record.step) {\ncase "${step}": break;\n}\n`);
+  assert.throws(() => assertRetainedStepReads(sourceStepCensus(root)), /src\/switch-reader\.ts: unretained\.new_deciding_read/);
+});
+
+test("W1-T18820 criterion 2: the widened census passes on the current tree with the baseline", () => {
+  const census = sourceStepCensus(REPO_ROOT);
+  assert.ok(census.size > consumerFiles.length, "positive control: scan beyond the old list");
+  assert.ok(census.get("src/lib/alert-lane.ts")?.has("alert-lane.dispatched"), "see a real unlisted deciding reader");
+  assertRetainedStepReads(census);
+  for (const [step, entry] of Object.entries(LEDGER_RESIDUE_BASELINE)) {
+    assert.ok(!DECISION_RELEVANT_LEDGER_STEPS.has(step), `${step}: now retained; remove its baseline entry`);
+    assert.ok(!verifiedDisplayOnly.has(step), `${step}: exempt; remove its baseline entry`);
+    assert.ok(entry.readers.length > 0, `${step}: name its readers`);
+    assert.ok(entry.reason.trim(), `${step}: explain the residue`);
+    assert.ok(entry.membershipDecision.trim(), `${step}: name the membership decision it awaits`);
+    for (const file of entry.readers) {
+      assert.ok(census.get(file)?.has(step), `${step}: ${file} no longer reads it; shrink the baseline`);
+    }
+  }
+  // Positive control: a real deciding residue is covered by a named baseline entry.
+  assert.ok(Object.hasOwn(LEDGER_RESIDUE_BASELINE, "alert-lane.dispatched"));
+  assert.ok(!DECISION_RELEVANT_LEDGER_STEPS.has("alert-lane.dispatched"));
+});
+
+test("W1-T18820 criterion 3: every step the thirteen listed consumer files yield is still found and retained", () => {
+  const census = sourceStepCensus(REPO_ROOT);
+  const floor = new Set<string>([sweepModule.MAIN_INHERITED_RED_STEP]);
+  for (const file of consumerFiles) {
+    assert.ok(census.has(file), `${file}: keep every old consumer in the widened census`);
+    const oldReads = literalStepReads(readFileSync(join(REPO_ROOT, file), "utf8"));
+    for (const step of oldReads) {
+      assert.ok(census.get(file)?.has(step), `${file}: still discover ${step}`);
+      if (!verifiedDisplayOnly.has(step)) floor.add(step);
+    }
+  }
+  assert.ok(floor.size > 10, "positive control: the old floor still finds deciding reads");
+  for (const step of floor) {
+    assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(step), `${step}: the old floor must stay retained without a baseline waiver`);
+  }
+});
+
+test("W1-T18820 criterion 4: recon.done, implement.resumed and implement.done stay exempt from the census", () => {
+  const reads = literalStepReads([
+    'row.step === "recon.done";', 'row.step !== "implement.resumed";',
+    'switch (line.step) {\ncase "implement.done": break;\n}',
+  ].join("\n"));
+  assert.deepEqual([...reads].sort(), ["implement.done", "implement.resumed", "recon.done"]);
+  for (const step of reads) {
+    assert.ok(verifiedDisplayOnly.has(step));
+    assert.ok(!DECISION_RELEVANT_LEDGER_STEPS.has(step));
+    assert.ok(!Object.hasOwn(LEDGER_RESIDUE_BASELINE, step), "exemption must not depend on a baseline entry");
+  }
+  assertRetainedStepReads(new Map([["src/display.ts", reads]]));
+});
+
+test("W1-T18820 criterion 5: a typeof guard on a step property is never counted as a step literal", () => {
+  const reads = literalStepReads([
+    'typeof row.step === "string";', 'typeof row.step !== "undefined";',
+    'typeof parsed.row.step === "string";', 'typeof event.payload.record.step !== "undefined";',
+    'typeof row?.step === "string";', 'typeof row.step\n  === "string";',
+    'typeof aVeryLongRowIdentifierThatExceedsTheOldPrefixWindow.step === "string";',
+    'row.step === "run.start";', 'row.step !== "verdict";',
+    'switch (record.step) {\ncase "pr.opened": break;\n}',
+  ].join("\n"));
+  assert.deepEqual([...reads].sort(), ["pr.opened", "run.start", "verdict"], "keep genuine equality and switch reads");
 });
 
 // The census above reads its consumers as text. The affected-suite selector finds such a read by a repository path in

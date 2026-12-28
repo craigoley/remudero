@@ -104,9 +104,9 @@ export const SERVE_MEMORY_HEADROOM_RULE_ID = "serve-memory-headroom";
 export const DAEMON_LOOP_SILENT_RULE_ID = "daemon-loop-silent";
 /** W1-T13304: serve's container uses more steady CPU than an API layer should. */
 export const SERVE_CPU_BUDGET_RULE_ID = "serve-cpu-budget";
-/** W1-T13304: the supervisor's hourly row of its container's CPU, written by serve-supervisor.ts. */
+/** W1-T13304: the supervisor's hourly row of its container's CPU, written by serve-cpu-meter.ts. */
 export const SERVE_CPU_BUDGET_STEP = "serve.cpu_budget";
-/** W1-T13304: the supervisor writes {@link SERVE_CPU_BUDGET_STEP} hourly (serve-supervisor.ts's SERVE_CPU_BUDGET_INTERVAL_MS). */
+/** W1-T13304: the supervisor writes {@link SERVE_CPU_BUDGET_STEP} hourly (serve-cpu-meter.ts's SERVE_CPU_BUDGET_INTERVAL_MS). */
 const SERVE_CPU_BUDGET_CADENCE_MS = 60 * 60_000;
 /**
  * PRIMARY CONTROL (W1-T13304): the most CPU serve's container may use outside boots, in cores. MEASURED 2026-11-17

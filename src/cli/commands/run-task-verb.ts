@@ -6394,6 +6394,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── Promptsmith READ side (W1-T19/W1-T33/P32/W1-T145): inject rules and task-matched learnings.
     // Read project shards by index and merge user-overall and hash-pinned global entries in precedence order.
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
+    const implementTask = reconDegradedSubtype && promptTask.acceptance
+      ? { ...promptTask, acceptance: visibleCriteria(promptTask.acceptance) }
+      : promptTask;
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
     const reconContext = reconMasked
@@ -6401,14 +6404,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       : reusedReconArtifact
         ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, workerContract, recordAbsent)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], workerContract, recordAbsent)
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, implementTask.acceptance ?? [], workerContract, recordAbsent)
           : reconObservedToContext(recon!, taskId, recordPath, workerContract, recordAbsent);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",
       task.prompt ?? "",
       ...(task.context ?? []).map((claim) => claim.claim),
-      ...(promptTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
+      ...(implementTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
       reconContext,
     ];
     // W1-T86 (P12 wipe-test): arm B MASKS injection; computeMatchedLearningsForArm("B", ...) returns "" without touching the
@@ -6481,7 +6484,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // with the prompt (see renderImplementPromptWithParts).
     const recordDelivery = taskRecordDelivery(workerContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
-      promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
+      implementTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
       harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // An output-only contract, deliberately outside `# CONTEXT`; the manifest still hashes the exact prompt sent. The companion

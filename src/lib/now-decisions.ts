@@ -207,7 +207,12 @@ export function readQuestionStore(root: string): { lines: QuestionStoreLine[]; m
   for (const raw of text.split("\n")) {
     if (raw.trim() === "") continue;
     try {
-      lines.push(JSON.parse(raw) as QuestionStoreLine);
+      const line: unknown = JSON.parse(raw);
+      if (line === null || typeof line !== "object" || Array.isArray(line)) {
+        skipped++;
+        continue;
+      }
+      lines.push(line);
     } catch {
       // deliberate: a torn or hand-edited line is skipped and counted, so the source says it is partial.
       skipped++;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { GH_BROKER_HEARTBEAT, ghBrokerDir, ghBrokerDirLive } from "#src/lib/gh-read-broker-client.js";
 import { readBrokerHeartbeat } from "#src/lib/gh-read-broker-watch.js";
@@ -9,6 +9,7 @@ import { GH_BROKER_HEARTBEAT_INTERVAL_S } from "#src/lib/gh-read-broker.js";
 import {
   agentProgram, brokerInstallWorld as world, brokerSource, executable, fileLines as lines, installBroker as install, lastServedFrom, launchctlCalls,
   MAC_BROKER_INSTALLER as INSTALLER, MAC_BROKER_LABEL as LABEL, nextBrokerVersion as nextVersion, snapshotTree as snapshot,
+  WORLD,
 } from "#test/helpers/mac-read-broker-install-world.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -23,6 +24,86 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const HOOK = join(REPO_ROOT, "hooks/deny-floor.sh");
 /** The interval the real broker declares in its heartbeat; a reader calls it stale at twice this. */
 const BEAT_S = GH_BROKER_HEARTBEAT_INTERVAL_S;
+
+// @source-text-subject: the final exec line of bin/rmd is the launcher contract this test compares.
+test("W1-T18854 criterion 1: the fixture launcher's last line matches the real launcher's last line", (t) => {
+  const source = brokerSource(t);
+  const lastLine = (root: string) => readFileSync(join(root, "bin/rmd"), "utf8").replace(/\n$/, "").split("\n").at(-1);
+  assert.equal(lastLine(source.dir), lastLine(REPO_ROOT));
+});
+
+test("W1-T18854 criterion 3: the shipped loader writes the fixture heartbeat on serve", (t) => {
+  const w = world(t);
+  const source = brokerSource(t);
+  const done = install(w, source);
+  assert.equal(done.status, 0, done.stderr);
+
+  const program = agentProgram(w);
+  const copy = dirname(dirname(program));
+  const loader = join(copy, "node_modules/fixture-broker.mjs");
+  const serve = () => spawnSync(program, ["gh-broker", "serve"], { encoding: "utf8", env: w.env });
+  rmSync(w.heartbeat);
+  writeFileSync(join(copy, "src/run-task.ts"), 'throw new Error("fixture entry evaluated");\n');
+
+  renameSync(loader, loader + ".aside");
+  const missing = serve();
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stderr, /ERR_MODULE_NOT_FOUND/);
+  assert.equal(existsSync(w.heartbeat), false);
+
+  renameSync(loader + ".aside", loader);
+  const restarted = serve();
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.equal(readFileSync(w.heartbeat, "utf8"), `${BEAT_S}\n`);
+  assert.equal(lastServedFrom(w), realpathSync(copy));
+});
+
+test("W1-T18854 criterion 4: the fixture broker answers status and stop from its state as before", (t) => {
+  const w = world(t);
+  const source = brokerSource(t);
+  assert.equal(existsSync(join(source.dir, "node_modules/.bin/tsx")), false, "the fixture answers without the tsx CLI");
+  const ask = (action: string) => spawnSync(join(source.dir, "bin/rmd"), ["gh-broker", action], { encoding: "utf8", env: w.env });
+
+  const down = ask("status");
+  assert.equal(down.status, 1, down.stderr);
+  assert.equal(down.stdout, "gh-broker: not running (no live heartbeat)\n");
+
+  const hand = join(w.state, WORLD.handBroker);
+  writeFileSync(hand, "");
+  mkdirSync(dirname(w.heartbeat), { recursive: true });
+  writeFileSync(w.heartbeat, `${BEAT_S}\n`);
+  const up = ask("status");
+  assert.equal(up.status, 0, up.stderr);
+  assert.equal(up.stdout, '{ "type": "status" }\n');
+
+  const stopped = ask("stop");
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(stopped.stdout, '{ "type": "stopped" }\n');
+  assert.deepEqual(lines(join(w.state, "stop-asked-from")), [realpathSync(source.dir)]);
+  assert.equal(existsSync(hand), false);
+  assert.equal(existsSync(w.heartbeat), false);
+  assert.equal(ask("status").status, 1);
+});
+
+test("W1-T18854 criterion 5: the fixture stand-in opens no unix socket", (t) => {
+  const w = world(t);
+  const source = brokerSource(t);
+  // Fail even if the stand-in tries to listen on a socket and remove it before exit.
+  writeFileSync(join(w.state, "refuse-listen.cjs"), `
+require("node:net").Server.prototype.listen = () => process.exit(70);
+if (process.argv[2] === "gh-broker" && process.argv[3] === "serve") {
+  require("node:fs").writeFileSync(process.env.STUB_STATE + "/listen-guard-ran", "");
+}
+`);
+  const served = spawnSync(join(source.dir, "bin/rmd"), ["gh-broker", "serve"], {
+    cwd: w.state,
+    encoding: "utf8",
+    env: { ...w.env, NODE_OPTIONS: "--require ./refuse-listen.cjs" },
+  });
+  assert.ok(existsSync(join(w.state, "listen-guard-ran")), "Node ran with the listen guard installed");
+  assert.equal(served.status, 0, served.stderr);
+  assert.deepEqual(readdirSync(dirname(w.heartbeat)), [GH_BROKER_HEARTBEAT]);
+});
 
 test("W1-T12938 criterion 1: the agent runs a private versioned copy under Application Support, and the copy outlives the checkout it came from", (t) => {
   const w = world(t);
