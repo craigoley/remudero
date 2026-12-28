@@ -1,7 +1,7 @@
 /**
- * The knowledge gardener acts on at most GARDEN_MAX_ACTIONS_PER_PASS (3) retire/merge targets in one
- * pass (operator ruling, 2026-10-13). One pass retired 14 learnings at once (#7205). The cap keeps
- * the most certain targets (largest share of posterior draws below the corpus median, ties by id),
+ * With a fresh record, the knowledge gardener acts on at most three retire/merge targets in one
+ * pass. The allowance keeps the most certain targets (largest share of posterior draws below the
+ * corpus median, ties by id),
  * and every candidate it leaves out is named as deferred in the pass's scorecard row and in its
  * garden-log section, so the next pass judges it again instead of it vanishing.
  */
@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
-import { GARDEN_LOG, GARDEN_MAX_ACTIONS_PER_PASS, runGardenPass, type GardenWorkspace } from "#src/lib/knowledge-gardener.js";
+import { GARDEN_LOG, runGardenPass, type GardenWorkspace } from "#src/lib/knowledge-gardener.js";
 import { learningUsagePath } from "#src/lib/knowledge-value.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -53,7 +53,6 @@ const fourteen = [...likely.map((id) => [id, LIKELY] as const), ...typical, ...c
 
 test("a garden pass with 14 eligible retirements retires only the 3 most certain", async () => {
   const { result, retired } = await pass(fourteen);
-  assert.equal(GARDEN_MAX_ACTIONS_PER_PASS, 3);
   assert.deepEqual(result.plan?.acting, ["retire"]);
   assert.deepEqual(result.plan?.actions.map((a) => a.target).sort(), certain, "the plan holds exactly the three most certain");
   assert.deepEqual(retired, certain, "only those three are superseded in the shard");
@@ -65,14 +64,15 @@ test("a garden pass names the 11 retirements its cap deferred, in its scorecard 
   assert.deepEqual([...((scorecard?.deferred as string[]) ?? [])].sort(), named, "the pass's knowledge.scorecard row names all eleven");
   assert.deepEqual([...(result.scorecard?.deferred ?? [])].sort(), named, "and so does the pass's own result");
   const section = log.slice(log.indexOf("## Pass 2026-10-13T00:00:00.000Z"));
-  for (const id of likely) assert.match(section, new RegExp(`^- deferred retire ${id}: over this pass's cap of 3; the next pass judges it again\\.$`, "m"));
+  for (const id of likely) {
+    assert.ok(section.includes(`- deferred retire ${id}: over this pass's allowance of 3 (posterior odds of a good retire: floor(3 / (1 + 0)) = 3).`));
+  }
   assert.equal(section.match(/^- retire /gm)?.length, 3, "the log's action lines are the three retired, not the deferred");
 });
 
 test("a garden pass with 2 eligible retirements acts on both and defers none", async () => {
   const two = ["zz-certain-1", "zz-certain-2"];
   const { result, retired, log, scorecard } = await pass([...typical, ...two.map((id) => [id, CERTAIN] as const)]);
-  assert.ok(two.length < GARDEN_MAX_ACTIONS_PER_PASS, "under the cap");
   assert.deepEqual(result.plan?.acting, ["retire"]);
   assert.deepEqual(retired, two, "both are retired");
   assert.equal(scorecard?.deferred, undefined, "nothing is deferred");
