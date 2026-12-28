@@ -57,9 +57,9 @@ test("an open PR's own-file refreshes survive the shed that brings an over-ceili
   const rows: Array<Record<string, unknown>> = [
     refresh(OPEN, "98677feb92", "2026-12-15T16:15:35.000Z"),
     refresh(OPEN, "18d1e41fbf", "2026-12-15T19:25:51.000Z"),
-    // Newer, larger rows the step's cap keeps: the carried core alone is over the ceiling, so the oldest rows are shed.
+    // Newer rows a rotation may drop by age: the carried core alone is over the ceiling, so the oldest of them are shed.
     ...Array.from({ length: 150 }, (_, i) =>
-      ({ ...refresh(url(30000 + i), `b${i}`, `2026-12-15T21:${String(i % 60).padStart(2, "0")}:00.000Z`, "baseline"), detail: "y".repeat(400) })),
+      ({ ts: `2026-12-15T21:${String(i % 60).padStart(2, "0")}:00.000Z`, run_id: `b${i}`, step: "inbox.draft_account", detail: "y".repeat(400) })),
   ];
   const kept = rotate(rows, 30_000);
   assert.ok(kept.some((r) => r.step === "ledger.rotation_shed"), "setup: the rotation shed rows to converge");
