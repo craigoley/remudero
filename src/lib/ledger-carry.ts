@@ -126,6 +126,27 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
 ]);
 
+/** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time
+ *  passes, or the step's newest-N cap drops the oldest. */
+export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
+
+/** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
+const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff"]);
+
+/**
+ * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
+ * carried step whose rows need the cap is named here: rows with no other end fill the file until something else must go.
+ */
+export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([]);
+
+/** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
+export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
+  if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
+  if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
+  if (endsByAge(step)) return "age";
+  return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
+}
+
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
   const matches = typeof row.step === "string" ? OPEN_PR_RECEIPT_STEPS.get(row.step) : undefined;
