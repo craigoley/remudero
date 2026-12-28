@@ -63,7 +63,7 @@ function cadence(dir: string, used: { claude: number; codex: number } = { claude
       task: { id: "W1-T1", title: "t", files: [] } }),
     attempt: async (trial, request, _prepared, judge) => {
       spawned.push(`${trial.taskId}:${request.arm}`);
-      await judge({ dir: "/sealed", sha: "a".repeat(40) }, {
+      await judge(async () => ({ dir: "/sealed", sha: "a".repeat(40) }), {
         provider: request.pin.provider, servedModel: request.pin.model, sessionId: "fresh", isError: false, apiError: false,
         continuation: request.arm === "B" ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" } : undefined,
         tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed", notionalCostUsd: 0.1,
@@ -161,7 +161,7 @@ test("W1-T19364 criterion 2: the replay stops at 120 full sets, and starts no ca
     f.ports.readRows = async steps => (await readRows(steps)).map(session);
     f.ports.attempt = async (trial, request, _prepared, judge) => {
       f.spawned.push(`${trial.taskId}:${request.arm}`);
-      await judge({ dir: "/sealed", sha: "a".repeat(40) }, {
+      await judge(async () => ({ dir: "/sealed", sha: "a".repeat(40) }), {
         provider: request.pin.provider, servedModel: request.pin.model, sessionId: "fresh", isError: false, apiError: false,
         continuation: request.arm === "B" ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" }
           : request.arm === "C" ? { mode: "resumed", reason: "same-provider", from: "claude", to: "claude" } : undefined,
@@ -322,6 +322,41 @@ test("W1-T19443: a lab with no headroom to name a model holds the case, and one 
     await none.fire();
     assert.equal(((await caseRows(dir))[0]?.skipped_arms as Row).D, "other-lab-fix-model-unavailable");
     assert.equal((await none.fire()).pendingCases, 0);
+  });
+});
+
+test("W1-T19493 criterion 2: a repair that can't be saved keeps its usage, and the run stops after that one worker and says why", async () => {
+  await withTempDir("t19493", async dir => {
+    seed(dir, [...failedCase("W1-T1", 10), ...failedCase("W1-T2", 20)]);
+    const f = cadence(dir);
+    const attempt = f.ports.attempt;
+    f.ports.attempt = (trial, request, prepared, judge) => attempt(trial, request, prepared, (_save, receipt) =>
+      judge(async () => { throw new Error("git add failed"); }, receipt));
+    const result = await f.fire();
+    assert.deepEqual(f.spawned, ["W1-T2:A"], "neither the case's next arm nor the next case is paid for");
+    const [row] = await read(dir, "fix.lineage_replay");
+    assert.deepEqual([row?.skipped_reason, row?.token_usage_state, row?.notional_cost_usd, (row?.tokens as Row).input],
+      ["fix-not-saved: git add failed", "observed", 0.1, 1]);
+    assert.deepEqual([result.status, result.refusedReason],
+      ["refused", "the replay stopped because a repair could not be saved: git add failed; a later run goes on"]);
+    f.ports.attempt = attempt;
+    await f.fire();
+    assert.equal(f.spawned[1], "W1-T1:A", "the finished case does not come first again");
+  });
+});
+
+test("W1-T19493 criterion 3: a run stops after a case whose repairs all ended without a verdict", async () => {
+  await withTempDir("t19493", async dir => {
+    seed(dir, [...failedCase("W1-T1", 10), ...failedCase("W1-T2", 20)]);
+    const f = cadence(dir);
+    const shadow = f.ports.shadow;
+    f.ports.shadow = async () => { throw new Error("no verdict"); };
+    assert.equal((await f.fire()).refusedReason, "the replay stopped because no repair of W1-T2 got a verdict; a later run goes on");
+    assert.deepEqual(f.spawned, ["W1-T2:A", "W1-T2:B", "W1-T2:D"], "every arm of the case is tried, the next case is not");
+    // One verdict in the case is enough to go on.
+    let graded = 0;
+    f.ports.shadow = async (...args) => { if (graded++ > 0) throw new Error("no verdict"); return shadow(...args); };
+    assert.equal((await f.fire()).status, "measured");
   });
 });
 

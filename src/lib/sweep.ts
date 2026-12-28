@@ -172,6 +172,7 @@ import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
 import { acquireInflightLock, InflightLockError, inflightLockPath, parseInflightLockInfo, readInflightLock, type InflightLockHandle, type InflightLockInfo } from "./inflight-lock.js";
 import { sameHost } from "./host-identity.js";
+import { fileDigestsOnThread } from "./file-digests.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
 import { appendLedger, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
@@ -520,6 +521,7 @@ import {
   readTaskShard,
   readTaskShardAtMain,
   supersededContract,
+  taskShardQuery,
   taskAwaitsAmendment,
   openerPagedNobody,
   unwrittenStaleProofEscalation,
@@ -1238,6 +1240,11 @@ function terminalUncreditableHeadKey(prNumber: number, headSha: string): string 
 
 const terminalUncreditableHistory = (): ReturnType<typeof createEscalationTriageHistoryReader> =>
   terminalUncreditableHistoryReader ??= createEscalationTriageHistoryReader({ slice: TERMINAL_UNCREDITABLE_HISTORY_SLICE });
+
+/** Checks the ledger archives' bytes on a thread, for a fix child, whose rechecks block its loop. The dispatch asks this same
+ *  history first, and a new process must hash every archive itself (W1-T14386). MEASURED 2026-12-28: about 25 s a child. */
+export const readyFixHistoryOnThread = (ledgerPath: string, signal: AbortSignal): Promise<void> =>
+  terminalUncreditableHistory().hashAhead(dirname(ledgerPath), signal);
 
 function readTerminalUncreditableHistory(ledgerPath: string): LedgerUnionRecordRead | undefined {
   const stateDir = dirname(ledgerPath);
@@ -7583,7 +7590,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         });
       let shardRelPath: string | undefined;
       let original = "";
-      if (resolved.target === publicTaskRepository) {
+      let repairBase = "origin/main";
+      const publicRepair = resolved.target === publicTaskRepository;
+      if (publicRepair) {
         try {
           shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
             .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
@@ -7599,20 +7608,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
       } else {
         try {
-          const shard = await readTaskShardAtMain(repairRepoDir, taskId, planRepairGitAsync(repairRepoDir));
+          const git = planRepairGitAsync(repairRepoDir);
+          const { sha, files } = await readOpsCheckoutAtMain(repairRepoDir, taskShardQuery(repairRepoDir, taskId), git);
+          repairBase = sha;
+          const [shard] = files;
           if (shard) {
-            shardRelPath = shard.relPath;
-            original = shard.text;
+            const [path, file] = shard;
+            shardRelPath = path;
+            original = file.text;
           } else {
-            const monolith = (await readOpsCheckoutAtMain(repairRepoDir, { paths: ["plan/tasks.yaml"] },
-              planRepairGitAsync(repairRepoDir))).files.get("plan/tasks.yaml");
-            if (monolith?.text.includes(`id: ${taskId}\n`)) {
-              shardRelPath = "plan/tasks.yaml";
-              original = monolith.text;
+            const monolith = "plan/tasks.yaml";
+            const listed = await git(["ls-tree", "--name-only", sha, "--", monolith]);
+            if (listed.trim() === monolith) {
+              original = await git(["show", `${sha}:${monolith}`]);
+              if (original.includes(`id: ${taskId}\n`)) shardRelPath = monolith;
             }
           }
         } catch (error) {
-          planRepairLog("lookup_unreadable", { code: "ops-unreadable", error: String((error as Error)?.message ?? error) });
+          planRepairLog("lookup_unreadable", { code: "ops-shard-unreadable", error: String((error as Error)?.message ?? error) });
           return true;
         }
       }
@@ -7621,17 +7634,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return true;
       }
       const branch = `plan-repair/${taskId}`;
-      try {
-        planRepairGit("git", ["-C", repairRepoDir, "fetch", "origin", "--quiet"]);
-      } catch {
-        /* best-effort — a stale local view still lets the probe below run */
+      if (publicRepair) {
+        try {
+          planRepairGit("git", ["-C", repairRepoDir, "fetch", "origin", "--quiet"]);
+        } catch {
+          /* best-effort — a stale local view still lets the probe below run */
+        }
       }
       const existing = probeExistingPlanPr(ghJsonForBuild, repairOwner, repairRepo, branch);
       if (existing) {
         planRepairLog("deduped", { plan_repair_pr: existing.prUrl });
         return true;
       }
-      if (resolved.target === publicTaskRepository) {
+      if (publicRepair) {
         original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
       }
       const marker =
@@ -7653,7 +7668,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         } catch {
           /* no stale local branch to clear — the common case */
         }
-        worktreeAddForBuild(repairRepoDir, worktreePath, branch, "origin/main", { log });
+        worktreeAddForBuild(repairRepoDir, worktreePath, branch, repairBase, { log });
         writeFileSync(join(worktreePath, shardRelPath), flagged);
         planRepairGit("git", ["-C", worktreePath, "add", shardRelPath]);
         const commitMessage = buildPlanPrCommitMessage({
@@ -25997,6 +26012,9 @@ export interface FixDispatchChildPorts {
   /** Reconstructs the sweep's live dependencies in this process. A reconstruction that cannot be read throws, and the child refuses. */
   dispatcher: () => Pick<SweepDeps, "dispatchFix"> & Partial<Pick<SweepDeps, "fixProgressJudge">>;
   log: (step: string, extra?: Record<string, unknown>) => void;
+  /** The end of the ledger-history check that the child started before its rechecks ({@link readyFixHistoryOnThread}). Awaited
+   *  before the dispatch, whose first act needs it. It never refuses: what it could not check, the dispatch checks itself. */
+  ledgerHistoryReady?: () => Promise<void>;
   /** The phase sink: the owned run's `status.json`, so a fix's admission, worker and CI wait stay visible to the adopting daemon. */
   onPhase?: (phase: string) => void;
   /** W1-T12545: merge facts with their response's head SHA. Absent, the child reads fresh REST facts. */
@@ -26238,6 +26256,8 @@ async function runRecheckedFixDispatchChild(decided: FixDispatchEnvelope, deps: 
       deps.log("sweep.fix.child_refused", { pr_number: envelope.pr.prNumber, head_sha: envelope.pr.headSha, reason });
       throw new Error(`fix dispatch refused: ${reason}`);
     }
+    const { ledgerHistoryReady } = deps;
+    if (ledgerHistoryReady) await timedFixStage(deps.log, deps.stageClock, envelope.pr, "child-ledger-history", ledgerHistoryReady);
     refuseOnHold("before the fix dispatch");
     // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
     // An adopted head's conflict paths were never read: the sweep's paths describe the head it decided on, so the round row
@@ -43693,8 +43713,9 @@ export function createEscalationTriageHistoryReader(
     rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> }>;
   /** For a slice with `verifyCurrentRotationContents`: before a `current`, reads and hashes off the loop each rotation no
    *  `current` has checked yet, and parses one the shared snapshot lacks, such as the archive an ordinary rotation just wrote.
-   *  `current` then reads only what this could not vouch for. Overlapping calls share one run. Never throws. */
-  hashAhead(stateDir: string): Promise<void>;
+   *  `current` then reads only what this could not vouch for. Overlapping calls share one run. Never throws.
+   *  With `thread`, the kept rotations are hashed on a thread of their own, for a caller about to block its loop; aborting it stops that. */
+  hashAhead(stateDir: string, thread?: AbortSignal): Promise<void>;
 } {
   const fsDeps = io.fs ?? realLedgerFs;
   const stat = fsDeps.statSync ?? realLedgerFs.statSync;
@@ -43908,7 +43929,7 @@ export function createEscalationTriageHistoryReader(
     for (const path of kept.keys()) if (!stats.has(path)) kept.delete(path);
     return { entries, stats, fresh: fresh.length };
   };
-  const hashUnchecked = async (stateDir: string): Promise<void> => {
+  const hashUnchecked = async (stateDir: string, thread?: AbortSignal): Promise<void> => {
     seedSnapshot(stateDir);
     let names: string[] = [];
     try {
@@ -43916,7 +43937,12 @@ export function createEscalationTriageHistoryReader(
     } catch {
       // deliberate: `current` lists the directory itself and answers for an unreadable one.
     }
-    for (const entry of ledgerRotationEntries(names, stateDir)) {
+    const entries = ledgerRotationEntries(names, stateDir);
+    // The rows a rotation was kept with, and the identity it had before its bytes are hashed on the thread.
+    const onThread = new Map(thread === undefined ? [] : [...kept].filter(([path, { key }]) => !union.vouchesFor(path, key)));
+    const hashing = fileDigestsOnThread([...onThread.keys()], thread);
+    for (const entry of entries) {
+      if (onThread.has(entry.path)) continue;
       try {
         const key = statKey(entry.path);
         if (union.vouchesFor(entry.path, key)) continue;
@@ -43937,6 +43963,11 @@ export function createEscalationTriageHistoryReader(
         // deliberate: `current` reads an unreadable rotation itself, and holds when it cannot.
       }
     }
+    for (const [path, digest] of await hashing) {
+      const { key, read } = onThread.get(path)!;
+      // `current` takes this only for a file that still has `key`, so a rotation that changed since is read again there.
+      if (digest === read.archiveFingerprint) union.hashed(path, key, digest);
+    }
   };
   return Object.assign(async (stateDir: string, onlyKeys?: ReadonlySet<string>): Promise<LedgerUnionRecordRead> => {
     const { stats } = await load(stateDir);
@@ -43944,8 +43975,8 @@ export function createEscalationTriageHistoryReader(
     if (read.ok) await writeSnapshot(stateDir, stats);
     return read;
   }, { current,
-    hashAhead: (stateDir: string): Promise<void> => {
-      const hashing = hashingAhead.get(stateDir) ?? hashUnchecked(stateDir).finally(() => void hashingAhead.delete(stateDir));
+    hashAhead: (stateDir: string, thread?: AbortSignal): Promise<void> => {
+      const hashing = hashingAhead.get(stateDir) ?? hashUnchecked(stateDir, thread).finally(() => void hashingAhead.delete(stateDir));
       hashingAhead.set(stateDir, hashing);
       return hashing;
     },

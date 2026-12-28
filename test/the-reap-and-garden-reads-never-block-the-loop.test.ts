@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import { runAutomaticBranchReapRung, reapBranchesCommand, reapBranchesCommandAsy
 import type { AutomaticBranchReapState } from "../src/lib/branch-reaper.js";
 import type { Config } from "../src/lib/config.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function slowChildren() {
   const githubRoutes: GhShimRoute[] = [
@@ -33,6 +34,8 @@ function slowChildren() {
   const git = ghShim(gitRoutes, { kind: "reap-garden-git", command: "git" });
   const root = github.dir;
   mkdirSync(join(root, "src"));
+  mkdirSync(join(root, "plan"));
+  copyFileSync(join(REPO_ROOT, "plan", "policy.yaml"), join(root, "plan", "policy.yaml"));
   const priorPath = process.env.PATH;
   process.env.PATH = `${git.dir}:${github.dir}:${priorPath}`;
   const rows = () => [

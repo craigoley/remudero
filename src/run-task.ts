@@ -1327,6 +1327,7 @@ import type { LedgerLine } from "./lib/ledger.js";
 import { clockFromDateFn, clockFromMillisFn, fixedClock, systemClock, type Clock } from "./lib/clock.js";
 import { createTaskFilingHistoryInvocation, resolveTaskFilingHistory,
   type FilingHistoryOptions, type TaskFilingHistoryInvocation } from "./lib/task-filing-history.js";
+import { recordWithheldReason } from "./lib/review-record.js";
 import { type ReviewReplayInput } from "./lib/review-outcome-class.js";
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
@@ -2010,8 +2011,13 @@ async function inspectFreshReviewerWorktree(
  * `linked-lockfile-mismatch` remains the helper's diagnostic-only observation: it says the tree
  * is runnable but may explain a later module resolution result. Missing source or a failed link
  * means `bin/rmd` cannot be proven runnable, so this path refuses before spawning it. */
-function prepareWorktreeToolchain(repoDir: string, worktreePath: string): boolean {
+function prepareWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  resolveSource: (target: string) => string | undefined = (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
+): boolean {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -2133,7 +2139,7 @@ class UnprovenFreshTreeError extends RmdError {
 }
 
 function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
-  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  if (!prepareWorktreeToolchain(repoDir, worktreePath, resolveNodeModulesSource)) return false;
   matchTreePackages(repoDir, worktreePath, () => {
     const config = loadConfig();
     return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
@@ -11141,8 +11147,9 @@ export async function materializePlanRoundWorktreeAsync(
   return { worktreePath: undefined, failure: { errorClass: "other", message: "plan round toolchain unavailable" } };
 }
 
-async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
+export async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource: (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -12884,7 +12891,7 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
   });
 }
 
-export function fixLineageProductionInput(): FixLineagePorts {
+export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorker): FixLineagePorts {
   let loaded: Config | undefined;
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));
@@ -12895,7 +12902,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
   // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
-  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
+  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawn);
   const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
     readRows: (steps, inputsSinceMs) => readFixLineageLedger(stateDir(), steps, inputsSinceMs),
@@ -12955,7 +12962,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
         }));
-        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : await commit(), result);
+        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
     shadow: async (trial, prepared, head, argv) => {
@@ -12994,10 +13001,12 @@ export function fixLineageProductionInput(): FixLineagePorts {
       }).finally(() => releaseReviewWorktree(head.dir));
       const actual = verdict?.evaluatorProvenance;
       const model = actual?.servedModel ?? actual?.routedModel;
-      if (code !== 0 || !verdict || verdict.headSha !== head.sha || verdict.verdictWithheld || verdict.reviewerOutcome !== "success" ||
+      // The exit code says nothing here: a shadow review publishes nothing, so it ends as withheld with every verdict.
+      const withheld = verdict && recordWithheldReason(verdict);
+      if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(verdict?.verdictWithheld ?? "pinned-shadow-verdict-unavailable");
+        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },
@@ -13749,9 +13758,9 @@ export type ReapBranchesOpts = {
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
-/** Read the archive lane's arm from the target checkout. An unreadable policy stays in shadow and reports why. */
+/** Read a branch-reap arm from the target checkout. An unreadable policy stays in shadow and reports why. */
 function readBranchReapArm(checkoutRoot: string,
-  field: "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
+  field: "armBranchPrune" | "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
   try {
     return loadPolicy(join(checkoutRoot, "plan", "policy.yaml")).values.sweep[field];
   } catch (err) {
@@ -22534,6 +22543,20 @@ function lanePackageName(dir: string): string | undefined {
   }
 }
 
+/** Read the package from the cut worktree. Only core can reuse the running installation. */
+function resolveLaneNodeModulesSource(repoDir: string, worktreePath: string): {
+  source: string | undefined;
+  targetHasNone: boolean;
+} {
+  const core = lanePackageName(PUBLIC_CHECKOUT);
+  if (core !== undefined && lanePackageName(worktreePath) === core) {
+    return { source: resolveNodeModulesSource(repoDir), targetHasNone: false };
+  }
+  const own = join(repoDir, "node_modules");
+  const targetHasNone = !existsSync(own);
+  return { source: targetHasNone ? undefined : own, targetHasNone };
+}
+
 // Cuts a lane's `run-<runId>` worktree branch, ledgering a failed add before rethrowing
 // (W1-T2528) — shared by retro/triage/plan. Defined AFTER runTask (not beside `nextLaneEpochMs`):
 // tests static-scan for the FIRST `worktreeAdd(...` match to prove runTask's own guards precede it.
@@ -22544,13 +22567,10 @@ export async function addLaneWorktree(
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesRoot, branch);
   let targetHasNone = false;
-  // Read after the add, when the worktree's own package.json says which repository this lane is in.
   const resolveSource = (target: string): string | undefined => {
-    const core = lanePackageName(PUBLIC_CHECKOUT);
-    if (core !== undefined && lanePackageName(worktreePath) === core) return resolveNodeModulesSource(target);
-    const own = join(target, "node_modules");
-    targetHasNone = !existsSync(own);
-    return targetHasNone ? undefined : own;
+    const selection = resolveLaneNodeModulesSource(target, worktreePath);
+    targetHasNone = selection.targetHasNone;
+    return selection.source;
   };
   try {
     // W1-T2621: thread the caller's own ledger through — `worktreeAdd` now emits the
@@ -31673,7 +31693,8 @@ export async function createFixRungWorktreeWithToolchain(
   repoDir: string,
   worktreePath: string,
   branch: string,
-  prepare: (repoDir: string, worktreePath: string) => boolean = prepareWorktreeToolchain,
+  prepare: (repoDir: string, worktreePath: string) => boolean =
+    (dir, path) => prepareWorktreeToolchain(dir, path, resolveNodeModulesSource),
 ): Promise<FixHeadRecovery | undefined> {
   const recovery = await createFixRungWorktree(repoDir, worktreePath, branch);
   if (!prepare(repoDir, worktreePath)) {
@@ -32589,8 +32610,11 @@ function* automaticBranchReapSteps(
   if (!decision.fire) return;
   state.lastRunAtMs = nowMs;
 
+  const armed = readBranchReapArm(checkoutRoot, "armBranchPrune");
+  const prune = opts.prune !== false && armed === true;
   log("branch_reap.sweep.started", {
-    mode: opts.prune === false ? "dry-run" : "prune",
+    mode: prune ? "prune" : "dry-run",
+    ...(typeof armed === "object" ? { policy_error: armed.unreadable } : {}),
     reason: decision.reason,
     branch_count: names.length,
     repository: `${owner}/${repo}`,
@@ -32598,8 +32622,8 @@ function* automaticBranchReapSteps(
   let code = 1;
   let exitReason = "unnamed non-zero exit";
   try {
-    // The prune pass also asks for the repo-hygiene act mode; it acts only when sweep.armStaleBranchArchive is on.
-    code = yield* reapBranchesSteps(opts.prune === false ? [] : ["--prune", "--archive-stale"], {
+    // The automatic write needs sweep.armBranchPrune; stale archival also needs its own arm.
+    code = yield* reapBranchesSteps(prune ? ["--prune", "--archive-stale"] : [], {
       onExitReason: (why) => {
         exitReason = why;
       },
@@ -42923,7 +42947,7 @@ export { buildEngineAfterStore };
 import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, reviewerCodeStartGate, runChildModeIsOn, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec,
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
-import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
+import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, readyFixHistoryOnThread, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
 import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
@@ -44064,6 +44088,9 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
     return planMemo = synced.plan;
   };
   const projections = new Map<string, Map<string, StatusProjection>>();
+  // Only the production dispatcher asks the ledger history. Its check runs beside the rechecks, and ends with the child.
+  const historyCheck = new AbortController();
+  const historyReady = envelope === undefined || ports.dispatcher ? undefined : readyFixHistoryOnThread(ledgerPath(), historyCheck.signal);
   let childPauseGit: SharedPauseGitDeps | undefined;
   if (envelope !== undefined && !ports.hold && stopDetail(cfg().root) === undefined) {
     childPauseGit = ports.sharedPauseGit ?? realDeps().sharedPauseGit;
@@ -44073,6 +44100,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
   await runFixDispatchChild(inputs, {
     log: ports.log ?? log,
     stageClock,
+    ...(historyReady === undefined ? {} : { ledgerHistoryReady: () => historyReady }),
     reviewInFlight: (pr) => liveReviewOfHead(pr, ledgerPath()),
     claimFixAdmission: ports.claimFixAdmission ?? ((pr) => createSweepFixAdmissionController({
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
@@ -44142,6 +44170,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
         plan: planNow(), log, policy: DEFAULT_SWEEP_POLICY }),
   }).finally(() => {
+    historyCheck.abort();
     if (childPauseGit) disposeSharedPauseRefresh(childPauseGit);
   });
   return { taskId: ctx.taskId, runId: ctx.runId, merged: false, verdict: "no_pr", costUsd: 0 };

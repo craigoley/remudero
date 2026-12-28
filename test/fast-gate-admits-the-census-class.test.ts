@@ -71,11 +71,11 @@ test("FAST_GATE_STEPS: exactly eight census entries, each bound at the shared FA
   }
   assert.equal(
     NON_CENSUS_STEPS.length,
-    14,
+    15,
     "the seven pre-existing npm-script gates plus W1-T2491's branch-shape gate, W1-T2488's source-size-ratchet, the " +
       "comment-load ratchet, W1-T3702's lint-plan gate and the plan-shaped self-path-proof ratchet (a dir-walk suite, " +
       "so a plain step rather than a census member), plus W1-T4433's tree-derived rule-check runner, plus " +
-      "W1-T6435's census-precheck (the pre-push hook's own command)",
+      "W1-T6435's census-precheck (the pre-push hook's own command) and the prompt evidence gate",
   );
 });
 
@@ -243,7 +243,7 @@ function withoutAuthorCensusAnswer<T>(operation: () => T): T {
   }
 }
 
-test("runPreflightFast: mocked end-to-end over all fourteen FAST_GATE_STEPS, no spawn call ever names test:ci, a bare npm test, or the test/**/*.test.ts glob", (t) => {
+test("runPreflightFast: mocked end-to-end over all FAST_GATE_STEPS, no spawn call ever names test:ci, a bare npm test, or the test/**/*.test.ts glob", (t) => {
   const root = mkdtempSync(join(tmpdir(), "rmd-fast-gate-steps-"));
   mkdirSync(join(root, "plan/tasks.d"), { recursive: true });
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -418,7 +418,6 @@ test("runPreflightFast: with the census entries removed from `steps`, a spawn th
     const call = calls.find((c) => c.args.includes(step.script));
     assert.equal(call, undefined, `${step.script} must never be spawned once the census steps are removed from the list`);
   }
-  // 14: the 12 existing non-census gates plus the tree-derived rule-check runner and W1-T6435's census-precheck.
-  assert.equal(result.steps.length, 14);
+  assert.equal(result.steps.length, 15);
   assert.equal(result.ok, true, "with every pre-existing step at its default clean PASS and no census step present, the run reads green — the exact blind spot #3304 fell through");
 });

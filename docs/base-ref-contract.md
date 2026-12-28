@@ -117,3 +117,16 @@ It would be named here and filed as a separate corrective task, never fixed insi
 behavior change smuggled into an evidence task is a second concern, and picking its correct base is
 a judgement that has to be made after the finding is read, not before. That branch was not taken:
 the table above is exhaustive over the stated scope and contains zero LOCAL-REF rows.
+
+## LOCAL-MAIN-LAG-AT-HEAD
+
+The primary checkout's reflogs record these ref values at 2026-12-19 11:32:10 UTC,
+when `origin/main` reached the proposal head.
+
+- Local `main` was `c7c1a75278787792cce6eedc233fe1f5fdb8b097`.
+- `origin/main` was `cc6379963361215ed31a6eecc8b5965b3ef3cef0`.
+- `git rev-list --count` over the recorded `main..origin/main` range returned **51**.
+
+The 51-commit lag is smaller than the 1,898-commit steady-state figure above. The local
+`main` reflog records a fast-forward on December 18, 2026. The guard at the proposal
+head found zero LOCAL-REF consumers. The **LEAVE IT** ruling applies to this confirmation.

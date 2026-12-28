@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runTask, taskRecordContextLine, workerVisibleRecordPath } from "#src/run-task.js";
-import { unresolvedTaskRecord } from "#src/cli/commands/run-task-verb.js";
+import { dispatchTaskRecord, unresolvedTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import type { Config } from "#src/lib/config.js";
 import type { GitHub } from "#src/lib/status.js";
 import { cashDivertToolsForLane } from "#src/lib/worker.js";
@@ -16,6 +16,8 @@ import type { ProbeExecResult } from "#src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery } from "#src/lib/task-record-context.js";
+import * as taskRecordContext from "#src/lib/task-record-context.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // ── W1-T299: a recon worker that runs out of turns must not kill the whole dispatch — a
 // read-only preamble failing must never cost the task its ability to ever run again. These
@@ -676,17 +678,54 @@ test("an absent public record is delivered inline from the in-memory task contra
   }
 });
 
-test("an unresolvable task record is ledgered once as task_record.absent", async (t) => {
+test("W1-T17447 criterion 1: an unlocatable record yields one absence row naming the task id", async (t) => {
   const { ledger } = await dispatchWithoutRecord(t, false);
   const rows = ledger.filter((row) => row.step === "task_record.absent");
   assert.equal(rows.length, 1, "exactly one task_record.absent row per dispatch");
   assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE", "the row names the task");
-  assert.equal(rows[0]!.resolver, "taskRecordPath", "and the resolver that came back empty");
+  assert.equal(rows[0]!.resolver, "worker-plan-lookup", "and the resolver that came back empty");
 });
 
-test("a resolvable task record writes no task_record.absent row", async (t) => {
+test("W1-T17447 criterion 2: the two absence causes map to two distinct resolver values", (t) => {
+  const { dir } = ownedFixtureDir(t, "task-record-resolvers");
+  const planPath = join(dir, "plan", "tasks.yaml");
+  mkdirSync(dirname(planPath));
+  writeFileSync(planPath, "[]\n");
+  const task = parseTasksFromYaml(ABSENT_PUBLIC_PLAN, planPath)[0]!;
+  const missing = dispatchTaskRecord(task, planPath, dir);
+  assert.equal(missing.workerRecordPath, undefined);
+  assert.deepEqual(taskRecordContext.taskRecordAbsentFields(task.id, missing.workerContract, missing.workerRecordPath),
+    { task_id: task.id, resolver: "worker-plan-lookup" });
+
+  writeFileSync(planPath, ABSENT_PUBLIC_PLAN);
+  // A checkout can remove the file between lookup and the worker presence check.
+  const vanished = dispatchTaskRecord(task, planPath, dir, undefined, (path) => {
+    rmSync(path);
+    return existsSync(path);
+  });
+  assert.equal(vanished.workerRecordPath, planPath);
+  assert.equal(vanished.recordPath, undefined);
+  assert.deepEqual(taskRecordContext.taskRecordAbsentFields(task.id, vanished.workerContract, vanished.workerRecordPath),
+    { task_id: task.id, resolver: "worker-anchor" });
+});
+
+test("W1-T17447 criterion 5: building the absence row never throws for an unlocatable record", () => {
+  const task = parseTasksFromYaml(ABSENT_PUBLIC_PLAN, "plan/tasks.yaml")[0]!;
+  const contract = Object.freeze(taskRecordContext.taskRecordContractForWorker(task, undefined, undefined));
+  for (const path of [undefined, "/unavailable/plan/tasks.yaml"]) {
+    let fields;
+    assert.doesNotThrow(() => { fields = taskRecordContext.taskRecordAbsentFields(task.id, contract, path); });
+    assert.deepEqual(fields, { task_id: task.id, resolver: path === undefined ? "worker-plan-lookup" : "worker-anchor" });
+  }
+  assert.equal(contract?.absentInWorktree, true);
+  assert.equal(taskRecordContext.TASK_RECORD_ABSENT_STEP, "task_record.absent");
+});
+
+test("W1-T17447 criterion 3: a resolvable record yields no absence row and keeps its pointer", async (t) => {
   let calls = 0;
-  const spawn: typeof spawnWorker = async () => {
+  const prompts: string[] = [];
+  const spawn: typeof spawnWorker = async ({ prompt }) => {
+    prompts.push(String(prompt));
     calls += 1;
     if (calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
     return result({ subtype: "error_max_budget_usd", isError: true });
@@ -694,6 +733,8 @@ test("a resolvable task record writes no task_record.absent row", async (t) => {
   const { ledger } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
   assert.equal(ledger.some((row) => row.step === "prompt.linted" && row.record_delivery === "pointer"), true, "CONTROL: the record resolved as a pointer");
   assert.equal(ledger.filter((row) => row.step === "task_record.absent").length, 0);
+  assert.equal(prompts.at(-1)!.split("\n").find((line) => line.startsWith("- YOUR TASK'S OWN RECORD IS AT")), FIXTURE_POINTER);
+  assert.equal(taskRecordContext.taskRecordAbsentFields("T-RECON-DEGRADE", undefined, "plan/tasks.yaml"), undefined);
 });
 
 test("every implement dispatch appends one dispatch.task_record row naming its record state", async (t) => {
@@ -738,11 +779,11 @@ test("the existing dispatch ledger rows keep their step names and fields", async
   const steps = ["task_record.absent", "prompt.linted", "dispatch.task_record"];
   const rows = ledger.filter((row) => steps.includes(String(row.step)));
   assert.deepEqual(rows.map(({ ts, host, actor_pid, actor, gardener_origin, run_id, lane, ...fields }) => fields), [
-    { step: "task_record.absent", task_id: "T-RECON-DEGRADE", resolver: "taskRecordPath" },
+    { step: "task_record.absent", task_id: "T-RECON-DEGRADE", resolver: "worker-plan-lookup" },
     {
       step: "prompt.linted", task_id: "T-RECON-DEGRADE", provenance: "clean", record_delivery: "inline",
       prompt_template_hash: createHash("sha256").update(prompts[1]!).digest("hex"),
-      task_record: "present",
+      record_label: "path", task_record: "present",
     },
     { step: "dispatch.task_record", task_id: "T-RECON-DEGRADE", state: "absent", delivery: "inline" },
   ]);
@@ -769,7 +810,7 @@ test("the task_record.absent row names no absolute path or guessed filename", as
   const text = JSON.stringify(rows[0]);
   assert.doesNotMatch(text, /"\/|\s\/[\w.-]+\//, "no absolute path");
   assert.doesNotMatch(text, /\.ya?ml|tasks\.d|plan\/tasks/, "no guessed filename");
-  assert.deepEqual(rows[0]!.resolver, "taskRecordPath", "the resolver is named by its function, never a location");
+  assert.deepEqual(rows[0]!.resolver, "worker-plan-lookup", "the resolver names the failed lookup, never a location");
 });
 
 test("a holdout criterion never renders on the absent-record path", async (t) => {
@@ -782,10 +823,11 @@ test("a holdout criterion never renders on the absent-record path", async (t) =>
   assert.match(prompts.at(-1)!, /^- the widget bears load \[src: plan#T-RECON-DEGRADE\]$/m);
 });
 
-test("the ops-catalog inline contract renders byte-identically", () => {
+test("W1-T17447 criterion 4: an ops-catalog contract yields no absence row and still reports inline", () => {
   const task = parseTasksFromYaml(ABSENT_PUBLIC_PLAN, "tasks.d/fixture.yaml")[0]!;
   const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task });
   assert.equal(taskRecordDelivery(contract), "inline");
+  assert.equal(taskRecordContext.taskRecordAbsentFields(task.id, contract, undefined), undefined);
   assert.equal(renderTaskRecordContext({ taskId: task.id, recordPath: undefined, contract }), [
     "- YOUR TASK'S OWN CONTRACT, verbatim from its ops-catalog record (that record is not in your worktree; nothing else in this prompt contains it). [src: plan#T-RECON-DEGRADE]",
     "    Title:",
