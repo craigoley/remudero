@@ -34,6 +34,10 @@
 # 13 ships on pre-marker runs are absent from it, so it cannot say whether W1-T16320's failed run (#24591 merged) is an unmapped one.
 # R150: the join excludes 21 merged runs (all handed_off) and leaves failed x3, handed_off x6 and incomplete x5 unnamed; 12 ships are
 # absent from it, among them W1-T17172's and W1-T19231's failed runs (#24590, #24588 merged), so it cannot say whether they are unmapped ones.
+# R156: the merge-state join excludes 14 handed_off runs, every one started after the marker (run ids >= 1798418179631; marker
+# 1798417174905). The ten gate-side ships on runs started before it (W1-T16718, W1-T19479, W1-T16410, W1-T16630, W1-T17447,
+# W1-T18611, W1-T18134, W1-T18138, W1-T18633, W1-T18647) are not excluded, and unmapped handed_off reads exactly 10. R155 read
+# 24 ships against 18 excluded and handed_off x6. The join still reads run start, not verdict time (DR-5). The falsifier does not match.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

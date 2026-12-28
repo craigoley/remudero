@@ -55,6 +55,9 @@
 # R155: recon-without-spec reads 16 runs over 16 tasks (R154: 19), every run started 22:23Z-00:18Z, after #24849
 # (W1-T16262, task_record stamp) merged at 21:52Z. Six of those tasks shipped (W1-T16204, W1-T16734, W1-T18451, W1-T18610,
 # W1-T19458, W1-T19488). No discharge is claimed (DR-18(i)): the daemon's deployed base is unread and the falsifier does not match.
+# R156: recon-without-spec reads 27 runs over 26 tasks (R155: 16; W1-T18649 twice), and ten of those tasks shipped.
+# #24923 (W1-T17447, 00:59Z) ledgers an unlocatable record as task_record.absent, which names the absence but delivers no record.
+# W1-T18650, W1-T18877, W1-T18511 and W1-T19512 each ask a later rung to retrieve the private record. No discharge (DR-18(i)).
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
