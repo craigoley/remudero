@@ -96,6 +96,7 @@ import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
+import { extractRefusal, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
@@ -7760,7 +7761,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
-        log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
+        // A worker that committed what it could and refused a criterion said why. Without its words the task is rebuilt
+        // unchanged and refused again. The other refusal classes have their own amendment or hold.
+        const refusalExcerpt = err.refusalClass === "branch-gap" && !err.inconclusiveProof ? refusalExcerptFromFixReport(fullText(impl)) : undefined;
+        // A build that refused a criterion for anything but its proof is not finished, so a corrected proof must not reopen it.
+        if (extractRefusal(refusalExcerpt).every(({ refusalClass }) => refusalClass === "proof-unexecutable-at-head")) {
+          log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
+        }
         reclaimRunWorktree(repoDir, worktreePath, "pr_open.refused", log, retireQualifiedWorktree);
         log("verdict", {
           verdict: "failed",
@@ -7771,6 +7778,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           head_sha: headSha,
           refusal_class: err.refusalClass,
           pre_dispatch_contract_revision: contractRevision,
+          ...(refusalExcerpt === undefined ? {} : { report_excerpt: refusalExcerpt }),
           // W1-T10742: the strike classifiers read this as the harness's outcome, never the worker's miss.
           ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
           ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
