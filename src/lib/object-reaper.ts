@@ -1076,8 +1076,10 @@ export function maintenanceRetryDueAt(root: string, policy: Pick<MaintenancePoli
   let due: number | undefined;
   for (const { statePath } of maintenanceStores(root)) {
     let state: MaintenanceState;
-    // The rung reads the same file on every tick and reports one it cannot read; that is no reason to stay up.
-    try { state = readMaintenanceState(statePath); } catch { continue; }
+    try { state = readMaintenanceState(statePath); } catch {
+      // The rung reads the same file on every tick and reports one it cannot read; that is no reason to stay up.
+      continue;
+    }
     const awaited = state.lastOutcome === "fail" || (state.lastOutcome === "defer" && LOAD_DEFERRALS.includes(state.lastReason ?? ""));
     if (state.failures === 0 || state.lastFailure === undefined || !awaited) continue;
     const at = Math.max(state.nextEligibleAt, state.nextSurveyAt, state.lastFailure + policy.backoffMs * 2 ** (state.failures - 1));
