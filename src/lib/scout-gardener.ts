@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join, relative } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 
+import { measuredRemedies, type MeasuredRemedy } from "./after-check.js";
 import { backlogCitedSteps } from "./backlog-gardener.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CI_FRICTION_LEDGER_STEPS } from "./ci-friction-gardener.js";
@@ -124,6 +125,17 @@ export interface ScoutSymptom {
   nameTaken?: boolean;
   /** The scout's own earlier fixes of this step that merged, newest first. The step is back, so none of them ended it. */
   earlier?: ScoutEarlierFix[];
+  /** W1-T19760: a merged scout fix of a like failure whose step fell further than most steps nobody fixed. */
+  held?: ScoutHeldFix;
+}
+
+/** One merged fix that was measured and held, for the builder of a like failure. */
+export interface ScoutHeldFix extends Pick<MeasuredRemedy, "before" | "after" | "compared" | "fellAsFar"> {
+  task: string;
+  commit: string;
+  merged: string;
+  /** What makes it alike: both records name this file, or both steps end in this word. */
+  alike: { file: string } | { word: string };
 }
 
 /** One merged fix of a step that came back. */
@@ -180,6 +192,8 @@ export interface ScoutSources {
   mergedLastDay: () => number;
   /** Of these tasks, those whose build is on main, with the commit and the UTC day it merged, however long ago. Awaited: it reads all of main's history. */
   mergedCommits: (ids: readonly string[]) => Promise<ReadonlyMap<string, { commit: string; merged: string }>>;
+  /** W1-T19760: the scout's merged fixes that the after-check measured. */
+  measuredFixes: () => readonly MeasuredRemedy[];
   /** Steps a gardener's own scorecard already prices: covered by definition. */
   pricedSteps: () => ReadonlySet<string>;
   fileExists: (path: string) => boolean;
@@ -688,6 +702,50 @@ async function withEarlierFixes(sources: ScoutSources, plan: PlanInventory, symp
   });
 }
 
+const lastWord = (step: string): string => /[a-z]+$/.exec(step)?.[0] ?? step;
+
+/** The fix that held and is most like this symptom: one that names a file of it first, then one whose step ends in the same word. */
+function heldFixFor(symptom: ScoutSymptom, fixes: readonly { task: Task; remedy: MeasuredRemedy }[]): { remedy: MeasuredRemedy; alike: ScoutHeldFix["alike"] } | undefined {
+  const ranked = fixes.flatMap(({ task, remedy }): Array<{ remedy: MeasuredRemedy; alike: ScoutHeldFix["alike"]; order: number }> => {
+    const step = remedy.origin.slice("scout:".length);
+    if (step === symptom.step) return [];
+    const file = symptom.files.find((path) => task.files?.includes(path) === true);
+    if (file !== undefined) return [{ remedy, alike: { file }, order: 0 }];
+    return lastWord(step) === lastWord(symptom.step) ? [{ remedy, alike: { word: lastWord(step) }, order: 1 }] : [];
+  });
+  const share = ({ remedy }: { remedy: MeasuredRemedy }): number => remedy.fellAsFar / remedy.compared;
+  return ranked.sort((a, b) => a.order - b.order || share(a) - share(b) || b.remedy.before - a.remedy.before || a.remedy.taskId.localeCompare(b.remedy.taskId))[0];
+}
+
+/**
+ * Each symptom with one fix of a like failure that held. A record named only fixes that failed (see {@link withEarlierFixes}), and
+ * published trials of agents that learn from their own runs gained most from examples that worked (arXiv 2610.22984).
+ */
+async function withHeldFix(sources: ScoutSources, plan: PlanInventory, symptoms: ScoutSymptom[]): Promise<ScoutSymptom[]> {
+  const byId = new Map(plan.all.map((task) => [task.id, task]));
+  const fixes = sources.measuredFixes().flatMap((remedy) => {
+    const task = byId.get(remedy.taskId);
+    return remedy.verdict === "credit" && task !== undefined ? [{ task, remedy }] : [];
+  });
+  const found = symptoms.map((symptom) => heldFixFor(symptom, fixes));
+  const ids = [...new Set(found.flatMap((held) => (held === undefined ? [] : [held.remedy.taskId])))];
+  if (ids.length === 0) return symptoms;
+  const commits = await sources.mergedCommits(ids);
+  return symptoms.map((symptom, i) => {
+    const held = found[i];
+    const build = held === undefined ? undefined : commits.get(held.remedy.taskId);
+    if (held === undefined || build === undefined) return symptom;
+    const { taskId: task, before, after, compared, fellAsFar } = held.remedy;
+    return { ...symptom, held: { task, ...build, before, after, compared, fellAsFar, alike: held.alike } };
+  });
+}
+
+/** Names no step of the other fix: a step in a record's text counts as covered by it, and would then never be filed itself. */
+const heldLine = ({ task, commit, merged, before, after, compared, fellAsFar, alike }: ScoutHeldFix): string =>
+  `A fix of a like failure held (${"file" in alike ? `it also changed ${alike.file}` : `that step ends in "${alike.word}" too`}): ${task} merged on ${merged} as ${commit}, ` +
+  `and its rows went from ${before} to ${after} in a week, a fall that ${fellAsFar} of ${compared} steps nobody fixed matched. ` +
+  `Read how it found the cause (\`git show ${commit}\`) before you start; the cause here may be another one.`;
+
 /** A reason without its numbers and commit ids: the same failure on another pull request is not a new reason. */
 const withoutIds = (reason: string): string => reason.replace(/\b[0-9a-f]{7,40}\b|\d+/g, "#");
 
@@ -829,6 +887,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
         : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`]),
       ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured: " : REASONS_LEAD}${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
       ...(symptom.earlier ? earlierLines(symptom.earlier, symptom.total, investigation) : []),
+      ...(symptom.held && !investigation ? [heldLine(symptom.held)] : []),
       ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
@@ -970,6 +1029,7 @@ export function scoutGardenSpec(
     mergedTasks: (since, credited) => readMergedTasks(deps.repoRoot, since, credited),
     mergedLastDay: () => readMainHistory(deps.repoRoot, iso(clock.now() - 24 * 3_600_000)).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
     mergedCommits: (ids) => readMergedCommits(deps.repoRoot, ids),
+    measuredFixes: () => measuredRemedies(deps.stateDir, ""),
     pricedSteps: () => new Set(CI_FRICTION_LEDGER_STEPS),
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     ...sources,
@@ -1045,7 +1105,7 @@ export function scoutGardenSpec(
         : await readSettledRecords(full.repoRoot, records, iso(clock.now() - SCOUT_WINDOW_MS));
       const inventory = scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active,
         ...(settled ? { settledRecords: () => settled } : {}) });
-      return { ...inventory, selected: await withEarlierFixes(full, plan, inventory.selected) };
+      return { ...inventory, selected: await withHeldFix(full, plan, await withEarlierFixes(full, plan, inventory.selected)) };
     },
     fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,
@@ -1060,6 +1120,7 @@ export function scoutGardenSpec(
       survival: i.tracked,
       ...(i.repeats.length > 0 ? { repeats: i.repeats } : {}),
       ...(i.selected.some((s) => s.earlier) ? { returned: i.selected.flatMap((s) => (s.earlier ? [{ step: s.step, earlier: s.earlier.map((fix) => fix.task) }] : [])) } : {}),
+      ...(i.selected.some((s) => s.held) ? { shown_held: i.selected.flatMap((s) => (s.held ? [{ step: s.step, held: s.held.task }] : [])) } : {}),
       // Absent while the plan holds no such draft, so a scorecard with none is the one it always was.
       ...(i.testOnlyDrafts.total > 0 ? { test_only_fix_drafts: i.testOnlyDrafts } : {}),
     }),
