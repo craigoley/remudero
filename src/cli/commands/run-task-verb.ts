@@ -7810,10 +7810,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log,
       },
     );
-    // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
-    log("pr.opened", { pr_url: prUrl, ...headProvenanceFields(worktreePath) });
     // The pull request holds the saved work now, so a later build starts from main.
-    await rmAsync(scopePointer, { force: true }).catch((error: unknown) => say(`saved build not retired: ${String(error)}`));
+    const saveKept = await rmAsync(scopePointer, { force: true }).catch((error: unknown) => ({ reason: String(error) }));
+    // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
+    log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...headProvenanceFields(worktreePath) });
     say(`PR: ${prUrl}`);
 
     // ── IRREVERSIBILITY SIGNAL (W1-T947, W1-T919 ruling): computed ONCE after the PR exists and reused at both arm-time gates,

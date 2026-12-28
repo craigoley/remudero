@@ -359,17 +359,17 @@ test("a build that was refused the file it asked for goes on with its saved work
   } finally { f.cleanup(); }
 });
 
-test("a saved build is not used again once its pull request is open", async () => {
+/** Opens a pull request for a build that has a save; `atOpen` runs while GitHub creates it. Returns the save's pointer and the rows. */
+async function openWithSave(atOpen: (pointer: string) => void, check: (pointer: string, opened: Record<string, unknown>) => void) {
   const f = fixture();
   const pull = join(f.root, "pull.json");
   try {
     await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, REFUSED);
     const pointer = join(dirname(saved(f).path), "latest.json");
     assert.ok(existsSync(pointer), "control: the build saved its work");
-    let atOpen: boolean | undefined;
     const sha = "c".repeat(40);
     const open = () => dispatch(f, writingSpawn(DECLARED_ONLY) as typeof spawnWorker, { ...REFUSED, handOffAtPrOpen: true, readHeadShaForProvenance: () => sha, prCreateExec: (_command, args) => {
-      atOpen = existsSync(pointer);
+      atOpen(pointer);
       const branch = args.map((arg) => /run-W1-T\d+-\d+/.exec(arg)?.[0]).find(Boolean);
       writeFileSync(pull, JSON.stringify({ headRefName: branch, body: `Remudero-Task: ${TASK_ID}` }));
       return JSON.stringify({ html_url: "https://github.com/acme/remudero/pull/8", number: 8 });
@@ -378,10 +378,25 @@ test("a saved build is not used again once its pull request is open", async () =
       { when: "/pulls/8", stdout: JSON.stringify({ number: 8, state: "open", merged: false, head: { sha } }) },
       { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "queued" }] }) },
       { when: "/status", stdout: JSON.stringify({ statuses: [] }) }], open, { kind: "scope-pr" });
-    assert.ok(f.rows().some((r) => r.step === "pr.opened"), "control: the pull request opened");
-    assert.equal(atOpen, true, "the save is kept until then");
-    assert.equal(existsSync(pointer), false);
+    const opened = f.rows().find((r) => r.step === "pr.opened");
+    assert.ok(opened, "control: the pull request opened");
+    check(pointer, opened);
   } finally { f.cleanup(); }
+}
+
+test("a saved build is not used again once its pull request is open", async () => {
+  let keptUntilOpen: boolean | undefined;
+  await openWithSave((pointer) => { keptUntilOpen = existsSync(pointer); }, (pointer, opened) => {
+    assert.equal(keptUntilOpen, true, "the save is kept until then");
+    assert.equal(existsSync(pointer), false);
+    assert.equal(opened.scope_save_kept, undefined);
+  });
+});
+
+test("a save that cannot be removed is named on the row of the opened pull request", async () => {
+  await openWithSave((pointer) => { rmSync(pointer); mkdirSync(pointer); }, (_pointer, opened) => {
+    assert.match(String(opened.scope_save_kept), /EISDIR|is a directory/i);
+  });
 });
 
 test("a request closed without being granted keeps the saved work, and an open one still waits", async () => {
