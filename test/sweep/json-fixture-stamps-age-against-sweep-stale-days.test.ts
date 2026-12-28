@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -144,17 +144,20 @@ test("W1-T19078 criterion 4: a TypeScript fixture stamp is measured exactly as b
 });
 
 test("the CLI discovers a JSON fixture's helper through the default source-file walk", async () => {
-  const dir = mkdtempSync(join(REPO_ROOT, "test/fixtures/zzz-w1-t19078-probe-"));
+  const dir = mkdtempSync(join(REPO_ROOT, "test/.tmp-w1-t19078-probe-"));
   try {
     mkdirSync(join(dir, "nested"));
     const fixtureName = `${basename(dir)}.json`;
-    const fixture = relative(REPO_ROOT, join(dir, fixtureName)).split("\\").join("/");
-    writeFileSync(join(REPO_ROOT, fixture), JSON.stringify({ updated_at: freshStamp(2) }));
+    const fixture = `test/fixtures/${fixtureName}`;
+    writeFileSync(join(dir, fixtureName), JSON.stringify({ updated_at: freshStamp(2) }));
     writeFileSync(join(dir, "notes.txt"), `// ${EXEMPT_MARKER}\n${fixtureName}`);
     const output: string[] = [];
     const run = () => main({
       execFile: command => command === "node" ? JSON.stringify({ staleDays: STALE_DAYS }) : "",
       listJsonFixtures: () => [fixture], now: () => NOW, log: message => output.push(message),
+      readFile: file => file === fixture
+        ? readFileSync(join(dir, fixtureName), "utf8")
+        : readFileSync(join(REPO_ROOT, file), "utf8"),
       assertAged: () => {}, assertComplete: () => {}, recordedPopulationByFile: {},
       env: { CENSUS_MAIN_BRANCH_RUN: "1" },
     });
