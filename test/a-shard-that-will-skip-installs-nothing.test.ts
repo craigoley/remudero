@@ -168,11 +168,13 @@ function ciShard(event: string, files: string[], shard: number) {
   };
 }
 
-test("W1-T5697: a SOURCE pull request installs no Chromium on any ci shard, and only shard 1 installs for Typecheck", () => {
+test("W1-T5697: a SOURCE pull request whose tests all run in the coverage lane installs only where shard 1 needs it", () => {
+  // A package.json diff makes the coverage lane run every test (scripts/refresh-short-run.mjs), so ci-shard has none to run.
+  const files = ["src/lib/leaf.ts", "package.json"];
   for (let shard = 1; shard <= 8; shard += 1) {
-    const r = ciShard("pull_request", ["src/lib/leaf.ts"], shard);
+    const r = ciShard("pull_request", files, shard);
     assert.equal(r.npm, shard === 1, `shard ${shard}/8: npm ci only where Typecheck runs (${JSON.stringify(r.outputs)})`);
-    assert.equal(r.chromium, false, `shard ${shard}/8: a SOURCE pull request runs no browser suite (${JSON.stringify(r.outputs)})`);
+    assert.equal(r.chromium, false, `shard ${shard}/8: no browser suite runs here (${JSON.stringify(r.outputs)})`);
   }
   // A ci.yml diff keeps shard 1's browser: its guard-mutation step runs every ci.yml-reading suite.
   const workflow = ciShard("pull_request", ["src/lib/leaf.ts", ".github/workflows/ci.yml"], 1);
@@ -181,6 +183,14 @@ test("W1-T5697: a SOURCE pull request installs no Chromium on any ci shard, and 
   for (const shard of [1, 2, 8]) {
     const r = ciShard("pull_request", ["test/leaf.test.ts"], shard);
     assert.deepEqual([r.npm, r.chromium], [true, true], `shard ${shard}/8: a test-only diff is work`);
+  }
+});
+
+test("W1-T19753: a SOURCE pull request on a short coverage run is work for every ci shard", () => {
+  for (let shard = 1; shard <= 8; shard += 1) {
+    const r = ciShard("pull_request", ["src/lib/leaf.ts"], shard);
+    assert.equal(r.outputs.left_out, "true", `shard ${shard}/8`);
+    assert.deepEqual([r.npm, r.chromium], [true, true], `shard ${shard}/8: the fast tests need their dependencies (${JSON.stringify(r.outputs)})`);
   }
 });
 
@@ -195,7 +205,7 @@ test("W1-T5697: push and merge_group install on every ci shard, unconditionally"
       assert.match(startedMs ?? "", /^[1-9]\d*$/, `${event} shard ${shard}/8 stamps its start`);
       assert.ok(Number.isSafeInteger(Number(startedMs)) && Number(startedMs) >= beforeMs && Number(startedMs) <= afterMs,
         `${event} shard ${shard}/8 records a genuine millisecond clock reading without date`);
-      assert.deepEqual(decided, { setup: "true", browser: "true" }, `${event} shard ${shard}/8`);
+      assert.deepEqual(decided, { setup: "true", browser: "true", left_out: "false" }, `${event} shard ${shard}/8`);
       assert.deepEqual([r.npm, r.chromium], [true, true], `${event} shard ${shard}/8 must install`);
     }
   }
