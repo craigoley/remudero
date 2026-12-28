@@ -252,39 +252,45 @@ test("W1-T11421 retries issue creation after a transient refusal", (t) => {
 });
 
 test("W1-T11421 keeps a refused incident comment retryable across ledger rotation", async (t) => {
-  const ledgerPath = writeLedger([], { scope: t }).path;
-  const issues = recordingGateway();
-  let at = healthyHistory(ledgerPath, START, issues);
-  for (let i = 0; i < 2; i++) {
-    boot(ledgerPath, `DAEMON-retry-comment${i}`, at, issues);
-    writeProcess(ledgerPath, `DAEMON-retry-comment${i}`, at, 20 * MIN, false);
+  // W1-T8621: rotation keeps the marker. The queued comment is sent once with it, and once without it.
+  for (const markerKept of [true, false]) {
+    const ledgerPath = writeLedger([], { scope: t }).path;
+    const issues = recordingGateway();
+    let at = healthyHistory(ledgerPath, START, issues);
+    for (let i = 0; i < 2; i++) {
+      boot(ledgerPath, `DAEMON-retry-comment${i}`, at, issues);
+      writeProcess(ledgerPath, `DAEMON-retry-comment${i}`, at, 20 * MIN, false);
+      at += 22 * MIN;
+    }
+    boot(ledgerPath, "DAEMON-comment-open", at, issues);
+    const comment = issues.comment!;
+    let refusals = 1;
+    issues.comment = (url, body) => {
+      if (refusals-- > 0) throw new Error("temporary comment transport refusal");
+      comment(url, body);
+    };
+    writeProcess(ledgerPath, "DAEMON-comment-failed-run", at, 20 * MIN, false);
     at += 22 * MIN;
+    boot(ledgerPath, "DAEMON-comment-refused", at, issues);
+    assert.equal(issues.comments.length, 0);
+    assert.equal(lines(ledgerPath).filter((r) => r.step === "daemon.crashloop.updated" && r.delivered === false && r.queued === true).length, 1);
+    assert.equal(readdirSync(escalationSpoolDir(dirname(ledgerPath))).filter((name) => name.endsWith(".json")).length, 1);
+
+    for (let n = 0; n < 400; n++) row(ledgerPath, { ts: iso(at), run_id: "noise", step: "fixture.noise", payload: "x".repeat(150) });
+    const rotated = rotateLedger(ledgerPath, { ceilingBytes: 32 * 1024, smoothingWindowMs: 0, now: () => new Date(at + 30 * MIN) });
+    assert.equal(rotated.rotated, true);
+    assert.equal(lines(ledgerPath).some((r) => r.step === "daemon.crashloop.updated" && r.prior_run_id === "DAEMON-comment-failed-run"), true,
+      "rotation keeps the pending ledger marker");
+    if (!markerKept) {
+      writeFileSync(ledgerPath, lines(ledgerPath).filter((r) => r.step !== "daemon.crashloop.updated").map((r) => `${JSON.stringify(r)}\n`).join(""));
+    }
+
+    at += MIN;
+    boot(ledgerPath, "DAEMON-comment-after-rotation", at, issues);
+    assert.deepEqual(await drainComments(ledgerPath, issues), { delivered: 1, failed: 0 });
+    assert.equal(issues.comments.length, 1);
+    assert.match(issues.comments[0].body, /DAEMON-comment-failed-run/);
   }
-  boot(ledgerPath, "DAEMON-comment-open", at, issues);
-  const comment = issues.comment!;
-  let refusals = 1;
-  issues.comment = (url, body) => {
-    if (refusals-- > 0) throw new Error("temporary comment transport refusal");
-    comment(url, body);
-  };
-  writeProcess(ledgerPath, "DAEMON-comment-failed-run", at, 20 * MIN, false);
-  at += 22 * MIN;
-  boot(ledgerPath, "DAEMON-comment-refused", at, issues);
-  assert.equal(issues.comments.length, 0);
-  assert.equal(lines(ledgerPath).filter((r) => r.step === "daemon.crashloop.updated" && r.delivered === false && r.queued === true).length, 1);
-  assert.equal(readdirSync(escalationSpoolDir(dirname(ledgerPath))).filter((name) => name.endsWith(".json")).length, 1);
-
-  for (let n = 0; n < 400; n++) row(ledgerPath, { ts: iso(at), run_id: "noise", step: "fixture.noise", payload: "x".repeat(150) });
-  const rotated = rotateLedger(ledgerPath, { ceilingBytes: 32 * 1024, smoothingWindowMs: 0, now: () => new Date(at + 30 * MIN) });
-  assert.equal(rotated.rotated, true);
-  assert.equal(lines(ledgerPath).some((r) => r.step === "daemon.crashloop.updated" && r.prior_run_id === "DAEMON-comment-failed-run"), false,
-    "positive control: rotation discarded the pending ledger marker");
-
-  at += MIN;
-  boot(ledgerPath, "DAEMON-comment-after-rotation", at, issues);
-  assert.deepEqual(await drainComments(ledgerPath, issues), { delivered: 1, failed: 0 });
-  assert.equal(issues.comments.length, 1);
-  assert.match(issues.comments[0].body, /DAEMON-comment-failed-run/);
 });
 
 test("W1-T11421 criterion 2: a single abnormal exit after a long lifetime only ledgers a row", (t) => {
