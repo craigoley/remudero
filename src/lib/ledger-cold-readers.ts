@@ -178,7 +178,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/product-build.ts": "readTargetExecution",
     "src/lib/product-case.ts": "(module)",
     "src/lib/product-notes.ts": "readRunAnswer",
-    "src/lib/product-plan-operation.ts": "planRunState drainedQueuePlanner",
+    "src/lib/product-plan-operation.ts": "planRunState drainedQueuePlanner planAnswerReader",
     "src/lib/progress-watchdog-drain-memo.ts": "readRecentFixRounds",
     "src/lib/queue-judge-gardener.ts": "ledger",
     "src/lib/read-model-consistency.ts": "closeRecoveredEscalation",

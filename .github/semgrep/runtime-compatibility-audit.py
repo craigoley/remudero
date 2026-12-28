@@ -761,8 +761,8 @@ def _metadata_signature(row, api):
 
 def _committed_blob(root, workspace, head, path, limit):
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "HEAD", head)
-    def git(*args):
-        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args],
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args], input=stdin,
                               env=_environment(root), check=True, capture_output=True, timeout=15).stdout
     need(git("rev-parse", "HEAD").decode().strip() == head, "HEAD", "checkout drift")
     record = git("ls-tree", "-z", head, "--", path)
@@ -772,7 +772,7 @@ def _committed_blob(root, workspace, head, path, limit):
     size = int(git("cat-file", "-s", blob))
     need(0 < size <= limit, "SOURCE_BOUND", path)
     raw = git("cat-file", "blob", blob)
-    need(len(raw) == size and hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() == blob,
+    need(len(raw) == size and git("hash-object", "--stdin", stdin=raw).decode().strip() == blob,
          "SOURCE_GIT_BYTES", path)
     return raw
 
@@ -846,8 +846,8 @@ def phase_download(root, workspace, head):
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "HEAD", head)
     for name in ("home", "tmp", "artifacts", "built"):
         (root / name).mkdir(mode=0o700)
-    def git(*args):
-        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args],
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args], input=stdin,
                               env=_environment(root), check=True, capture_output=True, timeout=15).stdout
     need(git("rev-parse", "HEAD").decode().strip() == head, "HEAD", "checkout drift")
     for filename in ("build-requirements.txt", "requirements.txt"):
@@ -859,7 +859,7 @@ def phase_download(root, workspace, head):
         size = int(git("cat-file", "-s", blob))
         need(0 < size <= 131072, "LOCK_BOUND", path)
         raw = git("cat-file", "blob", blob)
-        need(len(raw) == size and hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() == blob, "LOCK_GIT_BYTES", path)
+        need(len(raw) == size and git("hash-object", "--stdin", stdin=raw).decode().strip() == blob, "LOCK_GIT_BYTES", path)
         _once(root / filename, raw)
     _, _, pins = _locked_inputs(root)  # grammar/fixed tool policy BEFORE any download
     _bootstrap_pip(root)  # reuse ONLY independently hash-verified unit-phase tool bytes

@@ -1637,6 +1637,27 @@ test("W1-T1098 ACCEPTANCE 1: a criterion whose claim is unchanged and whose proo
   assert.ok(!res.violations.some((v) => v.check === "post-merge-amendment"));
 });
 
+test("W1-T18114 criterion 1: a proof-only edit to a merged task is admissible and its proof-change diagnostic is non-blocking (proof-only-edit-admissible)", () => {
+  const acceptance = W1_T155_BASE_CRITERIA.map((criterion) => ({
+    ...criterion,
+    proof: "unit test: regression",
+  }));
+  const amended = task({ id: "W1-T155", files: ["src/lib/status.ts"], acceptance });
+  const result = lintTask(amended, {
+    postMergeAmendment: {
+      statusResolvable: true,
+      merged: true,
+      baseAcceptance: W1_T155_BASE_CRITERIA,
+      followUpFiled: false,
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.ok(!result.violations.some((violation) => violation.check === "post-merge-amendment"));
+  const diagnostic = result.violations.find((violation) => violation.check === "post-merge-proof-changed");
+  assert.equal(diagnostic?.severity, "warn");
+});
+
 test("W1-T1098 ACCEPTANCE 2 (control): a criterion with a genuinely new claim on a merged task is still refused", () => {
   const genuinelyNew = [
     ...W1_T155_BASE_CRITERIA,

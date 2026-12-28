@@ -6,8 +6,10 @@ import {
   baseBlobErrorIsAbsence,
   execWhitelistedProof,
   execWhitelistedProofAsync,
+  grepProofTargetKindAt,
   parseWhitelistedProof,
   preexistingProofHits,
+  type GrepProofTargetReader,
   type ProofExecutor,
   type WhitelistedProof,
 } from "./review.js";
@@ -39,9 +41,14 @@ export interface StaleProofReaders extends BaseGrepTreeReaders {
 }
 
 /** The dialect `grep:` shape the reviewer's executor reads at both commits; a legacy fenced grep is not one. */
-export function isDialectGrepProof(proof: string): boolean {
-  const w = parseWhitelistedProof(proof.trim());
+export function isDialectGrepProof(proof: string, readTargetKind?: GrepProofTargetReader): boolean {
+  const w = parseBaseGrepProof(proof.trim(), readTargetKind);
   return w !== null && isDialectGrep(w);
+}
+
+function parseBaseGrepProof(proof: string, readTargetKind?: GrepProofTargetReader): WhitelistedProof | null {
+  // Head facts admit extensionless files without changing any already-parseable proof.
+  return parseWhitelistedProof(proof) ?? parseWhitelistedProof(proof, undefined, readTargetKind);
 }
 
 function isDialectGrep(w: WhitelistedProof): boolean {
@@ -86,10 +93,10 @@ export interface BaseGrepTree {
 
 /** The target path of every executable proof when each is a house-dialect `grep:`; `undefined` when any
  *  proof needs a real tree: a `unit test:` re-runs code, and a legacy fenced grep's argv is the author's own. */
-export function grepOnlyBaseTargets(criteria: ReadonlyArray<{ proof?: string }>): string[] | undefined {
+export function grepOnlyBaseTargets(criteria: ReadonlyArray<{ proof?: string }>, readTargetKind?: GrepProofTargetReader): string[] | undefined {
   const targets: string[] = [];
   for (const c of criteria) {
-    const w = typeof c.proof === "string" ? parseWhitelistedProof(c.proof) : null;
+    const w = typeof c.proof === "string" ? parseBaseGrepProof(c.proof, readTargetKind) : null;
     if (w === null) continue;
     if (!isDialectGrep(w)) return undefined;
     targets.push(w.args[3]!);
@@ -206,11 +213,11 @@ interface JudgedGrep {
 }
 
 /** The criteria both stale checks judge: visible, not credited, not a guard, with a dialect `grep:` proof. */
-function judgedGreps(criteria: readonly ProofCriterion[]): JudgedGrep[] {
+function judgedGreps(criteria: readonly ProofCriterion[], readTargetKind?: GrepProofTargetReader): JudgedGrep[] {
   return visibleCriteria([...criteria]).flatMap((c) => {
     const proof = (c.proof ?? "").trim();
-    if (c.satisfied_by || c.kind === "guard" || !isDialectGrepProof(proof)) return [];
-    return [{ c, w: parseWhitelistedProof(proof) as WhitelistedProof }];
+    if (c.satisfied_by || c.kind === "guard" || !isDialectGrepProof(proof, readTargetKind)) return [];
+    return [{ c, w: parseBaseGrepProof(proof, readTargetKind) as WhitelistedProof }];
   });
 }
 
@@ -229,12 +236,13 @@ export function certainStaleProofs(
   cwd: string,
   baseRev: string,
   deps: StaleProofReaders = {},
+  readTargetKind: GrepProofTargetReader = (path) => grepProofTargetKindAt(cwd, path),
 ): StaleProofRow[] {
   const makeDir = deps.makeDir ?? makeBaseDir;
   const exec = deps.exec ?? execWhitelistedProof;
 
   const atHead: JudgedGrep[] = [];
-  for (const { c, w } of judgedGreps(criteria)) {
+  for (const { c, w } of judgedGreps(criteria, readTargetKind)) {
     try {
       if (exec(w, cwd) === "pass") atHead.push({ c, w });
     } catch {
