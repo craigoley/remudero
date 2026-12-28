@@ -1,5 +1,6 @@
 /** Repository maintenance cadence; legacy reaper exports are unreachable from production dispatch. */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
@@ -1008,6 +1009,11 @@ function completeMaintenanceSurvey(survey: MaintenanceSurvey): boolean {
     Number.isSafeInteger(survey.activeLanes) && survey.activeLanes >= 0;
 }
 
+/** Deferrals that end by themselves once the daemon is idle. Low disk or a lock held elsewhere may not. */
+const FULL_GC_NEEDS_QUIET = "full GC requires quiet admission";
+const INCREMENTAL_LOAD_LIMIT = "incremental load limit";
+const LOAD_DEFERRALS: readonly string[] = [FULL_GC_NEEDS_QUIET, INCREMENTAL_LOAD_LIMIT];
+
 export function decideRepositoryMaintenance(
   survey: MaintenanceSurvey, state: MaintenanceState, policy: MaintenancePolicy, now: number,
 ): { verdict: "healthy" | "incremental-due" | "full-gc-due" | "deferred";
@@ -1021,14 +1027,14 @@ export function decideRepositoryMaintenance(
   if (survey.disk !== "healthy") return decision("deferred", `disk verdict ${survey.disk}`);
   if (survey.gcLog !== null) {
     if (survey.activeLanes === 0 && !survey.queueBusy) return decision("full-gc-due", "persistent Git failure marker");
-    if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "full GC requires quiet admission");
+    if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", FULL_GC_NEEDS_QUIET);
     // W1-T10750: a store that is never fully quiet is not starved. The incremental pass runs under its normal
     // load limit, and once the marker has outlived one maintenance interval the full gc is admitted beside the lanes —
     // its prune window never reaches past the oldest live consumer, so it deletes nothing a lane can still name.
     if (now - (state.gcLogSince ?? now) >= policy.intervalMs) return decision("full-gc-due", "quiet admission starved past the maintenance interval");
     return decision("incremental-due", "incremental maintenance beside a persistent Git failure marker");
   }
-  if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "incremental load limit");
+  if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", INCREMENTAL_LOAD_LIMIT);
   return decision("incremental-due", "daily incremental maintenance due");
 }
 
@@ -1045,6 +1051,39 @@ export function readMaintenanceState(path: string): MaintenanceState {
   if (![state.nextEligibleAt, state.nextSurveyAt, state.failures].every((n) => Number.isFinite(n) && n >= 0) ||
       !Number.isSafeInteger(state.failures) || typeof state.escalated !== "boolean") throw new Error("maintenance state invalid");
   return state;
+}
+
+/** The object stores a daemon keeps tidy, each with the file its maintenance state lives in. */
+export function maintenanceStores(root: string): Array<{ repo: string; statePath: string }> {
+  const repos = new Set<string>();
+  const reposRoot = join(root, "repos");
+  if (existsSync(reposRoot)) {
+    for (const name of readdirSync(reposRoot)) {
+      const repo = join(reposRoot, name);
+      if (existsSync(join(repo, ".git"))) repos.add(repo);
+    }
+  }
+  const daemonRepo = join(root, "remudero");
+  if (existsSync(join(daemonRepo, ".git"))) repos.add(daemonRepo);
+  return [...repos].map((repo) => ({ repo,
+    statePath: join(root, "state", `repository-maintenance-${createHash("sha256").update(repo).digest("hex").slice(0, 16)}.json`) }));
+}
+
+/** When a resting daemon should be up again to retry a failed tidy-up, over all its stores. Maintenance runs only inside a
+ *  daemon, so without this a store that failed just before the daemon parked waits for the next day's wake. The wait doubles
+ *  with every failure and has no ceiling: a store that keeps failing soon costs no more than that daily wake. */
+export function maintenanceRetryDueAt(root: string, policy: Pick<MaintenancePolicy, "backoffMs">): number | undefined {
+  let due: number | undefined;
+  for (const { statePath } of maintenanceStores(root)) {
+    let state: MaintenanceState;
+    // The rung reads the same file on every tick and reports one it cannot read; that is no reason to stay up.
+    try { state = readMaintenanceState(statePath); } catch { continue; }
+    const awaited = state.lastOutcome === "fail" || (state.lastOutcome === "defer" && LOAD_DEFERRALS.includes(state.lastReason ?? ""));
+    if (state.failures === 0 || state.lastFailure === undefined || !awaited) continue;
+    const at = Math.max(state.nextEligibleAt, state.nextSurveyAt, state.lastFailure + policy.backoffMs * 2 ** (state.failures - 1));
+    due = Math.min(due ?? at, at);
+  }
+  return due;
 }
 
 function saveMaintenanceState(path: string, state: MaintenanceState): void {

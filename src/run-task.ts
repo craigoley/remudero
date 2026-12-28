@@ -1623,7 +1623,7 @@ import {
   tallyDispositions,
   type CloneReapSummary,
 } from "./lib/clone-reaper.js";
-import { runRepositoryMaintenance, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
+import { runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
 
 /** W1-T3092: bumped when the object reap OPERATION changes shape, so a stale ratification refuses
  *  rather than authorising something the operator never read. "2" (operator ruling 2026-10-06):
@@ -25379,19 +25379,8 @@ export async function runRepositoryMaintenanceRung(
     open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
     close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).close(repo, url, comment),
   };
-  const roots = new Set<string>();
-  const reposRoot = join(config.root, "repos");
-  if (existsSync(reposRoot)) {
-    for (const name of readdirSync(reposRoot)) {
-      const repo = join(reposRoot, name);
-      if (existsSync(join(repo, ".git"))) roots.add(repo);
-    }
-  }
-  const daemonRepo = join(config.root, "remudero");
-  if (existsSync(join(daemonRepo, ".git"))) roots.add(daemonRepo);
-  for (const repo of roots) {
-    const state = join(config.root, "state", `repository-maintenance-${createHash("sha256").update(repo).digest("hex").slice(0, 16)}.json`);
-    await runRepositoryMaintenance(repo, state, limits, log, {
+  for (const { repo, statePath } of maintenanceStores(config.root)) {
+    await runRepositoryMaintenance(repo, statePath, limits, log, {
       operator,
       pruneInputs: fleetPruneInputs(join(config.root, "state", "inflight")),
       context: () => {
