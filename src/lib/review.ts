@@ -15240,7 +15240,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
       criterion.proof_exec === "cannot_evaluate")?.reason ?? opts.description;
     if (opts.state === "pending" && promiseSourceUnavailable && promiseSourceRetry === undefined) appendLedger(opts.ledgerPath, {
       run_id: opts.runId, task_id: opts.taskId, step: "review.promise_source_retry", head_sha: opts.sha,
-      pr_url: opts.prUrl, source_kind: promiseSourceReason!.includes("ops-catalog") ? "ops-catalog" : "public-plan",
+      source_kind: promiseSourceReason!.includes("ops-catalog") ? "ops-catalog" : "public-plan",
       reason: promiseSourceReason,
     });
     const proofLoadFailed = !promiseSourceUnavailable && (opts.verdict?.criteria.some(criterion =>
