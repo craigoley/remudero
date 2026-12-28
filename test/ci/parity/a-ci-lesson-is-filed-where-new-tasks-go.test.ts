@@ -111,9 +111,10 @@ test("the daily run records why a lesson was refused and why filing stopped", as
   const unread = await run(h.dir, { fileInDestination: async () => assert.fail("nothing is filed on a guess") });
   assert.match(unread.filingError!, /no lesson can be filed/);
 
+  const oneTask = loadPlanFromYaml("- id: A\n  title: a task\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n", "one-task");
   const rows: Record<string, unknown>[] = [];
   for (const result of [refusing, failing]) {
-    await runDaemon({ tasks: [], byId: new Map() }, {
+    await runDaemon(oneTask, {
       refreshMerged: () => () => false,
       runOne: async (id) => ({ taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" }), sleep: async () => {}, sweep: async () => {},
       log: (step, fields) => { if (step === "ci_learning_cadence.ran") rows.push(fields!); },
