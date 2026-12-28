@@ -301,9 +301,10 @@ async function main() {
       ? gitOrThrow(["rev-parse", "--verify", `${pushedHead}^{commit}`])
       : gitOrThrow(["rev-parse", "HEAD"]);
     const headRev = pushedHead ? headSha : "HEAD";
+    const diff = gitOrThrow(["diff", `${base}...${headRev}`]);
     reportMergedProofOrphans(repoRoot, base, headSha);
     verdict = await checkTaskProofs({
-      diff: gitOrThrow(["diff", `${base}...${headRev}`]),
+      diff,
       headRef: flag("--head-ref") || (pushedHead ? headSha : gitOrThrow(["rev-parse", "--abbrev-ref", "HEAD"])),
       headMessage: gitOrThrow(["log", "-1", "--format=%B", ...(pushedHead ? [headSha] : [])]),
     }, async (taskId) => {
