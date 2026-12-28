@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -101,6 +102,15 @@ test("W1-T19441 criterion 2: the count before a push names only what the branch 
   assert.deepEqual(count(["src/new.ts"]), { unmeasured: null, violations: [] });
   assert.match(String(unusedImportViolations({ root: dir, changed: ["src/new.ts"], mergeBase: "no-such-ref" }).unmeasured), /no-such-ref/,
     "a count that could not run says so and refuses nothing");
+});
+
+test("a child that crashes counts nothing and refuses nothing, though Node ends it with the exit code of a finding", (t) => {
+  const { dir } = branch(t, { "src/new.ts": NEW_FILE });
+  const ask = (code: string) => unusedImportViolations({ root: dir, changed: ["src/new.ts"], mergeBase: "origin/main",
+    spawn: (node: string, _args: string[], options: object) => spawnSync(node, ["-e", code], options) });
+  assert.deepEqual(ask("throw new SyntaxError('no such syntax')"), { violations: [], unmeasured: "SyntaxError: no such syntax" },
+    "syntax this Node cannot read, as on a Node older than the child needs");
+  assert.deepEqual(ask("console.log('src/new.ts:1 a finding'); process.exit(1)").violations.length, 1, "control: a named finding still refuses");
 });
 
 test("W1-T19441: another repository's sources are left alone", async (t) => {

@@ -345,8 +345,8 @@ test("W1-T19658 criterion 2: a source that throws withholds its own file and the
   }
 });
 
-test("W1-T19658 criterion 3: the daily pass keeps the Fixes file off the site until the owner publishes it", async (t) => {
-  const root = tempRoot("fixes-held");
+test("W1-T19687 criterion 1: the daily pass sends the Fixes file to the site once one kind of fix has enough cases", async (t) => {
+  const root = tempRoot("fixes-out");
   try {
     const at = "2026-12-20T12:00:00.000Z";
     writeLedger(Array.from({ length: 12 }, (_, i) => [
@@ -355,8 +355,8 @@ test("W1-T19658 criterion 3: the daily pass keeps the Fixes file off the site un
     const site = stageFixture(t, root, "staged");
     const github = siteRest();
     const pass = await dailyPass(root, DAY(4, 7), [1, 2, 3], { fetch: github.fetch, siteUrl: site.url });
-    assert.deepEqual(pass.row.fixLineage, { state: "not-written", reason: "first-publication-waits-for-the-owner" });
-    assert.equal(github.state.trees[0]!.tree.some((entry) => entry.path === "data/fix-lineage.json"), false);
+    assert.equal(pass.row.fixLineage.state, "written", JSON.stringify(pass.row.fixLineage));
+    assert.equal(github.state.trees[0]!.tree.some((entry) => entry.path === "data/fix-lineage.json"), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -6,6 +6,7 @@
  * liveness rows (`sweep.summary`, `cli.invoked` verb daemon, `daemon.start`) sit among larger rows of other
  * steps, and a rotation cut by the real `rotateLedger`, so the new live file opens with its carried rows.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import fs, { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -21,7 +22,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { withTempDir } from "#src/lib/tmp.js";
 
 // An escalation files in the host's escalation repository; this suite's gh fixture answers for any.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-ops";
+escalateIntoPrivate("craigoley/remudero-ops");
 
 // A fixed instant well before the real clock, so the real rotation never heals its archive's name.
 const T0 = Date.parse("2026-10-01T12:00:00.000Z");
@@ -190,7 +191,7 @@ const rowFileBytes = (bytes: Map<string, number>): Record<string, number> =>
   Object.fromEntries([...bytes].filter(([path]) => !isSidecar(path)));
 
 test("W1-T16866 criterion 1: the watch's second tick reads no ledger byte it already read and no byte of an in-window rotation, and a later tick reads only what was appended", async (t) => {
-  await withTempDir("liveness-watch-incremental", (dir) => {
+  await withTempDir("liveness-watch-incremental", async (dir) => {
     const f = fleet(dir, ["ops", "console"]);
     writeFileSync(f.live("ops"), ndjson([...bootPair(T0 - 100 * MINUTE, 88), ...minutes(T0 - 100 * MINUTE, T0 - 20 * MINUTE, 88)]));
     const rotation = rotate(f.live("ops"), T0 - 20 * MINUTE);
@@ -224,6 +225,7 @@ test("W1-T16866 criterion 1: the watch's second tick reads no ledger byte it alr
       assert.deepEqual(rowFileBytes(next.bytes), { [f.live("ops")]: opsRead }, "and no byte of the other live ledger or of the rotation");
       assert.deepEqual(next.seamPaths.filter((path) => !isSidecar(path)), []);
       assert.equal(next.gunzips, 0);
+      await new Promise((resolve) => setImmediate(resolve)); // The async gateway confirms the repository before it lists.
       assert.deepEqual(calls.map((args) => args[0]), ["api", "api"], "both instances judged healthy: one read of each one's open pages at the start (W1-T17725), nothing escalated");
       assert.deepEqual(logged, [], "and none unreadable");
     } finally {

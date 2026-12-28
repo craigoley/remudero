@@ -5,7 +5,8 @@
  * may not change an assertion main holds unless the task record's `replaces_pinned` names its value (W1-T17631), and only
  * people had written those entries. The round was told to restore the assertion, so it ended with no change at all.
  *
- * Operator-approved 2026-12-26 for one week ({@link PIN_REQUEST_TRIAL_END_MS}), for repairs only:
+ * Operator-approved 2026-12-26 for one week, extended by two on 2026-12-28 ({@link PIN_REQUEST_TRIAL_END_MS}), for
+ * repairs only:
  * INVARIANT pin-request-only-for-a-test-this-change-broke: each file is a test main holds, that fails on the pull request's
  * head and passes on main. Any other refusal of the round's change ends the request.
  * INVARIANT pin-request-is-judged: the filing judge rules on the exact assertions before the record is amended. An answer
@@ -17,8 +18,8 @@ import { replacedPinHeld, type ReplacedPin } from "./fix-round-assertion-drop.js
 import { planRiskJudgeAction, type RiskJudgeInput, type RiskJudgeVerdict } from "./risk-judge.js";
 
 export const PIN_REQUEST_STEP = "fix.pin_request";
-/** The operator's one week, from the day the trial was approved. After it a repair asks for no replaced value. */
-export const PIN_REQUEST_TRIAL_END_MS = Date.parse("2027-01-02T12:00:00Z");
+/** The operator's three weeks, from the day the trial was approved. After it a repair asks for no replaced value. */
+export const PIN_REQUEST_TRIAL_END_MS = Date.parse("2027-01-16T12:00:00Z");
 
 /** PRIMARY CONTROL: how much of one test file's diff and of the task's design the judge is shown; a cut is stated. */
 const EVIDENCE_CHARS = 8_000;

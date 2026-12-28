@@ -329,3 +329,11 @@ test("pin request criterion 7: the amendment adds the entries below files and ke
   const inline = amend(`- {id: ${taskId}, files: [src/a.ts, ${older}], acceptance: []}\n`);
   assert.equal(inline.outcome.kind === "refused" && inline.outcome.reason, "shard-drifted", "a record that would then read differently is left alone");
 });
+
+test("a repair may ask to replace an outdated expected value until 16 January 2027", async (t) => {
+  for (const [now, asked] of [["2027-01-16T11:59:59Z", 1], ["2027-01-16T12:00:00Z", 0]] as const) {
+    const f = fixture(t, { now: Date.parse(now) });
+    await f.round();
+    assert.equal(f.asked.length, asked, now);
+  }
+});

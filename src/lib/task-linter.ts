@@ -1578,25 +1578,31 @@ function proofTestPath(w: WhitelistedProof): string | undefined {
 }
 
 function creditedTestPathViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
-  if (opts.creditedBuild !== true || opts.planOnlyFiling === true || !opts.moduleExists) return [];
+  const { moduleExists } = opts;
+  if (opts.creditedBuild !== true || opts.planOnlyFiling === true || !moduleExists) return [];
   const paths = new Set<string>();
+  const proofPaths = new Set<string>();
   for (const path of task.files ?? []) if (path.startsWith("test/")) paths.add(path);
   for (const criterion of task.acceptance ?? []) {
     if (criterion.satisfied_by) continue;
     const proof = parseWhitelistedProof(criterion.proof ?? "");
     const path = proof ? proofTestPath(proof) : undefined;
-    if (path) paths.add(path);
+    if (path) proofPaths.add(path);
   }
+  for (const path of proofPaths) paths.add(path);
+  const deletedPaths = new Set(opts.creditedDeletedFiles);
+  const hasSurvivingProof = deletedPaths.size > 0 && [...proofPaths].some(moduleExists);
   const violations: LintViolation[] = [];
   for (const path of paths) {
-    if (opts.moduleExists(path)) continue;
+    if (moduleExists(path)) continue;
+    if (hasSurvivingProof && deletedPaths.has(path) && !proofPaths.has(path)) continue;
     violations.push({
       check: "credited-test-path",
       severity: "block",
       message:
         `task ${task.id} is credited as a build, but its test path ${path} is absent from the PR head. ` +
-        "The task record's declared test suite and every path-form test proof must name a file that " +
-        "really shipped; add the file or repoint the task's proofs to the suite that did. Plan-only " +
+        "A deleted suite declared only in files: is allowed when a test proof still resolves. " +
+        "Add the missing file or repoint the task's proofs to the suite that shipped. Plan-only " +
         "filings are exempt because their test paths are forward references.",
     });
   }
@@ -3617,6 +3623,8 @@ export interface LintOpts {
   pathExistsAtBase?: (repoRelPath: string) => boolean;
   /** W1-T3748 — changed files for {@link creditedFileCoverageViolations}; absent is silent. */
   creditedDiffFiles?: readonly string[];
+  /** Paths deleted by the credited build's merge-base diff. */
+  creditedDeletedFiles?: readonly string[];
   /** {@link proofBaseDiscriminationViolations} severity; default "warn", and no caller blocks. */
   proofBaseDiscrimination?: LintSeverity;
   baseAcceptance?: AcceptanceCriterion[];
