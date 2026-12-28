@@ -863,6 +863,46 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
   return { ok: true, interventions: out };
 }
 
+/**
+ * Every pull request opened since `sinceMs`, newest first, without its files. MEASURED 2026-12-28: this read asked for
+ * the newest 100 once a day while 200 to 375 were opened a day, so most hand work was never seen, and the report called
+ * its count a 14-day one. A page that cannot be read throws, so it is never a smaller count.
+ */
+async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">, sinceMs: number): Promise<ListedPullRequest[]> {
+  const found: ListedPullRequest[] = [];
+  for (let after = "", page = 1; ; page += 1) {
+    const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ` +
+      `pullRequests(first:100${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
+      "nodes { number headRefName author { login } createdAt state mergedAt mergeCommit { oid } } } } }";
+    const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: { pullRequests?:
+      { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: ListedPullRequest[] } } | null } | null };
+    const list = body.data?.repository?.pullRequests;
+    if (body.errors || !list || !list.nodes) throw new Error(`fix-lane pull request page ${page} is unreadable`);
+    found.push(...list.nodes);
+    const oldest = list.nodes.at(-1);
+    if (!list.pageInfo.hasNextPage || !oldest || Date.parse(oldest.createdAt) < sinceMs) return found;
+    after = `, after:${JSON.stringify(list.pageInfo.endCursor)}`;
+  }
+}
+
+/** The first 100 changed files of each of `prs`; one the answer leaves out throws, so a missing list is never an empty one. */
+async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[]): Promise<Map<number, NonNullable<ListedPullRequest["files"]>>> {
+  const files = new Map<number, NonNullable<ListedPullRequest["files"]>>();
+  for (let offset = 0; offset < prs.length; offset += 25) {
+    const batch = prs.slice(offset, offset + 25);
+    const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
+      `p${pr}:pullRequest(number:${pr}) { files(first:100) { nodes { path additions deletions } } }`).join(" ")} } }`;
+    const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as
+      { errors?: unknown; data?: { repository?: Record<string, { files?: { nodes?: NonNullable<ListedPullRequest["files"]> } } | null> | null } | null };
+    for (const pr of batch) {
+      const nodes = body.data?.repository?.[`p${pr}`]?.files?.nodes;
+      if (body.errors || !nodes) throw new Error(`fix-lane PR #${pr}: its changed files are unreadable`);
+      files.set(pr, nodes);
+    }
+  }
+  return files;
+}
+
 /** Reads operator interventions through the GitHub transport; any failed read is `ok: false` (unknown), never zero.
  *  W1-T18942: awaited, so a pass that outlived its App token renews it here instead of being refused. */
 export async function readOperatorInterventions(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[], sinceMs: number,
@@ -882,14 +922,20 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
         found.push(...interventionsFromPullRequest(pr, node, sinceMs));
       }
     }
-    const listed = await ghJsonAsync(["pr", "list", "--repo", `${sources.owner}/${sources.repo}`, "--state", "all", "--limit", "100",
-      "--json", "number,headRefName,author,createdAt,files,state,mergedAt,mergeCommit"]) as ListedPullRequest[];
+    const listed = await pullRequestsSince(sources, sinceMs);
+    const byHand: ListedPullRequest[] = [];
     for (const p of listed) {
+      // An author GitHub no longer knows is not the fleet's bot, so that pull request counts as made by hand.
       if (!/^run-unfiled-\d+$/.test(p.headRefName) || isFleetActor(p.author?.login) || Date.parse(p.createdAt) < sinceMs) continue;
-      const touched = (p.files ?? []).map(f => f.path).filter(f => FIX_LANE_PATHS.test(f));
+      byHand.push(p);
+    }
+    const builds = new Set(handBuildsFromPullRequests(listed, records, sinceMs).map(i => i.pr));
+    const files = await changedFilesOf(sources, [...new Set([...byHand.map(p => p.number), ...builds])]);
+    for (const p of byHand) {
+      const touched = files.get(p.number)!.map(f => f.path).filter(f => FIX_LANE_PATHS.test(f));
       if (touched.length) found.push({ pr: p.number, at: p.createdAt, kind: "unfiled-pr", actor: p.author?.login ?? "unknown", detail: `an operator run-unfiled PR touches fix-lane code (${touched.join(", ")})` });
     }
-    found.push(...handBuildsFromPullRequests(listed, records, sinceMs));
+    found.push(...handBuildsFromPullRequests(listed.filter(p => builds.has(p.number)).map(p => ({ ...p, files: files.get(p.number)! })), records, sinceMs));
     return { ok: true, interventions: found };
   } catch (error) {
     return { ok: false, reason: String((error as Error)?.message ?? error) };
