@@ -505,7 +505,7 @@ export async function judgeMachineShard(
       action: planRiskJudgeAction(verdict, { confidenceThreshold: bar }).kind,
       ...(verdict.availability === undefined ? {} : { availability: verdict.availability }),
       ...(model === undefined ? { model_reason: modelReason } : { model }),
-      evidence_tier: "filing", family: record.family,
+      evidence_tier: "filing", family: record.family, spend_role: "restated",
     });
   }
   if (verdict.availability === "unavailable") {
