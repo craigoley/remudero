@@ -61,6 +61,11 @@ test("W1-T19589 criterion 3: half of the tasks keep today's brief and the row re
   assert.match(asked.recon.prompt, /^4\. LEFT OUT: /m);
   assert.equal(asked.done.arm, "offered");
   assert.equal(asked.recon.prompt.includes("The CODE MAP named at the end"), asked.recon.prompt.includes("- CODE MAP of this repository"), "the brief points to the map exactly when the prompt names one");
+
+  // A recon that runs out of turns is tried again with the same brief, and both rows name the side.
+  const again = await build(t, ids.find((id) => !withheld(id))!, undefined, true);
+  assert.deepEqual(again.rows.map((row) => [row.attempt, row.arm, row.arm_epoch]), [[1, "offered", "recon-brief-v1"], [2, "offered", "recon-brief-v1"]]);
+  assert.match(again.recon.prompt, /^4\. LEFT OUT: /m);
 });
 
 const at = (i: number): string => new Date(Date.parse(RECON_BRIEF_TRIAL.from) + i * 1_000).toISOString();
@@ -127,7 +132,7 @@ const said = (text: string): WorkerResult => ({
 });
 
 /** One real build of a task with a stand-in worker: how its recon was spawned and the row that ended it. */
-async function build(t: TestContext, id: string, before: (stateDir: string) => void = () => {}) {
+async function build(t: TestContext, id: string, before: (stateDir: string) => void = () => {}, failFirst = false) {
   const root = ownedFixtureDir(t, "recon-brief-run").dir;
   const stateDir = join(root, "state");
   mkdirSync(stateDir);
@@ -158,7 +163,8 @@ async function build(t: TestContext, id: string, before: (stateDir: string) => v
   const spawns: SpawnWorkerArgs[] = [];
   const spawn: typeof spawnWorker = async (args: SpawnWorkerArgs) => {
     spawns.push(args);
-    return said(spawns.length === 1 ? "RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n" : "REPORT\nnothing to do\n");
+    if (failFirst && spawns.length === 1) return { ...said("cut off"), subtype: "error_max_turns", isError: true };
+    return said(spawns.length === (failFirst ? 2 : 1) ? "RECON REPORT\nOBSERVED: -\nINFERRED: -\nCOULDN'T-VERIFY: -\n" : "REPORT\nnothing to do\n");
   };
   const { withLiveWritesAllowed } = await import("#src/lib/live-write-guard.js");
   try {
@@ -169,8 +175,9 @@ async function build(t: TestContext, id: string, before: (stateDir: string) => v
     }));
   } finally { process.env.PATH = path; }
   // ledger-read-intent: live
-  const done = readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
-    .find((row) => row.step === "recon.done");
+  const rows = readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.step === "recon.done");
+  const done = rows.at(-1);
   assert.ok(done !== undefined, "the recon ran");
-  return { recon: spawns[0]!, done, stateDir };
+  return { recon: spawns[rows.length - 1]!, done, rows, stateDir };
 }
