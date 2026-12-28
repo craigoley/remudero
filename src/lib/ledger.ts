@@ -672,6 +672,11 @@ export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.sta
  * HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier: test/ledger-rotation.test.ts.
  * W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
+  // deployTickCadenceMs derives freshness rebuild handoff deadlines; deploy rows retain their health window.
+  "deploy.pulled",
+  "deploy.skip",
+  "deploy.abort_dirty_tree",
+  "deploy.not_idle",
   "sweep.owner_merge_wait.escalated", // escalateOwnerMergeWait dedups delivered owner notifications per PR and head.
   "sweep.blocker_cleared", // W1-T15382: each blocker class's SLO deadline is the p95 of these cleared dwell episodes.
   "sweep.blocker_open", // W1-T15382: an episode still open when rotation pruned its polls, so a later end can close it.

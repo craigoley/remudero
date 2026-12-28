@@ -138,7 +138,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { OVERLAP_SHADOW_STEP, observedOverlapShadow, overlapShadowPayload, type ObservedOpenPrScope } from "./observed-overlap.js";
-import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readImplementDurationsMs, type DerivedDrainWait, type DrainWaitLane } from "./deployer.js";
+import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, freshnessRebuildState, readDrainWaitLanes, readImplementDurationsMs,
+  type DerivedDrainWait, type DrainWaitLane, type FreshnessRebuildHandoff, type FreshnessRebuildState, type PendingFreshnessRebuild } from "./deployer.js";
 import { predictRecycleWaitRuns, recycleWaitAdmits, soonestRecycleWaitRun, type RecycleWaitInput } from "./recycle-wait-admission.js";
 import { recycleLetsBuildsStay } from "./recycle-yield.js";
 import { evaluatePauseTier, isRecyclePauseDetail, type PauseTier, type PauseTierInput } from "./fleet-control.js";
@@ -1844,6 +1845,7 @@ async function compactWhenRotationLockFrees(
 }
 
 export interface DaemonDeps {
+  rebuildState?: FreshnessRebuildState;
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
   /** W1-T13286: the selection-timing row's own clock, so timing never consumes a reading of `now` a decision depends on. */
@@ -5240,6 +5242,44 @@ function bootLedgerReads(live: readonly string[] = []): BootLedgerReads {
   return { live, history: live, liveRows: restartCycleLedgerRows(live).rows, archivedStarts: [], stoppedCycleRows: [] };
 }
 
+/** The daemon stays alive while the host replaces it, so the entrypoint cannot boot a second copy first. */
+export async function freshnessRebuildHandoff(input: {
+  state?: FreshnessRebuildState;
+  pending?: PendingFreshnessRebuild;
+  clock: Clock;
+  sleep: (ms: number) => Promise<void>;
+  pollIntervalMs: number;
+  interrupted: () => boolean;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}): Promise<Record<string, unknown> | undefined> {
+  const { state, pending, clock, log } = input;
+  if (!state || !pending || input.interrupted()) return undefined;
+  let handoff: FreshnessRebuildHandoff;
+  try {
+    const current = state.pending();
+    if (!current) return undefined; // the tick may have resolved the drift while the daemon drained
+    const cadenceMs = state.cadenceMs(clock.now());
+    if (cadenceMs === undefined || cadenceMs <= 0) return { ...current, lapse: "deploy cadence unobserved" };
+    const requestedAtMs = clock.now();
+    handoff = { ...current, requested_at_ms: requestedAtMs, deadline_ms: requestedAtMs + cadenceMs };
+    state.setHandoff(handoff);
+  } catch (error) {
+    return { ...pending, error: String(error), lapse: "rebuild handoff state unavailable" };
+  }
+  log("daemon.freshness_rebuild_handoff", { ...handoff, cadence_ms: handoff.deadline_ms - handoff.requested_at_ms });
+  // BACKSTOP: exactly the tick's observed interval. A take does not end the wait: the container replacement
+  // ends this process. If the backend refuses or dies, the ordinary freshness exit still follows this deadline.
+  while (clock.now() < handoff.deadline_ms) {
+    if (input.interrupted()) {
+      try { state.setHandoff(undefined); }
+      catch (error) { return { ...handoff, error: String(error), lapse: "handoff cancellation failed" }; }
+      return undefined;
+    }
+    await input.sleep(Math.min(input.pollIntervalMs, handoff.deadline_ms - clock.now()));
+  }
+  return { ...handoff, lapse: "deploy did not replace this daemon within its observed interval" };
+}
+
 /** W1-T18933: a waiting async function keeps every named argument it was called with, even one it has since replaced. So
  *  the arguments arrive in a list that is emptied, and only the loop's own current plan stays in memory. */
 export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
@@ -6316,6 +6356,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const rebuildState = deps.rebuildState ?? (heapShadowStateDir === undefined ? undefined : freshnessRebuildState(heapShadowStateDir));
   let nearLimitHeapTelemetry = deps.nearLimitHeapTelemetry;
   let nearLimitFailureReported = false;
   const nearLimitFailure = ({ reason }: { reason: unknown }): void => {
@@ -7894,15 +7935,18 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
   let measuredStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
+  let pendingRebuild: PendingFreshnessRebuild | undefined;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
     dispatchLatchAtMs?: number,
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
     closeDirectMergeAdmissions("freshness_exit");
+    try { pendingRebuild = rebuildState?.pending(); }
+    catch (error) { log("daemon.freshness_rebuild_handoff", { action: "state_error", reason: String(error) }); }
     // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
     // different tree for a standby to run, so never prepare a handover for the same-sha request path.
-    if (deps.handoff?.enabled() && freshness.restartRequest === undefined &&
+    if (!pendingRebuild && deps.handoff?.enabled() && freshness.restartRequest === undefined &&
         (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
     }
@@ -7968,6 +8012,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     preparedFreshnessExit = undefined;
     sweepEndedEarly = false;
     measuredStandbyReady = undefined;
+    pendingRebuild = undefined;
     // The standby runs the code of this decision; the next one starts its own.
     void handoffStart?.then((attempt) => attempt?.abort("restart_withdrawn", "a pause outranked the decided restart"));
     handoffStart = undefined;
@@ -7978,6 +8023,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   ): Promise<DaemonSummary> => {
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     deps.takeRequestedHeapSnapshot?.();
+    const rebuildWait = await freshnessRebuildHandoff({ state: rebuildState, pending: pendingRebuild, clock: daemonClock,
+      sleep: deps.sleep, pollIntervalMs, interrupted: () => signalStop !== undefined || deps.checkStop?.() !== undefined, log });
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
     const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
@@ -7999,6 +8046,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ...(requested ? { restart_request: { origin: requested.origin, requested_at: requested.requestedAt,
         request_to_exit_ms: Math.max(0, daemonClock.now() - Date.parse(requested.requestedAt)) } } : {}) });
     log("daemon_selfrestart_for_freshness", { old_sha: freshness.oldSha, new_sha: freshness.newSha, pre_exit_pass: preExitPass,
+      ...(rebuildWait ? { rebuild_handoff_lapsed: rebuildWait } : {}),
       ...(advanceSinceMs !== undefined && advanceEvidence ? advanceEvidence : {}),
       ...(sweepEndedEarly ? { sweep_ended_early: true } : {}) });
     if (handoff && handedOff) {
