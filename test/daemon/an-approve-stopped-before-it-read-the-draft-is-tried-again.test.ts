@@ -23,6 +23,11 @@ const STOPPED = [
   `rmd approve: refusing to mint task id(s) — the public plan (example/repo origin/main) cannot be read: ${STALE}`,
   "plan destination is unreadable at pulls",
 ];
+/** What `execFileSync` throws when GitHub refuses git's sign-in, for a password it refused and for an empty one. */
+const SIGN_IN_REFUSED = [
+  "Command failed: git -C /repos/example fetch --quiet origin\nremote: Invalid username or token. Password authentication is not supported for Git operations.\nfatal: Authentication failed for 'https://github.com/example/repo.git/'\n",
+  "Command failed: git -C /repos/example push origin HEAD:refs/heads/x\nfatal: could not read Username for 'https://github.com': No such device or address\n",
+];
 
 function lane(t: TestContext) {
   const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}approve-stopped-`));
@@ -66,6 +71,18 @@ test("W1-T18840 criterion 1: an approve that stopped before it read the draft is
   }
 });
 
+test("an approve that GitHub refused to sign in is tried again, not counted as a refusal of its draft", (t) => {
+  for (const error of SIGN_IN_REFUSED) {
+    const l = lane(t);
+    assert.deepEqual(l.pass(T0), [ID], "fixture: the finding is handed over");
+    l.ends(T0, error);
+    assert.deepEqual(l.pass(T0 + 5 * MINUTE), [ID], error);
+    assert.equal(l.entry()?.refused, undefined, "it is not counted as a refusal");
+    l.ends(T0 + 5 * MINUTE, error);
+    assert.deepEqual(l.pass(T0 + 10 * MINUTE), [], "refused twice at the commit main still reads: it waits, so a dead sign-in is not tried on every pass");
+  }
+});
+
 test("W1-T18840 criterion 2: a finding whose approve stopped twice at one commit of main is tried again only once main moves", (t) => {
   const l = lane(t);
   for (const at of [T0, T0 + 5 * MINUTE]) {
@@ -85,6 +102,7 @@ test("W1-T18840 criterion 3: invariant:draft-refusals-still-wait", (t) => {
   for (const error of [
     `rmd approve: refusing to file ${ID} — NEW-1 criterion 1: its proof passes at origin/main too`,
     `rmd approve: refusing to file ${ID} — its claim says the base is stale and plan destination is unreadable at pulls`,
+    `rmd approve: refusing to file ${ID} — its claim says git prints fatal: Authentication failed for 'https://github.com/example/repo.git/'`,
     "rmd approve: plan-PR preflight refused the push: [base-red] main is red",
     "cannot reserve a task id from main: name the filing branch",
   ]) {

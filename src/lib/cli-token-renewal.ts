@@ -6,12 +6,21 @@
  * ({@link startInstallationTokenRefresh}) instead. `daemon` and `serve` arm their own loop, so they keep the one-shot
  * mint here. With no GH_APP_* names the loop is not armed and the one-shot mint runs exactly as before.
  */
-import { refreshInstallationToken, startInstallationTokenRefresh } from "./github-app.js";
+import { GH_APP_ID_ENV, GH_APP_INSTALLATION_ID_ENV, GH_APP_PRIVATE_KEY_PATH_ENV, refreshInstallationToken, startInstallationTokenRefresh } from "./github-app.js";
 
 type StartOptions = Parameters<typeof startInstallationTokenRefresh>[0];
 
 /** The verbs that arm their own renewal loop, so the CLI entry only mints for them once. */
 export const SELF_RENEWING_VERBS: ReadonlySet<string> = new Set(["daemon", "serve"]);
+
+/**
+ * What to change in the environment of an `rmd` child so that it renews its own GitHub token. A child gets a copy of its
+ * parent's token, which can be most of an hour old, and the parent's later renewals never reach it. With an App
+ * configured the copy is blanked, so {@link armCliTokenRenewal} mints and renews one there. Without an App it is kept.
+ */
+export function ownTokenChildEnv(parentEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return parentEnv[GH_APP_ID_ENV] && parentEnv[GH_APP_INSTALLATION_ID_ENV] && parentEnv[GH_APP_PRIVATE_KEY_PATH_ENV] ? { GH_TOKEN: "" } : {};
+}
 
 /** What the CLI entry did about the GitHub token. */
 export type CliTokenRenewal = "skipped" | "armed" | "minted-once";
