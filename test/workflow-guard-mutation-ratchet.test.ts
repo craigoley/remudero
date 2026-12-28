@@ -11,11 +11,12 @@
 // (test/a-ci-skip-guard-can-fire-unconditionally.test.ts) already makes for this file's `io` seam.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { makeTempDir } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
@@ -448,7 +449,7 @@ test("ratchetPoolWidth returns one less than the core count and never less than 
 
 test("W1-T19091 criterion 1: an unflagged node --test run admits exactly ratchetPoolWidth suites at once", async () => {
   const width = ratchetPoolWidth();
-  const dir = mkdtempSync(join(tmpdir(), "ratchet-pool-width-"));
+  const dir = makeTempDir("ratchet-pool-width");
   try {
     const fixtures = Array.from({ length: width + 3 }, (_, i) => {
       const file = `fixture-${i}.test.mjs`;
