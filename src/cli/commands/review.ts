@@ -4940,9 +4940,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // W1-T2462/W1-T2432: read plan criteria from the PR head so the checked-out plan cannot hide a new shard.
   const fetchHeadStartedAt = systemClock.now();
   try {
-    await fetchHead(subjectRepoDir, view.number, view.headRefOid);
-    // A rewritten branch no longer holds the pinned commit, so it is fetched by its own sha.
-    if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
+    try {
+      await fetchHead(subjectRepoDir, view.number, view.headRefOid);
+    } finally {
+      // A moved shadow needs its pinned commit for task metadata even when the PR-ref fetch fails.
+      if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
+    }
     recordStartPhase("fetch_head", fetchHeadStartedAt);
   } catch (e) {
     recordStartPhase("fetch_head", fetchHeadStartedAt, e ?? "thrown");
