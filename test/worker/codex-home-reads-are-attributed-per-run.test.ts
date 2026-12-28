@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { test } from "node:test";
 
 type Sample = {
@@ -27,8 +26,8 @@ type ProcPorts = {
   clockTicks: () => number;
 };
 
-const script = createRequire(import.meta.url).resolve("#scripts/codex-home-read-attribution.mjs");
-const { attributeCodexHomeReads, codexAttemptsFromLedger, sampleCodexHomeReads } = await import(script) as {
+// @ts-expect-error -- plain .mjs script with no declaration file.
+const { attributeCodexHomeReads, codexAttemptsFromLedger, sampleCodexHomeReads } = await import("#scripts/codex-home-read-attribution.mjs") as {
   attributeCodexHomeReads: (samples: Sample[][], attempts: Attempt[], opts?: { toleranceMs: number }) => Report;
   codexAttemptsFromLedger: (rows: Record<string, unknown>[]) => Attempt[];
   sampleCodexHomeReads: (options: { homes: string[]; count: number; intervalMs: number }, ports?: ProcPorts) => Promise<{
