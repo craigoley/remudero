@@ -1159,6 +1159,33 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan.move.tick_in_flight",
   // buildGather reports why absent-record checks were inactive, including after a retro marker advances.
   "followup.record_check_unavailable",
+  // W1-T8621: steps read back from the live file through a constant. Without its row, each reader named here acts again.
+  "worker.state", // findStalledWorkers: a quiet run's stall is never seen. Kept as each run's newest row (ledger-carry.ts).
+  "worker.stalled", // findStalledWorkers: the same quiet episode is escalated again.
+  "pr.open_stale_proof_amendment", // commentOnlyStaleProofCandidates: a checked proof correction is never proposed.
+  "sre.runbook", // runMatchingRunbook and the SRE governor: a failed runbook runs again and its record is forgotten.
+  "sweep.owned_conflict.ownership_escalated", // runSweep: the same head's unclear branch owner is escalated again.
+  "sweep.owned_conflict.escalated", // runSweep: a conflict that waits on an operator gets another round.
+  "sweep.owned_conflict.round", // runSweep: a failed conflict round is repeated without the fix progress judge.
+  "sweep.fix.seed_orphaned", // fixSeedSettlementAt: a settled fix seed reads as live, so its head gets no fix.
+  "sweep.task_hold_comment", // startTaskHoldReads: a lifted hold's comment stays up.
+  "review.withheld_exhausted", // reviewWithheldExhaustedRecorded: the same head and input is escalated again.
+  "review.status_restored", // restorableDeliveredVerdict: a verdict restored once is restored again.
+  "review.plan_lint_retry", // planLintRetrySpent: a spent retry is chosen again.
+  "dep-review.refused_ask.retired", // runSweep: a retired ask is looked up and closed again.
+  "fix.pin_request", // pinRequestRefusedBefore: a refused request is put to the filing judge again.
+  "verify_human.release_escalated", // releaseEscalatedKeys: a release already sent to a person is judged again.
+  "flake_incident.main_inherited", // mainInheritedHintReader: a hint that main is red is dropped unanswered.
+  // The answers to those hints: a hint kept without its answer would be answered again on every rotation.
+  "main.health.inherited_hint_covered",
+  "main.health.inherited_hint_resolved",
+  "main.health.inherited_hint_confirmed",
+  "daemon.crashloop.updated", // runDaemonCrashSentinel: a status comment that failed to post is never retried.
+  "dispatch.claim_stall.escalated", // the daemon's boot arms the page's close from this row.
+  "escalation.answered_by_link", // presence.ts: replyLatenciesMs learns how long an answer takes.
+  "panel.escalation_replied", // presence.ts: the same reader, for an answer given in the console.
+  "account.credit_state", // lastRecordedCreditState: an unchanged state is recorded as a new change.
+  "wipetest.pair", // runWipeTestPair: the order of a hand-run pair's two arms starts over.
   // KEEP THE W1-T964 TRIO LAST: test/ledger-rotation.test.ts anchors its mutation check on those three lines
   // followed by `]);`, and needs them EXACTLY once.
   // W1-T964: `mineFollowups` (retro.ts) matches harvest marks to source entries. All three land together:
