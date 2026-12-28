@@ -435,7 +435,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -27263,6 +27263,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
           return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
         },
+        originCheck: scoutAfterCheck,
         credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
         mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
         handoff: ({ id, raw, origin }) => {
