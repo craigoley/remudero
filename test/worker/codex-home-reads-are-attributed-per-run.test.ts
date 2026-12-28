@@ -129,7 +129,9 @@ test("W1-T10053: only the named ledger files are read, plain or gzip, and every 
     const live = join(dir, "ledger.ndjson");
     const rotated = join(dir, "ledger.1.ndjson.gz");
     const unnamed = join(dir, "ledger.2.ndjson");
-    writeFileSync(live, `${ndjson([receipt, { step: "worker.attempt", ts: "2000-01-01T00:00:00.000Z", worker_duration_ms: 1 }])}\n{not json\n[1]\n`);
+    // The sample starts at 9000 ms; an attempt ending before 9000 - 200 ms predates every sampled pid and is skipped.
+    const stale = { step: "worker.attempt", ts: new Date(8000).toISOString(), worker_duration_ms: 1 };
+    writeFileSync(live, `${ndjson([receipt, stale])}\n{not json\n[1]\n`);
     writeFileSync(rotated, gzipSync(ndjson([assignment, { step: "review.verdict", ts: new Date(9000).toISOString() }])));
     writeFileSync(unnamed, `${ndjson([...attempt("hidden", "run-hidden", 9100, "review")])}\n`);
     const missing = join(dir, "absent.ndjson");
