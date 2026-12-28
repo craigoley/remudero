@@ -29,6 +29,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writ
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { compilerBudget, compilerEnvironment } from "./compiler-budget.js";
 import { systemClock, type Clock } from "./clock.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle, type InflightLockInfo } from "./inflight-lock.js";
 import { appendProducerLedger } from "./ledger.js";
@@ -379,7 +380,12 @@ function runHeldTypecheck(
       log(JSON.stringify({ step: "typecheck.not_run", note: slot.note }));
       return 75;
     }
-    log(JSON.stringify({ step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note,
+    const budget = prepared.where === "plain" ? undefined : compilerBudget(testSlot?.memoryBytes ?? peak);
+    if (prepared.where !== "plain" && budget === undefined) {
+      log("typecheck: reservation cannot hold parent, scratch and compiler; check not run");
+      return 75;
+    }
+    log(JSON.stringify({ budget, step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note,
       ...(inParts ? { parts: prepared.passes.length } : {}) }));
     // Read after any wait for a slot: a tight container runs tsc with fewer checkers, same diagnostics.
     const headroom = (testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
@@ -394,7 +400,7 @@ function runHeldTypecheck(
         const at = observations.push(undefined) - 1, reuse = watchTypecheckReuse(pass.buildInfo);
         pass.start();
         const res = (opts.spawn ?? (inParts ? captureSpawn : inheritSpawn))(
-          join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
+          join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, budget === undefined ? typecheckEnv(process.env) : compilerEnvironment(process.env, budget), held?.path,
         );
         observations[at] = { ...res.observation, reuse: reuse() };
         if (res.stdout) process.stdout.write(newDiagnostics(seen, res.stdout));
