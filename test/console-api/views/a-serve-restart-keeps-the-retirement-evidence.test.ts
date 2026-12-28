@@ -26,7 +26,7 @@ function host(t: TestContext) {
   let failing = false;
   const readLedger = (async (dir: string, options: Parameters<typeof readLedgerUnionRecords>[1]) => {
     reads.push(options?.sinceTs);
-    if (failing) options?.onUnreadArchive?.(join(dir, "ledger.gone.ndjson.gz"), "gone");
+    if (failing) options?.onUnreadArchive?.(join(dir, "ledger.gone.ndjson.gz"));
     return readLedgerUnionRecords(dir, options);
   }) as typeof readLedgerUnionRecords;
   const serve = async (opts: { promoteAfter?: number; promote?: readonly string[] } = {}) => {
