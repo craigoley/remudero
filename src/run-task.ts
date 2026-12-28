@@ -13758,9 +13758,9 @@ export type ReapBranchesOpts = {
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
-/** Read the archive lane's arm from the target checkout. An unreadable policy stays in shadow and reports why. */
+/** Read a branch-reap arm from the target checkout. An unreadable policy stays in shadow and reports why. */
 function readBranchReapArm(checkoutRoot: string,
-  field: "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
+  field: "armBranchPrune" | "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
   try {
     return loadPolicy(join(checkoutRoot, "plan", "policy.yaml")).values.sweep[field];
   } catch (err) {
@@ -32610,8 +32610,11 @@ function* automaticBranchReapSteps(
   if (!decision.fire) return;
   state.lastRunAtMs = nowMs;
 
+  const armed = readBranchReapArm(checkoutRoot, "armBranchPrune");
+  const prune = opts.prune !== false && armed === true;
   log("branch_reap.sweep.started", {
-    mode: opts.prune === false ? "dry-run" : "prune",
+    mode: prune ? "prune" : "dry-run",
+    ...(typeof armed === "object" ? { policy_error: armed.unreadable } : {}),
     reason: decision.reason,
     branch_count: names.length,
     repository: `${owner}/${repo}`,
@@ -32619,8 +32622,8 @@ function* automaticBranchReapSteps(
   let code = 1;
   let exitReason = "unnamed non-zero exit";
   try {
-    // The prune pass also asks for the repo-hygiene act mode; it acts only when sweep.armStaleBranchArchive is on.
-    code = yield* reapBranchesSteps(opts.prune === false ? [] : ["--prune", "--archive-stale"], {
+    // The automatic write needs sweep.armBranchPrune; stale archival also needs its own arm.
+    code = yield* reapBranchesSteps(prune ? ["--prune", "--archive-stale"] : [], {
       onExitReason: (why) => {
         exitReason = why;
       },
