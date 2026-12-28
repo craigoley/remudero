@@ -92,6 +92,8 @@ export interface CiLearningFilingResult {
   git?: LandingGitMeter;
   /** W1-T9753: paths the landing refused to carry forward because main changed them too. */
   carryRefused?: FeedbackRefusal[];
+  /** Why the landing carried nothing, when it says. */
+  error?: string;
 }
 
 const FEEDBACK_REL_DIR = "plan/feedback";
@@ -744,7 +746,7 @@ function ciLearningPrBody(unlanded: string[], content?: LandingContent): string 
   ].join("\n");
 }
 
-function ciLearningShardRelDir(checkoutRoot: string): string {
+export function ciLearningShardRelDir(checkoutRoot: string): string {
   return relative(checkoutRoot, join(resolveRepoLayout(checkoutRoot).planDir, "tasks.d"));
 }
 
@@ -2893,7 +2895,7 @@ export function ciLearningPendingOrigins(stateRoot: string, checkoutRoot: string
   return [...origins].sort();
 }
 
-function ciLearningShardRelPath(draft: CiLearningShardDraft, taskId: string, shardRelDir: string): string {
+export function ciLearningShardRelPath(draft: CiLearningShardDraft, taskId: string, shardRelDir: string): string {
   const stem = kebabSlug(draft.title, CI_LEARNING_SLUG_MAX).replace(/-+$/, "");
   return `${shardRelDir}/${taskId}${stem ? `-${stem}` : ""}.yaml`;
 }
@@ -3073,7 +3075,7 @@ function* ciLearningLandingSteps(
     // Best-effort acknowledgement only; pending bytes remain retryable.
   }
   const carryRefused = landing.refused?.length ? { carryRefused: landing.refused } : {};
-  if (!landing.landed || landing.error) return { filed: [], skipped, refused, ...carryRefused, git: meter };
+  if (!landing.landed || landing.error) return { filed: [], skipped, refused, ...carryRefused, git: meter, ...(landing.error ? { error: landing.error } : {}) };
 
   const landed = new Set(landing.files);
   const filed = inputs
