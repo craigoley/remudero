@@ -88,9 +88,10 @@ reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`;
 close its PR.
 
 **A trial that can't win on cost hands over.** A record that waits for another (`after`) may name `afterSettled`. Once both
-arms of the earlier trial have that many settled tasks, and its candidate costs more than it may to win, the daily pass writes
-`handed_over` on its `model_trial.result` row, with the figures. New tasks then go to the waiting trial. The earlier one keeps
-the tasks it has entered and ends when they have settled. No success rate is read for this, so the earlier result isn't biased.
+arms of the earlier trial have taken that many tasks, half of them have settled, and its candidate costs more than it may to
+win, the daily pass writes `handed_over` on its `model_trial.result` row, with the figures. New tasks then go to the waiting
+trial. The earlier one keeps the tasks it has taken and ends when they have settled, so it ends with at least that number. No
+success rate is read for this, so the earlier result isn't biased.
 
 **A same-price Codex release takes the same steps.** The successor watch records the Codex account's
 catalog in `state/codex-release-watch.json`. A release is a newer generation of a family that leads a
