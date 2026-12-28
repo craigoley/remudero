@@ -773,8 +773,7 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
-  alertLaneHistory,
-  alertTaskId,
+  repoAlertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
   pollAlerts,
@@ -39593,7 +39592,7 @@ export async function dispatchAlertFixRun(
   deps: AlertFixDispatchDeps = REAL_ALERT_FIX_DISPATCH_DEPS,
 ): Promise<void> {
   const originId = alertOriginId(alert);
-  const taskId = alertTaskId(alert);
+  const taskId = repoAlertTaskId(owner, repo, alert);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "alert-fix", ...extra });
 
@@ -40404,8 +40403,9 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
-  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
+  const history = await readLiveLedgerRowsOffLoop(ledgerPath);
   const result = await runAlertLane(open, policy, {
+    repository: { owner, repo },
     ledgerPath,
     runId,
     readLedger: () => history,
