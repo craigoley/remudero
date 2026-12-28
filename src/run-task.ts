@@ -8354,16 +8354,21 @@ export function formerBoundStandIn(reached: () => boolean,
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
   const prepared = asyncFixRungOptions(opts, hostWorktreeGitAsync);
-  const readDiff = prepared.deps.diffAtHead ?? ((sha: string) => diffSinceMergeBase(opts.worktreePath, sha));
+  return runFixRungFromModule(prepared, fixRungAcceptanceHost(prepared, fixCommandHost()));
+}
+
+function fixRungAcceptanceHost(opts: FixRungOptions, host: FixCommandHost): FixCommandHost {
+  const readDiff = opts.deps.diffAtHead ?? ((sha: string) => diffSinceMergeBase(opts.worktreePath, sha));
   let readHeadFile: DiffAnchorFileReader | undefined;
-  prepared.deps = {
-    ...prepared.deps,
+  opts.deps = {
+    ...opts.deps,
     diffAtHead: (sha) => {
       readHeadFile = acceptanceHeadFileReader(opts.worktreePath, sha);
       return readDiff(sha);
     },
   };
-  return runFixRungFromModule(prepared, fixCommandHost((path) => readHeadFile?.(path)));
+  return { ...host, diffAnchoredFallback: (diff, fallback, site, log, context) =>
+    diffAnchoredFallback(diff, fallback, site, log, context, (path) => readHeadFile?.(path)) };
 }
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
