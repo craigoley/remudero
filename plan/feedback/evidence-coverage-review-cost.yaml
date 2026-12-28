@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `review`, field `cost`.
 
-  Coverage: 2442/4861 joined worker calls (50.2%) in the trailing 7-day window;
+  Coverage: 2577/5029 joined worker calls (51.2%) in the trailing 7-day window;
   trailing baseline 90.2% — below it by more than 10.0%.
 
   First seen: 2026-09-28T05:55:37.084Z.
@@ -90,23 +90,22 @@ answered_by: null
 evidence_coverage_last_reopened: "50.2"
 evidence_coverage_revision:
   version: 2
-  mainSha: 5d922c36c560da4db9c1d6262a239b0ee4963f97
-  expectedRecordSha256: 234d16845facfb030d23bfb1ee77ca6428fa3e15cde470051100f88b49de6511
+  mainSha: e5c0a12ee5a782d6cd1ddf89ba6f5df5c3c3375e
+  expectedRecordSha256: 6d93d2bd20efeef51a3e7ca98ead3056fe5edf7ce60169af6961467217c95ccf
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
     plan/tasks.d: 1925e62ed32b58b32b91d693d6d2783204536b77
   measurement:
     lane: review
     field: cost
-    observed: 2442
-    denominator: 4861
+    observed: 2577
+    denominator: 5029
     floor: 0.9
     baseline: 0.9015247776365947
-    at: 2026-12-28T12:02:40.064Z
-    since: 2026-12-21T12:02:40.064Z
-    line: "Coverage: 2442/4861 joined worker calls (50.2%) in the trailing 7-day
+    at: 2026-12-28T18:28:24.775Z
+    since: 2026-12-21T18:28:24.775Z
+    line: "Coverage: 2577/5029 joined worker calls (51.2%) in the trailing 7-day
       window; trailing baseline 90.2% — below it by more than 10.0%."
   closure:
-    eligible: true
-    reason: rejected with a measured gap
-    pr: https://github.com/craigoley/remudero/pull/11574
+    eligible: false
+    reason: record is open
