@@ -3024,6 +3024,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     landingRefusal: machineShardLandingGuard(deps, sources.ownerSearch.fileExists),
     classes: CI_FRICTION_GARDEN_CLASSES,
     review: { draft: "filing a new task from priced friction is a judgement call — the machine-filing judge or a person decides the remedy." },
+    measuredLater: ["draft"],
     cheapFingerprint: () => {
       const head = checkoutHeadStamp(deps.repoRoot, clock);
       const live = ledgerLivePath(deps.stateDir);
