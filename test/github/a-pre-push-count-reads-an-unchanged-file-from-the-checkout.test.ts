@@ -1,8 +1,8 @@
 /**
  * THE CENSUS CHECK STARTS GIT ONLY FOR WHAT THE CHECKOUT CANNOT ANSWER.
  *
- * Five of its triggers walk the import graph at the merge base. Each module they met was one `git show`, so a branch that
- * added a single import started 3,340 programs. The reader takes the checkout's copy when its bytes hash to the blob the
+ * Four of its suites are joined by a walk over the import graph at the merge base. Each module met was one `git show`, so a
+ * branch that added a single import started 3,340 programs. The reader takes the checkout's copy when its bytes hash to the blob the
  * merge base records. The cases below are the ways a checkout can hold something else under the same path.
  */
 import assert from "node:assert/strict";
