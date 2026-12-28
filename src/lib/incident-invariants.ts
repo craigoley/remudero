@@ -59,7 +59,8 @@ interface InvariantRule {
   /** W1-T8233: the ledger steps `bad` reads. A census asserts each has a writer outside this module, so a
    *  rule can never again watch a step nothing writes. */
   inputs: readonly string[];
-  bad: (window: readonly IncidentInvariantRow[]) => RuleVerdict;
+  /** `windowMs` is the width of the window it is given, for a rule that bounds a rate. */
+  bad: (window: readonly IncidentInvariantRow[], windowMs: number) => RuleVerdict;
 }
 
 function numberField(row: IncidentInvariantRow, key: string): number {
@@ -142,6 +143,16 @@ export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
 export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
 /** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
 const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
+/** W1-T19706: the rule id of a reader that unpacks the same log archives again and again. */
+export const LEDGER_ARCHIVES_REREAD_RULE_ID = "ledger-archives-reread";
+/** ledger-union.ts's LEDGER_ROTATION_READS_STEP: every ten minutes, what each reader of a process unpacked. */
+const LEDGER_ROTATION_READS_STEP = "ledger.rotation_reads";
+/**
+ * PRIMARY CONTROL (W1-T19706): the packed archive bytes one reader may unpack in an hour, held for three hours. REPLAYED on the
+ * 3,014 rows of 2026-12-21 06:30Z to 12-28 23:13Z: ten readers pass it, and none from 12-24 04:20Z to 12-27 23:10Z. The worst (26 GiB
+ * in one hour) would have been named on 12-28 at 05:20Z, twelve hours before its fix.
+ */
+export const LEDGER_REREAD_BYTES_PER_HOUR = 3 * 2 ** 30;
 /** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
 export const ERROR_REPORTS_REFUSED_RULE_ID = "error-reports-refused";
 /** The row incident-events.ts writes for each refused report, under its cap per minute. */
@@ -424,6 +435,29 @@ const RULES: readonly InvariantRule[] = [
     },
   },
   {
+    id: LEDGER_ARCHIVES_REREAD_RULE_ID,
+    // A process writes its row every ten minutes or later, so the short window of 15 minutes holds one or two, and the rule may
+    // miss a minute; the monitor asks every minute.
+    longMs: 3 * 60 * 60_000,
+    inputs: [LEDGER_ROTATION_READS_STEP],
+    bad: (window, windowMs) => {
+      const packed = new Map<string, number>();
+      for (const row of window) {
+        for (const read of Array.isArray(row.sites) ? (row.sites as Array<Record<string, unknown> | null>) : []) {
+          if (typeof read?.site !== "string" || typeof read.gzBytes !== "number") continue;
+          packed.set(read.site, (packed.get(read.site) ?? 0) + read.gzBytes);
+        }
+      }
+      const hours = windowMs / (60 * 60_000);
+      const over = [...packed].filter(([, bytes]) => bytes >= LEDGER_REREAD_BYTES_PER_HOUR * hours).sort((a, b) => b[1] - a[1]);
+      const named = over.slice(0, 3).map(([site, bytes]) => `${site}=${(bytes / 2 ** 30 / hours).toFixed(1)}`).join(", ");
+      return {
+        bad: over.length > 0,
+        message: `log archives are unpacked again and again; packed GiB an hour by reader: ${named}; line: ${LEDGER_REREAD_BYTES_PER_HOUR / 2 ** 30}`,
+      };
+    },
+  },
+  {
     id: ERROR_REPORTS_REFUSED_RULE_ID,
     // One refusal is the incident: a report's template is a literal in its sender, so the same report is refused every time.
     // MEASURED 2026-12-28: every Console report had been refused since 2026-11-22 and only its own server log said so.
@@ -543,8 +577,8 @@ export function evaluateIncidentInvariants(
     const shortMs = rule.longMs / 12;
     // W1-T13828: a rule reads only its declared inputs, so each window scans those rows, not the whole tail.
     const inputs = rows.filter((row) => stepMatches(row.step, rule.inputs));
-    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs));
-    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs));
+    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs);
+    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs), shortMs);
     if (long.bad && short.bad) {
       findings.push({ ruleId: rule.id, message: long.message, longMs: rule.longMs, shortMs });
     }
@@ -577,6 +611,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
   "ledger-rotation-full": "invariant.ledger-rotation-full",
+  "ledger-archives-reread": "invariant.ledger-archives-reread",
   "error-reports-refused": "invariant.error-reports-refused",
 };
 

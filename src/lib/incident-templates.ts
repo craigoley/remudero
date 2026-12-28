@@ -288,6 +288,8 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("ledger-rotation-full",
     "the live ledger holds {protected_bytes} bytes no rotation may drop, over its limit of {limit_bytes}; largest steps: {steps}",
     ["protected_bytes", "limit_bytes", "steps"]),
+  invariant("ledger-archives-reread",
+    "log archives are unpacked again and again; packed GiB an hour by reader: {readers}; line: {line}", ["readers", "line"]),
   invariant("error-reports-refused",
     "core refused {refused} error report(s); first: source={source} kind={kind} reason={reason}. A refused report is lost: its sender must name a template of incident-templates.ts",
     ["refused", "source", "kind", "reason"]),
