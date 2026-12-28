@@ -1866,6 +1866,8 @@ export interface DaemonDeps {
   primaryPlanCommit?: () => string | undefined;
   repositoryMaintenanceRunning?: () => boolean;
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
+  /** When a failed tidy-up of an object store is due again; a parked daemon wakes for it. */
+  maintenanceRetryDueAtMs?: () => number | undefined;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
   /** W1-T18324: plans the operator's waiting notes on this target, whatever else is queued. */
@@ -11174,7 +11176,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           // Twice the shortest park, or a hold that cannot be settled would keep the daemon up for its next try.
           const heldPageDueAt = () => deps.heldPageDueAtMs?.(2 * PARK_MIN_WAIT_MS);
           const heldPageDueAtMs = heldPageDueAt();
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity);
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity,
+            deps.maintenanceRetryDueAtMs?.() ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");
