@@ -4,6 +4,7 @@
 // mapping; a recommendation whose source changed is not served; the writer's answers pass a checker that resolves every
 // evidence entry on main; the operator session's recommendations are imported once as a seed.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -455,7 +456,10 @@ test("a fixed recommendation source refuses repository and revision drift", asyn
     const monoTick = await backfillRecommendations(monoDeps, 1);
     assert.equal(monoTick.written, 1, JSON.stringify(monoTick));
     const monoBlob = target.git("rev-parse", "origin/main:" + plan.planMonolith);
+    const monoIdentity = createHash("sha256").update(JSON.stringify({ id: "W1-T204", title: "Original record" })).digest("hex");
     assert.equal(readRecommendationStore(recommendationStorePath(stateDir))[mono.id]!.shardBlob, monoBlob);
+    assert.equal(readRecommendationStore(recommendationStorePath(stateDir))[mono.id]!.recordIdentity, monoIdentity);
+    assert.notEqual(monoIdentity, monoBlob);
     assert.equal(lanesOf(root, [{ ...mono, state: "ready" }]).needsYou.ready[0]!.recommendation?.action, "keep");
     const history = readFileSync(recommendationStorePath(stateDir), "utf8");
     commitMonolith("- id: W1-T204\n  title: Changed record, same ID\n");

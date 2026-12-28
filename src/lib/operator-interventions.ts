@@ -419,6 +419,16 @@ export function interventionFromLedgerRow(row: Record<string, unknown>): Operato
 }
 
 /**
+ * True for a hand action that the fix-lane gardener charges to a cause: every pull-request one but a hand build. It writes
+ * these rows itself, prices each cause, and files a remedy for the costliest open one. MEASURED 2026-12-28: the SRE lane had
+ * also filed 242 intervention incidents since 18 December, nearly all for these rows, with the file withheld and the cause
+ * cut to its family. Triage had settled 66 and made no task; 176 waited in one queue with real alarms.
+ */
+export function chargedByFixLane(row: { surface: string; action: string }): boolean {
+  return row.surface === "pr" && row.action !== HAND_BUILD_ACTION;
+}
+
+/**
  * The routing identity of an intervention class: kind plus name, so one class is one incident however often it recurs.
  * W1-T12836: a PR-surface row that recorded its most-changed file keys on that file too — measured 2026-11-15, one
  * cause class held 64 pushes on unrelated files as a single incident. A row with no file keeps the class-only key.

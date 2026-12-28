@@ -235,8 +235,11 @@ test("serve tuning honors its canonical hard-capped policy instead of the build 
         `v1 ${then} ${id} 1124 25000 5000 30 0\n`);
       // Serve's hard cap is pinned by the operator override (W1-T11130): unset, the shared budget sizes
       // serve and a build daemon alike, and this test could no longer tell the two policies apart.
+      // W1-T19089: the weights are pinned too, so serve's share on the 32 GiB host is over that hard cap whatever
+      // the default fleet list holds. The default list's own share is in the-instances-share-one-host-memory-budget.
       const run = spawnSync("bash", [TUNER, "--container", container, "--state-dir", join(h.root, "cfg")],
-        { encoding: "utf8", env: { ...h.env, RMD_SERVE_MEMORY_LIMIT_MIB: "7680" } });
+        { encoding: "utf8", env: { ...h.env, RMD_SERVE_MEMORY_LIMIT_MIB: "7680",
+          RMD_MEMORY_WEIGHTS: "remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2" } });
       assert.equal(run.status, 0, run.stderr);
       assert.match(run.stdout, new RegExp(`hold at ${policyMiB} MiB \\(policy ${policyMiB}\\)`));
       assert.equal(readFileSync(join(h.cg, "memory.high"), "utf8").trim(), String(policyMiB * MIB));
@@ -468,7 +471,11 @@ test("the tuner discovers full-ID peers with Docker's exact argv before tier-2 o
       // The policy read the tuner makes (W1-T11130) also records each fleet container's cgroup memory.peak,
       // one `docker inspect --format {{.Id}} <fleet name>` per container. Those probes are the only calls
       // allowed beyond the tuner's own; any other argv, or a probe of a non-fleet name, still fails here.
-      const fleetNames = ["remudero-daemon", "remudero-serve", "remudero-console-daemon", "remudero-site-daemon"];
+      const fleetNames = [
+        "remudero-daemon", "remudero-serve", "remudero-console-daemon", "remudero-site-daemon",
+        "remudero-ops-daemon", "remudero-oleyarcade-daemon", "remudero-wreckterra-daemon",
+        "remudero-askthebot-daemon", "remudero-wordisles-daemon", "remudero-wildtrails-daemon", "remudero-neondrift-daemon",
+      ];
       const isPeakProbe = (c: string[]) => c.length === 4 && c[0] === "inspect" && c[1] === "--format" && c[2] === "{{.Id}}" && fleetNames.includes(c[3]!);
       assert.deepEqual(argv[0], ["inspect", "--format", "{{.Id}}", row.current], "the tuner's first call identifies its own container");
       assert.deepEqual(argv.slice(1).filter((c) => !isPeakProbe(c)),

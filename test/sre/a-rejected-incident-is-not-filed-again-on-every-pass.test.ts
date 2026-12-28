@@ -55,17 +55,17 @@ function flowRow(fingerprint: string, atMs: number, hold = "unknown:unnamed"): R
 }
 
 const CAUSE = "own-red:fix-lane:required-checks-red-ci-log-fix-fix-round";
-/** A hand-push intervention's fingerprint: its kind, cause class and most-changed file, as interventionFingerprint hashes them. */
+/** A hand build's fingerprint: its kind, cause class and most-changed file, as interventionFingerprint hashes them. */
 const FP_INTERVENTION = createHash("sha256").update(`intervention\u0000${CAUSE}\u0000src/lib/sweep.ts`, "utf8").digest("hex");
 
-/** The keyed `incident.event` line routeOperatorInterventions writes for one PR-surface hand push (W1-T14005's shape). */
+/** The keyed `incident.event` line routeOperatorInterventions writes for one hand build (W1-T14005's shape). */
 function interventionRow(target: string, atMs: number): Record<string, unknown> {
   return {
     ts: iso(atMs), host: "a607ae02cc14", actor_pid: 151, run_id: `INTERVENTION-${atMs}`, task_id: "INCIDENT", step: "incident.event",
     source: "sre-lane", kind: "intervention", name: CAUSE, fingerprint: FP_INTERVENTION, subject: `cause=${CAUSE} file=src/lib/sweep.ts`,
-    message: `surface=pr action=push target=${target} actor=craigoley cause=${CAUSE} file=src/lib/sweep.ts — a hand action answered a fleet ` +
+    message: `surface=pr action=hand-build target=${target} actor=craigoley cause=${CAUSE} file=src/lib/sweep.ts — a hand action answered a fleet ` +
       "state no lane resolved",
-    intervention_key: `pr|push|${target}|${iso(NOW - 4 * HOUR)}`, actor: "daemon",
+    intervention_key: `pr|hand-build|${target}|${iso(NOW - 4 * HOUR)}`, actor: "daemon",
   };
 }
 

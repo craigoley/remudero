@@ -1201,6 +1201,11 @@ MEM_STATE_FILE="${RMD_ROOT}/state/heartbeat-mem.txt"
 MEM_LINES=""
 MEM_RUNTIME="${RMD_HEARTBEAT_DOCKER:-docker}"
 MEM_CONTAINERS="$("$MEM_RUNTIME" ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null | awk 'NF == 2 && $2 ~ /^remudero-.*daemon$/')" || MEM_CONTAINERS=""
+MEM_STATE_DIRS="$(awk 'function emit() { if (c != "" && d != "") print c, d, n, (r == "" ? "-" : r) }
+  { sub(/[[:space:]]+#.*/, "") } /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { emit(); c = d = r = ""; n = $1; sub(/:$/, "", n); next }
+  /^    container_name:/ { c = $2; gsub(/"/, "", c) } /^    state_dir:/ { d = $2; gsub(/"/, "", d) }
+  /^    github_repo:/ { r = $2; gsub(/"/, "", r) }
+  END { emit() }' "$MEM_REGISTRY" 2>/dev/null)" || MEM_STATE_DIRS=""
 
 mem_cgroup_dir() {
   local d
@@ -1209,11 +1214,13 @@ mem_cgroup_dir() {
   done
 }
 
-# Resolve only runtime mounts, never a registry's planned placement or the host install.
-# The longest destination wins: a code bind can override the parent state-volume bind.
+rmd_mounts() {
+  "$MEM_RUNTIME" inspect "$1" --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' 2>/dev/null
+}
+
+# The longest destination wins: a scratch bind can override the parent state-volume bind.
 rmd_mounted_tree() {
-  local mounts src dest tree="" best=0 code=/home/node/Remudero/remudero
-  mounts="$("$MEM_RUNTIME" inspect "$1" --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' 2>/dev/null)" || return 1
+  local mounts="$1" code="$2" src dest tree="" best=0
   while IFS=$'\t' read -r src dest; do
     case "$src" in /*) : ;; *) continue ;; esac
     case "$dest" in /*) : ;; *) continue ;; esac
@@ -1236,8 +1243,10 @@ if [ -n "$MEM_CONTAINERS" ]; then
   _rmd_issues=""; _rmd_broken=0
   while read -r _rmd_id _rmd_name; do
     [ -n "$_rmd_name" ] || continue
-    _rmd_tsx=unknown; _rmd_entries=unknown
-    if _rmd_tree="$(rmd_mounted_tree "$_rmd_name")" && [ -d "$_rmd_tree" ] && [ -r "$_rmd_tree" ] && [ -x "$_rmd_tree" ]; then
+    _rmd_tsx=unknown; _rmd_entries=unknown; _rmd_tree=""
+    if _rmd_mounts="$(rmd_mounts "$_rmd_name")" &&
+       _rmd_tree="$(rmd_mounted_tree "$_rmd_mounts" /home/node/Remudero/remudero)" &&
+       [ -d "$_rmd_tree" ] && [ -r "$_rmd_tree" ] && [ -x "$_rmd_tree" ]; then
       if [ ! -e "$_rmd_tree/node_modules" ]; then
         _rmd_entries=0
       elif _rmd_listing="$(ls -1A "$_rmd_tree/node_modules" 2>/dev/null)"; then
@@ -1273,11 +1282,6 @@ if [ -n "$MEM_CONTAINERS" ]; then
   # shellcheck disable=SC2046 # one argument per container name, by design
   MEM_ANNOTATIONS="$("$MEM_RUNTIME" inspect $(printf '%s\n' "$MEM_CONTAINERS" | awk '{print $2}') \
     --format '{{.Name}} {{index .HostConfig.Annotations "org.systemd.property.MemoryHigh"}}' 2>/dev/null)" || MEM_ANNOTATIONS=""
-  MEM_STATE_DIRS="$(awk 'function emit() { if (c != "" && d != "") print c, d, n, (r == "" ? "-" : r) }
-    { sub(/[[:space:]]+#.*/, "") } /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { emit(); c = d = r = ""; n = $1; sub(/:$/, "", n); next }
-    /^    container_name:/ { c = $2; gsub(/"/, "", c) } /^    state_dir:/ { d = $2; gsub(/"/, "", d) }
-    /^    github_repo:/ { r = $2; gsub(/"/, "", r) }
-    END { emit() }' "$MEM_REGISTRY" 2>/dev/null)" # container_name state_dir instance github_repo; maintained shell grammar
   MEM_PREV_EPOCH=""; MEM_PREV=""
   if [ -r "$MEM_STATE_FILE" ]; then
     MEM_PREV_EPOCH="$(awk '$1 == "epoch" {print $2; exit}' "$MEM_STATE_FILE" 2>/dev/null)"
@@ -1390,7 +1394,9 @@ fi
 # unless fleet_memory_high_sample=complete. A failed container listing is unknown, never zero.
 FLEET_HIGH_NAMES=unknown; FLEET_HIGH_SUM=unknown; FLEET_HIGH_SAMPLE=unreadable
 FLEET_HIGH_FINITE=unknown; FLEET_HIGH_UNLIMITED=unknown; FLEET_HIGH_UNREADABLE=unknown
+FLEET_PS_READ=0
 if _fleet_ps="$("$MEM_RUNTIME" ps --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)"; then
+  FLEET_PS_READ=1
   _fleet_names=""; _fleet_seen=" "; _fleet_bytes=0
   FLEET_HIGH_FINITE=0; FLEET_HIGH_UNLIMITED=0; FLEET_HIGH_UNREADABLE=0
   while read -r _fleet_id _fleet_name; do
@@ -1825,17 +1831,235 @@ if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ] || [ "${RMD_RUNTIME_HEALTH_WRITE:-}" 
   fi
 fi
 
-# Report automatic GC blocked by .git/gc.log (W1-T2529). Git stops retrying auto-GC while that
-# file exists, even as loose objects accumulate. Publish its actual first line as the reason.
-# This probe only reads the file. Cleanup of the live clone remains an operator action.
-GC_LOG="${INSTALL_DIR}/.git/gc.log"
-if [ -e "$GC_LOG" ]; then
-  GC_VERDICT="DISABLED — .git/gc.log is present, automatic gc will not run until it is removed"
-  GC_DISABLED_REASON="$(head -n 1 "$GC_LOG" 2>/dev/null)"
-  [ -n "$GC_DISABLED_REASON" ] || GC_DISABLED_REASON="(gc.log exists but is empty)"
-else
-  GC_VERDICT="ok"
-  GC_DISABLED_REASON="none"
+# W1-T10751: resolve the live checkout and repos binds. On a failed mount read, use the
+# scratch launch plan, then the state disk, as scratch_live_checkout does for the checkout.
+gc_mount_targets() (
+  local name state_dir mounts checkout repos foreign path planned_checkout planned_repos
+  local code_dest=/home/node/Remudero/remudero repos_dest=/home/node/Remudero/repos
+  local serve_state
+  serve_state="$(awk '$3 == "core" { print $2; exit }' <<< "$MEM_STATE_DIRS")"
+  if [ -r "$INSTALL_DIR/deploy/scratch-mounts.sh" ]; then
+    . "$INSTALL_DIR/deploy/scratch-mounts.sh"
+  fi
+  gc_target() {
+    local kind="$1" mounted="$2" planned="$3" leaf="$4"
+    if [ -n "$mounted" ]; then
+      printf '%s\t%s\tdocker\t%s\n' "$kind" "$name" "$mounted"
+    elif [ -n "$planned" ]; then
+      printf '%s\t%s\tscratch-plan\t%s\n' "$kind" "$name" "$planned"
+    elif [[ "$state_dir" = /* ]]; then
+      printf '%s\t%s\tstate-dir\t%s/%s\n' "$kind" "$name" "${state_dir%/}" "$leaf"
+    else
+      printf 'unknown\t%s\tdocker\tunknown:%s\n' "$name" "$kind"
+    fi
+  }
+  [ -n "$MEM_STATE_DIRS" ] || printf 'unknown\t-\tregistry\tunknown:registry\n'
+  while read -r name state_dir _; do
+    [ -n "$name" ] || continue
+    if [ "$FLEET_PS_READ" = 1 ] && ! awk -v name="$name" '$2 == name { found=1 } END { exit !found }' <<< "$_fleet_ps"; then
+      continue
+    fi
+    checkout=""; repos=""; planned_checkout=""; planned_repos=""
+    if [ "$FLEET_PS_READ" = 1 ] && mounts="$(rmd_mounts "$name")"; then
+      checkout="$(rmd_mounted_tree "$mounts" "$code_dest")" || checkout=""
+      repos="$(rmd_mounted_tree "$mounts" "$repos_dest")" || repos=""
+      if [ "$name" = remudero-serve ]; then
+        # Serve can also share the registered instances' read-only repos binds.
+        for foreign in $(awk '$3 != "core" { print $3 }' <<< "$MEM_STATE_DIRS"); do
+          if path="$(rmd_mounted_tree "$mounts" "/home/node/rmd-instances/$foreign/repos")"; then
+            printf 'repos\t%s\tdocker\t%s\n' "$name" "$path"
+          fi
+        done
+      fi
+    fi
+    if { [ -z "$checkout" ] || [ -z "$repos" ]; } && [[ "$state_dir" = /* ]] &&
+       declare -F scratch_plan >/dev/null && scratch_plan "$state_dir" "$name"; then
+      planned_checkout="$SCRATCH_CODE_DIR"
+      planned_repos="$(rmd_mounted_tree "$SCRATCH_BINDS" "$repos_dest")" || planned_repos=""
+    fi
+    gc_target tree "$checkout" "$planned_checkout" remudero
+    gc_target repos "$repos" "$planned_repos" repos
+  done <<< "$MEM_STATE_DIRS"$'\n'"remudero-serve ${serve_state:--} serve -"
+)
+
+GC_VERDICT="unknown — gc probe unavailable"
+GC_DISABLED_REASON=none
+GC_LINES=""
+if GC_SAMPLE="$(nice -n 19 node - "$(gc_mount_targets)" "$STATE_FILE" "$NOW_ISO" "${RMD_HEARTBEAT_DRY_RUN:-}" <<'GC_PROBE'
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const { dirname, join } = require("node:path");
+const { createHash } = require("node:crypto");
+const [targets, lastBeat, stamp, dryRun] = process.argv.slice(2);
+const stateFile = join(dirname(lastBeat), "heartbeat-gc.json");
+const oneLine = (value) => value.replace(/[\r\n]/g, " ");
+function optional(read) {
+  try { return read(); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+function stat(path) {
+  return fs.lstatSync(path, { throwIfNoEntry: false, bigint: true });
+}
+function entries(path) {
+  return fs.readdirSync(path, { withFileTypes: true });
+}
+
+let previous = {}, stateError;
+try {
+  const stored = optional(() => JSON.parse(fs.readFileSync(stateFile, "utf8")));
+  // heartbeat-last advances after the push. A failed publish cannot establish persistence.
+  if (stored && stored.stamp === optional(() => fs.readFileSync(lastBeat, "utf8").trim())) {
+    previous = stored.trees;
+  }
+} catch (error) {
+  stateError = error.code ?? "invalid snapshot";
+}
+
+const trees = new Map();
+function add(path, name, source, error) {
+  if (!error) {
+    try { path = fs.realpathSync(path); }
+    catch (failure) { error = failure.code; }
+  }
+  if (!trees.has(path)) trees.set(path, { names: new Set(), sources: new Set(), error });
+  const tree = trees.get(path);
+  tree.names.add(name);
+  tree.sources.add(source);
+}
+
+for (const row of targets.split("\n").filter(Boolean)) {
+  const [kind, name, source, path] = row.split("\t");
+  if (kind === "unknown") {
+    add(path, name, source, "mount or registry unavailable");
+  } else if (kind === "tree") {
+    add(path, name, source);
+  } else {
+    try {
+      // Managed clones are immediate children of repos/, alongside non-repository caches.
+      let found = false;
+      for (const entry of entries(path)) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        const child = join(path, entry.name);
+        try {
+          if (!stat(join(child, ".git")) && !stat(join(child, "objects"))) continue;
+          add(child, name, source);
+        } catch (error) {
+          add(child, name, source, error.code);
+        }
+        found = true;
+      }
+      if (!found && source !== "docker") add(path, name, source, "live mount unavailable");
+    } catch (error) {
+      add(path, name, source, error.code);
+    }
+  }
+}
+
+function readTree(path) {
+  const dotGit = join(path, ".git");
+  const dir = stat(dotGit) ? dotGit : path;
+  const objects = join(dir, "objects");
+  const logPath = join(dir, "gc.log");
+  const log = stat(logPath);
+  if (log && !log.isFile()) throw Error("gc.log is not a regular file");
+  const reason = log ? execFileSync("head", ["-n", "1", logPath], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  }).replace(/\n$/, "") : null;
+  const markers = {};
+  function record(rel) {
+    const info = stat(join(dir, rel));
+    if (info) markers[rel] = String(info.mtimeNs);
+  }
+  function refLocks(rel) {
+    for (const entry of optional(() => entries(join(dir, rel))) ?? []) {
+      const child = join(rel, entry.name);
+      if (entry.isDirectory()) refLocks(child);
+      else if (entry.name.endsWith(".lock")) record(child);
+    }
+  }
+  // Keep in step with leftoverCandidates in src/lib/object-reaper.ts.
+  for (const rel of ["objects/maintenance.lock", "gc.pid", "gc.log.lock"]) record(rel);
+  for (const entry of optional(() => entries(join(objects, "pack"))) ?? []) {
+    if (/^tmp_(pack|idx)_/.test(entry.name)) record(join("objects/pack", entry.name));
+  }
+  refLocks("refs");
+  refLocks("logs/refs");
+
+  let count = 0, bytes = 0;
+  for (const prefix of entries(objects)) {
+    if (!/^[a-f0-9]{2}$/.test(prefix.name)) continue;
+    const fanout = join(objects, prefix.name);
+    for (const name of optional(() => fs.readdirSync(fanout)) ?? []) {
+      if (!/^(?:[a-f0-9]{38}|[a-f0-9]{62})$/.test(name)) continue;
+      const file = stat(join(fanout, name));
+      if (file?.isFile()) {
+        count++;
+        bytes += Number(file.size);
+      }
+    }
+  }
+  return { reason, markers, count, bytes };
+}
+
+const current = {}, lines = [];
+const rank = { ok: 0, "first-seen": 1, unknown: 2, UNHEALTHY: 3 };
+let worst, logReason;
+for (const path of [...trees.keys()].sort()) {
+  const { names, sources, error } = trees.get(path);
+  let verdict, detail;
+  try {
+    if (error) throw Error(error);
+    const reading = readTree(path);
+    const before = previous[path];
+    const hasLog = reading.reason !== null;
+    current[path] = { log: hasLog, count: reading.count, bytes: reading.bytes, markers: reading.markers };
+    const leftovers = Object.keys(reading.markers).sort();
+    const persistent = leftovers.filter((rel) => before?.markers?.[rel] === reading.markers[rel]);
+    if (hasLog && before?.log) persistent.unshift("gc.log");
+    verdict = persistent.length ? "UNHEALTHY" : hasLog || leftovers.length ? "first-seen" : "ok";
+    const uncertain = stateError ?? (sources.size === 1 && sources.has("docker") ? undefined : "live mount unavailable");
+    if (uncertain && verdict === "ok") verdict = "unknown";
+    const delta = (key) => before ? String(reading[key] - before[key]) : "unknown";
+    detail = [
+      `gc_log=${hasLog ? "present" : "absent"}`,
+      `leftovers=${leftovers.map((rel) => `${rel}@${reading.markers[rel]}`).join(",") || "none"}`,
+      `persistent=${persistent.join(",") || "none"}`,
+      `loose_count=${reading.count} loose_bytes=${reading.bytes}`,
+      `loose_count_delta=${delta("count")} loose_bytes_delta=${delta("bytes")}`,
+      ...(uncertain ? [`reason=${uncertain}`] : []),
+      ...(hasLog ? [`gc_log_reason=${reading.reason}`] : []),
+    ].join(" ");
+    if (hasLog && (!logReason || rank[verdict] > logReason.rank)) logReason = { text: reading.reason, rank: rank[verdict] };
+  } catch (failure) {
+    verdict = "unknown";
+    detail = `reason=${failure.code ?? failure.message}`;
+  }
+  // The index follows the canonical host path even when another tree appears or disappears.
+  const index = BigInt("0x" + createHash("sha256").update(path).digest("hex").slice(0, 16));
+  lines.push(oneLine(`gc_tree_${index}=${path} mounters=${[...names].sort().join(",")} verdict=${verdict} source=${[...sources].sort().join(",")} ${detail}`));
+  if (!worst || rank[verdict] > worst.rank) worst = { verdict, path, rank: rank[verdict] };
+}
+if (dryRun !== "1") {
+  const tmp = `${stateFile}.tmp.${process.pid}`;
+  try {
+    fs.mkdirSync(dirname(stateFile), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify({ stamp, trees: current }));
+    fs.renameSync(tmp, stateFile);
+  } catch (error) {
+    console.error(`fleet-heartbeat: GC snapshot not saved (${error.code})`);
+    try { optional(() => fs.unlinkSync(tmp)); }
+    catch (cleanupError) { console.error(`fleet-heartbeat: GC snapshot temp retained (${cleanupError.code})`); }
+  }
+}
+console.log(worst ? oneLine(worst.verdict === "ok" ? "ok" : `${worst.verdict} — ${worst.path}`) : "unknown — no mounted trees");
+console.log(logReason ? oneLine(logReason.text) : "none");
+for (const line of lines) console.log(line);
+GC_PROBE
+)"; then
+  GC_VERDICT="${GC_SAMPLE%%$'\n'*}"
+  GC_SAMPLE="${GC_SAMPLE#*$'\n'}"
+  GC_DISABLED_REASON="${GC_SAMPLE%%$'\n'*}"
+  [[ "$GC_SAMPLE" != *$'\n'* ]] || GC_LINES=$'\n'"${GC_SAMPLE#*$'\n'}"
 fi
 
 # ── probe: refs of the install clone that name an object it lacks (W1-T13410) ──
@@ -2328,7 +2552,7 @@ host_install_tsx=${TSX_PRESENT}${RMD_INSTANCE_LINES}
 install_head_sha=${INSTALL_SHA}
 runtime_contract_verdict=${RUNTIME_HEALTH_VERDICT}
 gc_verdict=${GC_VERDICT}
-gc_disabled_reason=${GC_DISABLED_REASON}
+gc_disabled_reason=${GC_DISABLED_REASON}${GC_LINES}
 unresolvable_refs=${UNRESOLVABLE_REFS}
 unresolvable_ref_first=${UNRESOLVABLE_REF_FIRST}
 config_root=${RMD_ROOT}

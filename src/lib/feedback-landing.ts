@@ -11,6 +11,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { execFileRouted } from "./spawn-helper.js";
 import { secretScanArgs } from "./worktree-git.js";
+import { retryFetchRefLock, retryFetchRefLockAsync } from "./git-fetch-retry.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -92,6 +93,8 @@ export interface CiLearningFilingResult {
   git?: LandingGitMeter;
   /** W1-T9753: paths the landing refused to carry forward because main changed them too. */
   carryRefused?: FeedbackRefusal[];
+  /** Why the landing carried nothing, when it says. */
+  error?: string;
 }
 
 const FEEDBACK_REL_DIR = "plan/feedback";
@@ -398,7 +401,7 @@ function defaultGit(root: string): GitExec {
     });
     const scan = secretScanArgs(args);
     if (scan) run(scan);
-    return run(args);
+    return retryFetchRefLock(args, () => run(args));
   };
 }
 
@@ -426,7 +429,7 @@ function defaultGitAsync(root: string, exec: typeof execFileRouted = execFileRou
     });
     const scan = secretScanArgs(args);
     if (scan) await run(scan);
-    return run(args);
+    return retryFetchRefLockAsync(args, () => run(args));
   };
 }
 
@@ -744,7 +747,7 @@ function ciLearningPrBody(unlanded: string[], content?: LandingContent): string 
   ].join("\n");
 }
 
-function ciLearningShardRelDir(checkoutRoot: string): string {
+export function ciLearningShardRelDir(checkoutRoot: string): string {
   return relative(checkoutRoot, join(resolveRepoLayout(checkoutRoot).planDir, "tasks.d"));
 }
 
@@ -2893,7 +2896,7 @@ export function ciLearningPendingOrigins(stateRoot: string, checkoutRoot: string
   return [...origins].sort();
 }
 
-function ciLearningShardRelPath(draft: CiLearningShardDraft, taskId: string, shardRelDir: string): string {
+export function ciLearningShardRelPath(draft: CiLearningShardDraft, taskId: string, shardRelDir: string): string {
   const stem = kebabSlug(draft.title, CI_LEARNING_SLUG_MAX).replace(/-+$/, "");
   return `${shardRelDir}/${taskId}${stem ? `-${stem}` : ""}.yaml`;
 }
@@ -3073,7 +3076,7 @@ function* ciLearningLandingSteps(
     // Best-effort acknowledgement only; pending bytes remain retryable.
   }
   const carryRefused = landing.refused?.length ? { carryRefused: landing.refused } : {};
-  if (!landing.landed || landing.error) return { filed: [], skipped, refused, ...carryRefused, git: meter };
+  if (!landing.landed || landing.error) return { filed: [], skipped, refused, ...carryRefused, git: meter, ...(landing.error ? { error: landing.error } : {}) };
 
   const landed = new Set(landing.files);
   const filed = inputs
