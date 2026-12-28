@@ -101,7 +101,7 @@ test("W1-T4396: a source pull request still leaves the slow tier to coverage-rat
   // A test-only pull request (not SOURCE, not established) still runs the PR form of the tier.
   const testOnly = runJob("pull_request", "TEST_ONLY");
   assert.equal(testOnly.outputs.class, "TEST_ONLY");
-  assert.match(testOnly.calls, /^npm run --silent test:slow -- --shard 1\/2 --base origin\/main$/m);
+  assert.match(testOnly.calls, /^npm run --silent test:slow -- --shard 1\/2 --base origin\/main --retry$/m);
   assert.doesNotMatch(testOnly.calls, /test-with-retry/);
 });
 

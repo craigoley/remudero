@@ -2,6 +2,7 @@
 // operator answer was applied for six days, and the only sign was a ledger row per pass. These suites drive the real
 // `buildSweepHook` and the real async issue gateway over a `gh` stand-in, and the watch itself over a recording
 // gateway. FIXTURES ONLY: the ledger, the state root and `gh` live in throwaway directories.
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -22,7 +23,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { withGhShim, type GhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for fixture/repo.
-process.env.RMD_ESCALATION_REPOSITORY ??= "fixture/repo";
+escalateIntoPrivate("fixture/repo");
 
 const ISSUE_URL = "https://github.com/fixture/repo/issues/77";
 /** What the real reader rethrows when an issue body cannot be read (W1-T11405 names the stage and the kind). */

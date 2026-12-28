@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +12,7 @@ import { ghIssueGateway } from "#src/lib/escalate.js";
 import { defaultGitCapture, defaultPushExec, gitPushRunBranch } from "#src/lib/git-push.js";
 import { LiveWriteBlockedError, withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for acme/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "acme/remudero";
+escalateIntoPrivate("acme/remudero");
 
 /** ghPrMergeSquash requires the closing-reference guard; these tests are about the merge call itself. */
 const CLEAN_GUARD = () => ({ state: "clean" as const, defused: [] });

@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ import { buildSweepEffects, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, typ
 import { ghShim } from "./helpers/gh-shim.js";
 import { capStrikeLadderNote, decideStrikeLadderRung, hasUnspentLadderRefresh, latestStrikeLadderAttempt, strikeCauseKey } from "../src/lib/strike-ladder.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for acme/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "acme/remudero";
+escalateIntoPrivate("acme/remudero");
 
 const NOW = Date.now();
 const stamp = (offset = 0) => new Date(NOW + offset).toISOString();

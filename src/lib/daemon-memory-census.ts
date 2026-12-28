@@ -82,6 +82,13 @@ export const DAEMON_MEMORY_CALIBRATION: Readonly<Record<string, CensusCalibratio
     entries: 12000,
     census_sha: "27d1f36d8d59",
     census_date: "2026-10-15"
+  },
+  "source-maps.mapping-byte": {
+    per_entry_bytes: 21.891249970690797,
+    entries: 68621793,
+    spread: 0.038651996351432016,
+    census_sha: "7e6b494e4f8f",
+    census_date: "2026-12-28"
   }
 };
 // census-calibration:end
@@ -199,9 +206,9 @@ export function censusHolder(name: string, kind: string, calibrationKey: string,
  * spawn, worker-heaps.ts spawnSite) parses and KEEPS the map of each module on it, for the life of the isolate.
  * OBSERVED offline by the W1-T9091 builder at a5d569886: all 587 maps add +134.5 MiB of heap. No public API sizes
  * Node's cache, and asking it (module.findSourceMap) would parse the very maps being counted. W1-T9822: the stack
- * formatter counts them instead (source-map-count.ts), so the holder is the maps PARSED x the census's per-map bytes
- * (`parts.formatted_frames`, a lower bound: see that file), and the census's UPPER BOUND (every map of the daemon's
- * module graph, `parts.upper_bound`) only when there is no count. Zero once source maps are off.
+ * formatter counts them instead (source-map-count.ts). Each map contributes its encoded mappings times the measured
+ * expansion ratio, or the measured per-module bytes if the map has no usable length. The count is a lower bound
+ * (`parts.formatted_frames`), with the module-graph ceiling (`parts.upper_bound`) used when no count is available.
  */
 export function sourceMapCacheHolder(enabled: () => boolean = () => process.sourceMapsEnabled,
   table: Readonly<Record<string, CensusCalibration>> = DAEMON_MEMORY_CALIBRATION,
@@ -211,10 +218,22 @@ export function sourceMapCacheHolder(enabled: () => boolean = () => process.sour
     kind: "source-maps",
     size: (): DaemonHolderSize => {
       if (!enabled()) return { entries: 0, bytes: 0, basis: "census", parts: { source_maps_enabled: 0 } };
-      const count = parsed().parsed;
+      const reading = parsed();
+      const count = reading.parsed;
       const estimate = censusEstimate("source-maps.module", count ?? table["source-maps.module"]?.entries ?? 0, table);
       if (!estimate) return { entries: 0, bytes: 0, basis: "census", parts: { uncalibrated: 1 } };
-      return { ...estimate, parts: count === undefined ? { upper_bound: 1 } : { formatted_frames: 1 } };
+      if (count === undefined) return { ...estimate, parts: { upper_bound: 1 } };
+
+      const byMapBytes = censusEstimate("source-maps.mapping-byte", reading.sized?.mappingBytes ?? 0, table);
+      if (!byMapBytes) return { ...estimate, parts: { formatted_frames: 1 } };
+      const sized = reading.sized?.maps ?? 0;
+      const fallback = count - sized;
+      const fallbackBytes = Math.round(fallback * table["source-maps.module"]!.per_entry_bytes);
+      return {
+        ...estimate, bytes: byMapBytes.bytes + fallbackBytes,
+        calibration: sized > 0 ? byMapBytes.calibration : estimate.calibration,
+        parts: { formatted_frames: 1, sized_by_map_bytes: sized, per_module_fallback: fallback },
+      };
     },
   };
 }

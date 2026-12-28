@@ -5,6 +5,7 @@
  * withhold and refuse; and a non-review merge between the last healthy sha and the offending one,
  * which must not be blamed. Every effect is an injected fake: no test here posts a status or a PR.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -27,7 +28,7 @@ import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for acme/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "acme/remudero";
+escalateIntoPrivate("acme/remudero");
 
 const REPO_URL = "https://github.com/acme/remudero/pull";
 /** A fixture module's import line, spelled so this file's own text carries no relative specifier. */

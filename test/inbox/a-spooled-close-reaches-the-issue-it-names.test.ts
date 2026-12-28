@@ -7,6 +7,7 @@
  * W1-T18954: a product's daemon posts its queued host alerts through its product's route. Until then it asked for the
  * route of the checkout it runs from, which names none, so no such alert was posted, and each pass wrote a row.
  */
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,6 +72,8 @@ function steps(dir: string): Array<Record<string, unknown> & { step: string }> {
   const path = join(dir, "ledger.ndjson");
   return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown> & { step: string }) : [];
 }
+
+confirmPrivateRepositories("ops/private");
 
 const escalation: Escalation = {
   class: "BLOCKED",
