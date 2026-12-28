@@ -20,6 +20,8 @@
 # unrunnable (FETCH_HEAD read-only; rmd not on PATH), which is P88's verb gap.
 # R157: W1-T19514 (#24993), W1-T18912 (#25006), W1-T19551 (#25019) and W1-T18988 (#25012) each ask for a census rerun
 # after the harness commits, because the new test exists on disk but is not yet tracked.
+# R158: W1-T18944 (#25063) asks for a fixture-copy census rerun because the new test is untracked, and W1-T18948 (#25069)
+# for a plan-cleanliness rerun after the harness commit.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
 status: open

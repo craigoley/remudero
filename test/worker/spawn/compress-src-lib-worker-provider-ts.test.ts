@@ -131,3 +131,24 @@ test("W1-T19088: comment compression preserves executable code", () => {
   assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
   assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
 });
+
+test("W1-T19641: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/lib/worker-provider.ts", import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/lib/worker-provider.ts"), "utf8"));
+  const previous = snapshot(before);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T19641: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/lib/worker-provider.ts", import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/lib/worker-provider.ts"), "utf8"));
+  const previous = snapshot(before);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+  t.diagnostic(`comment lines: ${previous.commentLines} -> ${actual.commentLines}; bytes: ${previous.commentBytes} -> ${actual.commentBytes}`);
+});

@@ -1,4 +1,4 @@
-import { SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials-fix-lineage.js";
+import { FIX_LINEAGE_SITE_SCHEMA, SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials-fix-lineage.js";
 /**
  * lib/field-trials-site-import.ts — W1-T10832: THE DAILY FIELD NOTE REACHES THE SITE AS ONE OWNER-REVIEWED PR.
  *
@@ -124,7 +124,8 @@ function writeFixLineage(siteDir: string, source: SiteFixLineageSource, nowIso: 
   if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
   const consent = consentAtFromReceipts(source.receipts, nowIso);
   if ("reason" in consent) return { state: "not-written", reason: consent.reason };
-  writeFileSync(join(siteDir, SITE_FIX_LINEAGE_FILE), JSON.stringify(source.derivation.input, null, 2) + "\n");
+  writeFileSync(join(siteDir, SITE_FIX_LINEAGE_FILE), JSON.stringify({ schema: FIX_LINEAGE_SITE_SCHEMA,
+    consent: { by: "owner", at: consent.at }, ...source.derivation.input }, null, 2) + "\n");
   return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
 }
 
