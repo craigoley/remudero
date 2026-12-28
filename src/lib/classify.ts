@@ -124,6 +124,7 @@ const USAGE_LIMIT_TEXT_PATTERNS: RegExp[] = [
   /your workspace is out of credits\b/i,
   /you hit your spend cap set (?:in|by the owner of) your workspace\b/i,
   /to use codex with your chatgpt plan, upgrade to plus\b/i,
+  /\byou have hit your weekly limit\b/i,
 ];
 
 /** Extracted from a usage-limit refusal: what it said, and when it says the window reopens. */
@@ -149,7 +150,7 @@ export interface UsageLimitRefusal {
  * validator whose rejection has never been exercised is the exact shape that ratchet exists to
  * catch, and this one decides whether a resume time is believed at all.
  */
-export const USAGE_WINDOW_RESET_RE = /resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]{1,16})\))?/i;
+export const USAGE_WINDOW_RESET_RE = /resets?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]{1,16})\)|(UTC)\b(?!\s*[+-]\d))?/i;
 
 /**
  * Recognise a usage/session-window refusal in one attempt's evidence, and extract its stated
@@ -170,7 +171,7 @@ export function detectUsageLimitRefusal(text: string | undefined, nowMs: number)
   if (!reset) return out;
   out.resetsAtText = reset[0].replace(/^resets?\s+/i, "").trim();
 
-  const zone = (reset[4] ?? "").trim().toUpperCase();
+  const zone = (reset[4] ?? reset[5] ?? "").trim().toUpperCase();
   if (zone !== "UTC") return out; // never invent a zone — see resetsAtMs's doc
 
   let hour = Number(reset[1]);
