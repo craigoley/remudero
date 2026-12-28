@@ -338,7 +338,7 @@ test("W1-T18137 criterion 2: a spread-first env stays clean and a multi-line pre
 test("W1-T18137 criterion 3: the census header states the stub-dir prepend is judged", () => {
   // @source-text-subject: this criterion checks the census header's description.
   const [header] = readFileSync(new URL(import.meta.url), "utf8").split("*/", 1);
-  assert.match(header!, /prepends a stub dir to PATH .* is also read as hand-built/);
+  assert.match(header!, /prepends a stub dir to PATH on one line or across lines is also read as hand-built/);
   assert.doesNotMatch(header!, /census does not judge/);
 });
 
