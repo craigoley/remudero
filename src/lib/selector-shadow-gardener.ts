@@ -843,8 +843,8 @@ export function selectorShadowReport(runs: readonly SelectorShadowRun[], fullSui
   return selectorShadowWindowReport(runs.map((run) => selectorShadowReading(run)), fullSuiteSize);
 }
 
-/** W1-T5925: the durable store. Rotation never archives this step (DECISION_RELEVANT_LEDGER_STEPS),
- *  so the live ledger holds every observation the fold reads, bounded by MAX_RETAINED_LINES_PER_STEP. */
+/** W1-T5925: the durable store is the live ledger and its archives together. A rotation leaves these rows in the archive alone
+ *  (RETIRED_LEDGER_STEPS), so read the step with {@link readSelectorShadowObservations}, never from the live file. */
 export const SELECTOR_SHADOW_OBSERVATION_STEP = "selector-shadow.observation";
 const SELECTOR_SHADOW_OBSERVATION_LINE = /"step":"selector-shadow\.observation"/;
 
@@ -900,12 +900,12 @@ export const SELECTOR_SHADOW_OBSERVATION_DIGEST_VERSION = "1";
 
 /** Every stored observation in the ledger UNION, oldest first, the first row per run winning; a row that
  *  does not parse is counted. An unreadable ledger file throws: a report folded over a partial store would
- *  read as less evidence. Rotation keeps only the newest MAX_RETAINED_LINES_PER_STEP rows of the step live,
- *  so a live-only read was a rolling window that could never accumulate: OBSERVED 2026-11-04 on the fleet
+ *  read as less evidence. A live-only read was a rolling window
+ *  that could never accumulate, and since W1-T19708 a rotation carries none of these rows: OBSERVED 2026-11-04 on the fleet
  *  host, 118 live runs against 2631 in the union. A pass is a fresh child, so each archive is answered from
  *  its durable digest and only a rotation cut since the last pass is decompressed. */
 export function readSelectorShadowObservations(stateDir: string): { observations: SelectorShadowObservation[]; unreadable: number } {
-  // ledger-read-intent: union — rotation retains only the newest rows of the step live.
+  // ledger-read-intent: union — rotation carries no row of the step.
   const read = readLedgerUnionRecordsSync(stateDir, {
     pattern: SELECTOR_SHADOW_OBSERVATION_LINE, step: SELECTOR_SHADOW_OBSERVATION_STEP, refuseIncomplete: true,
     rotationRecords: ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => row.step === SELECTOR_SHADOW_OBSERVATION_STEP),

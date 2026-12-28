@@ -174,10 +174,12 @@ let childHeapGrowingPercent: number | undefined;
  * The node flags that start a run child or an automated retro child under the daemon's growth percent. NODE_OPTIONS
  * refuses `--heap-growing-percent`, so before this a child grew at V8's default factor: OBSERVED 2026-10-19, a run child
  * peaked at 915 MB and an automated retro child at 1.58 GB, then held 565 MB and 687 MB in swap while idle. The flag
- * goes on the child's own command line. Empty in a process that never applied the policy.
+ * goes on the child's own command line. Children pass on their own startup growth flag when no policy was recorded.
  */
 export function childHeapPolicyArgs(): string[] {
-  return childHeapGrowingPercent === undefined ? [] : [heapGrowingFlag(childHeapGrowingPercent)];
+  return childHeapGrowingPercent === undefined
+    ? process.execArgv.filter((arg) => arg.startsWith("--heap-growing-percent="))
+    : [heapGrowingFlag(childHeapGrowingPercent)];
 }
 
 /**

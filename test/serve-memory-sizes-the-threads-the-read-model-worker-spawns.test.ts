@@ -31,6 +31,7 @@ const nested = memory as unknown as {
 
 const MB = 1024 ** 2;
 const USAGE: NodeJS.MemoryUsage = { rss: 3_000 * MB, heapTotal: 600 * MB, heapUsed: 500 * MB, external: 14 * MB, arrayBuffers: 6 * MB };
+const sampleOptions = { usage: () => USAGE, headroom: () => undefined, readStatus: () => "VmSwap:\t0 kB\n" };
 const OWN = `${memory.WORKER_HEAP_PREFIX}read-model-worker:spawn`;
 const VIEWS = `${memory.WORKER_HEAP_PREFIX}read-model-worker:spawnViews`;
 const LEDGER_ROW = `${JSON.stringify({ ts: "2026-10-03T19:17:20.000Z", step: "run.start", task_id: "W1-T1" })}\n`;
@@ -64,7 +65,7 @@ test("W1-T5480: a real read-model worker's views thread is sized on serve's samp
   handle.start();
   // The first request waits in the port while the worker loads; a thread not yet online reads unsized.
   let readings: HolderReading[] = [];
-  for (let read = 0; read < 4 && !(sized(named(readings, OWN)) && sized(named(readings, VIEWS))); read += 1) {
+  for (let read = 0; read < 4 && !(sized(named(readings, OWN)) && sized(named(readings, VIEWS)) && readings.every(sized)); read += 1) {
     if (read > 0) await sleep(250);
     readings = await memory.readWorkerHeaps(book.live(), 5_000);
   }
@@ -75,9 +76,11 @@ test("W1-T5480: a real read-model worker's views thread is sized on serve's samp
   assert.equal(views?.entries, 1);
   assert.notDeepEqual(Object.keys(views?.parts ?? {}), Object.keys(own?.parts ?? {}), "a part per nested thread, by its own thread id");
 
-  const sample = memory.sampleServeMemory([], { usage: () => USAGE, headroom: () => undefined, workerHeaps: readings });
-  const unnested = memory.sampleServeMemory([], { usage: () => USAGE, headroom: () => undefined, workerHeaps: readings.filter((reading) => reading !== views) });
+  const sample = memory.sampleServeMemory([], { ...sampleOptions, workerHeaps: readings });
+  const unnested = memory.sampleServeMemory([], { ...sampleOptions, workerHeaps: readings.filter((reading) => reading !== views) });
   assert.ok(sample.holders.some((holder) => holder.name === VIEWS && holder.kind === "worker-heap"), "the views thread is a holder on the serve.memory row");
+  assert.ok(sample.unattributed_bytes !== undefined, sample.unattributed_omitted);
+  assert.ok(unnested.unattributed_bytes !== undefined, unnested.unattributed_omitted);
   assert.equal(unnested.unattributed_bytes - sample.unattributed_bytes, views?.bytes, "its bytes are subtracted from unattributed_bytes");
 });
 
@@ -120,7 +123,7 @@ test("W1-T5480: a thread that never answers for its own threads is named unsized
   assert.ok(sized(named(readings, `${memory.WORKER_HEAP_PREFIX}probe:spawn`)), "the thread's own heap is still read");
   assert.equal(unsized?.bytes, 0);
   assert.match(unsized?.error ?? "", new RegExp(`thread ${silent.threadId}'s own threads unsized: no answer within 300ms`));
-  const sample = memory.sampleServeMemory([], { usage: () => USAGE, headroom: () => undefined, workerHeaps: readings });
+  const sample = memory.sampleServeMemory([], { ...sampleOptions, workerHeaps: readings });
   assert.ok(sample.holders.some((holder) => holder.name === unsized?.name && holder.error), "the sample carries the unsized reading by name");
 });
 
@@ -175,8 +178,9 @@ test("nested heap deadlines release every timed-out resolver and preserve unsize
     assert.equal((unsized as memory.WorkerHeapReading).used_bytes, undefined, "unknown used heap stays absent");
     assert.equal(named(readings, `${memory.WORKER_HEAP_PREFIX}probe:deadline`)?.bytes, 1088, "control: the parent's heap was sized");
     assert.equal(probe.waiting.size, 0, "a completed timeout must release its resolver");
-    assert.equal(memory.sampleServeMemory([], { usage: () => USAGE, headroom: () => undefined, workerHeaps: readings }).unattributed_bytes,
-      USAGE.rss - USAGE.heapTotal - USAGE.external - 1088, "unknown nested bytes remain unattributed");
+    const row = memory.sampleServeMemory([], { ...sampleOptions, workerHeaps: readings });
+    assert.equal(Object.hasOwn(row, "unattributed_bytes"), false);
+    assert.match(row.unattributed_omitted ?? "", /own threads unsized: no answer within 50ms/);
   }
   assert.equal(probe.requests.length, 3, "every sample still asks the worker");
 });
@@ -251,8 +255,9 @@ function assertNativeUnsized(readings: memory.WorkerHeapReading[], reason: RegEx
   assert.match(reading.error ?? "", reason);
   assert.equal(reading.used_bytes, undefined, "an unread heap has no fabricated used size");
   assert.equal(Object.values(reading.parts ?? {})[0]?.used_bytes, undefined);
-  assert.equal(memory.sampleServeMemory([], { usage: () => USAGE, headroom: () => undefined, workerHeaps: readings }).unattributed_bytes,
-    USAGE.rss - USAGE.heapTotal - USAGE.external, "unknown worker bytes remain unattributed");
+  const row = memory.sampleServeMemory([], { ...sampleOptions, workerHeaps: readings });
+  assert.equal(Object.hasOwn(row, "unattributed_bytes"), false);
+  assert.equal(row.unattributed_omitted, `worker-heap-unread:${reading.name}:${reading.error}`);
 }
 
 test("native heap samples keep one underlying request across repeated timeouts", async (t) => {

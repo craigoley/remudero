@@ -29,6 +29,8 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
+  // W1-T8621: a busy run writes several a minute, so a count of rows would drop the newest one of a run gone quiet.
+  ["worker.state", (row: Record<string, unknown>) => String(row.run_id)],
 ]);
 
 /**
