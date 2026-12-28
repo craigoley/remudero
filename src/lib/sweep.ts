@@ -21154,8 +21154,8 @@ export interface SweepDeps {
    *  `undefined` means the PR is no longer open. A THROW is a failed read: the guard stands down naming
    *  the error, and never falls back to the stale snapshot. Omitted, the guard stands down as before. */
   rereadPrAtAct?: (pr: OpenPrView) => OpenPrView | undefined | Promise<OpenPrView | undefined>;
-  /** W1-T7734 — when the read generation this pass acts on was PUBLISHED (the read plane's
-   *  `publishedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
+  /** W1-T7734 — when the read for the generation this pass acts on started (the read plane's
+   *  `readStartedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
    *  acted on. Omitted, the age is measured from the pass's own start. */
   snapshotPublishedAtMs?: number;
   /** W1-T15341 — when the read of the open-PR list this pass decides from STARTED. `sweep.disposed` rows

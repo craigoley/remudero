@@ -1440,8 +1440,8 @@ export function servedOpenPrViews(
     const generation = published();
     const startedAtMs = tickStartedAtMs();
     if (read !== "pass" || !generation || startedAtMs === undefined) return undefined;
-    if (generation.publishedAtMs < startedAtMs || generation.facts.openPrError !== undefined) return undefined;
-    return Object.assign(Promise.resolve(structuredClone(generation.facts.openPrViews)), { servedReadStartedAtMs: generation.publishedAtMs });
+    if (generation.readStartedAtMs < startedAtMs || generation.facts.openPrError !== undefined) return undefined;
+    return Object.assign(Promise.resolve(structuredClone(generation.facts.openPrViews)), { servedReadStartedAtMs: generation.readStartedAtMs });
   };
 }
 
@@ -2897,12 +2897,12 @@ export async function daemonCommand(
       log("auto_triage.repair_snapshot_unavailable", {
         reasonCode: tickReadGeneration === undefined ? "unpublished-generation" : !generation ? "stale-generation" : "open-pr-read-error",
         generation: tickReadGeneration?.generation ?? null,
-        read_started_at_ms: tickReadGeneration?.publishedAtMs ?? null,
+        read_started_at_ms: tickReadGeneration?.readStartedAtMs ?? null,
         settled_at_ms: tickReadGeneration?.settledAtMs ?? null,
       });
       return undefined;
     }
-    return { owner: target.owner, repo: target.repo, asOfMs: generation.publishedAtMs, prs: generation.facts.openPrViews };
+    return { owner: target.owner, repo: target.repo, asOfMs: generation.readStartedAtMs, prs: generation.facts.openPrViews };
   } }) : undefined;
   // W1-T1040: posture drift check, self-target only: its baseline lives under this `config.root`.
   const githubPostureHooks = target.isSelf ? buildGithubPostureDaemonHooks({ config }) : undefined;
@@ -3095,9 +3095,9 @@ export async function daemonCommand(
       lastProj = projection;
       boardOpenPrCount.reset();
       lastOpenRows = snapshot.facts.openBranches;
-      lastOpenRowsAtMs = snapshot.publishedAtMs;
+      lastOpenRowsAtMs = snapshot.readStartedAtMs;
       boardOpenPrCount.observe(lastOpenRows);
-      lastPublishedRead = { atMs: snapshot.publishedAtMs,
+      lastPublishedRead = { atMs: snapshot.readStartedAtMs,
         merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
     };
     const restorePublicDispatchProjection = (): MergedSet | undefined => {

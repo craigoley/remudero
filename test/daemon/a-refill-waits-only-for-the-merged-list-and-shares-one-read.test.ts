@@ -82,7 +82,7 @@ function daemon(t: TestContext) {
   const clock = { ms: Date.now() };
   const requests: Request[] = [];
   const answers: Array<(n: number) => Promise<unknown>> = [];
-  const generation = (n: number, merged: string[] = [], creditUpdates: unknown[] = []) => ({ generation: n, source: "worker", publishedAtMs: clock.ms, settledAtMs: clock.ms,
+  const generation = (n: number, merged: string[] = [], creditUpdates: unknown[] = []) => ({ generation: n, source: "worker", readStartedAtMs: clock.ms, settledAtMs: clock.ms,
     facts: { plan: undefined, projection: ["A", "B"].map((id) => [id, { merged: merged.includes(id), ...(merged.includes(id) ? {} : { prState: "OPEN", prNumber: n }) }]),
       openBranches: [], creditUpdates, openPrViews: [] } });
   const effects = { ledgerPath, runId: "refill-read", readLedger: () => [], readActiveWorkerCount: () => 0, arm: () => assert.fail("arm"),
