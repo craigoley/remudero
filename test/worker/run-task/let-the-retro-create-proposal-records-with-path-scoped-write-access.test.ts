@@ -1,12 +1,17 @@
-// W1-T15434: the retro creates one file per proposal under plan/proposals.d/, so its Claude surface carries `Write`,
-// limited to that directory by a PreToolUse hook on the spawn. No other lane gains a tool or a write scope.
+// W1-T15434: the retro creates one file per proposal under plan/proposals.d/, so its Claude and cash surfaces carry `Write`,
+// limited to that directory by the shared scope check. No other lane gains a tool or a write scope.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Options } from "@anthropic-ai/claude-agent-sdk";
 
+import { fixedClock } from "#src/lib/clock.js";
+import type { Config } from "#src/lib/config.js";
+import * as cashProvider from "#src/lib/worker-provider.js";
+import { openWeightWritablePath, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
+import { writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   CLAUDE_BIN_ENV_OVERRIDE,
@@ -83,10 +88,15 @@ function worktree(t: TestContext): { cwd: string; outside: string } {
   return { cwd, outside };
 }
 
-test("retro proposal creation is granted only for plan/proposals.d and other paths remain refused", async (t) => {
+test("W1-T19047 criterion 8: writeScopeRefusal admits a record under plan/proposals.d and refuses MASTER-PLAN.md", async (t) => {
   const { cwd, outside } = worktree(t);
   const options = await sdkOptions(t, { cwd, tools: [...resolveDispatchLaneToolBound("retro")], ...dispatchLaneWriteFields("retro") });
   assert.ok((options.tools as string[]).includes("Write"), "the retro is offered Write");
+
+  assert.equal(writeScopeRefusal(cwd, ["plan/proposals.d"], "plan/proposals.d/P999-new.yaml"), undefined);
+  const refusal = "Write is limited to plan/proposals.d/ in this worktree (W1-T15434); change an existing file elsewhere with Edit";
+  assert.equal(writeScopeRefusal(cwd, ["plan/proposals.d"], "MASTER-PLAN.md"), refusal);
+  assert.equal(await denial(options, "Write", "MASTER-PLAN.md"), refusal);
 
   const record = join(cwd, "plan", "proposals.d", "P999-new.yaml");
   assert.equal(await denial(options, "Write", record), undefined, "a new record is permitted");
@@ -187,8 +197,7 @@ async function driveRetro(t: TestContext, inspect: (args: SpawnWorkerArgs) => Pr
 }
 
 test("retro proposal write access stays path scoped to the retro lane", async (t) => {
-  // The cash diversion gets no Write at all: its adapter has no directory limit to enforce.
-  assert.equal(cashDivertToolsForLane("retro")?.includes("Write"), false);
+  assert.equal(cashDivertToolsForLane("retro")?.includes("Write"), true);
 
   const spawns: Array<{ resumed: boolean; record: string | undefined; source: string | undefined }> = [];
   await driveRetro(t, async (args) => {
@@ -205,4 +214,142 @@ test("retro proposal write access stays path scoped to the retro lane", async (t
     assert.equal(spawn.record, undefined, "the record is permitted");
     assert.match(spawn.source ?? "permitted", /Write is limited to plan\/proposals\.d\//);
   }
+});
+
+
+const CASH_ENV = {
+  RMD_OPENWEIGHT_API_KEY: "fixture-only-key",
+  RMD_FOUNDRY_CLAUDE_API_KEY: "fixture-only-key",
+  RMD_FOUNDRY_CLAUDE_ENDPOINT: "https://foundry.example.test/anthropic",
+};
+const PROPOSAL = "plan/proposals.d/nested/P999-new.yaml";
+const RECORD = "id: P999\ntitle: bounded proposal\n";
+
+function cashConfig(root: string): Config {
+  return { root, claudeBin: "/unused", dailyCapUsd: 25,
+    workerProviders: { enabled: ["claude", "codex", "cash"], cashFallbackWhenBlocked: true,
+      cashEndpoint: "https://openai.example.test/" } };
+}
+
+/** Two provider dialects, with the real tool result fed into the next request. */
+function writeConversation(model: string, paths: string[]) {
+  const foundry = model.startsWith("claude-");
+  const requests: Array<{ tools: Array<{ name?: string; function?: { name: string } }>; messages: Array<{
+    role: string; content: string | Array<{ type: string; content: string }>;
+  }> }> = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    const path = paths[requests.length - 1];
+    const payload = foundry
+      ? { id: `msg-${requests.length}`, stop_reason: path ? "tool_use" : "end_turn",
+        content: path ? [{ type: "tool_use", id: `write-${requests.length}`, name: "write_file", input: { path, content: RECORD } }]
+          : [{ type: "text", text: "proposal handled" }], usage: { input_tokens: 100, output_tokens: 20 } }
+      : { id: `chat-${requests.length}`, choices: [{ message: path ? { tool_calls: [{ id: `write-${requests.length}`,
+        type: "function", function: { name: "write_file", arguments: JSON.stringify({ path, content: RECORD }) } }] }
+        : { content: "proposal handled" }, finish_reason: path ? "tool_calls" : "stop" }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 } };
+    return new Response(JSON.stringify(payload), { status: 200 });
+  };
+  const toolResult = (turn: number): unknown => {
+    const message = requests[turn]!.messages.at(-1)!;
+    if (typeof message.content === "string") return JSON.parse(message.content);
+    assert.equal(message.content[0]!.type, "tool_result");
+    return JSON.parse(message.content[0]!.content);
+  };
+  return { requests, fetchImpl, toolResult };
+}
+
+async function cashWrites(t: TestContext, model: string, paths: string[]) {
+  const { cwd } = worktree(t);
+  const conversation = writeConversation(model, paths);
+  const result = await spawnOpenWeightWorker({ cwd, workerHome: join(cwd, "home"), prompt: "create a proposal record",
+    tools: [...cashDivertToolsForLane("retro")!], ...dispatchLaneWriteFields("retro"),
+    maxTurns: paths.length + 1, cashSqueezed: true, env: CASH_ENV, fetchImpl: conversation.fetchImpl,
+  }, cashConfig(cwd), { model, effort: "low" });
+  assert.equal(result.isError, false, result.stderr);
+  assert.equal(result.text, "proposal handled");
+  assert.equal(result.numTurns, paths.length + 1);
+  assert.equal(conversation.requests.length, paths.length + 1);
+  return { cwd, ...conversation };
+}
+
+test("W1-T19047 criterion 2: the diverted retro's first request declares write_file", async (t) => {
+  const root = ownedFixtureDir(t, "t19047-cash-routing").dir;
+  writeFixedClaudeTable(root);
+  let diverted = 0;
+  await driveRetro(t, async (args) => {
+    if (diverted > 0) return;
+    const before = readFileSync(join(args.cwd, "MASTER-PLAN.md"), "utf8");
+    const conversation = writeConversation("claude-opus-5-5", ["MASTER-PLAN.md", PROPOSAL]);
+    const now = Date.now();
+    const result = await spawnWorker({ ...args, config: cashConfig(root), env: CASH_ENV, maxTurns: 3,
+      providerRouting: {
+        now: () => now, writeStatus: () => {},
+        readClaudeHealth: async () => ({ degradedModels: [], source: "fresh", observedAtMs: now }),
+        readClaude: async () => ({ provider: "claude", readable: false, windows: [], detail: "fixture blocked" }),
+        readCodex: async () => ({ provider: "codex", readable: false, windows: [], detail: "fixture blocked" }),
+        spawnOpenWeight: async (cashArgs, config, selection) => {
+          diverted++;
+          assert.deepEqual(cashArgs.writeScope, ["plan/proposals.d"]);
+          assert.equal(cashArgs.tools?.includes("Write"), true);
+          return spawnOpenWeightWorker({ ...cashArgs, workerEnv: {}, env: CASH_ENV, fetchImpl: conversation.fetchImpl }, config, selection);
+        },
+      },
+    });
+    assert.equal(result.isError, false, result.stderr);
+    assert.equal(readFileSync(join(args.cwd, "MASTER-PLAN.md"), "utf8"), before);
+    assert.ok(conversation.requests[0]!.tools.some((tool) => tool.name === "write_file"));
+    assert.deepEqual(conversation.toolResult(1), { refused: writeScopeRefusal(args.cwd, ["plan/proposals.d"], "MASTER-PLAN.md") });
+    assert.deepEqual(conversation.toolResult(2), { written: PROPOSAL });
+    assert.equal(readFileSync(join(args.cwd, PROPOSAL), "utf8"), RECORD);
+  });
+  assert.equal(diverted, 1, "the real retro spawn went through the blocked-auction cash fallback");
+});
+
+test("W1-T19047 criterion 3: a cash write outside plan/proposals.d returns a refusal and writes nothing", async (t) => {
+  for (const model of ["gpt-oss-120b", "claude-opus-5-5"]) {
+    const { cwd, toolResult } = await cashWrites(t, model, ["forbidden/nested/new.yaml", PROPOSAL]);
+    const refused = toolResult(1) as { refused: string };
+    assert.match(refused.refused, /Write is limited to plan\/proposals\.d\//);
+    assert.deepEqual(refused, { refused: writeScopeRefusal(cwd, ["plan/proposals.d"], "forbidden/nested/new.yaml") });
+    assert.equal(existsSync(join(cwd, "forbidden")), false, "even the parent directory is not created");
+    assert.deepEqual(toolResult(2), { written: PROPOSAL });
+    assert.equal(readFileSync(join(cwd, PROPOSAL), "utf8"), RECORD, "a refused write permits a successful retry");
+  }
+});
+
+test("W1-T19047 criterion 4: a cash write under plan/proposals.d lands", async (t) => {
+  for (const model of ["gpt-oss-120b", "claude-opus-5-5"]) {
+    const { cwd, toolResult } = await cashWrites(t, model, [PROPOSAL]);
+    assert.deepEqual(toolResult(1), { written: PROPOSAL });
+    assert.equal(readFileSync(join(cwd, PROPOSAL), "utf8"), RECORD);
+  }
+});
+
+function writeTool(cwd: string, path: string, writeScope?: readonly string[]) {
+  return cashProvider.executeOpenWeightTool("write_file", { path, content: RECORD }, cwd, {}, cwd, undefined,
+    { config: cashConfig(cwd), clock: fixedClock(Date.now()) }, false, writeScope);
+}
+
+test("W1-T19047 criterion 5: openWeightWritablePath still refuses an escaping path and the .git entry", async (t) => {
+  const { cwd, outside } = worktree(t);
+  const gitEntry = "gitdir: /harness/owned/git/worktrees/retro\n";
+  writeFileSync(join(cwd, ".git"), gitEntry);
+  symlinkSync(outside, join(cwd, "plan/proposals.d/escape"));
+  for (const path of [join(outside, "new.yaml"), "plan/proposals.d/escape/new.yaml", ".git"]) {
+    assert.throws(() => openWeightWritablePath(cwd, path), /escapes the worker cwd|worktree's \.git entry/);
+    await assert.rejects(() => writeTool(cwd, path), /escapes the worker cwd|worktree's \.git entry/);
+    const scoped = await writeTool(cwd, path, ["plan/proposals.d"]) as { refused: string };
+    assert.match(scoped.refused, /Write is limited to plan\/proposals\.d\//);
+  }
+  assert.equal(existsSync(join(outside, "new.yaml")), false);
+  assert.equal(readFileSync(join(cwd, ".git"), "utf8"), gitEntry);
+});
+
+test("W1-T19047 criterion 6: openWeightWritablePath admits a new nested path under the worktree", async (t) => {
+  const { cwd } = worktree(t);
+  const path = "src/new/nested/file.ts";
+  assert.equal(openWeightWritablePath(cwd, path), join(cwd, path));
+  assert.deepEqual(await writeTool(cwd, path), { written: path });
+  assert.equal(readFileSync(join(cwd, path), "utf8"), RECORD);
 });

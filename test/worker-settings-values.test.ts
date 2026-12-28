@@ -29,7 +29,7 @@ function readWorkerSettingsTemplate(): Record<string, unknown> {
 function baseSettings(): Record<string, unknown> {
   return {
     permissions: { deny: [], allow: [], ask: [] },
-    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "x" }] }] },
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "x", onFailure: "block" }] }] },
     sandbox: {
       enabled: true,
       failIfUnavailable: true,
