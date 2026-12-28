@@ -1498,6 +1498,8 @@ export function implementPromptParts(
   prerequisiteOutcomePart = "",
   // The staged ledger extract's block (lib/ledger-evidence.ts). A part ONLY when non-empty, like the one above.
   ledgerEvidencePart = "",
+  // W1-T19586: the line that says where the code map is (lib/code-map.ts). A part ONLY when non-empty, and the last one.
+  codeMapPart = "",
 ): Array<{ name: string; value: string }> {
   const contextClaims = (task.context ?? [])
     .map((c) => `- ${c.claim} ${citation(c.src)}`)
@@ -1539,6 +1541,7 @@ export function implementPromptParts(
     { name: "capability_context", value: capabilityContextPart },
     { name: "admitted_outside_files", value: admittedOutsideFiles },
     { name: "task_body", value: body },
+    ...(codeMapPart ? [{ name: "code_map", value: codeMapPart }] : []),
   ];
 }
 
@@ -1585,10 +1588,11 @@ export function renderImplementPromptWithParts(
   ledgerEvidencePart = "",
   // W1-T18822: `taskRecordDelivery`'s answer, for the OUTPUT CONTRACT's record sentence.
   recordDelivery: "pointer" | "inline" = "pointer",
+  codeMapPart = "",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
-    capabilityContextPart, prerequisiteOutcomePart, ledgerEvidencePart,
+    capabilityContextPart, prerequisiteOutcomePart, ledgerEvidencePart, codeMapPart,
   );
   const partValue = (name: string) => parts.find((p) => p.name === name)!.value;
 
@@ -1619,6 +1623,7 @@ export function renderImplementPromptWithParts(
     // convention above.
     ...(partValue("capability_context") ? [partValue("capability_context")] : []),
     ...(partValue("admitted_outside_files") ? [partValue("admitted_outside_files")] : []),
+    ...(parts.some((p) => p.name === "code_map") ? [partValue("code_map")] : []),
     "",
     "# TASK",
     partValue("task_body"),
