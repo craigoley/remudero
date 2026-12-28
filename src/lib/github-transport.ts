@@ -17,7 +17,7 @@ import { workerData } from "node:worker_threads";
 import { clockFromMillisFn, loopAvailableDeadline, systemClock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { RmdError } from "./errors.js";
-import { brokerGhRead, ghBrokerClientSpawn, ghBrokerRouteFor, type GhBrokerClass, type GhBrokerResult } from "./gh-read-broker-client.js";
+import { brokerGhRead, ghBrokerClientSpawn, ghBrokerRouteFor, ghReadCacheRoot, type GhBrokerClass, type GhBrokerResult } from "./gh-read-broker-client.js";
 import { heldTokenDeadlineMs, refreshInstallationToken, type EnsureFreshOutcome, type HeldTokenState } from "./github-app.js";
 import { createInstallationBudget, installationBudgetForThread, type InstallationBudget, type InstallationBudgetThreadInput, type GithubBudgetThrottledRow } from "./github-installation-budget.js";
 import { ghArgvNeedsNoCredential, githubRepoOfGhArgv, resolveGithubCredential, type GithubCredentialResolution } from "./github-credential.js";
@@ -1413,12 +1413,6 @@ export function ghArgvBucketHint(args: readonly string[]): string | undefined {
 }
 
 /**
- * The stamp file, resolved EXACTLY as `hooks/deny-floor.sh` rule 9 resolves it
- * (`${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero/gh-last-read`) so the two
- * surfaces share one window, including an explicit host-wide cache override.
- * `undefined` when neither variable is set — the caller then paces nothing and allows the call.
- */
-/**
  * The burst this process grants, overridable with `RMD_GH_READ_BURST` for an operator running a
  * verb that legitimately needs more. A non-numeric or negative value falls back to the default
  * rather than disabling the floor, so a typo can never read as "unlimited".
@@ -1432,9 +1426,10 @@ export function ghReadBurst(env: NodeJS.ProcessEnv = process.env): number {
  * A process-global counter leaked between callers; direct cadence calls must never inherit it. */
 let ghReadBurstScope: { remaining: number } | undefined;
 
+/** Resolve the stamp under the same cache root as the broker and deny-floor hook. */
 export function ghReadCadenceStampPath(env: NodeJS.ProcessEnv = process.env, bucket?: string): string | undefined {
-  const root = env.RMD_GH_CACHE_HOME ?? env.XDG_CACHE_HOME ?? (env.HOME !== undefined ? `${env.HOME}/.cache` : undefined);
-  if (root === undefined || root === "") return undefined;
+  const root = ghReadCacheRoot(env);
+  if (root === undefined) return undefined;
   return `${root}/remudero/gh-last-read${bucket === undefined ? "" : `-${bucket}`}`;
 }
 

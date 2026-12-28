@@ -21,6 +21,7 @@ import { createReadModelTicker, ledgerSource, type ReadModelWorkerMessage } from
 import type { ViewBodyEntry, ViewSource } from "../src/lib/views.js";
 import { clock, corpus, corpusFixture, get, listen, NOW, post } from "./helpers/operator-agent-corpus.js";
 import { readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
+import { flushReadModelTransactions } from "#src/lib/read-model-db.js";
 
 /** Every GET route, with the query its body is read with. */
 const GETS = [
@@ -131,6 +132,8 @@ test("an operator-agent GET served from the read model opens no ledger file on t
   const { stateDir, ledgerPath } = await corpus(fixture);
   const entry = project(stateDir);
   // The ledger is gone: a route that still reads it answers from nothing, or throws.
+  // W1-T14467: drain the publisher before removing the state directory.
+  await flushReadModelTransactions();
   rmSync(stateDir, { recursive: true, force: true });
   const servedBase = await listen(fixture, buildOperatorAgentRoutes({ ledgerPath, now: () => NOW, panelRows: createOperatorAgentRowsSource(readModelOf(entry), { instance: "core", clock }) }));
   await withSyncReadsRefused(async () => {
