@@ -5484,6 +5484,22 @@ export function openWeightReservationUsd(
   return (inputTokenCeiling * (rate.reservationInputUsdPerMillion ?? price.reservationInputUsdPerMillion ?? rate.inputUsdPerMillion) + outputTokenCeiling * rate.outputUsdPerMillion) / 1_000_000;
 }
 
+/** One worker's previous cash request: the body it sent and the usage the provider reported for it. */
+interface CashTurnPredecessor { body: string; inputTokens: number; outputTokens: number }
+
+/** W1-T10385: a later turn's input ceiling in tokens: what the provider measured for the previous turn, plus one token
+ *  per byte this body adds to it. Undefined, so the whole body is priced, unless this body is the previous one with
+ *  messages appended: a trimmed or rewritten history was never measured. */
+function cashLaterTurnInputTokens(body: string, previous: CashTurnPredecessor | undefined): number | undefined {
+  // A zero input count for a request that had a body measures nothing.
+  if (previous === undefined || previous.inputTokens === 0 || body.length < previous.body.length) return undefined;
+  let shared = 0;
+  while (shared < previous.body.length && body[shared] === previous.body[shared]) shared++;
+  // An append first differs where the previous message list closed (`]`) and this one goes on (`,`).
+  if (previous.body[shared] !== "]" || body[shared] !== "," || !body.endsWith(previous.body.slice(shared))) return undefined;
+  return previous.inputTokens + previous.outputTokens + Buffer.byteLength(body, "utf8") - Buffer.byteLength(previous.body, "utf8");
+}
+
 /** Raised INSTEAD of sending a paid request. It is thrown before the transport, never after, so a
  *  caller that sees it knows no money was spent on the refused REQUEST; earlier turns of the same
  *  attempt may already have been paid and settled (W1-T13672: 2026-11-18 08:03Z, gpt-6-luna settled
@@ -5814,6 +5830,9 @@ export function reserveOpenWeightBudget(
     identity?: CashRequestIdentity;
     deployment: string;
     requestBodyBytes: number;
+    /** W1-T10385: a later turn's tighter input ceiling, {@link cashLaterTurnInputTokens}. It can only lower the
+     *  whole-body bound; omitted keeps that bound. */
+    inputTokenBound?: number;
     atIso: string;
     beforeCommit?: () => void;
     /** true when this request reached cash only because no subscription had readable
@@ -5840,7 +5859,8 @@ export function reserveOpenWeightBudget(
   const invocationNonce = randomUUID();
   const caps = configuredCashCaps(config, input.squeezed);
   const utcDay = openWeightUtcDay(input.atIso);
-  const wantUsd = openWeightReservationUsd(input.deployment, input.requestBodyBytes, input.extraInputTokens ?? 0,
+  const inputBound = Math.min(input.requestBodyBytes, input.inputTokenBound ?? input.requestBodyBytes);
+  const wantUsd = openWeightReservationUsd(input.deployment, inputBound, input.extraInputTokens ?? 0,
     input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
   const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
@@ -7131,6 +7151,7 @@ export async function spawnFoundryClaudeWorker(
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let pending: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   const requestPrefix = `${args.runId ?? args.taskId ?? "foundry-claude"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
@@ -7204,7 +7225,9 @@ export async function spawnFoundryClaudeWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: requestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes: Buffer.byteLength(body, "utf8"), atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes: Buffer.byteLength(body, "utf8"), inputTokenBound: cashLaterTurnInputTokens(body, previousTurn),
+            atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pending = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, "foundry-messages");
@@ -7231,6 +7254,8 @@ export async function spawnFoundryClaudeWorker(
         cacheCreationTokens += measured.cache_creation_input_tokens;
         const chargedUsd = pending!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pending!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, outputTokens: measured.output_tokens,
+          inputTokens: measured.input_tokens + measured.cache_read_input_tokens + measured.cache_creation_input_tokens };
         spentUsd += chargedUsd;
         budgetSettledUsd += chargedUsd;
       }
@@ -7377,6 +7402,7 @@ export async function spawnOpenWeightWorker(
   let budgetSettledUsd = 0;
   let budgetHeldUsd = 0;
   let pendingReservation: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   let azureOpenAi429Unbilled = false;
   // W1-T3558: web searches share the Azure day cap but report costs and refusals separately.
   let webSearchAttempted = 0;
@@ -7474,7 +7500,8 @@ export async function spawnOpenWeightWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: runRequestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes, atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes, inputTokenBound: cashLaterTurnInputTokens(body, previousTurn), atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pendingReservation = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, usesResponses ? "responses" : "chat-completions");
@@ -7507,6 +7534,7 @@ export async function spawnOpenWeightWorker(
       if (actualUsd !== undefined) {
         budgetSettledUsd += pendingReservation!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pendingReservation!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, inputTokens: turnPromptTokens, outputTokens: turnCompletionTokens };
       } else {
         settleOpenWeightBudget(config, { requestId, identity: pendingReservation!.identity, atIso: pendingReservation!.atIso, reason: "usage unavailable" });
         budgetHeldUsd += reservation.reservedUsd;
