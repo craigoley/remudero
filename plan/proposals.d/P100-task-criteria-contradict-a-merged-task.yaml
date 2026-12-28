@@ -14,6 +14,7 @@
 # holdouts at run-task-verb.ts:2709; the fix round asks the operator to choose, which is the contradiction this record names.
 # R153: W1-T17671 (W1-T17671-1798384964233) leaves test/shadow-instance-safety.test.ts expecting registry values and the
 # wait wrapper in argv after its change removes them, and files the update as a follow-up task.
+# R158: W1-T19067 asks to reconcile its no_reader requirement with W1-T19077's merged unread behavior.
 id: P100
 title: 'A filed task''s criterion contradicts one a merged task still enforces, and only a fix round finds it'
 status: open

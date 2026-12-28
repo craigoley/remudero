@@ -50,7 +50,8 @@ import {
   workerInstallationScope,
 } from "../src/lib/worker-containment.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { RETRO_SHADOW_OVERRUN_MS } from "#src/lib/daemon.js";
+import { retroDurationWatch, RETRO_SHADOW_OVERRUN_MS } from "#src/lib/daemon.js";
+import { fixedClock } from "#src/lib/clock.js";
 import { detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost } from "#src/lib/sweep.js";
 
 // A small linear-ish plan: A → B → C (chain) + D (independent), all auto.
@@ -4776,4 +4777,105 @@ test("W1-T11790 criterion 4: the overrun and duration rows are observation only;
   const steps = (rows: Row[]) => new Set(rows.map((r) => r.step).filter((s) => !s.startsWith("retro.")));
   const added = [...steps(subject.rows)].filter((s) => !steps(control.rows).has(s));
   assert.deepEqual(added, [], "NO NEW GATE: beside the retro.* rows the overrun writes no row the control does not");
+});
+
+test("W1-T19166 criterion 1: an overrun row names the start ticks it was given, or the word unknown when none", async () => {
+  for (const startTicks of ["12345678901234567890", undefined]) {
+    const rows: Row[] = [];
+    const watch = retroDurationWatch(fixedClock(RETRO_T0_MS), (step, extra = {}) => rows.push({ step, extra }));
+    let release!: () => void;
+    const settled = new Promise<void>((resolve) => { release = resolve; });
+    watch.watch(settled, { pid: 4242, startTicks, basis: "spawned" });
+    watch.observe(RETRO_T0_MS + RETRO_SHADOW_OVERRUN_MS + 1);
+    const overruns = rowsOf(rows, "retro.overrun");
+    assert.equal(overruns.length, 1);
+    assert.equal(overruns[0]!.extra.start_ticks, startTicks === undefined ? "unknown" : startTicks);
+    release();
+    await settled;
+  }
+});
+
+test("W1-T19166 criterion 2: a duration row carries start_ticks beside pid", async () => {
+  for (const startTicks of ["987654321", undefined]) {
+    const rows: Row[] = [];
+    const watch = retroDurationWatch(fixedClock(RETRO_T0_MS), (step, extra = {}) => rows.push({ step, extra }));
+    await watch.watch(Promise.resolve("done"), { pid: 5151, startTicks, basis: "spawned" });
+    await new Promise((resolve) => setImmediate(resolve));
+    const durations = rowsOf(rows, "retro.duration");
+    assert.equal(durations.length, 1);
+    assert.equal(durations[0]!.extra.pid, 5151);
+    assert.equal(durations[0]!.extra.start_ticks, startTicks === undefined ? "unknown" : startTicks);
+  }
+});
+
+test("W1-T19166 criterion 3: the overrun row still carries the bare pid the spawn reported", async () => {
+  const rows: Row[] = [];
+  let release!: () => void;
+  const settled = new Promise<void>((resolve) => { release = resolve; });
+  installDetachedWorkHost({
+    hosts: new Set(["retro"]), mode: () => "on", spawnReview: async () => undefined,
+    spawnRetro: async () => ({ runId: "retro-start-ticks", pid: 5151, settled }),
+  });
+  try {
+    let checks = 0;
+    const clock = retroTickClock(7);
+    await runDaemon(fixturePlan(), {
+      ...hostIndependentDaemonDeps(),
+      refreshMerged: () => mergedSetOf("A", "B", "C", "D"),
+      runOne: async (id) => okResult(id), sleep: fakeClock().sleep,
+      now: clock.now, checkStop: clock.checkStop,
+      checkRetroTrigger: () => ({ fire: checks++ === 0, reason: "merges", mergesSinceMarker: 40, daysSinceMarker: 1 }),
+      runRetroTrigger: async () => { throw new Error("expected spawned retro"); },
+      log: (step, extra = {}) => rows.push({ step, extra }),
+    });
+    const overruns = rowsOf(rows, "retro.overrun");
+    assert.equal(overruns.length, 1);
+    assert.equal(overruns[0]!.extra.pid, 5151);
+    assert.equal(overruns[0]!.extra.start_ticks, "unknown");
+  } finally {
+    installDetachedWorkHost(undefined);
+    release();
+    await drainDetachedSweepActions({ boundMs: 5000 });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  const durations = rowsOf(rows, "retro.duration");
+  assert.equal(durations.length, 1);
+  assert.equal(durations[0]!.extra.pid, 5151);
+  assert.equal(durations[0]!.extra.start_ticks, "unknown");
+});
+
+test("W1-T19166 criterion 4: the watch resolves to the value of the promise it was handed", async () => {
+  const rows: Row[] = [];
+  const watch = retroDurationWatch(fixedClock(RETRO_T0_MS), (step, extra = {}) => rows.push({ step, extra }));
+  const value = { outcome: "retro result" };
+  const settled = Promise.resolve(value);
+  const watched = watch.watch(settled, { pid: 6262, startTicks: "1234", basis: "adopted" });
+  assert.equal(watched, settled);
+  assert.equal(await watched, value);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rowsOf(rows, "retro.duration")[0]!.extra.start_ticks, "1234");
+});
+
+test("W1-T19166 criterion 5: a retro that overruns still settles to its own result under the watch", async () => {
+  const rows: Row[] = [];
+  const watch = retroDurationWatch(fixedClock(RETRO_T0_MS), (step, extra = {}) => rows.push({ step, extra }));
+  let release!: (value: object) => void;
+  const settled = new Promise<object>((resolve) => { release = resolve; });
+  const watched = watch.watch(settled, { pid: 7373, startTicks: "5678", basis: "spawned" });
+  let ended = false;
+  void watched.then(() => { ended = true; });
+  watch.observe(RETRO_T0_MS + RETRO_SHADOW_OVERRUN_MS + 1);
+  await Promise.resolve();
+  assert.equal(ended, false);
+  assert.equal(rowsOf(rows, "retro.duration").length, 0);
+  assert.equal(rowsOf(rows, "retro.overrun")[0]!.extra.start_ticks, "5678");
+  const value = { result: "finished after overrun" };
+  release(value);
+  assert.equal(watched, settled);
+  assert.equal(await watched, value);
+  await new Promise((resolve) => setImmediate(resolve));
+  const duration = rowsOf(rows, "retro.duration")[0]!.extra;
+  assert.equal(duration.overran, true);
+  assert.equal(duration.outcome, "completed");
+  assert.equal(duration.start_ticks, "5678");
 });

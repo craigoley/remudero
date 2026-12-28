@@ -15,7 +15,7 @@ import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dism
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
 import { approveStoppedBeforeDraft, draftRefusalReason, ledgerProposalVerdicts, PROPOSAL_VERDICT_STEPS, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
   type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
-import { parseTasksFromYaml } from "./plan.js";
+import { parseTasksFromYaml, type Task } from "./plan.js";
 import { fleetExecutionEligible, inboxKind } from "./inbox-owner.js";
 import type { AttentionCensus, AttentionJudgment } from "./inbox-responder.js";
 import { classificationSnapshotKey } from "./read-page.js";
@@ -38,7 +38,7 @@ import { WorkerNotStartedError } from "./worker.js";
  * was an operator approve. Each pass, the daemon now:
  *   - MERGES a finding into an older open one about the same subject (same kind, same file, task or
  *     rule), declining the newer with a plain reason — one task, not several;
- *   - DECLINES a research follow-up whose draft would only write a note (W1-T17998), keeping its question in the row;
+ *   - DECLINES a follow-up whose draft would only write a note (W1-T17998), keeping its question in the row;
  *   - FILES findings the inbox classification calls ready, through the ordinary `rmd approve`, which
  *     re-checks readiness and opens the same gate-compliant plan PR an operator's approve does.
  * It reads that classification from the snapshot serve's slow lane writes on a cadence, whether or not
@@ -453,9 +453,10 @@ function isNoteFile(path: string): boolean {
   return /^(?:docs|plan|learnings|reports|doctrine)\//.test(path) || /^[^/]+\.md$/.test(path);
 }
 
+const HARVESTED_FOLLOWUP = /^follow-up harvest \[(?:research|task|action)\]: /;
 const RESEARCH_FOLLOWUP = /^follow-up harvest \[research\]: /;
 
-/** W1-T17998: words that name a fault someone saw. Broad on purpose: a follow-up that matches one is filed as before. */
+/** W1-T17998: words that name a fault someone saw. Broad on purpose: a follow-up that matches one is filed, unless its draft is a recon. */
 const FAULT_WORDS = new RegExp(`\\b(?:${[
   "fail(?:s|ed|ing|ure|ures)?", "red", "broken?", "breaks", "stale", "wrong(?:ly)?", "flak\\w+", "time[sd]?[- ]?outs?", "crash\\w*",
   "leak\\w*", "stuck", "stall\\w*", "regress\\w*", "bugs?", "defects?", "faults?", "incorrect\\w*", "mislead\\w*", "never", "lost", "loses",
@@ -464,28 +465,47 @@ const FAULT_WORDS = new RegExp(`\\b(?:${[
   "corrupt\\w*", "\\w*errors?", "\\w*exceptions?", "throws?", "thrown", "threw",
 ].join("|")})\\b`, "i");
 
-/** W1-T17998: the question of a research follow-up whose draft lists only note files, or undefined when it is to be filed.
- *  MEASURED on core, 14 days to 2026-12-22: 276 of 1,046 merged tasks were such follow-ups, each a full build, review and
- *  CI run, and 126 of the 196 note files they wrote are named by nothing else. In doubt, file it. */
+/** A drafted task that only finds something out: a recon that lists no test and has none among its proofs. A recon that
+ *  owes a test can change code: W1-T15142, the one merged recon that shipped a source change, was filed with such a proof. */
+function isRecon(task: Pick<Task, "type" | "files" | "acceptance">): boolean {
+  return task.type === "recon" && (task.files ?? []).every((path) => !path.startsWith("test/")) &&
+    (task.acceptance ?? []).every(({ proof }) => !/^\s*unit test:/i.test(proof ?? ""));
+}
+
+/**
+ * The question of a follow-up whose draft would only write a note, or undefined when it is to be filed.
+ *
+ * W1-T17998, MEASURED on core, 14 days to 2026-12-22: 276 of 1,046 merged tasks were research follow-ups that wrote notes,
+ * each a full build, review and CI run, and 126 of the 196 note files they wrote are named by nothing else. A research
+ * follow-up whose draft lists only note files is a note, unless its text names a fault. In doubt, file it.
+ *
+ * MEASURED 2026-12-28: that let most of them through. A fault word is often a module's name ("conflict-gardener"), a recon
+ * lists the code it only reads, and some are typed as a task. So a draft of recons alone is a note, whatever its text says.
+ * REPLAYED on the 686 follow-up drafts merged since 2026-12-08, as first filed: it stops 321, where the
+ * first rule alone stops 190. None of the 131 more changed code; at least six led to a later code change. A restore files any.
+ */
 export function noteOnlyQuestion(p: Pick<Proposal, "id" | "summary">, fragmentYaml: string): string | undefined {
-  if (inboxKind(p.id) !== "followup" || !RESEARCH_FOLLOWUP.test(p.summary)) return undefined;
-  const question = stripMintedFollowupAffix(p.summary);
-  if (FAULT_WORDS.test(question)) return undefined;
-  let files: string[][];
+  if (inboxKind(p.id) !== "followup" || !HARVESTED_FOLLOWUP.test(p.summary)) return undefined;
+  let tasks: Task[];
   try {
-    files = parseTasksFromYaml(fragmentYaml, `fleet lane draft ${p.id}`).map((task) => task.files ?? []);
+    tasks = parseTasksFromYaml(fragmentYaml, `fleet lane draft ${p.id}`);
   } catch {
     // deliberate: a draft this cannot read is no evidence of a note; the approve step reads it again and says what is wrong.
     return undefined;
   }
-  return files.length > 0 && files.every((list) => list.length > 0 && list.every(isNoteFile)) ? question : undefined;
+  if (tasks.length === 0) return undefined;
+  const question = stripMintedFollowupAffix(p.summary);
+  if (tasks.every(isRecon)) return question;
+  if (!RESEARCH_FOLLOWUP.test(p.summary) || FAULT_WORDS.test(question)) return undefined;
+  const files = tasks.map((task) => task.files ?? []);
+  return files.every((list) => list.length > 0 && list.every(isNoteFile)) ? question : undefined;
 }
 
 export interface FleetLanePass {
   whyMeObservation?: { state: "observed" | "unavailable"; reason?: string };
   filed: string[];
   merged: string[];
-  /** W1-T17998: research follow-ups declined because their draft would only write a note. */
+  /** W1-T17998: follow-ups declined because their draft would only write a note. */
   notes?: string[];
   /** How many more this pass could have filed under the pace. */
   room: number;
@@ -863,6 +883,20 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     if (subject) keeperBySubject.set(subject, p.id);
     survivors.push(p);
   }
+  const drafted = (p: Proposal) => states[p.id] === "ready" && drafts[p.id] !== undefined;
+  // W1-T17998: a note takes no slot, so every one is declined now, and before the merge below, which could otherwise fold
+  // work into a note and lose both. The decline is written before the decision: a pass that dies between the two leaves a
+  // declined finding, never a decision that reads as restored.
+  const notes: string[] = [];
+  survivors.splice(0, survivors.length, ...survivors.filter((p) => {
+    const question = drafted(p) && !wasRestoredFromNote(store[p.id]) ? noteOnlyQuestion(p, drafts[p.id]!.fragmentYaml) : undefined;
+    if (question === undefined) return true;
+    refuseIfRetired(deps);
+    appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.note} Question: ${question}` });
+    decide(deps, store, p.id, "note", { question });
+    notes.push(p.id);
+    return false;
+  }));
   // W1-T9103: follow-ups restating one another, which no subject in the id can pair.
   const restated = yield* mergeFollowupRestatements(deps, store, survivors);
   merged.push(...restated.merged);
@@ -874,24 +908,12 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const room = Math.max(0, (yield* step(() => deps.mergedLastDay())) - filedToday);
   const kindCount = new Map<string, number>();
   for (const p of survivors) kindCount.set(inboxKind(p.id), (kindCount.get(inboxKind(p.id)) ?? 0) + 1);
-  const drafted = survivors
+  const work = survivors
     .map((p, order) => ({ p, order }))
-    .filter(({ p }) => states[p.id] === "ready" && drafts[p.id] !== undefined)
+    .filter(({ p }) => drafted(p))
     .sort((a, b) => (store[a.p.id]?.refused?.count ?? 0) - (store[b.p.id]?.refused?.count ?? 0) ||
       (kindCount.get(inboxKind(b.p.id)) ?? 0) - (kindCount.get(inboxKind(a.p.id)) ?? 0) || a.order - b.order)
     .map(({ p }) => p);
-  // W1-T17998: a note takes no slot, so every one is declined now. The decline is written before the decision: a pass
-  // that dies between the two leaves a declined finding, never a decision that reads as restored.
-  const notes: string[] = [];
-  const work = drafted.filter((p) => {
-    const question = wasRestoredFromNote(store[p.id]) ? undefined : noteOnlyQuestion(p, drafts[p.id]!.fragmentYaml);
-    if (question === undefined) return true;
-    refuseIfRetired(deps);
-    appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.note} Question: ${question}` });
-    decide(deps, store, p.id, "note", { question });
-    notes.push(p.id);
-    return false;
-  });
   const filed: string[] = [];
   const { approveEach } = deps;
   const handedLately = Object.values(store).some((d) => d.decision === "file" && Math.abs(now - Date.parse(d.ts)) < FILING_COMPANY_WAIT_MS);
