@@ -1003,6 +1003,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   REVIEW_LANE_ABORTED_STEP, // W1-T18989: sweep and board end the review claim and its fix wait.
   "review.in_process_reclaimed", // W1-T18989: REVIEW_IN_PROCESS_RECLAIMED_STEP settles the reclaimed review on both readers.
   "review.cannot_evaluate_escalated",
+  "review.promise_source_retry", // postReviewStatusGuarded retries once per head; rotation must not reset the retry.
   // W1-T913: `lastPendingReviewStatusFromLedger` (review.ts) reads it for dedup and the staleness clock.
   "review.pending_posted",
   // W1-T12047: W1-T11930 counts a repeated review-claim takeover per input in this row; a later reader needs it.

@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { tryEscalate } from "#src/lib/escalate.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { mergePlanBlobs } from "#src/lib/plan.js";
 import { type OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
 import {
@@ -187,6 +188,29 @@ test("W1-T13993 criterion 3: a second failed review escalates once and a new hea
   assert.equal(f.escalations.length, 1);
   assert.equal(f.rows().filter(row => row.step === "review.promise_source_retry").length, 2);
   assert.equal(f.rows().filter(row => row.step === "review.cannot_evaluate_escalated").length, 1);
+});
+
+test("W1-T13993 criterion 3: rotation preserves the retry so the next failed review escalates", async t => {
+  const f = posting(t);
+  const observed = await observe(f.ledger.dir, async () => ({ outcome: "unreadable", counts }));
+  const verdict = judge(observed), description = verdict.summary;
+  await postReviewStatusGuarded({ ...f.opts, description, verdict });
+  assert.equal(f.escalations.length, 0);
+  const retry = f.rows().filter(row => row.step === "review.promise_source_retry");
+  assert.equal(retry.length, 1);
+
+  f.ledger.append([{ run_id: "noise", task_id: id, step: "ci.polling", detail: "x".repeat(8192) }]);
+  assert.equal(rotateLedger(f.ledger.path, { ceilingBytes: 4096, smoothingWindowMs: 0 }).rotated, true);
+  assert.equal(f.rows().some(row => row.step === "ci.polling"), false, "rotation evicts ordinary telemetry");
+  assert.deepEqual(f.rows().filter(row => row.step === "review.promise_source_retry"), retry);
+  await postReviewStatusGuarded({ ...f.opts, description, verdict });
+  assert.equal(f.escalations.length, 0, "reposting the same review still grants no escalation");
+
+  const next = await observe(f.ledger.dir, async () => ({ outcome: "unreadable", counts }));
+  const nextVerdict = judge(next);
+  await postReviewStatusGuarded({ ...f.opts, runId: "after-rotation", description: nextVerdict.summary, verdict: nextVerdict });
+  assert.equal(f.escalations.length, 1, "a second unreadable review still escalates after rotation");
+  assert.deepEqual(f.rows().filter(row => row.step === "review.promise_source_retry"), retry);
 });
 
 test("W1-T13993 criterion 3: missing destinations and absent records retain their specific causes", async t => {
