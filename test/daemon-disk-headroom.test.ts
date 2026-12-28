@@ -17,6 +17,7 @@
 // a field on an unconditional row is never silent" — every scenario below asserts against
 // `daemon.alive`, the ONE row `startInFlightTicker` already writes every poll interval.
 
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -32,7 +33,7 @@ import type { IssueGateway } from "../src/lib/escalate.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { ghShim } from "./helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
-process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+escalateIntoPrivate("o/r");
 
 // A single dispatchable task — enough to keep `runOne` in flight so the dispatch-phase
 // `startInFlightTicker` (the row this whole task rides on) actually starts ticking.

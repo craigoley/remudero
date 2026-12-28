@@ -1,4 +1,5 @@
 /** W1-T16840 acceptance: a daemon whose target is another repository lands its queued feedback only in the named plan destination. */
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,6 +17,8 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TARGET = "example/managed-project";
 const DESTINATION = "example/ops-plan";
+const PUBLIC = resolveOwnerRepoAt(REPO_ROOT);
+confirmPrivateRepositories(DESTINATION, TARGET, `${PUBLIC.owner}/${PUBLIC.repo}`, "another-owner/managed-project");
 const PUBLIC_ID = "fb-0000000000001-abcdef";
 const PUBLIC_PATH = `plan/feedback/${PUBLIC_ID}.yaml`;
 const PUBLIC_ENTRY = `id: ${PUBLIC_ID}\nts: 2026-12-01T00:00:00.000Z\nraw: original\norigin: cli\nstatus: new\nattachments: []\n`;

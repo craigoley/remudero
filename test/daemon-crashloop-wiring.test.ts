@@ -16,6 +16,7 @@
 // itself the asserted behavior ("the marker is written whether or not delivery succeeds");
 // delivery mechanics belong to escalate.ts's own suite.
 
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, appendFileSync, utimesSync } from "node:fs";
@@ -26,7 +27,7 @@ import { DEFAULT_CRASHLOOP_WINDOW } from "../src/lib/daemon.js";
 import type { DaemonSummary } from "../src/lib/daemon.js";
 import { ghShim, type GhShim } from "./helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 function fixtureHome(): { home: string; root: string; planPath: string } {
   const home = mkdtempSync(join(tmpdir(), "rmd-daemon-crashloop-wiring-"));

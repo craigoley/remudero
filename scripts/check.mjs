@@ -28,30 +28,8 @@ import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const targets = process.argv.slice(2).filter((arg) => arg !== "" && arg !== "--").map((arg) => resolve(arg));
-
-if (targets.length === 0) {
-  console.error(
-    [
-      "check: no test target given.",
-      "",
-      "  usage:  npm run check -- test/<file>.test.ts [more.test.ts ...]",
-      "",
-      "A target is REQUIRED on purpose: `node --test` with no argument walks the whole tree, and",
-      "the full suite belongs to CI and `rmd preflight --ci-parity`, not to this scoped verb",
-      "(inside an agent container it cannot pass honestly — see docs/troubleshooting.md).",
-    ].join("\n"),
-  );
-  process.exit(2);
-}
-
-const invalid = targets.filter((target) => {
-  try { return !statSync(target).isFile(); }
-  catch { return true; }
-});
-if (invalid.length > 0) {
-  console.error(`check: every target must name an existing test file: ${invalid.join(", ")}`);
-  process.exit(2);
+export function typecheckCommand(typecheckScript, launcherScript) {
+  return ["node", "--import", "tsx", launcherScript, "--", "node", "--import", "tsx", typecheckScript];
 }
 
 /** Run one command inheriting stdio; return its exit code (127 when the binary is missing). */
@@ -65,30 +43,63 @@ function run(label, file, args) {
   return r.status ?? 1;
 }
 
-// Tests first, typecheck LAST — so the final word on the tree is the one the CI gate will also
-// give, and so a session reading the tail of the output sees the check it is most likely to have
-// run too early.
-const testCode = run(
-  `scoped tests (${targets.length} file${targets.length === 1 ? "" : "s"})`,
-  "node",
-  // node-test-reporter: exempt — a person reads this on their terminal, where spec is the right reporter.
-  ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--", ...targets],
-);
+function main(argv) {
+  const targets = argv.filter((arg) => arg !== "" && arg !== "--").map((arg) => resolve(arg));
 
-// Through `npm run typecheck`'s own wrapper: incremental against this checkout's buildinfo (seeded from the canonical
-// checkout's), and a cold check waits for a host test slot — the same diagnostics as plain tsc (src/lib/typecheck-run.ts).
-const typecheckScript = resolve(dirname(fileURLToPath(import.meta.url)), "typecheck.mjs");
-const tscCode = run("tsc --noEmit (whole project, as of NOW)", "node", ["--import", "tsx", typecheckScript]);
+  if (targets.length === 0) {
+    console.error(
+      [
+        "check: no test target given.",
+        "",
+        "  usage:  npm run check -- test/<file>.test.ts [more.test.ts ...]",
+        "",
+        "A target is REQUIRED on purpose: `node --test` with no argument walks the whole tree, and",
+        "the full suite belongs to CI and `rmd preflight --ci-parity`, not to this scoped verb",
+        "(inside an agent container it cannot pass honestly — see docs/troubleshooting.md).",
+      ].join("\n"),
+    );
+    return 2;
+  }
 
-console.log(
-  [
-    "",
-    "=== check summary ===",
-    `  scoped tests : ${testCode === 0 ? "PASS" : `FAIL (exit ${testCode})`}`,
-    `  typecheck    : ${tscCode === 0 ? "PASS" : `FAIL (exit ${tscCode})`}`,
-  ].join("\n"),
-);
+  const invalid = targets.filter((target) => {
+    try { return !statSync(target).isFile(); }
+    catch { return true; }
+  });
+  if (invalid.length > 0) {
+    console.error(`check: every target must name an existing test file: ${invalid.join(", ")}`);
+    return 2;
+  }
 
-// Non-zero if EITHER failed — never only the last one, which is how a piped check silently reports
-// success on a failing step.
-process.exit(testCode === 0 && tscCode === 0 ? 0 : 1);
+  // Tests first, typecheck LAST — so the final word on the tree is the one the CI gate will also
+  // give, and so a session reading the tail of the output sees the check it is most likely to have
+  // run too early.
+  const testCode = run(
+    `scoped tests (${targets.length} file${targets.length === 1 ? "" : "s"})`,
+    "node",
+    // node-test-reporter: exempt — a person reads this on their terminal, where spec is the right reporter.
+    ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--", ...targets],
+  );
+
+  // The launcher releases the typecheck writer's static record when the writer exits normally.
+  const scriptsDir = dirname(fileURLToPath(import.meta.url));
+  const [node, ...args] = typecheckCommand(
+    resolve(scriptsDir, "typecheck.mjs"),
+    resolve(scriptsDir, "../src/lib/static-record-launch.ts"),
+  );
+  const tscCode = run("tsc --noEmit (whole project, as of NOW)", node, args);
+
+  console.log(
+    [
+      "",
+      "=== check summary ===",
+      `  scoped tests : ${testCode === 0 ? "PASS" : `FAIL (exit ${testCode})`}`,
+      `  typecheck    : ${tscCode === 0 ? "PASS" : `FAIL (exit ${tscCode})`}`,
+    ].join("\n"),
+  );
+
+  // Non-zero if EITHER failed — never only the last one, which is how a piped check silently reports
+  // success on a failing step.
+  return testCode === 0 && tscCode === 0 ? 0 : 1;
+}
+
+if (import.meta.main) process.exitCode = main(process.argv.slice(2));

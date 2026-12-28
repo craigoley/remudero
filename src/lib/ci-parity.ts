@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { availableParallelism, hostname, tmpdir } from "node:os";
+import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -313,6 +313,7 @@ export interface CiParityStepResult {
   detail: string;
   /** Diagnostic direct-command wall time, never native closure or runtime-profile assurance. */
   staticTiming?: StaticCheckTiming;
+  censusCrossing?: CensusCrossing;
   /** W1-T2862: bounded stdout, kept only where a fast step opts in; a truncated payload is never complete. */
   successOutput?: { text: string; truncated: boolean };
   qualification?: {
@@ -3783,6 +3784,8 @@ export interface PreflightFastDeps {
   steps?: readonly FastGateStep[];
   /** Diagnostic monotonic clock only; never the census-pricing or re-measure clock. */
   timingNow?: () => number;
+  readHostLoad?: () => { load1: number; cores: number } | null;
+  readCgroupFile?: (path: string) => string;
   /** W1-T15966: the explicit `owner/repo` of the checkout. One a {@link FAST_PROFILES} row names runs that profile instead of {@link FAST_GATE_STEPS}. */
   repository?: string;
   onPhase?: PreflightPhaseReporter;
@@ -3791,6 +3794,76 @@ export interface PreflightFastDeps {
 export interface PreflightFastResult {
   steps: CiParityStepResult[];
   ok: boolean;
+}
+
+interface CensusCrossing {
+  entry: string;
+  firstMs: number;
+  medianMs: number;
+  remeasureMs: number | null;
+  reference: { entry: string; elapsedMs: number } | null;
+  thresholdMs: number;
+  confirmationThresholdMs: number | null;
+  firstToMedian: number | null;
+  remeasureToReference: number | null;
+  load: { beforePerCore: number | null; afterPerCore: number | null };
+  throttle: { nrThrottled: number | null; throttledUsec: number | null };
+  high: number | null;
+  verdict: "RUNAWAY" | "RE-MEASURED" | "COMMAND FAILED";
+}
+
+function readCensusTelemetry<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch (error) {
+    void error; // An unread sample is unavailable telemetry and cannot change the command verdict.
+    return null;
+  }
+}
+
+function censusCounter(text: string | null, pattern: RegExp): number | null {
+  if (text === null) return null;
+  const count = Number(pattern.exec(text)?.[1]);
+  return Number.isSafeInteger(count) ? count : null;
+}
+
+function sampleCensusHost(deps: PreflightFastDeps) {
+  const load = readCensusTelemetry(deps.readHostLoad ?? (() => process.platform === "win32"
+    ? null : { load1: loadavg()[0]!, cores: availableParallelism() }));
+  const read = deps.readCgroupFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const membership = readCensusTelemetry(() => read("/proc/self/cgroup"));
+  const path = membership === null ? undefined : /^0::(\/[^\n]*)$/m.exec(membership)?.[1];
+  const cgroup = path === undefined || path.split("/").includes("..") ? null : join("/sys/fs/cgroup", path);
+  const cpu = cgroup === null ? null : readCensusTelemetry(() => read(join(cgroup, "cpu.stat")));
+  const memory = cgroup === null ? null : readCensusTelemetry(() => read(join(cgroup, "memory.events")));
+  return {
+    loadPerCore: load !== null && Number.isFinite(load.load1) && load.load1 >= 0 && load.cores > 0 ? load.load1 / load.cores : null,
+    cgroup,
+    nrThrottled: censusCounter(cpu, /^nr_throttled\s+(\d+)$/m),
+    throttledUsec: censusCounter(cpu, /^throttled_usec\s+(\d+)$/m),
+    high: censusCounter(memory, /^high\s+(\d+)$/m),
+  };
+}
+
+function censusHostChange(before: ReturnType<typeof sampleCensusHost>, after: ReturnType<typeof sampleCensusHost>) {
+  const sameCgroup = before.cgroup !== null && before.cgroup === after.cgroup;
+  const delta = (start: number | null, end: number | null) =>
+    sameCgroup && start !== null && end !== null && end >= start ? end - start : null;
+  return {
+    load: { beforePerCore: before.loadPerCore, afterPerCore: after.loadPerCore },
+    throttle: { nrThrottled: delta(before.nrThrottled, after.nrThrottled), throttledUsec: delta(before.throttledUsec, after.throttledUsec) },
+    high: delta(before.high, after.high),
+  };
+}
+
+function censusCrossingDetail({ load, throttle, high, firstToMedian, remeasureToReference }: CensusCrossing): string {
+  const perCore = (value: number | null) => value === null ? "unavailable" : `${value.toFixed(2)}/core`;
+  const ratio = (value: number | null) => value === null ? "unavailable" : `${value.toFixed(2)}x`;
+  const throttled = throttle.throttledUsec === null ? "unavailable" : `${throttle.throttledUsec / 1_000_000} s`;
+  const periods = throttle.nrThrottled === null ? "unavailable" : `+${throttle.nrThrottled}`;
+  return `under load ${perCore(load.beforePerCore)} → ${perCore(load.afterPerCore)}, ` +
+    `cpu throttled ${throttled} (${periods} periods), memory.high ${high === null ? "unavailable" : `+${high}`} ` +
+    `(first/median ${ratio(firstToMedian)}, re-measure/reference ${ratio(remeasureToReference)})`;
 }
 
 /**
@@ -4044,32 +4117,47 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
   // its entry costs at most 2x the median while a crossing costs over 4x.
   const threshold = censusRunawayThresholdMs([...censusCosts.values()]);
   if (threshold !== undefined) {
+    const medianMs = median([...censusCosts.values()]);
     const byCost = [...censusCosts].sort((a, b) => a[1] - b[1]);
     const referenceIndex = byCost[Math.floor(byCost.length / 2)]![0];
     for (const [i, firstMs] of censusCosts) {
       if (firstMs <= threshold || !steps[i].ok) continue;
       const { job, script } = gateSteps[i];
-      let againMs = 0;
+      const before = sampleCensusHost(deps);
+      const measurement: { elapsedMs: number | null } = { elapsedMs: null };
       const again = runStep(job, () => observeSynchronousPreflightPhase(job, () => {
         const r = timedCensus(script, timings[i].wrap("remeasure"));
-        againMs = r.elapsedMs;
+        measurement.elapsedMs = r.elapsedMs;
         return r.result;
       }, deps.onPhase));
-      if (!again.ok) {
-        steps[i] = logged(i, { ...again, detail: `${again.detail} (on the re-measure after ${firstMs}ms crossed ${threshold}ms)` });
-        continue;
-      }
       const reference = gateSteps[referenceIndex];
-      const refAgainMs = observeSynchronousPreflightPhase(reference.job,
-        () => timedCensus(reference.script, timings[referenceIndex].wrap("reference", job)), deps.onPhase).elapsedMs;
-      const refAgain = `${reference.job} re-timed back to back at ${refAgainMs}ms`;
-      const confirmationThreshold = Math.ceil(
+      const againMs = measurement.elapsedMs;
+      const refAgainMs = again.ok ? observeSynchronousPreflightPhase(reference.job,
+        () => timedCensus(reference.script, timings[referenceIndex].wrap("reference", job)), deps.onPhase).elapsedMs : null;
+      const after = sampleCensusHost(deps);
+      const confirmationThreshold = refAgainMs === null ? null : Math.ceil(
         Math.max(FAST_GATE_CENSUS_REFERENCE_FLOOR_MS, refAgainMs) * FAST_GATE_CENSUS_RUNAWAY_MULTIPLE * FAST_GATE_CENSUS_REMEASURE_MARGIN,
       );
+      const censusCrossing: CensusCrossing = {
+        entry: job, firstMs, medianMs, remeasureMs: againMs,
+        reference: refAgainMs === null ? null : { entry: reference.job, elapsedMs: refAgainMs },
+        thresholdMs: threshold, confirmationThresholdMs: confirmationThreshold,
+        firstToMedian: medianMs > 0 ? firstMs / medianMs : null,
+        remeasureToReference: againMs !== null && refAgainMs !== null && refAgainMs > 0 ? againMs / refAgainMs : null,
+        ...censusHostChange(before, after),
+        verdict: "COMMAND FAILED",
+      };
+      const hostDetail = censusCrossingDetail(censusCrossing);
+      if (againMs === null || confirmationThreshold === null) {
+        steps[i] = logged(i, { ...again, censusCrossing, detail: `${again.detail} (on the re-measure after ${firstMs}ms crossed ${threshold}ms)` });
+        continue;
+      }
+      const refAgain = `${reference.job} re-timed back to back at ${refAgainMs}ms`;
       if (againMs <= confirmationThreshold) {
         steps[i] = {
           ...steps[i],
-          detail: `${steps[i].detail} — RE-MEASURED: ${firstMs}ms crossed the ${threshold}ms runaway bound once; one re-run took ${againMs}ms, against ${refAgain}, within the ${confirmationThreshold}ms confirmation margin (passed)`,
+          censusCrossing: { ...censusCrossing, verdict: "RE-MEASURED" },
+          detail: `${steps[i].detail} — RE-MEASURED: ${firstMs}ms crossed the ${threshold}ms runaway bound once; one re-run took ${againMs}ms, against ${refAgain}, within the ${confirmationThreshold}ms confirmation margin (passed) ${hostDetail}`,
         };
         continue;
       }
@@ -4077,11 +4165,12 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
       steps[i] = logged(i, {
         ...steps[i],
         ok: false,
+        censusCrossing: { ...censusCrossing, verdict: "RUNAWAY" },
         detail:
           `${job}: RUNAWAY — npm run --silent ${script} took ${measured}, the re-measure over ${confirmationThreshold}ms ` +
           `(${FAST_GATE_CENSUS_RUNAWAY_MULTIPLE}x the median-cost entry ${refAgain}, floored at ` +
           `${FAST_GATE_CENSUS_REFERENCE_FLOOR_MS}ms, plus the margin); its own result would have PASSed. Refused by a bound ` +
-          `derived from this run's own measurements, never by a written constant a growing corpus outgrows`,
+          `derived from this run's own measurements, never by a written constant a growing corpus outgrows. Re-measured ${hostDetail}`,
       });
     }
   }
