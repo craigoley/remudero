@@ -130,12 +130,12 @@ test("CI shard admission is declared as an instrument, not hidden by an exclusio
   assert.equal(verdict.entangled, true);
 });
 
-test("Semgrep source-build trust policy is an exact declared instrument with product entanglement", () => {
-  const path = ".github/semgrep/source-build-policy.json";
+for (const name of ["source-build-policy.json", "source-build-policy-1.190.json"]) test(`Semgrep ${name} trust policy is an exact declared instrument with product entanglement`, () => {
+  const path = ".github/semgrep/" + name;
   assert.ok(deriveInstrumentCandidates(liveTree(REPO_ROOT)).includes(path), "the real workflow must derive this policy");
   assert.equal(INSTRUMENT_SURFACE_EXCLUSIONS[path], undefined);
   const matching = INSTRUMENT_SURFACE.filter((pattern) => new RegExp(pattern).test(path));
-  assert.deepEqual(matching, ["^\\.github/semgrep/source-build-policy\\.json$"]);
+  assert.deepEqual(matching, ["^\\.github/semgrep/source-build-policy(?:-1\\.190)?\\.json$"]);
   assert.deepEqual(findUnexplainedGaps([path], DECLARED_RE, INSTRUMENT_SURFACE_EXCLUSIONS), []);
   const withoutPolicy = new RegExp(INSTRUMENT_SURFACE.filter((pattern) => !matching.includes(pattern)).join("|"));
   assert.deepEqual(findUnexplainedGaps([path], withoutPolicy, INSTRUMENT_SURFACE_EXCLUSIONS), [path]);

@@ -416,7 +416,7 @@ import { sameHost } from "./lib/host-identity.js";
 import { gitBlobSha, isDuplicateKeyError, repairDuplicateKeyShard } from "./lib/plan-shard-repair.js";
 import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGardenPass, type GardenWorkspace } from "./lib/knowledge-gardener.js";
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
-import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
+import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
@@ -972,6 +972,7 @@ import {
   supervisedRole,
   type GenerationChannel,
 } from "./lib/serve-generation.js";
+import { startServeHeapProfile } from "./lib/serve-heap-profile.js";
 import { consoleProjectionWorker } from "./lib/console-snapshot-cache.js";
 import { runRelayClient } from "./lib/relay-client.js";
 import { assertProposedPlanLoads,
@@ -27151,10 +27152,20 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     openWorkspace: daemonGardenWorkspace(ctx, garden),
     prState: (prUrl: string) => gardenPrState(owner, repo, prUrl, ghJson),
     closePr: (prUrl: string, reason: string) => gardenClosePr(owner, repo, prUrl, reason, (args) => ghJsonAsync(args)),
-    // The daemon's tick persists the open-PR list; reading it and origin/main's ref is two file reads, no gh call.
+    // The open-PR snapshot and origin/main's ref are local reads.
     pendingSignal: (prUrl: string) => {
-      const open = readOpenBoardSnapshot(config.root, owner, repo);
-      return gardenPendingSignal(prUrl, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(repoRoot));
+      const at = gardenPrRepository(prUrl, { owner, repo });
+      const slug = `${at.owner}/${at.repo}`.toLowerCase();
+      if (slug === `${owner}/${repo}`.toLowerCase()) {
+        const open = readOpenBoardSnapshot(config.root, owner, repo);
+        return gardenPendingSignal(prUrl, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(repoRoot));
+      }
+      const open = readOpenBoardSnapshot(config.root, at.owner, at.repo);
+      if (!open.ok) return undefined;
+      const destination = planDestinationRepository(stateDir);
+      const mainSha = destination.outcome === "named" && `${destination.owner}/${destination.repo}`.toLowerCase() === slug
+        ? readOriginMainSha(destination.checkoutDir) : undefined;
+      return gardenPendingSignal(prUrl, open.snapshot.rows, mainSha);
     },
     log,
     ...(escalate ? { escalate } : {}),
@@ -29026,6 +29037,11 @@ export async function serveCommand(
   const self = resolveOwnerRepo();
   const planPath = join(repoRoot, "plan", "tasks.yaml");
   const ledgerPath = ledgerPathFor(config);
+  const runId = `SERVE-${Date.now()}`;
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    appendLedger(ledgerPath, { run_id: runId, task_id: "SERVE", step, lane: "serve", ...extra });
+  // Started before the plan is read, so the one reading of this generation's heap also names what the plan holds.
+  const stopHeapProfile = supervisedRole(process.env) ? startServeHeapProfile({ log }) : undefined;
   let plan: Plan;
   let boardPlanReadFailure: string | undefined;
   // W1-T5639: the read's QUALIFIED outcome travels with the plan. A failed read is not a successfully read empty plan, so
@@ -29048,9 +29064,6 @@ export async function serveCommand(
   // is unreadable) — design (vii)'s ship-dark default, byte-identical to before this task.
   const githubEventWakeSecret = readGithubWebhookSecret(resolveGithubWebhookSecretFilePath(undefined));
 
-  const runId = `SERVE-${Date.now()}`;
-  const log = (step: string, extra: Record<string, unknown> = {}) =>
-    appendLedger(ledgerPath, { run_id: runId, task_id: "SERVE", step, lane: "serve", ...extra });
   // W1-T13664: serve's own helper, started while this process is small, so its child spawns fork the helper's heap.
   const spawnHelper = bootSpawnHelper(log, process.env, "serve.spawn_helper");
   if (boardPlanReadFailure) log("serve.board_plan_unreadable", { reason: boardPlanReadFailure });
@@ -29268,7 +29281,7 @@ export async function serveCommand(
       for (const listener of realRequestListeners) listener(req, res);
     }));
   }
-  server.on("close", () => { boardProjection?.stop(); stopBootedSpawnHelper(spawnHelper); });
+  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); });
   const precomputeBoard = async (): Promise<void> => {
     if (!buildInitialBoardSnapshot) return;
     log("serve.board_precompute_started", {});

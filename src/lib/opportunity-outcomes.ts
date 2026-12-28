@@ -1,6 +1,6 @@
-import { readFileSync, lstatSync } from "node:fs";
+import { readFileSync, lstatSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { acquireInflightLock, parseInflightLockInfo } from "./inflight-lock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, reclaimStaleLock } from "./fs-race-safe.js";
@@ -21,7 +21,7 @@ import type { GardenerDeps } from "./gardener.js";
 import type { GardenerOverseerPorts, OpportunityMeasurement, productionGardenerOverseerPorts } from "./gardener-overseer.js";
 import { ghJson, ghJsonAsync } from "./github-transport.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { loadProposalRegistry, parseProposalRegistryResult } from "./inbox.js";
+import { loadProposalRegistry, parseProposalRegistryResult, proposalShardDir } from "./inbox.js";
 import { INBOX_GARDENER_SOURCE_LIMITS } from "./inbox-gardener.js";
 import { readInboxGardenerFile } from "./inbox-retirement.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -580,13 +580,21 @@ export async function reconcileManagedImprovementEffects(input: {
         }
       };
       const nativeStateDir = join(options.controlRoot, "state");
+      const registryPath = join(nativeStateDir, "inbox-proposals.json");
       const forbidden = (): never => { throw new Error("Improvement follow-up is read-only and cannot draft, file, or open a workspace."); };
       const intake: OpportunityIntakePorts = { repo: scope.repository, clock, standingDebtAnchor: "", readStandingDebt: forbidden,
         readCodeql: forbidden, readFriction: forbidden, riskJudge: async () => forbidden(), fileCandidate: async () => forbidden(), stageProposal: forbidden,
         readWork: () => {
-          const parsed = parseProposalRegistryResult(readInboxGardenerFile(
-            join(nativeStateDir, "inbox-proposals.json"), INBOX_GARDENER_SOURCE_LIMITS.registryBytes,
-          ));
+          let text: string;
+          try {
+            text = readInboxGardenerFile(registryPath, INBOX_GARDENER_SOURCE_LIMITS.registryBytes);
+          } catch (error) {
+            // Inbox creates its registry on the first proposal, not on instance registration.
+            // Missing native state or shards without their mirrored blob remain failures.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT" || readdirSync(nativeStateDir).includes(basename(proposalShardDir(registryPath)))) throw error;
+            return { proposals: [], tasks: loadPlan(options.planPath!).tasks, prs: [], mergedKeys: [], feedback: [] };
+          }
+          const parsed = parseProposalRegistryResult(text);
           if (parsed.kind !== "ok" || parsed.proposals.some(p => !p || typeof p.id !== "string" || typeof p.summary !== "string" || !Array.isArray(p.evidenceAnchors))) throw new Error("The native planning registry is unavailable or invalid.");
           const improvements = parsed.proposals.filter(p => p.improvement !== undefined);
           // The pass follows saved improvements; unrelated native producers do not consume its cap.

@@ -55,7 +55,9 @@ export interface WorkstreamsData {
 type Row = Record<string, unknown>;
 type Gateway = Pick<ReturnType<typeof snapshotGithub>, "github" | "source">;
 
-export interface WorkstreamsViewOptions<S extends { instance: string; newestTs: string | null }> {
+type WorkstreamsSlotState = { instance: string; newestTs: string | null; notInstalled?: true };
+
+export interface WorkstreamsViewOptions<S extends WorkstreamsSlotState> {
   instances: readonly NowInstance[];
   /** The worker's `ledger:<i>` source judge. */
   ledgerSource: (state: S, now: number) => ViewSource;
@@ -277,7 +279,7 @@ function unavailable(now: number, error: unknown): OperatorActivityEnvelope {
 }
 
 /** The `workstreams` view as the read-model worker materializes it: one body, key `""`. */
-export function createWorkstreamsView<S extends { instance: string; newestTs: string | null }>(opts: WorkstreamsViewOptions<S>): {
+export function createWorkstreamsView<S extends WorkstreamsSlotState>(opts: WorkstreamsViewOptions<S>): {
   name: string;
   version: number;
   prepare(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }, more: () => boolean): boolean;
@@ -446,11 +448,25 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
   /** Runs the in-flight build's next stage; an instance whose stage throws answers unavailable and the build moves on. */
   const step = (b: Pending, slots: readonly Slot<S>[]): void => {
     const instance = b.instances[b.slot]!;
+    const slot = slots.find((slot) => slot.instance === instance);
     const [stage, run] = STAGES[b.stage]!;
     const started = clock.now();
     try {
-      run(instance, b.work, b, slots.find((slot) => slot.instance === instance)?.db);
-      b.stage++;
+      if (b.stage === 0 && slot?.state.notInstalled) {
+        // The projector confirmed there is no installation. The route answers at the ledger check.
+        b.activities.push({
+          version: OPERATOR_ACTIVITY_CONTRACT_VERSION,
+          state: "unavailable",
+          source: "rmd:/v1/operator-activity",
+          observedAt: fixedClock(b.now).iso(),
+          reason: "ledger-unavailable",
+          detail: "The operator activity ledger was not present.",
+        });
+        b.stage = STAGES.length;
+      } else {
+        run(instance, b.work, b, slot?.db);
+        b.stage++;
+      }
     } catch (error) {
       // An instance whose plan, snapshot or ledger cannot be read answers as the route does then, and only it.
       log("workstreams.instance_unavailable", { instance: instance.name, error: (error as Error).message });
@@ -466,7 +482,9 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
 
   /** Notes a change, starts a build once one is due, and runs its stages while `more` allows; true once none is in flight. */
   const advance = (now: number, slots: readonly Slot<S>[], more: () => boolean): boolean => {
-    const fingerprint = slots.map(({ instance, db }) => `${instance.name}=${db ? ringFingerprint(db) : "-"}|${planKey(instance)}|${githubKey(instance)}`).join(";");
+    const fingerprint = slots.map(({ instance, state, db }) => state.notInstalled
+      ? `${instance.name}=not-installed`
+      : `${instance.name}=${db ? ringFingerprint(db) : "-"}|${planKey(instance)}|${githubKey(instance)}`).join(";");
     // A build whose instances left the context is abandoned: the next is built over the ones there now.
     if (pending && pending.instances.map((i) => i.name).join(";") !== slots.map((s) => s.instance.name).join(";")) pending = undefined;
     if (fingerprint !== (pending?.fingerprint ?? builtFingerprint)) {
@@ -493,7 +511,8 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     /**
      * W1-T11976: what `materialize` would publish, read after `prepare` has run. The body changes only when a build
      * finishes (`pending`), and a build starts only once its debounced key moves: per instance the activity ring (an
-     * insert or trim), the plan file's stamp and the persisted GitHub snapshot's file identity. Everything else the
+     * insert or trim), the plan file's stamp and the persisted GitHub snapshot's file identity, or the projector's
+     * confirmation that the instance is not installed. Everything else the
      * body holds (the live ledger, the credit files, the clock as `observedAt` and as the projection's aging) is read
      * by that build and not after it. THE RING HOLDS EVERY ROW THAT NAMES A STEP, and the activity feed shows the
      * newest 200 of them (`OPERATOR_ACTIVITY_MAX_ITEMS`), so any such row is an input of this body: only a row with no

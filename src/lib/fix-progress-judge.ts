@@ -969,6 +969,8 @@ export interface PriorRoundFacts {
   checkCompletions?: readonly { name: string; completedAt?: string }[];
   /** Live merge times of the task's amendment PRs, keyed by lowercase {@link prUrlKey}; null is read and unmerged. */
   amendmentMergedAt?: ReadonlyMap<string, string | null>;
+  /** The head is read as conflicting with main, so no check can finish on it. An unread merge state is not a conflict. */
+  conflicted?: boolean;
 }
 const validTs = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 const scopeAmendmentKey = (row: Record<string, unknown>) => prUrlKey(row.amendment_url ?? row.amendmentUrl)?.toLowerCase();
@@ -1028,6 +1030,8 @@ export function priorRoundHold(ledger: readonly Record<string, unknown>[], facts
   const roundId = stringValue(done.round_id);
   const head = facts.headSha.slice(0, 7);
   if (outcome === "FLAKE") {
+    // W1-T19490: a conflicted head registers no checks, so waiting for one would also hold the repair that lets them run.
+    if (facts.conflicted) return undefined;
     if (done.flake_claim === "refuted" || done.flake_claim === "repeated") return undefined;
     if (facts.checkCompletions?.some(check => after(check.completedAt))) return undefined;
     return { hold: "FLAKE", since, roundId, reason: `the last fix round at ${head} ruled FLAKE at ${since} and no required ` +

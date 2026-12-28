@@ -1220,10 +1220,16 @@ export function gardenPrState(owner: string, repo: string, prUrl: string, fetch:
   return runStepsEager(gardenPrStateSteps(owner, repo, prUrl, fetch));
 }
 
-/** The repository a PR url names and its number; the given owner and repo stand in for a url that names none. */
+const GARDEN_PR_URL = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
+
+/** The repository a PR url names, with the given owner and repo for a url that names none. */
+export function gardenPrRepository(prUrl: string, fallback: { owner: string; repo: string }): { owner: string; repo: string } {
+  const at = GARDEN_PR_URL.exec(prUrl);
+  return at ? { owner: at[1], repo: at[2] } : fallback;
+}
+
 function gardenPrAt(owner: string, repo: string, prUrl: string): { owner: string; repo: string; n: string | undefined } {
-  const at = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/.exec(prUrl);
-  return at ? { owner: at[1], repo: at[2], n: at[3] } : { owner, repo, n: /\/pull\/(\d+)/.exec(prUrl)?.[1] };
+  return { ...gardenPrRepository(prUrl, { owner, repo }), n: GARDEN_PR_URL.exec(prUrl)?.[3] ?? /\/pull\/(\d+)/.exec(prUrl)?.[1] };
 }
 
 function* gardenPrStateSteps(owner: string, repo: string, prUrl: string, fetch: (args: string[]) => unknown): Steps<PrState> {

@@ -102,15 +102,66 @@ test("decisions are newest first and capped with the rest counted", () => {
   assert.deepEqual(tie.decisions.map((d) => d.id), ["a", "b", "c"]);
 });
 
-test("the question store skips a torn line and names an unreadable store", (t: TestCtx) => {
+function questionStoreFixture(t: TestCtx): string {
   const root = makeTempDir("now-decisions");
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  assert.deepEqual(readQuestionStore(root), { lines: [] }, "no store is no question");
-  mkdirSync(join(root, "plan"), { recursive: true });
-  writeFileSync(questionStorePath(root), `{"ts":"a","task":"W1-T1","question":"q"}\n{"ts":"b","ta\n\n`);
+  mkdirSync(join(root, "plan"));
+  return root;
+}
+
+test("W1-T18870 criterion 1: a JSON null line is skipped and counted as partial", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  writeFileSync(questionStorePath(root), "null\n");
   const read = readQuestionStore(root);
-  assert.ok("lines" in read && read.lines.length === 1 && read.mtimeMs !== undefined, JSON.stringify(read));
-  rmSync(questionStorePath(root));
+  assert.ok("lines" in read);
+  assert.deepEqual(read.lines, []);
+  assert.equal(read.skipped, 1);
+});
+
+test("W1-T18870 criterion 2: a null line beside an open question leaves the question and throws nothing", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  const question = { ts: "2026-09-30T10:00:00.000Z", task: "W1-T1", question: "Proceed?" };
+  writeFileSync(questionStorePath(root), `null\n${JSON.stringify(question)}\n`);
+  const read = readQuestionStore(root);
+  assert.ok("lines" in read);
+  const decisions = taskQuestionDecisions("core", read.lines, () => undefined, [row(question.task, { status: "queued" })]);
+  assert.deepEqual(decisions.map(({ kind, taskId, prompt }) => ({ kind, taskId, prompt })), [
+    { kind: "task_question", taskId: question.task, prompt: question.question },
+  ]);
+});
+
+test("W1-T18870 criterion 3: a JSON array number string or boolean line is skipped and counted in skipped", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  writeFileSync(questionStorePath(root), '[]\n42\n"question"\nfalse\n');
+  const read = readQuestionStore(root);
+  assert.ok("lines" in read);
+  assert.deepEqual(read.lines, []);
+  assert.equal(read.skipped, 4);
+});
+
+test("W1-T18870 criterion 4: a torn line is still skipped and counted after the object guard", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  writeFileSync(questionStorePath(root), '{"ts":"b","ta\n\n');
+  const read = readQuestionStore(root);
+  assert.ok("lines" in read);
+  assert.deepEqual(read.lines, []);
+  assert.equal(read.skipped, 1);
+});
+
+test("W1-T18870 criterion 5: object lines are returned in file order and unchanged", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  const objects = [{ ts: "b", task: "W1-T1", question: "q" }, {}, { ts: "a", task: "W1-T1", answer: "a", extra: { tags: ["kept"] } }];
+  writeFileSync(questionStorePath(root), objects.map((line) => JSON.stringify(line)).join("\n") + "\n");
+  const read = readQuestionStore(root);
+  assert.ok("lines" in read);
+  assert.deepEqual(read.lines, objects);
+  assert.equal(typeof read.mtimeMs, "number");
+  assert.equal(read.skipped, undefined);
+});
+
+test("W1-T18870 criterion 6: an absent or unreadable question store answers as before", (t: TestCtx) => {
+  const root = questionStoreFixture(t);
+  assert.deepEqual(readQuestionStore(root), { lines: [] }, "no store is no question");
   mkdirSync(questionStorePath(root));
   assert.deepEqual(readQuestionStore(root), { reason: "the question store is unreadable: EISDIR" });
 });
