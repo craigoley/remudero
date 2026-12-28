@@ -1570,7 +1570,8 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
+import { readClaudeModelHealth } from "./lib/claude-model-health.js";
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, LineageInterruptedError, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -12802,6 +12803,11 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
     reservePercent,
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
+    modelIncident: async pin => {
+      const { capabilities } = mounts();
+      return pin.provider === "claude" && capabilities !== undefined &&
+        (await readClaudeModelHealth(capabilities)).degradedModels.includes(pin.model);
+    },
     startHold: () => fleetAdmissionHold(config().root)?.detail,
     otherModel: (provider, prepared) => otherLabFixModel(provider, mountFor(prepared), mounts().capabilities, config()),
     transcript: findBuilderTranscript,
@@ -12846,7 +12852,7 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
           permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
-        }));
+        }).catch((error: unknown) => { throw new LineageInterruptedError(String((error as Error)?.message ?? error)); }));
         await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
@@ -12865,6 +12871,19 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       await hostWorktreeGitAsync(head.dir, ["config", "remote.origin.url", `https://github.com/${trial.owner}/${trial.repo}.git`]);
       const diff = () => hostWorktreeGitAsync(head.dir, ["diff", "--no-ext-diff", "--no-textconv", base, head.sha, "--"], { maxBuffer: 1 << 26 });
       let verdict: ReviewRunResult | undefined;
+      let reviewerError: string | undefined;
+      let ended: string | undefined;
+      const spawnReviewer: typeof spawnWorker = async args => {
+        // A repair already paid for still gets its verdict when a hold begins after it, as a live review does.
+        const result = await spawnPinned({ ...args, readWorkerAdmissionHold: () => undefined });
+        const served = result.servedModel ?? result.routedModel;
+        ended ??= result.notStarted ? `not started (${result.notStarted})`
+          : result.usageRefusal ? "refused by its usage limit"
+          : result.apiError ? "stopped by a provider error"
+          : result.exit?.kind === "signal" ? `killed by ${result.exit.signal}`
+          : served !== undefined && served !== trial.reviewer?.model ? `served by ${served}` : undefined;
+        return result;
+      };
       registerReviewerCheckout(head.dir);
       const code = await reviewCommand(String(trial.prNumber), argv, {
         loadConfig: () => scratch,
@@ -12879,7 +12898,12 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
               args.reviewerMount?.model !== trial.reviewer?.model) throw new Error("shadow-review-pin-unavailable");
           verdict = await runReviewFromModule({ ...reviewCommandHost(), readHeadShaRest: () => head.sha }, {
             ...args, config: config(), diffSource: { api: diff, local: diff }, calibrationCase: true,
-            reviewerSpawnWorker: spawnPinned, readReviewReuseFacts: () => undefined,
+            // The review's own rows go to the arm's scratch ledger, which is removed with it.
+            log: (step, fields) => {
+              if (step === "review.reviewer.error") reviewerError = String(fields?.error);
+              args.log(step, fields);
+            },
+            reviewerSpawnWorker: spawnReviewer, readReviewReuseFacts: () => undefined,
           });
           return verdict;
         },
@@ -12891,7 +12915,8 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
+        throw new LineageInterruptedError([withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`, reviewerError,
+          ended && `the reviewer was ${ended}`].filter(Boolean).join(": "));
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },
