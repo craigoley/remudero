@@ -56,6 +56,11 @@ export function measureReach(files, aliases) {
   const middle = Math.floor(reach.length / 2);
   const median = reach.length % 2 === 0 ? (reach[middle - 1] + reach[middle]) / 2 : reach[middle];
 
+  return { importerCount: importers.length, largestScc: largestRing(dependencies, reverse).size, medianReachPercent: median * 100 / suites.length, importers };
+}
+
+/** The largest set of files that all reach each other. */
+function largestRing(dependencies, reverse) {
   const seen = new Set();
   const order = [];
   const visit = (file) => {
@@ -66,7 +71,7 @@ export function measureReach(files, aliases) {
   };
   for (const file of dependencies.keys()) visit(file);
   seen.clear();
-  let largestScc = 0;
+  let largest = new Set();
   for (const file of order.reverse()) {
     if (seen.has(file)) continue;
     const component = new Set();
@@ -78,9 +83,17 @@ export function measureReach(files, aliases) {
       component.add(node);
       queue.push(...(reverse.get(node) ?? []));
     }
-    largestScc = Math.max(largestScc, component.size);
+    if (component.size > largest.size) largest = component;
   }
-  return { importerCount: importers.length, largestScc, medianReachPercent: median * 100 / suites.length, importers };
+  return largest;
+}
+
+/** The members of the largest ring, each with the members it depends on.
+ *  @param {ReadonlyMap<string, string>} files @param {import("../src/lib/affected-suites.ts").AliasSource} aliases @returns {Record<string, string[]>} */
+export function importRing(files, aliases) {
+  const { dependencies, importers } = graph(files, aliases);
+  const ring = largestRing(dependencies, importers);
+  return Object.fromEntries([...ring].sort().map((file) => [file, [...(dependencies.get(file) ?? [])].filter((dep) => ring.has(dep)).sort()]));
 }
 
 /** @param {ReadonlyMap<string, string>} files @returns {string[]} */
