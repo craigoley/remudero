@@ -55,6 +55,8 @@ import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir, userInfo as osUserInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { refuseIfLeftBehind } from "./left-behind-work.js";
+
 /**
  * Deliberate opt-out for a whole PROCESS (e.g. a future integration run pointed at a
  * throwaway sandbox repo). This is the blunt instrument; per-test exemption is
@@ -348,6 +350,7 @@ export function assertLiveWriteAllowed(
   detail: string,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
+  refuseIfLeftBehind(`${boundary} (${detail})`); // W1-T19778: outside the test runner too
   if (!isTestRunner(env) && !refusedInWorker(boundary, env)) return;
   if (env[LIVE_WRITE_OVERRIDE_ENV] === "1") return;
   if (liveWriteExemptDepth > 0) return; // inside withLiveWritesAllowed
