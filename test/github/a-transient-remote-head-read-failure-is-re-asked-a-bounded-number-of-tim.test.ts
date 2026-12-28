@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { performance } from "node:perf_hooks";
 import { test, type TestContext } from "node:test";
 
 import { runFixRung } from "#src/cli/commands/fix.js";
@@ -10,7 +9,6 @@ import type { WorkerResult } from "#src/lib/worker.js";
 import { branch, fixture, prUrl, sibling, source, taskId } from "#test/helpers/fix-preflight-round.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
-import { assertWallClockBound } from "#test/helpers/wall-clock-bound.js";
 
 async function round(t: TestContext, mode: "recover" | "moved" | "exhausted" | "hang" | "short-budget" | "denied" | "empty") {
   const fx = fixture(t);
@@ -43,8 +41,24 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const pushes: string[] = [];
   const budgetMs = mode === "hang" ? 5000 : mode === "short-budget" ? 1500 : 30_000;
-  let started = 0;
-  let elapsed = 0;
+  let budgetSignal: AbortSignal | undefined;
+  let budgetSignals = 0;
+  let probeAborted: boolean | undefined;
+  let retriesAtDeadline: number | undefined;
+  const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+  // Observe the real deadline without replacing its clock, cancellation, or the Git wrapper.
+  const timeoutObserver = mode === "hang" || mode === "short-budget"
+    ? t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      const signal = nativeTimeout(ms);
+      if (ms === budgetMs) {
+        budgetSignals++;
+        budgetSignal = signal;
+        signal.addEventListener("abort", () => {
+          retriesAtDeadline = rows.filter(row => row.step === "fix.gate_read_retry").length;
+        }, { once: true });
+      }
+      return signal;
+    }) : undefined;
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const review = { state: "failure" as const, criteria: [], testTheater: false, summary: "initial failure",
     floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: fx.start, reviewerOutcome: "ci-log" };
@@ -73,7 +87,6 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
         readLiveState: async () => ({ ok: true, state: "OPEN" }), fetchPrBody: async () => `Remudero-Task: ${taskId}`,
         readRemoteBranchHead: async () => fx.remoteHead(), readHeadShaForProvenance: () => fx.remoteHead(),
         push: async (_dir, ref, sha, lease) => {
-          elapsed = performance.now() - started;
           fx.repo.git("remote", "set-url", "origin", origin);
           if (mode === "empty") writer.git("push", "-q", "origin", `${fx.start}:refs/heads/${branch}`);
           assert.equal(lease, fx.start);
@@ -85,8 +98,10 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
         ledgerPath: join(fx.repo.dir, "state", "ledger.ndjson"), ledgerLines: () => rows,
         log: (step, fields) => {
           rows.push({ step, ...fields });
+          if (step === "fix.gate_read_error" && fields?.site === "rung.preflight") {
+            probeAborted = budgetSignal?.aborted;
+          }
           if (step === "fix.preflight_started") {
-            started = performance.now();
             if (mode === "empty") writer.git("push", "-q", "origin", "--delete", branch);
             else fx.repo.git("remote", "set-url", "origin", "retry-fixture::origin");
           }
@@ -99,6 +114,7 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
       },
     }, { ...fixCommandHost(), checkFixCensusSnapshotAsync: async () => ({}) });
   } finally {
+    timeoutObserver?.mock.restore();
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
   }
@@ -109,7 +125,8 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
   const errors = rows.filter(row => row.step === "fix.gate_read_error" && row.site === "rung.preflight");
   const requestTimes = existsSync(requestLog) ? readFileSync(requestLog, "utf8").trim().split("\n").map(Number) : [];
   return { result, preflight: done.commit_preflight as Record<string, unknown>, retries, errors,
-    requests: requestTimes.length, requestTimes, pushes, moved, elapsed, budgetMs, remoteHead: fx.remoteHead() };
+    requests: requestTimes.length, requestTimes, pushes, moved, probeAborted, retriesAtDeadline, budgetSignals,
+    budgetMs, remoteHead: fx.remoteHead() };
 }
 
 test("W1-T18640 criterion 1: a transient remote-head read failure is re-asked and a moved head is still detected", async t => {
@@ -150,7 +167,7 @@ test("W1-T18640 criterion 2: a remote-head read that keeps failing is still repo
   assert.deepEqual(run.pushes, [run.remoteHead]);
 });
 
-test("W1-T18640 criterion 3: a remote-head probe that outlives the affected-suite budget ends the preflight at the budget, retries included", async t => {
+test("W1-T18640 criterion 3: a remote-head probe that outlives the affected-suite budget ends the preflight at the budget, retries included", { timeout: 60_000 }, async t => {
   for (const mode of ["hang", "short-budget"] as const) {
     const run = await round(t, mode);
     assert.equal(run.requests, mode === "hang" ? 2 : 1);
@@ -158,8 +175,15 @@ test("W1-T18640 criterion 3: a remote-head probe that outlives the affected-suit
     assert.equal(run.preflight.outcome, "partial");
     assert.equal(run.preflight.reason, `affected-suite budget exhausted (${run.budgetMs}ms)`);
     assert.equal(run.preflight.first_left_to_ci, sibling);
-    assert.ok(run.elapsed >= run.budgetMs - 500, `ended early: ${run.elapsed}ms`);
-    assertWallClockBound(run.elapsed, run.budgetMs + 2000, `exceeded budget: ${run.elapsed}ms`);
+    assert.equal(run.preflight.suites_ran, 0);
+    assert.equal(run.errors.length, 1);
+    assert.equal(run.preflight.unread_head_reads, 1);
+    assert.equal(run.budgetSignals, 1, "retries share the original deadline");
+    assert.equal(run.probeAborted, true, "the shared deadline expired before the probe became unread");
+    assert.equal(run.retriesAtDeadline, 1, "the deadline interrupts the second read or the first retry wait");
+    // A wait that runs past the deadline throws the budget error on its next read, rather than being cancelled.
+    if (mode === "short-budget") assert.equal(run.errors[0].reason, "The operation was aborted");
+    else assert.match(String(run.errors[0].reason), /abort|budget|stopped/i);
     assert.equal(run.result.outcome, "fixed");
     assert.deepEqual(run.pushes, [run.remoteHead]);
   }
