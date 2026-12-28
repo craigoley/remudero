@@ -738,6 +738,8 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
       : `THE SCOUT'S UNCOVERED RECURRING SYMPTOM — ${symptom.step} landed ${symptom.total} ledger rows across the trailing window and no task cites it`,
     origin: scoutOrigin(symptom.step),
     files: [...files, testPath],
+    // OBSERVED 2026-12-27: builders declined or reopened these tasks because "the failure rows were not supplied".
+    ledgerEvidence: { steps: [repeat?.step ?? symptom.step], window_days: WINDOW_DAYS },
     cost: symptom.total,
     costPopulation: population,
     acceptance,
@@ -745,7 +747,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
     note: investigation ? INVESTIGATION_NOTE
       : `Filed by the scout gardener (W1-T5454). The scout measures this step again once the build merges and credits or debits its class by whether the rows stopped. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person.`,
     rationale: [
-      ...(repeat ? repeatLines(repeat) : [symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
+      ...(repeat ? [...repeatLines(repeat), "The staged ledger rows are this daemon's own; the rows of another daemon named above are not among them."] : [symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
         : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`]),
       ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured" : "The rows say"}: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
       ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
