@@ -1804,6 +1804,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
+import { redactProofOutput } from "./lib/proofExecutor.js";
 import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
@@ -3738,14 +3739,17 @@ export function capWorkerTailLines(
   return capped;
 }
 
-/** Best-effort, 0600, NEVER-THROWING write of the capped tail to `tailPath` (W1-T942 design
+/** Best-effort, 0600, NEVER-THROWING write of the redacted tail to `tailPath` (W1-T942 design
  *  note iv: "an observability organ that can kill a worker is worse than the blindness it
  *  cures"). Any failure — ENOSPC, a permissions problem, a torn concurrent write — is swallowed
  *  silently: the tail simply stays stale, never the reason a run fails. */
 export function writeWorkerTailBestEffort(tailPath: string, lines: readonly string[]): void {
   try {
     mkdirSync(dirname(tailPath), { recursive: true });
-    writeFileSync(tailPath, lines.length ? lines.join("\n") + "\n" : "", { mode: 0o600 });
+    const redactedLines = lines.length ? redactProofOutput(lines.join("\n")).split("\n") : [];
+    // Count physical lines and reserve the final newline after redaction can change the byte size.
+    const capped = capWorkerTailLines(redactedLines, WORKER_TAIL_MAX_LINES, WORKER_TAIL_MAX_BYTES - 1);
+    writeFileSync(tailPath, capped.length ? capped.join("\n") + "\n" : "", { mode: 0o600 });
   } catch {
     /* best-effort — see this function's own doc */
   }
