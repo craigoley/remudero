@@ -4,8 +4,8 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { configuredDependencySeedRoot, defaultDependencySeedRoot, dependencySeedConfigPath, dependencySeedIdentity, DEPENDENCY_SEED_MIN_IDLE_MS, legacyHostNamespace, materializeDependencySeed, sweepDependencySeeds } from "#src/lib/dependency-seeds.js";
 
@@ -237,9 +237,11 @@ test("dependency seed GC keeps referenced, recent, locked, open and unverified g
   rmSync(join(checkout, "node_modules"), { recursive: true });
   assert.equal(sweepDependencySeeds(store, { now })[0].reason, "open-file scan unavailable");
   assert.equal(sweepDependencySeeds(store, { now, isOpen: () => true })[0].reason, "open file or process");
-  assert.match(sweepDependencySeeds(store, { now, isOpen: () => { throw new Error("blind"); } })[0].reason, /unverified/);
+  const unverified = sweepDependencySeeds(store, { now, isOpen: () => { throw new Error("blind"); } })[0];
+  assert.equal(unverified.action, "keep");
+  assert.match(unverified.reason, /unverified/);
   mkdirSync(`${result.seed}.lock`);
-  assert.match(sweepDependencySeeds(store, { now })[0].reason, /lock/);
+  assert.match(sweepDependencySeeds(store, { now }).find(row => row.seed === result.seed)!.reason, /lock/);
   rmSync(`${result.seed}.lock`, { recursive: true });
   assert.equal(sweepDependencySeeds(store, { now: now - 2, isOpen: () => false })[0].reason, "used within six hours");
   assert.equal(sweepDependencySeeds(store, { now, isOpen: () => false })[0].action, "remove");
@@ -251,7 +253,16 @@ test("dependency seed GC keeps referenced, recent, locked, open and unverified g
 test("dependency seed store cannot be a symlink and busy locks are never stolen", () => fixture((root, donor, checkout) => {
   const store = join(root, "seeds"); mkdirSync(store); symlinkSync(store, join(root, "alias"));
   assert.throws(() => materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "alias"), sourceDir: donor }), /account-owned/);
-  const key = dependencySeedIdentity(checkout, identityOptions).key; mkdirSync(join(store, `${key}.lock`));
+  const key = dependencySeedIdentity(checkout, identityOptions).key;
+  const lock = join(store, `${key}.lock`); mkdirSync(lock);
+  const proc = process.platform === "linux" ? readFileSync(`/proc/${process.pid}/stat`, "utf8") : undefined;
+  const start = proc ? proc.slice(proc.lastIndexOf(")") + 2).split(" ")[19]
+    : String(Date.parse(execFileSync("ps", ["-p", String(process.pid), "-o", "lstart="], {
+      encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+    }).trim() + " GMT"));
+  assert.match(start ?? "", /^\d+$/);
+  writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, hostname: hostname(), process_start: start,
+    pid_namespace: process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "host" }));
   assert.throws(() => materializeDependencySeed(checkout, { ...identityOptions, root: store, sourceDir: donor, lockWaitMs: 0 }), /EEXIST/);
   assert.ok(existsSync(join(store, `${key}.lock`)));
 }));
@@ -363,7 +374,8 @@ test("dependency seed installer publishes complete immutable tools and preserves
   assert.deepEqual(readFileSync(wrapper), saved);
   assert.deepEqual(readFileSync(dependencySeedConfigPath(home)), config);
   rmSync(join(versions, version, "scripts", "dependency-seeds.mjs"));
-  assert.throws(() => execFileSync("bash", [installer], { env, stdio: "pipe" }), /Command failed/);
+  execFileSync("bash", [installer], { env, stdio: "pipe" });
+  assert.deepEqual(readFileSync(join(versions, version, "scripts", "dependency-seeds.mjs")), readFileSync(join(process.cwd(), "scripts", "dependency-seeds.mjs")));
   assert.deepEqual(readFileSync(wrapper), saved);
 }));
 

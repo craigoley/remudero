@@ -1,9 +1,9 @@
 /** Account-owned dependency generations. Checkout workspaces and caches stay private. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { systemClock } from "./clock.js";
 
 export const DEPENDENCY_SEED_MIN_IDLE_MS = 6 * 60 * 60 * 1000;
@@ -28,6 +28,7 @@ export interface DependencySeedOptions {
   now?: number;
   runInstall?: (stage: string, args: string[], env: NodeJS.ProcessEnv) => void;
   lockWaitMs?: number;
+  lockEvidence?: Partial<DependencySeedLockEvidence>;
 }
 export type DependencySeedResult = { status: "present" } | { status: "materialized"; key: string; seed: string; method: SeedMethod; installed: boolean; replaced?: true; lockReclaimed?: true };
 
@@ -104,8 +105,19 @@ export function seedPrimeChildEnv(parent: NodeJS.ProcessEnv = process.env): Node
 
 /** Legacy owner records remain readable. New record names identify a particular lock owner. */
 const LOCK_OWNER = "owner.json";
-const LOCK_OWNER_TOKEN = /^owner\.(\d+)\.([a-f0-9]{64})\.(\d+|-)\.[a-f0-9-]{36}$/;
-type LockOwner = { pid: number; hostname: string; started_at_ms: number; process_start?: string; pid_namespace?: string };
+const LOCK_OWNER_TOKEN = /^owner\.(\d+)\.([a-f0-9]{64})\.(\d+|-)\.([a-f0-9-]{36})(?:\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.(prime|sweep)\.(\d+|-))?$/;
+type LockOwner = { pid: number; hostname: string; started_at_ms?: number; process_start?: string; pid_namespace?: string; boot_id?: string; nonce?: string; command?: "prime" | "sweep"; uid?: number };
+export interface DependencySeedLockEvidence {
+  hostname: () => string;
+  bootIdentity: () => string | undefined;
+  pidNamespace: () => string | undefined;
+  processStart: (pid: number) => string | undefined;
+  isPidAlive: (pid: number) => boolean | undefined;
+  namespaceAlive: (namespace: string, uid?: number) => boolean | undefined;
+}
+type LockReason = "no-holder" | "other-boot" | "dead-pid" | "reused-pid" | "namespace-gone" | "live" | "unverifiable";
+type LockObservation = { holder: LockOwner | null; reason: LockReason; stale: boolean; record?: string; contents?: string; identity?: string };
+type LockClaim = { owner: LockOwner; token: string; stage: string };
 /** The reason a prime gives up on a held lock, and the marker of a prime that reclaimed a dead owner's lock. */
 const SEED_LOCK_HELD = "seed-lock-held";
 export const SEED_LOCK_RECLAIMED = "seed-lock-reclaimed";
@@ -160,73 +172,205 @@ function npmVersion(env: NodeJS.ProcessEnv, root?: string): string {
   return version;
 }
 
-/** Linux /proc/<pid>/stat field 22, the process start time in clock ticks; undefined where there is no procfs. */
 function processStart(pid: number): string | undefined {
-  const stat = process.platform === "linux" && existsSync(`/proc/${pid}/stat`) ? readFileSync(`/proc/${pid}/stat`, "utf8") : undefined;
-  return stat?.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  if (process.platform === "darwin") {
+    const start = Date.parse(execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"],
+    }).trim() + " GMT");
+    return Number.isFinite(start) ? String(start) : undefined;
+  }
+  if (process.platform !== "linux") return undefined;
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
 }
 
 function pidNamespace(): string | undefined {
-  return process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : undefined;
+  return process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : process.platform === "darwin" ? "host" : undefined;
 }
 
-function lockOwner(): LockOwner {
-  const start = processStart(process.pid), namespace = pidNamespace();
-  return { pid: process.pid, hostname: hostname(), started_at_ms: systemClock.now(), ...(start ? { process_start: start } : {}), ...(namespace ? { pid_namespace: namespace } : {}) };
+function bootIdentity(): string | undefined {
+  if (process.platform === "linux") return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+  if (process.platform === "darwin") return execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8" }).trim() || undefined;
+  return undefined;
 }
 
-function lockScope(host = hostname(), namespace = pidNamespace()): string {
-  return createHash("sha256").update(JSON.stringify([host, namespace])).digest("hex");
-}
-
-function lockOwnerToken(owner: LockOwner): string {
-  return `owner.${owner.pid}.${lockScope(owner.hostname, owner.pid_namespace)}.${owner.process_start ?? "-"}.${randomUUID()}`;
-}
-
-/** The owner record's path when its owner provably died, else undefined. Provably dead means: this host
- * (and, on Linux, this pid namespace) wrote it, and its pid is gone (ESRCH) or now names a different process (its start
- * time changed). Never by age, never on EPERM, never on a missing or unreadable owner: it may still be mid-write. */
-function deadLockOwner(lock: string): string | undefined {
-  try {
-    const name = readdirSync(lock).find((name) => name === LOCK_OWNER || LOCK_OWNER_TOKEN.test(name));
-    if (name === undefined) return undefined;
-    const record = join(lock, name);
-    const token = LOCK_OWNER_TOKEN.exec(name);
-    const legacy = token ? undefined : JSON.parse(readFileSync(record, "utf8")) as Partial<LockOwner>;
-    const pid = token ? Number(token[1]) : legacy?.pid;
-    const start = token ? token[3] : legacy?.process_start;
-    if (token ? token[2] !== lockScope() : legacy?.hostname !== hostname() || legacy?.pid_namespace !== pidNamespace()) return undefined;
-    if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
-    try { process.kill(pid, 0); }
-    catch (error) {
-      // ESRCH: the owner is gone, so its lock is reclaimable. EPERM (alive, another account's) or anything else proves
-      // nothing, and the lock is left alone.
-      return (error as NodeJS.ErrnoException).code === "ESRCH" ? record : undefined;
+function namespaceAlive(namespace: string, uid?: number): boolean | undefined {
+  if (process.platform !== "linux" || uid === undefined || !Number.isInteger(uid) || uid < 0 || uid > 0xffff_ffff) return undefined;
+  let unreadable = false;
+  for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
+    try {
+      const ids = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+      if (!ids) { unreadable = true; continue; }
+      if (ids.slice(1).some(id => Number(id) === uid) && readlinkSync(`/proc/${pid}/ns/pid`) === namespace) return true;
+    } catch (error) {
+      // A vanished process is irrelevant; any other read failure prevents proving the namespace gone.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ESRCH") unreadable = true;
     }
-    const live = processStart(pid);
-    return start !== undefined && start !== "-" && live !== undefined && live !== start ? record : undefined;
-  } catch (error) {
-    // Deliberate: a lock or owner that cannot be read (absent, mid-write, malformed, unreadable) proves nothing,
-    // so the lock is waited on exactly as before.
+  }
+  return unreadable ? undefined : false;
+}
+
+function lockEvidence(overrides: Partial<DependencySeedLockEvidence> = {}): DependencySeedLockEvidence {
+  return { hostname, bootIdentity, pidNamespace, processStart, namespaceAlive, isPidAlive: pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) {
+      // ESRCH proves absence; EPERM and other failures carry undefined to the caller's unverifiable verdict.
+      return (error as NodeJS.ErrnoException).code === "ESRCH" ? false : undefined;
+    }
+  }, ...overrides };
+}
+
+function probe<T>(read: () => T): T | undefined {
+  try { return read(); }
+  catch (error) {
+    // Unreadable process evidence cannot justify reclaiming a lock.
     void error;
     return undefined;
   }
 }
 
-/** Rename the dead owner's record to claim the existing lock before moving it. A competing waiter can only
- * rename the old record, and the new name identifies the reclaimer if it dies before moving the lock. */
-function reclaimLock(lock: string, deadOwner: string, ownerToken: string): boolean {
-  const claimed = join(lock, ownerToken);
-  try { renameSync(deadOwner, claimed); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+function lockOwner(command: "prime" | "sweep", evidence: DependencySeedLockEvidence): LockOwner {
+  return { pid: process.pid, hostname: evidence.hostname(), started_at_ms: systemClock.now(),
+    process_start: probe(() => evidence.processStart(process.pid)), pid_namespace: probe(evidence.pidNamespace),
+    boot_id: probe(evidence.bootIdentity), nonce: randomUUID(), command, uid: process.getuid?.() };
+}
+
+function lockScope(host: string, namespace: string | undefined, boot: string | undefined): string {
+  return createHash("sha256").update(JSON.stringify([host, namespace, boot])).digest("hex");
+}
+
+function lockOwnerToken(owner: LockOwner): string {
+  const encode = (value: string | undefined) => Buffer.from(value ?? "").toString("base64url") || "-";
+  return `owner.${owner.pid}.${lockScope(owner.hostname, owner.pid_namespace, owner.boot_id)}.-.${owner.nonce}.${encode(owner.boot_id)}.${encode(owner.pid_namespace)}.${encode(owner.process_start)}.${owner.command}.${owner.uid ?? "-"}`;
+}
+
+function prepareLock(root: string, command: "prime" | "sweep", evidence: DependencySeedLockEvidence): LockClaim {
+  const owner = lockOwner(command, evidence), token = lockOwnerToken(owner);
+  const stage = join(root, `.lock-holder-${owner.nonce}`);
+  mkdirSync(stage, { mode: 0o700 });
+  try { writeFileSync(join(stage, token), JSON.stringify(owner), { mode: 0o600, flag: "wx" }); }
+  catch (error) { rmSync(stage, { recursive: true, force: true }); throw error; }
+  return { owner, token, stage };
+}
+
+function observeLock(lock: string, evidence: DependencySeedLockEvidence): LockObservation {
+  let holder: LockOwner | null = null;
+  let snapshot: Partial<LockObservation> = {};
+  const result = (reason: LockReason): LockObservation => ({ ...snapshot, holder, reason, stale: !["live", "unverifiable"].includes(reason) });
+  try {
+    const stat = lstatSync(lock);
+    snapshot.identity = `${stat.dev}:${stat.ino}`;
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(lock);
+      if (dirname(target) !== dirname(lock) || !basename(target).startsWith(".lock-holder-")) return result("unverifiable");
+    } else if (!stat.isDirectory()) return result("unverifiable");
+    const names = readdirSync(lock);
+    if (names.length === 0) return result("no-holder");
+    if (names.length !== 1 || (names[0] !== LOCK_OWNER && !LOCK_OWNER_TOKEN.test(names[0]!))) return result("unverifiable");
+    snapshot.record = names[0];
+    snapshot.contents = readFileSync(join(lock, names[0]!), "utf8");
+    holder = JSON.parse(snapshot.contents) as LockOwner;
+    if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid <= 0 || typeof holder.hostname !== "string") return result("unverifiable");
+    const boot = evidence.bootIdentity(), namespace = evidence.pidNamespace();
+    // A renamed owner token claims a dead record before the directory moves. Its identity, not the old JSON, is live.
+    const token = LOCK_OWNER_TOKEN.exec(names[0]!);
+    if (token && !token[5]) {
+      const scope = createHash("sha256").update(JSON.stringify([evidence.hostname(), namespace === "host" ? undefined : namespace])).digest("hex");
+      if (token[2] !== scope) return result("unverifiable");
+      holder = { ...holder, pid: Number(token[1]), hostname: evidence.hostname(), pid_namespace: namespace,
+        boot_id: undefined, process_start: token[3] === "-" ? undefined : token[3] };
+    } else if (token?.[5] && holder.nonce !== token[4]) {
+      const decode = (value: string) => value === "-" ? undefined : Buffer.from(value, "base64url").toString();
+      const claimedBoot = decode(token[5]), claimedNamespace = decode(token[6]!);
+      const host = token[2] === lockScope(evidence.hostname(), claimedNamespace, claimedBoot) ? evidence.hostname() : `scope:${token[2]}`;
+      const staged = probe(() => JSON.parse(readFileSync(join(dirname(lock), `.lock-holder-${token[4]}`, names[0]!), "utf8")) as LockOwner);
+      holder = staged && staged.nonce === token[4] && lockOwnerToken(staged) === names[0] ? staged : { pid: Number(token[1]), hostname: host,
+        process_start: decode(token[7]!), pid_namespace: claimedNamespace, boot_id: claimedBoot,
+        nonce: token[4], command: token[8] as "prime" | "sweep", uid: token[9] && token[9] !== "-" ? Number(token[9]) : undefined };
+    } else if (token?.[5] && lockOwnerToken(holder) !== names[0]) return result("unverifiable");
+    if (!Number.isSafeInteger(holder.pid) || holder.pid <= 0 || typeof holder.hostname !== "string") return result("unverifiable");
+    if (holder.boot_id && boot && holder.boot_id !== boot) return result("other-boot");
+    if (holder.hostname !== evidence.hostname() || !namespace || !holder.pid_namespace || (holder.boot_id && !boot)) return result("unverifiable");
+    if (holder.pid_namespace !== namespace) {
+      const uid = holder.uid ?? statSync(join(lock, names[0]!)).uid;
+      return result(evidence.namespaceAlive(holder.pid_namespace, uid) === false ? "namespace-gone" : "unverifiable");
+    }
+    const alive = evidence.isPidAlive(holder.pid);
+    if (alive === false) return result("dead-pid");
+    if (alive !== true) return result("unverifiable");
+    const start = evidence.processStart(holder.pid);
+    if (!start || !holder.process_start) return result("unverifiable");
+    if (start === holder.process_start) return result("live");
+    const later = /^\d+$/.test(start) && /^\d+$/.test(holder.process_start)
+      ? BigInt(start) > BigInt(holder.process_start) : Date.parse(start) > Date.parse(holder.process_start);
+    return result(later ? "reused-pid" : "unverifiable");
+  } catch (error) {
+    // A malformed record, inaccessible namespace or failed probe keeps the lock and names the uncertainty.
+    void error;
+    return result("unverifiable");
+  }
+}
+
+function removeLockCopy(path: string): void {
+  const stat = lstatSync(path);
+  const target = stat.isSymbolicLink() ? readlinkSync(path) : undefined;
+  rmSync(path, { recursive: true });
+  if (target && dirname(target) === dirname(path) && basename(target).startsWith(".lock-holder-")) rmSync(target, { recursive: true, force: true });
+}
+
+function reclaimLock(lock: string, judged: LockObservation, claim: LockClaim): boolean {
+  const claimed = join(lock, claim.token);
+  const old = join(lock, judged.record ?? LOCK_OWNER);
+  let inserted = false;
+  try {
+    if (judged.record === undefined) {
+      // Exclusive publication cannot replace an empty legacy directory. Claim its empty slot before moving it.
+      linkSync(join(claim.stage, claim.token), old);
+      inserted = true;
+      const stat = lstatSync(lock);
+      if (`${stat.dev}:${stat.ino}` !== judged.identity || readdirSync(lock).length !== 1) {
+        rmSync(old); return false;
+      }
+    }
+    renameSync(old, claimed);
+  } catch (error) {
+    if (["ENOENT", "EEXIST", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
     throw error;
+  }
+  const expected = inserted ? JSON.stringify(claim.owner) : judged.contents;
+  if (readFileSync(claimed, "utf8") !== expected) {
+    renameSync(claimed, old);
+    if (inserted) rmSync(old);
+    return false;
   }
   const tomb = `${lock}.reclaimed-${randomUUID()}`;
   try { renameSync(lock, tomb); }
-  catch (error) { renameSync(claimed, deadOwner); throw error; }
-  rmSync(tomb, { recursive: true, force: true });
+  catch (error) { renameSync(claimed, old); if (inserted) rmSync(old); throw error; }
+  const moved = readFileSync(join(tomb, claim.token), "utf8");
+  if (moved !== expected) {
+    // The claimed record changed. Keep the moved evidence; never delete a holder we did not judge.
+    renameSync(join(tomb, claim.token), join(tomb, judged.record ?? LOCK_OWNER));
+    const target = lstatSync(tomb).isSymbolicLink() ? readlinkSync(tomb) : join(dirname(lock), `.lock-holder-${randomUUID()}`);
+    if (!lstatSync(tomb).isSymbolicLink()) renameSync(tomb, target);
+    try {
+      symlinkSync(target, lock, "dir");
+      if (existsSync(tomb)) rmSync(tomb);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    return false;
+  }
+  removeLockCopy(tomb);
   return true;
+}
+
+function releaseLock(lock: string, claim: LockClaim): void {
+  try {
+    const owner = JSON.parse(readFileSync(join(lock, claim.token), "utf8")) as LockOwner;
+    if (owner.nonce === claim.owner.nonce) removeLockCopy(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  } finally { rmSync(claim.stage, { recursive: true, force: true }); }
 }
 
 export function dependencySeedConfigPath(home = homedir()): string {
@@ -783,37 +927,36 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
   if (opts.proof) writeSync(2, `[seed ${meta.key}]\n`);
   const seed = join(root, meta.key);
   const lock = join(root, `${meta.key}.lock`);
-  const owner = lockOwner();
-  const ownerToken = lockOwnerToken(owner);
+  const evidence = lockEvidence(opts.lockEvidence);
+  let claim: LockClaim;
+  try { claim = prepareLock(root, "prime", evidence); }
+  catch (error) { throw withSeedKey(error, meta.key, opts.proof); }
   let installed = false;
-  // Serialize builders and GC. Never reclaim a lock by its age: only one whose recorded owner provably died
-  // (deadLockOwner), at most once per prime. A proof prime waits the same lockWaitMs as any other (W1-T13974).
   const started = systemClock.now();
   const lockWaitMs = opts.lockWaitMs ?? 120_000;
   let lockReclaimed = false;
-  let triedOwner: string | undefined;
-  while (true) {
-    try { mkdirSync(lock, { mode: 0o700 }); break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw withSeedKey(error, meta.key, opts.proof);
-      const dead = lockReclaimed ? undefined : deadLockOwner(lock);
-      if (dead !== undefined && dead !== triedOwner) {
-        triedOwner = dead;
-        try { lockReclaimed = reclaimLock(lock, dead, ownerToken); }
-        catch (error) { throw withSeedKey(error, meta.key, opts.proof); }
-        continue;
+  try {
+    while (true) {
+      try { symlinkSync(claim.stage, lock, "dir"); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        const held = observeLock(lock, evidence);
+        if (held.stale) {
+          if (reclaimLock(lock, held, claim)) lockReclaimed = true;
+          continue;
+        }
+        if (!existsSync(lock)) continue;
+        if (systemClock.now() - started >= lockWaitMs) {
+          throw Object.assign(new Error(`${SEED_LOCK_HELD}: ${lock} pid=${held.holder?.pid ?? "unknown"} host=${held.holder?.hostname ?? "unknown"} verdict=${held.reason} (EEXIST)`), { code: "EEXIST" });
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
       }
-      if (systemClock.now() - started >= lockWaitMs) {
-        throw withSeedKey(Object.assign(new Error(`${SEED_LOCK_HELD}: ${lock} is held by an owner this prime cannot prove dead (EEXIST)`), { code: "EEXIST" }), meta.key, opts.proof);
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
     }
-  }
+  } catch (error) { rmSync(claim.stage, { recursive: true, force: true }); throw withSeedKey(error, meta.key, opts.proof); }
   const stage = join(root, `.stage-${randomUUID()}`);
   const targetStage = join(checkout, `.rmd-dependency-stage-${randomUUID()}`);
   const reclaimed = lockReclaimed ? { lockReclaimed: true as const } : {};
   try {
-    writeJsonAtomic(join(lock, ownerToken), owner);
     if (!existsSync(join(seed, "ready.json"))) {
       mkdirSync(stage, { mode: 0o700 });
       for (const [name, content] of Object.entries(meta.files)) {
@@ -906,7 +1049,7 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
     throw withSeedKey(error, meta.key, opts.proof);
   } finally {
     for (const path of [stage, targetStage]) if (existsSync(path)) { setWritable(path, true); rmSync(path, { recursive: true, force: true }); }
-    rmSync(lock, { recursive: true });
+    releaseLock(lock, claim);
   }
 }
 
@@ -965,26 +1108,50 @@ function seedConsumerReceipts(seed: string): { consumers: SeedConsumerReceipt[];
   return { consumers };
 }
 
+export type SeedSweepRow = { seed: string; lock?: never; holder?: never; action: "keep" | "remove"; reason: string } | { seed?: never; lock: string; action: "reclaim" | "keep"; reason: string; holder: LockOwner | null };
+
 /** GC requires a successful all-account open-file check, six idle hours and zero checkout references. */
-export function sweepDependencySeeds(root: string, opts: { apply?: boolean; now?: number; isOpen?: (path: string) => boolean } = {}): Array<{ seed: string; action: "keep" | "remove"; reason: string }> {
+export function sweepDependencySeeds(root: string, opts: { apply?: boolean; now?: number; isOpen?: (path: string) => boolean; lockEvidence?: Partial<DependencySeedLockEvidence> } = {}): SeedSweepRow[] {
   ownedDirectory(root);
   if (!existsSync(join(root, ROOT_MARKER))) throw new Error("not a dependency seed store");
-  const results: Array<{ seed: string; action: "keep" | "remove"; reason: string }> = [];
+  const results: SeedSweepRow[] = [];
+  const evidence = lockEvidence(opts.lockEvidence);
+  const locks = new Map<string, LockObservation>();
+  for (const name of readdirSync(root).filter(name => /^[a-f0-9]{64}\.lock$/.test(name))) {
+    const lock = join(root, name);
+    let held = observeLock(lock, evidence);
+    locks.set(lock, held);
+    const row: SeedSweepRow = { lock, action: held.stale ? "reclaim" : "keep", reason: held.reason, holder: held.holder };
+    results.push(row);
+    if (opts.apply && held.stale) {
+      const claim = prepareLock(root, "sweep", evidence);
+      try {
+        while (held.stale) {
+          if (reclaimLock(lock, held, claim) || !existsSync(lock)) { locks.delete(lock); break; }
+          held = observeLock(lock, evidence);
+          locks.set(lock, held);
+          Object.assign(row, { action: held.stale ? "reclaim" : "keep", reason: held.reason, holder: held.holder });
+        }
+      }
+      finally { rmSync(claim.stage, { recursive: true, force: true }); }
+    }
+  }
   for (const key of readdirSync(root).filter(name => /^[a-f0-9]{64}$/.test(name))) {
     const seed = join(root, key), lock = join(root, `${key}.lock`);
     let reason = "";
-    // The sweep names itself in its lock as a prime does, so a sweep that died no longer locks its seed for good.
-    const owner = lockOwner(), ownerToken = lockOwnerToken(owner);
-    try {
-      try { mkdirSync(lock, { mode: 0o700 }); }
+    const held = locks.get(lock);
+    if (held) { results.push({ seed, action: "keep", reason: `installer or sweeper lock: ${held.reason}` }); continue; }
+    let claim: LockClaim | undefined;
+    if (opts.apply) {
+      claim = prepareLock(root, "sweep", evidence);
+      try { symlinkSync(claim.stage, lock, "dir"); }
       catch (error) {
-        const dead = deadLockOwner(lock);
-        if (dead === undefined || !reclaimLock(lock, dead, ownerToken)) throw error;
-        mkdirSync(lock, { mode: 0o700 });
+        rmSync(claim.stage, { recursive: true, force: true });
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        results.push({ seed, action: "keep", reason: `installer or sweeper lock: ${observeLock(lock, evidence).reason}` }); continue;
       }
-    } catch { results.push({ seed, action: "keep", reason: "installer or sweeper lock" }); continue; }
+    }
     try {
-      writeJsonAtomic(join(lock, ownerToken), owner);
       ownedDirectory(seed);
       const meta = JSON.parse(readFileSync(join(seed, "ready.json"), "utf8")) as SeedMetadata;
       if (meta.key !== key || meta.version !== VERSION || !Number.isFinite(meta.lastUsed)) throw new Error("invalid readiness metadata");
@@ -1002,7 +1169,7 @@ export function sweepDependencySeeds(root: string, opts: { apply?: boolean; now?
       if (!reason && opts.apply) { setWritable(seed, true); rmSync(seed, { recursive: true }); }
       results.push({ seed, action: reason ? "keep" : "remove", reason: reason || "unreferenced and idle for six hours" });
     } catch (error) { results.push({ seed, action: "keep", reason: `unverified: ${(error as Error).message}` }); }
-    finally { rmSync(lock, { recursive: true }); }
+    finally { if (claim) releaseLock(lock, claim); }
   }
   return results;
 }

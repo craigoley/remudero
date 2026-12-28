@@ -256,7 +256,7 @@ export function cleanupOwnedScratch(path, { owner, receipt, apply = false, isOpe
 export function retireSeedsAfterPrime(root, sweep = sweepDependencySeeds, isOpen = seedIsOpen, report = line => console.error(line), platform = process.platform) {
   let line, retired = [];
   try {
-    const results = sweep(root, { apply: true, isOpen: seed => isOpen(seed, undefined, undefined, undefined, undefined, platform) });
+    const results = sweep(root, { apply: true, isOpen: seed => isOpen(seed, undefined, undefined, undefined, undefined, platform) }).filter(row => 'seed' in row);
     retired = results.filter(r => r.action === 'remove').map(r => r.seed);
     // A seed the sweep could not judge (e.g. no open-file scan) is kept; its reason is the line's, not a bare count.
     const reasons = {};
