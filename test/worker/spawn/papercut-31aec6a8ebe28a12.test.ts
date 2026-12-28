@@ -35,9 +35,9 @@ async function launch(t: TestContext, extraEnv: Record<string, string> = {}) {
       assert.ok(options?.spawnClaudeCodeProcess);
       env = { ...options.env, ...extraEnv };
       const child = options.spawnClaudeCodeProcess({ command: "/bin/bash", args: ["-c", "echo ok"], cwd: dir,
-        env });
+        env, signal: new AbortController().signal });
       // The final spawn hook mutates the SDK's launch env, which may be a fresh object.
-      await new Promise<void>((resolve, reject) => { child.on("error", reject); child.on("close", () => resolve()); });
+      await new Promise<void>((resolve, reject) => { child.on("error", reject); child.on("exit", () => resolve()); });
       yield { type: "result", subtype: "success", is_error: false, result: "ok", session_id: "timeout-fixture", total_cost_usd: 0, num_turns: 1 };
     })()) as Parameters<typeof spawnWorker>[0]["queryFn"],
   });
