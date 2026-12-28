@@ -17,8 +17,10 @@ import {
   AlertPolicyError,
   type AlertLaneAlert,
   type AlertPolicy,
-} from "../src/lib/alert-lane.js";
-import { alertOriginId, alertTaskId } from "../src/lib/ops.js";
+} from "#src/lib/alert-lane.js";
+import { alertOriginId, alertTaskId, repoAlertTaskId, buildAlertEscalation } from "#src/lib/ops.js";
+import { appendLedger } from "#src/lib/ledger.js";
+import { escalate } from "#src/lib/escalate.js";
 
 function tmpRoot(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -38,6 +40,8 @@ function readLines(path: string): Array<Record<string, unknown>> {
 }
 
 // ── A minimal, valid policy fixture — mirrors plan/alert-policy.yaml's real shape ──
+
+const REPOSITORY = { owner: "craigoley", repo: "remudero" };
 
 const POLICY: AlertPolicy = {
   actSeverities: ["medium", "low"],
@@ -363,6 +367,7 @@ test("acceptance #1: a medium alert on a non-critical path dispatches exactly ON
   const dispatchCalls: AlertLaneAlert[] = [];
   const escalateCalls: AlertLaneAlert[] = [];
   const deps = {
+    repository: REPOSITORY,
     ledgerPath: path,
     runId: "ALERT-FIX-1",
     dispatch: (alert: AlertLaneAlert) => {
@@ -383,7 +388,7 @@ test("acceptance #1: a medium alert on a non-critical path dispatches exactly ON
   const lines = readLines(path);
   const dispatchedLine = lines.find((l) => l.step === "alert-lane.dispatched");
   assert.ok(dispatchedLine, "an alert-lane.dispatched ledger line must exist");
-  assert.equal(dispatchedLine!.task_id, alertTaskId(MEDIUM_SAFE_ALERT));
+  assert.equal(dispatchedLine!.task_id, repoAlertTaskId(REPOSITORY.owner, REPOSITORY.repo, MEDIUM_SAFE_ALERT));
   assert.equal(dispatchedLine!.origin, `alert#${alertOriginId(MEDIUM_SAFE_ALERT)}`);
 
   // Re-poll: the SAME (unchanged) alert list, against the SAME ledger (now carrying the dispatch
@@ -401,6 +406,7 @@ test("acceptance #2a: a critical-severity alert escalates and dispatches NOTHING
   const dispatchCalls: AlertLaneAlert[] = [];
   const escalateCalls: AlertLaneAlert[] = [];
   const result = await runAlertLane([CRITICAL_ALERT], POLICY, {
+    repository: REPOSITORY,
     ledgerPath: path,
     runId: "ALERT-FIX-1",
     dispatch: (a) => {
@@ -422,6 +428,7 @@ test("acceptance #2b: a medium-severity alert touching a policy-named critical p
   const dispatchCalls: AlertLaneAlert[] = [];
   const escalateCalls: AlertLaneAlert[] = [];
   const result = await runAlertLane([MEDIUM_ON_REVIEW_ALERT], POLICY, {
+    repository: REPOSITORY,
     ledgerPath: path,
     runId: "ALERT-FIX-1",
     dispatch: (a) => {
@@ -443,10 +450,9 @@ test("acceptance #2b: a medium-severity alert touching a policy-named critical p
 test("runAlertLane: an alert already escalated (e.g. by rmd ops's own poll) is never escalated again here", async () => {
   const path = ledgerPath();
   // Seed the ledger as if `rmd ops`'s poll already escalated this exact alert.
-  const { appendLedger } = await import("../src/lib/ledger.js");
   appendLedger(path, {
     run_id: "OPS-1",
-    task_id: alertTaskId(CRITICAL_ALERT),
+    task_id: repoAlertTaskId(REPOSITORY.owner, REPOSITORY.repo, CRITICAL_ALERT),
     step: "escalation.issue_opened",
     class: "MANUAL",
     issue_url: "https://github.com/craigoley/remudero/issues/1",
@@ -454,6 +460,7 @@ test("runAlertLane: an alert already escalated (e.g. by rmd ops's own poll) is n
 
   const escalateCalls: AlertLaneAlert[] = [];
   const result = await runAlertLane([CRITICAL_ALERT], POLICY, {
+    repository: REPOSITORY,
     ledgerPath: path,
     runId: "ALERT-FIX-1",
     dispatch: () => {},
@@ -474,6 +481,7 @@ test("runAlertLane: a non-open (e.g. fixed/dismissed) alert is skipped — no de
   const dispatchCalls: AlertLaneAlert[] = [];
   const escalateCalls: AlertLaneAlert[] = [];
   const result = await runAlertLane([closedAlert], POLICY, {
+    repository: REPOSITORY,
     ledgerPath: path,
     runId: "ALERT-FIX-1",
     dispatch: (a) => {
@@ -493,17 +501,86 @@ test("runAlertLane: a non-open (e.g. fixed/dismissed) alert is skipped — no de
 
 // ── runAlertLane: every decision is a ledger line (P20's own design note) ───
 
-test("runAlertLane: every act/escalate decision writes an alert-lane.decided ledger line, naming the disposition", async () => {
+test("runAlertLane: every act/escalate decision writes an alert-lane.decided ledger line, naming the disposition; each polled open alert writes one alert-lane.decided row per poll", async () => {
   const path = ledgerPath();
-  await runAlertLane([MEDIUM_SAFE_ALERT, CRITICAL_ALERT], POLICY, {
-    ledgerPath: path,
-    runId: "ALERT-FIX-1",
-    dispatch: () => {},
-    escalate: () => "url",
-  });
+  const closed = { ...HIGH_ALERT, state: "fixed" };
+  for (const runId of ["POLL-1", "POLL-2"]) {
+    await runAlertLane([MEDIUM_SAFE_ALERT, CRITICAL_ALERT, closed], POLICY, {
+      repository: REPOSITORY,
+      ledgerPath: path,
+      runId,
+      dispatch: () => {},
+      escalate: (alert) => escalate(buildAlertEscalation(alert, REPOSITORY.owner, REPOSITORY.repo), {
+        ledgerPath: path, runId, issues: { create: () => "https://github.com/craigoley/remudero/issues/1" },
+      }),
+    });
+  }
   const decided = readLines(path).filter((l) => l.step === "alert-lane.decided");
-  assert.equal(decided.length, 2);
-  const bySource = Object.fromEntries(decided.map((l) => [l.task_id, l.disposition]));
-  assert.equal(bySource[alertTaskId(MEDIUM_SAFE_ALERT)], "act");
-  assert.equal(bySource[alertTaskId(CRITICAL_ALERT)], "escalate");
+  assert.equal(decided.length, 4);
+  for (const runId of ["POLL-1", "POLL-2"]) {
+    assert.deepEqual(decided.filter((l) => l.run_id === runId).map((l) => [l.task_id, l.disposition]), [
+      [repoAlertTaskId(REPOSITORY.owner, REPOSITORY.repo, MEDIUM_SAFE_ALERT), "act"],
+      [repoAlertTaskId(REPOSITORY.owner, REPOSITORY.repo, CRITICAL_ALERT), "escalate"],
+    ]);
+  }
+  assert.equal(readLines(path).filter((l) => l.step === "alert-lane.dispatched").length, 1);
+  assert.equal(readLines(path).filter((l) => l.step === "escalation.issue_opened").length, 1);
+});
+
+test("the alert lane dispatches the same alert number from a second repository", async () => {
+  const path = ledgerPath();
+  const dispatched: string[] = [];
+  const repositories = [REPOSITORY, { ...REPOSITORY, repo: "other-repo" }, { ...REPOSITORY, owner: "other-owner" }];
+  for (const repository of repositories) {
+    const deps = {
+      repository, ledgerPath: path, runId: `DISPATCH-${repository.owner}-${repository.repo}`,
+      dispatch: () => { dispatched.push(`${repository.owner}/${repository.repo}`); },
+      escalate: () => { assert.fail("a medium alert must dispatch"); },
+    };
+    assert.deepEqual((await runAlertLane([MEDIUM_SAFE_ALERT], POLICY, deps)).dispatched, [MEDIUM_SAFE_ALERT]);
+    assert.deepEqual((await runAlertLane([MEDIUM_SAFE_ALERT], POLICY, deps)).skippedDuplicateDispatch, [MEDIUM_SAFE_ALERT]);
+  }
+  assert.deepEqual(dispatched, repositories.map(({ owner, repo }) => `${owner}/${repo}`));
+  assert.deepEqual(readLines(path).filter((l) => l.step === "alert-lane.dispatched").map((l) => l.task_id),
+    repositories.map(({ owner, repo }) => repoAlertTaskId(owner, repo, MEDIUM_SAFE_ALERT)));
+});
+
+test("the alert lane escalates a second repository's alert number 5", async () => {
+  const path = ledgerPath();
+  const alert = { ...CRITICAL_ALERT, id: "5" };
+  const repositories = [REPOSITORY, { ...REPOSITORY, repo: "other-repo" }, { ...REPOSITORY, owner: "other-owner" }];
+  const escalated: string[] = [];
+  for (const repository of repositories) {
+    const deps = {
+      repository, ledgerPath: path, runId: `ESCALATE-${repository.owner}-${repository.repo}`,
+      dispatch: () => { assert.fail("a critical alert must escalate"); },
+      escalate: (a: AlertLaneAlert) => {
+        escalated.push(`${repository.owner}/${repository.repo}`);
+        return escalate(buildAlertEscalation(a, repository.owner, repository.repo), {
+          ledgerPath: path, runId: "ESCALATE",
+          issues: { create: () => `https://github.com/${repository.owner}/${repository.repo}/issues/1` },
+        });
+      },
+    };
+    assert.deepEqual((await runAlertLane([alert], POLICY, deps)).escalated, [alert]);
+    assert.deepEqual((await runAlertLane([alert], POLICY, deps)).skippedDuplicateEscalate, [alert]);
+  }
+  assert.deepEqual(escalated, repositories.map(({ owner, repo }) => `${owner}/${repo}`));
+  assert.deepEqual(readLines(path).filter((l) => l.step === "escalation.issue_opened").map((l) => l.task_id),
+    repositories.map(({ owner, repo }) => repoAlertTaskId(owner, repo, alert)));
+});
+
+test("a re-poll of an alert dispatched before the change dispatches nothing", async () => {
+  const path = ledgerPath();
+  appendLedger(path, { run_id: "LEGACY", task_id: alertTaskId(MEDIUM_SAFE_ALERT), step: "alert-lane.dispatched" });
+  for (const repository of [REPOSITORY, { ...REPOSITORY, repo: "other-repo" }]) {
+    const result = await runAlertLane([MEDIUM_SAFE_ALERT], POLICY, {
+      repository, ledgerPath: path, runId: "UPGRADED",
+      dispatch: () => { assert.fail("legacy dispatch rows still suppress a fix run"); },
+      escalate: () => { assert.fail("a medium alert must dispatch"); },
+    });
+    assert.deepEqual(result.dispatched, []);
+    assert.deepEqual(result.skippedDuplicateDispatch, [MEDIUM_SAFE_ALERT]);
+  }
+  assert.equal(readLines(path).filter((l) => l.step === "alert-lane.dispatched").length, 1);
 });

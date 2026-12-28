@@ -159,6 +159,7 @@ export async function probeOpenPrMerges(
   opts: {
     dryRun?: boolean;
     behindMainByPr?: ReadonlyMap<number, number>;
+    pinnedMainSha?: string;
     git?: MergeProbeGit;
     limit?: number;
   } = {},
@@ -170,10 +171,18 @@ export async function probeOpenPrMerges(
     const git = opts.git ?? defaultMergeProbeGit(cwd);
     const fetched = await git(["fetch", "--no-tags", "--quiet", "origin", "main"]);
     const main = fetched.status === 0 ? await git(["rev-parse", "FETCH_HEAD"]) : fetched;
-    const mainSha = main.status === 0 ? main.stdout.trim() : "";
-    if (mainSha === "") {
+    const fetchedMainSha = main.status === 0 ? main.stdout.trim() : "";
+    if (fetchedMainSha === "") {
       log(`${MERGE_PROBE_STEP}.main_unreadable`, { git_status: main.status });
       return { probed: 0, conflictsByPr };
+    }
+    let mainSha = fetchedMainSha;
+    if (opts.pinnedMainSha !== undefined) {
+      const pinned = await git(["cat-file", "-e", `${opts.pinnedMainSha}^{commit}`]);
+      if (pinned.status === 0) mainSha = opts.pinnedMainSha;
+      log(`${MERGE_PROBE_STEP}.${pinned.status === 0 ? "main_pinned" : "main_pin_absent"}`, {
+        pinned_main_sha: opts.pinnedMainSha, fetched_main_sha: fetchedMainSha,
+      });
     }
     // ledger-read-intent: live
     const lines = readLedgerLines(ledgerPath);
