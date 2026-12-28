@@ -6362,7 +6362,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
-  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}` : undefined;
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
   const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
   /** The pinned plan files that hold `pattern`; the PR head is never searched. */
   const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
