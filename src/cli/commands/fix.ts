@@ -6096,7 +6096,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         verifiedScopePaths = paths;
         currentContractRevision = taskContractRevision(opts.task);
       };
-      let mergeSha: string | undefined;
+      let scopeMergeSha: string | undefined;
       let mergeAttempted = false;
       let opsMergeUnavailable: string | undefined;
       const mergeMainForScope = async () => {
@@ -6107,7 +6107,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         await git(["fetch", "--no-tags", "origin", "main"]);
         mergeAttempted = true;
         await git(["merge", "--no-edit", "--no-ff", "refs/remotes/origin/main"]);
-        return mergeSha = (await git(["rev-parse", "HEAD"])).trim();
+        return scopeMergeSha = (await git(["rev-parse", "HEAD"])).trim();
       };
       if (opsScope) {
         const found = await readScopeCatalog();
@@ -6141,9 +6141,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           opsMergeUnavailable = reason;
         }
       } else try {
-        const mergedHead = await mergeMainForScope();
+        const mergeSha = await mergeMainForScope();
         const contract = await resolvePlanCriteriaAtHeadAsync(`Remudero-Task: ${opts.taskId}`,
-          opts.worktreePath, "plan/tasks.yaml", mergedHead, git);
+          opts.worktreePath, "plan/tasks.yaml", mergeSha, git);
         const declaredFiles = contract.taskDeclaredFiles;
         if (contract.divergence || declaredFiles === undefined || !paths.every((path) => declaredFiles.includes(path))) {
           throw new Error(`the locally merged task contract does not admit the amendment paths: ${contract.divergence?.reason ?? JSON.stringify(contract.taskDeclaredFiles)}`);
@@ -6155,7 +6155,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // W1-T10787: the conflict is read while the merge is still pending; an unreadable one is a named gap, never evidence.
         let conflict: MergeConflictEvidence | undefined;
         let abortFailed = false;
-        if (mergeAttempted && mergeSha === undefined) {
+        if (mergeAttempted && scopeMergeSha === undefined) {
           try {
             conflict = await capturedScopeMergeConflict(git);
           } catch (captureError) {
@@ -6230,12 +6230,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
         }
       }
-      if (restored !== undefined && scopeMergeStartSha !== undefined && mergeSha !== undefined) {
-        scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
+      if (restored !== undefined && scopeMergeStartSha !== undefined && scopeMergeSha !== undefined) {
+        scopeMergeRecovery = { before: scopeMergeStartSha, after: scopeMergeSha, restoredPaths: restored };
       }
       deps.log("fix.scope_amendment", conflictRepairMainSha === undefined
-        ? { outcome: "amendment_merged", merged_locally: mergeSha !== undefined, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : {}),
-          ...(mergeSha === undefined ? { main_merge_unavailable: opsMergeUnavailable } : { merge_sha: mergeSha }),
+        ? { outcome: "amendment_merged", merged_locally: scopeMergeSha !== undefined, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : {}),
+          ...(scopeMergeSha === undefined ? { main_merge_unavailable: opsMergeUnavailable } : { merge_sha: scopeMergeSha }),
           amendment_number: resumed.amendmentNumber, paths, head_sha: priorHeadSha, pr_number: prNumber, ...recovery }
         : { outcome: "conflict_repair_resumed", merged_locally: false, main_sha: conflictRepairMainSha,
           conflicted_files: conflictedFilePaths(currentMergeConflict), amendment_number: resumed.amendmentNumber,
