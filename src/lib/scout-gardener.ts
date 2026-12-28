@@ -569,6 +569,14 @@ export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<strin
     for (const step of backlogCitedSteps(task)) covered.add(step);
     if (typeof task.origin === "string" && task.origin.startsWith("scout:")) covered.add(task.origin.slice("scout:".length));
   }
+  // A scout filing that was withdrawn, with no successor named, answers its step for the window: a person read it and
+  // found no work in it. OBSERVED 2026-12-28: the risk judge's own escalation row was filed again five hours after its
+  // second withdrawal as "no fault", and that copy was built. After the window the rows may ask again. The plan holds no
+  // withdrawal date, so the filing's ruling, which comes before it, starts the window; `retired` is the judge's own word.
+  for (const task of plan.all) {
+    if (task.retirement !== "withdrawn" || task.superseded_by !== undefined || !task.origin?.startsWith("scout:")) continue;
+    if (Date.parse(task.risk_ruling?.judged_at ?? "") >= since) covered.add(task.origin.slice("scout:".length));
+  }
   return covered;
 }
 
