@@ -127,7 +127,7 @@ test("W1-T5538: the top cause is filed once and a debited remedy reopens one run
   assert.equal(held.next, undefined, "W1-T12548: the NONE-owned cause behind it is skipped");
   // W1-T12548: a rung-2 draft on the file the debited remedy used is skipped, so this remedy used another file.
   const remedy = { id: "W1-T9001", origin: actions[0]!.origin, files: ["src/lib/review.ts"], status: "queued", retired: false, mergedAt: iso(-2) };
-  const reopened = fixture(root, records, { prOutcomes, planState: () => ({ tasks: [remedy] }) }).spec.inventory();
+  const reopened = fixture(root, records.slice(0, 4), { prOutcomes, planState: () => ({ tasks: [remedy] }) }).spec.inventory();
   assert.equal(reopened.next!.origin, "flow-blocker:own-red:metadata-only body red#r2");
   assert.equal(reopened.next!.prior!.effect!.verdict, "debit");
   const malformedProof = text.replaceAll("W1-T9001", "W1-T9002").replace(/proof: .+/, 'proof: "grep: [ in src/lib/sweep.ts"');

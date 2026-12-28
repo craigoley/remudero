@@ -429,6 +429,7 @@ import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOvers
 import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, readOpsRecordsAtPin, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
+import { boundOpsShard, type OpsBoundShard } from "./lib/parked-pr-remedy.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
 import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
@@ -1569,7 +1570,8 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
+import { readClaudeModelHealth } from "./lib/claude-model-health.js";
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, LineageInterruptedError, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -12801,6 +12803,11 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
     reservePercent,
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
+    modelIncident: async pin => {
+      const { capabilities } = mounts();
+      return pin.provider === "claude" && capabilities !== undefined &&
+        (await readClaudeModelHealth(capabilities)).degradedModels.includes(pin.model);
+    },
     startHold: () => fleetAdmissionHold(config().root)?.detail,
     otherModel: (provider, prepared) => otherLabFixModel(provider, mountFor(prepared), mounts().capabilities, config()),
     transcript: findBuilderTranscript,
@@ -12845,7 +12852,7 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
           permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
-        }));
+        }).catch((error: unknown) => { throw new LineageInterruptedError(String((error as Error)?.message ?? error)); }));
         await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
@@ -12864,6 +12871,19 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       await hostWorktreeGitAsync(head.dir, ["config", "remote.origin.url", `https://github.com/${trial.owner}/${trial.repo}.git`]);
       const diff = () => hostWorktreeGitAsync(head.dir, ["diff", "--no-ext-diff", "--no-textconv", base, head.sha, "--"], { maxBuffer: 1 << 26 });
       let verdict: ReviewRunResult | undefined;
+      let reviewerError: string | undefined;
+      let ended: string | undefined;
+      const spawnReviewer: typeof spawnWorker = async args => {
+        // A repair already paid for still gets its verdict when a hold begins after it, as a live review does.
+        const result = await spawnPinned({ ...args, readWorkerAdmissionHold: () => undefined });
+        const served = result.servedModel ?? result.routedModel;
+        ended ??= result.notStarted ? `not started (${result.notStarted})`
+          : result.usageRefusal ? "refused by its usage limit"
+          : result.apiError ? "stopped by a provider error"
+          : result.exit?.kind === "signal" ? `killed by ${result.exit.signal}`
+          : served !== undefined && served !== trial.reviewer?.model ? `served by ${served}` : undefined;
+        return result;
+      };
       registerReviewerCheckout(head.dir);
       const code = await reviewCommand(String(trial.prNumber), argv, {
         loadConfig: () => scratch,
@@ -12878,7 +12898,12 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
               args.reviewerMount?.model !== trial.reviewer?.model) throw new Error("shadow-review-pin-unavailable");
           verdict = await runReviewFromModule({ ...reviewCommandHost(), readHeadShaRest: () => head.sha }, {
             ...args, config: config(), diffSource: { api: diff, local: diff }, calibrationCase: true,
-            reviewerSpawnWorker: spawnPinned, readReviewReuseFacts: () => undefined,
+            // The review's own rows go to the arm's scratch ledger, which is removed with it.
+            log: (step, fields) => {
+              if (step === "review.reviewer.error") reviewerError = String(fields?.error);
+              args.log(step, fields);
+            },
+            reviewerSpawnWorker: spawnReviewer, readReviewReuseFacts: () => undefined,
           });
           return verdict;
         },
@@ -12890,7 +12915,8 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
+        throw new LineageInterruptedError([withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`, reviewerError,
+          ended && `the reviewer was ${ended}`].filter(Boolean).join(": "));
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },
@@ -15155,11 +15181,34 @@ export function ciLearningPlanOrigins(root: string): string[] {
   }
 }
 
-/** W1-T14833: the ops snapshot a filing pass dedupes against. A snapshot that cannot be read is not an
- *  empty ops catalog: the pass proceeds on the public origins alone, as it did before, and says so. */
+/** W1-T16529: keep deduping against ops origins while a live read is refused. */
+export async function dedupeOpsSnapshotRead(
+  stateDir: string,
+  deps: Pick<TaskLookupOptions, "readLastGood"> & { readLive?: typeof readEscalationOpsSnapshot } = {},
+): Promise<OpsCatalogSnapshot | undefined> {
+  const live = await (deps.readLive ?? readEscalationOpsSnapshot)(stateDir);
+  if (live === undefined || live.outcome === "ok") return live;
+
+  const destination = planDestinationRepository(stateDir);
+  const kept = destination.outcome === "named"
+    ? await (deps.readLastGood ?? readLastGoodOpsCatalogSnapshot)({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir })
+    : undefined;
+  if (kept?.outcome !== "ok") {
+    console.error(`rmd: the ops catalog read refused (${live.outcome}) — proceeding on the public origins alone`);
+    return live;
+  }
+
+  console.error(`rmd: the ops catalog read refused (${live.outcome}) — deduping with the last-good snapshot (${kept.ageMs} ms old)`);
+  // As in a live snapshot, the private plan and binding are available to callers but stay out of logs.
+  return Object.defineProperties<OpsCatalogSnapshot>({
+    outcome: "ok", identityDigest: kept.identityDigest,
+    counts: { treeEntries: 0, passes: 0, fetchedObjects: [], cachedObjects: 0, ...kept.counts },
+  }, { plan: { value: kept.plan }, binding: { value: kept.binding } });
+}
+
 async function readOpsSnapshotForDedupe(stateDir: string): Promise<OpsCatalogSnapshot | undefined> {
   try {
-    return await readEscalationOpsSnapshot(stateDir);
+    return await dedupeOpsSnapshotRead(stateDir);
   } catch (e) {
     console.error(`rmd: the ops catalog could not be read for already-filed findings (${(e as Error).message}) — proceeding on the public origins alone`);
     return undefined;
@@ -23345,11 +23394,13 @@ async function retroCommand(
 
     // Publication begins only after the local gate passes. A premature owned PR is updated in
     // place by pushing this same branch; the normal path publishes the branch for the first time.
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(worktreePath);
 
     // W1-T1012: append the run trailer after validation (commit-message-only; no tested file
     // changes), then update the same branch atomically before PR creation/body repair.
     if (appendTaskTrailerToCommit(worktreePath, runId)) {
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath, { force: true });
     }
 
@@ -26691,8 +26742,8 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
     // W1-T12221: the seal is async only, as the landing of W1-T12199 is.
     ...(opts.taskFilesLanding ? { landTaskFiles: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => landTaskFilesAsync(at?.checkoutDir ?? opts.repoDir, inputs, {
       ...opts.taskFilesLanding!, targetRepository: at ? { owner: at.owner, repo: at.repo } : { owner: opts.owner, repo: opts.repo }, log: opts.log, lane: opts.name,
-      // Papercut body proofs assert the new shard's contents in the destination candidate.
-      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && opts.name === "papercuts"
+      // Ops edit proofs and papercut filing proofs read the destination candidate with the public lint code.
+      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && (opts.name === "papercuts" || inputs.some(input => input.baseBlob !== undefined))
         ? (sha, pr) => planPrPreflightAtCommitAsync(at.checkoutDir, sha, {
           ...pr, codeRoot: opts.repoDir, bodyProofRoot: "plan",
         }, { log: opts.log })
@@ -26714,7 +26765,8 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
   return {
     root,
     branch: reservationBranch,
-    land: (landing) => runStepsAsync(gardenLandSteps(opts, root, branch, landing, io)),
+    land: async (landing) => runStepsAsync(gardenLandSteps(opts, root, branch, landing, io,
+      await gardenShardCatalogs(opts, root, landing.paths, io.destinationGit))),
     dispose: async () => {
       if (await worktreeRemoveIfPresentAsync(opts.repoDir, root) === "already-removed") opts.log(`${opts.name}.garden_worktree_already_removed`, { path: root });
     },
@@ -26738,9 +26790,10 @@ export interface GardenCheckoutOpts {
   /** W1-T12222: every land is a task file, new or edited, through `taskFilesLanding`; `branch` is the landing
    *  branch, and a land with any other path is refused. Async checkout only. */
   taskFilesOnly?: true;
-  /** W1-T12212: `resolvePlanDestination("task")` when the checkout opened; only `destination` and `unreadable` are
-   *  passed. A land whose every path is a new task file goes to the destination; `unreadable` refuses such a land. */
+  /** W1-T12212: the kind-based destination for new task files, read when the checkout opened. */
   taskDestination?: Extract<PlanDestination, { outcome: "destination" | "unreadable" }>;
+  /** The async checkout's sources for resolving existing records before selecting a landing repository. */
+  taskCatalogs?: { stateDir: string; publicById: (root: string) => Promise<Plan["byId"]>; api?: OpsCatalogApi };
   /** W1-T17023: the one directory this checkout lands, ending in "/"; a land that names any other path is refused. */
   landsOnlyUnder?: string;
 }
@@ -26757,55 +26810,169 @@ interface GardenLandIo {
   destinationGit?: (at: PlanDestinationRepository) => (...args: string[]) => Promise<string>;
 }
 
-/** W1-T12212: where a land goes. Every path a new task file: the destination. Every path an edit, or any path that is
- *  not a task file: the checkout's own repository. New and edited task files together: refused. */
-function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo): Steps<PlanDestinationRepository | "own" | "refused"> {
-  const at = opts.taskDestination;
-  if (at === undefined || paths.length === 0) return "own";
-  const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
-  if (!paths.every((p) => p.startsWith(`${shardDir}/`) && /\.ya?ml$/.test(p))) return "own";
-  const fresh: string[] = [];
-  for (const relPath of paths) {
-    try {
-      yield* step(() => io.git("cat-file", "-e", `HEAD:${relPath}`));
-    } catch {
-      fresh.push(relPath); // main does not hold the path: a new task file
-    }
+type GardenShardCatalog = "public" | "absent" | { at: PlanDestinationRepository; bound: OpsBoundShard } | { error: string };
+
+function gardenShardDir(root: string): string {
+  return relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
+}
+
+function isGardenShard(path: string, shardDir: string): boolean {
+  return path.startsWith(`${shardDir}/`) && /\.ya?ml$/.test(path);
+}
+
+/** A duplicate cause can refuse a filing before catalog lookup if fresh ops main has no shard to edit at the requested path. */
+async function gardenDuplicateFiling(at: PlanDestinationRepository, git: (...args: string[]) => Promise<string>,
+  path: string, text: string, shardDir: string,
+): Promise<string | undefined> {
+  try {
+    if (await openFilingOf(text, shardDir, git) === undefined) return undefined;
+    const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [path] }, args => git(...args));
+    if (files.has(path)) return undefined;
+    const filed = await openFilingOf(text, shardDir, (...args) => git(...args.map(arg => arg === "origin/main" ? sha : arg)));
+    return filed && `the cause ${filed.origin} is already filed as ${filed.id}, which is open`;
+  } catch {
+    // This early refusal needs positive evidence. The ordinary catalog and filing checks still run.
+    return undefined;
   }
-  if (fresh.length === 0) return "own";
-  const refuse = (error: string): "refused" => {
-    opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths, error });
-    return "refused";
-  };
-  if (fresh.length < paths.length) return refuse("a land that adds a task file and edits another goes to two repositories; land each apart");
-  if (at.outcome === "unreadable") return refuse(`the plan destination is unreadable, so no new task file is filed: ${at.reason}`);
-  // W1-T17968: the one way into the destination for every gardener, so no filing path can leave this out.
-  for (const relPath of io.destinationGit === undefined ? [] : fresh) {
-    const filed = yield* step(() => openFilingOf(readFileSync(join(root, relPath), "utf8"), shardDir, io.destinationGit!(at)));
-    if (filed !== undefined) return refuse(`the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
+}
+
+async function gardenShardCatalogs(opts: GardenCheckoutOpts, root: string, paths: readonly string[],
+  destinationGit: GardenLandIo["destinationGit"],
+): Promise<Map<string, GardenShardCatalog> | undefined> {
+  const sources = opts.taskCatalogs;
+  if (sources === undefined) return undefined;
+  const { stateDir } = sources;
+  const shardDir = gardenShardDir(root);
+  const shards = paths.filter(path => isGardenShard(path, shardDir));
+  if (shards.length === 0) return undefined;
+  const destination = planDestinationRepository(stateDir);
+  if (opts.taskDestination === undefined && destination.outcome === "off") return undefined;
+  let byId: Plan["byId"];
+  try {
+    byId = await sources.publicById(root);
+  } catch {
+    // A public plan that could not be parsed cannot establish that a new record is absent.
+    const error = destination.outcome === "unreadable"
+      ? "the public plan catalog is unreadable and the ops catalog's plan destination is unreadable"
+      : "the public plan catalog is unreadable";
+    return new Map(shards.map(path => [path, { error }]));
+  }
+  return new Map(await Promise.all(shards.map(async (path): Promise<[string, GardenShardCatalog]> => {
+    const file = join(root, path);
+    const text = readFileIfExists(file);
+    // A removed public shard has no workspace bytes. Its committed record still identifies its catalog.
+    const id = text === undefined
+      ? [...byId.values()].find(task => task.sourcePath === `HEAD:${path}`)?.id
+      : /^[ \t]*(?:-[ \t]+)?id:[ \t]*["']?([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)["']?[ \t]*(?:#.*)?$/m.exec(text)?.[1];
+    if (id === undefined) return [path, { error: `the task id cannot be read from ${path}` }];
+    if (paths.length === 1 && !byId.has(id) && text !== undefined && destination.outcome === "named" &&
+        opts.taskDestination?.outcome === "destination" && opts.taskDestination.owner === destination.owner &&
+        opts.taskDestination.repo === destination.repo && destinationGit !== undefined) {
+      const duplicate = await gardenDuplicateFiling(destination, destinationGit(destination), path, text, shardDir);
+      if (duplicate !== undefined) return [path, { error: duplicate }];
+    }
+    const found = await findTaskInCatalogs(id, { byId, stateDir, api: sources.api, opsRead: { stateDir } });
+    if (found.catalog === "public") return [path, "public"];
+    const at = planDestinationRepository(stateDir);
+    if (at.outcome === "unreadable" || (found.outcome === "unreadable" && found.reason === "destination-unreadable")) {
+      return [path, { error: "the ops catalog cannot be resolved because the plan destination is unreadable" }];
+    }
+    if (at.outcome !== destination.outcome || (at.outcome === "named" && destination.outcome === "named" &&
+      (at.owner !== destination.owner || at.repo !== destination.repo))) {
+      return [path, { error: "the ops catalog's plan destination changed during lookup" }];
+    }
+    if (found.outcome === "absent") return [path, "absent"];
+    if (at.outcome !== "named") return [path, { error: "the ops catalog has no readable plan destination" }];
+    const catalog = `the ops catalog ${at.owner}/${at.repo}`;
+    if (found.outcome === "unreadable") return [path, { error: `${catalog} is unreadable: ${found.reason}` }];
+    const bound = boundOpsShard(found);
+    if (bound?.relPath !== path) return [path, { error: `${catalog} has no bound shard for ${path}` }];
+    return [path, { at, bound }];
+  })));
+}
+
+function gardenDestinationRefusal(opts: GardenCheckoutOpts, paths: readonly string[], error: string): "refused" {
+  opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths, error });
+  return "refused";
+}
+
+/** Resolve the entire land before staging or opening a destination worktree. */
+function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo,
+  catalogs?: ReadonlyMap<string, GardenShardCatalog>,
+): Steps<{ at: PlanDestinationRepository; bounds: OpsBoundShard[] } | "own" | "refused"> {
+  const newTo = opts.taskDestination;
+  if (catalogs === undefined && newTo === undefined) return "own";
+  const shardDir = gardenShardDir(root);
+  const shardsOnly = paths.length > 0 && paths.every(path => isGardenShard(path, shardDir));
+  if (catalogs === undefined && !shardsOnly) return "own";
+  // Callers without catalog sources can only exercise the original new-file switch.
+  const tracked = catalogs === undefined
+    ? new Set((yield* step(() => io.git("ls-tree", "--name-only", "HEAD", "--", ...paths))).split("\n"))
+    : undefined;
+  const own = `${opts.owner}/${opts.repo}`;
+  const repositories = new Map<string, string>();
+  const fresh: string[] = [];
+  const bounds: OpsBoundShard[] = [];
+  let destination: PlanDestinationRepository | undefined;
+  for (const path of paths) {
+    const answer = catalogs?.get(path) ?? (shardsOnly && tracked?.has(path) === false ? "absent" : "public");
+    if (typeof answer === "object" && "error" in answer) {
+      return gardenDestinationRefusal(opts, paths, answer.error);
+    }
+    let at: PlanDestinationRepository | undefined;
+    if (typeof answer === "object") {
+      bounds.push(answer.bound);
+      at = answer.at;
+    } else if (answer === "absent" && shardsOnly && newTo !== undefined) {
+      if (newTo.outcome === "unreadable") {
+        return gardenDestinationRefusal(opts, paths, `the plan destination is unreadable, so no new task file is filed: ${newTo.reason}`);
+      }
+      at = newTo;
+      fresh.push(path);
+    }
+    destination ??= at;
+    const name = at === undefined ? own : `${at.owner}/${at.repo}`;
+    repositories.set(name.toLowerCase(), name);
+  }
+  if (destination === undefined) return "own";
+  if (repositories.size > 1) {
+    const detail = bounds.length === 0 ? "a land that adds a task file and edits another" : "a land with these paths";
+    return gardenDestinationRefusal(opts, paths, `${detail} goes to two repositories: ${[...repositories.values()].join(" and ")}`);
+  }
+  const at = destination;
+  // W1-T17968: only new files can repeat an open filing's cause.
+  for (const path of io.destinationGit === undefined ? [] : fresh) {
+    const filed = yield* step(() => openFilingOf(readFileSync(join(root, path), "utf8"), shardDir, io.destinationGit!(at)));
+    if (filed !== undefined) return gardenDestinationRefusal(opts, paths, `the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
   }
   opts.log(`${opts.name}.garden_plan_destination`, { outcome: "destination", paths, repository: `${at.owner}/${at.repo}` });
-  return { owner: at.owner, repo: at.repo, checkoutDir: at.checkoutDir };
+  return { at, bounds };
 }
 
 /** W1-T12221: the landing inputs when every path is an edit of a task file main holds and the body's
  *  `## Acceptance` gives its criterion; otherwise nothing, and the land opens its own PR. */
-function* sealedTaskFileInputs(root: string, paths: readonly string[], body: string, git: GardenLandIo["git"], newFiles: boolean): Steps<TaskFileInput[] | undefined> {
-  const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
+function* sealedTaskFileInputs(root: string, paths: readonly string[], body: string, git: GardenLandIo["git"], newFiles: boolean,
+  baseBlobs: ReadonlyMap<string, string>,
+): Steps<TaskFileInput[] | undefined> {
+  const shardDir = gardenShardDir(root);
   const criteria = parseAcceptanceBlock(body).filter((c) => c.proof !== "");
   const inputs: TaskFileInput[] = [];
   for (const relPath of paths) {
-    if (!relPath.startsWith(`${shardDir}/`) || !/\.ya?ml$/.test(relPath) || !existsSync(join(root, relPath))) return undefined;
+    if (!isGardenShard(relPath, shardDir) || !existsSync(join(root, relPath))) return undefined;
+    const baseBlob = baseBlobs.get(relPath);
     let newFile = false;
-    try {
-      yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
-    } catch {
-      if (!newFiles) return undefined; // not an edit: main does not hold the path, so the land opens its own PR
-      newFile = true;
+    if (baseBlob === undefined) {
+      try {
+        yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
+      } catch {
+        if (!newFiles) return undefined; // not an edit: main does not hold the path, so the land opens its own PR
+        newFile = true;
+      }
     }
     const criterion = criteria.find((c) => c.proof.endsWith(` in ${relPath}`)) ?? (paths.length === 1 && criteria.length === 1 ? criteria[0] : undefined);
     if (criterion === undefined) return undefined;
-    inputs.push({ relPath, content: readFileSync(join(root, relPath), "utf8"), claim: criterion.claim, proof: criterion.proof, ...(newFile ? { newFile: true as const } : {}) });
+    inputs.push({ relPath, content: readFileSync(join(root, relPath), "utf8"), claim: criterion.claim, proof: criterion.proof,
+      ...(baseBlob === undefined ? {} : { baseBlob }), ...(newFile ? { newFile: true as const } : {}) });
   }
   return inputs.length > 0 ? inputs : undefined;
 }
@@ -26872,6 +27039,7 @@ function* gardenLandSteps(
   branch: string,
   landing: GardenLandOpts,
   io: GardenLandIo,
+  catalogs?: ReadonlyMap<string, GardenShardCatalog>,
 ): Steps<GardenLandResult> {
   const { paths, body } = landing;
   const under = opts.landsOnlyUnder;
@@ -26879,32 +27047,62 @@ function* gardenLandSteps(
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: `this checkout lands only files under ${under}` });
     return undefined;
   }
-  const target = yield* gardenLandTarget(opts, root, paths, io);
+  const target = yield* gardenLandTarget(opts, root, paths, io, catalogs);
   if (target === "refused") return undefined;
+  const baseBlobs = new Map<string, string>();
+  if (target !== "own" && target.bounds.length > 0) {
+    const { at, bounds } = target;
+    try {
+      const git = io.destinationGit!(at);
+      for (const pin of new Set(bounds.map(bound => bound.commit))) yield* step(() => assertOpsCheckoutAtPin(at.checkoutDir, pin));
+      for (const { commit, relPath } of bounds) {
+        baseBlobs.set(relPath, (yield* step(() => git("rev-parse", "--verify", `${commit}:${relPath}`))).trim());
+      }
+    } catch {
+      // No edit can use an unavailable ops pin as its base.
+      gardenDestinationRefusal(opts, paths, `the bound shards cannot be read in the ops catalog ${at.owner}/${at.repo}`);
+      return undefined;
+    }
+  }
   // W1-T12221: an edit of task files rides the shared landing PR, unless the caller keeps its own PR.
   const only = opts.taskFilesOnly === true && io.landTaskFiles !== undefined;
-  const sealed = !only && (landing.sealedLanding === false || io.landTaskFiles === undefined) ? undefined : yield* sealedTaskFileInputs(root, paths, body, io.git, only);
+  const sealed = !only && (landing.sealedLanding === false || io.landTaskFiles === undefined)
+    ? undefined : yield* sealedTaskFileInputs(root, paths, body, io.git, only, baseBlobs);
   if (sealed !== undefined) {
-    const at = target === "own" ? undefined : target;
+    const at = target === "own" ? undefined : target.at;
     return yield* landSealedTaskFiles(opts, paths, sealed, (inputs) => io.landTaskFiles!(inputs, at));
   }
   if (opts.name === "papercuts" || (only && target === "own")) {
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: "a checkout that files only task files lands each path under plan/tasks.d with its criterion" });
     return undefined;
   }
-  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
+  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target.at, baseBlobs);
   return yield* gardenCommitAndOpen(opts, root, branch, landing, io, { owner: opts.owner, repo: opts.repo });
 }
 
 /** W1-T12212: new task files that open their own PR: a worktree of the destination, the same commit, preflight, push
  *  and create there. The preflight reads the public code at the garden checkout. */
-function* gardenLandInDestination(opts: GardenCheckoutOpts, root: string, branch: string, landing: GardenLandOpts, io: GardenLandIo, at: PlanDestinationRepository): Steps<GardenLandResult> {
+function* gardenLandInDestination(opts: GardenCheckoutOpts, root: string, branch: string, landing: GardenLandOpts,
+  io: GardenLandIo, at: PlanDestinationRepository, baseBlobs: ReadonlyMap<string, string>,
+): Steps<GardenLandResult> {
   if (io.openDestination === undefined) {
     opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths: landing.paths, error: "only the async checkout lands in the plan destination" });
     return undefined;
   }
   const dest = yield* step(() => io.openDestination!(at));
   try {
+    for (const [path, blob] of baseBlobs) {
+      let head: string | undefined;
+      try {
+        head = (yield* step(() => dest.git("rev-parse", "--verify", `HEAD:${path}`))).trim();
+      } catch {
+        // A vanished file also differs from the pinned base.
+      }
+      if (head !== blob) {
+        gardenDestinationRefusal(opts, landing.paths, `the ops catalog ${at.owner}/${at.repo} changed ${path} since its bound commit`);
+        return undefined;
+      }
+    }
     for (const relPath of landing.paths) {
       mkdirSync(dirname(join(dest.root, relPath)), { recursive: true });
       writeFileSync(join(dest.root, relPath), readFileSync(join(root, relPath)));
@@ -27008,11 +27206,16 @@ export function selectorEdgeWorkspace(ctx: Pick<GardenBuildContext, "config" | "
     landsOnlyUnder: `${SELECTOR_EDGES_DIR}/` });
 }
 
-/** W1-T12212: the host switch for a new task file, read each time a checkout opens. Off or not listed: no field, so the
- *  checkout and its calls are those of today. */
-function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string, repo: string): Pick<GardenCheckoutOpts, "taskDestination"> {
-  const at = resolvePlanDestination("task", join(stateRoot, "state"), { owner, repo, checkoutDir: repoDir });
-  return at.outcome === "destination" || at.outcome === "unreadable" ? { taskDestination: at } : {};
+/** The new-file kind switch and the catalog sources for edits from the public checkout. */
+export function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string, repo: string):
+  Pick<GardenCheckoutOpts, "taskDestination"> & Required<Pick<GardenCheckoutOpts, "taskCatalogs">> {
+  const stateDir = join(stateRoot, "state");
+  const at = resolvePlanDestination("task", stateDir, { owner, repo, checkoutDir: repoDir });
+  return {
+    taskCatalogs: { stateDir, publicById: async root =>
+      (await loadPlanAtRefAsync(root, relative(root, resolveRepoLayout(root).planMonolith), "HEAD", undefined, () => true)).byId },
+    ...(at.outcome === "destination" || at.outcome === "unreadable" ? { taskDestination: at } : {}),
+  };
 }
 
 /** W1-T12222: the gardens whose every land is a new task file under plan/tasks.d, read from the code. The first four
@@ -33953,6 +34156,7 @@ async function finishPrivateTriagePublication(publication: PrivateTriagePublicat
       const entry = readFeedbackEntry(worktreePath, feedbackId);
       await observeFeedbackPublication(config.contributorAdmission === undefined ? undefined : { mode: "shadow", record: log },
         entry.contribution ? [entry.contribution] : [], publication.repository, "triage-publication");
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath);
       const message = hostWorktreeGit(worktreePath, ["log", "-1", "--format=%B"]);
       const create = ghPrCreateFillCommand(worktreePath, owner, repo, branch, message.split("\n")[0], undefined, undefined, { log });
@@ -34673,6 +34877,7 @@ async function triageCommandLocked(
     await observeFeedbackPublication(config.contributorAdmission === undefined ? undefined : { mode: "shadow", record: log },
       entry.contribution ? [entry.contribution] : [], `${owner}/${repo}`, "triage-publication");
     triagePushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(worktreePath);
     triagePushed = pushedBranchIds(worktreePath, log);
 
@@ -34707,6 +34912,7 @@ async function triageCommandLocked(
       await proposeFeedbackWithSummary(worktreePath, feedbackId, summarizeDeps, { proposalPr: prUrl });
       hostWorktreeGit(worktreePath, ["add", "-A", "--", "plan/feedback/"], { stdio: "inherit-stdout" });
       hostWorktreeGit(worktreePath, ["commit", "-m", `chore(triage): record proposal_pr for feedback#${feedbackId}`], { stdio: "inherit-stdout" });
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath);
     }
 
@@ -34958,6 +35164,7 @@ async function publishTriageInPlanDestination(i: {
   const filed = parseYaml(readFileSync(join(lane.worktreePath, taskPath), "utf8")) as Array<{ id?: string }> | null;
   const message = triageCommitMessage({ decision, feedbackId, taskId, proposalTaskPath: taskPath, proposalTaskId: filed?.[0]?.id });
   await commitArchitectSide(lane.worktreePath, message, log);
+  // head-postcondition-exempt: publication
   await gitPushRunBranchAsync(lane.worktreePath);
   const pushed = pushedBranchIds(lane.worktreePath, log);
   const prUrl = openTriageSidePr(lane, message, taskId, log, say);
@@ -34977,6 +35184,7 @@ async function publishTriageInPlanDestination(i: {
   }
   const publicMessage = triageCommitMessage({ decision, feedbackId, taskId });
   await commitArchitectSide(view.worktreePath, publicMessage, log);
+  // head-postcondition-exempt: publication
   await gitPushRunBranchAsync(view.worktreePath);
   const publicSide = { worktreePath: view.worktreePath, branch: view.branch, ...i.publicRepository };
   return { prUrls: [prUrl, openTriageSidePr(publicSide, publicMessage, taskId, log, say)], taskPath, pushed };
@@ -35372,6 +35580,7 @@ export async function planCommand(
       }
       const pushedBefore = planPushed;
       planPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+      // head-postcondition-exempt: filing
       await gitPushRunBranchAsync(worktreePath);
       const pushedNow = pushedBranchIds(worktreePath, log);
       planPushed = pushedBefore === "unknown" || pushedNow === "unknown" ? "unknown" : [...(pushedBefore ?? []), ...(pushedNow ?? [])];
@@ -38397,6 +38606,7 @@ export async function approveCommand(
       materializeAndCommitApproveFragment(worktreePath, payload, `run ${runId}`, branch);
       preflightApprovePush(worktreePath, branch, payload.proposalId);
       approvePushStarted = true;
+      // head-postcondition-exempt: filing
       gitPushRunBranch(worktreePath);
       return branch;
     },
@@ -38415,6 +38625,7 @@ export async function approveCommand(
       preflightApprovePush(ownTree, branch, payload.proposalId);
       approvePushStarted = true;
       try {
+        // head-postcondition-exempt: filing
         gitPushRunBranch(ownTree, { destination: branch });
       } catch (e) {
         if (!isNonFastForwardRejection(e)) throw e;
@@ -38453,6 +38664,7 @@ export async function approveCommand(
         },
         () => log("approve.skill_written", { proposal_id: id, path: relPath }),
       );
+      // head-postcondition-exempt: filing
       gitPushRunBranch(path);
       return branch;
     },
@@ -38490,6 +38702,7 @@ export async function approveCommand(
     if (!removed.ok) throw new Error(`rmd approve: refusing lifecycle action for ${proposalId} — ${removed.reason}`);
     execFileSync("git", ["-C", path, "add", "-A", "--", action.skillPath], { stdio: "inherit" });
     execFileSync("git", ["-C", path, "commit", "-m", skillLifecycleApproveCommitMessage(action, proposalId)], { stdio: "inherit" });
+    // head-postcondition-exempt: filing
     gitPushRunBranch(path);
     return branch;
   };
@@ -38979,6 +39192,7 @@ async function approveBatchCommand(
         { lane: "approve-batch", branch, log });
       batchPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
       if (deps.progress) deps.progress.pushed = true;
+      // head-postcondition-exempt: filing
       gitPushRunBranch(worktreePath);
       batchPushed = pushedBranchIds(worktreePath, log);
       return branch;
@@ -40117,6 +40331,7 @@ export async function openMainRepairRevertPr(
     const refusalRow = { branch, offending_sha: request.offendingSha, ...anchorEvidence, ...staleProofEvidence };
     return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
       const body = renderMainRepairRevertBody(request, criteria);
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
       const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
       const created = (await fetch(
@@ -40285,6 +40500,7 @@ export async function openMainRatchetRecordPr(
     const gates = request.gates.join(", ");
     await git(["add", "--", ...changed]);
     await git(["commit", "--quiet", "-m", `chore(ci): record the ceiling main crossed at ${head.slice(0, 12)}`, "-m", `Remudero-Task: ${taskId}`]);
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(wt, { stdio: "ignore" });
     const proofs = [...raised].flatMap(([path, rows]) =>
       Object.entries(rows).map(([row, value]) => `- main's ceiling for ${row} is recorded at ${value} | grep: "${row}": ${value} in ${path}`),

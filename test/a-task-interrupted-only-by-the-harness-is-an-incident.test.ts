@@ -173,6 +173,27 @@ describe("test/a-task-interrupted-only-by-the-harness-is-an-incident.test.ts", (
     assert.deepEqual([...strandedTaskDetector().inputs], [...STRANDED_TASK_INPUTS]);
   });
 
+  test("an interrupted task is judged by how long interrupted tasks take to recover, not by every build", () => {
+    const origin = at("2026-10-05T00:00:00Z");
+    const rows: FleetFlowRow[] = [];
+    // 200 builds that nothing interrupted reach a PR in 60 minutes; 20 interrupted ones take 1 to 20 hours.
+    for (let i = 0; i < 200; i++) rows.push(start(origin + i * MIN, `PLAIN-${i}`), row(origin + (i + 60) * MIN, `PLAIN-${i}`, { step: "pr.opened" }));
+    const interrupted = (hours: number, n: number) => [start(origin, `CUT-${n}`), yielded(origin + 5 * MIN, `CUT-${n}`),
+      row(origin + hours * 60 * MIN, `CUT-${n}`, { step: "pr.opened" })];
+    for (let n = 1; n <= 20; n++) rows.push(...interrupted(n, n));
+    // A build that failed on its own account and took far longer is not a recovery, so it does not stretch the bound.
+    rows.push(start(origin, "FAILED"), yielded(origin + MIN, "FAILED"), verdict(origin + 2 * MIN, "FAILED", { verdict: "failed", stage: "implement" }),
+      row(origin + 90 * 60 * MIN, "FAILED", { step: "pr.opened" }));
+    const begun = at("2026-10-10T00:00:00Z");
+    const open = [...rows, start(begun, "W1-T-OPEN"), yielded(begun + 5 * MIN, "W1-T-OPEN")];
+    assert.deepEqual(judge(open, begun + 19.5 * 60 * MIN), [], "nineteen of twenty recovered sooner, which is no reason for an alarm");
+    const [finding] = judge(open, begun + 21 * 60 * MIN);
+    assert.equal(finding?.bound, 20 * 60, "past the slowest recovery it is one");
+    // With too few interruptions on record the bound falls back to every build.
+    const quiet = open.filter((r) => !String(r.task_id).startsWith("CUT-"));
+    assert.equal(judge(quiet.filter((r) => r.task_id !== "FAILED"), begun + 21 * 60 * MIN)[0]?.bound, 60);
+  });
+
   test("W1-T8240: too little history of its own judges nothing", () => {
     const rows = [start(at("2026-10-10T10:00:00Z"), "W1-T-LONE"), yielded(at("2026-10-10T10:10:00Z"), "W1-T-LONE")];
     assert.deepEqual(judge(rows, at("2026-10-11T10:00:00Z")), []);
