@@ -6492,7 +6492,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
     // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
     // the same `prompt.linted` line, never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery, ...taskRecordMarker(recordPath, workerContract) });
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery,
+      ...taskRecordMarker(recordPath, workerContract),
+      record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none" });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.

@@ -742,7 +742,7 @@ test("the existing dispatch ledger rows keep their step names and fields", async
     {
       step: "prompt.linted", task_id: "T-RECON-DEGRADE", provenance: "clean", record_delivery: "inline",
       prompt_template_hash: createHash("sha256").update(prompts[1]!).digest("hex"),
-      task_record: "present",
+      record_label: "path", task_record: "present",
     },
     { step: "dispatch.task_record", task_id: "T-RECON-DEGRADE", state: "absent", delivery: "inline" },
   ]);
