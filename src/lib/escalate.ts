@@ -39,7 +39,7 @@ import {
   type TriagePass,
 } from "./escalation-triage.js";
 import { escalationClassSignal } from "./escalation-precision.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, createLedgerRotationMemo, readLedgerUnionRecordsMemoized } from "./ledger-union.js";
 
 /**
  * Human stops (W1-T8, MASTER-PLAN §4): exhausted post-diagnose strikes (BLOCKED), human-only acts
@@ -2146,18 +2146,21 @@ export function escalateAsync(e: Escalation, deps: EscalateDeps<AsyncIssueGatewa
   return runStepsAsync(escalateSteps(e, deps, true));
 }
 
+const HANDLED_STEP = "panel.escalation_marked_handled";
+let handledRowsReader: ReturnType<typeof createIncrementalLedgerUnion> | undefined;
+
 /** An unreadable precision ledger propagates to the funnel's deliver fallback. */
 function ledgerClassTier(e: Escalation, ledgerPath: string): TriageEvidence["classTier"] {
   if (e.class === "MANUAL" || e.class === "HARD_STOP") return undefined;
-  // A torn row that NAMES the step could have been the evidence that stops a digest, so it refuses;
-  // an unattributable torn line elsewhere in the corpus is a healthy ledger's normal residue.
-  let damaged = false;
-  const lines = readLedgerUnionRecordsSync(dirname(ledgerPath), {
-    step: "panel.escalation_marked_handled", refuseIncomplete: true,
-    onTorn: (raw) => { if (raw.includes("panel.escalation_marked_handled")) damaged = true; },
-  });
-  if (!lines.ok || damaged) throw new Error("escalation precision history is unreadable");
-  return escalationClassSignal(lines.rows, e.class).tier;
+  // A process with no triage runtime (a build, repair or review child) reads this once, so what an archive holds is kept on
+  // disk for the next one. OBSERVED 2026-12-28: one repair parsed every row of every archive here, for 8 min 41 s.
+  handledRowsReader ??= createIncrementalLedgerUnion({ holder: "escalation-class-tier", reducerVersion: "1",
+    rawPattern: /panel\.escalation_marked_handled/, project: (row) => ({ step: row.step, class: row.class, disposition: row.disposition }) });
+  const read = handledRowsReader(dirname(ledgerPath), { step: HANDLED_STEP, refuseIncomplete: true });
+  // A torn row that NAMES the step could have been the evidence that stops a digest, so it refuses. The pattern keeps
+  // every other torn line out of this count: those are a healthy ledger's normal residue.
+  if (!read.ok || read.torn > 0) throw new Error("escalation precision history is unreadable");
+  return escalationClassSignal(read.rows, e.class).tier;
 }
 
 /** The escalation as the later re-judge reads it back from the `issue_opened` row. An escalation whose
