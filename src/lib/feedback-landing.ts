@@ -11,6 +11,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { execFileRouted } from "./spawn-helper.js";
 import { secretScanArgs } from "./worktree-git.js";
+import { retryFetchRefLock, retryFetchRefLockAsync } from "./git-fetch-retry.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
   closeSync,
@@ -400,7 +401,7 @@ function defaultGit(root: string): GitExec {
     });
     const scan = secretScanArgs(args);
     if (scan) run(scan);
-    return run(args);
+    return retryFetchRefLock(args, () => run(args));
   };
 }
 
@@ -428,7 +429,7 @@ function defaultGitAsync(root: string, exec: typeof execFileRouted = execFileRou
     });
     const scan = secretScanArgs(args);
     if (scan) await run(scan);
-    return run(args);
+    return retryFetchRefLockAsync(args, () => run(args));
   };
 }
 
