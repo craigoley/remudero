@@ -33,7 +33,7 @@ export const SOURCE_MAP_PARSED_BASIS = "formatted-frames";
 
 /** What {@link sourceMapsParsed} reads: a count, or the reason there is none. */
 export type SourceMapsParsedReading =
-  | { parsed: number; basis: typeof SOURCE_MAP_PARSED_BASIS }
+  | { parsed: number; basis: typeof SOURCE_MAP_PARSED_BASIS; sized?: { maps: number; mappingBytes: number } }
   | { parsed?: undefined; basis: "not-installed" | "detached" | "failed"; error?: string };
 
 type PrepareStackTrace = (error: Error, trace: NodeJS.CallSite[]) => unknown;
@@ -55,12 +55,20 @@ export interface SourceMapCount {
   read(): SourceMapsParsedReading;
 }
 
+/** Encoded mappings are ASCII. Their length measures the work Node retains after decoding them. */
+export function sourceMapMappingBytes(map: unknown): number | undefined {
+  const mappings = (map as { payload?: { mappings?: unknown } } | undefined)?.payload?.mappings;
+  return typeof mappings === "string" && mappings.length > 0 ? mappings.length : undefined;
+}
+
 export function createSourceMapCount(io: SourceMapCountIo = {}): SourceMapCount {
   const target = io.target ?? (Error as { prepareStackTrace?: PrepareStackTrace });
   const findSourceMap = io.findSourceMap ?? ((file: string) => (readsOwnSourceMap(file) ? undefined : nodeFindSourceMap(file)));
   const enabled = io.enabled ?? (() => process.sourceMapsEnabled);
   const seen = new Set<string>();
-  const mapped = new Set<string>();
+  let parsed = 0;
+  let sizedMaps = 0;
+  let mappingBytes = 0;
   let wrapper: PrepareStackTrace | undefined;
   let prior: PrepareStackTrace;
   let failure: string | undefined;
@@ -72,7 +80,13 @@ export function createSourceMapCount(io: SourceMapCountIo = {}): SourceMapCount 
         const file = site.getFileName();
         if (!file || seen.has(file)) continue;
         seen.add(file);
-        if (findSourceMap(file) !== undefined) mapped.add(file);
+        const map = findSourceMap(file);
+        if (map === undefined) continue;
+        parsed += 1;
+        const bytes = sourceMapMappingBytes(map);
+        if (bytes === undefined) continue;
+        sizedMaps += 1;
+        mappingBytes += bytes;
       }
     } catch (error) {
       // A count that missed a file is no count: say so, and let the census fall back to its upper bound.
@@ -101,7 +115,7 @@ export function createSourceMapCount(io: SourceMapCountIo = {}): SourceMapCount 
       if (wrapper === undefined) return { basis: "not-installed" };
       if (failure !== undefined) return { basis: "failed", error: failure };
       if (target.prepareStackTrace !== wrapper) return { basis: "detached" };
-      return { parsed: mapped.size, basis: SOURCE_MAP_PARSED_BASIS };
+      return { parsed, basis: SOURCE_MAP_PARSED_BASIS, ...(sizedMaps > 0 ? { sized: { maps: sizedMaps, mappingBytes } } : {}) };
     },
   };
 }
