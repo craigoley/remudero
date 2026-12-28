@@ -18,18 +18,21 @@ associates the run with the source SHA above. The fetched record's blob SHA is
 here. `git show` verified that the source commit and its
 `test/dispatch/product-plan-operation.test.ts` are available in this checkout.
 
-The catalog's complete recursive tree at
-`741115871962f015238b9e1d60b01513812b9eaa` returned 7,944 entries with
+The catalog's complete recursive tree rechecked at
+`88e286f2b85813817c894f446e7e91b05fa8a9b2` returned 7,946 entries with
 `truncated: false`. Filename inspection found the W1-T16009 task record and this
 retrieval task's record, but no run-named TAP artifact. This is a filename
-search, not a content census of every blob or a search of host logs.
+search, not a content census of every blob or a search of host logs. The tree
+also contains no review-findings directory for PR #24208 or PR #21639, and no
+file with a `.tap` or `.log` suffix. Other PRs' review-findings files are present;
+this absence is scoped to the enumerated paths, not their possible contents.
 
 Catalog code searches for the exact run ID and source SHA returned the retrieval
 record, providing a positive control for those queries. Searching for W1-T16009
 also retrieved its original task record; searching for
 `product-plan-operation` retrieved related records and review findings. These
-indexed results referenced catalog snapshot
-`21bd70d293988c88e41a315bed01bb552624265d`, rather than the newer tree above;
+rechecked indexed results referenced catalog snapshot
+`741115871962f015238b9e1d60b01513812b9eaa`, rather than the newer tree above;
 they cannot establish absence from every current catalog blob. The original
 task record was read directly at the newer revision as well. Neither retrieved
 task record contains failing TAP or a retained-log locator.
@@ -38,9 +41,19 @@ The GitHub API connects the requested run to merged
 [PR #24208](https://github.com/craigoley/remudero/pull/24208) through its head
 branch `run-W1-T16009-1798256779788`. The final PR head is
 `9edd9ea39b98115e626bac253a9c8c60064d8ceb`; that is distinct from the worker's
-source SHA. The PR's sole conversation comment contains review metadata, not
-failing TAP. A passing review of the report does not identify the original
-failure.
+source SHA. The combined discussion reader returns two entries: a conversation
+comment with review metadata and a review submission saying
+"detailed evidence retained on host". Neither contains failing TAP or a host-log
+locator. A passing review of the report does not identify the original failure.
+
+The original diagnosis record was read again at the newer catalog revision
+(blob `d349616e34f8aa4730dce69197ad5884e3533f78`). Its provenance leads to
+[PR #21639](https://github.com/craigoley/remudero/pull/21639), an earlier incident,
+rather than identifying a failing execution at the worker source revision.
+That PR's combined discussion also contains review metadata and a review
+submission, with no failing TAP. This establishes a provenance lead, not an
+identity between that incident and the later replay. The report itself is absent
+from the worker source commit, as expected for the report authored by that run.
 
 ## Verbatim failing TAP
 
@@ -81,3 +94,8 @@ Completion remains blocked on recovering those original bytes through an
 operator-accessible incident or retained-log surface. The `source-sha:` text
 check alone proves the field exists; it does not prove the missing TAP was
 retrieved or settle any candidate cause.
+
+Criterion 1 remains incomplete after this retrieval recheck: the source SHA and
+explicitly unresolved cause findings are recorded, but the required verbatim
+failing TAP is still missing. The unresolved-findings clause does not replace
+the requirement to retrieve that output.
