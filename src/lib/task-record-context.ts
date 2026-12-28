@@ -30,6 +30,18 @@ export type TaskRecordContract = CatalogTaskContract & {
   pointerUnopenable?: true;
 };
 
+export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
+export type TaskRecordAbsentResolver = "worker-plan-lookup" | "worker-anchor";
+
+export function taskRecordAbsentFields(
+  taskId: string,
+  contract: TaskRecordContract | undefined,
+  workerRecordPath: string | undefined,
+): { task_id: string; resolver: TaskRecordAbsentResolver } | undefined {
+  if (contract?.absentInWorktree !== true) return undefined;
+  return { task_id: taskId, resolver: workerRecordPath === undefined ? "worker-plan-lookup" : "worker-anchor" };
+}
+
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
