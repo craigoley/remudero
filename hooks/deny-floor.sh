@@ -227,7 +227,7 @@ hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, w
 }
 gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emits executed gh argv
   local -a t
-  local n i=1 w prog remote="" start arg
+  local n i=1 w prog remote="" start arg waiter=0 j candidate
   t=()
   IFS=$'\037' read -r -a t <<< "$1"
   n=${#t[@]}
@@ -241,6 +241,17 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
   done
   [ "$i" -lt "$n" ] || return 0
   w="${t[$i]}"
+  case "$w" in node|*/node)
+    j=$((i + 1))
+    case "${t[$j]-}" in --import) j=$((j + 2)) ;; --import=*) j=$((j + 1)) ;; esac
+    candidate="${t[$j]-}"
+    case "$candidate" in /*) ;; *) candidate="${hook_cwd:-$PWD}/$candidate" ;; esac
+    if [ "$candidate" -ef "$(dirname "$0")/../scripts/gh-when-eligible.mjs" ] && [ "${t[$((j + 1))]-}" = -- ]; then
+      waiter=1
+      i=$((j + 1))
+      w=gh
+    fi ;;
+  esac
   if [ "${gh_safety_argv:-0}" -eq 1 ]; then
     start=$i
     case "$w" in
@@ -248,8 +259,9 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
       rmd|*/rmd) if [ "${t[$((i + 1))]-}" = gh ]; then start=$((i + 1)); else start=$n; fi ;;
       *) start=$n ;;
     esac
+    [ "$waiter" -eq 0 ] || start=$((i + 1))
     if [ "$start" -lt "$n" ]; then
-      printf '%s' '-'
+      if [ "$waiter" -eq 1 ]; then printf 'waiter\037gh'; else printf '%s' '-'; fi
       for arg in "${t[@]:$start}"; do
         case "$arg" in $'\036'*) continue ;; esac
         printf '\037%s' "$arg"
@@ -257,7 +269,7 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emit
       printf '\n'
     fi
   else
-    printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"
+    if [ "$waiter" -eq 1 ]; then printf 'gh-waiter\037\n'; else printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"; fi
   fi
   prog="${w##*/}"
   i=$((i + 1))
@@ -326,7 +338,7 @@ invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
   fi
   while IFS=$'\037' read -r w nx rest; do
     case "$w" in
-      gh|*/gh) return 0 ;;
+      gh|*/gh|gh-waiter) return 0 ;;
       rmd|*/rmd|'$'*) if [ "$nx" = gh ]; then return 0; fi ;;
     esac
   done <<< "$gh_exec_argv"
@@ -1771,6 +1783,9 @@ esac
 # untouched. Pace reads. Writes retain their own rules, and rate_limit and auth status are exempt.
 # W1-T10279: a live Mac broker heartbeat (age under twice its interval) routes raw reads to rmd's gh verb.
 # Otherwise use the local 180-second floor. Writes append <repo|*> <number> to invalidate cached reads.
+# Refusals name next eligible at stamp mtime + window in UTC. For one bounded read use
+# node --import tsx scripts/gh-when-eligible.mjs -- <gh args>: one pause, then locked admission.
+# A newer stamp refuses with exit 75 and its updated instant; the helper never waits a second window.
 # Keep gh_api_is_write aligned with ghArgvIsWrite in src/lib/github-transport.ts. Explicit methods
 # override the POST default for field or input flags. GraphQL is read-only only when its query
 # can be verified as such. Unreadable, stdin and empty queries are treated as writes.
@@ -1982,12 +1997,15 @@ gh_exec_tally() {
   local -a av
   local gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
   local gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+  local gh_av_waiter=0 gh_av_direct=0
+  gh_floor_deferred=0
   while IFS= read -r line; do
     IFS=$'\037' read -r -a av <<< "$line"
     # Safety mode prefixes each executed gh argv with a marker, then emits gh and its arguments.
-    [ "${av[0]-}" = - ] || continue
+    case "${av[0]-}" in -) gh_av_direct=1 ;; waiter) gh_av_waiter=1 ;; *) continue ;; esac
     gh_argv_classify ${av[@]+"${av[@]:2}"}
   done <<< "$1"
+  if [ "$gh_av_waiter" -eq 1 ] && [ "$gh_av_direct" -eq 0 ]; then gh_floor_deferred=1; fi
   gh_is_write="$gh_av_write"
   gh_is_exempt="$gh_av_exempt"
   if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then gh_is_exempt=1; fi
@@ -2023,6 +2041,7 @@ gh_floor_legacy_flags() {
 
 if [ -n "$cmd" ] && invokes_gh "$cmd"; then
   gh_floor_fallback=0
+  gh_floor_deferred=0
   if [ "$have_jq" -eq 1 ] && [ "$gh_argv_ready" -eq 1 ]; then
     gh_exec_tally "$gh_safety_exec_argv"
   else
@@ -2086,7 +2105,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       printf '  It answers exactly as gh would, from cache when GitHub says the answer is fresh.\n' >&2
       exit 2
     fi
-  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ]; then
+  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_floor_deferred" -eq 0 ]; then
     # Fail open on cadence bookkeeping errors. Inline RMD_GH_COOLDOWN_S lives in the command
     # text because the hook runs in a separate process. The session environment also works.
     gh_window="${RMD_GH_COOLDOWN_S-180}"
@@ -2151,6 +2170,10 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
           printf '  `gh api rate_limit` still reads 5000/5000. Report what you already know and stop -- a wait\n' >&2
           printf '  is the operator to schedule. Writes (create/merge/review/POST) are never refused, and\n' >&2
           printf '  `gh api rate_limit` is exempt. Deliberate burst: RMD_GH_COOLDOWN_S=0, a choice on the record.\n' >&2
+          gh_eligible=$(( gh_prev + gh_window ))
+          gh_eligible_iso="$(date -u -d "@$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ')"
+          printf '  next eligible at %s\n' "$gh_eligible_iso" >&2
+          printf '  One bounded read-only wait: node --import tsx scripts/gh-when-eligible.mjs -- <gh args>\n' >&2
           # W1-T12938: a stale or missing heartbeat in an existing broker directory gets the
           # broker-down diagnostic and recovery command (2026-11-11 to 11-15 outage).
           if [ -d "$gh_broker_dir" ]; then
