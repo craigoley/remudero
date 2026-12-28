@@ -16,7 +16,7 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
 import { PROOF_SANDBOX_REQUIRED_ENV, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
-import { certainStaleProofs, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
+import { certainStaleProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
 function defaultGit(args, root) {
   return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -217,7 +217,7 @@ function judgeProofDiscrimination(plan, results) {
       // only spent a fix round to rewrite a proof that already names what the diff added.
       if (proof.startsWith("grep:")) {
         const { head, base } = proofCounts(result.stdout);
-        if (/^\d+$/.test(head) && /^\d+$/.test(base) && Number(head) > Number(base)) {
+        if (grepGrowsAtHead(head, base)) {
           countDiscriminated.push({ proof, head, base });
           continue;
         }

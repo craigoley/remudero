@@ -35,6 +35,10 @@ export interface StaleProofRow {
 
 export type ProofCriterion = { claim?: string; proof?: string; satisfied_by?: string; holdout?: boolean; kind?: string };
 
+export function grepGrowsAtHead(head: string, base: string): boolean {
+  return /^\d+$/.test(head) && /^\d+$/.test(base) && Number(head) > Number(base);
+}
+
 export interface StaleProofReaders extends BaseGrepTreeReaders {
   makeDir?: () => string;
   exec?: ProofExecutor;

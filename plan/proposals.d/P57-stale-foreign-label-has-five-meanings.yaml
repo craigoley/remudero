@@ -7,6 +7,8 @@
 # the plan PR that filed the task from branch run-W1-T2867-1788586540000; a filing PR is one more meaning of the one label.
 # R151: thirteen task runs are refused against a sibling run's merged PR and credited on that sibling (W1-T14835 x2,
 # W1-T19175, W1-T16452, W1-T17181, W1-T19085, W1-T19185, W1-T17069, W1-T18616, W1-T18639, W1-T17915, W1-T17039, W1-T17395).
+# R156: run W1-T2867-1798418124329 is refused against filing PR #4047 again (R149's reading), so the task was dispatched
+# once more on a trailer the label calls stale/foreign. W1-T18231's sibling refusal against #24921 is the same label (P62).
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open

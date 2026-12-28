@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import {
   gardenClosePr,
+  gardenPrRepository,
   gardenPrState,
   gardenStatePath,
   readGardenState,
@@ -22,6 +23,7 @@ const OPS_PR = "https://github.com/craigoley/remudero-ops/pull/190";
 const OWN_PR = "https://github.com/craigoley/remudero/pull/190";
 const NEXT = "https://github.com/craigoley/remudero-ops/pull/191";
 const BOT = { login: "remudero-fleet[bot]", type: "Bot" };
+const INSTANCE = { owner: "craigoley", repo: "remudero" };
 
 /** A reader that answers only the paths it is given and fails every other like a 404. */
 function reader(answers: Record<string, unknown>) {
@@ -33,6 +35,39 @@ function reader(answers: Record<string, unknown>) {
   };
   return { fetch, asked };
 }
+
+test("gardenPrRepository names the repository a pull request url names and falls back for a url that names none", () => {
+  assert.deepEqual(gardenPrRepository(OPS_PR, INSTANCE), { owner: "craigoley", repo: "remudero-ops" });
+  assert.deepEqual(gardenPrRepository("https://ghe.example/pull/7", INSTANCE), INSTANCE);
+  assert.deepEqual(gardenPrRepository("https://github.com/craigoley/remudero-ops/pulls", INSTANCE), INSTANCE);
+});
+
+test("gardenPrRepository keeps the slug gardenPrState reads for every url shape", async () => {
+  const cases = [
+    [OPS_PR, { owner: "craigoley", repo: "remudero-ops" }, "190"],
+    ["https://github.com/pull/123/pull/0456/files?x=1", { owner: "pull", repo: "123" }, "0456"],
+    ["https://github.com/Other/Repo/pull/7suffix", { owner: "Other", repo: "Repo" }, "7"],
+    ["https://GitHub.com/Other/Repo/pull/7", INSTANCE, "7"],
+    ["https://ghe.example/Other/Repo/pull/7", INSTANCE, "7"],
+    ["/pull/7", INSTANCE, "7"],
+    ["https://github.com/Other/Repo/pulls", INSTANCE, undefined],
+  ] as const;
+
+  for (const [url, expected, number] of cases) {
+    assert.deepEqual(gardenPrRepository(url, INSTANCE), expected, url);
+    const path = `repos/${expected.owner}/${expected.repo}/pulls/${number}`;
+    const state = reader({ [path]: { state: "closed" } });
+    assert.equal(gardenPrState(INSTANCE.owner, INSTANCE.repo, url, state.fetch), number === undefined ? "unknown" : "closed", url);
+    assert.deepEqual(state.asked, number === undefined ? [] : [path], url);
+    const close = reader({ [path]: { state: "closed" } });
+    await gardenClosePr(INSTANCE.owner, INSTANCE.repo, url, "released", close.fetch, async () => assert.fail("a closed PR cannot be closed again"));
+    assert.deepEqual(close.asked, number === undefined ? [] : [path], url);
+  }
+});
+
+test("gardenPrRepository keeps an own-repository pull request on the instance repository", () => {
+  assert.deepEqual(gardenPrRepository(OWN_PR, INSTANCE), INSTANCE);
+});
 
 test("W1-T16238 criterion 1: a pending ops PR is read in the ops repository", () => {
   const ops = reader({ "repos/craigoley/remudero-ops/pulls/190": { state: "closed", merged: true } });

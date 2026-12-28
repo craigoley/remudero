@@ -8,7 +8,7 @@ Linux Python 3.12 only; the real patch is reported. No package download/install/
 candidate import, production target-loader call or observed-host fallback.
 The reviewed auditor digest is mandatory and has no environment/default value.
 
-No selection/filter: require exclusive JSON, exit 0, literal inventory=168,
+No selection/filter: require exclusive JSON, exit 0, literal inventory=169,
 zero other outcomes, source/tool hashes and invariantErrors=[]. Node wrappers
 are separate cases. Historical failed receipts remain immutable.
 """
@@ -28,7 +28,7 @@ import types
 import unittest
 from datetime import datetime, timezone
 
-METADATA_TESTS_SHA256 = "9abceb4ec758698bc2e0255b97ad35d0685ee014030fd3f5d4c9cf2ce29eca0d"
+METADATA_TESTS_SHA256 = "21944474f9a53aed122bb67e464091281548bb2c3904cbf62965da5a5576f70d"
 FIXTURES_SHA256 = "66d2d91312ab5006bef72ef6ab2daa2ea8816870e7c6f740ca296d428d58190d"
 APPROVED_PIP_SHA = "71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e"
 RAW_CONFIGURATION_NAMES = (
@@ -233,7 +233,7 @@ class AuditSyntheticModuleTests(unittest.TestCase):
         self.assertFalse(self.p.approved_special_member(*identity, "sitecustomize.py", b"unreviewed", ("site", "sitecustomize.py")))
 
     def test_default_special_inventory_is_bounded_nested_and_digest_bound(self):
-        self.assertEqual(sum(map(len, self.p.APPROVED_SPECIAL_MEMBERS.values())), 83)
+        self.assertEqual(sum(map(len, self.p.APPROVED_SPECIAL_MEMBERS.values())), 84)
         self.assertEqual({identity[0] for identity in self.p.APPROVED_SPECIAL_MEMBERS}, {"setuptools", "opentelemetry-instrumentation"})
         for identity, paths in self.p.APPROVED_SPECIAL_MEMBERS.items():
             self.assertRegex(identity[2], r"^[a-f0-9]{64}$")
@@ -242,9 +242,9 @@ class AuditSyntheticModuleTests(unittest.TestCase):
                 self.assertRegex(member_sha, r"^[a-f0-9]{64}$")
                 self.assertTrue(path.startswith("setuptools/_vendor/") or path == "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py")
 
-    def test_default_namespace_inventory_is_two_roots_and_twelve_versioned_artifacts(self):
+    def test_default_namespace_inventory_is_two_roots_and_25_versioned_artifacts(self):
         self.assertEqual(set(self.p.APPROVED_SHARED_NAMESPACES), {"google", "opentelemetry"})
-        self.assertEqual(sum(map(len, self.p.APPROVED_SHARED_NAMESPACES.values())), 12)
+        self.assertEqual(sum(map(len, self.p.APPROVED_SHARED_NAMESPACES.values())), 25)
         for identities in self.p.APPROVED_SHARED_NAMESPACES.values():
             for name, version, artifact_sha in identities:
                 self.assertTrue(name and version)
@@ -772,7 +772,7 @@ EXPECTED_TEST_IDS = (
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_cannot_shadow_namespace",
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_claims_cannot_collide",
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_prefixes_cannot_shadow",
-    "AuditSyntheticModuleTests.test_default_namespace_inventory_is_two_roots_and_twelve_versioned_artifacts",
+    "AuditSyntheticModuleTests.test_default_namespace_inventory_is_two_roots_and_25_versioned_artifacts",
     "AuditSyntheticModuleTests.test_default_special_inventory_is_bounded_nested_and_digest_bound",
     "AuditSyntheticModuleTests.test_direct_url_dependency_is_rejected_without_fetch",
     "AuditSyntheticModuleTests.test_duplicate_distribution_identity_is_not_a_complete_set",
@@ -802,6 +802,7 @@ EXPECTED_TEST_IDS = (
     "AuditSyntheticModuleTests.test_metadata_version_cannot_disagree_with_filename",
     "AuditSyntheticModuleTests.test_missing_default_dependency_blocks",
     "AuditSyntheticModuleTests.test_namespace_metadata_does_not_waive_actual_archive_ownership",
+    "AuditSyntheticModuleTests.test_only_the_approved_engine_member_may_pass_the_archive_bound",
     "AuditSyntheticModuleTests.test_ordinary_candidate_module_payload_is_never_imported",
     "AuditSyntheticModuleTests.test_original_mcp_129_dependency_accepts_129_positive",
     "AuditSyntheticModuleTests.test_original_mcp_129_dependency_rejects_130_negative",
@@ -869,7 +870,7 @@ EXPECTED_TEST_IDS = (
     "AuditSyntheticModuleTests.test_wheel_dynamic_import_field_still_enforces_final_syntax",
     "AuditSyntheticModuleTests.test_wheel_dynamic_python_still_enforces_final_requires_python",
 )
-EXPECTED_TEST_COUNT = 168
+EXPECTED_TEST_COUNT = 169
 
 
 def canonical_id(test):
@@ -888,8 +889,8 @@ def build_suite():
     first = unittest.defaultTestLoader.loadTestsFromTestCase(AuditSyntheticModuleTests)
     second = additionalCases(H, CONTEXT)
     third = unittest.defaultTestLoader.loadTestsFromTestCase(AuditLoaderMarkerRegressions)
-    if (first.countTestCases(), second.countTestCases(), third.countTestCases()) != (105, 55, 8):
-        raise AssertionError("105+55+8 exact-layout/metadata/recipe inventory changed")
+    if (first.countTestCases(), second.countTestCases(), third.countTestCases()) != (106, 55, 8):
+        raise AssertionError("106+55+8 exact-layout/metadata/recipe inventory changed")
     suite = unittest.TestSuite([first, second, third])
     actual = tuple(sorted(canonical_id(test) for test in flatten_suite(suite)))
     if len(EXPECTED_TEST_IDS) != EXPECTED_TEST_COUNT or len(set(EXPECTED_TEST_IDS)) != EXPECTED_TEST_COUNT:
@@ -938,7 +939,7 @@ def json_once(path, value):
 
 def main():
     global H, CONTEXT
-    parser = argparse.ArgumentParser(description="168 literal-inventory source-module controls; no runtime qualification")
+    parser = argparse.ArgumentParser(description="169 literal-inventory source-module controls; no runtime qualification")
     parser.add_argument("--pip-wheel", required=True, type=pathlib.Path)
     parser.add_argument("--auditor-sha256", required=True, help="reviewed workflow/controller literal, never computed as an approval")
     parser.add_argument("--receipt", required=True, type=pathlib.Path, help="new JSON in an existing private neutral directory")
@@ -964,8 +965,8 @@ def main():
         if re.fullmatch(r"[a-f0-9]{64}", args.auditor_sha256) is None:
             raise AssertionError("explicit reviewed auditor SHA-256 required")
         for source, limit in ((path, 262144), (fixture_path, 65536), (auditor_path, 65536), (metadata_tests_path, 65536),
-                              *((path.with_name(n), 65536) for n in
-                                ("runtime_source_recipe.py", "prepare-source-build.py", "source-build-policy.json"))):
+                              *((source, 65536) for name in ("runtime_source_recipe*", "prepare-source*", "source-build*")
+                                for source in path.parent.glob(name))):
             snapshots[source] = read_regular(source, limit)
         raw = snapshots[fixture_path]
         if digest(raw) != FIXTURES_SHA256:
