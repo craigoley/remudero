@@ -6,12 +6,16 @@
 // house-literal ceiling; this suite pins the fix here, reusing comment-load-ratchet's own
 // caused-vs-inherited rule (`splitCoverageViolations`, design note i) rather than restating it.
 //
-// Every acceptance below drives `main`'s `io` seam or the pure split/prune functions directly —
+// The merge-base tests drive `main`'s `io` seam or the pure split/prune functions directly —
 // no real mutation run, no real git call — the same testability argument the sibling suite
 // (test/a-ci-skip-guard-can-fire-unconditionally.test.ts) already makes for this file's `io` seam.
 import assert from "node:assert/strict";
-import { availableParallelism } from "node:os";
+import { spawn } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @ts-expect-error — this executable .mjs intentionally has no declaration output; the complete
@@ -440,6 +444,73 @@ test("ratchetPoolWidth returns one less than the core count and never less than 
   assert.equal(ratchetPoolWidth(1), 1, "a single core still runs one suite at a time");
   assert.equal(ratchetPoolWidth(0), 1);
   assert.equal(ratchetPoolWidth(), Math.max(1, availableParallelism() - 1), "omitted, it reads the host's core count");
+});
+
+test("W1-T19091 criterion 1: an unflagged node --test run admits exactly ratchetPoolWidth suites at once", async () => {
+  const width = ratchetPoolWidth();
+  const dir = mkdtempSync(join(tmpdir(), "ratchet-pool-width-"));
+  try {
+    const fixtures = Array.from({ length: width + 3 }, (_, i) => {
+      const file = `fixture-${i}.test.mjs`;
+      writeFileSync(join(dir, file), `
+        import { existsSync, rmSync, writeFileSync } from "node:fs";
+        import { test } from "node:test";
+        import { setTimeout as delay } from "node:timers/promises";
+
+        test("fixture ${i}", async () => {
+          const marker = "alive-${i}";
+          writeFileSync(marker, "");
+          while (!existsSync("release") && existsSync(marker)) await delay(20);
+          rmSync(marker, { force: true });
+        });
+      `);
+      return file;
+    });
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NODE_OPTIONS;
+    const child = spawn(process.execPath, ["--test", ...fixtures], {
+      cwd: dir,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    child.once("error", (error) => { output += String(error); });
+    const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
+    try {
+      let peak = 0;
+      let lastChange = performance.now();
+      while (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        // Markers only accumulate before release. A plateau at zero is still startup.
+        const count = readdirSync(dir).filter((name) => name.startsWith("alive-")).length;
+        if (count > peak) {
+          peak = count;
+          lastChange = performance.now();
+        }
+        if (peak > 0 && performance.now() - lastChange >= 1_000) {
+          writeFileSync(join(dir, "release"), "");
+          break;
+        }
+        await delay(20);
+      }
+      assert.equal(await closed, 0, `fixture runner exited unsuccessfully (${child.signalCode ?? "no signal"})\n${output}`);
+      assert.equal(peak, width, "peak simultaneous fixtures before release must match the ratchet pool width");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19091 criterion 3: ratchetPoolWidth returns max(1, cores - 1) for every core count from zero to sixty-four", () => {
+  for (let cores = 0; cores <= 64; cores++) {
+    assert.equal(ratchetPoolWidth(cores), Math.max(1, cores - 1), `${cores} cores`);
+  }
 });
 
 test("the default suite-pool width is the host core count less one", () => {
