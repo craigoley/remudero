@@ -7052,7 +7052,6 @@
     "test/worker-tool-lineage-unknown.test.ts": 1,
     "test/worker-tool-lineage-wiring.test.ts": 42,
     "test/worker.test.ts": 8300,
-    "test/worker/a-build-agent-tests-its-own-change-not-the-whole-suite.test.ts": 1500,
     "test/worker/a-build-names-the-production-producer-of-every-input-its-tests-inject.test.ts": 1900,
     "test/worker/a-build-reuses-the-sandbox-proof-its-daemon-holds.test.ts": 5500,
     "test/worker/a-build-waits-out-the-checkout-lock-while-its-holder-works.test.ts": 8200,

@@ -1,27 +1,4 @@
-/**
- * `scripts/fleet-heartbeat.sh` — A STALE `.git/gc.log` DISABLES AUTOMATIC GC FOREVER (W1-T2529).
- *
- * WHY THIS FILE EXISTS. git writes `.git/gc.log` when a background `gc --auto` fails, and then
- * REFUSES to attempt another auto-gc for as long as that file exists — the condition is
- * self-sustaining, because the loose objects that made gc fail keep accumulating and gc never
- * runs again to clear them. On the fleet host this clone is written by every worker worktree,
- * every prune and every fetch, so the object count only goes one way. The ONLY existing signal
- * was a warning `git worktree add` prints to STDERR, interleaved with worker output, which the
- * daemon neither parses nor publishes. This suite proves the beat now carries the condition as a
- * field beside the shas it already publishes (`daemon_boot_head_sha`, `install_head_sha`,
- * `image_build_sha`, W1-T496's precedent for exactly this "checkable from the beat rather than by
- * shelling in" class of fact), that the reason is git's own text read from the file rather than a
- * fixed message this script made up, that a healthy clone reports a genuinely different value
- * (the field is not a constant), that no gc/prune command is ever invoked by the beat itself, and
- * that the existence check is what carries the signal — proven with a MUTANT that disables the
- * check and must therefore misreport a disabled clone as healthy.
- *
- * THE SHAPE IS THE PROVEN ONE, mirrored from `test/fleet-heartbeat-image-sha.test.ts` (W1-T496's
- * suite in the same spirit): stub `git` on PATH, run the REAL committed script, assert on a
- * recording of what it actually published — never a re-implementation. The subject is asserted
- * byte-identical to the committed file on every unmutated run so a drifted fixture cannot make a
- * passing test meaningless.
- */
+// W1-T2529: a mounted clone’s gc.log carries Git’s first line in the heartbeat.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -33,12 +10,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { installFixtureDuGuard } from "./helpers/fixture-du.js";
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+import { mountedGcFixture, REPO_ROOT } from "#test/helpers/fleet-heartbeat-harness.js";
 const REAL_SCRIPT = join(REPO_ROOT, "scripts", "fleet-heartbeat.sh");
 
 interface Beat {
@@ -77,13 +53,14 @@ function gitStub(callLogPath: string): string {
 }
 
 interface BeatOpts {
-  /** Lines to write into `<install-dir>/.git/gc.log` before running the beat. Omit for none. */
+  /** Lines to write into the mounted tree’s .git/gc.log. */
   gcLog?: string[];
   env?: Record<string, string>;
   mutate?: [string, string];
 }
 
-function runBeat(opts: BeatOpts = {}): Beat {
+function runBeat(t: TestContext, opts: BeatOpts = {}): Beat {
+  const mounted = mountedGcFixture(t);
   const dir = mkdtempSync(join(tmpdir(), "rmd-fleet-heartbeat-gclog-"));
   const binDir = join(dir, "stubbin");
   const scriptsDir = join(dir, "scripts");
@@ -118,15 +95,15 @@ function runBeat(opts: BeatOpts = {}): Beat {
   writeFileSync(scriptPath, source, { mode: 0o755 });
   chmodSync(scriptPath, 0o755);
 
-  // `INSTALL_DIR` resolves to `dirname(scriptPath)/..`, i.e. `dir` itself — the same directory
-  // whose `.git` this test seeded above, so `.git/gc.log` lands exactly where the probe reads it.
   if (opts.gcLog) {
-    writeFileSync(join(dir, ".git", "gc.log"), opts.gcLog.join("\n") + "\n");
+    writeFileSync(join(mounted.tree.dir, ".git", "gc.log"), opts.gcLog.join("\n") + "\n");
   }
 
   writeFileSync(join(binDir, "git"), gitStub(gitCallLog), { mode: 0o755 });
   chmodSync(join(binDir, "git"), 0o755);
 
+  const docker = join(binDir, "docker-stub");
+  writeFileSync(docker, `#!/usr/bin/env bash\n${mounted.opts.dockerStub}`, { mode: 0o755 });
   const r = spawnSync("bash", [scriptPath], {
     encoding: "utf8",
     env: {
@@ -136,6 +113,8 @@ function runBeat(opts: BeatOpts = {}): Beat {
       RMD_ROOT: root,
       RMD_HEARTBEAT_DRY_RUN: "1",
       RMD_HEARTBEAT_CONTAINER: "none",
+      RMD_HEARTBEAT_DOCKER: docker,
+      ...mounted.opts.env,
       ...(opts.env ?? {}),
     },
   });
@@ -164,8 +143,8 @@ test("bash -n: the committed script parses", () => {
 });
 
 // ── Claim 1: the heartbeat reports whether automatic gc is disabled, beside the shas ───────────
-test("a stale .git/gc.log is reported as gc_verdict=DISABLED, alongside the shas the beat already publishes", () => {
-  const beat = runBeat({
+test("a mounted .git/gc.log is first-seen alongside the shas the beat already publishes", (t) => {
+  const beat = runBeat(t, {
     gcLog: [
       "warning: The last gc run reported the following. Please correct the root cause",
       "and remove .git/gc.log",
@@ -175,14 +154,14 @@ test("a stale .git/gc.log is reported as gc_verdict=DISABLED, alongside the shas
     ],
   });
   assert.equal(beat.status, 0, `${beat.stdout}\n${beat.stderr}`);
-  assert.match(String(field(beat.published, "gc_verdict")), /^DISABLED/);
+  assert.match(String(field(beat.published, "gc_verdict")), /^first-seen/);
   // Published beside the checkout facts it already carries (W1-T496's precedent).
   assert.notEqual(field(beat.published, "install_head_sha"), undefined);
 });
 
 // ── Claim 2: the reason is git's own text from the file, not a fixed message ────────────────────
-test("gc_disabled_reason is git's own first line from gc.log, not a message this script invented", () => {
-  const beat = runBeat({
+test("gc_disabled_reason is git's own first line from gc.log, not a message this script invented", (t) => {
+  const beat = runBeat(t, {
     gcLog: [
       "warning: The last gc run reported the following. Please correct the root cause",
       "and remove .git/gc.log",
@@ -195,17 +174,17 @@ test("gc_disabled_reason is git's own first line from gc.log, not a message this
 
   // A DIFFERENT file, seeded with a DIFFERENT first line, must publish that different text — proof
   // the field is read from the file's own content rather than always returning one fixed string.
-  const beat2 = runBeat({ gcLog: ["some other root cause git recorded"] });
+  const beat2 = runBeat(t, { gcLog: ["some other root cause git recorded"] });
   assert.equal(field(beat2.published, "gc_disabled_reason"), "some other root cause git recorded");
 });
 
 // ── Claim 3: a healthy clone reports the healthy value — the field is not a constant ───────────
-test("no gc.log: gc_verdict=ok and gc_disabled_reason=none, distinct from the disabled case", () => {
-  const healthy = runBeat({});
+test("no gc.log: gc_verdict=ok and gc_disabled_reason=none, distinct from the disabled case", (t) => {
+  const healthy = runBeat(t, {});
   assert.equal(field(healthy.published, "gc_verdict"), "ok");
   assert.equal(field(healthy.published, "gc_disabled_reason"), "none");
 
-  const disabled = runBeat({ gcLog: ["some root cause"] });
+  const disabled = runBeat(t, { gcLog: ["some root cause"] });
   assert.notEqual(
     field(healthy.published, "gc_verdict"),
     field(disabled.published, "gc_verdict"),
@@ -214,10 +193,10 @@ test("no gc.log: gc_verdict=ok and gc_disabled_reason=none, distinct from the di
 });
 
 // ── Claim 4: no gc, prune, or other object-writing git command is ever invoked by the beat ──────
-test("the beat never invokes git gc, git prune, or any object-writing command — healthy or disabled", () => {
-  const forbidden = new Set(["gc", "prune", "repack", "prune-packed", "reflog"]);
+test("the beat never invokes git gc, git prune, or any object-writing command — healthy or disabled", (t) => {
+  const forbidden = new Set(["gc", "prune", "repack", "prune-packed", "reflog", "maintenance"]);
   for (const opts of [{}, { gcLog: ["some root cause"] }]) {
-    const beat = runBeat(opts);
+    const beat = runBeat(t, opts);
     assert.equal(beat.status, 0, `${beat.stdout}\n${beat.stderr}`);
     for (const call of beat.gitCalls) {
       assert.ok(!forbidden.has(call), `git ${call} must never be invoked by the beat`);
@@ -235,12 +214,12 @@ test("the script source itself never spells a gc/prune invocation outside its ow
 
 // ── Claim 5: the existence check is what carries the signal — a MUTANT that removes it must
 // misreport a disabled clone as healthy ─────────────────────────────────────────────────────────
-test("MUTANT: disabling the existence check reports a disabled clone as healthy", () => {
-  const beat = runBeat({
+test("MUTANT: disabling the existence check reports a disabled clone as healthy", (t) => {
+  const beat = runBeat(t, {
     gcLog: ["some root cause"],
     mutate: [
-      'if [ -e "$GC_LOG" ]; then',
-      'if false; then',
+      "const log = stat(logPath);",
+      "const log = undefined;",
     ],
   });
   assert.equal(beat.status, 0, `${beat.stdout}\n${beat.stderr}`);

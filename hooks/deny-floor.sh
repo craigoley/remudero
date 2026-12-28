@@ -282,18 +282,21 @@ gh_whole_text_runs_gh() {  # $1 = shell text; base's whole-text verdict: a raw `
   printf '%s\n' "$1" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g' | grep -Eq '(^|[^A-Za-z0-9_/.-])gh[[:space:]]'
 }
 invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
-  local words w nx
+  local w nx rest
+  # Rule 10 reuses the completed walk. An empty result on success signals the text fallback.
+  gh_exec_argv=""
   case "$1" in *gh*) ;; *) return 1 ;; esac
-  if words="$(gh_exec_words "$1" 0 1)"; then :; else
+  if gh_exec_argv="$(gh_exec_words "$1" 0 1)"; then :; else
+    gh_exec_argv=""
     if gh_whole_text_runs_gh "$1"; then return 0; fi
     return 1
   fi
-  while IFS=$'\037' read -r w nx; do
+  while IFS=$'\037' read -r w nx rest; do
     case "$w" in
       gh|*/gh) return 0 ;;
       rmd|*/rmd|'$'*) if [ "$nx" = gh ]; then return 0; fi ;;
     esac
-  done <<< "$words"
+  done <<< "$gh_exec_argv"
   return 1
 }
 # W1-T14048: normalize variable-spelled rmd invocations only if the last assignment names rmd or */rmd.
@@ -487,6 +490,7 @@ gh_status_forge() {  # $1 = one hr_tokens line; true when it is a `gh api` write
 # Rules 2, 4 and 5 use executable argv; unfinished input keeps the whole-text backstops.
 gh_argv_ready=0 gh_safety_argv=0
 if [ "$have_jq" -eq 1 ] && gh_exec_argv="$(gh_safety_argv=1 gh_exec_words "$gh_norm" 0 1)"; then gh_argv_ready=1; fi
+gh_safety_exec_argv="$gh_exec_argv"
 
 gh_refusal=""
 if [ "$gh_argv_ready" -eq 1 ]; then
@@ -1596,12 +1600,175 @@ esac
 # override the POST default for field or input flags. GraphQL is read-only only when its query
 # can be verified as such. Unreadable, stdin and empty queries are treated as writes.
 # test/github/one-write-rule-for-every-gh-path.test.ts checks the four callers.
-# W1-T10311: classify quoted words and joined method flags, skipping redirections and heredoc bodies.
-# Rule 10 keeps its existing scan; rules 2, 4 and 5 classify only executed argv (W1-T18944).
-# Rule 7 is W1-T1066's; invokes_gh is W1-T14048's; W1-T5670 and W1-T9281 owned it before.
+GH_GQL_MUTATION_RE='(^|[^A-Za-z0-9_])mutation([^A-Za-z0-9_]|$)'
+gh_gql_text_may_mutate() {  # $1 = GraphQL query text; true when it may be a mutation (empty counts)
+  case "$1" in *[![:space:]]*) ;; *) return 0 ;; esac
+  if [[ $1 =~ $GH_GQL_MUTATION_RE ]]; then return 0; fi
+  return 1
+}
+gh_local_file_text() {  # $1 = a path as gh would open it; prints its text, false when stdin or unreadable
+  local f="$1"
+  case "$f" in ''|-) return 1 ;; '~/'*) f="$HOME/${f#\~/}" ;; esac
+  case "$f" in /*) ;; *) if [ -n "$hook_cwd" ]; then f="$hook_cwd/$f"; fi ;; esac
+  if [ -f "$f" ] && [ -r "$f" ]; then cat -- "$f" 2>/dev/null; return; fi
+  return 1
+}
+gh_api_is_write() {  # $@ = the words after `gh api`; true when the call is a write
+  local w name val inline method="" endpoint="" fields=0 have_input=0 input="" queries=0 query_may=0 txt
+  while [ "$#" -gt 0 ]; do
+    w="$1"
+    shift
+    case "$w" in $'\036'*|*'>'*|*'<'*) continue ;; esac  # a heredoc body or a redirection is not gh's argv
+    name="$w"
+    val=""
+    inline=0
+    case "$w" in
+      --*=*) name="${w%%=*}"; val="${w#*=}"; inline=1 ;;
+      --*) ;;
+      -[XHfFqtp]?*) name="${w:0:2}"; val="${w:2}"; val="${val#=}"; inline=1 ;;
+    esac
+    case "$name" in
+      -X|--method|-H|--header|-f|--raw-field|-F|--field|--input|-q|--jq|-t|--template|-p|--preview|--hostname|--cache)
+        if [ "$inline" -eq 0 ]; then
+          val="${1-}"
+          if [ "$#" -gt 0 ]; then shift; fi
+        fi
+        case "$name" in
+          -X|--method) method="$val" ;;
+          -f|--raw-field|-F|--field)
+            fields=1
+            case "$val" in
+              query=*)
+                queries=1
+                txt="${val#query=}"
+                case "$name:$txt" in
+                  -F:@*|--field:@*) if txt="$(gh_local_file_text "${txt#@}")"; then :; else txt=""; fi ;;
+                esac
+                if gh_gql_text_may_mutate "$txt"; then query_may=1; fi ;;
+            esac ;;
+          --input) have_input=1; input="$val" ;;
+        esac ;;
+      -*) ;;
+      *) if [ -z "$endpoint" ]; then endpoint="$w"; fi ;;
+    esac
+  done
+  case "$method" in
+    ''|[gG][eE][tT]|[hH][eE][aA][dD]) ;;
+    *) return 0 ;;
+  esac
+  if [ "$endpoint" = graphql ]; then
+    if [ "$queries" -eq 1 ]; then
+      if [ "$query_may" -eq 1 ]; then return 0; fi
+      return 1
+    fi
+    if [ "$have_input" -eq 1 ] && txt="$(gh_local_file_text "$input")"; then
+      if gh_gql_text_may_mutate "$txt"; then return 0; fi
+      return 1
+    fi
+    return 0
+  fi
+  if [ -n "$method" ]; then return 1; fi
+  if [ "$fields" -eq 1 ] || [ "$have_input" -eq 1 ]; then return 0; fi
+  return 1
+}
+gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh api` write
+  local -a t
+  local n i=1
+  IFS=$'\037' read -r -a t <<< "$1"
+  n=${#t[@]}
+  while [ "$((i + 1))" -lt "$n" ]; do
+    case "${t[$i]}" in
+      gh|*/gh)
+        if [ "${t[$((i + 1))]}" = api ]; then
+          if gh_api_is_write "${t[@]:$((i + 2))}"; then return 0; fi
+          return 1
+        fi ;;
+    esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# W1-T10311: classify quoted argv and joined method flags, skipping redirections and heredoc bodies.
+# Rules 2 and 5 use the original segment scan. Rule 10 uses the executable walk from W1-T14048,
+# with the original scan and text checks as fallback. Rule 7 retains W1-T1066's polling verdict.
 # Falsifier: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
 gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
-gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo=""
+gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts into the gh_av_* totals
+  local w p1="" p2="" i1=0 at=0 np=0 endopts=0 skip=0 help=0 repo="" num="" redir=0
+  local api_target='repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)'
+  local -a av
+  av=()  # set, not just declared: bash 4+ under `set -u` calls a declared-only array unbound at ${#av[@]}
+  for w in "$@"; do
+    if [ "$redir" -eq 1 ]; then redir=0; continue; fi
+    case "$w" in
+      $'\036'*) continue ;;  # a heredoc body is not argv
+      *'>'|*'<'|'<<<') redir=1; continue ;;  # a redirection operator, and the word it takes
+      *'>'*|*'<'*) continue ;;  # a redirection with its target attached
+    esac
+    av[${#av[@]}]="$w"
+  done
+  for w in ${av[@]+"${av[@]}"}; do
+    at=$((at + 1))
+    if [ "$skip" -eq 1 ]; then skip=0; repo="$w"; continue; fi
+    if [ "$endopts" -eq 0 ]; then
+      case "$w" in
+        --) endopts=1; continue ;;
+        --help|--version) help=1; continue ;;
+        -R|--repo) skip=1; continue ;;
+        --repo=*) repo="${w#--repo=}"; continue ;;
+        -R?*) repo="${w#-R}"; continue ;;
+        -*) continue ;;
+      esac
+    fi
+    np=$((np + 1))
+    case "$np" in
+      1) p1="$w"; i1=$at ;;
+      2) p2="$w" ;;
+      *) case "$w" in '#'[0-9]*|[0-9]*) case "${w#\#}" in *[!0-9]*) ;; *) [ -n "$num" ] || num="${w#\#}" ;; esac ;; esac ;;
+    esac
+  done
+  case "$p1" in version|help) help=1 ;; esac
+  case "$p1 $p2" in
+    'auth login'|'auth logout'|'auth refresh'|'auth token'|'auth setup-git') gh_av_auth_mut=1 ;;
+    'api rate_limit'|'auth status') gh_av_exempt=1 ;;
+  esac
+  if [ "$p1" = api ]; then
+    if gh_api_is_write ${av[@]+"${av[@]:$i1}"}; then
+      gh_av_write=1
+      if printf '%s ' ${av[@]+"${av[@]:$i1}"} | grep -Eq 'repos/[^[:space:]]+/pulls/[0-9]+/merge([?[:space:]]|$)'; then gh_av_api_merge=1; fi
+      if [ -z "$gh_av_inv_api" ] && [[ ${av[*]:$i1} =~ $api_target ]]; then
+        gh_av_inv_api="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+      fi
+    fi
+  fi
+  case "$p1 $p2" in
+    'pr merge') gh_av_pr_merge=1 ;;
+  esac
+  case "$p1 $p2" in
+    'pr '*|'issue '*)
+      case "$p2" in create|merge|edit|close|reopen|comment|review|ready|lock|unlock) gh_av_write=1 ;; *) p2="" ;; esac ;;
+    'run rerun'|'run cancel'|'run delete'|'workflow run'|'workflow enable'|'workflow disable'|'release create'|'release edit'|'release delete'|'label create'|'label edit'|'label delete'|'secret set') gh_av_write=1; num="" ;;
+    *) p2=""; num="" ;;
+  esac
+  # The invalidation's `<repo|*> <number>`: the first porcelain write on a pull request or issue that names one.
+  if [ -n "$p2" ] && [ -n "$num" ] && [ -z "$gh_av_inv_num" ]; then gh_av_inv_num="$num"; gh_av_inv_repo="$repo"; fi
+  if [ "$help" -eq 1 ]; then gh_av_local=$((gh_av_local + 1)); else gh_av_nonlocal=1; fi
+}
+gh_argv_scan() {  # $1 = one hr_tokens line; classifies the argv of its first `gh` or `*/gh` word
+  local -a t
+  local n i=1
+  IFS=$'\037' read -r -a t <<< "$1"
+  n=${#t[@]}
+  while [ "$i" -lt "$n" ]; do
+    case "${t[$i]}" in
+      gh|*/gh) gh_argv_classify ${t[@]+"${t[@]:$((i + 1))}"}; return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+  return 0
+}
 if [ "$have_jq" -eq 1 ]; then
   case "$gh_norm" in *gh*)
     while IFS= read -r gh_seg; do gh_argv_scan "$gh_seg"; done < <(printf '%s\n' "$gh_norm" | hr_tokens) ;;
@@ -1634,7 +1801,30 @@ if [ "$gh_argv_ready" -eq 0 ] && printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]
   done < <(printf '%s\n' "$gh_norm" | hr_tokens)
 fi
 
-if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+# W1-T18949: tally rule 10 from executable argv, apart from the earlier refusal scans.
+gh_exec_tally() {
+  local line
+  local -a av
+  local gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
+  local gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+  while IFS= read -r line; do
+    IFS=$'\037' read -r -a av <<< "$line"
+    # Safety mode prefixes each executed gh argv with a marker, then emits gh and its arguments.
+    [ "${av[0]-}" = - ] || continue
+    gh_argv_classify ${av[@]+"${av[@]:2}"}
+  done <<< "$1"
+  gh_is_write="$gh_av_write"
+  gh_is_exempt="$gh_av_exempt"
+  if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then gh_is_exempt=1; fi
+  gh_inv_num="$gh_av_inv_num"
+  gh_inv_repo="$gh_av_inv_repo"
+  if [ -z "$gh_inv_num" ] && [ -n "$gh_av_inv_api" ]; then
+    gh_inv_repo="${gh_av_inv_api% *}"
+    gh_inv_num="${gh_av_inv_api#* }"
+  fi
+}
+
+gh_floor_legacy_flags() {
   gh_is_write=0
   while IFS= read -r gh_seg; do
     if gh_segment_api_is_write "$gh_seg"; then gh_is_write=1; fi
@@ -1653,6 +1843,17 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     case "$gh_text_n" in ''|*[!0-9]*) gh_text_n=999 ;; esac
     [ "$gh_text_n" -le "$gh_av_local" ] && gh_is_exempt=1
   fi
+  return 0
+}
+
+if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+  gh_floor_fallback=0
+  if [ "$have_jq" -eq 1 ] && [ "$gh_argv_ready" -eq 1 ]; then
+    gh_exec_tally "$gh_safety_exec_argv"
+  else
+    gh_floor_fallback=1
+    gh_floor_legacy_flags
+  fi
 
   gh_broker_dir="${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero/gh-broker"
   gh_broker_live=0
@@ -1669,7 +1870,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     fi
   fi
 
-  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ] && [ "$gh_floor_fallback" -eq 1 ]; then
     gh_inv_num="$(printf '%s' "$gh_norm" | sed -n -E 's/.*gh[[:space:]]+(pr|issue)[[:space:]]+[a-z]+[[:space:]]+#?([0-9]+).*/\2/p' | head -1)"
     gh_inv_repo="$(printf '%s' "$gh_norm" | sed -n -E 's/.*(-R|--repo)[[:space:]=]+([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+).*/\2/p' | head -1)"
     if [ -n "$gh_av_inv_num" ]; then  # W1-T10311: the argv's number and repo, so `gh pr 'comment' 1 -R 'o/r'` is `o/r 1`
@@ -1681,6 +1882,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       gh_inv_repo="${gh_inv_api% *}"
       gh_inv_num="${gh_inv_api#* }"
     fi
+  fi
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
     case "$gh_inv_num" in ''|*[!0-9]*) ;; *)
       printf '%s %s\n' "${gh_inv_repo:-*}" "$gh_inv_num" >> "$gh_broker_dir/invalidations" 2>/dev/null || true ;;
     esac
@@ -1688,8 +1891,12 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
 
   if [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_broker_live" -eq 1 ]; then
     # `rmd gh` is paced by the broker. A RAW `gh` left once it is blanked out is routed, never floored.
-    gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')"
-    if invokes_gh "$gh_raw"; then
+    gh_raw="$gh_route_cmd"
+    case "$gh_route_cmd" in *rmd*)
+      gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')" ;;
+    esac
+    # The outer invokes_gh already found a call when removing the wrapper leaves the text identical.
+    if [ "$gh_raw" = "$cmd" ] || invokes_gh "$gh_raw"; then
       gh_class=interactive
       gh_agent=""
       [ "$have_jq" -eq 1 ] && gh_agent="$(printf '%s' "$input" | jq -r '.agent_id // .agent_type // ""' 2>/dev/null || true)"

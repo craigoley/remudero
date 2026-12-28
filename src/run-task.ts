@@ -1570,7 +1570,8 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
+import { readClaudeModelHealth } from "./lib/claude-model-health.js";
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, LineageInterruptedError, lineageRisk, lineageSpawn, lineageWorkerArgs, otherLabFixModel, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -1805,6 +1806,7 @@ import { prBodyDigest } from "./lib/sweep.js";
 import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.js";
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
+import { redactProofOutput } from "./lib/proofExecutor.js";
 import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
@@ -3740,14 +3742,17 @@ export function capWorkerTailLines(
   return capped;
 }
 
-/** Best-effort, 0600, NEVER-THROWING write of the capped tail to `tailPath` (W1-T942 design
+/** Best-effort, 0600, NEVER-THROWING write of the redacted tail to `tailPath` (W1-T942 design
  *  note iv: "an observability organ that can kill a worker is worse than the blindness it
  *  cures"). Any failure — ENOSPC, a permissions problem, a torn concurrent write — is swallowed
  *  silently: the tail simply stays stale, never the reason a run fails. */
 export function writeWorkerTailBestEffort(tailPath: string, lines: readonly string[]): void {
   try {
     mkdirSync(dirname(tailPath), { recursive: true });
-    writeFileSync(tailPath, lines.length ? lines.join("\n") + "\n" : "", { mode: 0o600 });
+    const redactedLines = lines.length ? redactProofOutput(lines.join("\n")).split("\n") : [];
+    // Count physical lines and reserve the final newline after redaction can change the byte size.
+    const capped = capWorkerTailLines(redactedLines, WORKER_TAIL_MAX_LINES, WORKER_TAIL_MAX_BYTES - 1);
+    writeFileSync(tailPath, capped.length ? capped.join("\n") + "\n" : "", { mode: 0o600 });
   } catch {
     /* best-effort — see this function's own doc */
   }
@@ -12802,6 +12807,11 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
     reservePercent,
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
+    modelIncident: async pin => {
+      const { capabilities } = mounts();
+      return pin.provider === "claude" && capabilities !== undefined &&
+        (await readClaudeModelHealth(capabilities)).degradedModels.includes(pin.model);
+    },
     startHold: () => fleetAdmissionHold(config().root)?.detail,
     otherModel: (provider, prepared) => otherLabFixModel(provider, mountFor(prepared), mounts().capabilities, config()),
     transcript: findBuilderTranscript,
@@ -12846,7 +12856,7 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
           permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
-        }));
+        }).catch((error: unknown) => { throw new LineageInterruptedError(String((error as Error)?.message ?? error)); }));
         await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
@@ -12865,6 +12875,19 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       await hostWorktreeGitAsync(head.dir, ["config", "remote.origin.url", `https://github.com/${trial.owner}/${trial.repo}.git`]);
       const diff = () => hostWorktreeGitAsync(head.dir, ["diff", "--no-ext-diff", "--no-textconv", base, head.sha, "--"], { maxBuffer: 1 << 26 });
       let verdict: ReviewRunResult | undefined;
+      let reviewerError: string | undefined;
+      let ended: string | undefined;
+      const spawnReviewer: typeof spawnWorker = async args => {
+        // A repair already paid for still gets its verdict when a hold begins after it, as a live review does.
+        const result = await spawnPinned({ ...args, readWorkerAdmissionHold: () => undefined });
+        const served = result.servedModel ?? result.routedModel;
+        ended ??= result.notStarted ? `not started (${result.notStarted})`
+          : result.usageRefusal ? "refused by its usage limit"
+          : result.apiError ? "stopped by a provider error"
+          : result.exit?.kind === "signal" ? `killed by ${result.exit.signal}`
+          : served !== undefined && served !== trial.reviewer?.model ? `served by ${served}` : undefined;
+        return result;
+      };
       registerReviewerCheckout(head.dir);
       const code = await reviewCommand(String(trial.prNumber), argv, {
         loadConfig: () => scratch,
@@ -12879,7 +12902,12 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
               args.reviewerMount?.model !== trial.reviewer?.model) throw new Error("shadow-review-pin-unavailable");
           verdict = await runReviewFromModule({ ...reviewCommandHost(), readHeadShaRest: () => head.sha }, {
             ...args, config: config(), diffSource: { api: diff, local: diff }, calibrationCase: true,
-            reviewerSpawnWorker: spawnPinned, readReviewReuseFacts: () => undefined,
+            // The review's own rows go to the arm's scratch ledger, which is removed with it.
+            log: (step, fields) => {
+              if (step === "review.reviewer.error") reviewerError = String(fields?.error);
+              args.log(step, fields);
+            },
+            reviewerSpawnWorker: spawnReviewer, readReviewReuseFacts: () => undefined,
           });
           return verdict;
         },
@@ -12891,7 +12919,8 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
+        throw new LineageInterruptedError([withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`, reviewerError,
+          ended && `the reviewer was ${ended}`].filter(Boolean).join(": "));
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },
@@ -15156,11 +15185,34 @@ export function ciLearningPlanOrigins(root: string): string[] {
   }
 }
 
-/** W1-T14833: the ops snapshot a filing pass dedupes against. A snapshot that cannot be read is not an
- *  empty ops catalog: the pass proceeds on the public origins alone, as it did before, and says so. */
+/** W1-T16529: keep deduping against ops origins while a live read is refused. */
+export async function dedupeOpsSnapshotRead(
+  stateDir: string,
+  deps: Pick<TaskLookupOptions, "readLastGood"> & { readLive?: typeof readEscalationOpsSnapshot } = {},
+): Promise<OpsCatalogSnapshot | undefined> {
+  const live = await (deps.readLive ?? readEscalationOpsSnapshot)(stateDir);
+  if (live === undefined || live.outcome === "ok") return live;
+
+  const destination = planDestinationRepository(stateDir);
+  const kept = destination.outcome === "named"
+    ? await (deps.readLastGood ?? readLastGoodOpsCatalogSnapshot)({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir })
+    : undefined;
+  if (kept?.outcome !== "ok") {
+    console.error(`rmd: the ops catalog read refused (${live.outcome}) — proceeding on the public origins alone`);
+    return live;
+  }
+
+  console.error(`rmd: the ops catalog read refused (${live.outcome}) — deduping with the last-good snapshot (${kept.ageMs} ms old)`);
+  // As in a live snapshot, the private plan and binding are available to callers but stay out of logs.
+  return Object.defineProperties<OpsCatalogSnapshot>({
+    outcome: "ok", identityDigest: kept.identityDigest,
+    counts: { treeEntries: 0, passes: 0, fetchedObjects: [], cachedObjects: 0, ...kept.counts },
+  }, { plan: { value: kept.plan }, binding: { value: kept.binding } });
+}
+
 async function readOpsSnapshotForDedupe(stateDir: string): Promise<OpsCatalogSnapshot | undefined> {
   try {
-    return await readEscalationOpsSnapshot(stateDir);
+    return await dedupeOpsSnapshotRead(stateDir);
   } catch (e) {
     console.error(`rmd: the ops catalog could not be read for already-filed findings (${(e as Error).message}) — proceeding on the public origins alone`);
     return undefined;
