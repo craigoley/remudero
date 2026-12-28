@@ -42923,7 +42923,7 @@ export { buildEngineAfterStore };
 import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, reviewerCodeStartGate, runChildModeIsOn, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec,
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
-import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
+import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, readyFixHistoryOnThread, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
 import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
@@ -44064,6 +44064,9 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
     return planMemo = synced.plan;
   };
   const projections = new Map<string, Map<string, StatusProjection>>();
+  // Only the production dispatcher asks the ledger history. Its check runs beside the rechecks, and ends with the child.
+  const historyCheck = new AbortController();
+  const historyReady = envelope === undefined || ports.dispatcher ? undefined : readyFixHistoryOnThread(ledgerPath(), historyCheck.signal);
   let childPauseGit: SharedPauseGitDeps | undefined;
   if (envelope !== undefined && !ports.hold && stopDetail(cfg().root) === undefined) {
     childPauseGit = ports.sharedPauseGit ?? realDeps().sharedPauseGit;
@@ -44073,6 +44076,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
   await runFixDispatchChild(inputs, {
     log: ports.log ?? log,
     stageClock,
+    ...(historyReady === undefined ? {} : { ledgerHistoryReady: () => historyReady }),
     reviewInFlight: (pr) => liveReviewOfHead(pr, ledgerPath()),
     claimFixAdmission: ports.claimFixAdmission ?? ((pr) => createSweepFixAdmissionController({
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
@@ -44142,6 +44146,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
         plan: planNow(), log, policy: DEFAULT_SWEEP_POLICY }),
   }).finally(() => {
+    historyCheck.abort();
     if (childPauseGit) disposeSharedPauseRefresh(childPauseGit);
   });
   return { taskId: ctx.taskId, runId: ctx.runId, merged: false, verdict: "no_pr", costUsd: 0 };
