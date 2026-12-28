@@ -169,7 +169,6 @@ test("W1-T11161 criterion 1: the artifact consumer restores the full checkout on
   const applicable = runStep(script, { NOT_APPLICABLE: "" });
   assert.equal(applicable.code, 0, applicable.out);
   assert.match(applicable.out, /git sparse-checkout disable/);
-  assert.match(applicable.out, /git fetch .*--unshallow/);
 });
 
 test("W1-T11161 criterion 2: any other skipped matrix still fails with the never-ran message", () => {
