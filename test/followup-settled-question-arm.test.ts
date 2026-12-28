@@ -44,6 +44,7 @@ import {
   type SettledQuestionRow,
 } from "#src/lib/retro.js";
 import type { Proposal } from "#src/lib/inbox.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 /** Same in-memory `updateProposalRegistry`-shaped fake the other followup-family test files use —
@@ -475,10 +476,16 @@ test("target-record-absent decline stays in outcomes with routed false and no re
   assert.equal(mineFollowups([...records, ...marks], []).candidates.length, 0);
 });
 
-test("a record check read failure is visible in the next retro report without declining work", () => {
-  const ts = new Date().toISOString();
-  const gather = buildGather({ ledgerNdjson: JSON.stringify({ run_id: "record-check", task_id: "RETRO", ts,
-    step: "followup.record_check_unavailable", error: "cannot read origin/main:plan/tasks.yaml: missing ref" }),
+test("a record check read failure is visible in the next retro report without declining work", t => {
+  const ledgerPath = join(ownedFixtureDir(t, "record-check-retention").dir, "ledger.ndjson");
+  const ts = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  appendLedger(ledgerPath, { run_id: "record-check", task_id: "RETRO", ts,
+    step: "followup.record_check_unavailable", error: "cannot read origin/main:plan/tasks.yaml: missing ref" });
+  appendLedger(ledgerPath, { run_id: "noise", task_id: "RETRO", step: "ci.polling", detail: "x".repeat(4096) });
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 2048 }).rotated, true);
+  const ledgerNdjson = readFileSync(ledgerPath, "utf8");
+  assert.ok(!parseLedger(ledgerNdjson).some(row => row.step === "ci.polling"), "positive control: noise was archived");
+  const gather = buildGather({ ledgerNdjson,
     followupLedgerNdjson: "", learningsMd: "" });
   assert.deepEqual(gather.followupRecordCheckErrors, [`${ts}: cannot read origin/main:plan/tasks.yaml: missing ref`]);
   const report = renderGather(gather);
