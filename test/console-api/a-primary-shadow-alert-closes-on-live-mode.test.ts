@@ -45,12 +45,19 @@ async function displayedAlertDecision(ledgerPath: string, all: OpenIssue[], clos
     while (!retained.update({ force: true }).caughtUp) { /* ingest the actual fact store */ }
     for (const [board, rows] of [[full, readLedgerLines(ledgerPath)],
       [computeBoardSnapshot({ plan, ledgerPath, github, readLedger: () => [...retained.rows()] }), retained.rows()]] as const) {
-      const decisions = escalationDecisions("core", board.tasks, escalationClasses(rows));
-      assert.equal(decisions.length, 1, "both full and retained production boards offer exactly one live issue action");
+      const answers = escalationDecisions("core", board.tasks, escalationClasses(rows));
+      assert.deepEqual(answers.map(d => d.kind), ["manual_approval", "escalation"],
+        "both full and retained production boards offer Approve and mark-handled for the live issue");
+      const decisions = answers.filter(d => d.kind === "manual_approval");
+      assert.equal(decisions.length, 1, "both full and retained production boards offer exactly one Approve answer for the live issue");
       const decision = decisions[0]!;
       assert.equal(decision.answer.fields.taskId, `PRIMARY-SHADOW-${digest}`,
         "the board action acknowledges the delivered selection, not its birth or pending digest");
       assert.equal(decision.answer.path, "/v1/manual/approve", "the MANUAL notice uses its actual operator route");
+      assert.equal(answers[1]!.answer.fields.taskId, decision.answer.fields.taskId,
+        "mark-handled acknowledges the same delivered selection as Approve");
+      assert.equal(answers[1]!.answer.fields.issueUrl, decision.answer.fields.issueUrl);
+      assert.equal(answers[1]!.answer.path, "/v1/escalation/mark-handled");
     }
     return escalationDecisions("core", full.tasks, escalationClasses(readLedgerLines(ledgerPath)))[0]!;
   } finally { db.close(); await flushReadModelTransactions(); }

@@ -85,7 +85,7 @@ test("W1-T17992 criterion 2: a live file whose carried part no longer matches it
 
 test("W1-T17992 criterion 3: a core past the backstop is still shed, and with no rate ever measured the fixed ceiling holds", () => {
   withRaisedCeiling((path, dir) => {
-    append(path, rows("incident.event", "flood", T0 + 5 * MINUTE, 60, 400));
+    append(path, rows("inbox.draft_account", "flood", T0 + 5 * MINUTE, 60, 400));
     landedAgo(dir, 10_000);
     rotate(path, T0 + 6 * MINUTE);
     assert.equal(shed(path), true, "a core over the backstop is shed");
@@ -93,7 +93,7 @@ test("W1-T17992 criterion 3: a core past the backstop is still shed, and with no
   });
   const { path, dir } = writeLedger();
   try {
-    append(path, rows("verify_human.judged", "decision", T0, 60, 90));
+    append(path, rows("inbox.draft_account", "account", T0, 60, 90));
     rotate(path, T0 + MINUTE);
     assert.equal(shed(path), true);
     assert.ok(readFileSync(path).length < CEILING, "a first rotation has no rate to keep");
