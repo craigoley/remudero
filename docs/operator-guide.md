@@ -2734,32 +2734,15 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   composition; the production default producer is traced above, not measured against a
   live private catalog. Commit `33074d9bc4c5f7614f1c93e5973a327d62f2f7d4` introduced this
   composed-plan/ops-held behavior; this is local history evidence, not a GitHub merge query.
-- **H2 — OBSERVED under fixture ports (W1-T18612).** Observed landing repository, kinds off
-  (`kinds: []`): the public repository `acme/remudero`. The edit to existing ops record
-  `W1-T90002` (present only in the ops origin, absent from public HEAD) opened pull request
-  `https://github.com/acme/remudero/pull/701` on a public branch `plan-garden-<epochMs>`; the
-  ops origin gained no branch. Same result with sealed landing on and off. Kinds on
-  (`kinds: ["task"]`): no repository took it. The garden refused with
-  `the cause fixture:W1-T90002 is already filed as W1-T90002, which is open`, opened no pull
-  request and pushed no branch to either origin (both stayed `main` only), sealed on and off.
-  Probe: a scratch test, not committed and deleted afterwards, copying the `world` fixture of
-  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts`; it wrote an
-  edited `plan/tasks.d/W1-T90002-fixture.yaml` into a `gardenCheckoutAsync` workspace of the
-  public clone and called `ws.land` for each of the four kinds/sealed combinations (4 tests,
-  `# pass 4`). GitHub and preflight were that fixture's fakes. Earlier conditional reading, kept
-  for the record: Conditional source behavior:
-  an ops path materialized in a public garden but absent from public HEAD is “new” to
-  `gardenLandTarget`. With task enabled it selects destination; with task unlisted,
-  including `kinds: []` (kinds-off), absent `taskDestination` selects own/public. That does
-  not prove it passes sealed-input or preflight checks. The existing garden fixture
-  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts` exercises
-  destination routing for a genuinely new path (criterion 1), public edits (criterion 2),
-  mixed-path refusal and switch changes (criterion 6). The resolver fixture
-  `test/plan/one-resolver-names-the-repository-that-takes-a-new-plan-file.test.ts`, criterion 3,
-  exercises the empty list and confirms the repository remains named for readers. Neither
-  fixture supplies an existing ops edit to the public garden. A full current-judge run of
-  that scenario cannot reach landing: the production producer holds ops-only records and
-  removes their source paths. No other production producer of that input was established.
+- **H2 — OBSERVED in the two-origin garden fixture.** With `kinds: ["decision"]`, the
+  production garden checkout uses the named ops catalog to resolve an existing ops-only
+  shard. W1-T18187 criterion 1 exercises the shared task-file landing and checks the edited
+  bytes on the ops origin's pushed branch, one ops PR creation, and only `main` in the public
+  origin. Criterion 2 submits both edits together and observes refusal before any push or PR
+  creation. Submitted as two separate passes, the batch produces one PR and one changed shard
+  in each holding repository. The fixture uses real Git origins, serves catalog reads from the
+  ops origin, and fakes GitHub PR creation and preflight verdicts.
+  [Two-origin garden fixture](../test/gardeners/two-origin-garden-proof-an-ops-held-task-record-edit-lands-in-its-holdin.test.ts)
 - **H3 — REFUTED as a description of the current judge.** The first ruled record's root
   is saved for subsequent pin checks; it does not select a mixed batch's write workspace.
   `test/plan/the-machine-filing-judge-judges-ops-catalog-records.test.ts`,
@@ -2770,19 +2753,11 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   production-port fixture separately proves ops records never enter that mixed landing.
   The garden fixture's mixed new/existing-path refusal is real, but is a different claim
   from a production mixed-catalog judge batch being refused and reported unlanded.
-- **H4 — OBSERVED as a contradiction with kinds off under the same probe (W1-T18612).** The
-  observed landing repository with kinds off was the public one, which breaks the promise that
-  an edit lands in the repository that holds the file; with kinds on the edit was refused, not
-  landed in its holding repository either. Both observations come from the H2 probe above, via a
-  fixture-supplied ops edit; no production producer of that input is established, so this is
-  not a reported production wrong-repository landing. Earlier reading, kept for the record: The holding-repository promise is
-  present verbatim at lines 879–883. H2's conditional kinds-off routing would conflict
-  with it if a producer sent an ops edit through the public garden and it passed admission.
-  The fixtures above establish the component decisions, not that full path. The current
-  production judge holds the record, and the lower-level ops-workspace fixture instead
-  preserves its holding repository with kinds off. A fixture demonstrating an actual
-  production producer of the contradictory rewrite is therefore unavailable at this HEAD;
-  do not report an observed wrong-repository landing from these controls.
+- **H4 — HOLDING-REPOSITORY PROMISE VERIFIED for this fixture.** W1-T18187 criteria 1 and 2
+  show that edits follow the holding catalog with `task` unlisted. Under the same configuration,
+  criterion 3 files a genuinely new shard on the public origin, checks the pushed bytes and the
+  public PR creation, and observes only `main` in the ops origin. The production machine filing
+  judge still holds ops-only records. Its eligibility decision remains operator question R1.
 
 ### OPERATOR RULING
 
