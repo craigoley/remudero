@@ -123,8 +123,12 @@ function withoutKey(text: string, key: string): { rest: string; count: number } 
   try {
     tree = parse(stripTypeScriptTypes(text, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module", onToken: tokens }) as AnyNode;
   } catch (error) {
-    // An unparsable file has no element to confine the edit to: the reason is returned and nothing is admitted.
-    return `does not parse: ${String((error as Error)?.message ?? error).slice(0, 200)}`;
+    // Return the reader's reason so the scope check can still judge the file.
+    const message = String((error as Error)?.message ?? error).slice(0, 200);
+    if ((error as { code?: unknown })?.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+      return `strip mode cannot read this TypeScript syntax: ${message}`;
+    }
+    return `does not parse: ${message}`;
   }
   const found: AnyNode[] = [];
   const walk = (node: AnyNode) => {

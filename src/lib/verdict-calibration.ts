@@ -431,15 +431,18 @@ function filesOverlap(a: readonly string[], b: readonly string[]): boolean {
 /** {@link ATTRIBUTION_POLICY}'s overlap rule, applied to one merge — see the module doc's
  *  "over-attribution guard" paragraph for why citing NEITHER attributes to nothing. */
 function hasFollowupFix(index: CommitIndex, mergeIdx: number, taskId: string, windowDays: number): boolean {
+  return followupFixOf(index, mergeIdx, taskId, windowDays) !== undefined;
+}
+
+/** How a fix in the window ties to the merge: it names the task, or it only changed one of the same files. */
+function followupFixOf(index: CommitIndex, mergeIdx: number, taskId: string, windowDays: number): "names-task" | "same-files" | undefined {
   const merge = index.commits[mergeIdx]!;
   const mergedMs = index.tsMs[mergeIdx]!;
   const windowEndMs = mergedMs + windowDays * 24 * 60 * 60 * 1000;
   const cites = index.citing(taskId).set;
-  return index.fixes.some((at) => {
-    const ts = index.tsMs[at]!;
-    if (!(ts > mergedMs && ts <= windowEndMs)) return false;
-    return filesOverlap(index.commits[at]!.files, merge.files) || cites.has(at);
-  });
+  const inWindow = index.fixes.filter((at) => index.tsMs[at]! > mergedMs && index.tsMs[at]! <= windowEndMs);
+  if (inWindow.some((at) => cites.has(at))) return "names-task";
+  return inWindow.some((at) => filesOverlap(index.commits[at]!.files, merge.files)) ? "same-files" : undefined;
 }
 
 // ── The policy, as data ─────────────────────────────────────────────────────────────────────
@@ -730,6 +733,27 @@ export interface VerdictOutcomeRow {
   merge_sha: string;
   outcome: VerdictOutcomeKind;
   window_days: number;
+  /** On a `followup_fixed` row: whether a fix in the window names the task. False means that it only changed the same files. */
+  fix_cites_task?: boolean;
+}
+
+/** What a head's outcome rows say about the reviews that passed it. `unsettled` answers neither way. */
+export type SettledVerdict = "faulty" | "sound" | "unsettled";
+
+/**
+ * A revert or a fix that names the task shows a fault. A clean row and nothing else shows none. A fix that only changed the same
+ * files settles nothing: of 1,419 merges measured on 2026-12-27, 81% had one inside the window and 6% had a fix naming the task.
+ */
+export function settledVerdict(rows: ReadonlyArray<{ outcome: VerdictOutcomeKind; fix_cites_task?: boolean }>): SettledVerdict {
+  if (rows.some((r) => r.outcome === "reverted" || (r.outcome === "followup_fixed" && r.fix_cites_task === true))) return "faulty";
+  return rows.length > 0 && rows.every((r) => r.outcome === "clean") ? "sound" : "unsettled";
+}
+
+/** The heads whose recorded outcomes settle nothing. A head with no outcome row is not one of them: nothing was read about it. */
+export function unsettledHeads(outcomes: ReadonlyArray<Pick<VerdictOutcomeRow, "head_sha" | "outcome" | "fix_cites_task">>): Set<string> {
+  const byHead = new Map<string, Array<{ outcome: VerdictOutcomeKind; fix_cites_task?: boolean }>>();
+  for (const o of outcomes) byHead.set(o.head_sha, [...(byHead.get(o.head_sha) ?? []), o]);
+  return new Set([...byHead].filter(([, rows]) => settledVerdict(rows) === "unsettled").map(([head]) => head));
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -740,13 +764,33 @@ export const verdictOutcomeKey = (headSha: string, kind: VerdictOutcomeKind): st
 export const isVerdictOutcomeKind = (value: unknown): value is VerdictOutcomeKind =>
   typeof value === "string" && (VERDICT_OUTCOME_KINDS as readonly string[]).includes(value);
 
-/** The (head, kind) pairs already recorded in raw ledger lines (a ledger union's matches). */
+/** One ledger row as an outcome row's join fields, or undefined when it is another row. */
+export function verdictOutcomeOf(row: Record<string, unknown>): Omit<VerdictOutcomeRow, "step" | "window_days"> | undefined {
+  if (row.step !== VERDICT_OUTCOME_STEP || typeof row.head_sha !== "string" || !isVerdictOutcomeKind(row.outcome)) return undefined;
+  return {
+    task_id: String(row.task_id ?? ""), head_sha: row.head_sha, merge_sha: typeof row.merge_sha === "string" ? row.merge_sha : "", outcome: row.outcome,
+    ...(typeof row.fix_cites_task === "boolean" ? { fix_cites_task: row.fix_cites_task } : {}),
+  };
+}
+
+/** The key of a recorded followup_fixed row whose fix names the task, and of one written before rows said so. */
+const namedFixKey = (headSha: string): string => `${headSha}\0followup_fixed\0names-task`;
+const unsaidFixKey = (headSha: string): string => `${headSha}\0followup_fixed\0unsaid`;
+
+/** The (head, kind) pairs already recorded in raw ledger lines (a ledger union's matches). A followup_fixed row counts only when it
+ *  says whether its fix names the task: {@link verdictOutcomeRows} writes the head once more with that answer. */
 export function recordedVerdictOutcomes(rawLines: Iterable<string>): Set<string> {
   const recorded = new Set<string>();
   for (const raw of rawLines) {
     const line = parseLedgerJson(raw);
     if (line?.step !== VERDICT_OUTCOME_STEP || typeof line.head_sha !== "string" || !line.head_sha) continue;
-    if (isVerdictOutcomeKind(line.outcome)) recorded.add(verdictOutcomeKey(line.head_sha, line.outcome));
+    if (!isVerdictOutcomeKind(line.outcome)) continue;
+    if (line.outcome === "followup_fixed" && typeof line.fix_cites_task !== "boolean") {
+      recorded.add(unsaidFixKey(line.head_sha));
+      continue;
+    }
+    recorded.add(verdictOutcomeKey(line.head_sha, line.outcome));
+    if (line.outcome === "followup_fixed" && line.fix_cites_task === true) recorded.add(namedFixKey(line.head_sha));
   }
   return recorded;
 }
@@ -757,8 +801,9 @@ export function recordedVerdictOutcomes(rawLines: Iterable<string>): Set<string>
  * `wasReverted` and `hasFollowupFix` as {@link verdictCalibrationReport}, so the rows and the
  * report never disagree. Per head: `reverted` for a revert inside the window, `followup_fixed`
  * for a follow-up fix inside the window, and `clean` only when the merge is older than the window
- * at `now` and has neither. A pair in `recorded` gives no row, and a head with a recorded
- * reverted or followup_fixed row never gets clean. A merge younger than the window with neither
+ * at `now` and has neither. A pair in `recorded` gives no row, except that a fix naming the task
+ * gives one after a row that said none did. A head with a recorded reverted or followup_fixed row
+ * never gets clean. A merge younger than the window with neither
  * gives no row yet. Pure: the caller reads the git history and the ledger.
  */
 export function verdictOutcomeRows(
@@ -769,25 +814,31 @@ export function verdictOutcomeRows(
   const policy = opts.policy ?? ATTRIBUTION_POLICY;
   const nowMs = opts.now.getTime();
   const index = buildCommitIndex(parseGitEventDump(gitDump));
-  const heads = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind> }>();
+  const heads = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind>; named: boolean }>();
   for (const row of verdictRows) {
     if (row.verdictClass === null || !row.headSha) continue;
     const merge = locateMergeCommit(index, row.taskId, row.armedTs);
     if (merge === undefined) continue;
     const kinds = new Set<VerdictOutcomeKind>();
     if (wasReverted(index, merge, row.taskId, policy.windowDays)) kinds.add("reverted");
-    if (hasFollowupFix(index, merge, row.taskId, policy.windowDays)) kinds.add("followup_fixed");
+    const fix = followupFixOf(index, merge, row.taskId, policy.windowDays);
+    if (fix !== undefined) kinds.add("followup_fixed");
     if (kinds.size === 0 && nowMs > index.tsMs[merge]! + policy.windowDays * DAY_MS) kinds.add("clean");
     const prior = heads.get(row.headSha);
-    if (prior) for (const kind of kinds) prior.kinds.add(kind);
-    else heads.set(row.headSha, { taskId: row.taskId, mergeSha: index.commits[merge]!.sha, kinds });
+    if (prior) {
+      for (const kind of kinds) prior.kinds.add(kind);
+      prior.named ||= fix === "names-task";
+    } else heads.set(row.headSha, { taskId: row.taskId, mergeSha: index.commits[merge]!.sha, kinds, named: fix === "names-task" });
   }
   const out: VerdictOutcomeRow[] = [];
-  for (const [head, { taskId, mergeSha, kinds }] of heads) {
-    const bad = (["reverted", "followup_fixed"] as const).some((kind) => kinds.has(kind) || opts.recorded.has(verdictOutcomeKey(head, kind)));
+  for (const [head, { taskId, mergeSha, kinds, named }] of heads) {
+    const bad = opts.recorded.has(unsaidFixKey(head)) ||
+      (["reverted", "followup_fixed"] as const).some((kind) => kinds.has(kind) || opts.recorded.has(verdictOutcomeKey(head, kind)));
     for (const kind of VERDICT_OUTCOME_KINDS) {
-      if (!kinds.has(kind) || opts.recorded.has(verdictOutcomeKey(head, kind)) || (kind === "clean" && bad)) continue;
-      out.push({ step: VERDICT_OUTCOME_STEP, task_id: taskId, head_sha: head, merge_sha: mergeSha, outcome: kind, window_days: policy.windowDays });
+      const written = opts.recorded.has(kind === "followup_fixed" && named ? namedFixKey(head) : verdictOutcomeKey(head, kind));
+      if (!kinds.has(kind) || written || (kind === "clean" && bad)) continue;
+      out.push({ step: VERDICT_OUTCOME_STEP, task_id: taskId, head_sha: head, merge_sha: mergeSha, outcome: kind, window_days: policy.windowDays,
+        ...(kind === "followup_fixed" ? { fix_cites_task: named } : {}) });
     }
   }
   return out;

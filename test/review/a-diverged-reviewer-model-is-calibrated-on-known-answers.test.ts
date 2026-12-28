@@ -36,7 +36,8 @@ function history(n: number, m: number, from = 0) {
   for (let i = 0; i < n + m; i++) {
     const k = from + i;
     const head = sha(`head-${k}`);
-    outcomes.push({ task_id: `W1-T${9000 + k}`, head_sha: head, merge_sha: sha(`merge-${k}`), outcome: i < n ? (i % 2 ? "followup_fixed" : "reverted") : "clean" });
+    outcomes.push({ task_id: `W1-T${9000 + k}`, head_sha: head, merge_sha: sha(`merge-${k}`), outcome: i < n ? (i % 2 ? "followup_fixed" : "reverted") : "clean",
+      ...(i < n && i % 2 ? { fix_cites_task: true } : {}) });
     reviewed.set(head, { prUrl: `https://github.com/acme/remudero/pull/${100 + k}`, risk: "high", incumbent: SONNET });
   }
   return { outcomes, reviewed };

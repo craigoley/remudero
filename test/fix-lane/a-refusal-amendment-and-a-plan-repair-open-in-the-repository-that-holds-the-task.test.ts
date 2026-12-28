@@ -266,7 +266,7 @@ test("a plan repair whose ops-catalog read fails logs lookup_unreadable and does
     assert.equal(await f.repair(), true, operation);
     const row = f.rows.find(row => row.step === PLAN_REPAIR_DISPATCH_STEP);
     assert.equal(row?.outcome, "lookup_unreadable", operation);
-    assert.equal(row?.code, "ops-unreadable");
+    assert.equal(row?.code, "ops-shard-unreadable");
     assert.equal(f.creates().length, 0);
     assert.equal(f.worktrees.length, 0);
   }
@@ -287,7 +287,7 @@ test("an ops-catalog plan repair opens plan-repair/<task> from origin/main with 
   const f = fixture(t, "ops");
   f.options.nowMs = Date.parse("2026-12-17T12:00:00Z");
   await f.repair();
-  assert.deepEqual(f.bases, [{ branch: `plan-repair/${ID}`, startPoint: "origin/main" }]);
+  assert.deepEqual(f.bases, [{ branch: `plan-repair/${ID}`, startPoint: "fixture-sha" }]);
   const title = `chore(plan): flag a stale proof in ${ID}'s shard for architect repair`;
   const body = buildFixturePlanPrBody({
     intro: `AUTOMATED PLAN REPAIR (W1-T3390): https://github.com/${PUBLIC}/pull/15 cannot clear its proof check and no fix worker ` +

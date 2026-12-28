@@ -116,6 +116,8 @@ export interface PolicyValues {
      *  the call site passed no `enabled` at all, so there was nothing an operator could decide.
      *  This row is that decision, made settable. Same shape as `armSessionPrs`. */
     armAdhocLaneReap: boolean;
+    /** Permits the automatic branch reap's prune/archive passes; absent means dry run. */
+    armBranchPrune: boolean;
     /** ARMS the repo-hygiene branch lane's act mode (operator ruling 2026-11-01: "Build act mode, flag
      *  off"). Off, `rmd reap-branches` only ledgers `branch_reap.hygiene_shadow`; on, the automatic
      *  rung's prune pass (or `--archive-stale`) archives each stale held run branch's tip under
@@ -346,6 +348,7 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "sweep.dailyCostCeilingUsd": "lifted",
   "sweep.armSessionPrs": "net-new",
   "sweep.armAdhocLaneReap": "net-new",
+  "sweep.armBranchPrune": "lifted",
   "sweep.armStaleBranchArchive": "net-new",
   "sweep.armWipeTestAttemptDisposition": "net-new",
   "sweep.repairFilingThreshold": "net-new",
@@ -926,6 +929,8 @@ export function validatePolicy(raw: unknown): Policy {
   const dailyCostCeilingUsd = numberField("sweep.dailyCostCeilingUsd", sweepRaw.dailyCostCeilingUsd, origin, bounds);
   const armSessionPrs = booleanField("sweep.armSessionPrs", sweepRaw.armSessionPrs, origin);
   const armAdhocLaneReap = booleanField("sweep.armAdhocLaneReap", sweepRaw.armAdhocLaneReap, origin);
+  const armBranchPrune = sweepRaw.armBranchPrune === undefined ? false :
+    booleanField("sweep.armBranchPrune", sweepRaw.armBranchPrune, origin);
   const armStaleBranchArchive = booleanField("sweep.armStaleBranchArchive", sweepRaw.armStaleBranchArchive, origin);
   const armWipeTestAttemptDisposition = sweepRaw.armWipeTestAttemptDisposition === undefined ? false :
     booleanField("sweep.armWipeTestAttemptDisposition", sweepRaw.armWipeTestAttemptDisposition, origin);
@@ -1146,6 +1151,7 @@ export function validatePolicy(raw: unknown): Policy {
         dailyCostCeilingUsd,
         armSessionPrs,
         armAdhocLaneReap,
+        armBranchPrune,
         armStaleBranchArchive,
         armWipeTestAttemptDisposition,
         repairFilingThreshold,

@@ -1327,6 +1327,7 @@ import type { LedgerLine } from "./lib/ledger.js";
 import { clockFromDateFn, clockFromMillisFn, fixedClock, systemClock, type Clock } from "./lib/clock.js";
 import { createTaskFilingHistoryInvocation, resolveTaskFilingHistory,
   type FilingHistoryOptions, type TaskFilingHistoryInvocation } from "./lib/task-filing-history.js";
+import { recordWithheldReason } from "./lib/review-record.js";
 import { type ReviewReplayInput } from "./lib/review-outcome-class.js";
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
@@ -1763,6 +1764,8 @@ import {
   resolvePlanCriteriaAtHeadAsync,
   type PlanCriteriaAtHeadResult,
   parseWhitelistedProof,
+  grepProofTargetKindAt,
+  type GrepProofTargetReader,
   resolveNameFilteredCandidates,
   execWhitelistedProof,
   execWhitelistedProofAsync,
@@ -2008,8 +2011,13 @@ async function inspectFreshReviewerWorktree(
  * `linked-lockfile-mismatch` remains the helper's diagnostic-only observation: it says the tree
  * is runnable but may explain a later module resolution result. Missing source or a failed link
  * means `bin/rmd` cannot be proven runnable, so this path refuses before spawning it. */
-function prepareWorktreeToolchain(repoDir: string, worktreePath: string): boolean {
+function prepareWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  resolveSource: (target: string) => string | undefined = (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
+): boolean {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -2131,7 +2139,7 @@ class UnprovenFreshTreeError extends RmdError {
 }
 
 function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
-  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  if (!prepareWorktreeToolchain(repoDir, worktreePath, resolveNodeModulesSource)) return false;
   matchTreePackages(repoDir, worktreePath, () => {
     const config = loadConfig();
     return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
@@ -4535,17 +4543,10 @@ function workerCreatedCurrentHead(
 /** Owner org, read from THIS repo's origin — no hardcoded account in the tree. */
 
 
-/** Sync git state and load the plan from the `origin/main` BLOB — never the working tree (W1-T60: "the runner must never require a manual pull, and must
- * never mutate the operator's working tree or local branches"). `git fetch origin --quiet` updates remote-tracking refs ONLY (never `git pull`, never a
- * checkout/reset), then the plan is read via `git show origin/main:<relPath>` — so a dirty working-tree file or a stale local `main` is irrelevant to what
- * a run dispatches. FAILS CLOSED by default: a fetch failure throws {@link GitFetchError} and the caller must ledger a NAMED error and spawn nothing.
- * `allowStale: true` is the explicit escape hatch — it proceeds on whatever `origin/main` already resolves to locally (the last successful fetch) and
- * reports `staleDispatch: true`; it still throws if `origin/main` can't be resolved AT ALL (nothing to fall back to, e.g. a checkout that has never
- * fetched). W1-T245: the monolith blob alone isn't the whole plan — `loadPlan` also merges any `tasks.d/*.yaml` shards it finds as a SIBLING DIRECTORY ON
- * DISK (src/lib/plan.ts). A plain `git show origin/main:<relPath>` only ever materializes the single monolith file into an otherwise-empty temp dir, so a
- * shard-only task on `origin/main` was invisible here even though `loadPlan` itself is shard-aware. List `tasks.d/` at `origin/main` via `git ls-tree` and
- * materialize each shard blob alongside the monolith before handing the temp file to `loadPlan`, so the synced path sees exactly what a real checkout
- * would. */
+/** Load the plan from origin/main without mutating local branches or the operator's working tree (W1-T60).
+ * Fetch failure throws GitFetchError; callers ledger the error and spawn nothing. Explicit allowStale
+ * uses the last fetched ref and reports staleDispatch, but still throws if no origin/main resolves.
+ * Include sibling tasks.d shard blobs so shard-only tasks remain visible to loadPlan (W1-T245). */
 export function syncPlanFromOrigin(
   repoDir: string,
   relPath: string,
@@ -4728,16 +4729,10 @@ export function readOriginShardsAtRef(
   return shardRelPaths.map((relPath, i) => ({ relPath, text: texts[i] }));
 }
 
-/** Copy every `plan/tasks.d/*.yaml` shard at `ref` into `<tmpDir>/tasks.d/` beside the already-written monolith, so {@link loadPlan}'s sibling-directory
- * shard lookup sees them (W1-T245: syncPlanFromOrigin was shard-blind). The bytes come from {@link readOriginShardsAtRef} — one `git ls-tree` plus one `git
- * cat-file --batch` over the ref's blobs, never the working tree — and this function only WRITES them out. ONLY ONE CALLER STILL NEEDS THAT: `rmd lint-plan
- * --base <ref>`, whose raw-text scope pass (`readShardTexts`) re-reads both trees off disk to diff record TEXT, dropped fields included. The dispatch path
- * (`syncPlanFromOrigin`) no longer writes anything — it merges the same blobs in memory via {@link "./lib/plan.js".mergePlanBlobs}. `ref` defaults to
- * `"origin/main"` (this function's original, single-caller shape); W1-T246's `lintPlanCommand` passes an ARBITRARY `--base <ref>` — the SAME
- * shard-blindness (W1-T245) exists there too: a plain `git show <base>:tasks.yaml` only ever materializes the monolith, so every shard-only task looked
- * "new" on EVERY PR's `lint-plan --base` run regardless of whether that PR touched it (empirically confirmed live: 20/20 currently-open shards spuriously
- * in scope against an IDENTICAL base==head commit). That was harmless while no check ever failed on a shard task; it stops being harmless the moment a new
- * default-BLOCK check (like proof-dialect) can land on one. */
+/** Materialize ref's plan shards beside the monolith for lint-plan --base's raw-text scope comparison.
+ * readOriginShardsAtRef batches blob reads; working-tree bytes never participate. The default ref is
+ * origin/main; lint-plan may supply another base. Omitting shards falsely marks every shard task new
+ * (W1-T245/W1-T246). Dispatch instead merges these blobs in memory via mergePlanBlobs. */
 export function materializeOriginShards(
   repoDir: string,
   planRelDir: string,
@@ -4833,21 +4828,12 @@ export function quarantiningPlanSyncAsync(
   return (repoDir, relPath, opts) => syncPlanFromOriginAsync(repoDir, relPath, { ...opts, quarantine });
 }
 
-/** W1-T2513 — SHARE ONE ORIGIN FETCH + ONE PLAN PARSE ACROSS EVERY LANE OF A TICK, rather than letting each lane pay for its own.
- * `drainCommand`/`daemonCommand` build exactly ONE of these per invocation (never per tick, never per lane — see their own call sites) and hand its `sync`
- * method to every `runTask` call via the `planSnapshot` opt (threaded to {@link syncPlanOrRefuse} above); a caller that supplies nothing gets today's
- * behaviour, unchanged, every time. NO EXPLICIT "NEW TICK" SIGNAL IS NEEDED, because none is available: `runTask` carries ZERO `await` from its declaration
- * to well past this call (see that function's own doc), so `Promise.allSettled(admitted.map((t) => deps.runOne(t.id)))` (drain.ts/daemon.ts) invokes every
- * lane of ONE tick SYNCHRONOUSLY, back-to-back, in the SAME turn of the event loop — `Array.prototype.map` never yields to the microtask queue between
- * callback invocations, and an async function's body runs synchronously up to its first `await` before returning a promise to its caller. So: lane 1 calls
- * `sync`, finds the cache empty, computes the real result and caches it; lanes 2..N, invoked synchronously right after in the same `.map()`, find the cache
- * already populated and reuse it. The cache is cleared on the very next microtask — by which point every lane of THIS tick has already read it — and the
- * NEXT tick's first call cannot happen until every lane of the current one has settled (via the awaited `Promise.allSettled`), which requires at least one
- * microtask/macrotask turn to have already elapsed. So the cache can never survive to answer a second tick's first call: the staleness budget is exactly
- * one tick, by construction, with no counter or timer to keep honest. WHAT IS SHARED, WHAT IS NOT. Only the raw {@link syncPlanFromOrigin} outcome (the
- * parsed `Plan` plus `staleDispatch`, or the thrown {@link GitFetchError}) is cached. Each lane's own `syncPlanOrRefuse` call still runs its own
- * `log`/`say` against that shared outcome under its own `run_id` — so a shared fetch failure still ledgers `git_fetch_failed` for, and refuses, every lane
- * identically, and a shared `staleDispatch` still prints the WARNING for every lane, exactly as if each had fetched for itself. */
+/** Share one origin fetch and plan parse across a tick's lanes (W1-T2513).
+ * drainCommand/daemonCommand create one snapshot per invocation and pass sync through planSnapshot.
+ * runTask reaches sync before its first await, so all lanes in the same synchronous map share the cache.
+ * Clearing it in the next microtask prevents reuse by the next tick, which awaits the current lanes.
+ * Cache only syncPlanFromOrigin's result or GitFetchError. Each lane still logs its own refusal or
+ * stale-dispatch warning under its own run_id; callers without a snapshot keep independent fetching. */
 export function createPlanSyncCoalescer<R extends SyncedPlan | Promise<SyncedPlan> = SyncedPlan>(
   planPath: string,
   /** Injectable {@link syncPlanFromOrigin}. The daemon passes {@link quarantiningPlanSyncAsync}: every lane of a tick
@@ -4962,19 +4948,11 @@ export function resolveShadowInstanceArmPermission(shadowInstance: boolean): { a
   return runTaskCommandHelpers(runTaskCommandHost()).resolveShadowInstanceArmPermission(shadowInstance);
 }
 
-/** Build the REST create invocation (`gh api --method POST repos/{owner}/{repo}/pulls`) for a plan/triage/retro/implement PR — W1-T1202's transport swap off
- * `gh pr create --fill`, which is GraphQL (W1-T372's incident: a GraphQL exhaustion nobody's lane caused threw at this exact push boundary and discarded a
- * COMPLETED run, against a REST bucket that was 97% free at the same minute). `cwd` stays pinned to the run's WORKTREE — no longer for `gh` itself (a REST
- * create needs no local ref resolution: `head`/`base` are explicit strings in the argv below), but because THIS function now also reads the worktree's own
- * git history locally, for the title/body fallbacks immediately below. No longer "pure" in the zero-syscall sense the old `--fill` builder was, but still
- * synchronous, network-free (no `gh` is ever spawned here) and deterministic given the worktree's committed state — a unit test can still assert its argv
- * without spawning `gh`. W1-T327 (THE TITLE): `title`, appended LAST and optional so none of the four existing positional call sites shifts. Every real
- * call site passes the SAME string the commit itself used (the shaped header for triage/plan, the worktree's actual last-commit subject for implement/retro
- * — see `lastCommitSubject`) — never a re-derivation, so the title and the commit cannot drift apart. DECISION (design point iv): when no title is given,
- * this falls back to {@link lastCommitSubject} itself (the SAME derivation the two non-filing call sites already perform before calling in) — never a
- * refusal. Only when THAT is also unavailable does this fall back to the branch name as the title, and that fallback is stated as a line in the body, per
- * design (iv) — never a silent substitution. DECISION (design point iii): the body is {@link fillDerivedBody} — REST's lack of `--fill`'s autofill costs
- * this small local helper, not an invented body. Shadow PRs stay ready; `instanceMode` enforces the no-arm boundary (W1-T4415). */
+/** Build REST PR-create argv without network I/O (W1-T1202); REST avoids GraphQL quota exhaustion.
+ * cwd pins local git-history reads to the run's worktree; explicit head/base need no ref resolution.
+ * Callers pass their commit's title. If omitted, use lastCommitSubject, then the branch name with
+ * that fallback stated in the body. fillDerivedBody supplies REST's missing --fill behavior.
+ * Shadow PRs stay ready; instanceMode enforces the no-arm boundary (W1-T327/W1-T4415). */
 export function ghPrCreateFillCommand(
   worktreePath: string,
   owner: string,
@@ -5128,18 +5106,11 @@ function adoptExistingPrForHead(
   }
 }
 
-/** Execute a {@link ghPrCreateFillCommand}-built REST create argv and read `html_url` (and `number`) back off the parsed response — design (v): the four
- * call sites stop scraping a `gh pr create --fill` regex out of human-readable stdout and take the url from the create response instead. A response that
- * parses but carries no usable `html_url` returns `{}`, exactly the "no PR opened" case each of the four `if (!prUrl)` call sites already carries — this
- * changes how the url is obtained, never what its absence signifies. A THROWN invocation (non-zero exit — `gh api`'s own failure mode) is classified with
- * the EXISTING {@link isGhRateLimitError} (design vi): a rate-limited create is said and ledgered aloud, NAMING the branch that is already pushed, and then
- * rethrown — no retry/backoff/wait-for-reset is built here (W1-T529 owns that; W1-T1202 design (vii) lists it explicitly out of scope). This is legibility
- * only: a throttled create must read as THROTTLED, not surface as a bare `Command failed: gh ...` that reads as "nothing happened". W1-T4466 adds a SECOND
- * classified 422 case: a duplicate create for a branch whose PR another lane (or an earlier step in this same run) already opened. W1-T4730 probes the
- * exact open head even when GitHub's 422 omits its structured error text. A confirmed PR is adopted rather than rethrown — see {@link
- * adoptExistingPrForHead} — and the adoption is ledgered under `pr_create.adopted_existing`, carrying the ORIGINAL 422 error alongside the adopted PR's own
- * number/url, so the double create stays visible instead of silently absorbed (design ii). Any OTHER 422 (a validation failure unrelated to an existing PR)
- * still rethrows unchanged. */
+/** Execute REST create argv and read html_url/number; a response without a usable URL returns {}.
+ * Rate-limit errors are classified, said and ledgered with the already-pushed branch, then rethrown
+ * without retry (W1-T1202). On a 422, probe the exact open head even without structured error text.
+ * adoptExistingPrForHead adopts a confirmed duplicate and ledgers the original error plus PR number/URL
+ * under pr_create.adopted_existing; unrelated validation errors still throw (W1-T4466/W1-T4730). */
 export function runGhPrCreate(
   prCreate: { command: "gh"; args: string[]; options: { cwd: string; encoding: "utf8" }; diagnostics?: readonly PrCreateDiagnostic[] },
   branch: string,
@@ -5245,24 +5216,14 @@ export async function restoreBoundaryCheckpoint(
   return runTaskCommandHelpers(runTaskCommandHost()).restoreBoundaryCheckpoint(checkpoint, taskId, git, log);
 }
 
-/** W1-T1012 (THE FIX IS AT THE WRITE): append the `Remudero-Task: <id>` trailer to the worktree's CURRENT last commit — the record `gh pr merge --squash`
- * actually keeps. Every merge in this repo runs through that squash with no `--subject`/`--body` (run-task.ts, worker.ts, feedback-landing.ts), so GitHub
- * composes the merged commit from the branch's own commits and discards the PR body outright — a trailer written only by `ensureTaskTrailer` into the body
- * (below) never reaches origin/main. Measured at 39efeddb: 373 of 538 trailered merges (69%) carry the trailer in the body and not in the commit. W1-T2887
- * compatibility note: the executable gh pr-merge call moved with the auto-merge arm cluster to `src/lib/arm-auto-merge.ts`; run-task.ts still owns this
- * squash-commit rationale and still must not document or pass any `--subject` override. THE CALL IS DESCRIBED HERE, NEVER SPELLED:
- * test/live-write-guard.test.ts's census reads SOURCE TEXT, so quoting the argv verbatim in a comment registers as an unguarded outward-effect call site at
- * this line — which is exactly what it did before this rewording. Called ONLY at the two non-filing `ghPrCreateFillCommand`/`lastCommitSubject` call sites
- * (implement's `runTask`, retro's `retroCommand`) — never at the triage/plan PR-create sites, which open plan-FILING PRs and must credit no task at all
- * (`plan-pr-emitter.ts`'s own `taskId` doc: "OMIT for a plan-FILING PR … no argument means no trailer, never a wrong one"; W1-T1004 exists because that
- * rule was once violated). Those two filing sites pass `commitMessage.split("\n")[0]` straight to `ghPrCreateFillCommand` rather than `lastCommitSubject`,
- * which is the SAME structural marker that keeps this function out of their path. IDEMPOTENT: a commit that already carries THIS id's anchored trailer is
- * left alone — untouched sha, no amend, no push — so a worker that already wrote the trailer itself (or a resumed/retried run) never pays a second
- * amend+force-push for nothing. Returns `false` on any git failure (no commit to read/amend) rather than throwing, the same best-effort contract {@link
- * lastCommitSubject} already keeps at this exact call site — a trailer nuance must never crash an otherwise-successful run. Amending REWRITES the tip sha.
- * By the time either call site reaches this point the branch has already been pushed to origin (both `runTask` and `retroCommand` push before ever building
- * a `ghPrCreateFillCommand` argv), so the caller MUST force-push again when this returns `true` — force is safe here specifically because a
- * `run-<id>-<epochMs>` branch is owned exclusively by this one run. */
+/** Append the task trailer to the current commit, which squash merging preserves (W1-T1012).
+ * A trailer only in the PR body does not reach main. The merge implementation now lives in
+ * arm-auto-merge.ts (W1-T2887); do not pass a subject override or quote its argv here, because
+ * live-write-guard's source census treats quoted calls as real write sites.
+ * Only implement/retro call this; plan-filing triage/plan PRs must credit no task (W1-T1004).
+ * An existing anchored trailer leaves the SHA untouched; git failures return false, like lastCommitSubject.
+ * A true result rewrites an already-pushed tip, so the caller must force-push the exclusively owned
+ * run-<id>-<epochMs> branch again. */
 export function appendTaskTrailerToCommit(worktreePath: string, taskId: string): boolean {
   // NOTHING OF THIS RUN'S OWN => NOTHING TO TRAILER, AND AMENDING WOULD MANUFACTURE WORK.
   try {
@@ -5483,29 +5444,11 @@ export function armReportPhrase(outcome: ArmOutcome, priorArmOnThisHead = false)
   return armOutcomeArmed(outcome) || priorArmOnThisHead ? `armed (${outcome})` : `NOT armed (${outcome})`;
 }
 
-/** PURE (W1-T1117): fold one arm attempt's bare outcome plus the raw failure text `attemptArm`
- * captured into the shape the sweep lane records.
- *
- * THE DECISION HALF OF `buildSweepEffects`' `arm` EFFECT, EXTRACTED. It lived inline in that
- * closure, where the only way to reach any of its three arms was to drive a whole sweep pass
- * with a fake gateway — so the narrowing arm below was reachable by no test at all and
- * `diff-coverage` blocked the PR on exactly that line. Extracting it is the repair the same
- * gate already forced on `promotionLedgerSink` (#2346): the decision becomes a unit fixture and
- * each arm gets its own test, which is what makes an author name the outcomes rather than
- * discover them.
- *
- * THE THREE ARMS:
- *  - any outcome that is not `"arm-error-ignored"`, or one with no captured text (every existing
- *    fake returns a bare `ArmOutcome` string), passes through UNCHANGED;
- *  - a `"direct-merge"` classification returns the bare outcome. `attemptArm` only ever returns
- *    `"arm-error-ignored"` for a failure it did NOT already classify `"direct-merge"` (that
- *    branch takes the direct-merge fallback instead), so production cannot reach this — it is
- *    narrowed explicitly so the return type stays exact rather than widening
- *    {@link ArmAttemptOutcome.failureClass} to a class this outcome can never carry, and it is
- *    tested directly because a guard nothing exercises is a guard nobody can trust;
- *  - everything else carries the classification alongside the outcome, which is the whole point:
- *    the "mergeable" arm's dedup (lib/sweep.ts) reads it back to tell a retryable/transport
- *    failure from one the classifier could not decode. */
+/** Fold an arm outcome and captured failure text into the sweep's recorded shape (W1-T1117).
+ * Non-error outcomes and errors without text pass through. Direct-merge classification also passes
+ * through: attemptArm already handles that fallback, so it cannot produce an ignored direct-merge error.
+ * Other errors carry their classification so sweep dedup distinguishes retryable failures from
+ * undecodable ones. Keeping this decision pure lets fixtures exercise each arm directly. */
 export function sweepArmAttemptOutcome(
   outcome: ArmOutcomeName,
   attemptError: string | undefined,
@@ -5524,16 +5467,10 @@ function ownerRepoFromPrUrl(prUrl: string): { owner: string; repo: string } | un
   return m ? { owner: m[1], repo: m[2] } : undefined;
 }
 
-/** W1-T528's real gateway, REST since W1-T1208 — NOT `gh pr update-branch <url>` (GitHub's own subcommand wrapper): that subcommand needs `gh` 2.53, the
- * operator host runs 2.45.0, and a `gh pr update-branch` argv there fails every invocation with `unknown subcommand`. This calls the SAME REST endpoint
- * that subcommand wraps, via {@link ghUpdateBranchArgv} (W1-T1095 capability 3, `runFixRebase`'s own gateway) — the update-branch site now shares its one
- * `gh api` mechanism with the issue-list read `labelledIssuesRestArgs` also moved onto (design iii: one mechanism for both version-sensitive sites, not a
- * fix that repairs one and leaves the other for the first unlucky sweep pass). Called AT MOST ONCE per sweep pass, on the ONE PR `selectUpdateBranchTarget`
- * chose — never a retry loop of its own (see `SweepDeps.updateBranch`'s own doc for why the caller never calls this twice for the same target within one
- * pass). REUSES the `"gh-pr-merge"` live-write boundary rather than a dedicated `"gh-pr-update-branch"` one: `lib/live-write-guard.ts`'s
- * `LiveWriteBoundary` union lives outside this task's declared `files:` (Rule 19) — see `updateBranch`'s follow-up note. Both boundaries guard the
- * identical hazard class (a mutating `gh` write against the live repo from an offline test), so this is an honest reuse, not a bypass; a dedicated label is
- * a one-line follow-up once that file is in scope for some other task. */
+/** Update the selected PR through ghUpdateBranchArgv's REST gateway (W1-T528/W1-T1208).
+ * The host's gh 2.45 lacks the update-branch subcommand. Share runFixRebase's REST mechanism,
+ * called at most once per sweep pass for selectUpdateBranchTarget's one target, without retries.
+ * Reuse the gh-pr-merge live-write boundary: both protect mutating GitHub writes from offline tests. */
 export async function updateBranchViaGh(
   pr: ArmedStalledPr, record?: BranchUpdateRecorder, onFailure?: (error: string) => void,
   withdrawArm?: () => Promise<UnreviewedArmWithdrawal>, // W1-T17999: the sweep's, asked once no live review holds the head
@@ -5843,16 +5780,11 @@ export function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): s
  * the claim is about the BODY'S OWN SHAPE, never about the underlying diff or any task's acceptance (this task's own Q2 boundary: "a fix worker … MAY NOT
  * claim that the PR satisfies any task's acceptance"). Mirrors `repairRetroAcceptanceBlock`'s own fallback shape (a claim about gate-compliance, not
  * content), the SAME instrument, applied here to a different PR-authoring path. */
-/** W1-T3066 — THE SAME REPAIR, AT THE MOMENT THE PR IS OPENED RATHER THAN AFTER IT GOES RED. {@link ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK} below is the fix
- * rung's, applied once `acceptance-author-gate` has already refused a PR; this one is applied by {@link ghPrCreateFillCommand} before the PR exists, so the
- * refusal never happens. The wording is DELIBERATELY NOT SHARED: the fix rung's text says the gate refused this body, which is true there and false here,
- * and a body that misreports its own provenance is the defect this repo keeps paying for. Same predicate, same renderer, two honest sentences. WHAT THIS
- * DOES AND DOES NOT BUY, stated plainly. It does NOT make a PR's claims better: a generic block says only that the body parses. It removes a WASTED CYCLE —
- * measured 2026-09-07, six PRs (#4447, #4449, #4461, #4465, #4471, #4472) each opened with no judgeable block, went red on `acceptance-author-gate`, and
- * were then repaired by hand or by the rung, every one costing a full CI run first. It weakens nothing that was not already weakened: the fix rung ALREADY
- * substitutes this same generic block, just later. And it is INERT wherever criteria really resolve — a body carrying a `Remudero-Task:` trailer whose
- * shard is on main is judged from the shard, and `bodyNeedsAcceptanceRepair` leaves a healthy block untouched. W1-T4263: both constants are now the LAST
- * RESORT. Their proof passes at every merge base, so a site uses them only when {@link diffAnchor} finds no added line to grep, and it ledgers that case. */
+/** Supply parseable acceptance before PR creation, rather than after the gate refuses it (W1-T3066).
+ * Unlike ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK, this wording cannot claim a refusal already happened.
+ * Both use the same predicate/renderer and leave healthy blocks untouched; task trailers still resolve
+ * authoritative criteria. Generic fallback claims only parseability, not better evidence.
+ * W1-T4263: use these constants only when diffAnchor finds no added line to grep, and ledger that case. */
 const PR_OPEN_TIME_ACCEPTANCE_FALLBACK: AcceptanceCriterion[] = [
   {
     claim:
@@ -6441,16 +6373,10 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
   }
 }
 
-/** W1-T3506 — THE WORKTREE PROOF EXECUTOR, ADAPTED TO `BodyRepairDeps.execProof`'S CONTRACT. Binds `cwd` (the fix rung's OWN checkout, `opts.worktreePath` —
- * never a second, freshly-cloned tree) and hands back a function `repairedProofsAreSafeToPush` can call once per candidate `grep:` proof. Reuses {@link
- * "./lib/review.js".parseWhitelistedProof}/{@link "./lib/review.js".execWhitelistedProof} — the SAME parse-then-run pair `judgeCriterion` itself calls at
- * review time — rather than a second, hand-rolled grep invocation. `undefined` covers every `exec_error` cause that pair already recognises: a proof that
- * fails to parse as a whitelisted proof at all, a target outside the checkout ({@link
- * "./lib/review.js".assertGrepTargetsInsideCheckout}/`assertGrepTargetIsFile`), or the underlying `execFileSync` throwing (grep exit 2, ENOENT, a timeout).
- * The thrown error is DELIBERATELY not carried further than this boolean-shaped signal: `diagnoseUnrunnableProofs` (body-repair.ts) only ever asks "did
- * this come back `undefined`", and its own `why` text already names every one of those causes for the human who reads the refusal — recording the same list
- * twice would drift. A non-`grep:` proof (e.g. `unit test:`) is out of this adapter's scope, mirroring `diagnoseUnrunnableProofs`'s own `grep:`-only reach,
- * and reports `undefined` too — refuse rather than guess at a dialect this write-boundary gate was never asked to run. */
+/** Bind the fix checkout to BodyRepairDeps.execProof (W1-T3506).
+ * Reuse review's parseWhitelistedProof/execWhitelistedProof pair, not a parallel grep implementation.
+ * Return undefined for parse errors, escaping or non-file targets, spawn failures, and non-grep dialects.
+ * diagnoseUnrunnableProofs tests only that signal and supplies the explanatory refusal text. */
 export function execGrepProofInWorktree(cwd: string): (proof: string) => { hits: number } | undefined {
   return (proof: string): { hits: number } | undefined => {
     const whitelisted = parseWhitelistedProof(proof);
@@ -6517,19 +6443,10 @@ export function ensureTaskTrailer(
 /** The GitHub query the run-ownership guard needs: resolve a PR's `headRefName`. Behind an interface (mirroring `status.ts`'s {@link GitHub}) so unit tests
  * can inject a fixture instead of exec'ing `gh`. */
 
-/** Real gateway: `gh pr view <url> --json headRefName`. Fail-SOFT at the `gh` layer (any error resolves to `undefined`) is deliberate: {@link
- * checkPrOwnership} treats an unresolved head ref as NOT owned, so a `gh` hiccup fails CLOSED (never merged) rather than silently assuming the claim is
- * honest. W1-T1026: the GraphQL read (`--json`) is the ONE bucket measured to exhaust on this account while REST/core stays healthy (CLAUDE.md), and 16 of
- * 29 `pr_attribution_failed` instances were exactly this — an unreadable head ref, 13 of them on the run's OWN `run-<task>-<epoch>` branch,
- * indistinguishable from a genuinely foreign one once `undefined` reached {@link checkPrOwnership}. So a GraphQL failure here no longer gives up: it
- * retries the SAME field (`headRefName`) over REST — a separate quota — via {@link singlePrRestArgs} / {@link mapRestPr}, the identical migration {@link
- * ghLiveState} already applies to `state`. Still fail-SOFT end to end: an unparsable URL or a REST failure (both transports down, or a genuinely unreadable
- * PR) resolves to `undefined` exactly as before, so {@link checkPrOwnership}'s fail-closed guard for that residual case is unchanged — this widens what
- * counts as "read successfully", never what happens when nothing can be read. `gh` IS INJECTABLE, defaulting to the real {@link ghJson} — mirroring {@link
- * fetchPrBodyViaGh}/{@link fetchPrDiffFilesViaGh} just above and {@link ghLiveStateByNumber} below, all in this same file. Both the GraphQL probe and the
- * REST fallback are `gh` calls of the identical `(args: string[]) => unknown` shape, so ONE injected reader drives both without a second parameter — a test
- * can make the first call throw (the exhaustion this task measures) and the second answer, or make both throw (the residual both-transports-down case),
- * with no `gh` exec anywhere in the suite. */
+/** Read headRefName through GraphQL, then REST on failure (W1-T1026).
+ * Both transports use the injected gh reader; REST has a separate quota. An invalid URL or failure
+ * of both reads returns undefined, so checkPrOwnership still refuses unresolved ownership.
+ * Successful fallback broadens readable evidence without weakening that fail-closed guard. */
 export function ghPrHeadGateway(gh: (args: string[]) => unknown = ghJson): PrHeadGateway {
   return {
     headRefName(prUrl) {
@@ -6591,37 +6508,17 @@ export function checkPrOwnership(
  *  at the fallback-push site (W1-T2267) instead of discarded. `status` is `null` when the
  *  process never produced one at all (e.g. git itself failed to spawn). */
 
-/** {@link fallbackPushCause}'s answer: the fallback always fires for the same reason
- *  (`branchOnOrigin === false`), but WHY that is true splits into four distinguishable shapes.
- *  `detail` is always populated — a cause is never reported bare (acceptance #1/#5).
- *
- *  `evidence` (W1-T2522) is the worker/probe's OWN scrubbed, bounded failure text — added
- *  BESIDE `detail`, never in place of it, so every existing consumer that reads `cause`/`detail`
- *  keeps seeing exactly what it always has. Before this, `detail` was a FIXED per-class sentence
- *  ("the worker's own transcript/stderr carries a git/gh authentication failure") repeated
- *  verbatim on all 15 `credential_expired` ledger rows to date — the classifier had already read
- *  the distinguishing text and threw it away. `evidence` is always populated too: a class is
- *  never asserted from evidence nobody can now inspect (see {@link fallbackPushEvidence}'s
- *  "names the absence" fallback for the case where there is truly nothing to carry). */
+/** Explain why branchOnOrigin is false; detail and bounded scrubbed evidence are always populated.
+ * W1-T2522 keeps evidence beside the existing cause/detail fields so consumers retain their contract.
+ * fallbackPushEvidence names missing evidence explicitly rather than asserting an uninspectable cause. */
 
 /** Named placeholder for {@link fallbackPushEvidence} when there is truly nothing to carry — an
  *  absent/empty stderr or transcript must still SAY so (acceptance: "names the absence"), never a
  *  silently blank string a future reader could mistake for a field that just wasn't populated. */
 
-/** Scrubs a git/gh credential out of failure text before {@link fallbackPushCause} ledgers it
- * (W1-T2522 hard constraint: "must not leak a credential"). No existing scrub helper in this repo
- * covers this shape — `scrubEntry` (lib/learnings.ts) targets PII in exported learning entries,
- * and worker-home.ts's keychain error redacts one already-known password by exact-value `split`.
- * Neither applies here: this text is a git/gh failure message whose secret (if any) is matched
- * STRUCTURALLY, not by a value already in hand. Two shapes:
- *   1. Userinfo embedded in a URL — `https://x-access-token:ghp_xxx@github.com/...` — exactly the
- *      form a credential-helper-injected remote fails with. The whole `user[:pass]@` segment is
- *      replaced, not just a token-shaped substring inside it.
- *   2. A bare GitHub token by its own prefix (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
- *      `github_pat_`) wherever else it appears (an env dump, a `curl -v` header echo) — outside a
- *      URL too, so shape 1 missing it is not the only line of defense.
- * Applied to EVERY evidence string this module ledgers, not only the `credential_expired`
- * branch — a `probe_unreadable` or `undetermined` row's text can carry the identical shape. */
+/** Scrub every fallback evidence string before ledgering, regardless of cause (W1-T2522).
+ * Remove whole URL userinfo segments and bare GitHub tokens by prefix, including outside URLs.
+ * Unlike PII or known-password helpers, this must recognize secrets structurally without knowing their value. */
 export function scrubGitCredentialText(text: string): string {
   return text
     .replace(/(https?:\/\/)[^\s/@]+@/gi, "$1<redacted>@")
@@ -6637,18 +6534,11 @@ export function fallbackPushEvidence(text: string): string {
   return runTaskCommandHelpers(runTaskCommandHost()).fallbackPushEvidence(text);
 }
 
-/** W1-T2267 — WHY THE ORCHESTRATOR'S FALLBACK PUSH FIRED, NOT ONLY THAT IT DID (design (i)/(ii)/(iii)). A worker whose copied `GH_TOKEN` expired mid-run and
- * a worker that simply never pushed both collapse to the identical observable today — `branchOnOrigin === false` — and a `git ls-remote` probe that itself
- * could not read the remote collapses onto that same flag too, because the old bare `catch` bound no error and the probe ran with `stdio: "ignore"`. This
- * is PURE (no I/O — every input is evidence the caller already holds) and reused by both the behavioral fallback site and its own fixture-only unit suite.
- * `--exit-code` gives `git ls-remote` status exactly `2` ONE specific meaning: the remote WAS reached and simply has no matching ref. Any other status — or
- * none, when the process never ran at all — means the PROBE failed to answer, which is a different claim from "the branch is absent" (design (iii)):
- * reported as `probe_unreadable`, classified through the SAME {@link classifyGhFailure} every other gh/git failure in this file already reuses (status.ts),
- * never a new parallel string match. When the probe DID cleanly confirm the ref is missing, the worker's own transcript+stderr is the remaining evidence —
- * this task declares no edit to worker.ts/git-push.ts, so the worker's own push attempt is opaque beyond what it already reported. Reusing
- * `classifyGhFailure` AGAIN, this time against that text, trips the SAME auth-phrase regex a stale-credential `git push` failure would ("Authentication
- * failed", "bad credentials", …) and separates a `credential_expired` push from one the transcript never mentions attempting (`push_not_attempted`) from
- * anything else (`undetermined` — NAMED, never silently dropped; design (ii), acceptance #2/#5). */
+/** Classify fallback-push evidence without I/O (W1-T2267).
+ * ls-remote --exit-code status 2 proves a reached remote lacks the ref. Other statuses or a failed
+ * spawn mean probe_unreadable, not absence. Reuse classifyGhFailure for probe errors and worker text.
+ * Once absence is confirmed, transcript/stderr distinguish credential_expired, push_not_attempted,
+ * and undetermined. The worker's push is otherwise opaque; never silently discard an unknown cause. */
 export function fallbackPushCause(
   probe: RemotePresenceProbeFailure | undefined,
   workerEvidence: string,
@@ -11139,8 +11029,9 @@ export async function materializePlanRoundWorktreeAsync(
   return { worktreePath: undefined, failure: { errorClass: "other", message: "plan round toolchain unavailable" } };
 }
 
-async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
+export async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource: (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -12882,7 +12773,7 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
   });
 }
 
-export function fixLineageProductionInput(): FixLineagePorts {
+export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorker): FixLineagePorts {
   let loaded: Config | undefined;
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));
@@ -12893,7 +12784,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
   // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
-  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
+  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawn);
   const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
     readRows: (steps, inputsSinceMs) => readFixLineageLedger(stateDir(), steps, inputsSinceMs),
@@ -12953,7 +12844,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
         }));
-        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : await commit(), result);
+        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
     shadow: async (trial, prepared, head, argv) => {
@@ -12992,10 +12883,12 @@ export function fixLineageProductionInput(): FixLineagePorts {
       }).finally(() => releaseReviewWorktree(head.dir));
       const actual = verdict?.evaluatorProvenance;
       const model = actual?.servedModel ?? actual?.routedModel;
-      if (code !== 0 || !verdict || verdict.headSha !== head.sha || verdict.verdictWithheld || verdict.reviewerOutcome !== "success" ||
+      // The exit code says nothing here: a shadow review publishes nothing, so it ends as withheld with every verdict.
+      const withheld = verdict && recordWithheldReason(verdict);
+      if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(verdict?.verdictWithheld ?? "pinned-shadow-verdict-unavailable");
+        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },
@@ -13747,9 +13640,9 @@ export type ReapBranchesOpts = {
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
-/** Read the archive lane's arm from the target checkout. An unreadable policy stays in shadow and reports why. */
+/** Read a branch-reap arm from the target checkout. An unreadable policy stays in shadow and reports why. */
 function readBranchReapArm(checkoutRoot: string,
-  field: "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
+  field: "armBranchPrune" | "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
   try {
     return loadPolicy(join(checkoutRoot, "plan", "policy.yaml")).values.sweep[field];
   } catch (err) {
@@ -19251,7 +19144,8 @@ export function runPreflightProofs(
 
   // W1-T3729: a criterion the plan credits to an earlier merge carries no proof text and is stale
   // BY CONSTRUCTION — the gate skips it, so this does too, on the same truthiness test.
-  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim()) !== null);
+  const readGrepTargetKind: GrepProofTargetReader = (path) => (grepProofTargetKindAt(repoRoot, path) === "file" ? "file" : undefined);
+  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim(), undefined, readGrepTargetKind) !== null);
   if (executable.length === 0) {
     return {
       ok: true,
@@ -19265,10 +19159,10 @@ export function runPreflightProofs(
     };
   }
 
-  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase).map((row) => row.proof);
+  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase, {}, readGrepTargetKind).map((row) => row.proof);
   for (const c of executable) {
     const proof = (c.proof ?? "").trim();
-    if (isDialectGrepProof(proof)) continue;
+    if (isDialectGrepProof(proof, readGrepTargetKind)) continue;
     const run = spawn(
       process.execPath,
       checkProofLaunchArgv(proof, mergeBase, deps.childRoot, [], deps.childStore),
@@ -22531,6 +22425,20 @@ function lanePackageName(dir: string): string | undefined {
   }
 }
 
+/** Read the package from the cut worktree. Only core can reuse the running installation. */
+function resolveLaneNodeModulesSource(repoDir: string, worktreePath: string): {
+  source: string | undefined;
+  targetHasNone: boolean;
+} {
+  const core = lanePackageName(PUBLIC_CHECKOUT);
+  if (core !== undefined && lanePackageName(worktreePath) === core) {
+    return { source: resolveNodeModulesSource(repoDir), targetHasNone: false };
+  }
+  const own = join(repoDir, "node_modules");
+  const targetHasNone = !existsSync(own);
+  return { source: targetHasNone ? undefined : own, targetHasNone };
+}
+
 // Cuts a lane's `run-<runId>` worktree branch, ledgering a failed add before rethrowing
 // (W1-T2528) — shared by retro/triage/plan. Defined AFTER runTask (not beside `nextLaneEpochMs`):
 // tests static-scan for the FIRST `worktreeAdd(...` match to prove runTask's own guards precede it.
@@ -22541,13 +22449,10 @@ export async function addLaneWorktree(
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesRoot, branch);
   let targetHasNone = false;
-  // Read after the add, when the worktree's own package.json says which repository this lane is in.
   const resolveSource = (target: string): string | undefined => {
-    const core = lanePackageName(PUBLIC_CHECKOUT);
-    if (core !== undefined && lanePackageName(worktreePath) === core) return resolveNodeModulesSource(target);
-    const own = join(target, "node_modules");
-    targetHasNone = !existsSync(own);
-    return targetHasNone ? undefined : own;
+    const selection = resolveLaneNodeModulesSource(target, worktreePath);
+    targetHasNone = selection.targetHasNone;
+    return selection.source;
   };
   try {
     // W1-T2621: thread the caller's own ledger through — `worktreeAdd` now emits the
@@ -31670,7 +31575,8 @@ export async function createFixRungWorktreeWithToolchain(
   repoDir: string,
   worktreePath: string,
   branch: string,
-  prepare: (repoDir: string, worktreePath: string) => boolean = prepareWorktreeToolchain,
+  prepare: (repoDir: string, worktreePath: string) => boolean =
+    (dir, path) => prepareWorktreeToolchain(dir, path, resolveNodeModulesSource),
 ): Promise<FixHeadRecovery | undefined> {
   const recovery = await createFixRungWorktree(repoDir, worktreePath, branch);
   if (!prepare(repoDir, worktreePath)) {
@@ -32586,8 +32492,11 @@ function* automaticBranchReapSteps(
   if (!decision.fire) return;
   state.lastRunAtMs = nowMs;
 
+  const armed = readBranchReapArm(checkoutRoot, "armBranchPrune");
+  const prune = opts.prune !== false && armed === true;
   log("branch_reap.sweep.started", {
-    mode: opts.prune === false ? "dry-run" : "prune",
+    mode: prune ? "prune" : "dry-run",
+    ...(typeof armed === "object" ? { policy_error: armed.unreadable } : {}),
     reason: decision.reason,
     branch_count: names.length,
     repository: `${owner}/${repo}`,
@@ -32595,8 +32504,8 @@ function* automaticBranchReapSteps(
   let code = 1;
   let exitReason = "unnamed non-zero exit";
   try {
-    // The prune pass also asks for the repo-hygiene act mode; it acts only when sweep.armStaleBranchArchive is on.
-    code = yield* reapBranchesSteps(opts.prune === false ? [] : ["--prune", "--archive-stale"], {
+    // The automatic write needs sweep.armBranchPrune; stale archival also needs its own arm.
+    code = yield* reapBranchesSteps(prune ? ["--prune", "--archive-stale"] : [], {
       onExitReason: (why) => {
         exitReason = why;
       },
@@ -42920,7 +42829,7 @@ export { buildEngineAfterStore };
 import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, reviewerCodeStartGate, runChildModeIsOn, runDetachedReview, spawnRunChild, type DetachedReviewCommand, type DetachedWorkSpec,
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
-import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
+import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, readyFixHistoryOnThread, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
 import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
@@ -44061,6 +43970,9 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
     return planMemo = synced.plan;
   };
   const projections = new Map<string, Map<string, StatusProjection>>();
+  // Only the production dispatcher asks the ledger history. Its check runs beside the rechecks, and ends with the child.
+  const historyCheck = new AbortController();
+  const historyReady = envelope === undefined || ports.dispatcher ? undefined : readyFixHistoryOnThread(ledgerPath(), historyCheck.signal);
   let childPauseGit: SharedPauseGitDeps | undefined;
   if (envelope !== undefined && !ports.hold && stopDetail(cfg().root) === undefined) {
     childPauseGit = ports.sharedPauseGit ?? realDeps().sharedPauseGit;
@@ -44070,6 +43982,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
   await runFixDispatchChild(inputs, {
     log: ports.log ?? log,
     stageClock,
+    ...(historyReady === undefined ? {} : { ledgerHistoryReady: () => historyReady }),
     reviewInFlight: (pr) => liveReviewOfHead(pr, ledgerPath()),
     claimFixAdmission: ports.claimFixAdmission ?? ((pr) => createSweepFixAdmissionController({
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
@@ -44139,6 +44052,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
         owner: ownerName(), repo: repoName(), config: cfg(), ledgerPath: ledgerPath(), runId: ctx.runId,
         plan: planNow(), log, policy: DEFAULT_SWEEP_POLICY }),
   }).finally(() => {
+    historyCheck.abort();
     if (childPauseGit) disposeSharedPauseRefresh(childPauseGit);
   });
   return { taskId: ctx.taskId, runId: ctx.runId, merged: false, verdict: "no_pr", costUsd: 0 };

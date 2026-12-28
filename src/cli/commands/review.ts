@@ -3655,13 +3655,14 @@ export async function runReview(host: ReviewCommandHost, args: {
     const followUpSection = followUpFindingsSection(reviewFollowUps(verdict.criteria, reviewerFindingText).filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
     if (followUpSection) parts.push(followUpSection);
     // Ops publication permits only acceptance text and fixed-category reasons (W1-T14859); record reasons, proof output and scope stay local.
-    return task.catalog === "ops"
-      ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
-      : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId,
-        // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
-        // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
-        verdict.noCriteriaFailure === "with_other_findings" ||
-          (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
+    const body = task.catalog === "ops" ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
+      : parts.join("\n\n---\n\n");
+    // W1-T19494: both kinds name their writer; the marker is a run id and two hashes, so it shows no private text.
+    return `${body}\n\n${reviewWriterMarker(args.runId,
+      // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
+      // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
+      verdict.noCriteriaFailure === "with_other_findings" ||
+        (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
   };
   const posted = await postReviewStatusGuarded({
     post: catalogReviewPoster(task.catalog, poster.post, codeSha),

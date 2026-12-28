@@ -55,7 +55,8 @@ function history(n: number, m: number, risk = "high", from = 0) {
     const k = from + i;
     const head = sha(`head-${k}`);
     ordinal.set(head, k);
-    outcomes.push({ task_id: `W1-T${9000 + k}`, head_sha: head, merge_sha: sha(`merge-${k}`), outcome: i < n ? (i % 2 ? "followup_fixed" : "reverted") : "clean" });
+    outcomes.push({ task_id: `W1-T${9000 + k}`, head_sha: head, merge_sha: sha(`merge-${k}`), outcome: i < n ? (i % 2 ? "followup_fixed" : "reverted") : "clean",
+      ...(i < n && i % 2 ? { fix_cites_task: true } : {}) });
     reviewed.set(head, { prUrl: `https://github.com/acme/remudero/pull/${100 + k}`, risk, incumbent: SONNET });
   }
   return { outcomes, reviewed, ordinal };
@@ -202,7 +203,7 @@ test("W1-T12145 criterion 1 cases are escaped defects (FAIL) and controls (PASS)
   // The ledger's rows: the passing review names the pull request and incumbent, its run's semantic mode the risk.
   const head = sha("from-rows");
   const rows: Row[] = [
-    { step: VERDICT_OUTCOME_STEP, task_id: "W1-T1", head_sha: head, merge_sha: sha("m"), outcome: "followup_fixed" },
+    { step: VERDICT_OUTCOME_STEP, task_id: "W1-T1", head_sha: head, merge_sha: sha("m"), outcome: "followup_fixed", fix_cites_task: true },
     { step: VERDICT_OUTCOME_STEP, task_id: "W1-T1", head_sha: head, merge_sha: sha("m"), outcome: "not-a-kind" },
     { step: "review.semantic_mode", run_id: "review-PR7-1", task_risk: "medium" },
     { step: "review.posted", ts: new Date(T0 - DAY).toISOString(), run_id: "review-PR7-0", state: "failure", head_sha: head, pr_url: "https://github.com/acme/remudero/pull/7",
@@ -216,7 +217,7 @@ test("W1-T12145 criterion 1 cases are escaped defects (FAIL) and controls (PASS)
     { step: "review.posted", ts: new Date(T0).toISOString(), state: "success", head_sha: sha("nil"), pr_url: "https://github.com/acme/remudero/pull/5", evaluator_provenance: null },
   ];
   const inputs = cal.calibrationInputsFromRows(rows, T0);
-  assert.deepEqual(inputs.outcomes, [{ task_id: "W1-T1", head_sha: head, merge_sha: sha("m"), outcome: "followup_fixed" }]);
+  assert.deepEqual(inputs.outcomes, [{ task_id: "W1-T1", head_sha: head, merge_sha: sha("m"), outcome: "followup_fixed", fix_cites_task: true }]);
   assert.deepEqual(inputs.reviewed.get(head), { prUrl: "https://github.com/acme/remudero/pull/7", risk: "medium", incumbent: SONNET });
   assert.deepEqual(inputs.reviewed.get(sha("nil")), { prUrl: "https://github.com/acme/remudero/pull/5" });
   assert.deepEqual(inputs.models, [SONNET, SOL], "the models reviews named in the window, and no retired one");

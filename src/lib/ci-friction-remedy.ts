@@ -18,7 +18,8 @@
  *    in equal windows before and after the remedy's BUILD merged (its `Remudero-Task:` trailer, never
  *    the filing PR's merge). A share is volume-invariant, so a quiet fleet is not a fixed cause. Credit
  *    needs a one-sided significant fall; debit needs the after-window to hold at least the evidence the
- *    before-window held with no such fall. Neither is a tuned constant: the bar scales with the cause.
+ *    before-window held with no such fall, and enough rounds that a perfect remedy would have been credited
+ *    (or a week each side); a significant rise is a debit at once. Neither is a tuned constant: the bar scales with the cause.
  * 3. WHAT HAPPENS NEXT ({@link ciFrictionCauseState}). A remedy that did not move the share reopens its
  *    cause one rung up (`ci-friction:<cause>#r<N>`), carrying what the last rung tried and measured; the
  *    third failed rung goes to a person instead of a fourth task.
@@ -147,6 +148,20 @@ function countFallProbability(before: ShareWindow, after: ShareWindow): { pValue
   return { pValue: Math.min(1, pValue), significant: 20n * numerator <= denominator };
 }
 
+/** How long each side runs before an equal share is called a failure however sparse its counts are. Half the longest window, so
+ *  that a reader holding only that much of the ledger (the overseer) still sees both sides. PRIMARY CONTROL: it settles a verdict. */
+export const CI_FRICTION_EFFECT_SETTLE_WINDOW_MS = CI_FRICTION_EFFECT_MAX_WINDOW_MS / 2;
+
+/**
+ * May counts with an equal or worse share be called a failure yet? Both windows grow together from the merge, so equal evidence
+ * alone settled a remedy on one round each side (W1-T19389: 1/1 before, 1/1 after, 0.1 days), when even a perfect one could not
+ * have been credited. They may once no hits at all in the after window would have been a credit, or once
+ * {@link CI_FRICTION_EFFECT_SETTLE_WINDOW_MS} has run.
+ */
+function countsCanSettle(before: ShareWindow, after: ShareWindow, windowDays: number): boolean {
+  return windowDays * 86_400_000 >= CI_FRICTION_EFFECT_SETTLE_WINDOW_MS || countFallProbability(before, { k: 0, n: after.n }).significant;
+}
+
 /**
  * Did the cause's share of fix rounds fall after the remedy merged? Windows are equal: `after` runs from
  * the latest post-merge span ending now, `before` spans the same length ending at the merge (each capped at
@@ -174,7 +189,8 @@ export function ciFrictionRemedyEffect(rounds: readonly RemedyRound[], causeKey:
  * The one judgement every remedy effect shares (W1-T9060): a cause's share in a before window against the same share
  * after the merge. No cause in the before window is `unmeasurable`, never a verdict; a significant one-sided fall is a
  * credit. Count metrics use an exact pointwise tail; an inconclusive observed decrease keeps measuring.
- * Equal/worse shares retain the exposure-based debit rule. PR-hours keep their separate duration calculation.
+ * Equal/worse shares are debited on equal exposure, and counts also need {@link countsCanSettle}; a significant rise in a count
+ * is a debit at once. PR-hours keep their separate duration calculation.
  */
 export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windowDays: number, causeKey: string,
   label: { noun: string; share: string; sampleUnit?: "count" }): RemedyEffect {
@@ -200,7 +216,10 @@ export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windo
   // Equal evidence: the after window has seen as many rounds as the before window needed to show
   // the cause `before.k` times. A remedy is never debited on less evidence than it was filed on.
   const expectedAfter = share(before) * after.n;
-  if (expectedAfter >= before.k) return { verdict: "debit", before, after, windowDays, z, reason: `did not fall: ${line}` };
+  const isCount = label.sampleUnit === "count";
+  // A significant rise is a failure on any exposure: the same exact test that credits a fall.
+  const rose = isCount && share(after) > share(before) && countFallProbability(after, before).significant;
+  if (rose || (expectedAfter >= before.k && (!isCount || countsCanSettle(before, after, windowDays)))) return { verdict: "debit", before, after, windowDays, z, reason: `did not fall: ${line}` };
   return { verdict: "pending", before, after, windowDays, z, reason: `measuring: ${line}` };
 }
 
