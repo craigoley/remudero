@@ -2210,6 +2210,12 @@
       "grepHint": "Options for a second instance holding the Codex history prune"
     },
     {
+      "path": "docs/research/codex-home-read-options.md",
+      "title": "Shared Codex SQLite reads per run",
+      "summary": "The October 17, 2026 investigation reported 0.34–2.7 MB/s of reads attributed to Codex children on core's `nvme0n1`, depending on the method. It reported `stat…",
+      "grepHint": "Shared Codex SQLite reads per run"
+    },
+    {
       "path": "docs/research/core-container-recycles.md",
       "title": "What recycled the core container in October 2026",
       "summary": "The core daemon booted 107 times in the October window and changed containers 35 times.",
