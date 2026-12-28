@@ -524,7 +524,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "script:scripts/workflow-guard-mutation-ratchet.mjs": repair(true, "workflow-guard mutation drift is repaired by a workflow test or baseline"),
   "script:scripts/write-only-ledger-step-ratchet.mjs": repair(true, "an unread ledger step names its reader or a stated record-only reason"),
 
-  "ci:api-client-drift": repair(true, "generated client drift is repaired by regenerating the client"),
+  "ci:api-client-drift": repair(true, "generated client drift is repaired by regenerating the client; a contract that takes something from a caller keeps the old call working"),
   "ci:assertion-discrimination": repair(true, "assertion failures name the behavioral assertion to repair"),
   "ci:baseline-monotonic": repair(true, "upward baselines must be justified or lowered"),
   "ci:bash32-cache-seed": repair(true, "a cache-seed failure names the bash 3.2 download, checksum or build step to repair"),
