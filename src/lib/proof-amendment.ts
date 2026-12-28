@@ -677,8 +677,9 @@ export const SCOPE_GRANTABLE_INSTRUMENTS: ReadonlySet<string> = new Set(["stryke
 
 /** An instrument no scope amendment grants (PR 13223): the fix lane escalates it once instead of re-asking. */
 export function isUngrantableInstrumentPath(path: string): boolean {
-  return !SCOPE_GRANTABLE_INSTRUMENTS.has(path) &&
-    (INSTRUMENT_SURFACE.some((pattern) => new RegExp(pattern).test(path)) || /(?:-ratchet\.mjs|-baseline\.json)$/.test(path));
+  const [file] = path.split("#", 1);
+  return !SCOPE_GRANTABLE_INSTRUMENTS.has(file) &&
+    (INSTRUMENT_SURFACE.some((pattern) => new RegExp(pattern).test(file)) || /(?:-ratchet\.mjs|-baseline\.json)$/.test(file));
 }
 
 /** A round-local exception, never a path grant: every other instrument edit keeps its existing refusal. */
