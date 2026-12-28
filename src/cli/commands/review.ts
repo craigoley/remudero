@@ -25,6 +25,7 @@ import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, readOutsideRunModeAsync, armIfVerdictPermitsAsync, mergeTargetFromPrUrl, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
@@ -2961,8 +2962,12 @@ export async function runReview(host: ReviewCommandHost, args: {
           diff, config: args.config, outDir: join(snapshot.cwd, ".git", "rmd-review-visual"),
           headCheckoutDir: args.headCheckoutDir, baseCheckoutDir: args.baseCheckoutDir,
         });
+        // W1-T19587: the map of this head, beside the build's own; the clone's exclude keeps the checkout clean.
+        const codeMapLine = await prepareCodeMapLine(task,
+          { stateDir: dirname(args.ledgerPath), worktreePath: snapshot.cwd, repo: `${owner}/${repo}`, lane: "review" }, log);
         const prompt =
           buildReviewPrompt({
+            codeMapLine,
             task: { id: task.id, acceptance: criteria, ...narrative },
             prUrl,
             owner,
