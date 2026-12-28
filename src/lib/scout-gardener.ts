@@ -37,9 +37,10 @@ import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
  * the shared machine-filing path. The machine-filing judge rules on the record; this module never
  * chooses `verify:` or `risk:`.
  *
- * One class only (`file-uncovered-symptom`). It is judged by SURVIVAL, not by merge: after a scout-filed
- * task merges and a full window has passed, the symptom's rows in that window against the window before
- * the merge decide the verdict, so the class's Beta record cannot be earned by churn.
+ * One class only (`file-uncovered-symptom`). It is judged by its fixes, not by the merge of a filing: a week after a filed
+ * fix merges, the after-check compares the symptom's fall with that of steps nobody fixed, and the overseer credits or debits
+ * the class (W1-T19758). The survival counts in the scorecard are a report and decide nothing (W1-T19759): they used to judge the
+ * class within a day of each filing's merge, on whichever older fixes happened to end their week that day.
  */
 
 /** The one class this gardener acts in. */
@@ -162,7 +163,6 @@ export interface ScoutInventory {
   openQueue: number;
   unprioritizedShare: number;
   blocked: boolean;
-  survival: Outcome;
   tracked: Array<{ step: string; task: string; verdict: "credit" | "debit" | "pending" | "unmerged" | "investigation"; before?: number; after?: number }>;
 }
 
@@ -733,7 +733,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
   const survivalRows = scoutSteps.length === 0 ? [] : withoutScoutWaits(sources.ledger(iso(oldestMerge - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps));
-  const { outcome, tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
+  const { tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
   const { rederive, left } = scoutDrafts(sources, plan, merged);
   const recent = recentScoutSteps(survivalRows, nowMs);
   const silent = plan.open.filter((t) => unbuiltScout(t) && plan.shards.has(t.id) && !recent.has(t.origin!.slice("scout:".length)));
@@ -753,7 +753,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
       draft: { id: task.id, path: plan.shards.get(task.id)!, files: task.files ?? [] },
       symptom: { step, older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
   }
-  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, survival: outcome, tracked };
+  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
 }
 
 const scoutStem = (step: string): string => `scout-${slug(step, 60).replace(/-+$/, "")}`;
@@ -1049,7 +1049,7 @@ export function scoutGardenSpec(
     },
     fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,
-    metric: (i) => i.survival,
+    measuredLater: SCOUT_CLASSES,
     candidates: (i) => [...i.rederive, ...i.selected.map((symptom) => ({
       class: "file-uncovered-symptom" as const, target: symptom.step, origin: scoutOrigin(symptom.step), symptom,
       reason: symptom.repeat ? `${symptom.step} was reached on a daemon and no task tracks it.` : `${symptom.step} landed ${symptom.total} ledger rows (${symptom.older} then ${symptom.newer}) and no task or scorecard covers it.`,
