@@ -6,7 +6,7 @@ import { join as joinPath } from "node:path";
 
 // @source-text-subject — the census under test reads fixture TEXT; every tree here is synthetic.
 // @census-reads: none — every tree this suite scans is one it wrote.
-type Row = { file: string; line: number; field: string; stamp: string; daysLeft: number };
+type Row = { file: string; line: number; field: string; stamp: string; daysLeft: number; unnamedReader?: boolean; verification?: unknown };
 type Census = {
   population: number;
   populationByFile: Record<string, number>;
@@ -53,6 +53,129 @@ function census(files: Record<string, string>): Census {
     thresholdDays: STALE_DAYS,
   });
 }
+
+async function runJsonCensus(tree: Record<string, string>, inherited = false) {
+  const output: string[] = [];
+  const runs: string[][] = [];
+  const code = await main({
+    execFile: (command: string, args: string[]) => {
+      if (command === "node") return JSON.stringify({ staleDays: STALE_DAYS });
+      assert.equal(command, "git");
+      if (args[0] === "ls-files") {
+        return args.includes("-z")
+          ? Object.keys(tree).filter(file => file.endsWith(".json")).join("\0")
+          : Object.keys(tree).filter(file => file.endsWith(".test.ts")).join("\n");
+      }
+      if (args[0] === "rev-parse") return "base";
+      assert.equal(args[0], "show");
+      return tree[args[1].slice("base:".length)];
+    },
+    listJsonFixtures: () => Object.keys(tree).filter(file => file.endsWith(".json")),
+    readFile: (file: string) => file === "scripts/json-fixture-iso-classification.json" ? "[]" : tree[file],
+    now: () => NOW,
+    log: (message: string) => output.push(message),
+    assertAged: () => undefined,
+    assertComplete: () => undefined,
+    recordedPopulationByFile: {},
+    baseRefOverride: inherited ? "base" : undefined,
+    env: { CENSUS_MAIN_BRANCH_RUN: "1", RMD_CI_REPORT: "1" },
+    runSuites: (files: string[]) => {
+      runs.push(files);
+      return new Map(files.map(file => [file, { passed: true, pass: 1, tests: 1 }]));
+    },
+  });
+  return { code, runs, report: output.join("\n") };
+}
+
+test("W1-T19162 criterion 1: a JSON fixture no test names is reported, not silently exempt", () => {
+  for (const source of [undefined, "const rows = loadRows();", reader().replace(JSON_FIXTURE, "test/fixtures/other.json")]) {
+    const result = census({
+      [JSON_FIXTURE]: jsonWith(10),
+      ...(source === undefined ? {} : { [READER]: `// expiring-fixture: exempt -- shape only\n${source}` }),
+    });
+    assert.equal(result.reported.length, 1);
+    const crossing = result.reported[0];
+    assert.equal(crossing.unnamedReader, true);
+    assert.equal(crossing.file, JSON_FIXTURE);
+    assert.equal(crossing.field, "updated_at");
+    assert.equal(crossing.line, 4);
+    assert.equal(crossing.daysLeft, 4);
+    assert.equal(crossing.verification, undefined);
+    assert.deepEqual(result.exempt, []);
+  }
+});
+
+test("W1-T19162 criterion 2: an unnamed-reader JSON crossing inside the 24 hour tier blocks the run", async () => {
+  const tree = { [JSON_FIXTURE]: jsonWith(13.5) };
+  assert.equal(census(tree).reported[0]?.unnamedReader, true);
+  for (const inherited of [false, true]) {
+    const result = await runJsonCensus(tree, inherited);
+    assert.equal(result.code, 1, "even an inherited unnamed crossing blocks inside 24 hours");
+    assert.match(result.report, /BLOCKED/);
+    assert.ok(result.report.includes(`${JSON_FIXTURE}:4`));
+    assert.deepEqual(result.runs, [], "JSON has no shifted suite proof");
+    assert.doesNotMatch(result.report, /shifted_passed|confirmed|exempted by marker/);
+    assert.doesNotMatch(result.report, /::warning /, "a blocked inherited crossing is not advertised as uncharged");
+  }
+});
+
+test("W1-T19162 criterion 3: an unnamed-reader JSON crossing outside the 24 hour tier is listed and does not block", async () => {
+  for (const daysLeft of [1, 4, 7]) {
+    const tree = { [JSON_FIXTURE]: jsonWith(STALE_DAYS - daysLeft) };
+    assert.equal(census(tree).reported[0]?.unnamedReader, true);
+    const result = await runJsonCensus(tree);
+    assert.equal(result.code, 0);
+    assert.match(result.report, /CLEAR/);
+    assert.ok(result.report.includes(`${JSON_FIXTURE}:4`));
+    assert.ok(result.report.includes(iso(STALE_DAYS - daysLeft)));
+    assert.ok(result.report.includes("no_reader"));
+    assert.deepEqual(result.runs, []);
+    assert.doesNotMatch(result.report, /BLOCKED|shifted_passed|confirmed|exempted by marker/);
+  }
+});
+
+test("W1-T19162 criterion 4: a JSON fixture whose named reader carries the marker stays exempt", async () => {
+  const unnamed = "test/fixtures/synthetic/unnamed.json";
+  const tree = {
+    [JSON_FIXTURE]: jsonWith(13.5),
+    [READER]: reader("// expiring-fixture: exempt -- shape only\n"),
+    [unnamed]: jsonWith(10),
+  };
+  const result = census(tree);
+  assert.deepEqual(result.exempt.map(row => row.file), [JSON_FIXTURE]);
+  assert.deepEqual(result.reported.map(row => [row.file, row.unnamedReader]), [[unnamed, true]]);
+  const output = await runJsonCensus(tree);
+  assert.equal(output.code, 0);
+  assert.match(output.report, /1 fixture\(s\) exempted by marker/);
+  assert.deepEqual(output.runs, [[READER], [READER]], "only the named exempt reader is measured");
+});
+
+test("W1-T19162 criterion 5: an unmarked named reader still refuses a JSON crossing inside the margin", async () => {
+  const unnamed = "test/fixtures/synthetic/unnamed.json";
+  const tree = { [JSON_FIXTURE]: jsonWith(10), [READER]: reader(), [unnamed]: jsonWith(10) };
+  const result = census(tree);
+  assert.equal(result.reported.length, 2);
+  assert.equal(result.reported.find(row => row.file === JSON_FIXTURE)?.unnamedReader, undefined);
+  assert.equal(result.reported.find(row => row.file === unnamed)?.unnamedReader, true);
+  assert.deepEqual(result.exempt, []);
+  const output = await runJsonCensus(tree);
+  assert.equal(output.code, 1, "the named crossing keeps its full warning-margin refusal");
+  assert.match(output.report, /BLOCKED/);
+  assert.deepEqual(output.runs, []);
+});
+
+test("W1-T19162 criterion 6: the JSON population count is the same with an unnamed reader present", () => {
+  const other = "test/fixtures/synthetic/other.json";
+  const fixtures = { [JSON_FIXTURE]: jsonWith(13.5), [other]: jsonWith(30) };
+  const named = census({ ...fixtures, [READER]: `${reader()}loadJson("${other}");` });
+  const unnamed = census(fixtures);
+  assert.equal(named.population, 2, "positive control: both fixture stamps are measured");
+  assert.equal(unnamed.population, named.population);
+  assert.deepEqual(unnamed.populationByFile, named.populationByFile);
+  assert.deepEqual(unnamed.populationByFile, { [JSON_FIXTURE]: 1, [other]: 1 });
+  assert.equal(unnamed.reported[0]?.unnamedReader, true);
+  assert.equal(unnamed.alreadyExpired.length, 1);
+});
 
 test("W1-T15755 criterion 1: the census measures a clock-aged stamp inside a JSON fixture", () => {
   // A temp tree on disk: the scan enumerates JSON under the fixtures root, then the census reads it.

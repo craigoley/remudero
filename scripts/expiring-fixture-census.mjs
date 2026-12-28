@@ -1248,7 +1248,11 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
           continue;
         }
         if (json && readers.length === 0) {
-          if (daysLeft <= marginDays) unread.push(record);
+          if (daysLeft <= marginDays) {
+            record.unnamedReader = true;
+            reported.push(record);
+            unread.push(record);
+          }
           continue;
         }
         if (readerSuites) {
@@ -1367,6 +1371,7 @@ const MAIN_REPAIR_HEAD_REF = /^run-main-repair-(?:(?:revert|ratchet)-)?[0-9a-f]{
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
 export function isBlocked({ reported, populationDrop = [], mainRepairLane = false }) {
   return populationDrop.length > 0 || reported.some((row) => {
+    if (row.unnamedReader) return crossingIsNear(row);
     if (mainRepairLane && row.inherited === true && crossingIsNear(row) && row.verification?.verdict === "confirmed") return false;
     if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
     return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
@@ -1383,7 +1388,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, unread = [], alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, unread = reported.filter(r => r.unnamedReader), alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -1408,7 +1413,8 @@ export function formatReport({ population, reported, exempt, unread = [], alread
     } else {
       out.push(`expiring-fixture-census: CLEAR -- no crossing met its blocking rule; ${reported.length} crossing(s) reported below:`);
     }
-    for (const r of [...reported].sort((a, b) => a.daysLeft - b.daysLeft)) {
+    // Unnamed readers retain the diagnostic and remedy in the unread section below.
+    for (const r of reported.filter(r => !r.unnamedReader).sort((a, b) => a.daysLeft - b.daysLeft)) {
       const owner = r.inherited === true ? "  [inherited from the base -- NOT this diff]" : "";
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
@@ -1419,7 +1425,7 @@ export function formatReport({ population, reported, exempt, unread = [], alread
         }
       }
     }
-    if (introduced.some((r) => !r.verification || r.verification.verdict === "confirmed")) {
+    if (introduced.some((r) => !r.unnamedReader && (!r.verification || r.verification.verdict === "confirmed"))) {
       out.push(`  TO FIX: stamp the fixture from the clock (see test/stale-ci-gate-wiring.test.ts), or, if it must`);
       out.push(`  stay fixed, age it past the threshold, re-run, and if nothing fails say so: ${EXEMPT_MARKER} -- <why>.`);
       out.push(`  Moving the constant forward only re-arms the same bomb on a later date.`);
@@ -1687,7 +1693,7 @@ export async function main({
   log(report);
   // W1-T7812: near verdicts decide the block; W1-T5826 warnings remain for further inherited crossings.
   const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
-  const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
+  const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification && !isBlocked({ reported: [r], mainRepairLane })) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
   log(formatJsonFixtureIsoReport({ execFile, readFile }));
   return blocked ? 1 : 0;
