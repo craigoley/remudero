@@ -15,6 +15,10 @@
 # reads 5, 1, 0, 1 over four cycles. G-17's window moved to 12-23T18:46Z -> 12-25T23:29Z and triage reappears at 4 rows.
 # R151: D-10's lifetime reading moves from 2 runs (608 killed / 78 survived) to 21 (6,384 / 819) in one cycle with no
 # stamped cause, while ratification's count falls 128 -> 124 and G-17's total 807 -> 774 rows: a lifetime label on a read-budget window.
+# R155: D-10's lifetime reading falls from 21 runs (6,384 killed / 819 survived) to 20 (6,080 / 780) with no stamped
+# cause; G-17's window moved to 12-25T22:14Z -> 12-28T00:28Z and its retro lane reappears at 1 row ($2.86, R154's own run).
+# R156: D-10's lifetime returns to 21 runs (6,384 killed / 819 survived) from R155's 20 (6,080 / 780): R151's figure again,
+# so the lifetime total has read 21, 20, 21. G-17's retro lane now prints R155's own run ($1.74), one cycle late.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open

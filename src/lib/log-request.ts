@@ -1,5 +1,5 @@
 /**
- * W1-T18063 — the log request form: a project thread asks one of ten fixed questions about an instance's ledger, and
+ * W1-T18063 — the log request form: a project thread asks one of a few fixed questions about an instance's ledger, and
  * gets counts and numbers back, never rows.
  *
  * This module is the form itself: what a request may say, the streamed fold that answers it, and the page it renders.
@@ -8,24 +8,25 @@
  *
  * INVARIANT no-free-text: a request names steps, fields and exact values. It holds no code, pattern, path or shell. An
  * answer holds text only from {@link LOG_REQUEST_TEXT_FIELDS}, and `reason` and `error` only as a counted class. The names
- * that `loop_blockers` and `main_thread_cpu` print pass {@link frameName} and {@link framePlace} first, and those of
+ * that `loop_blockers`, `main_thread_cpu` and `serve_heap` print pass {@link frameName} and {@link framePlace} first, and those of
  * `container_cpu` {@link printable}.
  */
 import { createHash } from "node:crypto";
-import { isBuiltin } from "node:module";
 import { automationRedactionViolation } from "./automation-action.js";
 import { fixedClock } from "./clock.js";
 import { CONTAINER_CPU_LINES, CONTAINER_CPU_STEP, ENDED_CHILDREN } from "./container-cpu-census.js";
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
+import { framePlace } from "./frame-place.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
+import { SERVE_HEAP_PROFILE_FAILED_STEP, SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
 
 type Row = Record<string, unknown>;
 
-export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu"] as const;
+export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu", "serve_heap"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
 /** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
@@ -87,7 +88,7 @@ export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "
 export const REPEAT_COLUMNS = ["step", "ending", "rows", "subjects", "most", "subject"] as const;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
-/** Rows of each ranking of the `loop_blockers`, `main_thread_cpu`, `container_cpu` and `run_child_cpu` forms. */
+/** Rows of each ranking of the forms from `loop_blockers` on. */
 const LOOP_BLOCKER_TABLE_ROWS = 25;
 /** BACKSTOP: the different frames one ranking holds in memory. Later ones share one line, so their time is still counted. */
 export const LOOP_BLOCKER_FRAMES = 5_000;
@@ -171,12 +172,13 @@ function selection(value: Row, name: string, fixedSteps?: readonly string[]): Lo
 }
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
-  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: ["where"],
+  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: ["where"], serve_heap: [],
 };
 /** The forms that always read the same steps, so a request names none. */
 const FIXED_STEPS: Partial<Record<LogRequestForm, readonly string[]>> = {
   repeats: Object.keys(REPEAT_LIMITS), loop_blockers: [DAEMON_LOOP_STALL_STEPS.profile, RUNTIME_LOOP_STALL_PROFILE_STEP],
   main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!], container_cpu: [CONTAINER_CPU_STEP], run_child_cpu: [RUN_CHILD_CPU_STEP],
+  serve_heap: [SERVE_HEAP_PROFILE_STEP, SERVE_HEAP_PROFILE_FAILED_STEP],
 };
 
 /** Reads one request file. Anything the form does not name is refused with the reason, never ignored. */
@@ -555,33 +557,16 @@ function repeatsFold(): Fold {
   };
 }
 
-/** The folder this code was started from, as a URL: a profile names a source file in full when no bundle was built. */
-const OWN_ROOT = new URL("../../", import.meta.url).href;
 const OTHER_CODE = "(other code)";
+const REPO_FILE_PLACE = /^(?:src|scripts|packages)\//;
+/** The callers of one heap line that an answer prints. */
+const HEAP_CALLERS_SHOWN = 4;
 const FRAME_NAME = /^(?:(?:async|static|get|set) )*#?[A-Za-z_$][\w$]*(?:\.#?[\w$]+)*$/;
-const REPO_FILE = /^(?:src|scripts|packages)(?:\/\w[\w.-]*)+\.[cm]?[jt]sx?$/;
-const PACKAGE_FILE = /^(?:.*\/)?node_modules\/((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)\//;
 
 /** A profiled function's name when it has the shape of one, so nothing else that a row holds there is printed. */
 function frameName(value: unknown): string {
   if (value === "(anonymous)") return value;
   return typeof value === "string" && value.length <= 80 && FRAME_NAME.test(value) && automationRedactionViolation(value) === undefined ? value : "(unnamed)";
-}
-
-/**
- * The public file a profiled frame ran in: a file of this repository, a package or a Node builtin; undefined for anything else.
- * The row's line number is left out, because it counts lines of the compiled file, not of the source.
- */
-export function framePlace(frame: Row): string | undefined {
-  const full = typeof frame.url === "string" ? frame.url.split(/[?#]/, 1)[0]! : "";
-  const url = full.startsWith(OWN_ROOT) ? full.slice(OWN_ROOT.length) : full;
-  const file = typeof frame.module === "string" ? frame.module : url;
-  if (url.length > 400 || file.length > 160) return undefined;
-  // The package goes first: the comments of a package's own bundle can name its modules `src/…` too.
-  const pkg = PACKAGE_FILE.exec(url)?.[1] ?? PACKAGE_FILE.exec(file)?.[1];
-  if (pkg !== undefined) return `node_modules/${pkg}`;
-  if (file.startsWith("node:")) return isBuiltin(file) ? file : file.startsWith("node:internal/") ? "node:internal" : undefined;
-  return REPO_FILE.test(file) ? file : undefined;
 }
 
 const seconds = (ms: number): string => (ms / 1_000).toFixed(1);
@@ -741,6 +726,53 @@ function containerCpuFold(): Fold {
   };
 }
 
+/** The live heap of serve's main thread, from the newest reading: a heap is held, not spent, so readings never add up. */
+function serveHeapFold(): Fold {
+  let newest: { row: Row; ms: number } | undefined;
+  let readings = 0;
+  let failed = 0;
+  const bytes = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0);
+  const mib = (value: number): string => (value / 1_048_576).toFixed(1);
+  const place = (value: unknown): { name: string; file: string } => {
+    const frame = isObject(value) ? value : {};
+    if (frame.url === undefined && frame.module === undefined) return { name: frameName(frame.function), file: "(native)" };
+    const file = framePlace(frame);
+    return file === undefined ? { name: OTHER_CODE, file: "-" } : { name: frameName(frame.function), file };
+  };
+  return {
+    add(row, ms) {
+      if (row.step === SERVE_HEAP_PROFILE_FAILED_STEP) { failed++; return; }
+      readings++;
+      if (newest === undefined || ms > newest.ms) newest = { row, ms };
+    },
+    result() {
+      const facts = [`Readings that failed: ${failed}`];
+      if (newest === undefined) return { facts: ["No heap reading of serve is recorded in this window. A server writes one half an hour after it starts.", ...facts], tables: [] };
+      const { row, ms } = newest;
+      const sampled = bytes(row.sampled_live_bytes);
+      const share = (held: number): string => (sampled === 0 ? "-" : `${(100 * held / sampled).toFixed(1)}%`);
+      const files = new Map<string, number>();
+      const chains = (Array.isArray(row.top) ? row.top as unknown[] : []).map((value) => {
+        const frame = isObject(value) ? value : {};
+        const held = bytes(frame.live_bytes);
+        const path = [frame, ...(Array.isArray(frame.callers) ? frame.callers as unknown[] : [])].map(place);
+        // A builtin or a package allocates for whoever called it, so the bytes go to the nearest file of this repository.
+        const owner = path.find(({ file }) => REPO_FILE_PLACE.test(file))?.file ?? path[0]!.file;
+        files.set(owner, (files.get(owner) ?? 0) + held);
+        return [path[0]!.name, path[0]!.file, mib(held), share(held), path.slice(1, 1 + HEAP_CALLERS_SHOWN).map(({ name, file }) => `${name} ${file}`).join(" < ")];
+      });
+      return {
+        facts: [`The newest of ${readings} readings, written ${fixedClock(ms).iso()}`, ...facts,
+          `Heap in use at the reading: ${mib(bytes(row.heap_used_bytes))} MiB; held by sampled objects: ${mib(sampled)} MiB; pause: ${bytes(row.read_ms)} ms`,
+          "The functions cover nine tenths of the sampled heap; each stands for what it allocated and something still holds"],
+        tables: [table("Files by the heap that their calls allocated, in MiB", ["file", "held", "share"],
+          [...files].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([file, held]) => [file, mib(held), share(held)]), LOOP_BLOCKER_TABLE_ROWS),
+        table("Functions by the heap they allocated, in MiB", ["function", "file", "held", "share", "called by, nearest first"], chains, LOOP_BLOCKER_TABLE_ROWS)],
+      };
+    },
+  };
+}
+
 /** Where each loop's thread was during its stalls. A row from before the profiler read this adds nothing, so its silence is never a zero. */
 class StalledThreadTime {
   readonly #loops = new Map<string, { stalls: number; queued: number; faults: number; ms: number[] }>();
@@ -853,7 +885,7 @@ function requestWindow(request: LogRequest): LogRequestWindow {
 }
 
 function requestFold(request: LogRequest): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold }[request.form](request);
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold, serve_heap: serveHeapFold }[request.form](request);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -936,6 +968,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | main_thread_cpu | what the daemon's main thread spends its CPU on, and which functions make the garbage it collects (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | run_child_cpu | what the processes that run builds, fixes, reviews, garden passes and measurements spend their CPU on, by kind and by function; one run in eight reports, and one garden pass or measurement in three (its steps are fixed, so it takes no \`steps\`; ask for one kind with \`"where": {"kind": "measurement"}\`) | none |
+| serve_heap | which files and functions allocated what the web server's main heap still holds, from its newest reading (one reading half an hour after each start; its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 Example:
 

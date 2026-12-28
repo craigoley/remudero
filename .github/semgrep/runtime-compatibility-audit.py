@@ -48,6 +48,7 @@ APPROVED_TOOL_ARTIFACTS = {
 }
 APPROVED_PEEWEE = ("3.18.3", "62c3d93315b1a909360c4b43c3a573b47557a1ec7a4583a71286df2a28d4b72e")
 MAX_ARCHIVE = 256 << 20
+MAX_ENGINE = 288 << 20  # semgrep-core of the approved wheel only
 MAX_EXPANDED = 512 << 20
 MAX_ALL_EXPANDED = 1 << 30
 MAX_SDIST_EXPANDED = 64 << 20
@@ -75,6 +76,19 @@ APPROVED_SHARED_NAMESPACES = {
         ("opentelemetry-sdk", "1.37.0", "8f3c3c22063e52475c5dbced7209495c2c16723d016d39287dfc215d1771257c"),
         ("opentelemetry-semantic-conventions", "0.58b0", "5564905ab1458b96684db1340232729fce3b5375a06e140e8904c78e4f815b28"),
         ("opentelemetry-util-http", "0.58b0", "6c6b86762ed43025fbd593dc5f700ba0aa3e09711aedc36fd48a13b23d8cb1e7"),
+        ("opentelemetry-api", "1.45.3", "7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"),
+        ("opentelemetry-exporter-http-transport", "0.66b3", "6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"),
+        ("opentelemetry-exporter-otlp-common", "0.66b3", "3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"),
+        ("opentelemetry-exporter-otlp-proto-common", "1.45.3", "6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3"),
+        ("opentelemetry-exporter-otlp-proto-http", "1.45.3", "47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6"),
+        ("opentelemetry-instrumentation", "0.66b3", "fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447"),
+        ("opentelemetry-instrumentation-logging", "0.66b3", "be774857e9cca1cfa07afbd8310fbf80746b410c4c298e0774d3722cc016b363"),
+        ("opentelemetry-instrumentation-requests", "0.66b3", "746e127859cd9ed72289cf195c3ee5400d490f7e9f03062ee52605d09e1b5651"),
+        ("opentelemetry-instrumentation-threading", "0.66b3", "09fa1112d55752c3f79d6a1d1c770bdb09ec40c32f400f3c08726609802d8457"),
+        ("opentelemetry-proto", "1.45.3", "2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2"),
+        ("opentelemetry-sdk", "1.45.3", "0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d"),
+        ("opentelemetry-semantic-conventions", "0.66b3", "49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005"),
+        ("opentelemetry-util-http", "0.66b3", "cc8ac5b422e1f4d999b97818f5c3a7818735a6bc1010c53279cdc2bfd835a62c"),
     }),
 }
 # Exact path/body exceptions only inside an already approved whole artifact.
@@ -82,90 +96,93 @@ APPROVED_SPECIAL_MEMBERS = {
     ("opentelemetry-instrumentation", "0.58b0", "50f97ac03100676c9f7fc28197f8240c7290ca1baa12da8bfbb9a1de4f34cc45"): {
         "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py": (673, "ddcfb83130a15563be3e97502e92073e9d0cf69643aa73c410dfa3721eafe265"),
     },
-    ("setuptools", "84.0.0", "51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670"): {
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/licenses/LICENSE": (10278, "458502e12d97bbf64438606a20044aa85eb05fb0a8a807bb35dbec253fd1fc04"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/licenses/LICENSE": (1076, "9755a18519666e5f0f4cae3daad3d7012bcae48a600b31237d75e9fe134e6683"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/licenses/LICENSE": (1076, "5a57cb4db85e2a2dd88c290628908add57e3451449e0a9a71fdfb38776fd759d"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/licenses/LICENSE": (1053, "09f1c8c9e941af3e584d59641ea9b87d83c0cb0fd007eb5ef391a7e2643c1a46"),
-        "setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE": (197, "cad1ef5bd340d73e074ba614d26f7deaca5c7940c3d8c34852e65c4909686c48"),
-        "setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE.APACHE": (10174, "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"),
-        "setuptools/_vendor/packaging-26.0.dist-info/licenses/LICENSE.BSD": (1344, "b70e7e9b742f1cc6f948b34c16aa39ffece94196364bc88ff0d2180f0028fac5"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/licenses/LICENSE": (1089, "29e0fd62e929850e86eb28c3fdccf0cefdf4fa94879011cffb3d0d4bed6d4db6"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/licenses/LICENSE": (1072, "b80816b0d530b8accb4c2211783790984a6e3b61922c2b5ee92f3372ab2742fe"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/licenses/LICENSE.txt": (1107, "30c23618679108f3e8ea1d2a658c7ca417bdfc891c98ef1a89fa4ff0c9828654"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/licenses/LICENSE": (1076, "5a57cb4db85e2a2dd88c290628908add57e3451449e0a9a71fdfb38776fd759d"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/LICENSE": (7634, "ade78d04982d69972d444a8e14a94f87a2334dd3855cc80348ea8e240aa0df2d"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/METADATA": (15006, "3800d9b91dceea2065a6ed6279383362e97ac38b8e56b9343f404ee531860099"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/RECORD": (1072, "2bee6072cbcec6390c57107c8dfcb0422918a98ecdb5a2cc362187f13d42e96f"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/WHEEL": (92, "db07a93359e4e034b8785a58ad6d534ea3dca0635f1e184efe2e66e1c3a299ba"),
-        "setuptools/_vendor/autocommand-2.2.2.dist-info/top_level.txt": (12, "0337e180a292f04740c16513485f2681e5506d7398f64a241c1ea44aac30aaed"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/LICENSE": (1023, "86da0f01aeae46348a3c3d465195dc1ceccde79f79e87769a64b8da04b2a4741"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/METADATA": (2020, "8215c54ead77d9dc5a108a25c6bdc72b5999aa6f62c9499a440359412afa5a51"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/RECORD": (1056, "0f69db719b54220d6a4adff8bfb04ac98affea3dc8b54054a1a787a17567f4d1"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/WHEEL": (92, "189eedfe4581172c1b6a02b97a8f48a14c0b5baa3239e4ca990fbd8871553714"),
-        "setuptools/_vendor/backports.tarfile-1.2.0.dist-info/top_level.txt": (10, "7068da2cc3a8051d452b4029a23b73595995893b49ec91882bf1f05e212cbed5"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/METADATA": (4670, "a3e38b9ee4326289d4864704f30e299ee769e2309ce9f4a75f0de1a50ad0a356"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/RECORD": (1868, "52a6b8ee0de15cf7fd99625f43b97cd2e3942ac86f16054ea90de48e66f29355"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
-        "setuptools/_vendor/importlib_metadata-8.7.1.dist-info/top_level.txt": (19, "08eddf0fdcb29403625e4acca38a872d5fe6a972f6b02e4914a82dd725804fe0"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/LICENSE": (1023, "86da0f01aeae46348a3c3d465195dc1ceccde79f79e87769a64b8da04b2a4741"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/METADATA": (3731, "5c2fd09012c954f139b10624978d5335a654c34014cd06f6f466ca683dbc9c56"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/RECORD": (1157, "63b936c308d0fcbe1390e824567cc007536c32a849adb02278e95f1d4c736c31"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/WHEEL": (91, "5b287efe76740c9628947367d7f84c6b894ceee0de743fd1195c1b9938f222d9"),
-        "setuptools/_vendor/jaraco.text-4.0.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/METADATA": (4270, "0435ebfc52055c5a9974ed20c171b6454383eaf9dbb1508814ba7ad97c59d712"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/RECORD": (777, "4599d876ceb42b7eef03aa39e235c4ebeab6aea2409dbe634496852393d1f837"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
-        "setuptools/_vendor/jaraco_context-6.1.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/METADATA": (2960, "2e79da8dc3469924abe3ac8b22a3feb5692a79bf9f47bbc86b6535d618641849"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/RECORD": (882, "baafd2d6d94c1bde453e4c805ac05511dc53986e0a63b02f674ef0f788bec146"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
-        "setuptools/_vendor/jaraco_functools-4.4.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/METADATA": (39413, "6ab3515145abe58b067f087c867631cf4cf5d653fed81b9642ee12086c3904b8"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/RECORD": (1095, "9ed1b134c0aa83722f36e99f3918aa9610ce3a0a514d793bbb74a368d441a01d"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/more_itertools-10.8.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
-        "setuptools/_vendor/packaging-26.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/packaging-26.0.dist-info/METADATA": (3309, "3362bb7d6a26da2962ba8daaa4785cd0bacac21aba908a1195cc8f59580a265a"),
-        "setuptools/_vendor/packaging-26.0.dist-info/RECORD": (2113, "f50503333aae9517807d2fb4d81fc27cb60aa644666f50176812626d6224ce5d"),
-        "setuptools/_vendor/packaging-26.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/packaging-26.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/METADATA": (12831, "bbc5216d5f4c77bfbc57227264d52e66bccde71ccf79e75e1a6046d029d30223"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/RECORD": (1218, "3d0d2f1cc018593c4d8baa2395baf0b1c1c645bbd8c18cd064f49cb4e4c95ea0"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/platformdirs-4.4.0.dist-info/WHEEL": (87, "aad0b0a12256807936d52d4a6f88a1773236ae527564a688bab4e3fe780e8724"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/METADATA": (10567, "f5ac0a1f8fba908b4646cd655309e91aad969b6787616ac571ca462a3832ffce"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/RECORD": (822, "225430ce95640e8d4fcdb93cdae2fc38d685aec016d0e293d5fb99a695886fed"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/tomli-2.4.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/METADATA": (2410, "22910aa97ca89cbcc20a019e27fe31360b7929a4bd66ca0d310f99a44f6ccd35"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/RECORD": (1734, "b0297c3ada17b8727e15ddd6d1e38c8a90a997f779fcf978996f6fec62ecb702"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
-        "setuptools/_vendor/wheel-0.46.3.dist-info/entry_points.txt": (110, "24976d480193bcc2db2244d565400cbc628edfd16d59f09517c9a9fcd1fa7b88"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/METADATA": (3563, "bdd67d4d16cf0bf3b893e7d18cd3d2d774adb82f37ed985bc7770c607226b35b"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/RECORD": (1078, "3bfab660a24704f84228e4bb1ce1f0e3fa9ff80e5c806352a626b2f460ead836"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
-        "setuptools/_vendor/zipp-3.23.0.dist-info/top_level.txt": (5, "8806dda121df686a817d56f65ee47d26a4901c2a0eb0eb46eb2f42fcb4a9a85c"),
+    ("opentelemetry-instrumentation", "0.66b3", "fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447"): {
+        "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py": (165, "98689cff4294d57d4da5905f2891c4e1d61b0dd43923c08e3e6ca4d1fc98b562"),
     },
+    ("setuptools", "84.0.0", "51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670"): {"setuptools/_vendor/" + path: pin for path, pin in {
+        "importlib_metadata-8.7.1.dist-info/licenses/LICENSE": (10278, "458502e12d97bbf64438606a20044aa85eb05fb0a8a807bb35dbec253fd1fc04"),
+        "jaraco_context-6.1.0.dist-info/licenses/LICENSE": (1076, "9755a18519666e5f0f4cae3daad3d7012bcae48a600b31237d75e9fe134e6683"),
+        "jaraco_functools-4.4.0.dist-info/licenses/LICENSE": (1076, "5a57cb4db85e2a2dd88c290628908add57e3451449e0a9a71fdfb38776fd759d"),
+        "more_itertools-10.8.0.dist-info/licenses/LICENSE": (1053, "09f1c8c9e941af3e584d59641ea9b87d83c0cb0fd007eb5ef391a7e2643c1a46"),
+        "packaging-26.0.dist-info/licenses/LICENSE": (197, "cad1ef5bd340d73e074ba614d26f7deaca5c7940c3d8c34852e65c4909686c48"),
+        "packaging-26.0.dist-info/licenses/LICENSE.APACHE": (10174, "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"),
+        "packaging-26.0.dist-info/licenses/LICENSE.BSD": (1344, "b70e7e9b742f1cc6f948b34c16aa39ffece94196364bc88ff0d2180f0028fac5"),
+        "platformdirs-4.4.0.dist-info/licenses/LICENSE": (1089, "29e0fd62e929850e86eb28c3fdccf0cefdf4fa94879011cffb3d0d4bed6d4db6"),
+        "tomli-2.4.0.dist-info/licenses/LICENSE": (1072, "b80816b0d530b8accb4c2211783790984a6e3b61922c2b5ee92f3372ab2742fe"),
+        "wheel-0.46.3.dist-info/licenses/LICENSE.txt": (1107, "30c23618679108f3e8ea1d2a658c7ca417bdfc891c98ef1a89fa4ff0c9828654"),
+        "zipp-3.23.0.dist-info/licenses/LICENSE": (1076, "5a57cb4db85e2a2dd88c290628908add57e3451449e0a9a71fdfb38776fd759d"),
+        "autocommand-2.2.2.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "autocommand-2.2.2.dist-info/LICENSE": (7634, "ade78d04982d69972d444a8e14a94f87a2334dd3855cc80348ea8e240aa0df2d"),
+        "autocommand-2.2.2.dist-info/METADATA": (15006, "3800d9b91dceea2065a6ed6279383362e97ac38b8e56b9343f404ee531860099"),
+        "autocommand-2.2.2.dist-info/RECORD": (1072, "2bee6072cbcec6390c57107c8dfcb0422918a98ecdb5a2cc362187f13d42e96f"),
+        "autocommand-2.2.2.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "autocommand-2.2.2.dist-info/WHEEL": (92, "db07a93359e4e034b8785a58ad6d534ea3dca0635f1e184efe2e66e1c3a299ba"),
+        "autocommand-2.2.2.dist-info/top_level.txt": (12, "0337e180a292f04740c16513485f2681e5506d7398f64a241c1ea44aac30aaed"),
+        "backports.tarfile-1.2.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "backports.tarfile-1.2.0.dist-info/LICENSE": (1023, "86da0f01aeae46348a3c3d465195dc1ceccde79f79e87769a64b8da04b2a4741"),
+        "backports.tarfile-1.2.0.dist-info/METADATA": (2020, "8215c54ead77d9dc5a108a25c6bdc72b5999aa6f62c9499a440359412afa5a51"),
+        "backports.tarfile-1.2.0.dist-info/RECORD": (1056, "0f69db719b54220d6a4adff8bfb04ac98affea3dc8b54054a1a787a17567f4d1"),
+        "backports.tarfile-1.2.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "backports.tarfile-1.2.0.dist-info/WHEEL": (92, "189eedfe4581172c1b6a02b97a8f48a14c0b5baa3239e4ca990fbd8871553714"),
+        "backports.tarfile-1.2.0.dist-info/top_level.txt": (10, "7068da2cc3a8051d452b4029a23b73595995893b49ec91882bf1f05e212cbed5"),
+        "importlib_metadata-8.7.1.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "importlib_metadata-8.7.1.dist-info/METADATA": (4670, "a3e38b9ee4326289d4864704f30e299ee769e2309ce9f4a75f0de1a50ad0a356"),
+        "importlib_metadata-8.7.1.dist-info/RECORD": (1868, "52a6b8ee0de15cf7fd99625f43b97cd2e3942ac86f16054ea90de48e66f29355"),
+        "importlib_metadata-8.7.1.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "importlib_metadata-8.7.1.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
+        "importlib_metadata-8.7.1.dist-info/top_level.txt": (19, "08eddf0fdcb29403625e4acca38a872d5fe6a972f6b02e4914a82dd725804fe0"),
+        "jaraco.text-4.0.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "jaraco.text-4.0.0.dist-info/LICENSE": (1023, "86da0f01aeae46348a3c3d465195dc1ceccde79f79e87769a64b8da04b2a4741"),
+        "jaraco.text-4.0.0.dist-info/METADATA": (3731, "5c2fd09012c954f139b10624978d5335a654c34014cd06f6f466ca683dbc9c56"),
+        "jaraco.text-4.0.0.dist-info/RECORD": (1157, "63b936c308d0fcbe1390e824567cc007536c32a849adb02278e95f1d4c736c31"),
+        "jaraco.text-4.0.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "jaraco.text-4.0.0.dist-info/WHEEL": (91, "5b287efe76740c9628947367d7f84c6b894ceee0de743fd1195c1b9938f222d9"),
+        "jaraco.text-4.0.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
+        "jaraco_context-6.1.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "jaraco_context-6.1.0.dist-info/METADATA": (4270, "0435ebfc52055c5a9974ed20c171b6454383eaf9dbb1508814ba7ad97c59d712"),
+        "jaraco_context-6.1.0.dist-info/RECORD": (777, "4599d876ceb42b7eef03aa39e235c4ebeab6aea2409dbe634496852393d1f837"),
+        "jaraco_context-6.1.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "jaraco_context-6.1.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
+        "jaraco_context-6.1.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
+        "jaraco_functools-4.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "jaraco_functools-4.4.0.dist-info/METADATA": (2960, "2e79da8dc3469924abe3ac8b22a3feb5692a79bf9f47bbc86b6535d618641849"),
+        "jaraco_functools-4.4.0.dist-info/RECORD": (882, "baafd2d6d94c1bde453e4c805ac05511dc53986e0a63b02f674ef0f788bec146"),
+        "jaraco_functools-4.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "jaraco_functools-4.4.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
+        "jaraco_functools-4.4.0.dist-info/top_level.txt": (7, "d099cddcb7d71f82c845f5cbf9014e18227341664edc42f1e11d5dfe5a2ea103"),
+        "more_itertools-10.8.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "more_itertools-10.8.0.dist-info/METADATA": (39413, "6ab3515145abe58b067f087c867631cf4cf5d653fed81b9642ee12086c3904b8"),
+        "more_itertools-10.8.0.dist-info/RECORD": (1095, "9ed1b134c0aa83722f36e99f3918aa9610ce3a0a514d793bbb74a368d441a01d"),
+        "more_itertools-10.8.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "more_itertools-10.8.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
+        "packaging-26.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "packaging-26.0.dist-info/METADATA": (3309, "3362bb7d6a26da2962ba8daaa4785cd0bacac21aba908a1195cc8f59580a265a"),
+        "packaging-26.0.dist-info/RECORD": (2113, "f50503333aae9517807d2fb4d81fc27cb60aa644666f50176812626d6224ce5d"),
+        "packaging-26.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "packaging-26.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
+        "platformdirs-4.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "platformdirs-4.4.0.dist-info/METADATA": (12831, "bbc5216d5f4c77bfbc57227264d52e66bccde71ccf79e75e1a6046d029d30223"),
+        "platformdirs-4.4.0.dist-info/RECORD": (1218, "3d0d2f1cc018593c4d8baa2395baf0b1c1c645bbd8c18cd064f49cb4e4c95ea0"),
+        "platformdirs-4.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "platformdirs-4.4.0.dist-info/WHEEL": (87, "aad0b0a12256807936d52d4a6f88a1773236ae527564a688bab4e3fe780e8724"),
+        "tomli-2.4.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "tomli-2.4.0.dist-info/METADATA": (10567, "f5ac0a1f8fba908b4646cd655309e91aad969b6787616ac571ca462a3832ffce"),
+        "tomli-2.4.0.dist-info/RECORD": (822, "225430ce95640e8d4fcdb93cdae2fc38d685aec016d0e293d5fb99a695886fed"),
+        "tomli-2.4.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "tomli-2.4.0.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
+        "wheel-0.46.3.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "wheel-0.46.3.dist-info/METADATA": (2410, "22910aa97ca89cbcc20a019e27fe31360b7929a4bd66ca0d310f99a44f6ccd35"),
+        "wheel-0.46.3.dist-info/RECORD": (1734, "b0297c3ada17b8727e15ddd6d1e38c8a90a997f779fcf978996f6fec62ecb702"),
+        "wheel-0.46.3.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "wheel-0.46.3.dist-info/WHEEL": (82, "1b68144734c4b66791f27add5d425f3620775585718a03d0f9b110ba3a4d88db"),
+        "wheel-0.46.3.dist-info/entry_points.txt": (110, "24976d480193bcc2db2244d565400cbc628edfd16d59f09517c9a9fcd1fa7b88"),
+        "zipp-3.23.0.dist-info/INSTALLER": (2, "e6184ce10e266134fdcfa401e8f1a95005bcd4f18d16b62b757323e2833fe9a9"),
+        "zipp-3.23.0.dist-info/METADATA": (3563, "bdd67d4d16cf0bf3b893e7d18cd3d2d774adb82f37ed985bc7770c607226b35b"),
+        "zipp-3.23.0.dist-info/RECORD": (1078, "3bfab660a24704f84228e4bb1ce1f0e3fa9ff80e5c806352a626b2f460ead836"),
+        "zipp-3.23.0.dist-info/REQUESTED": (0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        "zipp-3.23.0.dist-info/WHEEL": (91, "ff309ddcdd65ebd02bc724dbf2bcc4a0ff53a5b61792a44548d383e4ebb19d3b"),
+        "zipp-3.23.0.dist-info/top_level.txt": (5, "8806dda121df686a817d56f65ee47d26a4901c2a0eb0eb46eb2f42fcb4a9a85c"),
+    }.items()},
 }
 # The exact 84.1 wheel has the same reviewed vendored metadata members as 84.0;
 # whole-wheel identity is checked before this narrowly scoped member-policy alias.
@@ -174,15 +191,16 @@ APPROVED_SPECIAL_MEMBER_ALIASES = {
         ("setuptools", "84.0.0", "51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670"),
 }
 AUDIT_TEST_SOURCES = {
-    "runtime_audit_metadata_tests.py": "9abceb4ec758698bc2e0255b97ad35d0685ee014030fd3f5d4c9cf2ce29eca0d",
+    "runtime_audit_metadata_tests.py": "21944474f9a53aed122bb67e464091281548bb2c3904cbf62965da5a5576f70d",
     "runtime_audit_test_fixtures.py": "66d2d91312ab5006bef72ef6ab2daa2ea8816870e7c6f740ca296d428d58190d",
-    "test_runtime_compatibility_audit.py": "fe313aa2f5fb613c41bebcd5c261b750e59204698e116886514812212b9a0ee3",
-    "runtime_source_recipe.py": "6d1d2cc20e1a2fe225f913d9df815771b4e047c872bdaabbb59eceea52bcb35d",
+    "test_runtime_compatibility_audit.py": "250af167eb28b5d2ca61c323a4760500e5be6b22f891685d1b0407934fcfabf9",
+    "runtime_source_recipe.py": "0649a24cfa1d6db9514e2b4ab59e07cc7b9c11e261d6fa2765e0607d9ba8fb92",
     "prepare-source-build.py": "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274",
     "source-build-policy.json": "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a",
+    "prepare-source-build-1.190.py": "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b",
+    "source-build-policy-1.190.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
 }
-AUDIT_TEST_INVENTORY = "00ba284b8fb1dddd45b20336bee6c04cd3c71ec21b68a1cfb22496cb387f142f"
-SOURCE_RECIPE_SHA256 = "6d1d2cc20e1a2fe225f913d9df815771b4e047c872bdaabbb59eceea52bcb35d"
+AUDIT_TEST_INVENTORY = "6686d1ed0d3849618423a10e94d1fbc69ec6af192141e792b46bf57abbdc7452"
 
 
 class AuditBlocked(ValueError):
@@ -200,18 +218,19 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _source_recipe():
+def _source_recipe(version=None):
     path = pathlib.Path(__file__).absolute().with_name("runtime_source_recipe.py")
     raw = _regular(path, 65536)
-    need(digest(raw) == SOURCE_RECIPE_SHA256, "SOURCE_RECIPE_HASH", "fixed first-party sibling")
+    need(digest(raw) == AUDIT_TEST_SOURCES[path.name], "SOURCE_RECIPE_HASH", "fixed first-party sibling")
     module = types.ModuleType("_bound_semgrep_source_recipe")
     module.__file__ = str(path)
     exec(compile(raw, str(path), "exec", dont_inherit=True), module.__dict__)
+    module.use_release(version)
     return module
 
 
 def _runtime_recipe(runtime):
-    module = _source_recipe()
+    module = _source_recipe((runtime.get("semgrep") or (None,))[0])
     try:
         return module.select_recipe(runtime)
     except module.RecipeBlocked as error:
@@ -433,7 +452,8 @@ def scan_wheel(filename: str, raw: bytes, api) -> dict:
                 continue
             need(mode != stat.S_IFDIR, "ARCHIVE_TYPE", info.filename)
             expanded += info.file_size
-            need(info.file_size <= MAX_ARCHIVE and expanded <= MAX_EXPANDED, "EXPANSION_BOUND", filename)
+            engine = info.filename == "semgrep/bin/semgrep-core" and artifact_sha == _source_recipe().SOURCE_WHEEL_SHA256
+            need(info.file_size <= (MAX_ENGINE if engine else MAX_ARCHIVE) and expanded <= MAX_EXPANDED, "EXPANSION_BOUND", filename)
             files[info.filename] = (parts, archive.read(info))  # bytes only, CRC checked; never extracted
     roots = {p[0] for p, _ in files.values() if p[0].endswith(".dist-info")}
     need(len(roots) == 1, "DIST_INFO_IDENTITY", filename)
@@ -609,17 +629,7 @@ def audit_locked_artifacts(build_lock: bytes, runtime_lock: bytes, artifacts: li
     Caller must freeze auditor+tool origin in trusted workflow, not PR Python code.
     """
     def pins(raw):
-        need(0 < len(raw) <= 131072, "LOCK_BOUND", "lock")
-        result = {}
-        for line in raw.decode("ascii").splitlines():
-            if not line.strip() or line.startswith("#"):
-                continue
-            match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.!+_-]*) --hash=sha256:([a-f0-9]{64})", line)
-            need(match is not None, "LOCK_GRAMMAR", line)
-            name = api.canonicalize_name(match[1])
-            need(name not in result, "LOCK_DUPLICATE", name)
-            result[name] = (str(api.Version(match[2])), match[3])
-        return result
+        return {api.canonicalize_name(name): (str(api.Version(version)), sha) for name, (version, sha) in _lock_pins(raw).items()}
     need(api.pip.__version__ == "26.2.1" and api.provenance["state"] == "PINNED_API_BYTES_VERIFIED", "PINNED_API_REQUIRED", "no host fallback")
     build, runtime = pins(build_lock), pins(runtime_lock)
     need(approved_build_tool_pins(build), "BUILD_TOOL_POLICY", "tool pins differ from trusted constants")
@@ -759,21 +769,21 @@ def _metadata_signature(row, api):
             "providesExtra": sorted(api.canonicalize_name(str(v)) for v in msg.get_all("Provides-Extra", []))}
 
 
-def _committed_blob(root, workspace, head, path, limit):
+def _committed_blob(root, workspace, head, path, limit, code="SOURCE"):
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "HEAD", head)
-    def git(*args):
-        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args],
+    def git(*args, stdin=None):
+        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args], input=stdin,
                               env=_environment(root), check=True, capture_output=True, timeout=15).stdout
     need(git("rev-parse", "HEAD").decode().strip() == head, "HEAD", "checkout drift")
     record = git("ls-tree", "-z", head, "--", path)
     need(re.fullmatch(rb"100644 blob [a-f0-9]{40}\t" + re.escape(path.encode()) + rb"\x00", record) is not None,
-         "SOURCE_GIT_BLOB", path)
+         code + "_GIT_BLOB", path)
     blob = record.split(b"\t", 1)[0].split()[2].decode()
     size = int(git("cat-file", "-s", blob))
-    need(0 < size <= limit, "SOURCE_BOUND", path)
+    need(0 < size <= limit, code + "_BOUND", path)
     raw = git("cat-file", "blob", blob)
-    need(len(raw) == size and hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() == blob,
-         "SOURCE_GIT_BYTES", path)
+    need(len(raw) == size and git("hash-object", "--stdin", stdin=raw).decode().strip() == blob,
+         code + "_GIT_BYTES", path)
     return raw
 
 
@@ -788,7 +798,7 @@ def _bootstrap_pip(root):
 def verify_unit_receipt(report, expected_sources):
     need(report.get("schema") == "semgrep-audit-unit-controls/v1" and
          report.get("state") == "SOURCE_MODULE_CONTROLS_PASS", "UNIT_RESULT", "wrong result type")
-    need(all(type(report.get(k)) is int and report[k] == 168 for k in ("selected", "executed", "pass")) and
+    need(all(type(report.get(k)) is int and report[k] == 169 for k in ("selected", "executed", "pass")) and
          all(type(report.get(k)) is int and report[k] == 0 for k in
              ("fail", "error", "skipped", "unrun", "expectedFailures", "unexpectedSuccesses")),
          "UNIT_COUNTS", "exact complete non-skipped inventory required")
@@ -797,8 +807,8 @@ def verify_unit_receipt(report, expected_sources):
          report.get("invariantErrors") == [] and report.get("failures") == [] and report.get("errors") == [],
          "UNIT_CLOSURE", "incomplete or failed source controls")
     ids = report.get("literalInventory")
-    need(isinstance(ids, list) and len(ids) == 168 and all(isinstance(v, str) for v in ids) and
-         len(set(ids)) == 168 and ids == sorted(ids) and
+    need(isinstance(ids, list) and len(ids) == 169 and all(isinstance(v, str) for v in ids) and
+         len(set(ids)) == 169 and ids == sorted(ids) and
          digest(("\n".join(ids) + "\n").encode()) == AUDIT_TEST_INVENTORY and
          report.get("inventorySha256") == AUDIT_TEST_INVENTORY and
          sorted(report.get("executedIds", [])) == ids and sorted(report.get("successfulIds", [])) == ids,
@@ -833,7 +843,7 @@ def phase_unit(root, workspace, head):
     report = json.loads(_regular(receipt, 65536))
     verify_unit_receipt(report, expected)
     summary = {"state": "PINNED_TARGET_SOURCE_CONTROLS_PASS", "head": head,
-               "sourceHashes": expected, "inventorySha256": AUDIT_TEST_INVENTORY, "selected": 168,
+               "sourceHashes": expected, "inventorySha256": AUDIT_TEST_INVENTORY, "selected": 169,
                "pythonVersion": report["pythonVersion"], "productionLoader": production_loader.provenance,
                "runnerQualified": False}
     _json_once(root / "unit-audit.json", summary)
@@ -846,26 +856,13 @@ def phase_download(root, workspace, head):
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "HEAD", head)
     for name in ("home", "tmp", "artifacts", "built"):
         (root / name).mkdir(mode=0o700)
-    def git(*args):
-        return subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(workspace), *args],
-                              env=_environment(root), check=True, capture_output=True, timeout=15).stdout
-    need(git("rev-parse", "HEAD").decode().strip() == head, "HEAD", "checkout drift")
     for filename in ("build-requirements.txt", "requirements.txt"):
-        path = ".github/semgrep/" + filename
-        record = git("ls-tree", "-z", head, "--", path)
-        need(re.fullmatch(rb"100644 blob [a-f0-9]{40}\t" + re.escape(path.encode()) + rb"\x00", record) is not None,
-             "LOCK_GIT_BLOB", path)
-        blob = record.split(b"\t", 1)[0].split()[2].decode()
-        size = int(git("cat-file", "-s", blob))
-        need(0 < size <= 131072, "LOCK_BOUND", path)
-        raw = git("cat-file", "blob", blob)
-        need(len(raw) == size and hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest() == blob, "LOCK_GIT_BYTES", path)
-        _once(root / filename, raw)
+        _once(root / filename, _committed_blob(root, workspace, head, ".github/semgrep/" + filename, 131072, "LOCK"))
     _, _, pins = _locked_inputs(root)  # grammar/fixed tool policy BEFORE any download
     _bootstrap_pip(root)  # reuse ONLY independently hash-verified unit-phase tool bytes
     # Wheels ONLY. Do not invoke pip download on Peewee or ANY sdist: pip may
     # execute backend/metadata hooks even with --no-deps.
-    recipe = _source_recipe()
+    recipe = _source_recipe(pins["semgrep"][0])
     wheel_lock = recipe.wheel_download_lock(pins)
     if _runtime_recipe(pins)["sourceBuilt"]:
         recipe.prepare_source_artifact(root, _raw_release, _once, _json_once)
@@ -935,7 +932,7 @@ def phase_verify(root):
                              check=True, capture_output=True, text=True, timeout=30)
     need(version.stdout.strip() == recipe["cliVersion"], "SCANNER_VERSION", version.stdout)
     if recipe["sourceBuilt"]:
-        _source_recipe().verify_source_runtime(root, _run)
+        _source_recipe(pins["semgrep"][0]).verify_source_runtime(root, _run)
     else:
         code = ("import pathlib,subprocess,sys;from semgrep.semgrep_core import SemgrepCore;"
                 "engine=pathlib.Path(SemgrepCore.executable_path()).resolve();"

@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
-import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
@@ -77,9 +77,9 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
-import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
+import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
-import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
+import { appendLedger } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -171,6 +171,23 @@ import { isPapercutRepositoryPath, readPapercutRepositoryPaths, WORKER_PAPERCUT_
 import { readWorktreeBase } from "../../lib/worker.js";
 
 export type GitRunner = (args: string[], stdin?: string) => string;
+
+export interface GeneratorCommitOptions {
+  cwd: string;
+  message: string;
+  git?: (cwd: string, args: string[]) => string;
+  /** Digests captured before generation, so carried edits stay out of the commit. */
+  carried?: ReadonlyMap<string, string>;
+  /** Exact paths admitted by the caller after observing the generator output. */
+  paths?: readonly string[];
+  /** Return the refused staged paths. The Git reader exposes staged blobs as HEAD:<path>. */
+  scopeJudge?: (staged: readonly string[], readStagedGit: GitRunner) => readonly string[];
+}
+
+export interface GeneratorCommitResult {
+  sha: string;
+  changed: boolean;
+}
 
 /** W1-T8141: a fix round its spawn ended for a pending recycle. `recoveryRef` holds the whole worktree, `indexRecoveryRef` the
  *  staged work when the index differs. With `keepError` nothing was reset and the worktree is as the worker left it. */
@@ -359,7 +376,7 @@ export interface RunTaskCommandHost {
 >;
   readonly readFixRoundCommitsViaGit: (worktreePath: string, sinceSha: string) => FixRoundCommit[];
   readonly runNpmScriptViaSpawn: (script: string, cwd: string) => { status: number; stdout: string; stderr: string };
-  readonly commitGeneratorOutputViaGit: (opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean };
+  readonly commitGeneratorOutputViaGit: (opts: GeneratorCommitOptions) => GeneratorCommitResult;
   readonly carriedSourceEditDigests: (cwd: string, git?: (cwd: string, args: string[]) => string) => Map<string, string>;
   readonly readPackageScriptsFor: (worktreePath: string) => Readonly<Record<string, string>>;
   readonly runFixRung: (opts: {
@@ -516,7 +533,7 @@ export interface RunTaskCommandHost {
     
     runGeneratorScript?: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
     
-    commitGeneratorOutput?: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
+    commitGeneratorOutput?: (opts: GeneratorCommitOptions) => GeneratorCommitResult | Promise<GeneratorCommitResult>;
     
     carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string>;
     
@@ -5321,12 +5338,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const scopePointer = join(config.root, "state", "recovery", "build-scope", taskId, "latest.json");
   let scopeRecovery: ReturnType<typeof readBuildScopeRecovery> | undefined;
   let scopeWait: { amendmentUrl: string; paths: string[] } | undefined;
+  /** Why the saved build was not given the files it asked for, as far as is known. */
+  let scopeRefusal = "the record does not name them";
+  /** What the run that used the save was told, for a run that goes on from its checkpoint. */
+  let earlierScopeNotes = "";
   if (existsSync(scopePointer)) {
     try {
       const pointer = JSON.parse(readFileSync(scopePointer, "utf8"));
       scopeRecovery = readBuildScopeRecovery(pointer.path, taskId);
-      if (pointer.amendmentUrl && Array.isArray(pointer.paths) && pointer.paths.some((path: string) => !pathIsUnderDeclaredSurface(path, task.files ?? []))) {
-        scopeWait = { amendmentUrl: pointer.amendmentUrl, paths: pointer.paths };
+      if (typeof pointer.refusal === "string") scopeRefusal = pointer.refusal;
+      if (typeof pointer.notes === "string") earlierScopeNotes = pointer.notes;
+      // Only the files asked for are waited on. A test admitted by its proof's title is never written into the record.
+      const askedFor: unknown = scopeRecovery.status === "verified" ? scopeRecovery.data.companions.map((c) => c.path) : pointer.paths;
+      if (pointer.amendmentUrl && Array.isArray(askedFor) && askedFor.some((path: string) => !pathIsUnderDeclaredSurface(path, task.files ?? []))) {
+        scopeWait = { amendmentUrl: pointer.amendmentUrl, paths: askedFor };
       }
     } catch (error) {
       scopeRecovery = { status: "unverifiable", path: scopePointer, reason: String(error) };
@@ -5368,6 +5393,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         scopeAmendmentsPending: state === "open" ? 1 : 0, amendment_state: state, cost_usd: 0 });
       return { taskId, runId, merged: false, costUsd: 0, verdict: "blocked_inflight" };
     }
+    scopeRefusal = "the request was closed without being granted";
   }
 
   // The decision and its failure-tolerant arms live in `exploreMount`, which never throws; only real data sources are wired here.
@@ -6103,7 +6129,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           restoredCheckpoint = refusedBuild && restored.reconciled ? { branch: checkpoint.branch, headSha: checkpoint.headSha } : checkpoint;
           reopenedRefusedBuild = refusedBuild !== undefined;
           log("implement.checkpoint_restored", { source_branch: checkpoint.branch, source_head_sha: checkpoint.headSha, branch,
-            base: restored.base, restored_head_sha: restored.headSha, ...(refusedBuild ? { refused_open_corrected: true } : {}),
+            base: restored.base, restored_head_sha: restored.headSha, ...(scopeRecovery ? { scope_recovery_superseded: true } : {}), ...(refusedBuild ? { refused_open_corrected: true } : {}),
             ...(restored.sourceBranchAbsent ? { source_branch_absent: true } : {}),
             ...(restored.reconciled ? { reconciled: restored.reconciled, main_conflicts: restored.mainConflicts, merge_unreadable: restored.reason } : {}) });
           if ((restored.reconciled || restored.merged) && restored.mainSha) {
@@ -6127,20 +6153,27 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
     let scopeRecoveryPrompt = "";
-    if (scopeRecovery?.status === "verified" && !scopeWait) {
+    if (restoredCheckpoint) {
+      // Any saved build stays unused: the checkpoint holds what a later run made of it, or is a finished build.
+      if (earlierScopeNotes) scopeRecoveryPrompt = `\nThe run before this one was told the following. It may have dealt with some of it already.\n${earlierScopeNotes}`;
+    } else if (scopeRecovery?.status === "verified") {
       try {
-        const paths = [...scopeRecovery.data.committedPaths, ...scopeRecovery.data.companions.map((c) => c.path)];
-        if (paths.some((path) => !pathIsUnderDeclaredSurface(path, task.files ?? []))) throw new Error("saved paths are outside the amended task scope");
-        await restoreBuildScopeRecovery(scopeRecovery.data, worktreePath, (args) => hostWorktreeGit(worktreePath, args));
-        log("implement.scope_restored", { recovery_path: scopeRecovery.path, source_head_sha: scopeRecovery.data.headSha, paths });
-        scopeRecoveryPrompt = `\nRecovered build work from ${scopeRecovery.data.branch} after scope amendment ${scopeRecovery.data.amendmentUrl}. ` +
-          "The saved harness changes and companions are present as uncommitted edits. Continue this work and include it in your report.\n";
+        const granted = (path: string) => pathIsUnderDeclaredSurface(path, task.files ?? []);
+        const { companions, committedPaths, branch: source, headSha, amendmentUrl } = scopeRecovery.data;
+        const [given, ungranted] = [companions.filter((c) => granted(c.path)), companions.filter((c) => !granted(c.path)).map((c) => c.path)];
+        const clashes = await restoreBuildScopeRecovery({ ...scopeRecovery.data, companions: given }, worktreePath, (args) => hostWorktreeGit(worktreePath, args));
+        log("implement.scope_restored", { recovery_path: scopeRecovery.path, source_head_sha: headSha, paths: [...committedPaths, ...given.map((c) => c.path)],
+          clashed_paths: clashes.map((clash) => clash.path), ungranted_paths: ungranted });
+        const notes = scopeRecoveryNotes(clashes, ungranted, scopeRefusal);
+        scopeRecoveryPrompt = `\nRecovered build work from ${source}${ungranted.length > 0 ? "" : ` after scope amendment ${amendmentUrl}`}. ` +
+          `The saved harness changes and companions are present as uncommitted edits${notes ? ", except those named below" : ""}. ` +
+          "Continue this work and include it in your report.\n" + notes;
+        if (notes) keepScopeRecoveryNotes(scopePointer, notes);
       } catch (error) {
         log("implement.scope_recovery_fresh", { recovery_path: scopeRecovery.path, reason: String(error) });
       }
     } else if (scopeRecovery) {
-      log("implement.scope_recovery_fresh", { recovery_path: scopeRecovery.path,
-        reason: scopeRecovery.status === "verified" ? "amendment closed without granting scope" : scopeRecovery.reason });
+      log("implement.scope_recovery_fresh", { recovery_path: scopeRecovery.path, reason: scopeRecovery.reason });
     }
     const resumeAtPreopen = restoredCheckpoint?.resumePhase === "preopen";
     // ── Recon (read-only).
@@ -6164,16 +6197,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (unresolvedRecord) {
       log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
     }
-    const { workerRecordPath, recordPath, recordAbsent, opsContract, workerContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, workerContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    if (!opsContract && recordPath === undefined) {
-      const lookup = ctx.taskRecordLookup;
-      logTaskRecordAbsence(taskId, {
-        resolver: lookup && lookup.outcome !== "found" ? lookup.outcome
-          : workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
-        ...(lookup?.outcome === "unreadable" ? { reason: lookup.reason } : {}),
-      }, log, say);
-    }
+    const absentFields = taskRecordAbsentFields(taskId, workerContract, workerRecordPath);
+    if (absentFields) logTaskRecordAbsence(taskId, absentFields, log, say);
     const reconRecordContext = workerContract?.pointerUnopenable
       ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract })
       : "";
@@ -6368,6 +6395,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── Promptsmith READ side (W1-T19/W1-T33/P32/W1-T145): inject rules and task-matched learnings.
     // Read project shards by index and merge user-overall and hash-pinned global entries in precedence order.
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
+    const implementTask = reconDegradedSubtype && promptTask.acceptance
+      ? { ...promptTask, acceptance: visibleCriteria(promptTask.acceptance) }
+      : promptTask;
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
     const reconContext = reconMasked
@@ -6375,14 +6405,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       : reusedReconArtifact
         ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, workerContract, recordAbsent)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], workerContract, recordAbsent)
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, implementTask.acceptance ?? [], workerContract, recordAbsent)
           : reconObservedToContext(recon!, taskId, recordPath, workerContract, recordAbsent);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",
       task.prompt ?? "",
       ...(task.context ?? []).map((claim) => claim.claim),
-      ...(promptTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
+      ...(implementTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
       reconContext,
     ];
     // W1-T86 (P12 wipe-test): arm B MASKS injection; computeMatchedLearningsForArm("B", ...) returns "" without touching the
@@ -6455,7 +6485,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // with the prompt (see renderImplementPromptWithParts).
     const recordDelivery = taskRecordDelivery(workerContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
-      promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
+      implementTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
       harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // An output-only contract, deliberately outside `# CONTEXT`; the manifest still hashes the exact prompt sent. The companion
@@ -6476,7 +6506,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
     // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
     // the same `prompt.linted` line, never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery, ...taskRecordMarker(recordPath, workerContract) });
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery,
+      ...taskRecordMarker(recordPath, workerContract),
+      record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none" });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.
@@ -7403,7 +7435,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const { amendment } = scopeNeeded;
       const recoveryPath = await saveBuildScopeRecovery({ root: config.root, taskId, branch, worktreePath,
         headSha: harnessCommitted!.sha, amendmentUrl: "amendmentUrl" in amendment ? amendment.amendmentUrl : "",
-        companions: scopeNeeded.companions.map((c) => c.path), git: (args) => hostWorktreeGit(worktreePath, args) });
+        companions: scopeNeeded.companions.map((c) => c.path), git: (args) => hostWorktreeGit(worktreePath, args),
+        ...(amendment.kind === "refused" ? { refusal: amendment.reason } : {}) });
       log("implement.scope_needed", { recovery_path: recoveryPath, paths: scopeNeeded.companions.map((c) => c.path),
         head_sha: harnessCommitted!.sha, amendment_url: "amendmentUrl" in amendment ? amendment.amendmentUrl : "" });
       reclaimRunWorktree(repoDir, worktreePath, "implement.scope_needed", log, retireQualifiedWorktree);
@@ -7796,8 +7829,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log,
       },
     );
+    // The pull request holds the saved work now, so a later build starts from main.
+    const saveKept = await rmAsync(scopePointer, { force: true }).catch((error: unknown) => ({ reason: String(error) }));
     // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
-    log("pr.opened", { pr_url: prUrl, ...headProvenanceFields(worktreePath) });
+    log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...headProvenanceFields(worktreePath) });
     say(`PR: ${prUrl}`);
 
     // ── IRREVERSIBILITY SIGNAL (W1-T947, W1-T919 ruling): computed ONCE after the PR exists and reused at both arm-time gates,

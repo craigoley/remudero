@@ -296,6 +296,12 @@
       "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
     },
     {
+      "path": "docs/audits/w1-t13212-restoration-draft.md",
+      "title": "W1-T13212 ops shard restoration draft",
+      "summary": "This draft updates the existing W1-T13212 shard in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T13212 ops shard restoration draft"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -342,6 +348,12 @@
       "title": "W1-T17136 operator transcript recovery",
       "summary": "Run W1-T17136-1797865965368, run head 7633f0d58ee71f3d1b42bf2ff720e5d4fcb95691.",
       "grepHint": "W1-T17136 operator transcript recovery"
+    },
+    {
+      "path": "docs/audits/w1-t17219-authoritative-record.md",
+      "title": "W1-T17219 authoritative ops-catalog record",
+      "summary": "The authoritative record is pinned below, with its complete declared contract and the resolution of every direct evidence reference.",
+      "grepHint": "W1-T17219 authoritative ops-catalog record"
     },
     {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
@@ -396,6 +408,12 @@
       "title": "CI friction remedies",
       "summary": "The ci-friction gardener prices observed fix rounds and files governed implementation work only against a located repair subject. For a cause eligible for a ne…",
       "grepHint": "CI friction remedies"
+    },
+    {
+      "path": "docs/ci-timing/timed-out-shard-per-test-timings.md",
+      "title": "Timed-out shard per-test timings",
+      "summary": "Whether the slowdown extended beyond the named tests: UNKNOWN. The specified head has no timed-out CI or coverage shard jobs, so it supplies no timed-out per-t…",
+      "grepHint": "Timed-out shard per-test timings"
     },
     {
       "path": "docs/cli-reference.md",
@@ -792,6 +810,12 @@
       "title": "What drives the fix class's learned peak estimate (W1-T13842)",
       "summary": "Fix admission charges each fix at the fix class's learned p90 peak (`classEstimate(\"fix\")`). It also uses the",
       "grepHint": "What drives the fix class's learned peak estimate (W1-T13842)"
+    },
+    {
+      "path": "docs/forensics/flake-screen-classification.md",
+      "title": "Flake-screen failure classification",
+      "summary": "Eleven verified flake-screen failures across eight pull requests were races, accounting for 22.1 PR-minutes of observed job time.",
+      "grepHint": "Flake-screen failure classification"
     },
     {
       "path": "docs/forensics/fleet-github-identity.md",
@@ -1538,6 +1562,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16604-authoritative-record.md",
+      "title": "W1-T16604 clock-signature growth-check record",
+      "summary": "This note recovers the six acceptance criteria for “Make the clock-signature check judge growth, not serialized text” and compares them with the named tests in…",
+      "grepHint": "W1-T16604 clock-signature growth-check record"
+    },
+    {
       "path": "docs/forensics/w1-t16831-record-location.md",
       "title": "W1-T16831 task record location",
       "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
@@ -1790,9 +1820,15 @@
       "grepHint": "Alert inventory for js/useless-assignment-to-local"
     },
     {
+      "path": "docs/recon/daemon-memory-census-cadence.md",
+      "title": "Daemon memory census cadence and ledger attribution",
+      "summary": "The live daemon memory census samples process memory and heap holders on a three-minute timer.",
+      "grepHint": "Daemon memory census cadence and ledger attribution"
+    },
+    {
       "path": "docs/recon/daemon-memory-census-loop-stall.md",
       "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
-      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "summary": "This report measures the census's share of profiled stall time and how often census writes overlap a stall.",
       "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
     },
     {
@@ -1800,6 +1836,12 @@
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
+      "path": "docs/recon/escalation-filing-and-reason-quoting.md",
+      "title": "Escalation filing and reason quoting",
+      "summary": "Private issue routing and quoted refusal evidence use the shared escalation API; public ops review reasons use fixed categories.",
+      "grepHint": "Escalation filing and reason quoting"
     },
     {
       "path": "docs/recon/expedite-yield-filing-fallback.md",
@@ -1884,6 +1926,12 @@
       "title": "Live GitHub merge-queue ruleset state",
       "summary": "Rulesets API observation for `craigoley/remudero` on 2026-12-22 UTC.",
       "grepHint": "Live GitHub merge-queue ruleset state"
+    },
+    {
+      "path": "docs/recon/merged-pr-wait-attribution-gh-rerun.md",
+      "title": "Merged-PR wait attribution with GitHub timestamps",
+      "summary": "Cohort: 83 merged PRs, trailing 24-hour window, UTC capture boundary: 2026-12-19T06:30:00Z",
+      "grepHint": "Merged-PR wait attribution with GitHub timestamps"
     },
     {
       "path": "docs/recon/merged-pr-wait-attribution.md",

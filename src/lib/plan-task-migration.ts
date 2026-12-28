@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { defaultGitRunnerAsync, readBlobsAtRefAsync, type Plan, type Task } from "./plan.js";
 import { createPlanRevisionStore } from "./plan-revision-store.js";
 import { dispatchOrder } from "./drain.js";
-import { taskIdFromRunBranch, creditsByAnchoredTrailer } from "./status.js";
+import { taskIdFromRunBranch, creditsByAnchoredTrailer, refusesAsPlanOnly } from "./status.js";
 import { taskIdsNamedByPull } from "./untasked-review.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, DEFAULT_GH_REFUSAL_BACKOFF_FLOOR_MS, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { RmdError } from "./errors.js";
@@ -261,18 +261,19 @@ const prFields = "number state headRefName body mergeCommit{oid}";
 export const MOVE_COPY_RECEIPT = "Remudero-Move-Copy:";
 const moverFields = "number state headRefName body repository{databaseId nameWithOwner}";
 const FILES_PAGE = "totalCount pageInfo{hasNextPage endCursor} nodes{path}";
+const mergedCreditFields = `${prFields} files(first:${GRAPHQL_PAGE}){${FILES_PAGE}}`;
 const OPEN_ORDER = "states:OPEN,orderBy:{field:CREATED_AT,direction:ASC}";
 const OPEN_PAGE = `totalCount pageInfo{hasNextPage endCursor} nodes{number state headRefName headRefOid body files(first:${GRAPHQL_PAGE}){${FILES_PAGE}}}`;
 function query(o: Options, taskId?: string, control?: Json, movers = false): string {
   const [owner, name] = o.publicRepo.split("/"), [opsOwner, opsName] = o.opsRepo.split("/");
   const pin = "databaseId nameWithOwner defaultBranchRef{name target{oid}}";
   const open = `open:pullRequests(${OPEN_ORDER},first:${GRAPHQL_PAGE}){${OPEN_PAGE}}`;
-  const merged = `merged:pullRequests(states:MERGED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{${prFields}}}`;
-  const search = (alias: string, term: string) => `${alias}:search(query:${JSON.stringify(`repo:${o.publicRepo} is:pr is:merged ${term}`)},type:ISSUE,first:100){issueCount pageInfo{hasNextPage} nodes{... on PullRequest{${prFields} repository{databaseId nameWithOwner}}}}`;
+  const merged = `merged:pullRequests(states:MERGED,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{${movers ? prFields : mergedCreditFields}}}`;
+  const search = (alias: string, term: string, fields = mergedCreditFields) => `${alias}:search(query:${JSON.stringify(`repo:${o.publicRepo} is:pr is:merged ${term}`)},type:ISSUE,first:100){issueCount pageInfo{hasNextPage} nodes{... on PullRequest{${fields} repository{databaseId nameWithOwner}}}}`;
   const moves = (alias: string, repo: string, term: string) => `${alias}:search(query:${JSON.stringify(`repo:${repo} is:pr ${term}`)},type:ISSUE,first:100){issueCount pageInfo{hasNextPage} nodes{... on PullRequest{${moverFields}}}}`;
   const searches = (taskId && control ? search("byTrailer", `"Remudero-Task: ${taskId}" in:body`) + search("byBranch", `head:run-${taskId}-`) +
     // W1-T14345: a batched copy's branch names no task, so a refused copy is found by its receipt line for this id.
-    search("control", `head:${control.headRefName}`) + moves("refusedMoves", o.opsRepo, `is:closed head:plan-move- "${MOVE_COPY_RECEIPT} ${taskId}" in:body`) : "") +
+    search("control", `head:${control.headRefName}`, prFields) + moves("refusedMoves", o.opsRepo, `is:closed head:plan-move- "${MOVE_COPY_RECEIPT} ${taskId}" in:body`) : "") +
     (movers ? moves("publicMoves", o.publicRepo, "is:open head:plan-move-") + moves("opsMoves", o.opsRepo, "is:open head:plan-move-") : "");
   return `query MigrationPreview{public:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){${pin} ${open} ${merged}} ops:repository(owner:${JSON.stringify(opsOwner)},name:${JSON.stringify(opsName)}){${pin}} ${searches}}`;
 }
@@ -336,11 +337,41 @@ function openSnapshot(value: unknown): Json[] {
   }
   return p.nodes;
 }
-function credited(pr: Json): string[] {
+function namedCredit(pr: Json): string[] {
   if (!Number.isSafeInteger(pr.number) || pr.state !== "MERGED" || !sha(object(pr.mergeCommit).oid) || typeof pr.headRefName !== "string" || typeof pr.body !== "string") return unknown("incomplete_merge_credit");
   const branch = taskIdFromRunBranch(pr.headRefName);
   return [...new Set([...(branch ? [branch] : []), ...Array.from(pr.body.matchAll(/^Remudero-Task: (W[0-9]+-T[0-9]+)\r?$/gm), m => m[1]!)])]
     .filter(id => branch === id || creditsByAnchoredTrailer("MERGED", pr.headRefName as string, pr.body as string, id));
+}
+
+type MergedPull = Json & { changedPaths?: string[] };
+
+async function readMergedPaths(o: Options, rows: MergedPull[], read: MigrationGraphqlReader): Promise<void> {
+  const [owner, name] = o.publicRepo.split("/");
+  for (const pr of rows) {
+    // A missing connection is no diff evidence. A partial page cannot classify the whole PR.
+    if (pr.files == null || !taskIdFromRunBranch(String(pr.headRefName))) continue;
+    let files = page(pr.files);
+    const total = files.total, paths = [...files.nodes];
+    while (files.next) {
+      const cursor = files.cursor;
+      if (cursor === null || paths.length >= total) return unknown("incomplete_merge_credit");
+      const next = object(await read(`query MigrationMergedFiles{public:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){pullRequest(number:${Number(pr.number)}){files(first:${GRAPHQL_PAGE},after:${JSON.stringify(cursor)}){${FILES_PAGE}}}}}`));
+      if (next.errors !== undefined) return unknown("api_unreadable");
+      files = page(object(object(object(next.data).public).pullRequest).files);
+      if (files.total !== total || files.nodes.length === 0) return unknown("incomplete_merge_credit");
+      paths.push(...files.nodes);
+    }
+    if (paths.length !== total || paths.some(file => typeof file.path !== "string")) return unknown("incomplete_merge_credit");
+    pr.changedPaths = paths.map(file => String(file.path));
+  }
+}
+
+function credited(pr: MergedPull, tasks: Plan["byId"]): string[] {
+  const branch = taskIdFromRunBranch(String(pr.headRefName));
+  const task = branch === undefined ? undefined : tasks.get(branch);
+  const ids = namedCredit(pr);
+  return task && pr.changedPaths && refusesAsPlanOnly(task, pr.changedPaths) ? ids.filter(id => id !== branch) : ids;
 }
 const runRefOwner = (ref: string) => ref.startsWith("refs/heads/") ? taskIdFromRunBranch(ref.slice(11)) : undefined;
 const ownedByOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
@@ -368,10 +399,10 @@ function indexedOwnership(remote: ReadonlyMap<string, string>) {
 }
 
 export interface PreviewState {
-  repositoryId: number; opsId: number; publicBranch: string; opsBranch: string; open: Json[]; recent: Json[]; mergedTotal: number;
+  repositoryId: number; opsId: number; publicBranch: string; opsBranch: string; open: Json[]; recent: MergedPull[]; mergedTotal: number;
   /** W1-T14447: each side's live heads that are not its pinned commit; empty while the main still sits at the pin. */
   publicLive: string[]; opsLive: string[];
-  trailer?: Json[]; branch?: Json[]; control?: Json[]; refusedMoves?: Json[]; publicMoves?: Json[]; opsMoves?: Json[];
+  trailer?: MergedPull[]; branch?: MergedPull[]; control?: Json[]; refusedMoves?: Json[]; publicMoves?: Json[]; opsMoves?: Json[];
 }
 /** A mover pull request search: complete, in the named repository, on a plan-move- branch, never merged-credit evidence. */
 function moverRows(raw: unknown, repositoryId: number, name: string, states: readonly string[]): Json[] {
@@ -390,7 +421,7 @@ function searchRows(raw: unknown, repositoryId: number, name: string): Json[] {
   if (!Array.isArray(value.nodes) || value.nodes.length > 100 || value.issueCount !== value.nodes.length || info.hasNextPage !== false) return unknown("incomplete_merge_credit");
   const rows = value.nodes.map(object), numbers = new Set<number>();
   for (const row of rows) {
-    credited(row);
+    namedCredit(row);
     const repo = object(row.repository);
     if (repo.databaseId !== repositoryId || repo.nameWithOwner !== name || numbers.has(Number(row.number))) return unknown("incomplete_merge_credit");
     numbers.add(Number(row.number));
@@ -399,8 +430,8 @@ function searchRows(raw: unknown, repositoryId: number, name: string): Json[] {
 }
 export interface ReadStateOptions { id?: string; control?: Json; reader?: MigrationGraphqlReader; movers?: boolean }
 export async function readState(o: Options, primaryRefs: Map<string, string>, privateRefs: Map<string, string>, read: ReadStateOptions = {}): Promise<PreviewState> {
-  const { id, control, movers = false } = read;
-  const raw = object(await (read.reader ?? graphqlRead)(query(o, id, control, movers)));
+  const { id, control, movers = false, reader = graphqlRead } = read;
+  const raw = object(await reader(query(o, id, control, movers)));
   if (raw.errors !== undefined) return unknown("api_unreadable");
   const data = object(raw.data), primary = object(data.public), secondary = object(data.ops);
   const publicPin = pin(primary, o.publicRepo, o.publicCommit, primaryRefs), opsPin = pin(secondary, o.opsRepo, o.opsCommit, privateRefs);
@@ -409,11 +440,13 @@ export async function readState(o: Options, primaryRefs: Map<string, string>, pr
   const recent = page(primary.merged);
   if (recent.nodes.length !== Math.min(recent.total, 100) || recent.next !== (recent.total > recent.nodes.length)) return unknown("incomplete_merge_credit");
   const numbers = new Set<number>();
-  for (const pr of recent.nodes) { credited(pr); if (numbers.has(Number(pr.number))) return unknown("incomplete_merge_credit"); numbers.add(Number(pr.number)); }
+  for (const pr of recent.nodes) { namedCredit(pr); if (numbers.has(Number(pr.number))) return unknown("incomplete_merge_credit"); numbers.add(Number(pr.number)); }
+  const open = openSnapshot(await wholeOpen(o, primary.open, reader));
+  const searches = id && control ? { trailer: searchRows(data.byTrailer, repositoryId, o.publicRepo), branch: searchRows(data.byBranch, repositoryId, o.publicRepo), control: searchRows(data.control, repositoryId, o.publicRepo),
+    refusedMoves: moverRows(data.refusedMoves, opsId, o.opsRepo, ["CLOSED", "MERGED"]) } : undefined;
+  await readMergedPaths(o, [...recent.nodes, ...(searches?.trailer ?? []), ...(searches?.branch ?? [])], reader);
   return { repositoryId, opsId, publicBranch: publicPin.branch, opsBranch: opsPin.branch, publicLive: publicPin.live, opsLive: opsPin.live,
-    open: openSnapshot(await wholeOpen(o, primary.open, read.reader ?? graphqlRead)), recent: recent.nodes, mergedTotal: recent.total,
-    ...(id && control ? { trailer: searchRows(data.byTrailer, repositoryId, o.publicRepo), branch: searchRows(data.byBranch, repositoryId, o.publicRepo), control: searchRows(data.control, repositoryId, o.publicRepo),
-      refusedMoves: moverRows(data.refusedMoves, opsId, o.opsRepo, ["CLOSED", "MERGED"]) } : {}),
+    open, recent: recent.nodes, mergedTotal: recent.total, ...searches,
     ...(movers ? { publicMoves: moverRows(data.publicMoves, repositoryId, o.publicRepo, ["OPEN"]), opsMoves: moverRows(data.opsMoves, opsId, o.opsRepo, ["OPEN"]) } : {}) };
 }
 /** W1-T14447: a task a move step carries: its id, its record path (the same path on both sides), and every path
@@ -431,10 +464,10 @@ const NO_REFS: Map<string, string> = new Map();
  * one (its run branch or a `Remudero-Task:` line), even where the anchored credit rule would not count it: a revised
  * merged body is a change to that task's evidence. Pushes, merges and order changes that touch no carried task pass.
  */
-function stable(before: PreviewState, after: PreviewState, carried: readonly CarriedTask[]): void {
+function stable(before: PreviewState, after: PreviewState, carried: readonly CarriedTask[], tasks: Plan["byId"]): void {
   if (before.repositoryId !== after.repositoryId || before.opsId !== after.opsId) return unknown("ownership_changed");
   const ids = new Set(carried.filter(task => !task.history).map(task => task.id));
-  if (carried.some(task => taskOwned(task.id, task.files, NO_REFS, after.open)) || after.recent.some(pr => credited(pr).some(id => ids.has(id)))) return unknown("ownership_changed");
+  if (carried.some(task => taskOwned(task.id, task.files, NO_REFS, after.open)) || after.recent.some(pr => credited(pr, tasks).some(id => ids.has(id)))) return unknown("ownership_changed");
   const prior = new Map(before.recent.map(pr => [pr.number, JSON.stringify(pr)]));
   const named = (pr: Json) => carried.some(task => taskIdFromRunBranch(String(pr.headRefName)) === task.id || String(pr.body).split(/\r?\n/).includes(`Remudero-Task: ${task.id}`));
   if (after.recent.some(pr => prior.get(pr.number) !== JSON.stringify(pr) && named(pr))) return unknown("ownership_changed");
@@ -488,11 +521,12 @@ export function liveHeadJudge(o: Options, paths: { public: CatalogPaths; ops: Ca
     }
   };
 }
-function searchedMerged(state: PreviewState, id: string, control: Json): boolean {
+function searchedMerged(state: PreviewState, id: string, control: Json, tasks: Plan["byId"]): boolean {
   // Missing search evidence is incomplete; a complete search without its positive control is unreadable.
   if (!state.trailer || !state.branch || !state.control) return unknown("incomplete_merge_credit");
-  if (!state.control.some(pr => pr.number === control.number && credited(pr).some(id => credited(control).includes(id)))) return unknown("merge_credit_control_unreadable");
-  return [...state.trailer, ...state.branch].some(pr => credited(pr).includes(id));
+  // The control checks search visibility. Its diff does not decide whether the index can find it.
+  if (!state.control.some(pr => pr.number === control.number && namedCredit(pr).some(id => namedCredit(control).includes(id)))) return unknown("merge_credit_control_unreadable");
+  return [...state.trailer, ...state.branch].some(pr => credited(pr, tasks).includes(id));
 }
 
 /** W1-T14875: the record paths a closed copy pull request's failed ops-gate run named, or undefined when that is unread. */
@@ -681,7 +715,8 @@ export async function selectPlanTaskMigration(
   const pub = await catalog(o.publicRoot, o.publicCommit), ops = await catalog(o.opsRoot, o.opsCommit, true);
   if (ops.plan.tasks.some(t => pub.plan.byId.has(t.id) || t.depends_on.some(id => !ops.plan.byId.has(id) && !pub.plan.byId.has(id)))) return unknown("catalog_conflict");
   const judge = liveHeadJudge(o, { public: pub.paths, ops: ops.paths });
-  const initial = await readState(o, publicRefs, opsRefs, { reader }), knownMerged = new Set(initial.recent.flatMap(credited));
+  const tasks = pub.plan.byId;
+  const initial = await readState(o, publicRefs, opsRefs, { reader }), knownMerged = new Set(initial.recent.flatMap(pr => credited(pr, tasks)));
   const initiallyOwned = indexedOwnership(publicRefs);
   await judge(initial, []);
   // A positive search control is an actual known run PR, not an invented task or an age-based grant.
@@ -801,10 +836,10 @@ export async function selectPlanTaskMigration(
       lookups++;
       const checked = await readState(o, publicRefs, opsRefs, { id: member.id, control, reader });
       carrying.push(carriedOf(member, memberOriginal.path));
-      stable(initial, checked, carrying); await judge(checked, carrying);
+      stable(initial, checked, carrying, tasks); await judge(checked, carrying);
       if (await moveRefused(checked, member.id, memberOriginal.blob, gateNamed, o.opsRepo)) { groupRefused = "move_refused"; break; }
       // A merged or done record moves as history: its merge credit is what it records, not a reason to stay.
-      if (!isHistory(member) && searchedMerged(checked, member.id, control)) { groupRefused = "merged"; break; }
+      if (!isHistory(member) && searchedMerged(checked, member.id, control, tasks)) { groupRefused = "merged"; break; }
     }
     if (groupRefused) { refused.push({ id: task.id, reason: group.length > 1 ? `group_${groupRefused}` : groupRefused }); continue; }
     const texts = group.map(member => pub.originals.get(member.id)!.text);
@@ -830,9 +865,9 @@ export async function selectPlanTaskMigration(
   const finallyOwned = indexedOwnership(finalPublic);
   for (const member of batch.length > 0 ? batch : [undefined]) {
     const last = await readState(o, finalPublic, finalOps, { id: member ? String(member.id) : undefined, control, reader });
-    stable(initial, last, carried); await judge(last, carried);
+    stable(initial, last, carried, tasks); await judge(last, carried);
     if (member && control) {
-      if (!historyIds.has(String(member.id)) && searchedMerged(last, String(member.id), control)) return unknown("candidate_credit_changed");
+      if (!historyIds.has(String(member.id)) && searchedMerged(last, String(member.id), control, tasks)) return unknown("candidate_credit_changed");
       const task = pub.plan.byId.get(String(member.id))!;
       if (finallyOwned(task.id, String(member.sourcePath), last.open)) return unknown("ownership_changed");
     }

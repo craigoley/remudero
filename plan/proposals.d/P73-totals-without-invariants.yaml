@@ -38,6 +38,14 @@
 # against the window's $24.401.
 # R153: closure prints src 23 merges of 22 attempts (a merge rate of 1.045) and plan-lint 1 merge of 0 attempts: a
 # published rate whose numerator exceeds its own denominator, printed with no invariant check.
+# R154: closure prints src 102 merges of 47 attempts (2.17; R153: 1.045), docs 9 of 2, plan-lint 4 of 0 and design 1 of 0.
+# The numerator is the union stock, the denominator the window's runs. The type and class tables agree at 40 runs and $20.700.
+# R155: closure's src rate falls below one (24 merges of 39 attempts, 0.615), and no writer change is named (DR-18(i)).
+# The type table sums 40 runs (implement 27 + recon 10 + retro 1 + triage 2) but the class table 39 (src 36 + retro 1 +
+# triage 2): the two agree on 53 turns and $23.23 yet disagree by one run, printed with no invariant check.
+# R156: the type and class tables agree (40 runs, $26.637 against $26.638, 61 turns each), the first agreement since R150.
+# The class table's shipped merges read n=14 against the union's 24, the same post-marker run population as P42's join.
+# Closure repeats R155 exactly (24 src merges of 39 attempts, 0.615) at $1.125 per merge. No writer change is named (DR-18(i)).
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

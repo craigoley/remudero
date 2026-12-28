@@ -1054,4 +1054,37 @@ describe("test/a-fix-round-does-not-restart-on-an-unchanged-ruling.test.ts", () 
       assert.doesNotMatch(String(disposed.stand_down_reason), /ruled FLAKE/, `${outcome} holds nothing`);
     }
   });
+
+  // W1-T19490: GitHub starts no pull-request checks while the head conflicts, so this hold could never end by itself.
+  const conflictFiles = [{ path: "src/lib/fixture.ts", oursDeleted: 1, theirsDeleted: 1 }];
+  const conflictedPr = (): OpenPrView => pr({ headRefName: HEAD_REF, mergeState: "dirty", checksState: "none", ciFailures: [],
+    mergeConflict: { files: conflictFiles, oursLog: "ours", theirsLog: "theirs" } });
+
+  test("W1-T19490 criterion 1: a conflicted head is repaired although its last round ruled FLAKE", async () => {
+    const rows = swept(round("FLAKE"));
+    const f = fixture(rows);
+    await runSweep([conflictedPr()], f.deps);
+    assert.equal(lastDisposed(rows).disposition, "conflicted", "the fixture reaches the conflict repair's route");
+    assert.equal(f.state.dispatched, 1, "the repair starts in the same pass");
+    assert.equal(lastDisposed(rows)[PRIOR_ROUND_HOLD_FIELD], undefined);
+  });
+
+  test("W1-T19490 criterion 2: a clean or unread head still waits for a required check", async () => {
+    for (const mergeState of ["clean", undefined] as const) {
+      const rows = swept(round("FLAKE"));
+      const f = fixture(rows);
+      await runSweep([pr({ mergeState })], f.deps);
+      assert.equal(f.state.dispatched, 0, String(mergeState));
+      assert.equal(lastDisposed(rows)[PRIOR_ROUND_HOLD_FIELD], "FLAKE", String(mergeState));
+    }
+    assert.equal(priorRoundHold(round("FLAKE"), facts({ conflicted: false }))?.hold, "FLAKE");
+  });
+
+  test("W1-T19490 criterion 3: a NEEDS_SCOPE ruling still holds a conflicted head", async () => {
+    const rows = swept(round("NEEDS_SCOPE", { contract_revision: "contract-A" }));
+    const f = fixture(rows);
+    await runSweep([conflictedPr()], f.deps);
+    assert.equal(f.state.dispatched, 0);
+    assert.equal(lastDisposed(rows)[PRIOR_ROUND_HOLD_FIELD], "NEEDS_SCOPE");
+  });
 });

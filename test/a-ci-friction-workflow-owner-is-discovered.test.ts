@@ -140,7 +140,8 @@ test("CI friction reconsiders only a no-owner hold once per changed ownership wi
   const exhaustedOrigin = `${ORIGIN}#r3`;
   const exhausted = ciFrictionLadder({
     priced: [{ cause: { kind: "check", name: `${FAMILY} (1/8)` }, minutes: 12, rounds: 2, prs: 2 }],
-    rounds: [-1800000, 1800000].map((offset, i) => ({ pr: i + 1, cause: { kind: "check", name: `${FAMILY} (1/8)` }, minutes: 6, at: new Date(NOW - 3600000 + offset).toISOString() })),
+    // Five rounds each side of the merge: enough for a perfect remedy to have been credited, so an equal share is a debit.
+    rounds: [-25, -20, -15, -10, -5, 5, 10, 15, 20, 25].map(minutes => minutes * 60_000).map((offset, i) => ({ pr: i + 1, cause: { kind: "check", name: `${FAMILY} (1/8)` }, minutes: 6, at: new Date(NOW - 3600000 + offset).toISOString() })),
     tasks: [{ id: "W1-T2", origin: `${ORIGIN}#r2`, status: "merged", retired: false, files: [WORKFLOW], mergedAt: new Date(NOW - 3600000).toISOString() }],
     receipts: new Set(), escalated: new Set([exhaustedOrigin]), ownerSearch: f.search(), nowMs: NOW,
     holds: [{ ...hold, origin: exhaustedOrigin, hold_reason: "no-owner" }],

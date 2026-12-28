@@ -2313,7 +2313,9 @@ export interface TestSlotOptions {
   cgroupNamespace?: () => string | undefined;
   /** Whether any process holds a mutation guard open; default {@link defaultGuardHolderProbe}. */
   guardProbe?: (guardPath: string, guard: Stats) => GuardHolderEvidence;
-  /** W1-T15113: where an aged-hold or withheld-reclaim row is also written; default the live ledger ({@link writeTestSlotLedgerRow}). */
+  /** Where an aged-hold or withheld-reclaim row (W1-T15113), and a wait's start and its end without a slot (W1-T16241), are
+   *  also written; default the live ledger ({@link writeTestSlotLedgerRow}), for a wait only in the host's shared directory.
+   *  A caller that knows the waiting run names it here. */
   ledger?: (row: Record<string, unknown>) => void;
 }
 
@@ -2757,16 +2759,28 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
   const observed = new Set<string>();
   /** One row per distinct observation: a bounded diagnostic, not one per poll. */
   const ledger = opts.ledger ?? writeTestSlotLedgerRow;
+  let ledgerUnwritten = false;
+  /** A row that cannot be written changes no slot decision; one line names the first failure of this acquisition. */
+  const ledgerRow = (row: Record<string, unknown>): void => {
+    try { ledger({ waiter_pid: opts.pid ?? process.pid, ...row }); }
+    catch (error) {
+      if (!ledgerUnwritten) cleanupLog({ step: "test_slot.ledger_unwritten", label, event: row.step, error: String(error) });
+      ledgerUnwritten = true;
+    }
+  };
+  /** W1-T16241: a wait's row is printed and ledgered, so a reader of the waiting run's rows sees what it waits for. As with
+   *  the queue, a wait in an injected or per-test-process directory is no wait of this host: only its caller's `ledger` gets it. */
+  const recordWait = (row: Record<string, unknown>): void => {
+    log(JSON.stringify(row));
+    if (opts.ledger !== undefined || (opts.dir === undefined && scope !== "test-process")) ledgerRow(row);
+  };
   const observeOnce = (key: string, row: Record<string, unknown>, slot?: { path: string; ownerPid: number }): void => {
     if (observed.has(key)) return;
     observed.add(key);
     log(JSON.stringify(row));
     // W1-T15113: a retained or withheld slot is a decision the ledger must keep, beside its stdout line.
     if (slot !== undefined) {
-      try {
-        ledger({ ...row, slot_path: slot.path, owner_pid: slot.ownerPid, waiter_pid: opts.pid ?? process.pid,
-          reason: row.reason ?? row.decision });
-      } catch (error) { cleanupLog({ step: "test_slot.ledger_unwritten", label, event: row.step, error: String(error) }); }
+      ledgerRow({ ...row, slot_path: slot.path, owner_pid: slot.ownerPid, reason: row.reason ?? row.decision });
     }
   };
   const guardHolds: number[] = [];
@@ -3506,7 +3520,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       if (!cpuAsked) opts.proofCpu?.leave();
       const waitedMs = clock.now() - startedAt, boundMs = waitBoundMs + cpuWaitedMs;
       if (waitedMs >= boundMs && !cpuShut) {
-        log(JSON.stringify({ step: "test_slot.wait_bound_exceeded", label, waitedMs, holders }));
+        recordWait({ step: "test_slot.wait_bound_exceeded", label, waitedMs, holders });
         return unslotted("wait_bound_exceeded", 1,
           `test slot WAIT BOUND EXCEEDED after ${Math.round(waitedMs / 1000)}s (${holders.join("; ")}); ran UNSLOTTED at --test-concurrency=1`);
       }
@@ -3514,7 +3528,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
       const report = queueReport(ahead);
       if (!announced) {
         announced = true;
-        log(JSON.stringify({ step: "test_slot.waiting", label, dir, holders, ...report?.fields }));
+        recordWait({ step: "test_slot.waiting", label, dir, holders, ...report?.fields });
       } else if (report) log(JSON.stringify({ step: "test_slot.queued", label, ...report.fields }));
       if (report) say?.(report.message);
       if (cpuShut) {

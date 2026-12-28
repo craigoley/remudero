@@ -10,7 +10,7 @@
  * A table row here makes one ledger reachable to the fix round of the check that names it, and
  * {@link judgeWriteOnlyBaselineEdit} judges the round's edit before it is pushed. The edit is
  * admitted only when every change is one of these:
- *  - a `writeOnly` debt entry removed (the debt list only shrinks);
+ *  - a `writeOnly` debt entry the ratchet calls stale at the head removed;
  *  - a `recordOnly` row removed;
  *  - a `recordOnly` row added or reworded for a step this PR introduces (emitted in src/ at the head,
  *    not emitted at the merge base, both read by the ratchet's own scanLedgerSteps, so a templated
@@ -22,7 +22,10 @@
  * the operator's. Floors and ceilings that grade falsifiers are never listed here. CI's own ratchet
  * still runs on the pushed head; this judge only decides what a fix round may push.
  */
+import { once } from "node:events";
+import { SHARE_ENV, Worker } from "node:worker_threads";
 import type { RemedyFileForGate } from "./ci-parity.js";
+import { threadName } from "./thread-names.js";
 
 /** One ledger a fix round may edit under {@link judgeWriteOnlyBaselineEdit}. `checks` are the CI check names whose
  *  red can be this ledger's gate: the write-only step reports under the bundled comment-load-ratchet check. */
@@ -136,13 +139,15 @@ export function recordOnlyStepsToCheck(beforeText: string, afterText: string, ma
  * (the head it would push). `main` is the ledger at the merge base with main: a value `after` shares with it is
  * main's and is admitted unjudged, so a round that merges origin/main is not refused main's own rows. `presence`
  * answers for every step {@link recordOnlyStepsToCheck} names; a step it does not answer for is refused, so an
- * unread presence never admits a row.
+ * unread presence never admits a row. Round callers supply the ratchet's `staleDebt`; the author judge
+ * omits it because it uses the result to identify and refuse every removal.
  */
 export function judgeWriteOnlyBaselineEdit(input: {
   before: string;
   after: string;
   main?: string;
   presence: ReadonlyMap<string, StepPresence>;
+  staleDebt?: ReadonlySet<string>;
 }): SelfServeEditVerdict {
   const before = parseLedger(input.before, `${WRITE_ONLY_LEDGER_BASELINE} at the PR head`);
   const after = parseLedger(input.after, `${WRITE_ONLY_LEDGER_BASELINE} at this round's head`);
@@ -164,6 +169,9 @@ export function judgeWriteOnlyBaselineEdit(input: {
   if (addedDebt.length > 0) reasons.push(`adds ${addedDebt.join(", ")} to "writeOnly"; the debt list only shrinks`);
   // A removal main already made reaches the round by merge, so it is main's, not a tightening this round served.
   const removedDebt = before.writeOnly.filter((step) => !debtAfter.has(step) && (main === undefined || mainDebt.has(step))).sort();
+  for (const step of removedDebt) {
+    if (input.staleDebt?.has(step) === false) reasons.push(`removes ${step} from "writeOnly", but the ratchet does not call it stale at this head`);
+  }
   const removedRecordOnly = Object.keys(before.recordOnly).filter((step) => !Object.hasOwn(after.recordOnly, step) &&
     (main === undefined || Object.hasOwn(main.recordOnly, step))).sort();
   const recordedSteps = Object.keys(after.recordOnly).filter((step) => before.recordOnly[step] !== after.recordOnly[step] &&
@@ -219,6 +227,30 @@ export async function readSrcAt(git: SelfServeGit, rev: string): Promise<{ path:
   });
 }
 
+/** Scan off the daemon loop. The merged ratchet worker already depends on this module. */
+async function scanDebtAt(git: SelfServeGit, rev: string): Promise<{ emitted: number; writeOnly: string[] }> {
+  const sources = await readSrcAt(git, rev);
+  const thread = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    import(workerData.ratchet).then(({ scanLedgerSteps }) => {
+      const { emitted, writeOnly } = scanLedgerSteps(workerData.sources);
+      parentPort.postMessage({ emitted: emitted.size, writeOnly });
+    });
+  `, {
+    eval: true, name: threadName("mergedRatchet"), execArgv: [], env: SHARE_ENV,
+    workerData: { ratchet: new URL("../../scripts/write-only-ledger-step-ratchet.mjs", import.meta.url).href, sources },
+  });
+  try {
+    const [scan] = await Promise.race([
+      once(thread, "message", { signal: AbortSignal.timeout(120_000) }),
+      once(thread, "exit").then(([code]) => { throw new Error(`the ledger step scan exited with code ${code} before it answered`); }),
+    ]);
+    return scan;
+  } finally {
+    await thread.terminate();
+  }
+}
+
 function refusalFor(path: string, reasons: readonly string[]): SelfServeRefusal {
   const text = [`${SELF_SERVE_BASELINE_CENSUS}: this round's edit of ${path} does not only tighten it, so it was not pushed:`,
     ...reasons.map((reason) => `  ${reason}`),
@@ -265,7 +297,25 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
       const atBase = await input.scan(await readSrcAt(git, base));
       for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
-    verdict = judgeWriteOnlyBaselineEdit({ before, after, main, presence });
+    const edit = { before, after, main, presence };
+    verdict = judgeWriteOnlyBaselineEdit(edit);
+    if (verdict.kind === "admitted" && verdict.removedDebt.length > 0) {
+      // Keep the ratchet's native parser loaded here while scan workers come and go.
+      // @ts-expect-error the executable .mjs ratchet has no declaration file.
+      const { parseBaseline, ratchetVerdict } = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
+      // Measure against the pre-edit list so removed entries are still visible to the ratchet.
+      const baseline = parseBaseline(before, `${input.priorHead}:${path}`);
+      const baseBaseline = parseBaseline(main, `${base}:${path}`);
+      const scan = await scanDebtAt(git, input.nextHead);
+      if (scan.emitted === 0) throw new Error("the ratchet found no emitted ledger steps");
+      const debt = { writeOnly: scan.writeOnly, baseline, baseBaseline };
+      let measured = ratchetVerdict(debt);
+      if (base !== input.nextHead && measured.unrecorded.length + measured.stale.length > 0) {
+        const baseWriteOnly = (await scanDebtAt(git, base)).writeOnly;
+        measured = ratchetVerdict({ ...debt, baseWriteOnly });
+      }
+      verdict = judgeWriteOnlyBaselineEdit({ ...edit, staleDebt: new Set<string>(measured.stale) });
+    }
   } catch (error) {
     verdict = { kind: "refused", reasons: [`could not read the edit to judge it: ${String((error as Error)?.message ?? error).slice(0, 300)}`] };
   }

@@ -8,9 +8,10 @@ import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative } from "node:path";
-import { parseSync, type CallExpression, type Module } from "@swc/core";
+import type { CallExpression, Module } from "@swc/core";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -807,6 +808,9 @@ function adoptionTokens(text: string): string[] {
 /** Collect imported bindings invoked as the right operand of a nullish coalescing callee. */
 function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
   const called = new Set<string>();
+  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and nearly
+  // every rmd command imports this module, the read-only inspection included.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
   let parsed: Module;
   try {
     parsed = parseSync(file.text, { syntax: "typescript", tsx: /\.[jt]sx$/.test(file.rel) });
@@ -1559,7 +1563,7 @@ export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
 export interface FixLineageCadencePorts {
   stateDir: string;
   clock?: Clock;
-  /** The `rmd fix-lineage-replay` entry over its production ports. It tells `onStopped` which hold stopped it. */
+  /** The `rmd fix-lineage-replay` entry over its production ports. It tells `onStopped` what stopped it. */
   replay: (argv: string[], onStopped: (reason: string) => void) => number | Promise<number>;
 }
 
@@ -1632,7 +1636,7 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
       sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
-      ...(code === 0 ? {} : { refusedReason: stopped !== undefined ? `the replay stopped because no worker may start: ${stopped}; a later run goes on`
+      ...(code === 0 ? {} : { refusedReason: stopped !== undefined ? `the replay stopped because ${stopped}; a later run goes on`
         : `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
       pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
         fullSets: sample.fullSets, buildNotReadCases: sample.buildNotRead }, ...mintFixLineageProposals(rows, ports.stateDir) };

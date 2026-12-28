@@ -8,7 +8,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { citation } from "./provenance.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
+import { catalogTaskContract, isOpsCatalogSourceLabel, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
 
 export function taskRecordInBase(
   worktreePath: string | undefined,
@@ -29,6 +29,18 @@ export type TaskRecordContract = CatalogTaskContract & {
   absentInWorktree?: true;
   pointerUnopenable?: true;
 };
+
+export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
+export type TaskRecordAbsentResolver = "worker-plan-lookup" | "worker-anchor";
+
+export function taskRecordAbsentFields(
+  taskId: string,
+  contract: TaskRecordContract | undefined,
+  workerRecordPath: string | undefined,
+): { task_id: string; resolver: TaskRecordAbsentResolver } | undefined {
+  if (contract?.absentInWorktree !== true) return undefined;
+  return { task_id: taskId, resolver: workerRecordPath === undefined ? "worker-plan-lookup" : "worker-anchor" };
+}
 
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
@@ -73,6 +85,11 @@ export function taskRecordDelivery(contract: TaskRecordContract | undefined): "p
 
 export function renderTaskRecordContext({ taskId, recordPath, recordAbsent, criteria, contract }: TaskRecordContextInput): string {
   if (contract !== undefined && taskRecordDelivery(contract) === "inline") return inlineContract(taskId, contract);
+  if (isOpsCatalogSourceLabel(recordPath)) {
+    return `- TASK ${taskId}'S OWN RECORD lives in the ops catalog and was not readable in this worktree. ` +
+      `Report the gap; do not search for a checkout path. ${citation(`plan#${taskId}`)}` +
+      renderCriteria(criteria ?? [], "Acceptance criteria, as dispatched");
+  }
   if (recordPath === undefined && recordAbsent === false) return "";
   if (recordPath === undefined && recordAbsent === true) {
     return `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. ` +

@@ -55,7 +55,7 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease, writeTestSlotLedgerRow } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, privateCopyIdentity, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
@@ -315,6 +315,28 @@ function readLiveLedgerRecords(ledgerPath: string): Array<Record<string, unknown
   return readLedgerUnionRecordsSync(dirname(ledgerPath), { maxRotations: 0, dedupe: false }).rows;
 }
 
+/** W1-T16241: the decision locks each in-process review lane holds, so the sweep that gives a stuck review up can free them.
+ *  Only the review's own settlement freed one before, and a review that never settles held its decision for good. */
+const laneDecisionLocks = new WeakMap<AbortSignal, Set<ReviewStatusLockHandle>>();
+
+function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
+  const lane = reviewLaneCancellation.getStore();
+  if (lane === undefined) return handle;
+  const locks = laneDecisionLocks.get(lane) ?? new Set<ReviewStatusLockHandle>();
+  laneDecisionLocks.set(lane, locks);
+  const held: ReviewStatusLockHandle = { path: handle.path, release: () => { locks.delete(held); handle.release(); } };
+  locks.add(held);
+  return held;
+}
+
+/** Release every decision lock `lane`'s review holds and say how many. Each handle releases once, so the given-up review's
+ *  own late release never removes the lock of the review that re-runs. */
+export function releaseLaneDecisionLocks(lane: AbortSignal | undefined): number {
+  const held = [...(lane === undefined ? [] : laneDecisionLocks.get(lane) ?? [])];
+  for (const lock of held) lock.release();
+  return held.length;
+}
+
 export type ReviewDecisionClaim =
   | { kind: "owned"; release: () => void; reopenedDegradedTerminal?: boolean }
   | { kind: "in_flight" }
@@ -509,7 +531,7 @@ export async function claimReviewDecision(opts: {
   const lockPath = join(dirname(opts.ledgerPath), "review-decision-claims", `${opts.digest.replace(":", "-")}.lock`);
   let handle: ReviewStatusLockHandle;
   try {
-    handle = await acquireReviewStatusLock(lockPath, { timeoutMs: 0, ...opts.lockOpts });
+    handle = heldByLane(await acquireReviewStatusLock(lockPath, { timeoutMs: 0, ...opts.lockOpts }));
   } catch (error) {
     if (error instanceof ReviewStatusLockTimeoutError) {
       if (retry) appendPlanLintRetryRow(opts.ledgerPath, retryRowIdentity(opts, retry), "refused", "another run holds the decision lock");
@@ -1140,10 +1162,8 @@ export function detectTestTheater(diff: string, readHead?: HeadFileReader): bool
   const newCases = addedDeclarations.filter(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
   const stands = (): boolean => readHead === undefined || !headClearsTheater({ tautologies, newCases }, NOOP_ASSERTION_RE, readHead);
   if (tautologies.length > 0) return stands();
-  // No new test case declared means nothing to judge (#3922; operator ruling 2026-09-04). A `+` declaration
-  // matching a `-` one (same file, callee, literal title) is a rewrite, not a new case (#20336); untitled ones
-  // count as new. Accepted cost: a deleted case replaced by an assertion-free twin reads as a rewrite
-  // (2026-11-22).
+  // A new case needs an added declaration (#3922). Same file, callee and literal title means a rewrite (#20336);
+  // untitled additions count as new. Accepted cost: an assertion-free twin can pass as a rewrite.
   if (newCases.length === 0) return false;
   const hasRealAssertion = addedTestLines.some(({ text }) => ASSERTION_RE.test(text));
   return !hasRealAssertion && stands();
@@ -1251,9 +1271,8 @@ export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undef
 
 const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
-/** Body shaped like a test-file path under any root: separates "undeclared root" (refuse) from "bare title".
- * Structurally total for this classifier: matching means path-shaped. Without it `src/foo.test.ts` silently
- * matched zero (W1-T3073). */
+/** Structurally total for this classifier: a match is path-shaped. Undeclared roots are refused before title
+ * matching, where paths such as `src/foo.test.ts` silently matched zero (W1-T3073). */
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const LITERAL_NODE_TEST_ARG = "--rmd-literal-node-test";
@@ -1380,11 +1399,8 @@ export function looksLikeProseDescription(body: string): boolean {
   return PROSE_PUNCTUATION_RE.test(trimmed);
 }
 
-/** Multi-clause narrative (two commas, or `"; "` with one): only this may degrade to `prose-no-match`
- * (W1-T14715). Every other title must resolve or fail (W1-T14658). A body that STARTS with a task id is one title
- * whatever its commas (W1-T18867). Mirrors task-linter.ts
- * `looksLikeScenarioNarrative`; test/a-task-id-prefixed-title-that-matches-nothing-fails-at-build.test.ts keeps
- * them agreeing. */
+/** Only multi-clause narratives (two commas, or `"; "` plus a comma) may yield `prose-no-match` (W1-T14715).
+ * Task-id prefixes always indicate titles (W1-T18867). Keep in sync with task-linter.ts's `looksLikeScenarioNarrative`. */
 function readsAsScenarioNarrative(body: string): boolean {
   if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false; // W1-T18867: a leading task id makes it one title
   const commas = (body.match(/,/g) ?? []).length;
@@ -2930,21 +2946,28 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   }
 }
 
-/** The rows of a proof's wait for a test slot that go to the ledger. W1-T18016: `waiting` when the wait starts, with the
- *  slot's holders. W1-T18395: the row that ends it, with `waitedMs`; a proof that got a slot at once writes neither. */
-const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.acquired", "test_slot.wait_bound_exceeded"]);
+/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` when the wait
+ *  starts, with the slot's holders. W1-T18395: the row that ends it, with `waitedMs`: this one, or the printed `acquired`.
+ *  A proof that got a slot at once writes none. */
+const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.wait_bound_exceeded"]);
 
 /** The pull request a proof runs for: its review's, else its lane's. */
 const proofPrUrl = (): string | null => proofReview.getStore()?.prUrl ?? reviewLanePr.getStore()?.prUrl ?? null;
 
-/** Prints a slot row, and ledgers one of a wait with the checkout under review. */
+/** W1-T16241: ledgers a proof's wait under its own review's run id, with the checkout under review. Any other slot row keeps the default. */
+function ledgerProofSlotRow({ step, ...fields }: Record<string, unknown>, checkout: string): void {
+  if (!PROOF_SLOT_WAIT_STEPS.has(step)) return writeTestSlotLedgerRow({ step, ...fields });
+  recordProofCpuWait(String(step), { ...fields, checkout, pr_url: proofPrUrl() });
+}
+
+/** Prints a slot row, and ledgers the slot a wait ended with, which the acquisition only prints. */
 function logProofSlotWait(line: string, checkout: string): void {
   process.stderr.write(`${line}\n`);
   let row: Record<string, unknown>;
   try { row = JSON.parse(line) as Record<string, unknown>; }
   catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
   const { step, ...fields } = row;
-  if (typeof step === "string" && PROOF_SLOT_WAIT_STEPS.has(step)) recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
+  if (step === "test_slot.acquired") recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
 /** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
@@ -2998,7 +3021,8 @@ export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<P
     let state: "waiting" | "running" = "waiting";
     let slot: TestSlotLease | undefined, admission: ProofCpuAdmission | undefined;
     try {
-      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd),
+        ledger: row => ledgerProofSlotRow(row, cwd) }) : undefined;
       admission = slot?.proofCpu;
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
@@ -3502,10 +3526,8 @@ export function refreshProofToolchain(
   }
 }
 
-/** W1-T17820: what identifies the install a proof run loads from, when a refresh would bring nothing new: a borrowed
- *  dependency generation, an install whose marker matches its own lockfile, or (W1-T18891) the checkout's own intact copy of a
- *  generation, which is what a review's checkout holds. Undefined when a refresh could change the packages, or when that
- *  cannot be told. */
+/** W1-T17820: identity of a borrowed generation, lockfile-matched install or intact local generation (W1-T18891).
+ * Returns undefined if refreshing could change dependencies or their identity is uncertain. */
 function settledToolchain(cwd: string): string | undefined {
   if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
   try {
@@ -3632,9 +3654,8 @@ export function argsScopedToFiles(w: TitleProofScope, files: readonly string[]):
   return [...w.args.slice(0, -(w.testRoots?.length ?? 1)), ...files];
 }
 
-/**
- * Every file below the proof's test folders, as repo-relative paths. With several folders (W1-T18663) one may be absent,
- * as a folder the change adds is at the base; when none can be read, or for any other fault, this throws. */
+/** Lists repo-relative test files. Missing folders are acceptable if another folder is readable (W1-T18663).
+ * Throws if every folder is missing or any read fails for another reason. */
 export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] {
   const roots = proofTestRoots(w);
   const files: string[] = [];
@@ -3652,9 +3673,8 @@ export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] 
   return files;
 }
 
-/** Choose files by observed title, then by titles that could render to it (W1-T18474); a single diff-named test
- * file wins, but only in a product with one folder: a title held in several folders runs in each (W1-T18663).
- * No candidate means "no-match" at once (never the whole suite). */
+/** Choose files by observed then renderable titles (W1-T18474). A single diff-named file wins only in a
+ * one-folder product (W1-T18663). No candidates means immediate no-match. */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const files = filesUnderProofRoots(w, cwd)
     .filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)e2e\//.test(file));
@@ -3911,9 +3931,7 @@ function installPinnedChromium(install: BrowserInstall): void {
   });
 }
 
-/** Three answers to "which test files could hold this name", kept distinct so "we could not look" never reads as
- * "no such test": `resolved`, `absent` (safe `no-match`), `unresolvable` (not evidence). `files` are the only
- * files whose titles could render the name (W1-T18474). */
+/** `resolved` lists files with renderable titles (W1-T18474); `absent` proves no match; `unresolvable` gives no evidence. */
 export type NameFilterResolution =
   | { status: "resolved"; files: string[] }
   | { status: "absent" }
@@ -4058,9 +4076,8 @@ function isTitleLiteralOfExistingTest(pattern: string, target: string, cwd: stri
   return /^test\("/.test(pattern) && !pattern.includes("\n") && target.startsWith("test/") && existsSync(join(cwd, target));
 }
 
-/** The worker's pre-push mirror of the reviewer's hard refusals (2026-09-29; 18 of 40 fix rounds were knowable
- * offline). Certain refusals only: absent title, missing test file, failing `grep:`. Holdouts never read; no
- * test runner (hooks/pre-push, W1-T3225). */
+/** Pre-push mirror of certain proof refusals: absent titles, missing test files and failing grep (W1-T3225).
+ * Runs without test runners or holdout reads. */
 export function certainHeadRefusals(
   criteria: readonly AcceptanceCriterion[],
   cwd: string,
@@ -4181,10 +4198,8 @@ function assertGrepTargetIsFile(args: readonly string[], cwd: string): void {
   if (isDirectory) throw new ProofTargetIsDirectoryError(target);
 }
 
-// ── A proof run is judged by its per-file summaries (2026-10-12, after #10894/#10918) ── A file calling
-// `process.exit(0)`, or registering no tests, reads as passing. A `--test` proof passes only when each named file
-// reached its summary (CI tally reporter as a `data:` URL). Not judged: whole-glob name-filtered runs and nonzero
-// exits.
+// A file proof requires each named file's tally summary: exit 0 alone can hide unrun tests (#10894/#10918).
+// The summary check excludes whole-glob name-filtered runs and nonzero exits.
 
 /** The slice of scripts/pure-test-pool.mjs (the test judge) the proof runner uses. A plain .mjs, so no types. */
 interface ProofJudge {
@@ -4691,9 +4706,8 @@ function pureTestNeverExecutedWrapperName(stdout: string): string | undefined {
   return wrapperName;
 }
 
-/** A file's own trivial TAP wrapper line (`ok N - test/foo.test.ts`) reporting itself when NONE of its internal tests
- * matched `--test-name-pattern` — not a real match, whichever way it reports. The WHOLE name is the path: a test title
- * that ends in one (`reads the ref in test/foo.test.ts`, W1-T18773) is a test. */
+/** Node's TAP wrapper names exactly the file when no internal title matches. A title ending in the path
+ * still counts as a test (W1-T18773). */
 function isFileWrapperResultName(name: string): boolean {
   return /^\S+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name.trim());
 }
@@ -4744,10 +4758,8 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
 /** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
 export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
-/** W1-T10919: true when a test runner's report shows it LOADED NO TEST FILE — the top-level TAP plan `1..0` or a
- *  node `# tests 0` with no top-level `ok`/`not ok` line, or Vitest's own "No test files found". A runner that
- *  loaded a file and matched no title still prints that file's top-level wrapper, so this never reads a worker's
- *  miss as an empty scope; and no output at all is no evidence either way. */
+/** Detects no loaded files via a top-level TAP plan of `1..0`, Node's `# tests 0` without a wrapper,
+ * or Vitest's "No test files found" (W1-T10919). A file wrapper or empty output cannot prove an empty scope. */
 export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
   if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
   if (/^(?:not )?ok \d+/m.test(stdout)) return false;
@@ -4842,9 +4854,8 @@ export const VITEST_TAP_PLAN_RE = /^1\.\.(\d+)\s*$/m;
  *  whatever the reason for the skip (name-filtered out, or `test.skip()` in the source). */
 export const VITEST_TAP_SKIP_RE = /#\s*SKIP\b/i;
 
-/** W1-T18683: the Vitest twin of {@link nodeTestTimedOutOnly}: the first timeout's diagnostic when, in a run that
- * finished, every failed test failed only by its own time limit. A suite or file that failed with no failed test under it
- * failed by itself (a hook, a load error), and an error of any other name is a real failure: both answer `undefined`. */
+/** Vitest counterpart to {@link nodeTestTimedOutOnly} (W1-T18683). Returns the first timeout diagnostic
+ * only when a finished run failed solely on test time limits. Hook/load errors and other failures yield undefined. */
 function vitestTestTimedOutOnly(stdout: string): string | undefined {
   const lines = stdout.split(/\r?\n/);
   const open: Array<{ indent: string; failed: boolean; timedOutBelow: boolean }> = [];
@@ -4972,10 +4983,8 @@ export interface ProofExecContext {
   diffFiles?: ReadonlySet<string>;
 }
 
-/** Relaxation (operator, 2026-09-29): on a plan-only head, a proof naming something absent that the diff doesn't
- * change (title, test file, grep target) is advisory, since no filing fix round could pass it (#6055 #6303 #6477
- * #6478 #6503 #7149). Ran-and-failed tests and changed files still refuse. Countable via {@link
- * FILING_FORWARD_ADVISORY}. */
+/** On plan-only heads, missing titles or targets untouched by the diff are advisory (operator, 2026-09-29).
+ * Failed executions and changed files still refuse. Counted by {@link FILING_FORWARD_ADVISORY}. */
 export const FILING_FORWARD_ADVISORY = "ADVISORY filing-head forward reference";
 
 function filingHeadForwardTarget(
@@ -5222,9 +5231,7 @@ export function judgeCriterion(
   /** WHY `reportSubstituted` is true -- consulted ONLY for the refusal's wording, never for the
    *  verdict. See {@link ReviewEvidence.reportSubstituteCause}. */
   reportSubstituteCause?: ReportSubstituteCause,
-  /** Which criterion text supplies floor keywords; the report is always the source scored, never the judged text.
-   * Claim rather than proof filename (#3665). TRAP: scoring claim+proof made coverage 1.0 always (W1-T2713,
-   * R-15). */
+  /** Supplies claim keywords for scoring the report. Adding proof keywords made coverage always 1.0 (W1-T2713, #3665). */
   floorKeywords: "proof" | "claim" = "proof",
   /** A syntactically valid implementation-worker refusal. It is advisory evidence with one
    * deterministic consequence: the worker may make its own criterion fail, never pass. */
@@ -5354,9 +5361,8 @@ export function judgeCriterion(
           /^tests\//.test(file) && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file));
       }
       proofSkip = undefined;
-      // Checked before spawning (W1-T456): an exact-path proof absent on head but declared by this diff's shard is
-      // a forward reference. Only on `planOnlyDiff` (W1-T3232, #4770, operator ruling 2026-09-09): on a build head
-      // it is unbuilt work (W1-T2737 iv).
+      // An exact head-absent path declared by this filing is a forward reference only on plan-only diffs (W1-T3232).
+      // On a build head it is unbuilt work (W1-T2737 iv).
       const filingScopeHead = execCtx.planOnlyDiff === true;
       const declaredProofTarget = execCtx.forwardReferenceFiles?.has(whitelisted.label) === true;
       const foreignBuildTest = whitelisted.kind === "test" && execCtx.filingBuildRepositoryDiffers === true;
@@ -5868,9 +5874,8 @@ function looksLikePath(token: string): boolean {
 const CHANGESET_CONTEXT_RE =
   /\b(?:diff|diffs|changed|changes|change|changeset|touch|touches|touched|modif\w*|edits?|edited|adds?|added|deletes?|deleted|removes?|removed|numstat|--stat|git\s+show|this\s+pr|the\s+pr)\b/i;
 
-/** (W1-T2534) Is the match inside an inline quoted span? A quotation is not an assertion (W1-T308). Counts
- * backtick/double quote on the match's line only. W1-T2549: the one predicate all arms share. TRAP: #3388,
- * #3408. */
+/** Shared inline-quote guard for every arm (W1-T2549). Counts backticks and double quotes on the match's line
+ * so quoted text cannot assert scope (W1-T2534, W1-T308). */
 function isInsideInlineQuote(report: string, index: number): boolean {
   const lineStart = report.lastIndexOf("\n", index - 1) + 1;
   const before = report.slice(lineStart, index);
@@ -6033,9 +6038,8 @@ function enumeratedTokenMatchesChangeset(token: string, diffFiles: readonly stri
   return byEmbed.length === 1;
 }
 
-/** The narrow falsifiable check (W1-T274): (a) file count, (b) absence claims (`no src/`, `plan-only`,
- * `data-only`), (c) files named in "exactly N files: ..." lists. Anything undecidable is silence. Why: #974,
- * #1025. */
+/** Checks file counts, absence claims and named files in exact-count lists (W1-T274, #974, #1025).
+ * Undecidable claims are ignored. */
 export function recognizeChangesetClaims(report: string, diffFiles: string[]): ChangesetClaimRecognition {
   const out: ChangesetClaimContradiction[] = [];
   const staleCounts: ChangesetClaimContradiction[] = [];
@@ -6358,7 +6362,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
-  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}` : undefined;
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
   const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
   /** The pinned plan files that hold `pattern`; the PR head is never searched. */
   const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
@@ -6907,9 +6911,8 @@ export function decisionsEntryProvenanceViolations(diff: string): string[] {
   return violations;
 }
 
-/** The pure verdict function. Fail-closed: empty criteria, any unmet criterion or test theater yield `failure`.
- * W1-T2472: the one definition of "plan-only", shared by {@link judgeReview} (W1-T205) and run-task.ts via
- * {@link planOnlyDiff}. */
+/** Empty criteria, unmet criteria or test theater yield failure. {@link planOnlyDiff} defines plan-only for
+ * review and run-task.ts (W1-T2472). */
 function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): boolean {
   if (diffFiles.length === 0 || !diffFiles.every(isInPlanScope) || enforcementData.length > 0) return false;
   return true;
@@ -7089,11 +7092,9 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     observations: () => records.map(record => ({ ...record, args: [...record.args] })) });
 }
 
-// ── W1-T14195: a verified mover removal is the one criteria-less PR the review admits ── `rmd move-task`
-// (plan-task-move.ts) opens removals with no task trailer or acceptance block (#20072). Exempt only if (a) the
-// public `plan-move-...-<epochMs>` head deletes exactly what the receipts name and (b) the ops half proves every
-// receipt. No I/O here (import cycle with the PR emitter). This prefix mirrors plan-task-move.ts MOVED_TO_TRAILER
-// (tested).
+// W1-T14195: a mover removal may omit criteria and trailer (#20072) only if the public `plan-move-...-<epochMs>`
+// head deletes exactly what the receipts name and the ops half proves every receipt.
+// This prefix mirrors plan-task-move.ts's MOVED_TO_TRAILER without importing it (cycle).
 export const MOVER_RECEIPT_PREFIX = "Remudero-Moved-To:";
 const MOVER_RECEIPT_LINE = /^Remudero-Moved-To: ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{40}) (\S+) path=(plan\/tasks\.d\/[^\s/]+\.yaml) blob=([0-9a-f]{40})$/;
 /** The head-ref prefix of every mover pull request (plan-task-move.ts MOVE_BRANCH_PREFIX; a test keeps the two in step). */
@@ -7995,9 +7996,7 @@ function planOnlySummary(criteriaCount: number, lint?: PlanLintOutcome): string 
   return `remudero-review: PASS — plan-only PR (${criteriaCount} criteria); lint-plan ran on its changed tasks (${checked}); no proof run`;
 }
 
-// ── Verdict stability (W1-T178) ── A re-review of an unchanged head whose floor still passes may not be worse
-// than before. Asymmetric by design (W1-T102, #177): only success to failure on the same sha is suppressed. Why:
-// #388, #395.
+// Re-review suppresses success-to-failure regressions only for the same SHA with a passing floor (W1-T178, W1-T102).
 
 /** The most recent `review.posted` verdict recovered from the ledger for a PR — {@link applyVerdictStability}'s
  * `prior` argument. */
@@ -8147,9 +8146,8 @@ export interface PriorPostedReviewLookup {
   archiveReader?: PriorReviewArchiveReader;
 }
 
-/** W1-T15806: each rotation after `afterRotation` with its `review.posted` rows, oldest first; `undefined` when any of
- *  them cannot be answered from kept rows, which sends the lookup back to the bounded union. review.ts cannot import
- *  sweep.ts, so the reader is handed in (sweep.ts builds it). */
+/** Later rotations and their `review.posted` rows, oldest first (W1-T15806). Missing kept rows yield undefined
+ * and trigger a bounded union lookup. sweep.ts injects the reader to avoid an import cycle. */
 export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string | undefined) =>
   Promise<{ rotations: ReadonlyArray<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> } | undefined>;
 
@@ -8693,10 +8691,8 @@ function applyCalibrationBand(
   };
 }
 
-/** Pure arm decision: non-success refuses; a CAPPED verdict refuses unconditionally unless `planOnly` (arms
- * without override, W1-T205, checked first) or an override (ledgered by {@link resolveAutoMergeArm}); uncapped
- * partial execution arms but names it (W1-T1020). Only then are `bands` applied via {@link applyCalibrationBand}
- * (policy.yaml ships empty; test/arm-calibration-bands.test.ts). */
+/** Refuse non-success first, then capped verdicts unless plan-only (W1-T205) or overridden (ledgered by
+ * {@link resolveAutoMergeArm}). Name uncapped partial execution (W1-T1020), then apply calibration bands. */
 export function decideAutoMergeArm(
   verdict: Pick<ReviewVerdict, "state" | "capped" | "planOnly"> &
     Partial<Pick<ReviewVerdict, "partiallyExecuted" | "executedProofCount" | "executableProofCount">>,
@@ -9138,9 +9134,8 @@ async function replayPublisher(
   return { trusted, canPublish, evidence };
 }
 
-/** The provenance gate: no status or an untrusted poster = `absent`, whatever its state (an untrusted success
- * can't rescue; an untrusted failure can't block). Trusted: its state, pending included (W1-T913).
- * Case-insensitive login. */
+/** Only a trusted, case-insensitive login supplies the status state, including pending (W1-T913).
+ * Missing or untrusted status is treated as absent. */
 export function resolveReviewProvenance(
   entry: ReviewStatusEntry | undefined,
   trustedLogin: string,
@@ -9590,10 +9585,9 @@ export function unknownReservationReads(findings: readonly TaskIdOwnershipFindin
   return (findings ?? []).flatMap((f) => (f.kind === "unknown" ? [{ id: f.id, reason: f.reason }] : []));
 }
 
-/** Failure summary that names the first unmet criterion (W1-T2/#18), within the status limit. Structural causes
- * preempt it in order: `criteriaTampered` (rule 15), changeset contradiction, unprovenanced decisions,
- * instrument entanglement (rule 25, only if nothing blocks; W1-T4602). `unmetClaims` is visible-only (W1-T166).
- * Two reasons: neither is dropped; a short one keeps all, the other takes the rest. */
+/** Status-length summary of the first unmet criterion, preempted by criterion tampering, changeset contradiction,
+ * unprovenanced decisions, then instrument entanglement if nothing blocks. Uses visible-only `unmetClaims`.
+ * Two reasons share the limit, letting a short one keep its full text. */
 function joinFailReasons(first: string, second: string): string {
   const separator = " — ";
   const budget = STATUS_DESC_MAX - FAIL_PREFIX.length - separator.length;
@@ -9818,9 +9812,8 @@ export function producerAnchorOf(clause: string | undefined, checkoutDir: string
   return { anchored: true, path: rel };
 }
 
-/** Prompt for a fresh, read-only REVIEW worker. It cannot post status (W1-T203 deny floor); it emits
- * `REVIEW_VERDICT` lines and the orchestrator posts. It verifies repo state, runs executable proofs in a
- * disposable head checkout, never edits the PR. */
+/** Read-only worker prompt: verify repo state, run proofs in a disposable head checkout, and emit
+ * `REVIEW_VERDICT` lines for the orchestrator to post (W1-T203). */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
   const narrative = reviewTaskNarrative(input.task);
   if (narrative === undefined) throw new Error("review task narrative is unavailable");
@@ -10189,10 +10182,8 @@ function stripQuotes(s: string, isProof = false): string {
  * bodyProofsAgainstRecord}). */
 const quotedProofAsWritten = new WeakMap<AcceptanceCriterion, string>();
 
-/** W1-T14913: every body criterion's proof as compared with its record's, index-aligned, under ONE reading for the whole
- *  body. A legacy body (rendered before W1-T14913, backslashes unescaped inside quotes) is read as written when its
- *  as-written proof set IS the record's; every other body is read as YAML decodes it. Never row by row: mixing the two
- *  readings would accept a body that neither complete reading matches (#20963's fourteenth review). */
+/** W1-T14913: compare proofs by index under one reading for the whole body. Use legacy raw text only if
+ * every raw proof matches the record. Otherwise use YAML-decoded text. Mixing readings can falsely accept (#20963). */
 export function bodyProofsAgainstRecord(criteria: readonly AcceptanceCriterion[], recordProofs: ReadonlySet<string>): string[] {
   const asWritten = criteria.map((c) => quotedProofAsWritten.get(c)?.trim() ?? c.proof.trim());
   const written = new Set(asWritten.filter((p) => p.length > 0));
@@ -10579,9 +10570,8 @@ export function filingSelfCreditCheck(body: string, introducedTaskIds: readonly 
   };
 }
 
-/** Author-time check over {@link acceptanceBlockDiagnostics} (W1-T952 ii); see {@link PR_AUTHORING_PATHS}. With
- * `expectedTaskId` the trailer is checked first (`findMergedByTrailer` credits it). Priority: no-header,
- * no-trailer, unparseable, empty-proofs. */
+/** Author-time {@link acceptanceBlockDiagnostics} check (W1-T952 ii). With `expectedTaskId`, check trailer
+ * credit up front. Diagnostic order: no-header, no-trailer, unparseable, empty-proofs. */
 export function acceptanceAuthorTimeCheck(
   body: string,
   opts: { expectedTaskId?: string; trailerResolves?: (taskId: string) => boolean } = {},
@@ -11441,9 +11431,8 @@ const BASE_READ_RETRY_DEFAULTS: BaseReadRetryPorts = {
   },
 };
 
-/** The median length in the live ledger of the reviews whose run id gives their start, which rotation cannot separate from
- *  their end. daemon.ts's `medianReviewRunMs` measures them alike and imports this module, so a test holds the two equal.
- *  An unreadable ledger is no history, and is named on stderr. */
+/** Median duration from live-ledger rows with timed run IDs, independent of claim rows that may rotate.
+ * Kept in sync with daemon.ts's `medianReviewRunMs`. An unreadable ledger is reported to stderr and supplies no history. */
 async function measuredReviewMedianMs(): Promise<number | undefined> {
   const lengths: number[] = [];
   let unread: string | undefined;
@@ -11465,13 +11454,10 @@ const BASE_READ_RETRY_PHASE = "base-read-retry";
 /** How often a wait looks at the load: a 1-minute average says little new any sooner. */
 const BASE_READ_LOAD_CHECK_MS = 60_000;
 
-/**
- * W1-T11154: `read`, run again after each {@link ReviewGitTimeout}. The wait is the timed-out attempt's own time, doubled per
- * attempt, and ends early once the load falls. Every retry starts within the median review length ({@link
- * BaseReadRetryPorts.medianReviewMs}; with none measured, one retry). Out of budget or cancelled, the last timeout is thrown.
- * The wait beats the review's heartbeat: a claim silent for {@link REVIEW_HEARTBEAT_SILENCE_FLOOR_MS} can be given to
- * another run. A claim that outlives {@link REVIEW_LOCK_TTL_MS} can too, and the verdict post checks that it is still held.
- */
+/** W1-T11154: retry {@link ReviewGitTimeout} with waits based on the timed-out attempt, doubling per retry
+ * and ending early when load falls. Start within the median review duration, or retry once without history.
+ * Cancellation or exhausted budget rethrows the last timeout. Retry waits maintain the heartbeat. A stale or
+ * expired claim may transfer to another run, so verdict posting rechecks ownership. */
 async function retryTimedOutBaseRead<T>(read: () => Promise<T>, headRef: string | undefined, ports: Partial<BaseReadRetryPorts>): Promise<T> {
   const { clock, sleep, load1, medianReviewMs, record } = { ...BASE_READ_RETRY_DEFAULTS, ...ports };
   const signal = reviewLaneCancellation.getStore(), beat = runningReviewBeat.getStore(), firstAt = clock.now();
@@ -11843,7 +11829,7 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^src/lib/security-merge-admission\\.ts$",
   "^\\.github/workflows/",
   // Semgrep source/engine trust policy controls which artifacts the security gate accepts.
-  "^\\.github/semgrep/source-build-policy\\.json$",
+  "^\\.github/semgrep/source-build-policy(?:-1\\.190)?\\.json$",
   "^scripts/[^/]*-ratchet\\.mjs$",
   "^scripts/diff-coverage\\.mjs$",
   "^scripts/[^/]*-baseline\\.json$",
@@ -11903,9 +11889,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
 
 const INSTRUMENT_SURFACE_RE = new RegExp(INSTRUMENT_SURFACE.join("|"));
 
-/** Deliberate exclusions from the {@link INSTRUMENT_SURFACE} completeness alarm (W1-T402), each with a non-blank
- * reason: verified non-instrument, or known gap with widening deferred. Never read by {@link
- * detectInstrumentEntanglement}. */
+/** Reasoned exclusions from the instrument completeness alarm (W1-T402), limited to verified non-instruments
+ * and known deferred gaps. {@link detectInstrumentEntanglement} does not read them. */
 export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "docs/docs-index.json":
     "Generated document inventory (paths, titles, summaries and search hints), not validation rule logic. " +
@@ -12763,9 +12748,8 @@ export function unkeyedLoosening(diff: string, file: string, direction: "lower" 
   return current === file && flush();
 }
 
-/** W1-T3133: classify one instrument change. `introduced` needs a new file plus a reader in this diff (W1-T2521).
- * `tightening` needs every changed line to drop a grandfather entry or move a number stricter. Otherwise
- * `undetermined`; a new key is allowed only for a source file this diff adds. */
+/** W1-T3133: `introduced` needs a new file and reader in this diff. `tightening` requires only removed
+ * allowances or stricter values, with new keys permitted for new source files. Otherwise `undetermined`. */
 function classifyInstrumentDiff(diff: string, diffFiles: string[], file: string): InstrumentChangeDirection {
   if (fileIsNewInDiff(diff, file)) {
     const stem = scriptStem(file);
@@ -12959,9 +12943,8 @@ export function detectInstrumentEntanglement(
   };
 }
 
-/** W1-T4811 (operator ruling 2026-09-22, W1-T2982): rename-only predicate over `git diff --raw -M`: every line an
- * `R100` between `plan/tasks.d/*.yaml` paths with unchanged blob ids and modes; anything else runs the full
- * matrix. */
+/** Rename-only (W1-T4811): every raw diff row must be R100 between plan shards with unchanged blob IDs and modes.
+ * Other changes run the full matrix. */
 export function isRenameOnlyDiff(raw: string): { renameOnly: boolean; reason: string } {
   const lines = raw.split("\n").filter((l) => l.trim().length > 0);
   if (lines.length === 0) return { renameOnly: false, reason: "the diff is empty" };
@@ -13228,9 +13211,8 @@ function planTasksCriterionFieldLines(lines: DiffLine[], kind: "add" | "del"): D
   return out;
 }
 
-/** Rule 15 predicate (W1-T58): a diff adds or removes a `claim:`/`proof:`/`satisfied_by:`/`kind:` line in a task
- * record (W1-T399, W1-T400 covers pure appends, #1295). Callers apply their own exemption. Exported for the
- * pre-push check (W1-T3040) so there is one predicate. */
+/** Rule 15 (W1-T58): detects task-record `claim:`, `proof:`, `satisfied_by:` or `kind:` edits, including pure appends.
+ * Callers, including pre-push (W1-T3040), apply their own exemptions. */
 export function criterionFieldTampered(diff: string): boolean {
   const lines = walkDiff(diff);
   const addedField = planTasksCriterionFieldLines(lines, "add").length > 0;
@@ -13307,9 +13289,8 @@ export function rubricAdvisorySection(rubric: RubricResult): string | undefined 
   );
 }
 
-/** `scope_violation` advisory as a PR-comment section (W1-T434); reads {@link scopeViolationFiles}'s result,
- * never recomputes. Advisory (W1-T401). TRAP: the push guard once refused the push and the evidence died with
- * the worktree. */
+/** Renders the existing {@link scopeViolationFiles} result as a `scope_violation` advisory (W1-T434).
+ * Refusing the push previously stranded the evidence in its worktree (W1-T401). */
 export function scopeAdvisorySection(advisories: readonly UnwiredAdvisory[] | undefined): string | undefined {
   const paths = (advisories ?? []).filter((a) => a.reasonCode === "scope_violation").flatMap((a) => a.symbols);
   if (paths.length === 0) return undefined;
@@ -13345,9 +13326,7 @@ export function unwiredExportAdvisorySection(advisories: readonly UnwiredAdvisor
   );
 }
 
-/** `inverse_scope` advisory as a comment section, from {@link inverseScopeUntouchedFiles}.
- * `unresolved_task_scope` is not rendered: {@link ReviewEvidence.openTaskDeclaredFiles} has no producer in
- * `src/`. */
+/** Renders {@link inverseScopeUntouchedFiles}. Omits `unresolved_task_scope` because its evidence has no source producer. */
 export function inverseScopeAdvisorySection(advisories: readonly UnwiredAdvisory[] | undefined): string | undefined {
   const paths = [
     ...new Set((advisories ?? []).filter((a) => a.reasonCode === "inverse_scope").flatMap((a) => a.symbols)),
@@ -13708,10 +13687,8 @@ export function reviewOwnerOrphaned(
   return !(opts.isPidAlive ?? defaultIsPidAlive)(claim.ownerPid);
 }
 
-/** W1-T15805 (invariant ended-owner-is-head-scoped): whether `runId` ended its review of `headSha` with a throw, read from
- *  its own `review.run_threw` row (W1-T15804). The row must name this run and this head; where it carries a PR url or an
- *  input digest, and the caller names one, they must agree, as for the claim's other settling rows. Another run's row, or
- *  the same run's row at another head, releases nothing. Reads no GitHub state. */
+/** W1-T15805: a `review.run_threw` row settles only its own run and head. PR URL and input digest must
+ * agree when supplied by both row and caller. Reads no GitHub state. */
 export function reviewRunThrew(
   lines: ReadonlyArray<Record<string, unknown>>, runId: string, headSha: string,
   scope: { prUrl?: string; reviewInputDigest?: string } = {},
@@ -14568,10 +14545,9 @@ async function decidePlanLintRetryPublication(
   }
 }
 
-/** The single posting path (W1-T228): lock, fresh ledger and lifecycle, {@link decideReviewStatusPost}; ledger
- * every attempt. W1-T135: catch exhausted or permanent {@link postReviewStatus} errors, ledger
- * `review.post_failed`, return `{posted:false}`. W1-T15030: below, the refusal when another run took over this
- * claim. */
+/** Single posting path (W1-T228): lock, refresh ledger and lifecycle, decide, then record every attempt.
+ * Permanent or exhausted post errors record `review.post_failed` and return `{posted:false}` (W1-T135).
+ * A transferred claim prevents posting (W1-T15030). */
 async function claimLostRefusal(opts: PostReviewStatusGuardedOpts): Promise<PostReviewStatusGuardedResult | undefined> {
   const taker = await opts.claimLost?.();
   if (taker === undefined) return undefined;
@@ -14733,10 +14709,8 @@ async function replaceOwnPending(opts: {
   }
 }
 
-/**
- * W1-T18701: posts this run's own claim again, so its status on GitHub shows another machine that the review is alive. Under
- * the review-status lock, and only while the live status is still this run's pending: a verdict is never written over.
- * Returns why nothing was renewed; never throws. */
+/** W1-T18701: renews this run's visible GitHub claim under the status lock only while its own pending
+ * status is live. Returns the reason on refusal and never throws. */
 export async function renewReviewClaimOnGitHub(opts: {
   owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
   lockOpts?: AcquireReviewStatusLockOpts;
@@ -14757,10 +14731,8 @@ export async function renewReviewClaimOnGitHub(opts: {
   }
 }
 
-/**
- * W1-T18701: renews a claim every {@link REVIEW_CLAIM_RENEW_MS} until the returned call stops it. It stops by itself after
- * {@link REVIEW_LOCK_TTL_MS}, so a review that hangs gives its pull request back too. The timer never holds the process open.
- */
+/** W1-T18701: renew every {@link REVIEW_CLAIM_RENEW_MS} until stopped or {@link REVIEW_LOCK_TTL_MS} expires.
+ * The timer never keeps the process open. */
 export function keepReviewClaimRenewed(renew: () => Promise<string | undefined>, onKept: (reason: string) => void,
   timing: { everyMs?: number; forMs?: number } = {}): () => void {
   const everyMs = timing.everyMs ?? REVIEW_CLAIM_RENEW_MS;
@@ -14785,9 +14757,8 @@ export interface ReleaseReviewClaimIo {
   post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
 }
 
-/** W1-T17032: a review withholding its verdict for another host gives its claim back (#22402). Own live pending
- * becomes `error` ({@link replaceOwnPending}); kept if taken over, or if the head's history has a
- * success/failure or is unreadable. Never throws. */
+/** W1-T17032: release a deferred review by replacing its own pending status with error. Keep the status
+ * if another owner took over or head history is terminal or unreadable. Never throws. */
 export async function releaseWithheldReviewClaim(opts: {
   owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
   /** Why the verdict was withheld: it opens with the host and the cause. */
@@ -15598,9 +15569,8 @@ export const REVIEW_CLAIM_RENEW_MS = 5 * 60_000;
  *  never heard of again, each holding its pull request for 14 to 72 minutes. */
 export const UNSEEN_REVIEW_CLAIM_SILENCE_MS = 3 * REVIEW_CLAIM_RENEW_MS;
 
-/** W1-T14764: rows besides terminal `review.posted` that settle a claim; mirrors sweep.ts
- * REVIEW_RUN_SETTLED_STEPS (not imported: cycle; test-checked). Error/pending posts stay re-claimable
- * (W1-T11930). */
+/** W1-T14764: claim-settling rows besides terminal `review.posted`. Mirrors sweep.ts's REVIEW_RUN_SETTLED_STEPS
+ * without an import cycle. Error and pending posts remain reclaimable (W1-T11930). */
 export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review.stood_down", "review.post_refused",
   "review.replay_input", "review.skipped_closed_lifecycle", "review.run_threw"]);
 
@@ -15660,6 +15630,8 @@ export interface ReviewClaimHeartbeats {
   phaseBounds: ReadonlyMap<string, { boundMs: number; gaps: number }>;
   /** When the rows were read: a beat written later is not in them, so silence is never measured past this instant. */
   readAtMs: number;
+  /** W1-T16241: every row the runs a caller asked for wrote, whatever its step, live and archived within the asked window. */
+  runRows?: ReadonlyArray<Record<string, unknown>>;
 }
 
 const REVIEW_CLAIM_HISTORY_STEPS = [REVIEW_HEARTBEAT_STEP, "review.posted", ...REVIEW_CLAIM_SETTLING_STEPS];
@@ -15717,15 +15689,26 @@ const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(is
 });
 
 /** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if
- * any file is unread: a missing newer beat would look silent. */
+ * any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a
+ * review in its proofs writes rows and no beat. */
 export async function readReviewClaimHeartbeats(
   ledgerPath: string, liveRows: ReadonlyArray<Record<string, unknown>>, readAtMs: number = systemClock.now(),
+  runs?: { ids: ReadonlySet<string>; windowMs: number },
 ): Promise<ReviewClaimHeartbeats | undefined> {
   const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), reviewClaimHistoryMemo, {
     step: REVIEW_CLAIM_HISTORY_STEPS, rotationWindowMs: REVIEW_LOCK_TTL_MS, minRotations: 48, dedupe: false,
     refuseIncomplete: true, readLiveRecords: () => liveRows,
   });
-  return read.ok ? reviewClaimHeartbeats(read.rows, readAtMs) : undefined;
+  if (!read.ok) return undefined;
+  const heartbeats = reviewClaimHeartbeats(read.rows, readAtMs);
+  if (runs === undefined) return heartbeats;
+  const ids = [...runs.ids].map((id) => JSON.stringify(id));
+  const own = await readLedgerUnionRawLinesAsync(dirname(ledgerPath), { rotationWindowMs: runs.windowMs, dedupe: false,
+    refuseIncomplete: true, keep: (line) => ids.some((id) => line.includes(id)) });
+  return own.ok ? { ...heartbeats, runRows: own.rawLines.flatMap((line) => {
+    try { return [JSON.parse(line) as Record<string, unknown>]; }
+    catch (error) { void error; return []; /* A torn line is no row a run wrote, and the rows beside it still count. */ }
+  }) } : undefined;
 }
 
 /** Heartbeat reading: `fresh` holds; `silent` and `checkout-vanished` release; undefined leaves the TTL and
@@ -15829,10 +15812,8 @@ export interface PostReviewPendingResult {
   heldByRun?: string;
 }
 
-/** The single pending-post entry (design a/d), called at detection before any work; {@link
- * postReviewStatusGuarded} supplies retry, lifecycle and identity. Never regress a terminal verdict for the same
- * input. Claims idempotent within {@link REVIEW_LOCK_TTL_MS} (W1-T3647) unless the owner is proven dead
- * (W1-T8088); unreadable clocks hold. */
+/** Posts pending at detection via {@link postReviewStatusGuarded}. Terminal verdicts for the same input
+ * cannot regress. Claims are idempotent within the TTL unless the owner is proven dead. Unreadable clocks hold. */
 export async function postReviewPending(opts: PostReviewPendingOpts): Promise<PostReviewPendingResult> {
   opts.signal?.throwIfAborted();
   const lifecycle = await readReviewLifecycle(opts.fetchLifecycle);

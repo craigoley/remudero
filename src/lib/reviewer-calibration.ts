@@ -51,7 +51,7 @@ import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
 import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
-import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP, type VerdictOutcomeKind } from "./verdict-calibration.js";
+import { settledVerdict, unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
 /** One case review's outcome, per model under test. Written by the pass; the cadence reads them back. */
 export const REVIEW_CALIBRATION_CASE_STEP = "review.calibration.case" as const;
@@ -74,6 +74,7 @@ export const CALIBRATION_ALPHA = 0.05;
 /** The Wilson interval's z: a 95% interval. */
 const WILSON_Z = 1.96;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CASE_ATTEMPTS = 3;
 
 export type CalibrationCaseKind = "escaped-defect" | "control";
 export type CalibrationMetric = "control-false-fail" | "escaped-detection";
@@ -106,6 +107,7 @@ export interface CalibrationOutcomeInput {
   head_sha: string;
   merge_sha: string;
   outcome: VerdictOutcomeKind;
+  fix_cites_task?: boolean;
 }
 
 /** What the live review of a head left: its pull request and, when named, the model that reviewed it. */
@@ -163,9 +165,10 @@ function shuffled<T>(items: readonly T[], seed: string): T[] {
 }
 
 /**
- * The cases of one epoch, from `verdict_calibration.outcome` rows. A head with a `reverted` or
- * `followup_fixed` row is an escaped defect (right verdict FAIL); a head whose only row is `clean` is a
- * control (right verdict PASS). Per risk level, every escaped defect enters, and the seed draws as many
+ * The cases of one epoch, from `verdict_calibration.outcome` rows, by {@link settledVerdict}. A head that was reverted, or
+ * whose task a later fix names, is an escaped defect (right verdict FAIL); a head whose only row is `clean` is a
+ * control (right verdict PASS). A head whose rows settle nothing has no known answer: it is dropped and named, never
+ * a control. Per risk level, every escaped defect enters, and the seed draws as many
  * of that level's controls. A head with no reviewed pull request is dropped and named.
  */
 export function buildCalibrationCases(
@@ -173,23 +176,28 @@ export function buildCalibrationCases(
   reviewed: ReadonlyMap<string, CalibrationReviewedHead>,
   seed: string,
 ): { cases: CalibrationCase[]; dropped: Array<{ headSha: string; reason: string }> } {
-  const byHead = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind> }>();
+  const byHead = new Map<string, { taskId: string; mergeSha: string; rows: CalibrationOutcomeInput[] }>();
   for (const o of outcomes) {
     if (!o.head_sha) continue;
-    const entry = byHead.get(o.head_sha) ?? { taskId: o.task_id, mergeSha: o.merge_sha, kinds: new Set<VerdictOutcomeKind>() };
-    entry.kinds.add(o.outcome);
+    const entry = byHead.get(o.head_sha) ?? { taskId: o.task_id, mergeSha: o.merge_sha, rows: [] };
+    entry.rows.push(o);
     byHead.set(o.head_sha, entry);
   }
   const dropped: Array<{ headSha: string; reason: string }> = [];
   const strata = new Map<string, { escaped: CalibrationCase[]; controls: CalibrationCase[] }>();
-  for (const [headSha, { taskId, mergeSha, kinds }] of [...byHead].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [headSha, { taskId, mergeSha, rows }] of [...byHead].sort(([a], [b]) => a.localeCompare(b))) {
     const head = reviewed.get(headSha);
     const prNumber = head ? prNumberOf(head.prUrl) : undefined;
     if (!head || prNumber === undefined) {
       dropped.push({ headSha, reason: "no review.posted row names this head's pull request" });
       continue;
     }
-    const escaped = kinds.has("reverted") || kinds.has("followup_fixed");
+    const settled = settledVerdict(rows);
+    if (settled === "unsettled") {
+      dropped.push({ headSha, reason: "a later fix changed the same files and does not name the task, so its right verdict is not known" });
+      continue;
+    }
+    const escaped = settled === "faulty";
     const risk = head.risk ?? "unknown";
     const c: CalibrationCase = {
       caseId: headSha, taskId, headSha, mergeSha, kind: escaped ? "escaped-defect" : "control",
@@ -252,8 +260,9 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
   const models = new Map<string, CalibrationModel>();
   const since = nowMs - CALIBRATION_MODEL_WINDOW_DAYS * DAY_MS;
   for (const row of rows) {
-    if (row.step === VERDICT_OUTCOME_STEP && typeof row.head_sha === "string" && isVerdictOutcomeKind(row.outcome)) {
-      outcomes.push({ task_id: String(row.task_id ?? ""), head_sha: row.head_sha, merge_sha: typeof row.merge_sha === "string" ? row.merge_sha : "", outcome: row.outcome });
+    const outcome = verdictOutcomeOf(row);
+    if (outcome !== undefined) {
+      outcomes.push(outcome);
       continue;
     }
     if (row.step !== "review.posted") continue;
@@ -337,7 +346,7 @@ export function readCalibrationEpoch(stateDir: string): CalibrationEpoch | undef
 export function calibrationProtocolText(epoch: number, seed: string): string {
   return [
     `reviewer calibration (W1-T12145) epoch ${epoch}, seed ${seed}`,
-    "cases: verdict_calibration.outcome heads; reverted or followup_fixed is an escaped defect (right verdict FAIL),",
+    "cases: verdict_calibration.outcome heads; reverted, or followup_fixed by a fix naming the task, is an escaped defect (right verdict FAIL),",
     "clean only is a control (right verdict PASS); per risk level every escaped defect and as many seeded controls",
     "metrics: false-FAIL rate on controls, detection rate on escaped defects, each a 95% Wilson interval with its count",
     `subscription cases only while the fleet is idle and every measured usage window is below ${IDLE_LIMIT_PCT}%`,
@@ -416,6 +425,19 @@ export function calibrationRunFromRow(row: Record<string, unknown>): Calibration
     costUsd: typeof row.cost_usd === "number" ? row.cost_usd : null, durationMs: typeof row.duration_ms === "number" ? row.duration_ms : 0,
     at: typeof row.at === "string" ? row.at : "", incumbent: row.incumbent === true, ...(typeof row.reason === "string" ? { reason: row.reason } : {}),
   };
+}
+
+/** Case/model pairs in one epoch that have a verdict or have used all their attempts. */
+export function finishedCalibrationPairs(runs: readonly CalibrationRun[]): Set<string> {
+  const finished = new Set<string>();
+  const attempts = new Map<string, number>();
+  for (const run of runs) {
+    const key = `${run.caseId}\0${modelKey(run)}`;
+    const count = (attempts.get(key) ?? 0) + 1;
+    attempts.set(key, count);
+    if (run.verdict !== null || count >= MAX_CASE_ATTEMPTS) finished.add(key);
+  }
+  return finished;
 }
 
 /** A rate over its count, with a 95% Wilson interval; `rate` and the bounds are null on an empty count. */
@@ -621,9 +643,9 @@ export function incidentRoleOf(model: CalibrationModel, incidents: readonly Cali
 }
 
 /**
- * Whether the current epoch must be kept over new escaped defects: a diverged model has a case it has not run, and its
- * pair with a baseline model is undecided on that case's metric. No count or bound is added: once the pair is decided,
- * or the diverged model has run every case, the 20-escaped-defect rule applies as it always did.
+ * Whether the current epoch must be kept over new escaped defects: a diverged model has a case with attempts left
+ * and no verdict, and its pair with a baseline is undecided on that case's metric. Once the pair is decided or all
+ * of the diverged model's cases are finished, the 20-escaped-defect rule applies.
  */
 export function incidentHoldsEpoch(
   epoch: Pick<CalibrationEpoch, "cases">,
@@ -752,21 +774,24 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
     refuse(`the ledger could not be read whole, so no case runs on a short count of earlier cases and spend: ${String((error as Error)?.message ?? error)}`);
     return { epoch: null, ran: 0, refused, scores: [], decisions: [] };
   }
+  // A case frozen on a fix that only changed the same files has no known answer, so it is not run and holds nothing up.
+  const unsettled = unsettledHeads(outcomes);
+  const answerable = (c: CalibrationCase): boolean => c.kind !== "escaped-defect" || !unsettled.has(c.headSha);
   const known = epoch === undefined ? new Set<string>() : escapedHeads(epoch.cases);
   const fresh = buildCalibrationCases(outcomes, reviewed, "count");
   const newEscaped = fresh.cases.filter((c) => c.kind === "escaped-defect" && !known.has(c.headSha)).length;
   const allRuns = prior.cases.map(calibrationRunFromRow).filter((r): r is CalibrationRun => r !== undefined);
   const recordedAll = (n: number) => decidedFromResultRows(prior.results, n);
   // W1-T16293: a model under an open divergence incident is measured only on the frozen cases, so a new epoch is not frozen
-  // over its unrun cases while its pair with a baseline model is undecided.
+  // over its unfinished cases while its pair with a baseline model is undecided.
   const incidents = deps.capacity === undefined || deps.divergenceIncidents === undefined ? [] : await deps.divergenceIncidents();
   let incidentHold = false;
   if (epoch !== undefined && incidents.length > 0 && newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS) {
     const held = epoch;
     const heldRuns = allRuns.filter((r) => r.epoch === held.epoch);
-    incidentHold = incidentHoldsEpoch(held, models, incidents,
+    incidentHold = incidentHoldsEpoch({ cases: held.cases.filter(answerable) }, models, incidents,
       withRecordedDecisions(calibrationPairDecisions(held, models, heldRuns), recordedAll(held.epoch)),
-      new Set(heldRuns.map((r) => `${r.caseId}\0${r.provider}:${r.model}`)));
+      finishedCalibrationPairs(heldRuns));
   }
   // The pass that freezes an epoch starts none of its cases: the protocol is registered strictly before the first one.
   const frozeThisPass = newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS && !incidentHold;
@@ -781,7 +806,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   }
   const current = epoch;
   const runs = allRuns.filter((r) => r.epoch === current.epoch);
-  const done = new Set(runs.map((r) => `${r.caseId}\0${r.provider}:${r.model}`));
+  const unavailableThisPass = finishedCalibrationPairs(runs);
   const nowMs = deps.clock.now();
   // The evaluator cap spans epochs: every cash case of the last 7 days counts, an unread cost at its reservation.
   let cashSpent = allRuns.filter((r) => billingOf(r) === "cash" && Date.parse(r.at) > nowMs - EVALUATOR_CAP_WINDOW_DAYS * DAY_MS)
@@ -792,12 +817,13 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   let decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
   let ran = 0;
   const startable = frozeThisPass ? 0 : deps.casesPerPass;
-  for (const c of current.cases) {
+  for (const c of current.cases.filter(answerable)) {
     for (const model of models) {
       if (ran >= startable) break;
       const billing = billingOf(model);
       const underIncident = billing === "subscription" ? incidentRoleOf(model, incidents) : undefined;
-      if (done.has(`${c.caseId}\0${modelKey(model)}`)) continue;
+      const pairKey = `${c.caseId}\0${modelKey(model)}`;
+      if (unavailableThisPass.has(pairKey)) continue;
       // A refusal blocks its own lane only: an idle-gate refusal never blocks a model under an incident, nor the reverse.
       if (underIncident === undefined ? blocked.has(billing) : blockedIncidentProviders.has(model.provider)) continue;
       if (!modelNeedsMetric(model, metricOf(c.kind), decisions, models)) continue;
@@ -835,7 +861,8 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       };
       deps.log(calibrationCaseRow(run));
       runs.push(run);
-      done.add(`${c.caseId}\0${modelKey(model)}`);
+      // A retry can start on the next pass, which rebuilds this set from the ledger.
+      unavailableThisPass.add(pairKey);
       ran += 1;
       decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
     }

@@ -171,3 +171,9 @@ Learnings used when offered: 22%. Dangling Why pointers: 1.
 - retire rules-must-sweep-the-existing-queue: Workers offered it have rarely used it, compared with other learnings.
 
 Learnings used when offered: 23%. Dangling Why pointers: 1.
+
+## Pass 2026-12-28T02:21:14.340Z
+
+- retire coverage-ratchet-refusals-repaired-by-hand: Workers offered it have rarely used it, compared with other learnings.
+
+Learnings used when offered: 22%. Dangling Why pointers: 1.

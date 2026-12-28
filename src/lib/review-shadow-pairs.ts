@@ -34,7 +34,7 @@ import {
   type CalibrationModel, type CalibrationModelScore, type CalibrationOutcomeInput, type CalibrationRun,
 } from "./reviewer-calibration.js";
 import { REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "./reviewer-health.js";
-import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP } from "./verdict-calibration.js";
+import { settledVerdict, VERDICT_OUTCOME_STEP, verdictOutcomeOf } from "./verdict-calibration.js";
 import { readClaudeProviderCapacity } from "./worker.js";
 import { comparisonEligibility, comparisonReservePercent, readCodexCapacity, type ProviderCapacity } from "./worker-provider.js";
 
@@ -311,16 +311,20 @@ export interface PairHistory {
 }
 
 /**
- * Which verdict a pair's later history shows right. The paired head merged and was reverted or follow-up fixed
- * (W1-T12425's `verdict_calibration.outcome`): FAIL. It merged and stayed clean: PASS. It did not merge, and a later
+ * Which verdict a pair's later history shows right. The paired head merged and was reverted, or a fix named its task
+ * (W1-T12425's `verdict_calibration.outcome`, read by {@link settledVerdict}): FAIL. It merged and stayed clean: PASS. It merged
+ * and a later fix only changed the same files: undecided. It did not merge, and a later
  * head of the same pull request was reviewed with a criterion met that a side failed at the paired head: the later
  * head fixed it, so FAIL. Anything else is undecided, and an undecided pair is never scored.
  */
 export function scorePair(pair: ShadowPair, history: PairHistory): PairDecision {
-  const kinds = new Set(history.outcomes.filter((o) => o.head_sha === pair.headSha).map((o) => o.outcome));
-  if (kinds.has("reverted")) return { decided: true, right: "FAIL", basis: "reverted" };
-  if (kinds.has("followup_fixed")) return { decided: true, right: "FAIL", basis: "followup_fixed" };
-  if (kinds.has("clean")) return { decided: true, right: "PASS", basis: "merged-clean" };
+  const outcomes = history.outcomes.filter((o) => o.head_sha === pair.headSha);
+  if (outcomes.length > 0) {
+    const settled = settledVerdict(outcomes);
+    if (settled === "sound") return { decided: true, right: "PASS", basis: "merged-clean" };
+    if (settled === "unsettled") return { decided: false, reason: "a later fix changed the same files and does not name the task, so it shows no fault" };
+    return { decided: true, right: "FAIL", basis: outcomes.some((o) => o.outcome === "reverted") ? "reverted" : "followup_fixed" };
+  }
   const failed = bothSidesFailedClaims(pair);
   for (const later of history.laterReviews) {
     if (later.prUrl !== pair.prUrl || later.headSha === pair.headSha || later.ts <= pair.startedAt) continue;
@@ -349,9 +353,12 @@ export function scoredPairRow(pair: ShadowPair, decision: Extract<PairDecision, 
   const side = (s: PairSide): Row => ({ provider: s.provider, model: s.model, verdict: s.verdict, right: s.verdict === decision.right });
   return {
     step: REVIEW_SHADOW_PAIR_SCORED_STEP, at, pr_url: pair.prUrl, head_sha: pair.headSha, right: decision.right, basis: decision.basis,
-    ...(decision.claim === undefined ? {} : { claim: decision.claim }), live: side(pair.live), shadow: side(pair.shadow),
+    ...(decision.claim === undefined ? {} : { claim: decision.claim }), ...(decision.basis === "followup_fixed" ? { fix_cites_task: true } : {}), live: side(pair.live), shadow: side(pair.shadow),
   };
 }
+
+/** Whether a scored row still counts. One written on a follow-up fix that is not known to name the task settled nothing. */
+const scoreStands = (row: Row): boolean => row.basis !== "followup_fixed" || row.fix_cites_task === true;
 
 /**
  * Per-model scores from scored pair rows, in {@link scoreCalibrationModel}'s shapes: a pair whose right verdict is
@@ -367,7 +374,7 @@ export function pairScores(rows: readonly Row[]): CalibrationModelScore[] {
     if (pair !== undefined) pairsByHead.set(`${pair.prUrl}\0${pair.headSha}`, pair);
   }
   for (const row of rows) {
-    if (row.step !== REVIEW_SHADOW_PAIR_SCORED_STEP || (row.right !== "PASS" && row.right !== "FAIL")) continue;
+    if (row.step !== REVIEW_SHADOW_PAIR_SCORED_STEP || (row.right !== "PASS" && row.right !== "FAIL") || !scoreStands(row)) continue;
     if (row.basis === "later-head-fixed") {
       // A later-head-fixed row written while one side met the claim decided a disagreement the head's merge outcome
       // alone decides: it counts for neither model. A row with no matching pair row is counted as before.
@@ -391,13 +398,12 @@ export function pairScores(rows: readonly Row[]): CalibrationModelScore[] {
 
 /** Every pair the rows hold that later history now decides and no scored row covers yet, as its scored row. */
 export function newlyScoredPairRows(rows: readonly Row[], at: string): Row[] {
-  const scored = new Set(rows.filter((r) => r.step === REVIEW_SHADOW_PAIR_SCORED_STEP).map((r) => `${String(r.pr_url)}\0${String(r.head_sha)}`));
+  const scored = new Set(rows.filter((r) => r.step === REVIEW_SHADOW_PAIR_SCORED_STEP && scoreStands(r)).map((r) => `${String(r.pr_url)}\0${String(r.head_sha)}`));
   const outcomes: CalibrationOutcomeInput[] = [];
   const laterReviews: PostedLiveReview[] = [];
   for (const row of rows) {
-    if (row.step === VERDICT_OUTCOME_STEP && typeof row.head_sha === "string" && isVerdictOutcomeKind(row.outcome)) {
-      outcomes.push({ task_id: String(row.task_id ?? ""), head_sha: row.head_sha, merge_sha: typeof row.merge_sha === "string" ? row.merge_sha : "", outcome: row.outcome });
-    }
+    const outcome = verdictOutcomeOf(row);
+    if (outcome !== undefined) outcomes.push(outcome);
     const live = postedLiveReviewOf(row);
     if (live !== undefined) laterReviews.push(live);
   }
