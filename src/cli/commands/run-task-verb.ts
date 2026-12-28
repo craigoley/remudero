@@ -47,6 +47,7 @@ import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
@@ -6237,6 +6238,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         (step, fields) => log(step, fields)),
       await prepareGithubEvidenceBlock(task, { repo: `${owner}/${task.repo}` }, (step, fields) => log(step, fields)),
     ].filter((block) => block !== "").join("\n");
+    // W1-T19586: half of the tasks find a map of the repository in their checkout. Shared by recon and implement.
+    const codeMapLine = await prepareCodeMapLine(task, { stateDir: dirname(ledgerPath), worktreePath, repo: `${owner}/${task.repo}` },
+      (step, fields) => log(step, fields));
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6260,7 +6264,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         config,
         prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
-          withPrerequisiteOutcomes("", ledgerEvidenceBlock),
+          withPrerequisiteOutcomes("", ledgerEvidenceBlock) + withPrerequisiteOutcomes("", codeMapLine),
       });
 
     let recon: WorkerResult | undefined;
@@ -6486,7 +6490,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const recordDelivery = taskRecordDelivery(workerContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       implementTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery, codeMapLine,
     );
     // An output-only contract, deliberately outside `# CONTEXT`; the manifest still hashes the exact prompt sent. The companion
     // anchor append keeps compaction from deleting the only syntax the deterministic judge honours.
