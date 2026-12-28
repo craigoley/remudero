@@ -27,7 +27,7 @@ const { buildRecoveryBody, decideDelivery, decideRecovery, main, markerFor, reso
   decideRecovery: (issues: Issue[] | undefined, marker: string) => Recovery;
   buildRecoveryBody: (input: { source: string; marker: string; runUrl?: string; when?: string }) => string;
   resolve: (
-    input: { source: string; label?: string; repo?: string; body: string },
+    input: { source: string; label?: string; repo?: string; body: string; env?: Record<string, string> },
     exec: (file: string, args: string[]) => string,
   ) => Recovery;
   main: (opts: Record<string, unknown>) => number;
@@ -81,7 +81,7 @@ test("W1-T3030 criterion 3 (falsifier): no matching issue is a no-op, not an err
 test("W1-T3030 criterion 3: the CLI reports the no-op and exits 0, so every green run may call it", () => {
   const calls: string[][] = [];
   const code = main({
-    argv: ["--resolved", "--source", "mutation-nightly"],
+    argv: ["--resolved", "--source", "mutation-nightly", "--repo", "o/r"],
     env: {},
     resolveFn: (a: { source: string }) => {
       calls.push(["resolve", a.source]);
@@ -96,7 +96,7 @@ test("W1-T3030 criterion 3: the CLI reports the no-op and exits 0, so every gree
 
 test("W1-T3030: --resolved does not require --title, which a green run has no reason to pass", () => {
   const code = main({
-    argv: ["--resolved", "--source", "clock-sweep"],
+    argv: ["--resolved", "--source", "clock-sweep", "--repo", "o/r"],
     env: {},
     resolveFn: () => ({ action: "close", number: 1, marker: markerFor("clock-sweep") }),
     log: () => {},
@@ -111,7 +111,7 @@ test("W1-T3030 (falsifier): a FAILED issue read closes nothing", () => {
   // "nothing to close", so the swallow may only ever produce the no-op.
   const seen: string[] = [];
   const out = resolve(
-    { source: "mutation-nightly", body: "b" },
+    { source: "mutation-nightly", body: "b", env: { GITHUB_ACTIONS: "true" } },
     (_file: string, args: string[]) => {
       seen.push(args[0]);
       if (args[0] === "issue" && args[1] === "list") throw new Error("network down");
@@ -125,7 +125,7 @@ test("W1-T3030 (falsifier): a FAILED issue read closes nothing", () => {
 test("W1-T3030 (falsifier): resolve() closes via comment-then-close, and only the matched number", () => {
   const argv: string[][] = [];
   const out = resolve(
-    { source: "mutation-nightly", body: "recovered" },
+    { source: "mutation-nightly", body: "recovered", env: { GITHUB_ACTIONS: "true" } },
     (_file: string, args: string[]) => {
       argv.push(args);
       if (args[0] === "issue" && args[1] === "list") {
@@ -196,7 +196,7 @@ test("W1-T3030: --resolved without --source is refused, naming the missing flag"
   const errs: string[] = [];
   let resolverCalled = false;
   const code = main({
-    argv: ["--resolved"],
+    argv: ["--resolved", "--repo", "o/r"],
     env: {},
     resolveFn: () => {
       resolverCalled = true;
@@ -213,7 +213,7 @@ test("W1-T3030: --resolved without --source is refused, naming the missing flag"
 test("W1-T3030: a throwing resolver exits non-zero and names the failure, never a silent success", () => {
   const errs: string[] = [];
   const code = main({
-    argv: ["--resolved", "--source", "clock-sweep"],
+    argv: ["--resolved", "--source", "clock-sweep", "--repo", "o/r"],
     env: {},
     resolveFn: () => {
       throw new Error("gh exploded");

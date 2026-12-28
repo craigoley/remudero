@@ -244,7 +244,10 @@ function deliver(t: TestContext, judged: Judged, open: OpenIssue[] = []): Delive
   );
   if (!existsSync(join(judged.work, "scripts"))) symlinkSync(join(REPO_ROOT, "scripts"), join(judged.work, "scripts"));
   const script = join(dirname(judged.work), "deliver.sh");
-  writeFileSync(script, stepBody(DELIVER));
+  // The step runs only in Actions, where alerts are staged. To drive the script's own marker dedup
+  // against the shim, this run is outside Actions, where the script needs a named repository.
+  const command = "node scripts/needs-human-issue.mjs";
+  writeFileSync(script, stepBody(DELIVER).replaceAll(command, `${command} --repo example/fleet`));
   const r = spawnSync("bash", [script], {
     cwd: judged.work,
     encoding: "utf8",
@@ -258,6 +261,7 @@ function deliver(t: TestContext, judged: Judged, open: OpenIssue[] = []): Delive
   }
   // POSITIVE CONTROL: the step reached the real script, which always lists open issues first.
   assert.ok(calls.some((c) => c.verb === "list"), `the delivery step never reached needs-human-issue.mjs: ${r.stderr}`);
+  assert.ok(calls.every((c) => c.head.includes(" --repo example/fleet")), "every issue call names the repository the run was given");
   const created = calls
     .filter((c) => c.verb === "create")
     .map((c) => /<!-- needs-human:(\S+) -->/.exec(c.text)?.[1] ?? "(no marker)");
