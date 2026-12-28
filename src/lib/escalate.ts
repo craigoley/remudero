@@ -2619,11 +2619,11 @@ export function escalationDestinationAt(stateDir: string | undefined): Escalatio
     const explicit = process.env[ESCALATION_REPOSITORY_ENV];
     if (explicit !== undefined && explicit !== "") {
       return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(explicit) && !/(^|\/)\.+(\/|$)/.test(explicit)
-        ? { outcome: "named", repository: explicit }
+        ? { outcome: "named", repository: explicit, checkPrivate: true }
         : { outcome: "unfiled", reason: `${ESCALATION_REPOSITORY_ENV} is not <owner>/<name>` };
     }
     const named = planDestinationRepository(stateDir);
-    if (named.outcome === "named") return { outcome: "named", repository: `${named.owner}/${named.repo}` };
+    if (named.outcome === "named") return { outcome: "named", repository: `${named.owner}/${named.repo}`, checkPrivate: true };
     return named.outcome === "off" ? { outcome: "unfiled", reason: NO_ESCALATION_ROUTE, unrouted: true }
       : { outcome: "unfiled", reason: `private-escalation-repository-unreadable: ${named.reason}` };
   };
