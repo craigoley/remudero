@@ -48,7 +48,7 @@ export interface StoredRecommendation extends InboxRecommendation {
   /** The repository and fixed main commit the writer read this advice against; absent from a legacy entry, which proves neither. */
   repository?: string;
   sourceCommit?: string;
-  /** The task record's identity on main (shard blob or monolith row hash); absent when the item names no task. */
+  /** The task record's file blob on main; absent when the item names no task. */
   shardBlob?: string;
   /** The task's independently stable identity when its record lives in the monolith. */
   recordIdentity?: string;
@@ -212,10 +212,10 @@ export function recommendationFor(proposal: { id: string; summary: string }, lan
     if (stored.repository !== source.repository) return undefined;
   } else {
     currentBlob = source.tasks[taskId];
-    const storedBlob = source.taskBlobs?.[taskId] ?? currentBlob;
-    if (currentBlob !== undefined ? stored.shardBlob !== storedBlob || (source.monolith.includes(taskId) && stored.recordIdentity !== currentBlob) : stored.shardBlob !== undefined || !source.monolith.includes(taskId) || stored.sourceCommit !== source.commit) return undefined;
+    const storedIdentity = source.monolith.includes(taskId) ? stored.recordIdentity : stored.shardBlob;
+    if (currentBlob !== undefined ? storedIdentity !== currentBlob : stored.shardBlob !== undefined || !source.monolith.includes(taskId) || stored.sourceCommit !== source.commit) return undefined;
   }
-  if (stored.sourceFingerprint !== recommendationFingerprint(proposal, lane, stored.recordIdentity ?? currentBlob)) return undefined;
+  if (stored.sourceFingerprint !== recommendationFingerprint(proposal, lane, currentBlob)) return undefined;
   const route = optionAction(stored.action, lane, proposal.id);
   return { ...servedFields(stored), ...(route ? { route } : {}) };
 }
@@ -683,8 +683,10 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
   const store = readRecommendationStore(path);
   for (const [id, stored] of Object.entries(store)) {
     const item = items.get(id);
-    if (item && recommendationTaskId(id) !== undefined && (stored?.shardBlob !== item.sourceBlob || (item.recordIdentity !== item.sourceBlob && stored?.recordIdentity !== item.recordIdentity))) {
-      // Keep historical bytes until a new qualified answer replaces them; current readers already omit the old blob.
+    const taskId = recommendationTaskId(id);
+    const storedIdentity = captured?.monolith.includes(taskId ?? "") ? stored?.recordIdentity : stored?.shardBlob;
+    if (item && taskId !== undefined && storedIdentity !== item.recordIdentity) {
+      // Keep historical bytes until a new qualified answer replaces them; current readers already omit the old record.
       tick.dropped += 1;
     }
   }
