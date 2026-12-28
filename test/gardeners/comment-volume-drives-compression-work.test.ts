@@ -174,3 +174,9 @@ test("a compression task names the checks that read comments and forbids a comme
   for (const [suite] of rationale.matchAll(/test\/[\w-]+\.test\.ts/g)) assert.ok(existsSync(join(REPO_ROOT, suite)), `${suite} exists`);
   assert.match(rationale, /test\/bound-kind-declared\.test\.ts/);
 });
+
+test("rewrap criterion 3: a filed compression task says that joining comment lines is not compression", () => {
+  const rendered = renderCommentCompressionShard({ file: "src/cli/commands/subject.ts", comments: 900 }, "W1-T999901");
+  const { rationale } = parse(rendered.text)[0];
+  assert.match(rationale, /Joining short comment lines into longer ones is not a compression: compressionPinBase refuses a file when it loses fewer words than lines/);
+});
