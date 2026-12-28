@@ -4224,7 +4224,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const union = await readSweepRepairHistory(ledgerPath, [pr]);
     if (!union.ok) return undefined;
     const rows = union.rows;
-    const facts = { taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha, ...contractRevisionFor(pr) };
+    const facts = { taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
+      // A moved head is adopted only when GitHub reads it as not conflicting; its view still carries the old head's merge state.
+      conflicted: pr.mergeState === "dirty" && !adoptedMovedFixHeads.has(pr), ...contractRevisionFor(pr) };
     return await readPriorRoundHold(rows, facts, { readAmendmentMergedAt, readCheckCompletions: () => readRequiredCheckCompletions(pr, true) });
   };
   const planRepairGitAsync = (dir: string) => async (args: string[]) =>
@@ -30394,7 +30396,8 @@ async function runSweepPinned(
     const contractRevision = pr.taskId !== undefined && priorRoundRuling(priorRoundHistory, taskId, pr.headSha) === "NEEDS_SCOPE"
       ? readWitnessContractRevision(pr.taskId) : undefined;
     const readCompletions = deps.readRequiredCheckCompletions;
-    return await readPriorRoundHold(priorRoundHistory, { taskId, prNumber: pr.prNumber, headSha: pr.headSha, contractRevision },
+    return await readPriorRoundHold(priorRoundHistory, { taskId, prNumber: pr.prNumber, headSha: pr.headSha, contractRevision,
+      conflicted: pr.mergeState === "dirty" },
       { readAmendmentMergedAt,
         readCheckCompletions: readCompletions === undefined ? undefined : () => readCompletions(pr, !deps.dryRun) });
   };
