@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
-import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
@@ -79,7 +79,7 @@ import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
 import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
-import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
+import { appendLedger } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -6196,16 +6196,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (unresolvedRecord) {
       log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
     }
-    const { workerRecordPath, recordPath, recordAbsent, opsContract, workerContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, workerContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    if (!opsContract && recordPath === undefined) {
-      const lookup = ctx.taskRecordLookup;
-      logTaskRecordAbsence(taskId, {
-        resolver: lookup && lookup.outcome !== "found" ? lookup.outcome
-          : workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
-        ...(lookup?.outcome === "unreadable" ? { reason: lookup.reason } : {}),
-      }, log, say);
-    }
+    const absentFields = taskRecordAbsentFields(taskId, workerContract, workerRecordPath);
+    if (absentFields) logTaskRecordAbsence(taskId, absentFields, log, say);
     const reconRecordContext = workerContract?.pointerUnopenable
       ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract })
       : "";
