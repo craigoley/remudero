@@ -38,6 +38,8 @@
 # 1798417174905). The ten gate-side ships on runs started before it (W1-T16718, W1-T19479, W1-T16410, W1-T16630, W1-T17447,
 # W1-T18611, W1-T18134, W1-T18138, W1-T18633, W1-T18647) are not excluded, and unmapped handed_off reads exactly 10. R155 read
 # 24 ships against 18 excluded and handed_off x6. The join still reads run start, not verdict time (DR-5). The falsifier does not match.
+# R157: the join excludes 0 runs, yet W1-T19610 (#25023) and W1-T19613 (#25025) merged gate-side on runs ended
+# handed_off, so two of the four unmapped handed_off are merged work. blocked x2 is now unmapped beside failed x3 and incomplete x6.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open
