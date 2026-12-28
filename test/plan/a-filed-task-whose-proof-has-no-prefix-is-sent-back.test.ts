@@ -65,15 +65,18 @@ test("plan gate grep-absent criterion 1: a removal proof that names its file is 
   assert.deepEqual(opsGateShapeProblems(task!), []);
 });
 
+/** The parser's own reason, which every refusal has quoted since W1-T19143. */
+const NO_FILE = /no `in <path>` clause — a `grep:` proof needs an explicit file target/;
+
 test("plan gate grep-absent criterion 2: a removal proof that names no file is refused by every pre-PR check", (t) => {
   for (const proof of ["grep-absent: obsolete counter", "grep-absent: obsolete counter in", "grep-absent: obsolete counter in src/hud.ts extra", "grep-absent: in src/hud.ts"]) {
     const drafted = inbox.lintDraftedFragment(record("NEW-1", proof), "P1").filter((v) => v.check === "proof-dialect");
     assert.equal(drafted.length, 1, `draft: ${proof}`);
     assert.equal(drafted[0]!.severity, "block");
-    assert.match(drafted[0]!.message, /needs an explicit `in <path>` clause/, proof);
+    assert.match(drafted[0]!.message, NO_FILE, proof);
     const filed = filedRefusals(t, proof);
     assert.equal(filed.length, 1, `filed: ${proof}`);
-    assert.match(filed[0]!, /needs an explicit `in <path>` clause/, proof);
+    assert.match(filed[0]!, NO_FILE, proof);
     const [task] = parseYaml(record("W1-T910", proof), { version: "1.1" }) as Record<string, unknown>[];
     assert.deepEqual(opsGateShapeProblems(task!), ["acceptance item 1 has a 'grep-absent:' proof that names no file"], proof);
   }
