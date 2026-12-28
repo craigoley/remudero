@@ -5,6 +5,12 @@ import { namesWithheldModel } from "./withheld-models.js";
 
 type Row = Record<string, unknown>;
 const ARMS = ["A", "B", "C", "D"] as const;
+/** The site's name for each arm; its reader (lib/fix-lineage.ts) refuses the whole file on any other name or key. */
+const SITE_ARMS = { A: "fresh", B: "fresh-notes", C: "fork", D: "other-lab" } as const;
+type SiteArm = typeof SITE_ARMS[keyof typeof SITE_ARMS];
+const ARM_ORDER: readonly SiteArm[] = Object.values(SITE_ARMS);
+const siteArm = (arm: unknown): SiteArm => SITE_ARMS[arm as keyof typeof SITE_ARMS];
+export const FIX_LINEAGE_SITE_SCHEMA = "fix-lineage-v1";
 /** PRIMARY CONTROL: withhold a public row with fewer than ten cases. */
 export const FIX_LINEAGE_MIN_CASES = 10;
 export const SITE_FIX_LINEAGE_FILE = "data/fix-lineage.json";
@@ -15,7 +21,8 @@ const median = (values: number[]): number | null => {
   return values.length ? (values[Math.floor((values.length - 1) / 2)]! + values[Math.floor(values.length / 2)]!) / 2 : null;
 };
 
-// Error details can contain private paths and prompts. Only the producer's bounded reason class leaves core.
+// Error details can contain private paths and prompts. Only the producer's bounded reason class leaves core,
+// in the letters and hyphens that the site takes.
 function skipReason(reason: string): string {
   const known = ["builder-model-unavailable", "reviewer-model-unavailable", "failed-review-criteria-unavailable",
     "other-lab-fix-model-unavailable", "builder-provider-is-not-claude", "builder-transcript-absent", "fix-worker-incomplete",
@@ -25,8 +32,8 @@ function skipReason(reason: string): string {
   if (known.includes(cls)) return cls;
   if (["claude", "codex", "cash"].includes(cls)) {
     const capacity = reason.slice(cls.length + 1);
-    if (["capacity-unread", "below-reserve", "unreadable"].includes(capacity)) return `${cls}:${capacity}`;
-    return `${cls}:capacity-unavailable`;
+    if (["capacity-unread", "below-reserve", "unreadable"].includes(capacity)) return `${cls}-${capacity}`;
+    return `${cls}-capacity-unavailable`;
   }
   return "other-unavailable";
 }
@@ -49,33 +56,31 @@ export function deriveFixLineageInput(lines: readonly Row[]) {
   let withheldRows = 0;
   const rows = [...pools.values()].flatMap(pool => {
     if (pool.length < FIX_LINEAGE_MIN_CASES) { withheldRows++; return []; }
-    const inputs = pool.flatMap(r => {
-      const tokens = r.tokens as Row | null;
-      // Input is provider-reported input, not total tokens (which would include output).
-      return tokens && measured(tokens.input) ? [tokens.input] : [];
-    });
-    return [{ arm: pool[0]!.arm as string, fixerModel: decisionModelsSiteId(pool[0]!.fixer_model as string), cases: pool.length,
-      nextReviewPasses: pool.filter(r => r.shadow_verdict === "pass").length,
-      regressedCriteriaCases: pool.filter(r => Array.isArray(r.regressed_criteria) && r.regressed_criteria.length > 0).length,
-      medianInputTokens: median(inputs), medianWallMinutes: median(pool.flatMap(r => measured(r.wall_ms) ? [r.wall_ms / 60_000] : [])) }];
-  }).sort((a, b) => a.arm.localeCompare(b.arm) || a.fixerModel.localeCompare(b.fixerModel));
-  const skips = new Map<string, { arm: string; reason: string; cases: number }>();
+    return [{ arm: siteArm(pool[0]!.arm), fixerModel: decisionModelsSiteId(pool[0]!.fixer_model as string), cases: pool.length,
+      passes: pool.filter(r => r.shadow_verdict === "pass").length,
+      // List price: a replay on a subscription costs no cash, but this is what its tokens are worth.
+      medianUsd: median(pool.map(r => r.notional_cost_usd).filter(measured)),
+      medianMinutes: median(pool.flatMap(r => measured(r.wall_ms) ? [r.wall_ms / 60_000] : [])) }];
+  }).sort((a, b) => ARM_ORDER.indexOf(a.arm) - ARM_ORDER.indexOf(b.arm) || a.fixerModel.localeCompare(b.fixerModel));
+  const skips = new Map<string, { arm: SiteArm; reason: string; count: number }>();
   for (const r of eligible) {
     if (typeof r.skipped_reason !== "string") continue;
     const reason = skipReason(r.skipped_reason), key = JSON.stringify([r.arm, reason]);
-    const count = skips.get(key) ?? { arm: r.arm as string, reason, cases: 0 };
-    count.cases++;
+    const count = skips.get(key) ?? { arm: siteArm(r.arm), reason, count: 0 };
+    count.count++;
     skips.set(key, count);
   }
-  const skipped = [...skips.values()].filter(r => { if (r.cases >= FIX_LINEAGE_MIN_CASES) return true; withheldRows++; return false; })
-    .sort((a, b) => a.arm.localeCompare(b.arm) || a.reason.localeCompare(b.reason));
+  const skipped = [...skips.values()].filter(r => { if (r.count >= FIX_LINEAGE_MIN_CASES) return true; withheldRows++; return false; })
+    .sort((a, b) => ARM_ORDER.indexOf(a.arm) - ARM_ORDER.indexOf(b.arm) || a.reason.localeCompare(b.reason));
   const pairs = fixLineagePairs(graded).filter(p => {
     if (p.pairs >= FIX_LINEAGE_MIN_CASES) return true;
     if (p.pairs > 0) withheldRows++;
     return false;
-  });
-  if (rows.length === 0 && skipped.length === 0) return { state: "withheld" as const, reason: "no-row-reaches-the-case-minimum" };
-  const times = replay.map(r => fixedClock(Date.parse(r.ts as string)).iso()).sort();
-  return { state: "derived" as const, input: { asOf: times.at(-1)!, windowStart: times[0]!, rows, pairs, skipped }, withheldRows };
+  }).map(p => ({ armA: siteArm(p.left), armB: siteArm(p.right), bothPass: p.bothPass, bothFail: p.bothFail,
+    onlyA: p.paidOnly, onlyB: p.controlOnly, mcnemarP: p.pValue }));
+  // The site has nothing to show without a graded row, and refuses the file.
+  if (rows.length === 0) return { state: "withheld" as const, reason: "no-row-reaches-the-case-minimum" };
+  const asOf = replay.map(r => fixedClock(Date.parse(r.ts as string)).iso()).sort().at(-1)!;
+  return { state: "derived" as const, input: { asOf, rows, pairs, skipped }, withheldRows };
 }
 export type FixLineageDerivation = ReturnType<typeof deriveFixLineageInput>;
