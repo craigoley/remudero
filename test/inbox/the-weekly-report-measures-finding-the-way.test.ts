@@ -129,8 +129,8 @@ test("W1-T19588 criterion 2: the weekly report compares both sides per provider 
   assert.match(said, /input tokens, claude: too few to compare, 1 build\(s\) with and 0 without/);
   assert.match(said, /stopped for missing scope: 0\.0% of 1 with the code map, 100\.0% of 1 without/);
   assert.match(said, /first review passed: 0\.0% of 1 with the code map, none without/);
-  assert.match(said, /before the first edit, claude with the code map: median 600 input tokens, 2 files opened, 2 searches that found nothing, over 1 build/);
-  assert.match(said, /before the first edit, codex without the code map: median 2500 input tokens, 2 files opened, 2 searches that found nothing, over 1 build/);
+  assert.match(said, /before the first edit, claude with the code map: median 600 input tokens, 2 files opened, 1 opened again, 2 searches that found nothing, over 1 build/);
+  assert.match(said, /before the first edit, codex without the code map: median 2500 input tokens, 2 files opened, 1 opened again, 2 searches that found nothing, over 1 build/);
   const kept = f.trial();
   assert.deepEqual(kept.builds.map((b) => [b.task, b.tokens]), [["W1-T1", 6], ["W1-T2", 40]], "Codex counts cached input inside its input");
 

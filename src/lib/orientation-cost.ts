@@ -497,7 +497,7 @@ function orientationLines(builds: readonly TrialBuild[], label: string): string[
       const head = `  before the first edit, ${provider} ${offered ? "with" : "without"} ${label}:`;
       const tail = unread > 0 ? `; ${unread} unmeasured (${[...new Set(own.flatMap((b) => b.found ? [] : b.unread ?? "transcript not read yet"))].join(", ")})` : "";
       lines.push(found.length === 0 ? `${head} unmeasured${tail}` : `${head} median ${median(found.map((f) => f.inputTokens))} input tokens, ` +
-        `${median(found.map((f) => f.filesOpened))} files opened, ${median(found.map((f) => f.emptySearches))} searches that found nothing, over ${found.length} build(s)${tail}`);
+        `${median(found.map((f) => f.filesOpened))} files opened, ${median(found.map((f) => f.filesReopened))} opened again, ${median(found.map((f) => f.emptySearches))} searches that found nothing, over ${found.length} build(s)${tail}`);
     }
   }
   return lines;
