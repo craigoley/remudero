@@ -7,6 +7,7 @@
  * the list below, with a reason. The check is by name, so a port that shares its name with another key of that file can
  * still hide here; it catches a removed or forgotten wire, not every one.
  */
+// @census-reads: src/lib/daemon.ts src/cli/commands/daemon.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
