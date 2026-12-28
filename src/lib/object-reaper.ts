@@ -10,6 +10,7 @@ import { type Clock, clockFromMillisFn, systemClock } from "./clock.js";
 import { readNamespaceBootMs } from "./dispatch-claim.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, readFileIfExists } from "./fs-race-safe.js";
+import { parseProcStat } from "./host-memory-ledger.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 
 /** How old an unreachable object must be before it is eligible. The SECOND of the two barriers:
@@ -1057,8 +1058,31 @@ function saveMaintenanceState(path: string, state: MaintenanceState): void {
 export type MaintenanceChild = { ok: true; stdout: string; warned?: true } |
   { ok: false; timedOut: boolean; error: string };
 
+/** The CPU time a process group has used so far, or undefined where `/proc` cannot say. */
+export function processGroupCpu(pgid: number, proc = "/proc"): number | undefined {
+  let names: string[];
+  // No /proc (macOS): progress is unknown, so the time limit alone decides, as it always did.
+  try { names = readdirSync(proc); } catch { return undefined; }
+  let spent: number | undefined;
+  for (const name of names) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    let raw: string;
+    // A process that ends while it is read has already handed its time to the parent that waited for it.
+    try { raw = readFileSync(join(proc, name, "stat"), "utf8"); } catch { continue; }
+    if (Number(raw.slice(raw.lastIndexOf(") ") + 2).split(" ")[2]) !== pgid) continue;
+    const cpu = parseProcStat(raw)?.cpu;
+    if (cpu !== undefined) spent = (spent ?? 0) + cpu.own + cpu.waited;
+  }
+  return spent;
+}
+
+/** Lets a child outlive `timeoutMs` for as long as each such stretch used CPU, up to `maxMs` in all. */
+export interface MaintenanceExtension { maxMs: number; cpu?: (pgid: number) => number | undefined; clock?: Clock }
+
 /** A private process group bounds Git and its descendants; Git owns the database lock. */
-export function runMaintenanceGit(repo: string, args: readonly string[], timeoutMs: number): Promise<MaintenanceChild> {
+export function runMaintenanceGit(
+  repo: string, args: readonly string[], timeoutMs: number, extend?: MaintenanceExtension,
+): Promise<MaintenanceChild> {
   return new Promise((resolve) => {
     const grouped = process.platform !== "win32";
     // Git can return zero when another maintainer owns its database lock. Its default
@@ -1090,7 +1114,23 @@ export function runMaintenanceGit(repo: string, args: readonly string[], timeout
     });
     child.on("error", (error) => { spawnError = error.message; });
     // W1-T9651: the group is signalled at a loop-available budget, so a held loop never stops a finished git.
-    const bound = boundChildByLoopTime({ kill: (kind) => (signal(kind as NodeJS.Signals), true) }, timeoutMs, { escalateAfterMs: 1000 });
+    // A stopped gc keeps none of its work, so on a busy host a large store could never finish inside one fixed limit.
+    const clock = extend?.clock ?? systemClock;
+    const startedAt = clock.now();
+    let spent = 0;
+    const stillWorking = (): boolean => {
+      if (!extend || child.pid === undefined || clock.now() - startedAt + timeoutMs > extend.maxMs) return false;
+      const now = (extend.cpu ?? processGroupCpu)(child.pid);
+      if (now === undefined || now === spent) return false;
+      spent = now;
+      return true;
+    };
+    const arm = (): ReturnType<typeof boundChildByLoopTime> => boundChildByLoopTime({ kill: (kind) => {
+      if (kind === "SIGTERM" && stillWorking()) { bound.cancel(); bound = arm(); }
+      else signal(kind as NodeJS.Signals);
+      return true;
+    } }, timeoutMs, { escalateAfterMs: 1000 });
+    let bound = arm();
     child.on("close", (code) => {
       process.removeListener("exit", teardown);
       const timedOut = bound.timedOut;
@@ -1320,7 +1360,7 @@ export async function runRepositoryMaintenance(
     let result: MaintenanceChild;
     maintenanceCommandsRunning++;
     try {
-      result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs);
+      result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs, { maxMs: policy.intervalMs });
     } finally {
       maintenanceCommandsRunning--;
     }
