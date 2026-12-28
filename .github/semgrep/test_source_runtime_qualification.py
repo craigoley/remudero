@@ -169,6 +169,12 @@ class SourceQualificationControls(unittest.TestCase):
 
     def test_mcp_missing_revised_partial_or_timeout_evidence_is_not_healthy(self):
         healthy = self.healthy_mcp_observations()
+        newest = copy.deepcopy(healthy)
+        newest["versions"]["semgrep"] = "1.190.0+remudero.1"
+        self.assertTrue(qualifier.validate_mcp_observations(newest)["mcpApiQualified"])
+        newest["versions"]["semgrep"] = "1.190.0"
+        with self.assertRaisesRegex(qualifier.QualificationBlocked, "IDENTITY"):
+            qualifier.validate_mcp_observations(newest)
         result = qualifier.validate_mcp_observations(healthy)
         self.assertTrue(result["mcpApiQualified"])
         self.assertFalse(result["runtimeQualified"])
