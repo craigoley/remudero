@@ -1,4 +1,4 @@
-import { copyFileSync, constants, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, copyFileSync, constants, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -264,7 +264,10 @@ export async function withLineageWorktree<T>(source: string, trial: FixLineageCa
           (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim() !== "HEAD") {
         throw new Error("arm-moved-its-detached-base");
       }
-      await git(["add", "-A", "--", ".", ":(exclude)node_modules"]);
+      // Kept out by the clone's own ignore file. OBSERVED 2026-12-27: git refuses an add that names `node_modules`, even to
+      // exclude it, when the repository ignores it, and every finished repair of this repository was thrown away here.
+      appendFileSync(join(dir, ".git", "info", "exclude"), "/node_modules\n");
+      await git(["add", "-A"]);
       await git(["-c", "user.name=Remudero replay", "-c", "user.email=replay@remudero.invalid",
         "commit", "--allow-empty", "--no-verify", "-m", "fix lineage replay"]);
       return { dir, sha: (await git(["rev-parse", "HEAD"])).trim() };
@@ -286,13 +289,13 @@ export interface FixLineagePorts {
   capacity: (provider: WorkerProviderId) => Promise<ProviderCapacity | undefined>;
   /** The reason no worker may start now (a fleet STOP or PAUSE), or `undefined`. */
   startHold?: () => string | undefined;
-  /** Told why the replay stopped, because its exit code can't carry the reason. */
+  /** Told why the replay stopped before its end, because its exit code can't carry the reason. */
   onStopped?: (reason: string) => void;
   otherModel: (provider: WorkerProviderId, prepared: PreparedLineageCase) => Promise<string | undefined> | string | undefined;
   transcript: (sessionId: string) => string | undefined;
   prepare: (trial: FixLineageCase) => Promise<PreparedLineageCase>;
   attempt: (trial: FixLineageCase, request: LineageArmRequest, prepared: PreparedLineageCase,
-    judge: (head: LineageArmHead | null, receipt: FixReceipt) => Promise<void>) => Promise<void>;
+    judge: (save: (() => Promise<LineageArmHead>) | null, receipt: FixReceipt) => Promise<void>) => Promise<void>;
   shadow: (trial: FixLineageCase, prepared: PreparedLineageCase, head: LineageArmHead, argv: string[]) => Promise<ShadowGrade>;
   log?: (message: string) => void;
   clock?: Clock;
@@ -419,15 +422,19 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
 
 /** An arm an earlier run settled is kept, under that run's id so its pairs still join. `held`: headroom still holds an arm
  * back, or no worker may start. `ran`: a worker was started for an arm now. `stopped`: why no worker may start; the next
- * arm and the next case would meet the same hold, so the run ends there. */
+ * arm and the next case would meet the same hold, so the run ends there. `fault`: the repairs were paid for and gave no
+ * verdict. That is likely true of the next one too, so the run ends, and the case is finished: kept, it would be the first
+ * case of every later run. */
 async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts):
-Promise<{ held: boolean; ran: boolean; stopped?: string }> {
+Promise<{ held: boolean; ran: boolean; stopped?: string; fault?: string }> {
   const earlier = rows.filter(row => row.step === armStep && row.case_key === trial.key);
   const caseRun = textOf(earlier.at(-1)?.run_id) ?? runId;
   const settled = new Map(earlier.filter(row => row.run_id === caseRun && settledArm(row)).map(row => [row.arm, row]));
   let held = false;
   let ran = false;
   let stopped: string | undefined;
+  let fault: string | undefined;
+  let judged = [...settled.values()].some(row => row.shadow_verdict != null);
   const common = { run_id: caseRun, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
     reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
   const clock = ports.clock ?? systemClock;
@@ -467,6 +474,7 @@ Promise<{ held: boolean; ran: boolean; stopped?: string }> {
     let receipt: FixReceipt | undefined;
     let grade: ReturnType<typeof recordGrade> | undefined;
     let lineageHead: string | undefined;
+    let saving = false;
     try {
       if (!reason && arm === "D") {
         const provider = trial.fixer && shadowProviderOf(trial.fixer.provider);
@@ -498,8 +506,12 @@ Promise<{ held: boolean; ran: boolean; stopped?: string }> {
             fork ? { provider: pin.provider, contextPrompt: "Continue from the sealed copy of the builder session." } : undefined;
           const request = { arm, pin, prompt, continuation, fork };
           workerRan = true;
-          await ports.attempt(trial, request, data, async (head, result) => {
+          await ports.attempt(trial, request, data, async (save, result) => {
+            // Kept before the repair is saved: the worker is paid for, whatever happens to its work.
             receipt = result;
+            saving = true;
+            const head = save && await save();
+            saving = false;
             lineageHead = head?.sha;
             if (result.notStarted) {
               workerRan = false;
@@ -522,13 +534,15 @@ Promise<{ held: boolean; ran: boolean; stopped?: string }> {
       }
     } catch (error) {
       // Not erased: the failure becomes this arm's skipped reason, written to its fix.lineage_replay row below.
-      reason = `${receipt ? "shadow-or-teardown" : "fix-attempt"}: ${errorMessage(error)}`;
+      reason = `${saving ? "fix-not-saved" : receipt ? "shadow-or-teardown" : "fix-attempt"}: ${errorMessage(error)}`;
       grade = undefined;
+      if (saving) fault = `a repair could not be saved: ${errorMessage(error)}`;
     }
     if (workerRan) attempted.push(arm);
     ran ||= workerRan;
     if (reason) skipped[arm] = reason;
     held ||= short;
+    judged ||= grade !== undefined;
     const tokens = receipt?.tokenUsageState === "observed" ? receipt.tokens : null;
     ports.writeRow({ ...common, step: armStep, arm, skipped_reason: reason ?? null,
       headroom_short: short, arm_attempted: workerRan, not_started: stopped ?? null,
@@ -538,11 +552,12 @@ Promise<{ held: boolean; ran: boolean; stopped?: string }> {
       ...(tokens ? cacheTokenLedgerFields(tokens) : {}), token_usage_state: receipt?.tokenUsageState ?? null,
       notional_cost_usd: receipt?.notionalCostUsd ?? receipt?.sdkReportedUsageRatedUsd ?? null,
       wall_ms: clock.now() - started });
-    if (stopped !== undefined) break;
+    if (stopped !== undefined || fault !== undefined) break;
   }
   held ||= stopped !== undefined;
+  if (fault === undefined && !held && attempted.length > 0 && !judged) fault = `no repair of ${trial.taskId} got a verdict`;
   ports.writeRow({ ...common, step: held ? heldStep : caseStep, arms_run: attempted, skipped_arms: skipped });
-  return { held, ran, stopped };
+  return { held, ran, stopped, fault };
 }
 
 function median(values: number[]): number | string {
@@ -640,7 +655,8 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
     let recorded = 0, held = 0, ran = 0;
     // Read before a case too, so a held fleet costs no reading of its pull request.
     let stopped: string | undefined;
-    const mayStart = () => (stopped ??= ports.startHold?.()) === undefined;
+    let fault: string | undefined;
+    const mayStart = () => fault === undefined && (stopped ??= ports.startHold?.()) === undefined;
     if (values.sample) {
       // A case that needs no worker (its evidence is missing) is recorded at no cost and takes no place. A held one takes a
       // place: the provider that is short for it is short for the next case too. This run's own rows count at once, so the
@@ -656,7 +672,7 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
         if (outcome.held) held++;
         else recorded++;
         if (outcome.held || outcome.ran) ran++;
-        stopped = outcome.stopped;
+        ({ stopped, fault } = outcome);
       }
     } else {
       for (const trial of pendingFixLineageCases(read, since, values.task ?? [])) {
@@ -664,14 +680,15 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
         const outcome = await replayCase(trial, read, runId, ports);
         if (outcome.held) held++;
         else recorded++;
-        stopped = outcome.stopped;
+        ({ stopped, fault } = outcome);
       }
     }
+    const why = fault ?? (stopped === undefined ? undefined : `no worker may start: ${stopped}`);
     log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` + (held > 0 ? `; ${held} held for a later run` : "") +
-      (stopped === undefined ? "" : `; stopped because no worker may start: ${stopped}`));
-    if (stopped === undefined) return 0;
-    ports.onStopped?.(stopped);
-    return FIX_LINEAGE_HELD_EXIT;
+      (why === undefined ? "" : `; stopped because ${why}`));
+    if (why === undefined) return 0;
+    ports.onStopped?.(why);
+    return fault === undefined ? FIX_LINEAGE_HELD_EXIT : 2;
   } catch (error) {
     // stderr by default: a detached cadence child keeps only that stream.
     (ports.log ?? console.error)(`fix-lineage-replay: ${errorMessage(error)}`);
