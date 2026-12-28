@@ -11,6 +11,12 @@ paid to discover, tagged with the run/PR that proved it. Rules:
 - Promptsmith injects the matching entries into a rendered prompt as cited
   CONTEXT (W1-T19), so a worker inherits what we already learned.
 
+## Refused review-post record and arm gate (W1-T19640)
+
+- W1-T13560 record-location: verified on `craigoley/remudero-ops` main in `plan/tasks.d/W1-T13560-a-refused-review-post-on-a-github-success-escalates-once-instead-of-re-arming.yaml` (blob `6f7ea651101d51bdafd641224f4dc454233a4b4f`); its first line is `- id: W1-T13560`. Ops main's `plan/tasks.yaml` is `[]`; this checkout's `origin/main` has only a reference in `plan/notes/criterion-record-census.md`, not the task record. [W1-T19640; GitHub main reads, 2026-12-28; public tree `eba0ddaa49ba44dc427595e6ee7000bcfc7cfff8`]
+- The W1-T13560 review-post refusal site is the disposition-table row in `src/lib/sweep.ts:16693–16711`: green checks, readable required contexts, GitHub review success, a review input digest, zero completed attempts for that input and `reviewPostRefused === true` route a PR with `mergesDirectlyAsPlanPr(pr) === false` to `blocked-ambiguous` / `escalated` before the `mergeable` row; its reason names the refused post and missing exact-input `review.posted` evidence. [W1-T19640; source grep/read at `eba0ddaa49ba44dc427595e6ee7000bcfc7cfff8`]
+- The arm path is `src/lib/arm-auto-merge.ts:3742` `armIfVerdictPermitsAsync` → `verdictArmGate` → the default `armAutoMergeDetailedAsync` → `armDetailedSteps`; the W1-T230 ledger gate at lines 1595–1603 reads the prior `review.posted` verdict for this task and PR, compares it with the freshly fetched live head via `decideArmFromLedgerVerdict`, and returns `ledger-refused` with `automerge.ledger_refused` when arming is refused. [W1-T19640; source grep/read at `eba0ddaa49ba44dc427595e6ee7000bcfc7cfff8`]
+
 ## Fix-round assertion scope (W1-T15332)
 
 - Step 2 exception: a fix round may sharpen or remove a main-held assertion only in a test named by its own acceptance proofs in LEARNINGS.md; assertions outside those named tests remain refused. W1-T15206 and W1-T15553 clarify W1-T15332: W1-T15206 establishes the narrow exception, and W1-T15553 supplies the enforcing guard. [W1-T15964]

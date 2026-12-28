@@ -74,8 +74,9 @@ export const MANIFEST_NAME = "manifest.json";
 /**
  * Bump this when the bundling recipe changes: a bundle from an older recipe must stop matching. 3: the bundled flag and
  * worker bundles. 4: keepNames, so a bundled function's stack frame carries its source name, not esbuild's renaming.
+ * 6: {@link STACK_MAP} runs first in every bundle.
  */
-export const RECIPE_VERSION = 5;
+export const RECIPE_VERSION = 6;
 /** The manifest layout this file writes and the only one {@link childEntryIsCurrent} accepts (2: per-entry `sha256`). W1-T8777's
  *  `workers` list is additive: a manifest without one holds no worker bundle, and recipe 3 already retires older builds. */
 export const MANIFEST_SCHEMA = 2;
@@ -141,6 +142,18 @@ function withRegularFile(path, use) {
 }
 
 /**
+ * The recipe `root`'s own copy of this script builds with. A daemon that started before a recipe bump also judges trees at
+ * newer commits, whose build only their own script makes: on 2026-12-28 it refused each of those for the older number it had
+ * loaded, so every review compiled all of src/ itself. The number is read as text and nothing of the tree is run. A tree
+ * without the script, or without a readable number, has this file's own recipe.
+ */
+function recipeOf(root) {
+  const text = readIfPresent(join(root, "scripts", "build-child-entries.mjs"))?.toString("utf8");
+  const named = text === undefined ? null : /^export const RECIPE_VERSION = (\d{1,9});$/m.exec(text);
+  return named ? Number(named[1]) : RECIPE_VERSION;
+}
+
+/**
  * The content hash a bundle is keyed to: every file under `<root>/src` (relative path and bytes),
  * the HASHED_ROOT_FILES, the recipe version and the esbuild version. Any edit, add, delete or
  * rename under src/ changes it. The absolute path of the tree does NOT enter it, so two worktrees
@@ -154,7 +167,7 @@ export function sourceHash(root, esbuildVersion = loadEsbuild(root).version, sta
     if (stats) stats.bytes_read += bytes === null ? 0 : Buffer.byteLength(bytes);
     return bytes;
   };
-  h.update(`recipe:${RECIPE_VERSION}\0esbuild:${esbuildVersion}\0`);
+  h.update(`recipe:${recipeOf(root)}\0esbuild:${esbuildVersion}\0`);
   const srcDir = join(root, "src");
   if (!existsSync(srcDir)) throw new Error(`no src/ directory under ${root}`);
   for (const file of listFiles(srcDir)) {
@@ -190,7 +203,7 @@ function sourceSignature(root, version) {
       files.push([name, "<absent>"]);
     }
   }
-  return JSON.stringify([RECIPE_VERSION, version, files]);
+  return JSON.stringify([recipeOf(root), version, files]);
 }
 
 /** One memo entry per root; a concurrent edit refuses the launch rather than caching a hash of a moving tree. */
@@ -265,6 +278,9 @@ function moduleUrlPlugin(bundleDir) {
   };
 }
 
+/** What every bundle runs before its own modules: the reader that maps its stacks without keeping the whole source map. */
+const STACK_MAP = "src/lib/bundle-stack-map.ts";
+
 /** Stands for an entry's own path in the banner its whole pass shares; each bundle's text gets its own path instead. */
 const ENTRY_MARK = "@@rmd-entry@@";
 
@@ -338,8 +354,11 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
     for (const { label, source } of wanted) {
       if (!existsSync(resolve(root, source))) throw new Error(`${label}: source ${source} does not exist under ${root}`);
     }
+    const stackMap = resolve(root, STACK_MAP);
     const { outputFiles } = await esbuild.build({
       absWorkingDir: root,
+      // A fixture tree without the module builds as before.
+      inject: existsSync(stackMap) ? [stackMap] : [],
       entryPoints: wanted.map(({ source, bundle }) => ({ in: resolve(root, source), out: basename(bundle, ".mjs") })),
       outdir: layout,
       outExtension: { ".js": ".mjs" },
@@ -462,7 +481,9 @@ function validManifest(root, outDir) {
   const manifest = readChildEntryManifest(root, outDir);
   if (!manifest) return notCurrent("no-manifest");
   if (typeof manifest !== "object" || Array.isArray(manifest)) return notCurrent("manifest-invalid");
-  if (manifest.schema !== MANIFEST_SCHEMA || manifest.recipe !== RECIPE_VERSION) return notCurrent("manifest-unsupported");
+  // The tree's own recipe counts beside this file's; the source hash then says whether the build is that tree's.
+  const supported = manifest.recipe === RECIPE_VERSION || manifest.recipe === recipeOf(root);
+  if (manifest.schema !== MANIFEST_SCHEMA || !supported) return notCurrent("manifest-unsupported");
   if (!Array.isArray(manifest.entries) || !SHA256_HEX.test(String(manifest.sourceHash))) return notCurrent("manifest-invalid");
   return { manifest };
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import type { AsyncIssueGateway } from "#src/lib/escalate.js";
 import { ingestWorkflowAlerts } from "#src/lib/workflow-alert-intake.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -14,6 +14,17 @@ import { headerLines, renderReport } from "#scripts/clock-sweep.mjs";
 import { deliverNewDrift, issueFor, parseNewDrift } from "#scripts/clock-sweep-deliver.mjs";
 // @ts-expect-error -- plain JavaScript workflow entry point.
 import { deliver, main, markerFor, resolve } from "#scripts/needs-human-issue.mjs";
+
+// Direct fake-gh cases model workflow delivery; the shipped CLI case opts out explicitly.
+let priorGithubActions: string | undefined;
+beforeEach(() => {
+  priorGithubActions = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+});
+afterEach(() => {
+  if (priorGithubActions === undefined) delete process.env.GITHUB_ACTIONS;
+  else process.env.GITHUB_ACTIONS = priorGithubActions;
+});
 
 type Issue = { number: number; title: string; body: string | null; labels: string[]; pull_request?: object };
 type Call = string[];
@@ -44,7 +55,7 @@ function openIssues(count: number, source: string, labels = ["needs-human"]): Is
 function fakeGh(issues: Issue[], opts: { failPage?: number; paged?: string } = {}) {
   const calls: Call[] = [];
   const exec = (_file: string, args: Call): string => {
-    calls.push(args);
+    calls.push(args.filter((arg, index) => arg !== "--repo" && args[index - 1] !== "--repo"));
     const flag = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
     const labelled = (label: string | null | undefined) => issues.filter((i) => !label || i.labels.includes(label));
     if (args[0] === "issue" && args[1] === "list") {
@@ -74,7 +85,7 @@ function cli(gh: ReturnType<typeof fakeGh>, args: string[]) {
   const said: string[] = [];
   const say = (m: string) => said.push(m);
   const code: number = main({
-    argv: args, env: {}, log: say, error: say,
+    argv: [...args, "--repo", "o/r"], env: {}, log: say, error: say,
     deliverFn: (a: object) => deliver(a, gh.exec), resolveFn: (a: object) => resolve(a, gh.exec),
   });
   return { code, said: said.join("\n"), writes: gh.writes() };
@@ -216,9 +227,12 @@ function shipped(t: TestContext, args: string[]) {
     { when: "api --paginate", stdout: rows.map((row) => JSON.stringify({ ...row, pull_request: null })).join("\n") },
   ], { parent: dir });
   const env = { ...process.env, PATH: `${shim.dir}:${process.env.PATH}`, GITHUB_ACTIONS: undefined, RMD_WORKFLOW_ALERT_FILE: undefined };
-  const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "needs-human-issue.mjs"), ...args], { cwd: REPO_ROOT, env, encoding: "utf8" });
+  const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "needs-human-issue.mjs"), ...args, "--repo", "o/r"], { cwd: REPO_ROOT, env, encoding: "utf8" });
   assert.ifError(result.error);
-  const calls = shim.calls().filter((call) => /^(?:issue|api) /.test(call));
+  const sent = shim.calls().filter((call) => /^(?:issue|api) /.test(call));
+  // The repository is proved on every call here; the tests then compare the rest of each command.
+  for (const call of sent) assert.match(call, /^(?:issue (?:list|(?:comment|close) \d+) --repo o\/r(?: |$)|api --paginate repos\/o\/r\/issues\?)/);
+  const calls = sent.map((call) => call.replace(" --repo o/r", "").replace("repos/o/r/", "repos/{owner}/{repo}/"));
   return { ...result, calls };
 }
 

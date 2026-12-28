@@ -25,6 +25,7 @@ import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, readOutsideRunModeAsync, armIfVerdictPermitsAsync, mergeTargetFromPrUrl, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
@@ -2961,8 +2962,12 @@ export async function runReview(host: ReviewCommandHost, args: {
           diff, config: args.config, outDir: join(snapshot.cwd, ".git", "rmd-review-visual"),
           headCheckoutDir: args.headCheckoutDir, baseCheckoutDir: args.baseCheckoutDir,
         });
+        // W1-T19587: the map of this head, beside the build's own; the clone's exclude keeps the checkout clean.
+        const codeMapLine = await prepareCodeMapLine(task,
+          { stateDir: dirname(args.ledgerPath), worktreePath: snapshot.cwd, repo: `${owner}/${repo}`, lane: "review" }, log);
         const prompt =
           buildReviewPrompt({
+            codeMapLine,
             task: { id: task.id, acceptance: criteria, ...narrative },
             prUrl,
             owner,
@@ -4939,16 +4944,23 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const openTaskIds: Set<string> | undefined = undefined;
   // W1-T2462/W1-T2432: read plan criteria from the PR head so the checked-out plan cannot hide a new shard.
   const fetchHeadStartedAt = systemClock.now();
+  let fetchHeadError: unknown;
   try {
     await fetchHead(subjectRepoDir, view.number, view.headRefOid);
-    // A rewritten branch no longer holds the pinned commit, so it is fetched by its own sha.
-    if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
-    recordStartPhase("fetch_head", fetchHeadStartedAt);
   } catch (e) {
-    recordStartPhase("fetch_head", fetchHeadStartedAt, e ?? "thrown");
-    void e;
-    // Swallowed on purpose — see above. The materializer's own fetch names a real outage.
+    // Best effort: the materializer's own fetch names a real outage.
+    fetchHeadError = e ?? "thrown";
   }
+  if (judgesMovedHead) {
+    // The pinned commit may still be available by SHA after the PR ref moves or its fetch fails.
+    try {
+      await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
+    } catch (e) {
+      // The phase records one error class, so keep the original PR-ref failure if both fetches failed.
+      fetchHeadError ??= e ?? "thrown";
+    }
+  }
+  recordStartPhase("fetch_head", fetchHeadStartedAt, fetchHeadError);
   let resolverDivergence: PlanCriteriaAtHeadDivergence | undefined;
   let mainPlanDivergence: PlanCriteriaAtHeadDivergence | undefined;
   let ownTaskRecordMissing = false, headTaskResolved = false;

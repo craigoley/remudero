@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawn as spawnChild, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { constants as fsConstants, accessSync, appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import { codexManagedDenyReadPaths, codexPromptOnlyCwd, underManagedDenyRead, withoutManagedDeniedReadRoots } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
@@ -3884,6 +3885,7 @@ interface WorkerCommandHook {
   type: "command";
   command: string;
   timeout?: number;
+  onFailure: "block";
 }
 
 interface WorkerPreToolUseHook {
@@ -3899,6 +3901,8 @@ interface WorkerPreToolUseHook {
  *
  * Fail closed on an unreadable hook shape. A worker policy without its floor is not a weaker but
  * acceptable profile: it is a different authority boundary.
+ *
+ * A judge may pass the committed template, whose hooks directory is a placeholder: it is the `hooks/` beside `settings/`.
  */
 export function codexPreToolUseProfile(settingsFile: string): string[] {
   const settings = validateWorkerSettingsFile(settingsFile);
@@ -3925,8 +3929,9 @@ export function codexPreToolUseProfile(settingsFile: string): string[] {
         }
         return {
           type: "command",
-          command: commandHook.command,
+          command: commandHook.command.replaceAll("${HOOKS_DIR}", () => join(dirname(dirname(settingsFile)), "hooks")),
           ...(commandHook.timeout === undefined ? {} : { timeout: commandHook.timeout }),
+          onFailure: "block",
         };
       }),
     };
@@ -3937,7 +3942,7 @@ export function codexPreToolUseProfile(settingsFile: string): string[] {
       const commands = entry.hooks
         .map((hook) =>
           `{type=${JSON.stringify(hook.type)},command=${JSON.stringify(hook.command)}` +
-          `${hook.timeout === undefined ? "" : `,timeout=${hook.timeout}`}}`,
+          `${hook.timeout === undefined ? "" : `,timeout=${hook.timeout}`},onFailure=${JSON.stringify(hook.onFailure)}}`,
         )
         .join(",");
       return `{matcher=${JSON.stringify(entry.matcher)},hooks=[${commands}]}`;
@@ -5868,12 +5873,16 @@ export function withCashReservationObserver<T>(observer: (requestId: string) => 
   return cashReservationObserver.run(observer, replay);
 }
 
-/** Capture the API-key Claude fence before the SDK changes async scope. */
-export function captureClaudeApiLaunchObserver(): ((env: NodeJS.ProcessEnv) => void) | undefined {
+/** KIND: BACKSTOP. Bound long worker Bash calls, including calls without an explicit timeout. */
+export const WORKER_BASH_MAX_TIMEOUT_MS = 1_800_000;
+
+/** Configure Bash timeouts and capture the API-key fence before the SDK changes async scope. */
+export function captureClaudeApiLaunchObserver(): (env: NodeJS.ProcessEnv) => void {
   const observe = cashReservationObserver.getStore();
-  if (!observe) return undefined;
   return (env) => {
-    if (env.ANTHROPIC_API_KEY) observe(`claude-api-launch-${randomUUID()}`);
+    env.BASH_MAX_TIMEOUT_MS ??= String(WORKER_BASH_MAX_TIMEOUT_MS);
+    env.BASH_DEFAULT_TIMEOUT_MS ??= env.BASH_MAX_TIMEOUT_MS;
+    if (env.ANTHROPIC_API_KEY) observe?.(`claude-api-launch-${randomUUID()}`);
   };
 }
 
@@ -5952,6 +5961,8 @@ export interface OpenWeightSpawnArgs {
   effort?: string;
   maxTurns?: number;
   tools?: string[];
+  /** Worktree directories write_file may create files in; absent adds no scope limit. */
+  writeScope?: readonly string[];
   runId?: string;
   taskId?: string;
   /** Opt-in structured output, e.g. "json_object". Honoured only by a deployment that
@@ -6638,6 +6649,28 @@ function openWeightTools(
     }));
 }
 
+/** Why `Write` may not touch `candidate`, or undefined when it resolves strictly inside a scoped directory of `cwd`.
+ *  Symlinks are resolved first, and anything that cannot be resolved is refused. */
+export function writeScopeRefusal(cwd: string, writeScope: readonly string[], candidate: unknown): string | undefined {
+  const refusal = `Write is limited to ${writeScope.map((dir) => `${dir}/`).join(", ")} in this worktree (W1-T15434); ` +
+    "change an existing file elsewhere with Edit";
+  if (typeof candidate !== "string" || candidate === "" || candidate.split(sep).includes("..")) return refusal;
+  try {
+    const root = fs.realpathSync(cwd);
+    let existing = resolve(root, candidate);
+    const missing: string[] = [];
+    while (fs.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
+      missing.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+    const target = join(fs.realpathSync(existing), ...missing);
+    return writeScope.some((dir) => target.startsWith(join(root, dir) + sep)) ? undefined : refusal;
+  } catch (error) {
+    // Fails closed: an unresolvable path is refused, and the refusal names why.
+    return `${refusal}: ${String(error)}`;
+  }
+}
+
 /** W1-T6106: the open-weight write tools' path — contained like a read, and never the worktree's `.git`
  *  entry, which a host git call would otherwise follow. hooks/ stays writable: it is product source here, and
  *  the host never executes the worktree's copy. */
@@ -6675,7 +6708,7 @@ function objectArguments(raw: unknown): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
-async function executeOpenWeightTool(
+export async function executeOpenWeightTool(
   name: string,
   args: Record<string, unknown>,
   cwd: string,
@@ -6684,6 +6717,7 @@ async function executeOpenWeightTool(
   runCheck: ((input: OpenWeightCheckInput) => string | Promise<string>) | undefined,
   ledger: OpenWeightRunCheckLedger,
   pagedReads = false,
+  writeScope?: readonly string[],
 ): Promise<unknown> {
   if (runtimeInstanceRegistryPrivateFile() !== undefined) await assertInstanceRegistryRuntimeCurrent();
   switch (name) {
@@ -6692,6 +6726,10 @@ async function executeOpenWeightTool(
       return pagedReads ? openWeightReadPage(path, args.offset, args.limit) : { content: readFileSync(path, "utf8") };
     }
     case "write_file": {
+      if (writeScope !== undefined) {
+        const reason = writeScopeRefusal(cwd, writeScope, args.path);
+        if (reason !== undefined) return { refused: reason };
+      }
       if (typeof args.content !== "string") throw new Error("write_file content must be a string");
       const path = openWeightWritablePath(cwd, args.path);
       mkdirSync(dirname(path), { recursive: true });
@@ -7242,7 +7280,7 @@ export async function spawnFoundryClaudeWorker(
         args.streamObserver?.({ kind: "tool-executing", tsMs: (args.clock ?? systemClock).now(), text: `[tool_use: ${call.name}]` });
         try {
           result = await executeOpenWeightTool(call.name, call.input as Record<string, unknown>, args.cwd, checkEnv, args.workerHome, args.runCheck,
-            { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"));
+            { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"), args.writeScope);
         } catch (error) {
           observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: true });
           // A failed tool invalidates this chain; never turn its error into success.
@@ -7593,6 +7631,7 @@ export async function spawnOpenWeightWorker(
                 args.runCheck,
                 { config, runId: args.runId, taskId: args.taskId, clock },
                 !(args.tools ?? []).includes("Write"),
+                args.writeScope,
               ));
         } catch (error) {
           toolFailed = true;

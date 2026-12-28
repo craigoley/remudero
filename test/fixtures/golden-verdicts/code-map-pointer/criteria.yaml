@@ -1,0 +1,4 @@
+- claim: "The recon and build prompts name the map in one line and never carry its contents"
+  proof: "unit test: W1-T19586 criterion 2: the prompts name the map in one line and never carry its contents"
+- claim: "invariant:no-map-builds-as-before: when the map can't be built, the reason is recorded and the prompt is byte-identical to one without it"
+  proof: "unit test: W1-T19586 criterion 5: a map that can't be built leaves the prompt as before and records why"

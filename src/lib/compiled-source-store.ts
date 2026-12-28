@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { defaultChildEntryStoreRoot, runBuildScriptInChild, type RunBuildScript, type StoreBuildResult, type StoreLog } from "./child-entry-store.js";
 import { engineTreesRoot } from "./engine-paths.js";
+import { acquireInflightLock, InflightLockError } from "./inflight-lock.js";
 
 /** The store beside the child-entry store: no worker's sandbox can write in either. */
 export const compiledSourceStoreRoot = (configRoot: string): string => join(configRoot, "compiled-sources");
@@ -59,5 +60,21 @@ export async function fillCompiledSourceStore(
  */
 export async function fillFromStoredEngine(configRoot: string, stored: StoreBuildResult, log: StoreLog, run?: RunBuildScript): Promise<void> {
   if (stored.kind !== "built" && stored.kind !== "present") return;
-  await fillCompiledSourceStore(join(engineTreesRoot(join(configRoot, "state")), stored.hash), compiledSourceStoreRoot(configRoot), log, run);
+  const engines = engineTreesRoot(join(configRoot, "state"));
+  const engine = join(engines, stored.hash);
+  // Share the pin used by engine advance and pruning. A pass that finds it busy leaves the fill to a later pass.
+  let pin;
+  try {
+    pin = acquireInflightLock(engines, `${stored.hash}.pin`, { run_id: `compiled-sources-${process.pid}` });
+  } catch (error) {
+    if (!(error instanceof InflightLockError)) {
+      log("compiled_sources.fill_failed", { engine, reason: String((error as Error)?.message ?? error).slice(0, 400) });
+    }
+    return;
+  }
+  try {
+    await fillCompiledSourceStore(engine, compiledSourceStoreRoot(configRoot), log, run);
+  } finally {
+    pin.release();
+  }
 }

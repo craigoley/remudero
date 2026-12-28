@@ -1677,14 +1677,19 @@ async function settleObjection(
   try {
     while (objects(look.verdict)) {
       const { fault, needs } = look.verdict;
+      let faultAsk: EvidenceAsk | undefined;
       if (fault !== undefined) {
-        look.faultAt = linesHolding((await deps.headFiles([fault.path])).get(fault.path), fault.line);
+        const source = (await deps.headFiles([fault.path])).get(fault.path);
+        look.faultAt = linesHolding(source, fault.line);
         if (look.faultAt !== "") return look;
+        // Even a complete patch can omit unchanged code that answers an unverified quote.
+        if (source !== undefined) faultAsk = { path: fault.path, find: fault.line };
       }
       if (look.verdict.gateConsequence === "STOP" || look.rounds === RISK_JUDGE_EVIDENCE_ROUNDS) return look;
       const view = await deps.diffSource.read();
       const full = new Set(diff?.full.map((f) => f.path));
-      const asks = (needs ?? view.files.filter((f) => f.status !== "removed" && !full.has(f.path)).map((f): EvidenceAsk => ({ path: f.path })))
+      const omitted = view.files.filter((f) => f.status !== "removed" && !full.has(f.path) && f.path !== faultAsk?.path);
+      const asks = (needs ?? [...(faultAsk === undefined ? [] : [faultAsk]), ...omitted.map((f) => ({ path: f.path }))])
         .filter((ask) => !look.supplied.includes(askName(ask))).slice(0, EVIDENCE_FILES);
       if (asks.length === 0) return look;
       const files = await deps.headFiles([...new Set(asks.map((ask) => ask.path))]);

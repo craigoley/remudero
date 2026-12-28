@@ -243,6 +243,27 @@ function checkKeys(obj: Record<string, unknown>, allowed: Set<string>, path: str
 }
 
 /**
+ * Every PreToolUse hook a worker runs must refuse the call when the hook itself fails. Claude Code 2.1.295 added
+ * `onFailure`, and Codex reads the same key; without `"block"` a hook that times out, crashes or cannot start lets the
+ * call proceed. VERIFIED 2026-12-28 on the pinned CLIs, Claude Code 2.1.354 under `bypassPermissions` and Codex 0.179.0:
+ * a read returned the file after a hook timeout and after exit 5, and was refused both times with the field set. File
+ * tools run outside the sandbox, so this hook is what keeps them inside the worktree.
+ */
+function requireHooksThatFailClosed(hooks: unknown): void {
+  const groups = isObject(hooks) && Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  groups.forEach((group: unknown, i) => {
+    const members = isObject(group) && Array.isArray(group.hooks) ? group.hooks : [];
+    members.forEach((hook: unknown, j) => {
+      if (isObject(hook) && hook.onFailure === "block") return;
+      throw new WorkerSettingsError(
+        `hooks.PreToolUse[${i}].hooks[${j}].onFailure must be "block" (otherwise a hook that times out, crashes or is ` +
+          "missing lets the tool call through unchecked).",
+      );
+    });
+  });
+}
+
+/**
  * Validate a parsed worker-settings object. Throws {@link WorkerSettingsError}
  * with a named, actionable message on the first problem. Returns nothing on
  * success. Callers MUST invoke this before every worker spawn.
@@ -278,6 +299,8 @@ export function validateWorkerSettings(settings: unknown): void {
         "worker's dangerouslyDisableSandbox Bash call run outside the sandbox, W1-T6157).",
     );
   }
+
+  requireHooksThatFailClosed(settings.hooks);
 
   // SDK 0.3.310 added this key; true lets a sandboxed command make its own user namespace, which the SDK says
   // "removes code-execution isolation" (it can then write past denyWrite and plant code that runs outside).

@@ -1377,6 +1377,8 @@
     "ci_judge.reused": "PR-unfiled ci-judge reuse: an audit row that a prior verdict was reposted for an unchanged patch id; the verdicts file carries the state, and nothing decides on the row.",
     "ci_judge.skipped": "PR-unfiled ci-judge reuse: an audit row that a full floor was posted without a model call; the posted status carries the verdict, and nothing decides on the row.",
     "ci_judge.verdicts_unreadable": "PR-unfiled ci-judge reuse: a diagnostic that the verdicts file could not be read, so the pass judged afresh; it is rewritten on the same pass, and nothing re-reads the row.",
+    "code_map.staged": "W1-T19586: one row per build with the side it drew, the tree and what the map cost. W1-T19588 compares the sides from it.",
+    "code_map.unavailable": "W1-T19586: names why a build got no map. The build goes on as before, and nothing retries it.",
     "compiled_sources.fill_failed": "W1-T18484: names the engine tree whose compiled sources could not be stored, and why. The store keeps what it held and proofs compile the rest themselves, so nothing decides on the row.",
     "compiled_sources.filled": "W1-T18484: how many sources one pass compiled, kept and dropped. Operators read it to see that the store follows main; proofs read the store itself.",
     "config.randomised_finding": "An operator-facing finding naming the routing setting that can carry a randomised winner the mounts table cannot express; the config gardener re-reads it only to write each finding once per evidence day.",
