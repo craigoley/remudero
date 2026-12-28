@@ -388,9 +388,41 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
-/** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
- *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "5";
+/** Bump whenever {@link CI_FRICTION_LEDGER_STEPS}, {@link ciFrictionStepRows} or {@link ciFrictionHeadWitnesses} changes: each
+ *  keys a durable per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
+export const CI_FRICTION_DIGEST_VERSION = "6";
+
+/** W1-T19686: every field a reader of this history takes from the two steps that are kept cut. On 2026-12-28 those steps were
+ *  701 of the 759 MiB that one read parsed. A row of any other step stays whole. */
+const KEPT_FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "sweep.disposed": new Set(["ts", "step", "run_id", "head_sha", "pr_number", "pr_url", "red_checks", "reason"]),
+  "ci-friction.scorecard": new Set(["ts", "step", "run_id", "head_sha", "pr_number", "pr_url", "untracked", "cost_floor", "ownership_reconsiderations"]),
+};
+const namesRedCheck = (row: Record<string, unknown>): boolean => (Array.isArray(row.red_checks) && row.red_checks.length > 0) || row.reason !== undefined;
+
+/** W1-T19686: `row` as the history keeps it. Fields stay in the ledger's order, because the union finds a replay by its leading `ts`. */
+export function ciFrictionKeptRow(row: Record<string, unknown>): Record<string, unknown> {
+  const fields = KEPT_FIELDS[row.step as string];
+  if (fields === undefined) return row;
+  const kept = Object.fromEntries(Object.entries(row).filter(([field]) => fields.has(field)));
+  if (row.step === "sweep.disposed" && !(typeof row.reason === "string" && checkNamedInReason(row.reason) !== undefined)) delete kept.reason;
+  return kept;
+}
+
+/** W1-T19686: one rotation's rows of {@link CI_FRICTION_LEDGER_STEPS}, as kept. A sweep row that names no red check only ties its
+ *  head to a pull request, and the first row to do so decides ({@link headPrIndex}); a later one that adds nothing is left out. */
+export function ciFrictionStepRows(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const numbered = new Set<string>();
+  const linked = new Set<string>();
+  return rows.filter((row) => CI_FRICTION_LEDGER_STEPS.includes(row.step as string)).map(ciFrictionKeptRow).filter((row) => {
+    const head = typeof row.head_sha === "string" ? row.head_sha : undefined;
+    const numbers = head !== undefined && !numbered.has(head) && (typeof row.pr_number === "number" || prNumberFromUrl(row.pr_url) !== undefined);
+    const links = head !== undefined && !linked.has(head) && typeof row.pr_url === "string";
+    if (numbers) numbered.add(head);
+    if (links) linked.add(head);
+    return row.step !== "sweep.disposed" || numbers || links || namesRedCheck(row);
+  });
+}
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -414,9 +446,8 @@ export interface CiFrictionRotationDigests {
 }
 
 export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepFsDeps): CiFrictionRotationDigests {
-  const wanted = new Set(CI_FRICTION_LEDGER_STEPS);
   return {
-    steps: ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    steps: ledgerRotationDigests(stateDir, ciFrictionStepRows,
       { holder: "ci-friction-steps", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
     witnesses: ledgerRotationDigests(stateDir, ciFrictionHeadWitnesses,
       { holder: "ci-friction-head-witnesses", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
@@ -425,8 +456,8 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
 
 /**
  * The gardener's whole ledger history. Archived rotations are answered from durable digests, so a pass after
- * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged, or only what
- * `cut` returns of each.
+ * the first decompresses only rotations cut since the last one; the rows are the full union's as {@link ciFrictionKeptRow}
+ * keeps them, or only what `cut` returns of each.
  */
 export function readCiFrictionLedgerRecords(
   stateDir: string,
@@ -435,7 +466,7 @@ export function readCiFrictionLedgerRecords(
   cut?: (row: Record<string, unknown>) => Record<string, unknown>,
 ): LedgerRecord[] {
   const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1]): LedgerRecord[] => {
-    const held = cut === undefined ? undefined : cutLedgerRows(cut);
+    const held = cut === undefined ? undefined : cutLedgerRows(cut, ciFrictionKeptRow);
     const read = reader(stateDir, { ...options, ...held?.options });
     if (!read.ok) {
       const reason = read.archiveCount === 0
@@ -445,7 +476,7 @@ export function readCiFrictionLedgerRecords(
           : "incomplete ledger union";
       throw new Error(`ci-friction ledger union unreadable: ${reason}`);
     }
-    return (held?.rows ?? read.rows) as LedgerRecord[];
+    return (held?.rows ?? keptOnce(read.rows)) as LedgerRecord[];
   };
   const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps });
   const byRun = runPrIndex(rows);
@@ -470,15 +501,27 @@ export function readCiFrictionLedgerRecords(
   return rows;
 }
 
+/** The live file's rows come whole and an archive's as kept, so a live replay of an archived row is only seen once both are cut. */
+function keptOnce(rows: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const seen = new Set<string>();
+  return rows.map(ciFrictionKeptRow).filter((row) => {
+    if (KEPT_FIELDS[row.step as string] === undefined) return true;
+    const text = JSON.stringify(row);
+    return !seen.has(text) && seen.add(text);
+  });
+}
+
 /** W1-T18785: the read options that make {@link readLedgerUnionRecordsSync} hold only what `cut` returns of each row; the
  *  read's own `rows` stay empty. A replayed row is known by a digest of its whole text, so the union keeps no row for its
- *  own dedupe and no two different rows are taken for one. */
-export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<string, unknown>): {
+ *  own dedupe and no two different rows are taken for one. W1-T19686: `kept` is the form the archives already hold a row in. */
+export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<string, unknown>,
+  kept: (row: Record<string, unknown>) => Record<string, unknown> = (row) => row): {
   rows: Array<Record<string, unknown>>; options: { dedupe: false; where: (row: Record<string, unknown>) => false };
 } {
   const rows: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
-  return { rows, options: { dedupe: false, where: (row) => {
+  return { rows, options: { dedupe: false, where: (whole) => {
+    const row = kept(whole);
     const digest = createHash("sha256").update(JSON.stringify(row)).digest("base64");
     if (seen.has(digest)) return false;
     seen.add(digest);
