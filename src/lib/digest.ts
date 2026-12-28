@@ -15,7 +15,7 @@ import { renderInboxPollSummary, type InboxPollSummary } from "./inbox.js";
 import type { RundownLine } from "./drain.js";
 import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OVERDUE_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
-import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
+import { appendLedger, flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
 import { isRiskWeekRow, riskExamWeekLine, riskLearnedWeekLine, riskStopWeekLine } from "./risk-judge-week.js";
 import type { LastSeenStore } from "./last-seen.js";
 import {
@@ -30,6 +30,8 @@ import {
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
+import { CODE_MAP_TRIAL } from "./code-map.js";
+import { foldTrialRows, isTrialRow, measureOrientation, readArmTrial, reportTrial, trialRow, writeArmTrial, type ArmTrial, type TrialState } from "./orientation-cost.js";
 import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { AFTER_CHECK_STATE_FILE, afterCheckDigestValue } from "./after-check.js";
@@ -1367,15 +1369,25 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
   };
 }
 
-// ── W1-T15817: the weekly token-waste section. Report only: its output is text in the digest, and
-// its one write is the marker that keeps it weekly. See token-waste.ts.
+// ── W1-T15817: the weekly token-waste section. Its output is text in the digest, and it writes the marker that keeps
+// it weekly. W1-T19588: it also takes each trial one week further, see orientation-cost.ts. A trial's one verdict is a
+// file beside the ledger and a row in it, and the next build follows the file. See token-waste.ts.
+
+const WEEKLY_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL];
+
+/** Where a trial stands before this week's rows: what was read so far, or why it can't go on. */
+function openTrial(stateDir: string, trial: ArmTrial): { trial: ArmTrial; state?: TrialState; notice?: string } {
+  const read = readArmTrial(stateDir, trial);
+  if (read.kind === "unreadable") return { trial, notice: `${trial.label} trial: WITHHELD, ${read.reason}; it stays off until the file is repaired or removed` };
+  return { trial, state: read.kind === "read" ? read.state : { version: 1, epoch: trial.epoch, readThrough: trial.from, builds: [] } };
+}
 
 const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
 
 /** The week's runs, newest first, measured from their transcripts and rendered per task class.
  *  Empty when the weekly interval has not passed or the window has no starts, review settles,
  *  fix rounds or ledgered sessions. Fix rounds sharing a directory are one entry, so no transcript is read twice. */
-function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): { lines: string[]; measured: boolean } {
+function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date, runId: string): { lines: string[]; measured: boolean } {
   const resolution = readMeasurementCadenceMarker(markerPath);
   // A corrupt marker is named, never silently omitted; the notice is no measurement, so it records no fire.
   if (resolution.kind === "corrupt") {
@@ -1392,8 +1404,20 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   if (!due.fire) return { lines: [], measured: false };
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const sessionIds = new Set<string>();
-  const read = readDigestWindow(ledgerPath, sinceIso, {
+  const stateDir = dirname(ledgerPath);
+  const trials = WEEKLY_TRIALS.map((trial) => ({ ...openTrial(stateDir, trial), rows: new Map<string, LedgerLine>() }));
+  // A late digest leaves a gap before the week, so a trial reads on from where it stopped.
+  const fromIso = trials.reduce((from, { state }) => state !== undefined && state.readThrough < from ? state.readThrough : from, sinceIso);
+  const nowIso = fixedClock(now.getTime()).iso();
+  const read = readDigestWindow(ledgerPath, fromIso, {
     keep: (row) => {
+      const ts = String(row.ts);
+      for (const { trial, state, rows } of trials) {
+        if (state === undefined || ts < state.readThrough || ts >= nowIso || !isTrialRow(row, trial)) continue;
+        const kept = trialRow(row, trial);
+        rows.set(JSON.stringify(kept), kept as LedgerLine); // an archive and the live file may both hold a row
+      }
+      if (ts < sinceIso) return false;
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
       return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskWeekRow(row);
     },
@@ -1416,9 +1440,39 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   }
   const riskRows = read.lines.filter(isRiskWeekRow);
   const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows), riskLearnedWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189, W1-T19191
+  for (const entry of trials) {
+    if (entry.state === undefined) continue;
+    const rows = [...entry.rows.values()].reverse().sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+    entry.state = { ...entry.state, readThrough: nowIso, builds: foldTrialRows(entry.state.builds, rows, entry.trial) };
+    for (const build of entry.state.builds) {
+      const run = build.found === undefined ? runs.get(build.run) : undefined;
+      if (run !== undefined && build.threads !== undefined) runs.set(build.run, { ...run, codexThreads: build.threads });
+    }
+  }
+  const trialLines = (): string[] => trials.flatMap(({ trial, state, notice }) => {
+    if (state === undefined) return [notice!];
+    if (state.builds.length === 0 && state.verdict === undefined) return [];
+    const told = reportTrial(state, trial, now);
+    writeArmTrial(stateDir, trial.unit, told.state);
+    if (told.row !== undefined) appendLedger(ledgerPath, { run_id: runId, task_id: "DIGEST", ...told.row });
+    return told.lines;
+  });
   // A week without a run or a session still says what the safety judge did.
-  if (runs.size === 0 && sessionIds.size === 0) return { lines: riskLines, measured: riskLines.length > 0 };
-  const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
+  if (runs.size === 0 && sessionIds.size === 0) {
+    const lines = [...riskLines, ...trialLines()];
+    return { lines, measured: lines.length > 0 };
+  }
+  const buildsByRun = new Map(trials.flatMap(({ state }) => state?.builds ?? []).map((build) => [build.run, build]));
+  const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds,
+    onTranscripts: (run, transcripts) => {
+      const build = buildsByRun.get(run);
+      if (build === undefined || build.found !== undefined) return;
+      const spent = "reason" in transcripts ? { state: "unmeasured" as const, reason: transcripts.reason }
+        : build.sessions?.every((id) => transcripts.sessions.has(id)) !== true ? { state: "unmeasured" as const, reason: "a build session has no transcript" }
+        : measureOrientation(transcripts.texts);
+      if (spent.state === "measured") build.found = spent.beforeEdit;
+      else build.unread = spent.reason;
+    } });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
     lines: [
@@ -1426,6 +1480,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
       ...riskLines,
+      ...trialLines(),
     ],
     measured: true,
   };
@@ -1468,7 +1523,7 @@ export function runDigestCadenceReport(opts: {
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
-  const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
+  const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now, opts.deps.runId);
   const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();
   notify(text, opts.deps);
