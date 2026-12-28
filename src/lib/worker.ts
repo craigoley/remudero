@@ -6132,12 +6132,8 @@ export function wireCredentialHelperSocket(
 ): void {
   const helperScript = join(installRootDir(), "scripts", "git-credential-socket-helper.mjs");
   writeConfig(["credential.helper", ""]);
-  // WITHOUT THIS, NOTHING IS EVER SCOPED. git's credential context carries protocol+host ONLY unless `credential.useHttpPath` is set —
-  // MEASURED against git 2.39.5: the helper receives "protocol=https\nhost=github.com" bare, and
-  // "protocol=https\nhost=github.com\npath=<owner>/<repo>.git" with it. `repoFromCredentialRequest` then falls back to the bare host, which
-  // names no owner/repo, and `mintScopedToken` used to answer that by minting an INSTALLATION-WIDE token — the broadest credential
-  // available, in the shard whose whole purpose is the narrowest one. Setting the path here is what makes the scoping real; mintScopedToken
-  // now REFUSES rather than widening if it ever arrives absent anyway.
+  // W1-T2699: credential.useHttpPath supplies owner/repo to repoFromCredentialRequest; host alone cannot scope a token.
+  // mintScopedToken now refuses a missing path instead of issuing the installation-wide token it once returned.
   writeConfig(["credential.useHttpPath", "true"]);
   writeConfig(["--add", "credential.helper", `!node "${helperScript}" "${socketPath}"`]);
 }
@@ -7165,12 +7161,9 @@ export function recordCanonicalCheckoutDrift(
 ): CanonicalCheckoutDriftResult {
   const result = (deps.measure ?? measureCanonicalCheckoutDrift)(repoDir, ref);
   if (result.status === "behind") {
-    // NAME THE SOURCE, NEVER ASSUME IT IS THIS CLONE. `resolveNodeModulesSource` PREFERS `repoDir/node_modules` and
-    // falls back to the install root — and on the fleet host the fallback is the only one that exists, because the
-    // canonical clone carries no `node_modules` at all (its own doc comment records that measurement). The old wording
-    // asserted the stale tree was the deps source unconditionally, so on the very host this detector exists to serve it
-    // fired on EVERY worktree creation stating something false, and read as a live dependency fault rather than an inert
-    // distance. Worktrees are cut from `origin/<ref>` after a fetch, so the drift never reaches their CODE either.
+    // resolveNodeModulesSource prefers repoDir/node_modules, then the install root; the fleet uses the fallback.
+    // Naming this clone unconditionally falsely reported a dependency fault on every worktree creation.
+    // Worktree code comes from fetched origin/<ref>, so checkout drift does not reach it either.
     const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
     const inThisClone = source !== undefined && source === join(repoDir, "node_modules");
     (deps.warn ?? ((m: string) => console.error(m)))(
@@ -8310,13 +8303,9 @@ export function pruneStaleRuns(
   return { worktrees: removedWorktrees, branches: removedBranches, skipped, configLock };
 }
 
-// ── Worktree reaper — closes pruneStaleRuns' three coverage holes ─────────
-//
-// pruneStaleRuns sees only what it is told to, and only when a run starts: (1) it enumerates ONLY git's registry for ONE assumed repoDir;
-// (2) it fires exclusively at the START of a run; (3) its predicate needs a `run-*` BRANCH, so a detached-HEAD `sweep-*` dir is orphaned
-// and a widowed `.lock` is never swept. reapStaleWorktrees enumerates the DIRECTORY itself and resolves each entry's parent from its OWN
-// `.git` pointer, and is deliberately MORE conservative — everything not a definitely-alive pid still goes through the age gate — so a
-// wrong reap takes strictly longer to happen (W1-T175).
+// Worktree reaper (W1-T175): scan directories and resolve each parent through its own .git pointer.
+// pruneStaleRuns only scans one repo's registry at run start, missing detached sweep-* trees and widowed locks.
+// Keep live pids; all other candidates still face the age gate, making this sweep more conservative.
 
 /** The CADENCE reaper's own age ceiling — see plan/policy.yaml's `worktreeReapGraceMs` for the measurement. Deliberately NOT
  * {@link DEFAULT_PRUNE_GRACE_MS}, which six run-start call sites consume where a longer value delays reclaiming a colliding
@@ -8679,18 +8668,11 @@ export type WorktreeRemovalPlan =
   | { kind: "rm-only"; repoDir?: string }
   | { kind: "keep" };
 
-/** Decide {@link WorktreeRemovalPlan} for `entryPath` from its OWN `.git`, BEFORE anything is destroyed.
- *
- * TRAP: everything under {@link worktreesDir} is a LINKED worktree whose admin record lives in the PARENT clone, so `rm -rf`
- * strands that record — git reports it `prunable` and then refuses the branch on the next run that mints the same name. The
- * cases:
- *  - `.git` ABSENT, or a DIRECTORY (a standalone clone) — `rm-only` strands nothing.
- *  - `.git` a FILE and the parent REGISTERS this path — the only case that can strand, so `git-remove`.
- *  - `.git` a FILE with the parent absent or not registering it — `rm-only` is correct, not a concession; `repoDir` rides
- *    along so the caller can prune behind it, which is idempotent.
- *  - `.git` UNREADABLE or UNPARSEABLE — UNKNOWABLE, so it KEEPS. An ambiguous signal never destroys.
- * `registration` is the caller's already-computed lookup, threaded in so this cannot disagree with the `live-branch` gate
- * (the 2026-07-31 destruction; docs/forensics/worker.md). */
+/** Decide {@link WorktreeRemovalPlan} from entryPath's own .git before deletion (docs/forensics/worker.md).
+ * Registered linked trees need git-remove: rm-only strands admin records and blocks branch reuse.
+ * Missing/directory .git, or an absent/unregistered parent, permits rm-only; repoDir lets the caller prune idempotently.
+ * Unreadable/unparseable .git keeps the tree. Reuse the caller's registration lookup so the live-branch gate
+ * cannot disagree (the 2026-07-31 destruction). */
 export function planWorktreeRemoval(
   entryPath: string,
   registration: WorktreeRegistration | null,
@@ -9420,24 +9402,12 @@ function defaultLaneListGit(args: string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1 << 24 });
 }
 
-// ── Orphaned worker-process reaper (W1-T3629) ──────────────────────────────
-//
-// THREE RECLAIMERS EXIST AND NONE OF THEM OWNS THE PROCESS: pruneStaleRuns force-removes a DEAD run's WORKTREE; rmd-reap-stray.timer sweeps
-// stray rmd-* CONTAINERS; reclaimStaleLock reclaims a LOCK whose holder is gone. A `claude` or `npm ci` worker whose run is long gone keeps
-// its memory until the host dies. MEASURED 2026-09-16: two `npm ci` sat at 80 and 71 minutes (527MB/385MB RSS) next to load 221 on 8 cores
-// and 0.9GiB free for 75 minutes; an operator restarted the VM.
-//
-// AGE ALONE IS NEVER SUFFICIENT. pruneStaleRuns' own doc records the scar this repeats if done wrong: force-removing a worktree by age once
-// destroyed a successful 65-turn implement mid-run (W1-T208), and `implement.high` runs at max_turns 400 — legitimately over two hours. So
-// the bound is ORPHANHOOD — doctor.ts's own `lane-less-workers` check has meant lane-LESS since #2251 — and age is only the SECOND
-// condition: a worker is reapable only when no LIVE run lock's pid names its parent AND it is past the age bound. A worker still held by a
-// live lane is never a candidate however old it is.
-//
-// NOT IMPORTED FROM doctor.ts, ON PURPOSE: doctor.ts -> daemon-health.ts -> status.ts -> plan-architect.ts -> escalate.ts -> feedback.ts ->
-// risk-judge.ts -> worker.ts is an existing import chain, so a worker.ts -> doctor.ts edge closes a cycle `.dependency-cruiser.cjs`'s
-// `no-circular` rule holds at zero (W1-T2895) — depcruise caught exactly this on this task's first round. `HUNG_WORKER_AGE_S` and the
-// `WorkerProcess` shape below are therefore a deliberate, by-hand mirror of doctor.ts's own (#2251's derivation), not a re-derivation: keep
-// the value and the four fields in sync with doctor.ts if either changes.
+// Orphaned worker-process reaper (W1-T3629): reclaim processes missed by worktree, container and lock cleanup.
+// Unowned claude/npm workers retained memory until a VM restart on 2026-09-16.
+// Require both age and no live run.lock pid naming the parent; live lanes stay protected regardless of age.
+// Age-only removal destroyed a healthy 65-turn run (W1-T208); implement.high can legitimately exceed two hours.
+// Mirror doctor.ts's HUNG_WORKER_AGE_S and four WorkerProcess fields (#2251, judgeLaneLessWorkers).
+// Importing doctor.ts closes its existing chain back to worker.ts, violating no-circular (W1-T2895).
 
 /** #2251's own derivation, mirrored here (not imported — see the note above this section). */
 export const HUNG_WORKER_AGE_S = 7200;
