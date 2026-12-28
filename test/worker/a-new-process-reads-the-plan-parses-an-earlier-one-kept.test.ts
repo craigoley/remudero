@@ -145,7 +145,13 @@ test("a revision store with a name keeps its parses, and one without a name keep
 });
 
 const readConfig = (): string | undefined => existsSync(configPath()) ? readFileSync(configPath(), "utf8") : undefined;
-let configBefore: string | undefined;
+/** The fast tests share one process, so a config left behind here would be read by the test files after this one. */
+function configWriter(t: TestContext): (text: string) => void {
+  const before = readConfig();
+  t.after(() => { if (before === undefined) rmSync(configPath(), { force: true }); else writeFileSync(configPath(), before); });
+  mkdirSync(dirname(configPath()), { recursive: true });
+  return (text) => writeFileSync(configPath(), text);
+}
 const noSignals = { on() {}, off() {} };
 const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) };
 const RESULT: RunResult = { taskId: "W1-T1", runId: "r1", merged: false, costUsd: 0, verdict: "no_pr" };
@@ -171,22 +177,29 @@ test("a run child fills the store under its instance's state and stops using it 
     assert.equal(code, 0, errors.join(""));
     return errors.join("");
   };
-  mkdirSync(dirname(configPath()), { recursive: true });
-  // The fast tests share one process: a config left behind here would be read by the test files after this one.
-  configBefore = readConfig();
-  t.after(() => { if (configBefore === undefined) rmSync(configPath(), { force: true }); else writeFileSync(configPath(), configBefore); });
-  writeFileSync(configPath(), JSON.stringify({ claudeBin: "/bin/true", root }));
+  const writeConfig = configWriter(t);
+  writeConfig(JSON.stringify({ claudeBin: "/bin/true", root }));
   await child("run-kept", () => loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml"));
   assert.deepEqual(readdirSync(kept), ["house%20plan%2Ftasks.yaml.v8"]);
   await loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml", "HEAD", undefined, undefined, new PlanBlobCache("after the run"));
   assert.equal(readdirSync(kept).length, 1, "a load after the run keeps nothing");
   keepPlanParses(state, "engine")();
   // A child that cannot tell where its instance keeps state still runs, and says so.
-  writeFileSync(configPath(), "{");
+  writeConfig("{");
   const said = await child("run-unkept", () => loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml"));
   assert.match(said, /the kept plan parses are not used: SyntaxError/);
 });
 
-test("W1-T19779: the config a run child test wrote is gone before the next test file reads it", () => {
-  assert.equal(readConfig(), configBefore);
+test("W1-T19779: the config a run child test wrote is gone before the next test file reads it", async (t) => {
+  const found = readConfig();
+  await t.test("a test that writes two configs", (sub) => {
+    const writeConfig = configWriter(sub);
+    writeConfig("one");
+    writeConfig("{");
+    assert.equal(readConfig(), "{");
+  });
+  assert.equal(readConfig(), found, "no config where there was none");
+  configWriter(t)("a config from before");
+  await t.test("a test that finds a config there", (sub) => { configWriter(sub)("{"); });
+  assert.equal(readConfig(), "a config from before");
 });
