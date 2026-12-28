@@ -527,6 +527,10 @@ export function installedSpawnHelper(): SpawnHelper | undefined {
   return installed;
 }
 
+/** The summaries a process still holds when it ends. One hook serves them all, so a boot adds no exit listener of its own. */
+const summariesAtExit = new Set<() => void>();
+process.once("exit", () => { for (const flush of summariesAtExit) flush(); });
+
 /** W1-T9754: the environment switch for the spawn helper. W1-T13437: on unless set to exactly "off" (operator ruling). */
 export const SPAWN_HELPER_SWITCH = "RMD_SPAWN_HELPER";
 
@@ -553,10 +557,10 @@ export function bootSpawnHelper(
     const summary = summarizeRoutedStarts(log);
     const helper = keepSpawnHelper(step, { log: summary.log }, start);
     const stop = helper.stop;
-    process.once("exit", summary.flush);
+    summariesAtExit.add(summary.flush);
     helper.stop = () => {
       stop();
-      process.off("exit", summary.flush);
+      summariesAtExit.delete(summary.flush);
       summary.flush();
     };
     installSpawnHelper(helper);

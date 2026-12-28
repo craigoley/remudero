@@ -1,6 +1,7 @@
 // Core starts about 19,000 short programs an hour, and a log row for each was 13% of all it wrote. These tests hold that the
 // ordinary ones are one row a minute, that a start with anything unusual keeps its own, and that no start goes uncounted.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -11,6 +12,7 @@ import {
 } from "#src/lib/spawn-helper.js";
 import { answerLogRequests } from "#src/log-request-child.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const STEP = "spawn.routed";
@@ -109,4 +111,18 @@ test("W1-T19727: a logger that throws costs neither the process nor a later row"
   summary.log(STEP, start("git", 1));
   summary.flush();
   assert.equal(rows[0]?.starts, 1);
+});
+
+test("W1-T19727: a process that ends before its minute is over still writes its starts and adds no exit hook of its own", () => {
+  const program = `
+    import { bootSpawnHelper, execFileRouted } from "#src/lib/spawn-helper.js";
+    const hooks = process.listenerCount("exit");
+    bootSpawnHelper((step, extra) => console.log(JSON.stringify({ step, ...extra })), {}, "test.spawn_helper");
+    await execFileRouted("true", [], { encoding: "utf8" });
+    console.log(JSON.stringify({ step: "hooks", added: process.listenerCount("exit") - hooks }));
+    process.exit(0);`;
+  const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const rows = run.stdout.trim().split("\n").map((line) => JSON.parse(line) as Row);
+  assert.deepEqual(rows.map((row) => [row.step, row.added ?? row.starts]), [["test.spawn_helper", undefined], ["hooks", 0], [STEP, 1]]);
 });
