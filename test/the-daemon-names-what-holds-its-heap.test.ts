@@ -20,7 +20,7 @@ import {
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, createKeptTexts, LEDGER_ROTATION_LOAD_LINES_PER_TURN, ledgerMemoHolders, memoCreationSite,
 } from "../src/lib/ledger-union.js";
-import { fixedClock } from "../src/lib/clock.js";
+import { fixedClock, systemClock } from "../src/lib/clock.js";
 import { boardClosedRowsDigest, createBoardSnapshotCache, type BoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -544,7 +544,7 @@ test("W1-T19578: the daemon's board cache keeps no disk copy of a closed row bes
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-closed-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ROWS = 5_000;
-  const stamp = "2026-12-20T20:00:00.000Z";
+  const stamp = systemClock.iso();
   const pr = (number: number): BoardPrRest => ({
     number, url: `https://github.com/o/r/pull/${number}`, state: "MERGED", headRefName: `run-W1-T${number}-1`, headRefOid: `sha-${number}`,
     body: `Remudero-Task: W1-T${number}\n${`line of ${number} `.repeat(200)}`, title: `pr ${number}`, autoMergeRequest: null, updatedAt: stamp,
