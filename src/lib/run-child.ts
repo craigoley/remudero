@@ -447,6 +447,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
   let reservation: LearnedReservation | undefined;
   let probeChild: ChildProcess | undefined;
   let probeEnded = false;
+  const nodeArgs = childHeapPolicyArgs();
   const runId = `probe-${sanitiseId(input.taskId)}-${clock()}-${randomBytes(2).toString("hex")}`;
   try {
     if (listEngines(input.stateRoot).length === 0) return skip("no engine tree has been built yet");
@@ -500,7 +501,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     engine = { ...engine, sha: pinnedProbe.sha };
     inFlightRunDirs.add(dir);
     const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
-      process.execPath, launch.argv, { cwd: launch.cwd },
+      process.execPath, [...nodeArgs, ...launch.argv], { cwd: launch.cwd },
     );
     rankChildForOutOfMemory(child.pid, "worker", log);
     if (child.pid !== undefined) reservation.bindRoot(child.pid);
@@ -510,7 +511,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     const estimateMib = reservation.estimateMib;
     reservation.releaseOccupancy();
     reservation = undefined;
-    const row = settleRow({ taskId: input.taskId, runId, dir, engine, launch, ended, peakMib, estimateMib, mode, effective, work: input.work });
+    const row: Record<string, unknown> = { node_args: nodeArgs, ...settleRow({ taskId: input.taskId, runId, dir, engine, launch, ended, peakMib, estimateMib, mode, effective, work: input.work }) };
     try {
       recordParentSettlement(dir, String(row.error ?? "probe ended without a terminal status"), child.pid, launch.kind);
     } catch (error) {
@@ -531,7 +532,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     } catch (releaseError) {
       void releaseError; // Best effort: the original failure is the one to report.
     }
-    const row = { run_id: runId, task_id: input.taskId, contract: "unknown" satisfies RunChildFailureClass, error: reasonOf(error), mode, behaves_as: effective.mode };
+    const row = { node_args: nodeArgs, run_id: runId, task_id: input.taskId, contract: "unknown" satisfies RunChildFailureClass, error: reasonOf(error), mode, behaves_as: effective.mode };
     if (!probeChild || probeEnded) {
       const dir = runDir(input.stateRoot, runId);
       inFlightRunDirs.delete(dir);
