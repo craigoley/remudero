@@ -689,7 +689,7 @@ export function renderFixPrompt(opts: {
     `branch (only a run-<taskId>-<epochMs> head is creditable).`,
     // W1-T2997: the fix rung needs this MORE than the implement contract does — it exists
     // because CI went red, and a ratchet an earlier round left unrecorded is the commonest reason.
-    ...ratchetContractLines(),
+    ...ratchetContractLines({ shellless: opts.harnessCommits === true }),
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(censusSnapshotEnv ? [
       "When your check tool accepts command arguments, check the edited tree with the harness's read-only census snapshot:",
