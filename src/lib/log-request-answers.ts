@@ -330,7 +330,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
       const cutOff = Math.max(...fits.map((r) => r.seen.attempts));
       const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
-      const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
+      const asked: OpenRequest[] = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
       const reading = ports.run(batch.map((r) => r.text));
       const run = await (furthest === READ_REACHES_MS[0] ? reading : besideShortReads(reading, new Set(batch.map(({ id }) => id))));
