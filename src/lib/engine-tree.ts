@@ -705,11 +705,14 @@ export async function buildEngineAfterStore(
     const sha = (await git(repoDir, ["rev-parse", "HEAD"])).trim();
     const common = (await git(repoDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
     const nodeModulesFrom = basename(common) === ".git" ? dirname(common) : repoDir;
+    // The store fill is unawaited by the run: its worker checkout can be retired while this pass runs.
+    // Keep the captured revision, but perform subsequent git operations from the managed checkout.
+    const engineRepo = nodeModulesFrom;
     const { isCurrent, ...buildSeams } = seams;
-    const built = await ensureEngineTree(stateRoot, sha, stored.hash, { repoDir, nodeModulesFrom, storeRoot, log, ...buildSeams });
+    const built = await ensureEngineTree(stateRoot, sha, stored.hash, { repoDir: engineRepo, nodeModulesFrom, storeRoot, log, ...buildSeams });
     if (built.kind === "failed") return;
-    const newest = await newestCurrentEngine(stateRoot, sha, { repoDir, log, git: seams.git, ...(isCurrent ? { isCurrent } : {}) });
-    await pruneEngineTrees(stateRoot, { repoDir, log, git: seams.git, ...(newest ? { keep: newest.sourceHash } : {}) });
+    const newest = await newestCurrentEngine(stateRoot, sha, { repoDir: engineRepo, log, git: seams.git, ...(isCurrent ? { isCurrent } : {}) });
+    await pruneEngineTrees(stateRoot, { repoDir: engineRepo, log, git: seams.git, ...(newest ? { keep: newest.sourceHash } : {}) });
   } catch (error) {
     log("engine.build_failed", { source_hash: stored.hash, reason: `engine pass threw: ${String((error as Error)?.message ?? error).slice(0, 400)}` });
   }

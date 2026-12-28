@@ -55,7 +55,7 @@ import { formatTail, redactProofOutput } from "./proofExecutor.js";
 import { playwrightCacheRoot } from "./worker-home.js";
 import { makeTempDir, removeOwnedTree } from "./tmp.js";
 import { createProofCache, ProofCacheUnavailableError, type ProofCache, type ProofCacheRelease } from "./proof-cache.js";
-import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
+import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease, writeTestSlotLedgerRow } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
 import { dependencySeedRootChoice, primeRefusalReceipt, privateCopyIdentity, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
@@ -315,6 +315,28 @@ function readLiveLedgerRecords(ledgerPath: string): Array<Record<string, unknown
   return readLedgerUnionRecordsSync(dirname(ledgerPath), { maxRotations: 0, dedupe: false }).rows;
 }
 
+/** W1-T16241: the decision locks each in-process review lane holds, so the sweep that gives a stuck review up can free them.
+ *  Only the review's own settlement freed one before, and a review that never settles held its decision for good. */
+const laneDecisionLocks = new WeakMap<AbortSignal, Set<ReviewStatusLockHandle>>();
+
+function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
+  const lane = reviewLaneCancellation.getStore();
+  if (lane === undefined) return handle;
+  const locks = laneDecisionLocks.get(lane) ?? new Set<ReviewStatusLockHandle>();
+  laneDecisionLocks.set(lane, locks);
+  const held: ReviewStatusLockHandle = { path: handle.path, release: () => { locks.delete(held); handle.release(); } };
+  locks.add(held);
+  return held;
+}
+
+/** Release every decision lock `lane`'s review holds and say how many. Each handle releases once, so the given-up review's
+ *  own late release never removes the lock of the review that re-runs. */
+export function releaseLaneDecisionLocks(lane: AbortSignal | undefined): number {
+  const held = [...(lane === undefined ? [] : laneDecisionLocks.get(lane) ?? [])];
+  for (const lock of held) lock.release();
+  return held.length;
+}
+
 export type ReviewDecisionClaim =
   | { kind: "owned"; release: () => void; reopenedDegradedTerminal?: boolean }
   | { kind: "in_flight" }
@@ -509,7 +531,7 @@ export async function claimReviewDecision(opts: {
   const lockPath = join(dirname(opts.ledgerPath), "review-decision-claims", `${opts.digest.replace(":", "-")}.lock`);
   let handle: ReviewStatusLockHandle;
   try {
-    handle = await acquireReviewStatusLock(lockPath, { timeoutMs: 0, ...opts.lockOpts });
+    handle = heldByLane(await acquireReviewStatusLock(lockPath, { timeoutMs: 0, ...opts.lockOpts }));
   } catch (error) {
     if (error instanceof ReviewStatusLockTimeoutError) {
       if (retry) appendPlanLintRetryRow(opts.ledgerPath, retryRowIdentity(opts, retry), "refused", "another run holds the decision lock");
@@ -2924,21 +2946,28 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   }
 }
 
-/** The rows of a proof's wait for a test slot that go to the ledger. W1-T18016: `waiting` when the wait starts, with the
- *  slot's holders. W1-T18395: the row that ends it, with `waitedMs`; a proof that got a slot at once writes neither. */
-const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.acquired", "test_slot.wait_bound_exceeded"]);
+/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` when the wait
+ *  starts, with the slot's holders. W1-T18395: the row that ends it, with `waitedMs`: this one, or the printed `acquired`.
+ *  A proof that got a slot at once writes none. */
+const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.wait_bound_exceeded"]);
 
 /** The pull request a proof runs for: its review's, else its lane's. */
 const proofPrUrl = (): string | null => proofReview.getStore()?.prUrl ?? reviewLanePr.getStore()?.prUrl ?? null;
 
-/** Prints a slot row, and ledgers one of a wait with the checkout under review. */
+/** W1-T16241: ledgers a proof's wait under its own review's run id, with the checkout under review. Any other slot row keeps the default. */
+function ledgerProofSlotRow({ step, ...fields }: Record<string, unknown>, checkout: string): void {
+  if (!PROOF_SLOT_WAIT_STEPS.has(step)) return writeTestSlotLedgerRow({ step, ...fields });
+  recordProofCpuWait(String(step), { ...fields, checkout, pr_url: proofPrUrl() });
+}
+
+/** Prints a slot row, and ledgers the slot a wait ended with, which the acquisition only prints. */
 function logProofSlotWait(line: string, checkout: string): void {
   process.stderr.write(`${line}\n`);
   let row: Record<string, unknown>;
   try { row = JSON.parse(line) as Record<string, unknown>; }
   catch { return; /* Reason: a line that is not a JSON row was printed above and names no wait to record. */ }
   const { step, ...fields } = row;
-  if (typeof step === "string" && PROOF_SLOT_WAIT_STEPS.has(step)) recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
+  if (step === "test_slot.acquired") recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
 /** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
@@ -2992,7 +3021,8 @@ export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<P
     let state: "waiting" | "running" = "waiting";
     let slot: TestSlotLease | undefined, admission: ProofCpuAdmission | undefined;
     try {
-      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd) }) : undefined;
+      slot = vitest ? await acquireTestSlotAsync(VITEST_PROOF_SLOT_LABEL, { waitBoundMs, proofCpu: cpuLine?.(), signal, log: line => logProofSlotWait(line, cwd),
+        ledger: row => ledgerProofSlotRow(row, cwd) }) : undefined;
       admission = slot?.proofCpu;
       signal?.throwIfAborted();
       if (waitBoundMs !== undefined && slot?.outcome === "wait_bound_exceeded") throw new SlotWaitExceededError(slot.waitedMs);
@@ -6332,7 +6362,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
-  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}` : undefined;
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
   const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
   /** The pinned plan files that hold `pattern`; the PR head is never searched. */
   const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
@@ -11799,7 +11829,7 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^src/lib/security-merge-admission\\.ts$",
   "^\\.github/workflows/",
   // Semgrep source/engine trust policy controls which artifacts the security gate accepts.
-  "^\\.github/semgrep/source-build-policy\\.json$",
+  "^\\.github/semgrep/source-build-policy-1\\.190\\.json$",
   "^scripts/[^/]*-ratchet\\.mjs$",
   "^scripts/diff-coverage\\.mjs$",
   "^scripts/[^/]*-baseline\\.json$",
@@ -15600,6 +15630,8 @@ export interface ReviewClaimHeartbeats {
   phaseBounds: ReadonlyMap<string, { boundMs: number; gaps: number }>;
   /** When the rows were read: a beat written later is not in them, so silence is never measured past this instant. */
   readAtMs: number;
+  /** W1-T16241: every row the runs a caller asked for wrote, whatever its step, live and archived within the asked window. */
+  runRows?: ReadonlyArray<Record<string, unknown>>;
 }
 
 const REVIEW_CLAIM_HISTORY_STEPS = [REVIEW_HEARTBEAT_STEP, "review.posted", ...REVIEW_CLAIM_SETTLING_STEPS];
@@ -15657,15 +15689,26 @@ const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(is
 });
 
 /** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if
- * any file is unread: a missing newer beat would look silent. */
+ * any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a
+ * review in its proofs writes rows and no beat. */
 export async function readReviewClaimHeartbeats(
   ledgerPath: string, liveRows: ReadonlyArray<Record<string, unknown>>, readAtMs: number = systemClock.now(),
+  runs?: { ids: ReadonlySet<string>; windowMs: number },
 ): Promise<ReviewClaimHeartbeats | undefined> {
   const read = await readLedgerUnionRecordsMemoized(dirname(ledgerPath), reviewClaimHistoryMemo, {
     step: REVIEW_CLAIM_HISTORY_STEPS, rotationWindowMs: REVIEW_LOCK_TTL_MS, minRotations: 48, dedupe: false,
     refuseIncomplete: true, readLiveRecords: () => liveRows,
   });
-  return read.ok ? reviewClaimHeartbeats(read.rows, readAtMs) : undefined;
+  if (!read.ok) return undefined;
+  const heartbeats = reviewClaimHeartbeats(read.rows, readAtMs);
+  if (runs === undefined) return heartbeats;
+  const ids = [...runs.ids].map((id) => JSON.stringify(id));
+  const own = await readLedgerUnionRawLinesAsync(dirname(ledgerPath), { rotationWindowMs: runs.windowMs, dedupe: false,
+    refuseIncomplete: true, keep: (line) => ids.some((id) => line.includes(id)) });
+  return own.ok ? { ...heartbeats, runRows: own.rawLines.flatMap((line) => {
+    try { return [JSON.parse(line) as Record<string, unknown>]; }
+    catch (error) { void error; return []; /* A torn line is no row a run wrote, and the rows beside it still count. */ }
+  }) } : undefined;
 }
 
 /** Heartbeat reading: `fresh` holds; `silent` and `checkout-vanished` release; undefined leaves the TTL and

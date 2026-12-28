@@ -187,12 +187,16 @@ test("in-place secondary plan snapshot changes invalidate cached canonical verdi
   const secondary = plan("OPS-I", 8);
   assert.equal(compose(t, primary, secondary).result.outcome, "ok");
 
+  // Give every record new content so the reads show where validation stops.
+  const originalTitles = secondary.tasks.map(task => task.title);
+  for (const task of secondary.tasks) task.title += " (edited)";
   secondary.tasks[5]!.not_before = "tomorrow-ish";
   const spoiled = compose(t, primary, secondary);
   assert.deepEqual(spoiled.result, { outcome: "malformed" });
   assert.deepEqual([spoiled.parses, spoiled.lists], [1, ones(6)], "read record by record up to the refused one");
 
   delete secondary.tasks[5]!.not_before;
+  secondary.tasks.forEach((task, index) => { task.title = originalTitles[index]!; });
   assert.equal(compose(t, primary, secondary).parses, 0, "the earlier content's verdict is still kept");
 
   let reads = 0;

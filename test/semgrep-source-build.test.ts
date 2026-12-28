@@ -8,8 +8,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = new URL("../.github/semgrep/", import.meta.url);
-const names = ["prepare-source-build.py", "test_prepare_source_build.py", "source-build-policy.json"];
-const sourceHashes = () => Object.fromEntries(names.map(name => [name,
+// Every approved Semgrep release has its own assembler and policy.
+const releases = [["1.190.0", "-1.190"]] as const;
+const sourceHashes = (names: readonly string[]) => Object.fromEntries(names.map(name => [name,
   createHash("sha256").update(readFileSync(new URL(name, root))).digest("hex")]));
 const pythonCandidates = ["python3", "python3.14", "python3.13", "python3.12", "python3.11"];
 
@@ -25,7 +26,8 @@ test("W1-T15652 criterion 1: the source-build fixture selects a Python that can 
   assert.equal(tomllibPython([process.execPath, python]), python);
 });
 
-test("Semgrep source assembly preserves original engine and source while requiring the security-fixed MCP", (t) => {
+for (const [release, suffix] of releases) test(`Semgrep ${release} source assembly preserves original engine and source while requiring the security-fixed MCP`, (t) => {
+  const names = [`prepare-source-build${suffix}.py`, "test_prepare_source_build.py", `source-build-policy${suffix}.json`];
   const python = tomllibPython();
   if (python === undefined) return t.skip("Python 3.11+ with tomllib is unavailable");
   const path = fileURLToPath(new URL("test_prepare_source_build.py", root));
@@ -34,10 +36,10 @@ test("Semgrep source assembly preserves original engine and source while requiri
     .map(match => `__main__.SourceAssemblyTests.${match[1]}`).sort();
   assert.equal(expected.length, 32, "update the explicit native case population when adding controls");
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "rmd-source-assembly-controls-")));
-  const before = sourceHashes();
+  const before = sourceHashes(names);
   try {
     const receipt = join(scratch, "controls.json");
-    const run = spawnSync(python, ["-I", "-B", "-S", path, "--receipt", receipt],
+    const run = spawnSync(python, ["-I", "-B", "-S", path, "--receipt", receipt, "--release", release],
       { encoding: "utf8", timeout: 60_000, maxBuffer: 2 << 20, env: { ...process.env, TMPDIR: scratch } });
     assert.equal(run.error, undefined); assert.equal(run.signal, null);
     assert.equal(run.status, 0, run.stderr);
@@ -48,7 +50,7 @@ test("Semgrep source assembly preserves original engine and source while requiri
     for (const key of ["selected", "executed", "pass"]) assert.equal(result[key], expected.length);
     for (const key of ["fail", "error", "skipped", "unrun"]) assert.equal(result[key], 0);
     assert.deepEqual(result.literalInventory, expected);
-    assert.deepEqual(result.sourceHashes, before); assert.deepEqual(sourceHashes(), before);
+    assert.deepEqual(result.sourceHashes, before); assert.deepEqual(sourceHashes(names), before);
     assert.equal(result.sourceUnchanged, true);
     for (const key of ["runtimeQualified", "dependencyClosureQualified", "runnerQualified", "candidateExecution"])
       assert.equal(result[key], false, "unit fixtures cannot become runtime evidence");
@@ -56,10 +58,10 @@ test("Semgrep source assembly preserves original engine and source while requiri
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test("Semgrep source build CLI refuses site-enabled startup before opening any candidate input", (t) => {
+for (const [release, suffix] of releases) test(`Semgrep ${release} source build CLI refuses site-enabled startup before opening any candidate input`, (t) => {
   const python = tomllibPython();
   if (python === undefined) return t.skip("Python 3.11+ with tomllib is unavailable");
-  const path = fileURLToPath(new URL("prepare-source-build.py", root));
+  const path = fileURLToPath(new URL(`prepare-source-build${suffix}.py`, root));
   const run = spawnSync(python, ["-I", "-B", path, "--source-archive", "/definitely-not-an-input/source",
     "--engine-donor", "/definitely-not-an-input/donor", "--output-dir", "/definitely-not-an-output"],
     { encoding: "utf8", timeout: 10_000, maxBuffer: 1 << 20 });

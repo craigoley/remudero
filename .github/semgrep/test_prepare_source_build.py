@@ -21,32 +21,39 @@ from email.parser import BytesParser
 sys.dont_write_bytecode = True
 
 
-MODULE_PATH = pathlib.Path(__file__).absolute().with_name("prepare-source-build.py")
+# release -> (file-name suffix, dependencies replaced: name, original, patched)
+RELEASES = {"1.190.0": ("-1.190", (("mcp", "==1.29.0", "==1.30.0"), ("wcmatch", "~=8.3", "==13.0.2")))}
+RELEASE = sys.argv[sys.argv.index("--release") + 1]
+SUFFIX, PATCHED = RELEASES[RELEASE]
+MODULE_PATH = pathlib.Path(__file__).absolute().with_name("prepare-source-build" + SUFFIX + ".py")
+POLICY_PATH = MODULE_PATH.with_name("source-build-policy" + SUFFIX + ".json")
+PATCHES = [{"from": name + old, "to": name + new} for name, old, new in PATCHED]
+DEPENDENCIES = [PATCHES[0]["to"], "attrs>=21.3", *(row["to"] for row in PATCHES[1:])]
 SPEC = importlib.util.spec_from_file_location("reviewed_source_builder", MODULE_PATH)
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
-PROJECT = b'''[project]
+PROJECT = f'''[project]
 name = "semgrep"
-version = "1.181.0"
+version = "{RELEASE}"
 description = "Source assembly fixture"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LGPL-2.1-or-later"
 license-files = ["LICENSE"]
-dependencies = ["mcp==1.29.0", "attrs>=21.3"]
+dependencies = {json.dumps([PATCHES[0]["from"], "attrs>=21.3", *(row["from"] for row in PATCHES[1:])])}
 [project.urls]
 Repository = "https://github.com/semgrep/semgrep"
 [project.scripts]
 semgrep = "semgrep.console_scripts.entrypoint:main"
 pysemgrep = "semgrep.console_scripts.pysemgrep:main"
-'''
+'''.encode()
 
 
 def tar_bytes(files, specials=()):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
         for name, raw in files.items():
-            item = tarfile.TarInfo("semgrep-1.181.0/" + name)
+            item = tarfile.TarInfo(f"semgrep-{RELEASE}/" + name)
             item.mode, item.size = 0o644, len(raw)
             archive.addfile(item, io.BytesIO(raw))
         for item in specials:
@@ -73,14 +80,15 @@ class SourceAssemblyTests(unittest.TestCase):
         self.marker = self.root / "candidate-executed"
         self.python = ("from pathlib import Path\nPath(" + repr(str(self.marker)) + ").touch()\nraise RuntimeError('CANDIDATE_EXECUTED')\n").encode()
         self.sources = {"pyproject.toml": PROJECT, "README.md": b"fixture readme\n", "LICENSE": b"fixture license\n", "src/semgrep/__init__.py": self.python}
-        self.prefix = "semgrep-1.181.0.data/purelib/"
+        self.prefix = f"semgrep-{RELEASE}.data/purelib/"
         self.engine_path = self.prefix + "semgrep/bin/semgrep-core"
-        self.donor_files = {self.prefix + "semgrep/__init__.py": self.python, self.engine_path: b"\x7fELF-INERT-NOT-AN-EXECUTABLE", "semgrep-1.181.0.dist-info/METADATA": b"Name: semgrep\nVersion: 1.181.0\nRequires-Dist: mcp==1.29.0\n"}
+        self.donor_files = {self.prefix + "semgrep/__init__.py": self.python, self.engine_path: b"\x7fELF-INERT-NOT-AN-EXECUTABLE", f"semgrep-{RELEASE}.dist-info/METADATA": f"Name: semgrep\nVersion: {RELEASE}\nRequires-Dist: mcp==1.29.0\n".encode()}
         self.source_raw = tar_bytes(self.sources)
         self.donor_raw = zip_bytes(self.donor_files, {self.engine_path: 0o755})
-        self.policy = {"upstreamVersion": "1.181.0", "distributionVersion": "1.181.0+remudero.1", "dependencyPatch": {"from": "mcp==1.29.0", "to": "mcp==1.30.0"},
-                       "wheelTag": "cp312-none-manylinux_2_34_x86_64", "source": {"root": "semgrep-1.181.0", "bytes": len(self.source_raw), "sha256": B.sha(self.source_raw), "projectSha256": B.sha(PROJECT), "fileCount": len(self.sources)},
-                       "engineDonor": {"bytes": len(self.donor_raw), "sha256": B.sha(self.donor_raw), "storagePrefix": self.prefix, "distInfo": "semgrep-1.181.0.dist-info", "sourceBackedPackageFiles": 1,
+        self.policy = {"upstreamVersion": RELEASE, "distributionVersion": RELEASE + "+remudero.1",
+                       **({"dependencyPatches": PATCHES} if len(PATCHES) > 1 else {"dependencyPatch": PATCHES[0]}),
+                       "wheelTag": "cp312-none-manylinux_2_34_x86_64", "source": {"root": f"semgrep-{RELEASE}", "bytes": len(self.source_raw), "sha256": B.sha(self.source_raw), "projectSha256": B.sha(PROJECT), "fileCount": len(self.sources)},
+                       "engineDonor": {"bytes": len(self.donor_raw), "sha256": B.sha(self.donor_raw), "storagePrefix": self.prefix, "distInfo": f"semgrep-{RELEASE}.dist-info", "sourceBackedPackageFiles": 1,
                                        "nativeMembers": [{"path": "semgrep/bin/semgrep-core", "bytes": len(self.donor_files[self.engine_path]), "sha256": B.sha(self.donor_files[self.engine_path]), "mode": 0o755}]},
                        "packageRoots": ["semgrep", "semdep"], "licenseFiles": ["LICENSE"], "entryPoints": {"semgrep": "semgrep.console_scripts.entrypoint:main", "pysemgrep": "semgrep.console_scripts.pysemgrep:main"}}
 
@@ -106,15 +114,15 @@ class SourceAssemblyTests(unittest.TestCase):
 
     def test_source_build_has_local_identity_fixed_mcp_and_inert_original_python(self):
         name, files, receipt = self.build()
-        self.assertEqual(name, "semgrep-1.181.0+remudero.1-cp312-none-manylinux_2_34_x86_64.whl")
-        info = "semgrep-1.181.0+remudero.1.dist-info/"
+        self.assertEqual(name, f"semgrep-{RELEASE}+remudero.1-cp312-none-manylinux_2_34_x86_64.whl")
+        info = f"semgrep-{RELEASE}+remudero.1.dist-info/"
         metadata = BytesParser().parsebytes(files[info + "METADATA"][0])
-        self.assertEqual(metadata["Version"], "1.181.0+remudero.1")
-        self.assertEqual(metadata.get_all("Requires-Dist"), ["mcp==1.30.0", "attrs>=21.3"])
+        self.assertEqual(metadata["Version"], RELEASE + "+remudero.1")
+        self.assertEqual(metadata.get_all("Requires-Dist"), DEPENDENCIES)
         self.assertEqual(files["semgrep/__init__.py"][0], self.sources["src/semgrep/__init__.py"])
         self.assertEqual(files["semgrep/bin/semgrep-core"], (self.donor_files[self.engine_path], 0o755))
         self.assertFalse(receipt["engineRecompiled"] or receipt["runtimeQualified"] or receipt["dependencyClosureQualified"])
-        self.assertEqual(receipt["engineVersion"], "1.181.0")
+        self.assertEqual(receipt["engineVersion"], RELEASE)
 
     def test_original_archives_and_source_metadata_are_not_rewritten(self):
         source, donor, project = self.source_raw, self.donor_raw, self.sources["pyproject.toml"]
@@ -130,10 +138,10 @@ class SourceAssemblyTests(unittest.TestCase):
 
     def test_explicit_patch_changes_only_project_version_and_one_dependency(self):
         patched, project, diff = B.patch_project(PROJECT, self.policy)
-        self.assertIn(b'-version = "1.181.0"', diff)
-        self.assertIn(b'+version = "1.181.0+remudero.1"', diff)
+        self.assertIn(f'-version = "{RELEASE}"'.encode(), diff)
+        self.assertIn(f'+version = "{RELEASE}+remudero.1"'.encode(), diff)
         self.assertIn(b'mcp==1.30.0', patched)
-        self.assertEqual(project["dependencies"], ["mcp==1.30.0", "attrs>=21.3"])
+        self.assertEqual(project["dependencies"], DEPENDENCIES)
 
     def test_source_hash_mismatch_blocks(self):
         self.policy["source"]["sha256"] = "0" * 64
@@ -163,14 +171,14 @@ class SourceAssemblyTests(unittest.TestCase):
         self.blocked("SOURCE_ALIAS")
 
     def test_symlink_in_source_blocks(self):
-        item = tarfile.TarInfo("semgrep-1.181.0/link")
+        item = tarfile.TarInfo(f"semgrep-{RELEASE}/link")
         item.type, item.linkname = tarfile.SYMTYPE, "/tmp/foreign"
         self.source_again([item])
         self.blocked("SOURCE_SPECIAL_FILE")
 
     def test_hardlink_in_source_blocks(self):
-        item = tarfile.TarInfo("semgrep-1.181.0/link")
-        item.type, item.linkname = tarfile.LNKTYPE, "semgrep-1.181.0/LICENSE"
+        item = tarfile.TarInfo(f"semgrep-{RELEASE}/link")
+        item.type, item.linkname = tarfile.LNKTYPE, f"semgrep-{RELEASE}/LICENSE"
         self.source_again([item])
         self.blocked("SOURCE_SPECIAL_FILE")
 
@@ -290,8 +298,8 @@ class SourceAssemblyTests(unittest.TestCase):
 
     def test_real_policy_identity_is_hash_bound_and_default_off(self):
         policy = B.load_policy()
-        self.assertEqual(policy["distributionVersion"], "1.181.0+remudero.1")
-        self.assertEqual(policy["dependencyPatch"]["to"], "mcp==1.30.0")
+        self.assertEqual(policy["distributionVersion"], RELEASE + "+remudero.1")
+        self.assertEqual(policy.get("dependencyPatches") or [policy["dependencyPatch"]], PATCHES)
         self.assertEqual(len(policy["engineDonor"]["nativeMembers"]), 28)
         self.assertTrue(policy["pilotDefaultOff"])
         self.assertFalse(policy["published"] or policy["runtimeQualified"])
@@ -302,6 +310,7 @@ if __name__ == "__main__":
         raise SystemExit("Require Python -I -S; never process unreviewed site startup")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", required=True)
+    parser.add_argument("--release", required=True, choices=RELEASES)
     args = parser.parse_args()
     output = pathlib.Path(args.receipt)
     if not output.is_absolute() or not output.parent.is_dir() or output.parent.is_symlink():
@@ -310,7 +319,7 @@ if __name__ == "__main__":
     import os
     if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
         raise SystemExit("Receipt parent must be private and owned")
-    files = [MODULE_PATH, pathlib.Path(__file__).absolute(), MODULE_PATH.with_name("source-build-policy.json")]
+    files = [MODULE_PATH, pathlib.Path(__file__).absolute(), POLICY_PATH]
     frozen = {path.name: B.sha(path.read_bytes()) for path in files}
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SourceAssemblyTests)
     inventory = sorted(case.id() for case in suite)

@@ -54,8 +54,8 @@ test("W1-T9979: real MCP compatibility and authentication probes fail closed", (
 
 test("W1-T9979: actual scanner controls and inventories distinguish complete from unknown", async () => {
   const { summarizeReports } = await import(new URL("../scripts/semgrep-native-contract-ratchet.mjs", import.meta.url).href);
-  const report = { version: "1.181.0", engine_requested: "OSS", results: [], errors: [], paths: { scanned: ["control.js"] }, skipped_rules: [] };
-  const sarif = { version: "2.1.0", runs: [{ tool: { driver: { semanticVersion: "1.181.0", rules: [{ id: "original-control" }] } },
+  const report = { version: "1.190.0", engine_requested: "OSS", results: [], errors: [], paths: { scanned: ["control.js"] }, skipped_rules: [] };
+  const sarif = { version: "2.1.0", runs: [{ tool: { driver: { semanticVersion: "1.190.0", rules: [{ id: "original-control" }] } },
     results: [], invocations: [{ executionSuccessful: true, toolExecutionNotifications: [] }] }] };
   const healthy = summarizeReports(report, sarif, 0);
   assert.equal(healthy.status, "COMPLETE", "reported execution completed, not a whole-AST grant");

@@ -22,6 +22,7 @@ import {
 } from "#src/lib/stale-fix-dispatch-recovery-apply.js";
 import { fixRoundClaimId } from "#src/lib/sweep.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { readPidNamespace } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -763,7 +764,7 @@ test("W1-T12114 unknown cwd evidence holds", async () => {
   } finally {
     rmSync(proc, { recursive: true, force: true });
   }
-  const holder = { pid: process.pid, run_id: "r", host: HOST, startedAt: iso(Date.now() - 60_000) };
+  const holder = { pid: process.pid, run_id: "r", host: HOST, startedAt: iso(Date.now() - 60_000), pidNs: readPidNamespace() };
   assert.equal(defaultProbeProcess({ ...holder, host: "elsewhere" }, { hostname: () => HOST }), "foreign_host");
   assert.equal(defaultProbeProcess(holder, { hostname: () => HOST, isPidAlive: () => false }), "dead");
   assert.equal(defaultProbeProcess(holder, { hostname: () => HOST, isPidAlive: () => true, startTime: () => Date.now() }), "reused");

@@ -1354,9 +1354,9 @@ export function gateGardenSpec(deps: GardenerDeps, probes: GateProbes, sources: 
       return inv;
     } }),
     fingerprint: (inv) => inv.candidates.map((a) => a.target).join(","),
-    // W1-T14578: a defuse candidate is a crossing no open or queued task covers. A pass whose draw
-    // lost left it unfiled, so an unchanged fingerprint over one is not work done.
-    unfinished: (inv) => inv.candidates.some((a) => a.class === "defuse"),
+    // W1-T14578, W1-T14589: these candidates have no open or queued task that covers them. A pass whose
+    // draw lost left them unfiled, so an unchanged fingerprint over one is not work done.
+    unfinished: (inv) => inv.candidates.some((a) => a.class === "defuse" || a.class === "compress" || a.class === "headroom"),
     metric: (inv, actionClass) => actionClass === "false-positive" ? inv.repairTally ?? { trials: 0, successes: 0 } : inv.tally,
     candidates: (inv) => inv.candidates,
     // W1-T15073: a crossing inside the census margin is a deadline, so its defuse acts whatever the classes drew.

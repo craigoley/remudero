@@ -5868,12 +5868,16 @@ export function withCashReservationObserver<T>(observer: (requestId: string) => 
   return cashReservationObserver.run(observer, replay);
 }
 
-/** Capture the API-key Claude fence before the SDK changes async scope. */
-export function captureClaudeApiLaunchObserver(): ((env: NodeJS.ProcessEnv) => void) | undefined {
+/** KIND: BACKSTOP. Bound long worker Bash calls, including calls without an explicit timeout. */
+export const WORKER_BASH_MAX_TIMEOUT_MS = 1_800_000;
+
+/** Configure Bash timeouts and capture the API-key fence before the SDK changes async scope. */
+export function captureClaudeApiLaunchObserver(): (env: NodeJS.ProcessEnv) => void {
   const observe = cashReservationObserver.getStore();
-  if (!observe) return undefined;
   return (env) => {
-    if (env.ANTHROPIC_API_KEY) observe(`claude-api-launch-${randomUUID()}`);
+    env.BASH_MAX_TIMEOUT_MS ??= String(WORKER_BASH_MAX_TIMEOUT_MS);
+    env.BASH_DEFAULT_TIMEOUT_MS ??= env.BASH_MAX_TIMEOUT_MS;
+    if (env.ANTHROPIC_API_KEY) observe?.(`claude-api-launch-${randomUUID()}`);
   };
 }
 

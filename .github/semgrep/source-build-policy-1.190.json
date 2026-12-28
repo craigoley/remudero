@@ -1,27 +1,33 @@
 {
-  "schema": "rmd-semgrep-source-build-policy/v1",
-  "upstreamVersion": "1.181.0",
-  "distributionVersion": "1.181.0+remudero.1",
-  "dependencyPatch": {
-    "from": "mcp==1.29.0",
-    "to": "mcp==1.30.0"
-  },
+  "schema": "rmd-semgrep-source-build-policy/v2",
+  "upstreamVersion": "1.190.0",
+  "distributionVersion": "1.190.0+remudero.1",
+  "dependencyPatches": [
+    {
+      "from": "mcp==1.29.0",
+      "to": "mcp==1.30.0"
+    },
+    {
+      "from": "wcmatch~=8.3",
+      "to": "wcmatch==13.0.2"
+    }
+  ],
   "wheelTag": "cp312-none-manylinux_2_34_x86_64",
   "source": {
-    "name": "semgrep-1.181.0.tar.gz",
-    "bytes": 520601,
-    "sha256": "4c0905288ccf9ee5330e766f1c677a31642a4cc0aac5a95097e7563f3f3a92fa",
-    "root": "semgrep-1.181.0",
-    "projectSha256": "70c1559656cbaa7f819903174456628824b9a2c5bfc1d7607f81341d31d11e33",
-    "fileCount": 171
+    "name": "semgrep-1.190.0.tar.gz",
+    "bytes": 563490,
+    "sha256": "fd5ce38bb72040db2abd2c90345342120084f121de451f1a18dc91bda112a699",
+    "root": "semgrep-1.190.0",
+    "projectSha256": "c1471ebbf997acf388019e3a289e89fd7e2849662e80425770c547ecf5294444",
+    "fileCount": 174
   },
   "engineDonor": {
-    "name": "semgrep-1.181.0-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_x86_64.whl",
-    "bytes": 70540779,
-    "sha256": "c142ec04a2ed144970cb0a92f6877651dd3c088505eec737bb7f4db7ae5f0ffa",
-    "storagePrefix": "semgrep-1.181.0.data/purelib/",
-    "distInfo": "semgrep-1.181.0.dist-info",
-    "sourceBackedPackageFiles": 156,
+    "name": "semgrep-1.190.0-cp310.cp311.cp312.cp313.cp314.cp315.py310.py311.py312.py313.py314.py315-none-manylinux_2_34_x86_64.whl",
+    "bytes": 74507723,
+    "sha256": "6a93bd55b979c9bbb9297bc30d6df287e38ddb77fc4102ea03247075d751cadb",
+    "storagePrefix": "semgrep-1.190.0.data/purelib/",
+    "distInfo": "semgrep-1.190.0.dist-info",
+    "sourceBackedPackageFiles": 159,
     "nativeMembers": [
       {
         "path": "semgrep/bin/__init__.py",
@@ -31,8 +37,8 @@
       },
       {
         "path": "semgrep/bin/semgrep-core",
-        "bytes": 254981648,
-        "sha256": "14f4b18720d881156bc0cc507b19130aa8d8db0882a5a479fb3919aadefca857",
+        "bytes": 268841416,
+        "sha256": "71d358f17dded0321e3d1abd45184932b77ba3f77b89648036dc3e7a94b542e6",
         "mode": 493
       },
       {
@@ -50,25 +56,25 @@
       {
         "path": "semgrep/bin/libs/libcrypto.so.3",
         "bytes": 6338824,
-        "sha256": "911855a9f53d709f05208638ee96e3369111d449bb1d9efc16f96db4215d9a54",
+        "sha256": "5f5b2f6cd18b4608a62c1bf4ef94c7de516b190ccb06dc2bf212ad2b9f8d5aef",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libcurl.so.4",
         "bytes": 529104,
-        "sha256": "713a0761c9a59fd8c4c2160f9d7cde13277fa4f32476aa98fa4be9dc7b217073",
+        "sha256": "ce86504a9f384b57404c5f64915d8b022e7fafdc7eb6e14874a98f59ab878683",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libdw.so.1",
-        "bytes": 706680,
-        "sha256": "0235527783235a19574bd039da593b70db4c04ae5abf29b2b810b8c64444f4d4",
+        "bytes": 710776,
+        "sha256": "dcadbf5f305b865ca20769890a1581e0f003e5a9932a5d749f289172e21f04fa",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libelf.so.1",
         "bytes": 118720,
-        "sha256": "524b8218e0ea837fa429c623aa46b88144cb2b3e9e3da17806ddd5fb05e55a9b",
+        "sha256": "c1de3f4c32fbce0c5f2a074885051331db83defbb45b67129885ea414343b3b9",
         "mode": 493
       },
       {
@@ -80,7 +86,7 @@
       {
         "path": "semgrep/bin/libs/libgcc_s.so.1",
         "bytes": 122984,
-        "sha256": "54e2e322fa795060d8c5a1c4d56382a96bf123b8787a16b640eda9e948137788",
+        "sha256": "6c34345941f845e3148b4f789548b602cf62fa9545c220bd3f1fdd39c3fcf72f",
         "mode": 493
       },
       {
@@ -92,13 +98,13 @@
       {
         "path": "semgrep/bin/libs/libgssapi_krb5.so.2",
         "bytes": 372368,
-        "sha256": "9274e5961d72284cd39377fc9f2007a33bda4ca890b1c2dc7d268efea6c96b29",
+        "sha256": "2a24a70fc494738e4ef5a19da46d7a7345069dfc374e2f29098bac8a0b0435ea",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libk5crypto.so.3",
         "bytes": 107672,
-        "sha256": "74db02ce6b688fb3a9528ccfa0fdc6002735bd105db93d3ab6b11f48c7ab113e",
+        "sha256": "eefc52f3a56e9812d06593a667a19e73ac6a8410c55488e55dd4b48379aab581",
         "mode": 493
       },
       {
@@ -110,67 +116,67 @@
       {
         "path": "semgrep/bin/libs/libkrb5.so.3",
         "bytes": 934528,
-        "sha256": "9774b400ae75ac1fb5da3fe39c7f18621ab70596c31b1e6a76b93bdc58ecc048",
+        "sha256": "15372c7a70953490518ff3d3993e3ce1178f9ce9f0870eeab3aa7028ac4cf5a7",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libkrb5support.so.0",
         "bytes": 74400,
-        "sha256": "97a35fb97535bbaafeaed4265326244a1ff2ec72d1429b5c642e9e29201075f8",
+        "sha256": "bc1a190f895368766ae128f93408035beaf79e19f579a58fefd2b76231c82660",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/liblzma.so.5",
         "bytes": 184520,
-        "sha256": "f59b472dfa908d85b8d29db7dcfc0dca53f215c2591b04e53e22c6d99401a782",
+        "sha256": "318727e0ec8349431d45d5ab9120bb680fdec80c4f64fcf598a3e844cbf75cec",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libm.so.6",
         "bytes": 932688,
-        "sha256": "1c39d5359f21d9f39890301b324403d30a86b38097e4d01629be684e571fd5c0",
+        "sha256": "736f9f29b109eb1c15d7ea1d3db6f174c1c274770498032042e3e10b4f374779",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libnghttp2.so.14",
         "bytes": 179632,
-        "sha256": "97845cf43088276e2a902c0faa361abc7d67ae3c287a31a3d28c8f986ed478a8",
+        "sha256": "b3559ee69b958e019f979363ce328e25c0de45a2ecece422e4578b4c36ee2238",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libpcre2-8.so.0",
-        "bytes": 642520,
-        "sha256": "d42e101fe9d94c517da72d44b48f3cd4264d9337040adfb14a4b569acbe8e00c",
+        "bytes": 642536,
+        "sha256": "52c60cabd23b6fcbb96666c101445938cbb372ff14a8338f635df81d97857ba1",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libresolv.so.2",
         "bytes": 77000,
-        "sha256": "143719c422b982c6847bbf71d35254e1be1a44004c4e6e4d114ef5e6763cbfac",
+        "sha256": "2880dd9a0764fcb13bdcae4572d2b6ddca191612227edac154838a7430fcaa6b",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libselinux.so.1",
         "bytes": 185704,
-        "sha256": "1da7979dddc35e8408577e9349c046b1d6f696b877528a2ca8f033d433fdfd8c",
+        "sha256": "4c44094ec2e733514fed7a14eb35ee17b6007967f04877ffd87fc880e61017d1",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libssl.so.3",
-        "bytes": 1071280,
-        "sha256": "e8b3d8e0380f75f2766ac639cae3cc23b1f00b194bf37f175d7a6f88104fda43",
+        "bytes": 1079472,
+        "sha256": "6d37a29022e8e7736fdb5d8592a526a09f839fc1121a1b8c9ba84abf8c0418be",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libstdc++.so.6",
         "bytes": 2656680,
-        "sha256": "f500e57dde683cc1ca31c6b2fb6d8959bfdbbac77f36efc84501ee3fcac8427b",
+        "sha256": "952d5efc9d97cff05bde7edc48e5aadee0c40dd003a21f800938a3b62927cb7c",
         "mode": 493
       },
       {
         "path": "semgrep/bin/libs/libtree-sitter.so.0.26",
-        "bytes": 247472,
-        "sha256": "9eae85a7bb175a174048370c29e085a7d9b38c928b8ea56785761b9465198544",
+        "bytes": 255664,
+        "sha256": "a644bdc6e8d268dfecfa390944649f241d14c3a75f13e219652cae5195eef8cb",
         "mode": 493
       },
       {
