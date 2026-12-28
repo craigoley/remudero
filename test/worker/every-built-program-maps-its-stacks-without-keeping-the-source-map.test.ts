@@ -3,16 +3,16 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 interface Builder { buildChildEntries(options: { root: string; entries: { name: string; source: string }[]; workers: string[] }): Promise<unknown>; OUT_DIR: string; workerBundleName(module: string): string }
-const { buildChildEntries, OUT_DIR, workerBundleName } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "build-child-entries.mjs")).href)) as Builder;
+const { buildChildEntries, OUT_DIR, workerBundleName } = createRequire(import.meta.url)(join(REPO_ROOT, "scripts/build-child-entries.mjs")) as Builder;
 
-const BOOT = ["bundle-stack-map-boot.ts", "bundle-stack-map.ts", "raw-call-sites.ts"];
+const READER = ["bundle-stack-map.ts", "raw-call-sites.ts"];
 const REPORT = `
 import { SourceMap } from "node:module";
 import { queryObjects } from "node:v8";
@@ -27,13 +27,13 @@ after(() => { for (const tree of trees) rmSync(tree, { recursive: true, force: t
 
 interface Seen { parses: number; frame: string }
 /** Builds a tree with one program and one thread, as production builds them, and runs both with source maps on. */
-async function built(withBoot: boolean, flags = ["--enable-source-maps"]): Promise<{ main: Seen; thread: Seen }> {
+async function built(withReader: boolean, flags = ["--enable-source-maps"]): Promise<{ main: Seen; thread: Seen }> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-stack-boot-")));
   trees.push(root);
   const lib = join(root, "src", "lib");
   mkdirSync(lib, { recursive: true });
   writeFileSync(join(root, "package.json"), '{"type":"module"}');
-  if (withBoot) for (const name of BOOT) copyFileSync(join(REPO_ROOT, "src", "lib", name), join(lib, name));
+  if (withReader) for (const name of READER) copyFileSync(join(REPO_ROOT, "src", "lib", name), join(lib, name));
   const report = join(lib, "report.ts");
   writeFileSync(report, REPORT);
   writeFileSync(join(lib, "thread.ts"), 'import { parentPort } from "node:worker_threads";\n' +
