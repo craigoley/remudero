@@ -685,6 +685,7 @@ async function proposeEditedTestReplacement(
  * base, so its title can never tell the build from main; the file that holds it can. The title is grepped in the declared
  * test file this branch added, and proposed only when `rmd check-proof --base` fails it at the merge base and passes it at
  * head. The test itself still runs in the repository's required checks. Undefined when no such file holds the title.
+ * A `grep:` proof that matches only a comment goes to {@link proposeTitleForComment}.
  */
 async function proposeGuardTestReplacement(
   err: PrOpenRefusedError,
@@ -695,11 +696,13 @@ async function proposeGuardTestReplacement(
   target?: SuiteRegistryTarget,
 ): Promise<StaleProofCorrection | undefined> {
   const title = refusedTestTitle(err);
-  if (title === undefined) return undefined;
+  const comment = commentOnlyStaleGrep(err);
+  if (title === undefined && comment === undefined) return undefined;
   const base = await gitAt(repoRoot, ["merge-base", baseRef, "HEAD"]);
   const mergeBase = base.status === 0 ? base.stdout.trim() : "";
   if (!mergeBase) return undefined;
   const changed = new Set(at.changedFiles ?? []);
+  if (title === undefined) return proposeTitleForComment(comment!, changed, at, repoRoot, mergeBase, runProofAsync, target);
   for (const file of at.declaredFiles ?? []) {
     if (!changed.has(file) || !ANY_TEST_FILE.test(file)) continue;
     const head = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
@@ -707,6 +710,36 @@ async function proposeGuardTestReplacement(
     const proof = scopedGrepProof(escapeGrepLiteral(title), file);
     if (proof !== undefined && !proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
       return { outcome: "proposed", proposedProof: proof, candidates: [proof], guardTest: file };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The replacement for a guard task's `grep:` proof that matches only a comment in its own test file, such as a marker the
+ * record asked for: a test title in that same file. Each title runs through `rmd check-proof --base` and the first that
+ * passes is proposed. Undefined when the file is not a declared test this branch changed, when main already holds the
+ * pattern in code (the proof is stale for a real reason) or when no title passes.
+ */
+async function proposeTitleForComment(
+  refused: { pattern: string; path: string },
+  changed: ReadonlySet<string>,
+  at: Pick<RefusedPrOpenBranch, "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection | undefined> {
+  const { path } = refused;
+  if (!changed.has(path) || !(at.declaredFiles ?? []).includes(path) || !ANY_TEST_FILE.test(path)) return undefined;
+  if ((await baseMatchKind(refused, repoRoot, mergeBase)) !== "no-code") return undefined;
+  const head = await gitAt(repoRoot, ["show", `HEAD:${path}`]);
+  const candidates = [...new Set(literalTestTitles(head.stdout))]
+    .map((title) => scopedGrepProof(escapeGrepLiteral(title), path))
+    .filter((proof): proof is string => proof !== undefined);
+  for (const proof of candidates.slice(0, STALE_PROOF_CANDIDATE_LIMIT)) {
+    if (!proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
+      return { outcome: "proposed", proposedProof: proof, candidates, commentOnly: true };
     }
   }
   return undefined;

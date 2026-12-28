@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { COMMENT_ONLY_DISCRIMINATION_LINE } from "#src/lib/check-proof.js";
 import type { EscalateDeps } from "#src/lib/escalate.js";
 import * as prOpen from "#src/lib/pr-open.js";
 import { commentOnlyStaleProofCandidates, draftRefusalAmendment, verifiedProofProposal } from "#src/lib/refusal-amendment.js";
@@ -21,7 +22,7 @@ const SUITE_TEXT = ['import { test } from "node:test";', "", `test("${TITLE}", (
 const NOW = Date.parse("2026-12-27T07:05:00.000Z");
 
 /** A checkout whose HEAD adds `files` on top of origin/main. */
-function build(t: TestContext, files: Record<string, string>, trackMain = true): string {
+function commitBuild(t: TestContext, files: Record<string, string>, trackMain = true): ReturnType<typeof gitRepo> {
   const repo = gitRepo({ kind: "guard-stale-proof", scope: t });
   if (trackMain) repo.git("update-ref", "refs/remotes/origin/main", repo.git("rev-parse", "HEAD").trim());
   for (const [rel, text] of Object.entries(files)) {
@@ -30,8 +31,10 @@ function build(t: TestContext, files: Record<string, string>, trackMain = true):
   }
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "test: add the guard");
-  return repo.dir;
+  return repo;
 }
+
+const build = (...args: Parameters<typeof commitBuild>): string => commitBuild(...args).dir;
 
 const AT = { taskId: TASK_ID, branch: `run-${TASK_ID}-1`, headSha: "d".repeat(40), declaredFiles: [SUITE], changedFiles: [SUITE] };
 
@@ -43,14 +46,14 @@ const propose = (dir: string, proof = STALE_PROOF, at: Partial<typeof AT> = {}, 
   prOpen.proposeStaleProofReplacement(refusal(proof), { ...AT, ...at }, dir, (p, base, root, target) => run(p, base, root, target));
 
 /** The refusal as the run records it: its ledger rows and every page it raised. */
-function record(proofCorrection: prOpen.StaleProofCorrection | undefined) {
+function record(proofCorrection: prOpen.StaleProofCorrection | undefined, refused = refusal()) {
   const rows: Record<string, unknown>[] = [];
   const pages: string[] = [];
   const deps = {
     issues: { create: (_title: string, body: string) => (pages.push(body), "https://example.invalid/issues/1"), listOpen: () => [], ensureLabel: () => true },
     ledgerPath: join(tmpdir(), "guard-proof-ledger.ndjson"), runId: `${TASK_ID}-1`,
   } as unknown as EscalateDeps;
-  prOpen.recordRefusedPrOpen(refusal(), { ...AT, proofCorrection },
+  prOpen.recordRefusedPrOpen(refused, { ...AT, proofCorrection },
     (step, extra) => rows.push({ ts: "2026-12-27T07:00:00.000Z", run_id: `${TASK_ID}-1`, step, ...extra }), deps);
   return { rows, pages, steps: rows.map((row) => row.step) };
 }
@@ -82,6 +85,38 @@ test("the sweep writes a test-only task's corrected proof into its record and pa
   assert.ok(opened[0]!.amendedText.includes(`      proof: ${JSON.stringify(NEW_PROOF)}`), opened[0]!.amendedText);
   assert.ok(opened[0]!.amendedText.includes('proof: "unit test: another"'), "no other criterion changes");
   assert.match(opened[0]!.prIntro, /named a new test that passes on main too, because this task adds only tests/);
+});
+
+const MARKER = "THREAD_NAME_GUARD";
+const MARKER_PROOF = `grep: ${MARKER} in ${SUITE}`;
+const commentOnly = () => new prOpen.PrOpenRefusedError("stale-proof", `${TASK_ID} proof did not pass against merge base (${MARKER_PROOF}): executed_stale`,
+  undefined, undefined, undefined, { proof: MARKER_PROOF, status: 5, detail: `verdict:    pass\n${COMMENT_ONLY_DISCRIMINATION_LINE}` });
+
+test("a test-only task's marker proof that matches only a comment is replaced by a test title in the same file", async (t) => {
+  const dir = build(t, { [SUITE]: `// ${MARKER}\n${SUITE_TEXT}` });
+  const real = await prOpen.defaultProofRunnerAsync(MARKER_PROOF, "origin/main", dir);
+  assert.match(`${real.stdout}`, new RegExp(COMMENT_ONLY_DISCRIMINATION_LINE), "the real opener check refuses this proof");
+  const found = await prOpen.proposeStaleProofReplacement(commentOnly(), AT, dir);
+  assert.deepEqual(found, { outcome: "proposed", proposedProof: NEW_PROOF, candidates: [NEW_PROOF], commentOnly: true });
+
+  const { pages, rows } = record(found, commentOnly());
+  assert.deepEqual(pages, [], "nobody is paged for it");
+  assert.equal(commentOnlyStaleProofCandidates(rows, NOW).length, 1, "the amendment pass writes it");
+});
+
+test("a test-only task's marker proof still pages when no title in its file can be checked", async (t) => {
+  const dir = build(t, { [SUITE]: `// ${MARKER}\n${SUITE_TEXT}` });
+  const propose = (at: Partial<typeof AT>, root = dir, run = prOpen.defaultProofRunnerAsync) =>
+    prOpen.proposeStaleProofReplacement(commentOnly(), { ...AT, ...at }, root, run);
+  assert.equal(await propose({ changedFiles: ["test/infra/another.test.ts"] }), undefined, "the branch did not change the file");
+  assert.equal(await propose({ declaredFiles: ["test/infra/another.test.ts"] }), undefined, "the task does not declare the file");
+  assert.equal(await propose({}, dir, async () => ({ status: 5, stdout: "executed_stale", stderr: "" })), undefined, "check-proof refuses it");
+
+  const moved = commitBuild(t, { [SUITE]: `const ${MARKER} = 1;\n${SUITE_TEXT}` });
+  moved.git("update-ref", "refs/remotes/origin/main", moved.git("rev-parse", "HEAD").trim());
+  writeFileSync(join(moved.dir, SUITE), `// ${MARKER}\n${SUITE_TEXT}`);
+  moved.git("commit", "-q", "-a", "-m", "test: leave only a comment");
+  assert.equal(await propose({}, moved.dir), undefined, "main holds the marker in code, so the proof is stale for a real reason");
 });
 
 test("a test-only task whose stale proof has no checked replacement still pages with the guard advice", async (t) => {
