@@ -178,8 +178,8 @@ export interface ScoutSources {
   /** Task id → the instant its merge reached main, for merges since the given instant. `credited` holds the tasks whose plan record says merged. */
   mergedTasks: (sinceIso: string, credited: ReadonlySet<string>) => ReadonlyMap<string, number>;
   mergedLastDay: () => number;
-  /** Of these tasks, those whose build is on main, with the commit and the UTC day it merged, however long ago. */
-  mergedCommits: (ids: readonly string[]) => ReadonlyMap<string, { commit: string; merged: string }>;
+  /** Of these tasks, those whose build is on main, with the commit and the UTC day it merged, however long ago. Awaited: it reads all of main's history. */
+  mergedCommits: (ids: readonly string[]) => Promise<ReadonlyMap<string, { commit: string; merged: string }>>;
   /** Steps a gardener's own scorecard already prices: covered by definition. */
   pricedSteps: () => ReadonlySet<string>;
   fileExists: (path: string) => boolean;
@@ -647,11 +647,11 @@ const REASONS_LEAD = "The rows say: ";
  * December, 20 had their step filed again, most of them 30 days or more later, and one new record in 17 named the fix that
  * had not held. A builder that is not told repeats it. An investigation changed no source, so it is no earlier fix.
  */
-function withEarlierFixes(sources: ScoutSources, plan: PlanInventory, symptoms: ScoutSymptom[]): ScoutSymptom[] {
+async function withEarlierFixes(sources: ScoutSources, plan: PlanInventory, symptoms: ScoutSymptom[]): Promise<ScoutSymptom[]> {
   const origins = new Set(symptoms.map((s) => scoutOrigin(s.step)));
   const tried = plan.all.filter((t) => t.origin !== undefined && origins.has(t.origin) && !isScoutInvestigation(t));
   if (tried.length === 0) return symptoms;
-  const commits = sources.mergedCommits(tried.map((t) => t.id));
+  const commits = await sources.mergedCommits(tried.map((t) => t.id));
   return symptoms.map((symptom) => {
     const earlier = tried.flatMap((t): ScoutEarlierFix[] => {
       const build = t.origin === scoutOrigin(symptom.step) ? commits.get(t.id) : undefined;
@@ -706,8 +706,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
   const blocked = unprioritizedShare > SCOUT_UNPRIORITIZED_SHARE_BOUND;
   const claimed = new Set(plan.all.flatMap((t) => testNames(t.files ?? [])));
-  const selected = withEarlierFixes(sources, plan,
-    blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s)));
+  const selected = blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s));
   // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
@@ -904,19 +903,19 @@ export function readMergedTasks(repoRoot: string, sinceIso: string, credited: Re
 }
 
 /** The newest main commit whose `Remudero-Task:` trailer names each of `ids`: unlike readMergedTasks, with no limit on its age. */
-export function readMergedCommits(repoRoot: string, ids: readonly string[]): Map<string, { commit: string; merged: string }> {
+export async function readMergedCommits(repoRoot: string, ids: readonly string[]): Promise<Map<string, { commit: string; merged: string }>> {
   const wanted = ids.filter((id) => /^W\d+-T\d+$/.test(id));
   const found = new Map<string, { commit: string; merged: string }>();
   if (wanted.length === 0) return found;
-  const git = (args: string[]) => hostWorktreeGit(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
+  const git = (args: string[]) => hostWorktreeGitAsync(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
   let ref = "HEAD";
   try {
-    git(["rev-parse", "--verify", "--quiet", "origin/main"]);
+    await git(["rev-parse", "--verify", "--quiet", "origin/main"]);
     ref = "origin/main";
   } catch {
     // origin/main is absent here (a fresh clone or a fixture repo): HEAD's history answers, as in readMergedTasks.
   }
-  const out = git(["log", ref, "-E", `--grep=^Remudero-Task: *(${wanted.join("|")}) *$`, "--format=%x01%h %cI%n%B"]);
+  const out = await git(["log", ref, "-E", `--grep=^Remudero-Task: *(${wanted.join("|")}) *$`, "--format=%x01%h %cI%n%B"]);
   for (const chunk of out.split("\u0001")) {
     const [head, ...body] = chunk.split("\n");
     const [commit, at] = (head ?? "").split(" ");
@@ -1022,8 +1021,9 @@ export function scoutGardenSpec(
       const records = plan.open.flatMap((task) => unbuiltScout(task) && plan.shards.has(task.id) ? [plan.shards.get(task.id)!] : []);
       const settled = full.settledRecords || records.length === 0 ? undefined
         : await readSettledRecords(full.repoRoot, records, iso(clock.now() - SCOUT_WINDOW_MS));
-      return scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active,
+      const inventory = scoutInventory({ ...full, plan: () => plan, openRunTasks: () => active,
         ...(settled ? { settledRecords: () => settled } : {}) });
+      return { ...inventory, selected: await withEarlierFixes(full, plan, inventory.selected) };
     },
     fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,

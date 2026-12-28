@@ -87,10 +87,10 @@ test("a step with no merged fix is filed as before", async (t) => {
   assert.doesNotMatch(record.rationale!, /fixed before/);
 });
 
-test("a merged commit is found whatever its age, by an exact trailer, from main when main exists", (t) => {
+test("a merged commit is found whatever its age, by an exact trailer, from main when main exists", async (t) => {
   const f = fixture(t, [], [], ["W1-T90001", "W1-T900012", "W1-T90001"]);
-  assert.deepEqual(readMergedCommits(f.dir, ["W1-T90001", "W1-T90009", "not an id"]), new Map([["W1-T90001", { commit: f.commits[2], merged: f.git("show", "-s", "--format=%cd", "--date=format-local:%Y-%m-%d", "HEAD").trim() }]]));
-  assert.deepEqual(readMergedCommits(f.dir, ["not an id"]), new Map());
+  assert.deepEqual(await readMergedCommits(f.dir, ["W1-T90001", "W1-T90009", "not an id"]), new Map([["W1-T90001", { commit: f.commits[2], merged: f.git("show", "-s", "--format=%cd", "--date=format-local:%Y-%m-%d", "HEAD").trim() }]]));
+  assert.deepEqual(await readMergedCommits(f.dir, ["not an id"]), new Map());
   f.git("update-ref", "refs/remotes/origin/main", f.commits[0]!);
-  assert.equal(readMergedCommits(f.dir, ["W1-T90001"]).get("W1-T90001")!.commit, f.commits[0]);
+  assert.equal((await readMergedCommits(f.dir, ["W1-T90001"])).get("W1-T90001")!.commit, f.commits[0]);
 });
