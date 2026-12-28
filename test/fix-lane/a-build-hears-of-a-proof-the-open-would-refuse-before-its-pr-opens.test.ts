@@ -120,6 +120,27 @@ test("W1-T19172 criterion 5: a build that changes only tests is not asked to mak
   assert.equal(await selfCheckProofBase(tree.dir, "origin/gone"), undefined);
 });
 
+test("a test-only build hears that its grep proof matches only comments", async (t) => {
+  // W1-T18231's finished build wrote its filed marker as a comment. The check recorded that, said nothing, and the open was refused.
+  const file = "test/parse/parse.test.ts";
+  const tree = build(t, { [file]: `// PARSE_KEEPS_ROWS\n${suite('"a row is kept"', 'assert.equal(parse("a"), "a");')}` });
+  assert.equal(await selfCheckProofBase(tree.dir), undefined, "the control: this build's proofs run at the head only");
+  const { outcome, handedBack, rows } = await selfCheck(tree, [{ claim: "the marker is there", proof: `grep: PARSE_KEEPS_ROWS in ${file}` }],
+    () => commit(tree, { [file]: suite('"PARSE_KEEPS_ROWS: a row is kept"', 'assert.equal(parse("a"), "a");') }));
+  assert.equal(handedBack.length, 1, JSON.stringify(rows));
+  assert.match(handedBack[0]!, /matches only comments\. The code your change adds must hold that text/);
+  assert.deepEqual(outcome, { state: "clear", checks: 2, continuations: 1 });
+});
+
+test("a guard's grep proof that matches only comments goes back to the builder", async (t) => {
+  const tree = build(t, { "src/new.ts": "// addedGuard\nexport const added = 1;\n" });
+  const { handedBack } = await selfCheck(tree, [{ claim: "it is added", proof: "grep: added = in src/new.ts" },
+    { claim: "invariant:the-guard-stays", proof: "grep: addedGuard in src/new.ts", kind: "guard" } as AcceptanceCriterion],
+  () => commit(tree, { "src/new.ts": "export const addedGuard = 1;\nexport const added = 1;\n" }));
+  assert.equal(handedBack.length, 1);
+  assert.match(handedBack[0]!, /criterion 2: invariant:the-guard-stays\n {2}reviewer: .*matches only comments/);
+});
+
 test("W1-T19172 criterion 6: a proof run that reached no verdict sends nothing back to the builder", async (t) => {
   const tree = build(t, { "src/new.ts": "export const added = 1;\n" });
   const criteria = [{ claim: "a", proof: "grep: added in src/new.ts" }, { claim: "b", proof: "grep: other in src/new.ts" }];
