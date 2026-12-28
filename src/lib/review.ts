@@ -9721,6 +9721,8 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
   /** W1-T15816: harness-captured base/head screenshots ({@link reviewVisualEvidence}); absent for a repo with no preview surface. */
   visualEvidence?: VisualEvidence;
+  /** W1-T19587: the line that says where the code map lies in the reviewer's checkout; empty for a task without one. */
+  codeMapLine?: string;
 }
 
 /** W1-T15816: the screenshots the harness captures for the routes a diff touches, or undefined when `config` declares no
@@ -9870,6 +9872,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "Name the affected criterion, exact constraint and changed behavior in a (c) FAIL; do not invent criteria.",
     ] : []),
     ...visualEvidenceLines(input.visualEvidence),
+    ...(input.codeMapLine ? ["", input.codeMapLine] : []),
     ``,
     `Do this:`,
     ...(input.evidencePath === undefined ? [

@@ -7,7 +7,7 @@
 // the prompt says only where it is (W1-T19586).
 
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { isAbsolute, join, posix, relative } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
 import { systemClock } from "./clock.js";
 import { citation } from "./provenance.js";
@@ -262,13 +262,17 @@ function fileLines(path: string, said: FileFacts, importers: number): string[] {
   return lines;
 }
 
+/** Files looked at between two turns of the caller's loop: resolving the imports of all of them at once took 0.3 s. */
+const FILES_PER_TURN = 256;
+
 /** The two texts of the map, from the commit's files and what each one says. Pure: the same tree gives the same bytes. */
-export function renderCodeMap(
+export async function renderCodeMap(
   tree: readonly TreeFile[], facts: ReadonlyMap<string, FileFacts>, configs: ReadonlyMap<string, string>,
-): CodeMap {
+): Promise<CodeMap> {
   const resolver = new ModuleResolver(new Set(tree.map((file) => file.path)), configs);
   const importers = new Map<string, Set<string>>();
-  for (const { path, sha } of tree) {
+  for (const [at, { path, sha }] of tree.entries()) {
+    if (at % FILES_PER_TURN === 0) await turn();
     for (const specifier of (READ_SOURCE.test(path) ? facts.get(sha)?.imports : undefined) ?? []) {
       const target = resolver.resolve(path, specifier);
       if (target === undefined || target === path) continue;
@@ -279,12 +283,15 @@ export function renderCodeMap(
   }
   const lines: string[] = [];
   let fileCount = 0;
-  for (const { path, sha, executable } of [...tree].sort((a, b) => (a.path < b.path ? -1 : 1))) {
+  const inOrder = [...tree].sort((a, b) => (a.path < b.path ? -1 : 1));
+  for (const [at, { path, sha, executable }] of inOrder.entries()) {
+    if (at % FILES_PER_TURN === 0) await turn();
     const said = READ_SOURCE.test(path) ? facts.get(sha) : undefined;
     if (said === undefined && !executable && !UNREAD_SOURCE.test(path)) continue;
     fileCount++;
     lines.push(...(said === undefined ? [path] : fileLines(path, said, importers.get(path)?.size ?? 0)));
   }
+  await turn();
   const edges = [...importers].sort(([a], [b]) => (a < b ? -1 : 1))
     .flatMap(([file, from]) => [...from].sort().map((importer) => `${file} <- ${importer}`));
   const text = (all: readonly string[]): string => all.length === 0 ? "" : `${all.join("\n")}\n`;
@@ -351,7 +358,7 @@ async function keptFacts(cache: string): Promise<Map<string, FileFacts>> {
 export interface BuiltCodeMap extends CodeMap { readonly tree: string; readonly cacheHit: boolean; readonly filesRead: number; readonly kept: boolean }
 
 /** The map of `HEAD`'s tree: the kept one, or a new one that reads only the files the newest kept tree did not have. */
-async function codeMapOfHead(git: TreeGit, cache: string): Promise<BuiltCodeMap> {
+async function codeMapOfHead(git: TreeGit, cache: string, mayKeep: boolean): Promise<BuiltCodeMap> {
   const tree = (await git(["rev-parse", "HEAD^{tree}"])).trim();
   const at = join(cache, tree);
   try {
@@ -373,8 +380,8 @@ async function codeMapOfHead(git: TreeGit, cache: string): Promise<BuiltCodeMap>
     if (CONFIG_FILE.test(file.path)) configs.set(file.path, text);
     else facts.set(file.sha, readFileFacts(file.path, text));
   });
-  const map = renderCodeMap(listed, facts, configs);
-  const kept = await keepTree(cache, tree, map, facts).then(() => true, (error: unknown) => {
+  const map = await renderCodeMap(listed, facts, configs);
+  const kept = mayKeep && await keepTree(cache, tree, map, facts).then(() => true, (error: unknown) => {
     void error; // Reason: this build has its map; only the next one reads more, and the row says so.
     return false;
   });
@@ -407,15 +414,18 @@ export function renderCodeMapLine(taskId: string): string {
     `The source is the authority; never commit the map. ${citation(`plan#${taskId}`)}`;
 }
 
-/** The prompt line for a task that gets the map, "" for one that works without it. Every run writes one
+/** The prompt line for a task that gets the map, "" for one that works without it. The side comes from the task's id, so
+ *  every lane of a task is on the same one; a pull request that names no task is `PR-<n>` in each lane. Every run writes one
  *  `code_map.staged` or `code_map.unavailable` row with its arm. The directory is added to `info/exclude` before it is
  *  written, so no commit or scope check ever sees it. A map that cannot be built costs the build nothing but its line. */
 export async function prepareCodeMapLine(
   task: { id: string },
-  context: { stateDir: string; worktreePath: string; repo: string; git?: TreeGit },
+  context: { stateDir: string; worktreePath: string; repo: string; lane?: "fix" | "review"; git?: TreeGit },
   log: (step: string, fields: Record<string, unknown>) => void,
 ): Promise<string> {
-  const { withheld, fields: drawn } = drawTrialArm(context.stateDir, CODE_MAP_TRIAL, task.id);
+  const { withheld, fields } = drawTrialArm(context.stateDir, CODE_MAP_TRIAL, task.id);
+  // A row without `map_lane` is a build's.
+  const drawn = { ...(context.lane === undefined ? {} : { map_lane: context.lane }), ...fields };
   if (withheld) {
     log("code_map.staged", drawn);
     return "";
@@ -423,9 +433,17 @@ export async function prepareCodeMapLine(
   const started = systemClock.now();
   const dir = join(context.worktreePath, CODE_MAP_DIR);
   try {
-    if (excludeNodeModulesFromGit(context.worktreePath, {}, `/${CODE_MAP_DIR}/`) === "failed") throw new Error("git exclude not written");
     const git = context.git ?? ((args, opts) => hostWorktreeGitAsync(context.worktreePath, args, { ...opts, timeout: GIT_TIMEOUT_MS }));
-    const map = await codeMapOfHead(git, join(context.stateDir, "cache", "code-map", CACHE_VERSION, encodeURIComponent(context.repo)));
+    // Read off the loop here, and handed over: the exclude's own read of it would block.
+    const commonDir = await hostWorktreeGitAsync(context.worktreePath, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: GIT_TIMEOUT_MS })
+      .then((out) => ({ out: out.trim() }), (error: unknown) => ({ error }));
+    const excluded = excludeNodeModulesFromGit(context.worktreePath,
+      { commonDir: () => { if ("error" in commonDir) throw commonDir.error; return commonDir.out; } }, `/${CODE_MAP_DIR}/`);
+    if (excluded === "failed") throw new Error("git exclude not written");
+    // A state directory inside the checkout would leave the kept map there as a stray file for the round to commit.
+    const toState = relative(context.worktreePath, context.stateDir);
+    const map = await codeMapOfHead(git, join(context.stateDir, "cache", "code-map", CACHE_VERSION, encodeURIComponent(context.repo)),
+      toState.startsWith("..") || isAbsolute(toState));
     await mkdir(dir, { recursive: true });
     await Promise.all([writeFile(join(dir, "files.txt"), map.files), writeFile(join(dir, "edges.txt"), map.edges)]);
     log("code_map.staged", {

@@ -1,6 +1,6 @@
 # How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)
 
-This report measures the census's share of profiled stall time and how often census writes overlap a stall.
+This report measures the census's share of profiled stall time, its run frequency, and its estimated overlap with stalls.
 Figures are labelled OBSERVED (computed from staged rows or read from code) or INFERRED (a reading of those,
 with the reasoning). A question the staged rows cannot answer says NOT MEASURED.
 
@@ -85,8 +85,237 @@ governor's modules, not the census. Their frames are in 14,066 rows and hold 1,6
 `profiled_ms`), about 75 times the census's 22,298 ms. OBSERVED. They are not counted as census above, and a change
 to the census cadence would not touch them. `parseSamples` in `host-memory-learning.ts` alone is in 10,081 rows.
 
-**How often the census runs.** See [Census runs inside stalls](#census-runs-inside-stalls) for observed sample counts
-by process and their overlap with profiled stalls.
+**How often the census runs.** The covered portion of the original window has 1,333 samples across 52 runs
+(OBSERVED). See [Census run frequency](#census-run-frequency) for counts by run and UTC day.
+
+The new measurements use two windows, with inclusive starts and exclusive ends. **Covered portion** means
+2026-12-21T08:10:32.444Z to 2026-12-24T08:55:35.681Z, the intersection of the staged week and the original
+census-share window. **Staged week** means 2026-12-21T08:10:32.444Z to 2026-12-28T08:10:32.444Z. The extract
+contains only `daemon.memory` and `daemon.loop_stall_profile`, from one live source and 251 gzip archives
+with zero unread archives. Its newest row is at 2026-12-28T08:08:05.920Z. In the covered portion, the newest
+profile is at 2026-12-24T08:55:30.905Z and the newest census sample at 2026-12-24T08:53:17.451Z. OBSERVED.
+
+## Census share, re-derived
+
+Select profiles by their recorded `ts`. Sum `lag_ms` and `profiled_ms` across all selected rows. Sum
+`self_ms` for each `top_frames` entry whose `module`, or `url` if `module` is empty, ends in
+`src/lib/daemon-memory-census.ts`. Distinct rows that share a timestamp are counted separately. All figures
+below are OBSERVED in the extract. The five-frame cap described above limits the self time this method can see.
+
+| Window | Profiles | Total `lag_ms` | Total `profiled_ms` | Profiles with a daemon census frame | Census `self_ms` | Share of `profiled_ms` | Share of `lag_ms` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Covered portion | 28,354 | 91,176,113 | 68,349,409 | 204 (0.72%) | 11,549 | **0.017%** | 0.013% |
+| Staged week | 68,451 | 169,184,415 | 113,433,912 | 327 (0.48%) | 16,560 | **0.015%** | 0.010% |
+
+For the original December 17–24 window, the historical daily counts above sum to **449** and the historical
+totals give `22,298 / 193,629,804` = **0.011516%**, which rounds to **0.012%**. That arithmetic holds
+(INFERRED from the earlier aggregates). Independent re-derivation for the original window is **NOT MEASURED**
+because the staged profiles begin on December 21. The 204 rows and 0.017% above apply to its covered portion.
+
+## Census run frequency
+
+Count one successful sample per `daemon.memory` row, grouped by `run_id` and the UTC date of its `ts`.
+In the covered portion there are **1,333 samples across 52 runs**, with a median of 23 samples per run
+and a median gap of 182.7 seconds between consecutive samples within a run. In the staged week there are
+**3,169 samples across 101 runs**, with a median of 33 per run and a median gap of 181.6 seconds. OBSERVED.
+The extract selected successful sample rows. Total attempts, including failed samples, are **NOT MEASURED**.
+
+The production call to `startDaemonMemoryCensus` uses the default 180,000 ms interval and re-arms its timer
+after writing a sample (OBSERVED in code). That implies a ceiling of **480 samples per process per 24 hours**
+(INFERRED from cadence). The largest observed run/day count was **68** in the covered portion and **70** in
+the staged week. A run can occupy only part of a day, so these are counts per UTC date with a sample.
+
+Daily counts are OBSERVED. December 21 is partial in both windows, as are December 24 in the covered portion
+and December 28 in the staged week.
+
+| UTC date | Covered portion samples | Covered runs with samples | Covered max per run | Staged week samples | Staged runs with samples | Staged max per run |
+|---|---:|---:|---:|---:|---:|---:|
+| 2026-12-21 | 277 | 17 | 42 | 277 | 17 | 42 |
+| 2026-12-22 | 438 | 16 | 61 | 438 | 16 | 61 |
+| 2026-12-23 | 448 | 16 | 68 | 448 | 16 | 68 |
+| 2026-12-24 | 170 | 6 | 43 | 456 | 15 | 66 |
+| 2026-12-25 | — | — | — | 457 | 14 | 53 |
+| 2026-12-26 | — | — | — | 463 | 14 | 62 |
+| 2026-12-27 | — | — | — | 472 | 10 | 70 |
+| 2026-12-28 | — | — | — | 158 | 6 | 51 |
+
+The median (p50) and p90 use nearest rank over individual samples. All five fields are present on all
+samples in both windows (OBSERVED). `wall_ms` includes time spent yielded between turns. `late_ms` is how
+late the timer ran relative to its due time.
+
+| Metric | Covered p50 | Covered p90 | Staged week p50 | Staged week p90 |
+|---|---:|---:|---:|---:|
+| `sample_us` | 677,680 | 1,301,290 | 533,083 | 952,778 |
+| `max_slice_us` | 563,235 | 1,127,490 | 436,023 | 801,503 |
+| `turns` | 52 | 57 | 53 | 62 |
+| `wall_ms` | 1,741 | 18,179 | 1,109 | 10,875 |
+| `late_ms` | 167 | 4,496 | 93 | 2,599 |
+
+<details>
+<summary>Observed sample counts by daemon run ID</summary>
+
+A dash means the run has no samples in the covered portion of this extract.
+
+| `run_id` | Covered portion | Staged week |
+|---|---:|---:|
+| `DAEMON-1797838140253` | 39 | 39 |
+| `DAEMON-1797847818907` | 9 | 9 |
+| `DAEMON-1797849575364` | 42 | 42 |
+| `DAEMON-1797858343567` | 6 | 6 |
+| `DAEMON-1797859649891` | 24 | 24 |
+| `DAEMON-1797864873042` | 13 | 13 |
+| `DAEMON-1797867538067` | 17 | 17 |
+| `DAEMON-1797870707848` | 13 | 13 |
+| `DAEMON-1797873461500` | 14 | 14 |
+| `DAEMON-1797876427564` | 13 | 13 |
+| `DAEMON-1797879175536` | 10 | 10 |
+| `DAEMON-1797881387802-7` | 6 | 6 |
+| `DAEMON-1797882674860` | 18 | 18 |
+| `DAEMON-1797886279699` | 21 | 21 |
+| `DAEMON-1797890324725` | 20 | 20 |
+| `DAEMON-1797894592433` | 5 | 5 |
+| `DAEMON-1797895546868` | 26 | 26 |
+| `DAEMON-1797901332323-7` | 38 | 38 |
+| `DAEMON-1797908800927-7` | 37 | 37 |
+| `DAEMON-1797916026954` | 8 | 8 |
+| `DAEMON-1797917561360` | 61 | 61 |
+| `DAEMON-1797930004694-6` | 28 | 28 |
+| `DAEMON-1797935157237` | 10 | 10 |
+| `DAEMON-1797937287013-6` | 41 | 41 |
+| `DAEMON-1797945073358` | 15 | 15 |
+| `DAEMON-1797947914811` | 28 | 28 |
+| `DAEMON-1797953632530` | 24 | 24 |
+| `DAEMON-1797958629187` | 3 | 3 |
+| `DAEMON-1797959713263-7` | 35 | 35 |
+| `DAEMON-1797966754623-7` | 40 | 40 |
+| `DAEMON-1797974345413-7` | 44 | 44 |
+| `DAEMON-1797982270810` | 14 | 14 |
+| `DAEMON-1797985397743-7` | 33 | 33 |
+| `DAEMON-1797991726271-7` | 12 | 12 |
+| `DAEMON-1797994176965-7` | 31 | 31 |
+| `DAEMON-1797999812042` | 61 | 61 |
+| `DAEMON-1798011281246` | 11 | 11 |
+| `DAEMON-1798013679075-8` | 40 | 40 |
+| `DAEMON-1798021275475-7` | 36 | 36 |
+| `DAEMON-1798028048943-7` | 37 | 37 |
+| `DAEMON-1798034995127` | 3 | 3 |
+| `DAEMON-1798035452171` | 42 | 42 |
+| `DAEMON-1798044698653-7` | 4 | 4 |
+| `DAEMON-1798045761051-7` | 21 | 21 |
+| `DAEMON-1798049694760-7` | 68 | 68 |
+| `DAEMON-1798062401285-7` | 33 | 33 |
+| `DAEMON-1798068595721-7` | 46 | 46 |
+| `DAEMON-1798077241223` | 22 | 22 |
+| `DAEMON-1798081497342` | 43 | 43 |
+| `DAEMON-1798088983821` | 43 | 43 |
+| `DAEMON-1798097696481` | 3 | 3 |
+| `DAEMON-1798098337420` | 22 | 22 |
+| `DAEMON-1798102415671` | — | 33 |
+| `DAEMON-1798108726572-7` | — | 27 |
+| `DAEMON-1798113885016-7` | — | 41 |
+| `DAEMON-1798121776399-7` | — | 66 |
+| `DAEMON-1798134231639-7` | — | 39 |
+| `DAEMON-1798141492868-7` | — | 41 |
+| `DAEMON-1798148972907` | — | 16 |
+| `DAEMON-1798151918643` | — | 9 |
+| `DAEMON-1798154091134` | — | 50 |
+| `DAEMON-1798163066588` | — | 21 |
+| `DAEMON-1798166731054` | — | 35 |
+| `DAEMON-1798173805712-7` | — | 53 |
+| `DAEMON-1798184189423` | — | 37 |
+| `DAEMON-1798191079342-7` | — | 44 |
+| `DAEMON-1798198661376` | — | 26 |
+| `DAEMON-1798204240320` | — | 23 |
+| `DAEMON-1798208726726-7` | — | 33 |
+| `DAEMON-1798215035165-7` | — | 34 |
+| `DAEMON-1798221403143-7` | — | 23 |
+| `DAEMON-1798225187789` | — | 30 |
+| `DAEMON-1798231444253-7` | — | 47 |
+| `DAEMON-1798240310583-7` | — | 26 |
+| `DAEMON-1798244706955` | — | 62 |
+| `DAEMON-1798256611332-7` | — | 19 |
+| `DAEMON-1798260241568` | — | 27 |
+| `DAEMON-1798264892663` | — | 45 |
+| `DAEMON-1798273423586` | — | 32 |
+| `DAEMON-1798279730562-7` | — | 6 |
+| `DAEMON-1798280597519` | — | 45 |
+| `DAEMON-1798289203602` | — | 46 |
+| `DAEMON-1798297485819` | — | 44 |
+| `DAEMON-1798306101160-7` | — | 46 |
+| `DAEMON-1798314717857-7` | — | 33 |
+| `DAEMON-1798320721603` | — | 45 |
+| `DAEMON-1798329118143-7` | — | 72 |
+| `DAEMON-1798342297717-7` | — | 58 |
+| `DAEMON-1798352994387-7` | — | 45 |
+| `DAEMON-1798361288678-7` | — | 37 |
+| `DAEMON-1798368085027-7` | — | 51 |
+| `DAEMON-1798377305007` | — | 41 |
+| `DAEMON-1798384785266-7` | — | 49 |
+| `DAEMON-1798393822331-7` | — | 22 |
+| `DAEMON-1798397800144` | — | 55 |
+| `DAEMON-1798407978770-7` | — | 49 |
+| `DAEMON-1798416951926` | — | 50 |
+| `DAEMON-1798426060821` | — | 37 |
+| `DAEMON-1798432876546` | — | 14 |
+| `DAEMON-1798435569784` | — | 51 |
+| `DAEMON-1798444204070` | — | 1 |
+
+</details>
+
+Frequency for the full original December 17–24 window is **NOT MEASURED**, since the census extract starts
+on December 21.
+
+## Census samples inside a stall
+
+**Timestamp conventions (OBSERVED in code).** In `src/lib/daemon-memory-census.ts`,
+`sampleDaemonMemoryCensus` measures `wall_ms` with a monotonic clock before packing the row.
+`startDaemonMemoryCensus` logs the row after packing. In `src/lib/loop-stall-profiler.ts`, the profiler
+passes `recoveredAtMs` as the third argument to its sink. The daemon's sink in `src/lib/daemon.ts` uses that
+argument for in-memory intervals and calls `emitLog(step, fields)` for the ledger. The CLI logger calls
+`appendLedger`, whose `appendLedgerWhole` in `src/lib/ledger.ts` stamps both rows with the clock at append.
+The staged profile rows carry no recovery timestamp (OBSERVED). The census stamp follows measurement of
+`wall_ms` and the profile stamp follows recovery, with delays the rows do not quantify.
+
+**Recovery-aligned overlap is NOT MEASURED.** The following estimates (INFERRED) use the closed intervals
+`[census.ts - wall_ms, census.ts]` and `[profile.ts - lag_ms, profile.ts]`, anchored to the ledger stamps.
+Both rows must be in the stated window and share `host`, `actor_pid` and `run_id`. Count each census row and
+each profile row once if it has any match. Sum `profiled_ms` over those distinct matched profiles and divide
+by the window's total `profiled_ms`.
+
+| Window | Census samples overlapping an estimated stall | Profile rows overlapping an estimated sample | Share of profiled time in those matched rows |
+|---|---:|---:|---:|
+| Covered portion | **756 / 1,333 (56.71%)** | **1,731 / 28,354 (6.10%)** | 10,284,158 / 68,349,409 ms (15.05%) |
+| Staged week | **1,452 / 3,169 (45.82%)** | **2,998 / 68,451 (4.38%)** | 13,910,675 / 113,433,912 ms (12.26%) |
+
+Using only the census write timestamp, as in the earlier analysis below, gives 56 of 1,333 samples (4.20%)
+and 56 of 28,354 profiles (0.20%) in the covered portion, or 105 of 3,169 samples (3.31%) and
+105 of 68,451 profiles (0.15%) in the staged week (INFERRED). A sample's wall duration includes
+time waiting to resume. The matched rows' profiled time is the sum for those entire profiles.
+Concurrent profiled time, stall time attributable to the overlapping samples, and overlap for the full
+original December 17–24 window are **NOT MEASURED**.
+
+## Module match for census modules
+
+Apply the same suffix match to each file found by `src/lib/*census*.ts`. Each cell gives profile rows
+with at least one match / matching `top_frames` entries. The union counts each row once even if several
+modules match. OBSERVED. The covered portion has 28,347 profiles with nonempty `top_frames`, and the
+staged week has 68,439. Of the union's matching frames, 8 in the covered portion and 11 in the staged
+week used the `url` fallback.
+
+| File in `src/lib` | Covered portion rows / frames | Staged week rows / frames |
+|---|---:|---:|
+| `census-fix.ts` | 0 / 0 | 0 / 0 |
+| `census-remedy-swaps.ts` | 0 / 0 | 0 / 0 |
+| `container-cpu-census.ts` | 0 / 0 | 28 / 28 |
+| `daemon-memory-census.ts` | **204 / 263** | **327 / 420** |
+| `fix-census-retry.ts` | 0 / 0 | 0 / 0 |
+| `followup-dedup-census.ts` | 0 / 0 | 0 / 0 |
+| `procedure-census.ts` | 0 / 0 | 0 / 0 |
+| `process-cwd-census.ts` | 1 / 1 | 3 / 3 |
+| **Any of these modules** | **205 / 264** | **358 / 451** |
+
+The historical profile summary covers the daemon census module alone. The all-module match for the
+full original December 17–24 window is **NOT MEASURED**.
 
 ## Census runs inside stalls
 
