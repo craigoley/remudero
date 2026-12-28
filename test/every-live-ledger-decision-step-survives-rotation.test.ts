@@ -356,6 +356,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/scout-repeats.ts:latestDays", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/scout-repeats.ts:repeatReading", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/selector-shadow-gardener.ts:readSelectorShadowObservations", class: "union", steps: ["selector-shadow.observation"], reason: ARCHIVED },
+  { reader: "lib/spawn-helper.ts:routedStarts", class: "display", steps: ["spawn.routed"], reason: "turns one row into its starts for a log answer, which reads the archives; no act follows" },
   { reader: "lib/spend-per-merged.ts:isSpendPerMergedInput", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
   { reader: "lib/spend-per-merged.ts:latestSpendPerMergedRow", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
   { reader: "lib/status-board.ts:boardRowFilter", class: "union", steps: ["daemon.inflight_host_lock_silent"], reason: ARCHIVED },
