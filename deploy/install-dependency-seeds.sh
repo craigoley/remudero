@@ -45,7 +45,8 @@ if(mode==='--check'){
       fs.renameSync(stage,tool);
     }finally{fs.rmSync(stage,{recursive:true,force:true});}
   }else if(!complete){
-    for(const p of payload) if(!matches(path.join(tool,p.file),p.data,p.mode)) atomic(path.join(tool,p.file),p.data,p.mode);
+    // An installed version is immutable. A changed or partial one is refused, and the working wrapper stays.
+    throw new Error('incomplete dependency tool version: '+tool);
   }
   if(!matches(dest,wrapper,0o755)) atomic(dest,wrapper,0o755);
   console.log(version);

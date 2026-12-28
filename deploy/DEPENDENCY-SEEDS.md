@@ -71,16 +71,7 @@ a container's invisible checkout paths for deleted checkouts. Foreign namespaces
 for operator review, and so are older records without namespace evidence, except on macOS for
 a checkout under `/Users`, `/private`, `/var/folders` or `/tmp`: the host owns those paths and
 a bind mount keeps them, so the host reads the checkout's marker directly.
-A lock is reclaimed only when its recorded holder is provably gone: it has no holder
-(an empty legacy lock), names another boot, has a dead or reused pid in this process's pid
-namespace, or names a pid namespace with no remaining process of the holder's account. New locks
-publish their complete holder record atomically: pid, process start, hostname, boot identity,
-pid namespace, account uid, nonce and command. Live holders and unreadable or unverifiable evidence are
-kept, regardless of age. A foreign namespace with a live account process is unverifiable.
-Reclaimers claim the judged record, move the lock to a unique `.reclaimed-*` name and re-read
-it before deleting it. Release checks the holder's nonce. Sweep reports every lock, including
-seedless locks; a dry run leaves stale locks and their generations in place. `--apply` reclaims
-stale locks before applying the same six-hour, consumer and open-file collection rules.
+Busy locks are never stolen by age. Interrupted locks require operator investigation.
 
 The host installer checks and converges the service account's standalone dependency seed tool,
 including its wrapper and every installed payload file, using the host's pinned Node. It runs
@@ -88,9 +79,8 @@ the install as that account and preserves existing configuration. Temp-tree inst
 an explicit `RMD_DEPENDENCY_TOOL_HOME` to enable this step.
 `bash deploy/install-dependency-seeds.sh --check` prints the status, repository version and
 installed version without writing files.
-A still-running pre-change holder of an empty legacy lock could remove a replacement lock in
-its old `finally` block. The installer converges deployed tool copies with this change;
-in-process callers run the source in their own checkout.
+An installed version that was changed or is incomplete is refused, not repaired: the installer
+prints a warning, installs everything else, and the next check still reports the drift.
 
 Roll out new worktrees on craigoley, then craigoleyagent, then Azure. Validate independent file
 mutation, local workspace resolution, warm reuse, occupied-directory preservation, and janitor

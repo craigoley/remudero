@@ -61,8 +61,13 @@ test("W1-T10508: the host installer reports and converges a lagging dependency s
   assert.equal(drift.status, 1, drift.stdout + drift.stderr);
   assert.match(drift.stdout, /DRIFTED dependency seed tool \(installed .* != repo [a-f0-9]{64}\)/);
   assert.equal(readFileSync(installed, "utf8"), "outdated payload\n", "check is read-only");
-  install(); check();
-  assert.deepEqual(readFileSync(installed), expectedPayload);
+  const refused = run("--install");
+  assert.equal(refused.status, 0, "a refused tool does not stop the units");
+  assert.match(refused.stderr, /incomplete dependency tool version/);
+  assert.match(refused.stderr, /WARN dependency seed tool not installed/);
+  assert.equal(readFileSync(installed, "utf8"), "outdated payload\n", "an installed version is never rewritten");
+  assert.equal(run("--check").status, 1, "the drift is still reported");
+  writeFileSync(installed, expectedPayload); check();
   const currentWrapper = readFileSync(wrapper, "utf8"), oldVersion = "0".repeat(64);
   writeFileSync(wrapper, currentWrapper.replaceAll(version, oldVersion).replace(/^# dependency-seed-tool: .*\n/m, ""));
   drift = run("--check");

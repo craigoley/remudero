@@ -2719,7 +2719,9 @@ if [ -n "$CLEANUP_PATH" ]; then
         *) echo "install-host-units: FATAL -- dependency seed tool check returned $tool_versions" >&2; exit 2 ;;
       esac
     else
-      as_service_user env HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --install
+      # A refused tool install must not stop the units below; the next check still prints DRIFTED or MISSING for it.
+      as_service_user env HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --install \
+        || echo "install-host-units: WARN dependency seed tool not installed (see the error above)" >&2
     fi
   fi
   TMP_SWEEP_SRC="${SCRIPT_DIR}/rmd-tmp-sweep.sh"
