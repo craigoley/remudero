@@ -2912,7 +2912,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   if (admission?.kind === "abandoned" || args.signal?.aborted) return admissionAbandoned();
   const logSpawnWithheld = (hold: string): void => {
     const row = { step: "worker.spawn_withheld", ...(args.taskId ? { task_id: args.taskId } : {}),
-      ...(args.runId ? { run_id: args.runId } : {}), hold };
+      ...(args.runId ? { run_id: args.runId } : {}), ...(args.memoryLane === undefined ? {} : { memory_lane: args.memoryLane }), hold };
     try {
       if (args.logWorkerSpawnWithheld) args.logWorkerSpawnWithheld(row);
       else process.stderr.write(`${JSON.stringify(row)}\n`);
