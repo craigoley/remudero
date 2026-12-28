@@ -11,7 +11,6 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { requiresLinux } from "#test/helpers/host-requirement.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { typecheckStep, type PreflightSpawn } from "#src/lib/commit-message.js";
@@ -26,7 +25,7 @@ import { compilerBudget, compilerEnvironment } from "#src/lib/compiler-budget.js
 const TSC = join(REPO_ROOT, "node_modules", ".bin", "tsc");
 const GiB = 1024 ** 3;
 
-test("W1-T10950: native parent and checker child fit the recorded joint memory reservation without increased fanout", { skip: requiresLinux("samples the compiler process tree through /proc") }, async (t) => {
+test("W1-T10950: native parent and checker child fit the recorded joint memory reservation without increased fanout", async (t) => {
   const dir = project(t);
   const slots = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}compiler-budget-slots-`));
   t.after(() => rmSync(slots, { recursive: true, force: true }));
