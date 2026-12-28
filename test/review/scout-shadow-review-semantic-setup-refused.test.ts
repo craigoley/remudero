@@ -86,11 +86,14 @@ async function reviewPinnedHead(t: TestContext, pinOnRemote: boolean) {
       return { worktreePath };
     },
     withMaterialized: async (_path, _repo, run) => run(),
-    buildBaseProof: () => ({ baseUnreadablePaths: new Set(), baseIsCheckout: false, addedTestFiles: new Set() }),
+    buildBaseProof: () => ({
+      baseCheckoutDir: undefined, baseUnreadablePaths: new Set(), baseIsCheckout: false, addedTestFiles: new Set(),
+    }),
     postReviewPending: unexpected,
     postStatus: unexpected,
     runReview: async ({ task, comparedHeadSha, budgetUsd, spawnReviewer }) => {
       assert.equal(spawnReviewer, true);
+      assert.ok(task.acceptance);
       reviewed = { head: comparedHeadSha, budget: budgetUsd, claims: task.acceptance.map(({ claim }) => claim) };
       return { state: "success", headSha: pinned, reviewerOutcome: "success",
         criteria: [], testTheater: false, summary: "fixture review complete",

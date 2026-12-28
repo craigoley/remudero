@@ -4939,19 +4939,23 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const openTaskIds: Set<string> | undefined = undefined;
   // W1-T2462/W1-T2432: read plan criteria from the PR head so the checked-out plan cannot hide a new shard.
   const fetchHeadStartedAt = systemClock.now();
+  let fetchHeadError: unknown;
   try {
-    try {
-      await fetchHead(subjectRepoDir, view.number, view.headRefOid);
-    } finally {
-      // A moved shadow needs its pinned commit for task metadata even when the PR-ref fetch fails.
-      if (judgesMovedHead) await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
-    }
-    recordStartPhase("fetch_head", fetchHeadStartedAt);
+    await fetchHead(subjectRepoDir, view.number, view.headRefOid);
   } catch (e) {
-    recordStartPhase("fetch_head", fetchHeadStartedAt, e ?? "thrown");
-    void e;
-    // Swallowed on purpose — see above. The materializer's own fetch names a real outage.
+    // Best effort: the materializer's own fetch names a real outage.
+    fetchHeadError = e ?? "thrown";
   }
+  if (judgesMovedHead) {
+    // The pinned commit may still be available by SHA after the PR ref moves or its fetch fails.
+    try {
+      await (deps.fetchCommit ?? fetchReviewCommit)(subjectRepoDir, view.headRefOid);
+    } catch (e) {
+      // The phase records one error class, so keep the original PR-ref failure if both fetches failed.
+      fetchHeadError ??= e ?? "thrown";
+    }
+  }
+  recordStartPhase("fetch_head", fetchHeadStartedAt, fetchHeadError);
   let resolverDivergence: PlanCriteriaAtHeadDivergence | undefined;
   let mainPlanDivergence: PlanCriteriaAtHeadDivergence | undefined;
   let ownTaskRecordMissing = false, headTaskResolved = false;
