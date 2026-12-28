@@ -1430,10 +1430,10 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, observeSe
 import { collectPrOwnerReceipts, matchRecoveryReceipt, readPrOwnerLedgerProjection, type PrOwnerLedgerProjection } from "./lib/pr-owner-ledger.js";
 import {
   decideStaleFixDispatchRecovery,
+  staleFixDispatchCwdCensus,
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
-  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -4481,7 +4481,11 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: readStaleFixDispatchCwdCensus,
+    cwdCensus: (path) => {
+      let unreadable: UnreadableCwdDetail | undefined;
+      const census = readProcessCwdCensus(path, { onUnreadable: (detail) => { unreadable = detail; } });
+      return staleFixDispatchCwdCensus(census, unreadable);
+    },
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
