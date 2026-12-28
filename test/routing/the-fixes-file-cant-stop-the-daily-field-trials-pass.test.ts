@@ -18,7 +18,7 @@ test("W1-T19658 criterion 1: the pass reads only the fix replay's own rows from 
   const ledger = writeLedger([], { scope: t, rotations: [{ at: "2026-12-20T13:00:00.000Z", rows: [...others, ...cases], gz: true }] });
   const { derivation } = await fixLineageSource({ sources: [{ label: "core", repo: "craigoley/remudero", dir: ledger.dir }], consent });
   assert.equal(derivation.state, "derived");
-  assert.deepEqual("input" in derivation && derivation.input.rows.map((row) => [row.arm, row.cases]), [["A", 12]]);
+  assert.deepEqual("input" in derivation && derivation.input.rows.map((row) => [row.arm, row.cases]), [["fresh", 12]]);
   // The reader keeps the lines it took from each archive, so what it took is there to see.
   const kept = join(ledger.dir, "cache", "rotation-digests", "fix-lineage-rows");
   const [file] = readdirSync(kept);
