@@ -30,6 +30,17 @@ test("W1-T19177 criterion 2: every src module that names RMD_MAIN_ENTRY is in it
   assert.deepEqual([...mainEntry.readBy].sort(), readers.sort());
 });
 
+test("W1-T19177 criterion 3: run-task.ts is not a reader and stays out of readBy", {
+  todo: "Bundled review reads RMD_MAIN_ENTRY in src/run-task.ts, so criterion 2 requires it in readBy.",
+}, () => {
+  const runTaskPath = "src/run-task.ts";
+  const source = readFileSync(join(REPO_ROOT, runTaskPath), "utf8");
+  assert.deepEqual({
+    namesMainEntry: /\bRMD_MAIN_ENTRY\b/.test(source),
+    listedInReadBy: mainEntry.readBy.includes(runTaskPath),
+  }, { namesMainEntry: false, listedInReadBy: false });
+});
+
 test("W1-T19177 criterion 4: the purpose names bin/rmd, the review verb and deploy/serve-container.sh as setters", () => {
   assert.match(mainEntry.purpose, /\bbin\/rmd\b[^.]*\bdaemon\b[^.]*\breview\b/);
   for (const verb of ["approve", "reframe", "host-alert", "live-edits", "progress-watchdog", "deploy-run"]) {
