@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -215,6 +215,136 @@ export interface HostLoad {
   load1: number;
   /** W1-T16278: PSI `some avg10` of /proc/pressure/cpu when it reads; {@link cpuAdmission} then follows it, not load1. */
   cpuStallPercent?: number;
+}
+
+export type CpuValue = number | "UNKNOWN";
+export interface CpuObservationReaders {
+  readFile?: (path: string) => string;
+  allowedCpus?: () => number;
+  cgroupNamespace?: () => string | undefined;
+  load?: () => readonly number[];
+  pressure?: () => string;
+  platform?: NodeJS.Platform;
+  clock?: Clock;
+}
+export interface CpuCapacity {
+  allowedCpus: CpuValue;
+  allowedCpuSource: "os.availableParallelism (online affinity)";
+  visibleQuotas: { path: string; cores: CpuValue | "max"; quota: CpuValue | "max"; period: CpuValue }[];
+  effectiveCores: CpuValue;
+  capacityBasis: "allowed-online-and-visible-cgroup-v2" | "unknown";
+  unknownReasons: string[];
+}
+export interface CpuObservation extends CpuCapacity {
+  observedAt: string;
+  load: { source: "os.loadavg()[0]"; scope: "system"; observedAt: string; load1: CpuValue;
+    perEffectiveCore: CpuValue; unknownReasons: string[] };
+  psiSome: { source: "/proc/pressure/cpu some avg10"; scope: "system"; observedAt: string;
+    avg10: CpuValue; unknownReasons: string[] };
+}
+
+/** A partial cgroup view is diagnostic only: a hidden parent can impose a tighter quota. */
+export function effectiveCpuCapacity(readers: CpuObservationReaders = {}): CpuCapacity {
+  const read = readers.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const unknownReasons: string[] = [], visibleQuotas: CpuCapacity["visibleQuotas"] = [];
+  let allowedCpus: CpuValue = "UNKNOWN";
+  try {
+    const count = (readers.allowedCpus ?? availableParallelism)();
+    if (Number.isSafeInteger(count) && count > 0) allowedCpus = count;
+    else unknownReasons.push("allowed online CPUs: invalid affinity count");
+  } catch (error) {
+    // Affinity failures remain UNKNOWN with their reason in the observation.
+    unknownReasons.push(`allowed online CPUs: ${String(error)}`);
+  }
+  const readRequired = (path: string): string | undefined => {
+    try { return read(path); }
+    catch (error) {
+      // A required read failure invalidates capacity; retain the path and error for the receipt.
+      unknownReasons.push(`${path}: ${String(error)}`); return undefined;
+    }
+  };
+  if ((readers.platform ?? process.platform) !== "linux") unknownReasons.push("cgroup-v2 quota unsupported on this platform");
+  else {
+    try {
+      const namespace = (readers.cgroupNamespace ?? readCgroupNamespace)();
+      // Linux UAPI linux/nsfs.h: CGROUP_NS_INIT_INO = 0xEFFFFFFB. A namespace can hide parents even at mount root /.
+      if (namespace === undefined) unknownReasons.push("/proc/self/ns/cgroup: namespace visibility UNKNOWN");
+      else if (namespace !== `cgroup:[${0xEFFFFFFB}]`) unknownReasons.push(`/proc/self/ns/cgroup: parent quotas hidden or unproven (${namespace})`);
+    } catch (error) {
+      // Namespace read failures leave ancestor visibility UNKNOWN and preserve the error.
+      unknownReasons.push(`/proc/self/ns/cgroup: ${String(error)}`);
+    }
+    const cgroup = readRequired("/proc/self/cgroup"), mountinfo = readRequired("/proc/self/mountinfo");
+    if (cgroup !== undefined && mountinfo !== undefined) {
+      const leaf = /^0::(\/[^\n]*)$/m.exec(cgroup)?.[1];
+      const decode = (path: string): string => path.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+      const mounts = mountinfo.split("\n").filter(line => line.includes(" - cgroup2 ")).map(line => {
+        const fields = line.split(" ");
+        return { root: decode(fields[3] ?? ""), mount: decode(fields[4] ?? "") };
+      }).filter(({ root, mount }) => root.startsWith("/") && mount.startsWith("/") && leaf !== undefined &&
+        (root === "/" || leaf === root || leaf.startsWith(root + "/")));
+      const mounted = mounts.sort((a, b) => a.root.length - b.root.length)[0];
+      if (leaf === undefined || leaf.split("/").includes("..") || mounted === undefined) {
+        unknownReasons.push("cgroup-v2 leaf or visible mount cannot be resolved");
+      } else {
+        if (mounted.root !== "/") unknownReasons.push("parent cgroup quotas hidden above the visible root");
+        const relative = posix.relative(mounted.root, leaf);
+        let directory = posix.join(mounted.mount, relative);
+        for (;;) {
+          const path = posix.join(directory, "cpu.max"), text = readRequired(path);
+          const quota = text === undefined ? null : /^(max|[0-9]+)\s+([0-9]+)$/.exec(text.trim());
+          const period = Number(quota?.[2]), limit = quota?.[1] === "max" ? "max" : Number(quota?.[1]);
+          if (quota === null || !Number.isSafeInteger(period) || period <= 0 ||
+              (limit !== "max" && (!Number.isSafeInteger(limit) || limit <= 0))) {
+            if (text !== undefined) unknownReasons.push(`${path}: malformed cpu.max`);
+            visibleQuotas.push({ path, quota: "UNKNOWN", period: "UNKNOWN", cores: "UNKNOWN" });
+          } else visibleQuotas.push({ path, quota: limit, period, cores: limit === "max" ? "max" : limit / period });
+          if (directory === mounted.mount) break;
+          directory = posix.dirname(directory);
+        }
+      }
+    }
+  }
+  const effectiveCores = unknownReasons.length > 0 || allowedCpus === "UNKNOWN" ? "UNKNOWN" :
+    Math.min(allowedCpus, ...visibleQuotas.flatMap(quota => typeof quota.cores === "number" ? [quota.cores] : []));
+  return { allowedCpus, allowedCpuSource: "os.availableParallelism (online affinity)", visibleQuotas, effectiveCores,
+    capacityBasis: effectiveCores === "UNKNOWN" ? "unknown" : "allowed-online-and-visible-cgroup-v2", unknownReasons };
+}
+
+/** Telemetry only; neither normalized load nor cgroup capacity changes suite admission. */
+export function readCpuObservation(readers: CpuObservationReaders = {}): CpuObservation {
+  const observedAt = (readers.clock ?? systemClock).iso(), capacity = effectiveCpuCapacity(readers);
+  const platform = readers.platform ?? process.platform;
+  const loadReasons: string[] = [], psiReasons: string[] = [];
+  let load1: CpuValue = "UNKNOWN", avg10: CpuValue = "UNKNOWN";
+  try {
+    if (platform === "win32") loadReasons.push("one-minute load is unsupported on win32");
+    else {
+      const value = (readers.load ?? loadavg)()[0];
+      if (value !== undefined && Number.isFinite(value) && value >= 0) load1 = value;
+      else loadReasons.push("one-minute load is unsupported or malformed");
+    }
+  } catch (error) {
+    // An unavailable load is UNKNOWN, with its error carried to the receipt.
+    loadReasons.push(`one-minute load: ${String(error)}`);
+  }
+  try {
+    if (platform !== "linux") psiReasons.push(`CPU PSI some avg10 is unsupported on ${platform}`);
+    else {
+      const text = (readers.pressure ?? (() => (readers.readFile ?? ((path: string) => readFileSync(path, "utf8")))("/proc/pressure/cpu")))();
+      const some = /^some avg10=([0-9]+(?:\.[0-9]+)?)(?: |$)/m.exec(text)?.[1];
+      if (some !== undefined && Number(some) <= 100) avg10 = Number(some);
+      else psiReasons.push("CPU PSI some avg10 is unsupported or malformed");
+    }
+  } catch (error) {
+    // An unavailable PSI reading is UNKNOWN, with its error carried to the receipt.
+    psiReasons.push(`CPU PSI some avg10: ${String(error)}`);
+  }
+  const perEffectiveCore = load1 === "UNKNOWN" || capacity.effectiveCores === "UNKNOWN" ? "UNKNOWN" : load1 / capacity.effectiveCores;
+  return { ...capacity, observedAt,
+    load: { source: "os.loadavg()[0]", scope: "system", observedAt, load1, perEffectiveCore,
+      unknownReasons: [...loadReasons, ...(capacity.effectiveCores === "UNKNOWN" ? capacity.unknownReasons : [])] },
+    psiSome: { source: "/proc/pressure/cpu some avg10", scope: "system", observedAt, avg10, unknownReasons: psiReasons } };
 }
 
 export function readHostLoad(readPressure: () => HostPressure | undefined = readHostPressure): HostLoad {
@@ -2260,6 +2390,7 @@ export interface TestSlotOptions {
   platform?: NodeJS.Platform;
   pid?: number;
   load?: () => HostLoad;
+  cpuObservationReaders?: CpuObservationReaders;
   log?: (line: string) => void;
   /** Join the FIFO waiter queue (W1-T9950). Default: on for the host's resolved shared slot dir; off for an
    *  injected `dir` or a per-test-process dir, whose owner (a fixture) owns nothing beside it to clean up. */
@@ -2327,6 +2458,7 @@ export function writeTestSlotLedgerRow(row: Record<string, unknown>): void {
 
 /** A held slot (or the named reason none is held), plus the concurrency the run should use. */
 export interface TestSlotLease {
+  cpuObservation?: CpuObservation;
   outcome: "acquired" | "wait_bound_exceeded" | "slot_unavailable";
   /** False is NOT_RUN, never permission to use the legacy unslotted fallback. */
   executionAllowed?: boolean;
@@ -2703,7 +2835,11 @@ export function* testSlotAcquisition(label: string, opts: TestSlotOptions): Gene
   const maximum = opts.maxConcurrency ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new RangeError("test worker ceiling must be a positive safe integer");
   const guardHolder = createGuardHolderProbe();
-  try { return yield* testSlotPolls(label, opts, maximum, opts.guardProbe ?? guardHolder.probe); }
+  try {
+    const lease = yield* testSlotPolls(label, opts, maximum, opts.guardProbe ?? guardHolder.probe);
+    lease.cpuObservation = readCpuObservation({ platform: opts.platform, clock: opts.clock, ...opts.cpuObservationReaders });
+    return lease;
+  }
   finally { guardHolder.dispose(); }
 }
 
