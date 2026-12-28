@@ -70,7 +70,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
   { file: "src/lib/serve-policy-convergence.ts", site: "readFileSync", cold: "full-history",
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
-  { file: "src/log-request-child.ts", site: "answerLogRequests", cold: "refuses",
+  { file: "src/log-request-child.ts", site: "answerLogRequestRead", cold: "refuses",
     reason: "onColdExcluded makes the answer report the count as incomplete" },
   { file: "src/run-task.ts", site: "auditedLifetimeTalliesFromArchives", cold: "refuses",
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },

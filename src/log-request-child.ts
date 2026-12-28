@@ -1,5 +1,5 @@
 // W1-T18063: the log request child, started by `logRequestChildRunner`. It reads a list of requests from stdin, folds
-// the ledger union once for all of them, prints their answers as one JSON list and ends. It holds no credential, writes nothing, and gives way when memory runs low.
+// selected-step requests together and all-step requests alone, then prints one JSON list. It holds no credential, writes nothing, and gives way when memory runs low.
 import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
@@ -11,15 +11,23 @@ import { logRequestFolds, logRequestSteps, parseLogRequest, REPEAT_ERROR_ENDS, t
 
 const MEMORY_CHECK_MS = 500;
 
-/** Every request over the ledger beside `stateDir` in one pass: archives and the live file, streamed, no row kept.
+/** Selected-step requests share one pass over archives and the live file; each all-step request gets its own pass.
  *  An archive known to hold no row of any request's window stays closed, so a day long ago isn't read up to now. */
 export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+  const shared = requests.filter((r) => r.steps.length > 0);
+  const answers = shared.length === 0 ? [] : await answerLogRequestRead(stateDir, shared, signal);
+  const byRequest = new Map(shared.map((r, i) => [r, answers[i]!]));
+  for (const request of requests) if (request.steps.length === 0) byRequest.set(request, (await answerLogRequestRead(stateDir, [request], signal))[0]!);
+  return requests.map((r) => byRequest.get(r)!);
+}
+
+async function answerLogRequestRead(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
   const folds = logRequestFolds(requests);
   const read: string[] = [];
   const unread: string[] = [];
   let cold: LedgerColdExcluded | undefined;
   for await (const row of openLedgerUnion(stateDir, {
-    step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+    ...(requests[0]!.steps.length === 0 ? {} : { step: [...new Set(requests.flatMap(logRequestSteps))] }), since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
     windows: folds.windows,
     ...(requests.some((r) => r.form === "repeats") ? { stepEnds: REPEAT_ERROR_ENDS } : {}),
     ...(signal === undefined ? {} : { signal }),

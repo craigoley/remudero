@@ -4353,6 +4353,7 @@
     "test/ledger/a-ledger-key-lookup-opens-only-the-archives-that-hold-its-key.test.ts": 6600,
     "test/ledger/a-ledger-line-held-past-its-read-pins-only-its-own-bytes.test.ts": 2300,
     "test/ledger/a-log-request-is-answered-with-counts-and-never-rows.test.ts": 11000,
+    "test/ledger/a-log-request-lists-times-fields-and-sizes-without-a-run-or-task-id.test.ts": 25000,
     "test/ledger/a-main-repair-record-survives-ledger-rotation.test.ts": 1600,
     "test/ledger/a-merge-that-arming-performs-is-recorded-when-it-happens.test.ts": 4000,
     "test/ledger/a-merged-pr-is-never-admitted-to-review.test.ts": 1700,
