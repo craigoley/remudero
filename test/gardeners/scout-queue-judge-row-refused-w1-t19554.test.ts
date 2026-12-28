@@ -7,8 +7,47 @@ import type { GardenerDeps } from "#src/lib/gardener.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { buildQueueJudgeSources, queueJudgeInventory } from "#src/lib/queue-judge-gardener.js";
+import { buildQueueJudgeSources, queueJudgeInventory, type JudgeMove } from "#src/lib/queue-judge-gardener.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+
+test("W1-T19554: queue_judge.row_refused no longer recurs", async (t) => {
+  const { dir } = ownedFixtureDir(t, "w1-t19554-valid-after-refused");
+  const clock = fixedClock(Date.parse("2026-12-28T00:00:00.000Z"));
+  const text = [
+    "- id: W1-T1", "  title: queue judge refusal fixture", "  repo: remudero",
+    "  depends_on: []", "  type: implement", "  verify: auto", "  risk: low",
+    "  priority: 2", "  status: queued", "  attempts: 1",
+  ].join("\n");
+  const tasks = parseTasksFromYaml(text, "W1-T1");
+  const rows: Array<{ step: string; [key: string]: unknown }> = [];
+  const deps: GardenerDeps = {
+    stateDir: dir, repoRoot: dir, clock,
+    log: (step, extra) => { rows.push({ step, ...extra }); },
+    openWorkspace: () => { throw new Error("inventory does not open a workspace"); },
+  };
+  const sources = buildQueueJudgeSources(deps, {
+    plan: () => ({ all: tasks, open: tasks, shards: new Map([["W1-T1", "W1-T1"]]) }),
+    readShard: () => text, ledger: () => [], openPrNumbers: () => new Set(), incidents: () => [],
+    history: () => [], filingDates: () => new Map(), churn: () => 1, credited: () => 0,
+    judgeText: async (prompt) => {
+      const pack = JSON.parse(prompt.split("\n").find((line) => line.startsWith('{"id":"W1-T1"'))!);
+      const move: JudgeMove = {
+        id: pack.id, priority: 1, reason: "another attempt is waiting",
+        evidence: pack.facts.map((fact: { ref: string }) => fact.ref), expected_cost_of_delay: 2,
+        expected_outcome: { ...pack.allowed_outcomes, starts_within: 2 },
+      };
+      assert.ok(move.evidence.length > 0);
+      return JSON.stringify({ moves: [{ ...move, evidence: ["nonexistent-ref"] }, move, move] });
+    },
+  });
+
+  const inventory = await queueJudgeInventory(sources, deps);
+  assert.deepEqual(inventory.moves.map(({ target, to }) => ({ target, to })), [{ target: "W1-T1", to: 1 }]);
+  assert.deepEqual(rows.filter((row) => row.step === "queue_judge.row_refused").map((row) => row.reason), [
+    "cites evidence missing from the pack: nonexistent-ref", "proposed twice",
+  ]);
+  assert.equal(rows.some((row) => row.step === "queue_judge.unavailable"), false);
+});
 
 test("W1-T19554: the symptom is still recorded when its failure occurs", async (t) => {
   const { dir } = ownedFixtureDir(t, "w1-t19554-row-refused");

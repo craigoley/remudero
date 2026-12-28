@@ -541,7 +541,6 @@ export function checkMoves(moves: readonly JudgeMove[], packs: ReadonlyMap<strin
     const pack = judged.get(m.id);
     if (!pack) { refuse("unknown id: not a queued task in this pass"); continue; }
     if (seen.has(m.id)) { refuse("proposed twice"); continue; }
-    seen.add(m.id);
     if (m.priority < 0 || m.priority > 99 || !/^\d+(?:\.\d{1,2})?$/.test(String(m.priority))) { refuse(`priority ${m.priority} is outside [0, 99] or not a plain decimal`); continue; }
     if (m.evidence.length === 0) { refuse("cites no evidence"); continue; }
     const refs = new Set(pack.facts.map((f) => f.ref));
@@ -550,6 +549,8 @@ export function checkMoves(moves: readonly JudgeMove[], packs: ReadonlyMap<strin
     const o = m.expected_outcome;
     const ungrounded = [...o.unblocks_tasks.filter((d) => !pack.dependents.includes(d)), ...o.ends_incidents.filter((i) => !pack.incidents.includes(i)), ...o.unsticks_prs.filter((n) => !pack.prs.includes(n)).map(String)];
     if (ungrounded.length > 0) { refuse(`claims an outcome the pack does not support: ${ungrounded.join(", ")}`); continue; }
+    // A refused row must not reserve the task and poison a later valid proposal in this answer.
+    seen.add(m.id);
     if (pack.priority === m.priority) continue;
     const action: QueueJudgeAction = {
       class: pack.priority === null || m.priority < pack.priority ? "raise" : "lower", target: m.id, reason: m.reason, from: pack.priority, to: m.priority,
