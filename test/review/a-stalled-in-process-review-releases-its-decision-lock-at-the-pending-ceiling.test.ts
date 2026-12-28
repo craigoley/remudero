@@ -34,7 +34,7 @@ function fixture(t: TestContext, startedAt = Date.parse("2026-12-20T08:00:00Z"))
   const { dir } = ownedFixtureDir(t, "stalled-review");
   const state = join(dir, "instance", "state"), ledger = join(state, "ledger.ndjson");
   for (const path of [state, join(dir, ".config", "remudero")]) mkdirSync(path, { recursive: true });
-  writeFileSync(join(dir, ".config", "remudero", "config.json"), JSON.stringify({ root: join(dir, "instance") }));
+  writeFileSync(join(dir, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: process.execPath, root: join(dir, "instance") }));
   const prNumber = nextPr++, taskId = `PR-${prNumber}`, prUrl = `https://github.com/acme/app/pull/${prNumber}`;
   const runId = `review-PR${prNumber}-1`;
   const claims: ReviewDecisionClaim["kind"][] = [];
