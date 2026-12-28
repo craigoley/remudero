@@ -30,6 +30,8 @@
 # cycle; its task merged on a sibling run (#24679), so the fire is a retry, not a verdict.
 # R154: W1-T17671-1798398059470 ended blocked_containment (outside-cwd-denial, observed write-never-attempted): a guard
 # block on a write the worker never attempted, the cycle's one containment fire (R153: 0). The falsifier does not match.
+# R159: W1-T19094-1798453555775 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148-R150 text
+# a fourth time; its task merged on a later run (#25123), so the fire is a retry, not a verdict.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open
