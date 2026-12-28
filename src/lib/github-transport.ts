@@ -1162,6 +1162,12 @@ export async function paceGhEntryAsync<T>(
 /** SHARED with `hooks/deny-floor.sh` rule 9's default. The two must agree or the windows diverge. */
 export const DEFAULT_GH_READ_CADENCE_S = 180;
 
+/** The hook and bounded CLI waiter use the same integer-second override as the transport. */
+export function ghReadCadenceWindowS(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.RMD_GH_COOLDOWN_S;
+  return raw !== undefined && /^[0-9]+$/.test(raw) ? Number(raw) : DEFAULT_GH_READ_CADENCE_S;
+}
+
 /** A short, cross-process transport gap protects the secondary limiter without making a normal
  * daemon sweep self-refuse after its first read. This is not another 180-second budget window.
  * W1-T13786: with no override the gap is the installation budget's read gap, and this constant is
@@ -2010,7 +2016,7 @@ function planGhReadCadence(args: readonly string[], deps: GhReadCadenceDeps): Gh
   const isExempt = ghArgvIsCadenceExempt(args);
   const cooldown = env.RMD_GH_COOLDOWN_S;
   const explicitWindowS = cooldown !== undefined && /^[0-9]+$/.test(cooldown) ? Number(cooldown) : undefined;
-  const fullWindowS = explicitWindowS ?? DEFAULT_GH_READ_CADENCE_S;
+  const fullWindowS = ghReadCadenceWindowS(env);
   let windowS = fullWindowS;
   let windowMs = windowS * 1000;
   const { gapMs: sharedReadGapMs, loopBoundMs: sharedReadGapLoopBoundMs } = resolveGhSharedReadGapMs(env);
