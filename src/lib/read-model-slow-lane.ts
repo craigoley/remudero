@@ -19,6 +19,7 @@
 import { threadName } from "./thread-names.js";
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { getHeapStatistics } from "node:v8";
 import { collectCodeHealth } from "./code-health-collector.js";
 import { CODE_HEALTH_INTERVAL_MS, CODE_HEALTH_VIEW_NAME, readCodeHealthInventory } from "./code-health-view.js";
 import { codeHealthRepositoryStateDir, readCodeHealthCollectionFailure, readCodeHealthSnapshot } from "./code-health-store.js";
@@ -94,7 +95,7 @@ export type SlowLaneMessage =
   /** Posted BEFORE a unit's work starts, so a thread that dies inside it is attributed by its parent. */
   | { type: "begin"; work: SlowLaneWork }
   | { type: "end"; work: SlowLaneWork }
-  | { type: "unit"; unit: string; ok: boolean; ms: number }
+  | { type: "unit"; unit: string; instance?: string; ok: boolean; ms: number; heapBeforeBytes: number; heapUsedBytes: number }
   | ({ type: "bodies" } & SlowLaneBodies)
   /** One instance's analytics refresh, finished or failed, for the read-model worker to commit. */
   | { type: "source_snapshot"; snapshot: SourceSnapshotWrite };
@@ -573,6 +574,7 @@ export function runSlowLaneWorker(
         const cpuAt = threadCpuUs();
         const work: SlowLaneWork = { unit: unit.name, ...(unit.instance ? { instance: unit.instance } : {}), phase: "run" };
         port.postMessage({ type: "begin", work } satisfies SlowLaneMessage);
+        const heapBeforeBytes = getHeapStatistics().used_heap_size;
         let ok = true;
         try {
           for (const built of (await unit.run()).views) port.postMessage({ type: "bodies", ...built } satisfies SlowLaneMessage);
@@ -580,6 +582,7 @@ export function runSlowLaneWorker(
           ok = false;
           log("read_model.slow_unit_failed", { unit: unit.name, error: String((error as Error)?.message ?? error) });
         }
+        const heapUsedBytes = getHeapStatistics().used_heap_size;
         port.postMessage({ type: "end", work } satisfies SlowLaneMessage);
         const ms = clock.now() - started;
         if (unit.name !== "analytics") {
@@ -591,7 +594,8 @@ export function runSlowLaneWorker(
           tally.cpuUs += Math.max(0, threadCpuUs() - cpuAt);
           unitTally.set(key, tally);
         }
-        port.postMessage({ type: "unit", unit: unit.name, ok, ms } satisfies SlowLaneMessage);
+        port.postMessage({ type: "unit", unit: work.unit, ...(work.instance !== undefined ? { instance: work.instance } : {}),
+          ok, ms, heapBeforeBytes, heapUsedBytes } satisfies SlowLaneMessage);
       }
       running = false;
       reportUnits();
@@ -665,7 +669,7 @@ export function threadSlowLane(opts: {
   onDailyProgress?: (publication: DailyProgressPublication, ownershipEpoch: number) => void;
   /** W1-T14114: the thread's ops catalog requests, for the parent to relay to whoever owns the catalog read. */
   onCatalogRequest?: (request: BoardCatalogRequest) => void;
-  /** Times the work in flight when the thread dies. */
+  /** Times work in flight and bounds the unit cost windows. */
   clock?: Clock;
 }): SlowLane {
   const clock = opts.clock ?? systemClock;
@@ -687,6 +691,13 @@ export function threadSlowLane(opts: {
     const inFlight = new Map<string, SlowLaneWork & { sinceMs: number }>();
     const inFlightNow = (): Array<SlowLaneWork & { runningMs: number }> =>
       [...inFlight.values()].map(({ sinceMs, ...work }) => ({ ...work, runningMs: clock.now() - sinceMs }));
+    const costs = new Map<string, { unit: string; instance?: string; runs: number; failed: number; ms: number; maxMs: number; maxHeapGrowthBytes: number }>();
+    let costsFrom = clock.now();
+    const flushCosts = (now: number): void => {
+      for (const cost of costs.values()) opts.log("read_model.slow_unit_costs", { ...cost, window: [costsFrom, now] });
+      costs.clear();
+      costsFrom = now;
+    };
     let termination: string | undefined;
     // Ahead of the lease, so a thread's first pass already knows which views are switched on.
     spawned.postMessage({ type: "views", modes });
@@ -702,8 +713,22 @@ export function threadSlowLane(opts: {
       else if (msg.type === "source_snapshot") opts.onSnapshot?.(msg.snapshot);
       else if (msg.type === "daily_progress") {
         if (worker === spawned && held && msg.ownershipEpoch === ownershipEpoch) opts.onDailyProgress?.(msg.publication, msg.ownershipEpoch);
+      } else if (msg.type === "unit") {
+        if (msg.ok) deaths = 0;
+        const { unit, instance, ms, heapBeforeBytes, heapUsedBytes } = msg;
+        const key = `${unit}|${instance ?? ""}`;
+        const cost = costs.get(key) ?? { unit, ...(instance !== undefined ? { instance } : {}),
+          runs: 0, failed: 0, ms: 0, maxMs: ms, maxHeapGrowthBytes: 0 };
+        cost.runs++;
+        if (!msg.ok) cost.failed++;
+        cost.ms += ms;
+        cost.maxMs = Math.max(cost.maxMs, ms);
+        const heapGrowthBytes = heapUsedBytes - heapBeforeBytes;
+        if (heapGrowthBytes > cost.maxHeapGrowthBytes) cost.maxHeapGrowthBytes = heapGrowthBytes;
+        costs.set(key, cost);
+        const now = clock.now();
+        if (now - costsFrom >= SLOW_LANE_UNITS_ROW_MS) flushCosts(now);
       }
-      else if (msg.ok) deaths = 0;
     });
     spawned.on("error", (error: Error & { code?: unknown }) => {
       // Node's own code (ERR_WORKER_OUT_OF_MEMORY on a heap death), else the thrown error's name: not every death is an OOM.
@@ -713,6 +738,7 @@ export function threadSlowLane(opts: {
     spawned.on("exit", (code) => {
       if (worker !== spawned || closed) return;
       worker = undefined;
+      flushCosts(clock.now());
       deaths++;
       const delayMs = Math.min(baseMs * 2 ** deaths, SLOW_LANE_MAX_RESPAWN_MS);
       opts.log("read_model.slow_lane_exited", { code, termination: termination ?? "exit", inFlight: inFlightNow(), deaths, respawnInMs: delayMs });
