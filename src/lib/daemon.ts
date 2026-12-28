@@ -2382,6 +2382,7 @@ export const RETRO_SHADOW_OVERRUN_MS = 60 * 60_000;
 
 interface WatchedRetro {
   startedAtMs: number;
+  startTicks: string;
   pid: number | null;
   runId: string | null;
   /** "spawned" ages from this process's spawn; "adopted" from a boot's adoption, so its age is a lower bound. */
@@ -2392,14 +2393,14 @@ interface WatchedRetro {
 /** W1-T11790: one detached retro's shadow watch: `observe` writes at most one `retro.overrun` row per retro, and its
  *  settlement writes one `retro.duration` row. `watch` returns the promise it was handed, unchanged. */
 export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Record<string, unknown>) => void): {
-  watch: <T>(settled: Promise<T>, ident: { pid?: number; runId?: string; basis: WatchedRetro["basis"] }) => Promise<T>;
+  watch: <T>(settled: Promise<T>, ident: { pid?: number; startTicks?: string; runId?: string; basis: WatchedRetro["basis"] }) => Promise<T>;
   observe: (nowMs: number) => void;
 } {
   const live = new Set<WatchedRetro>();
   return {
     watch(settled, ident) {
       const entry: WatchedRetro = {
-        startedAtMs: clock.now(), pid: ident.pid ?? null, runId: ident.runId ?? null, basis: ident.basis, overran: false,
+        startedAtMs: clock.now(), startTicks: ident.startTicks ?? "unknown", pid: ident.pid ?? null, runId: ident.runId ?? null, basis: ident.basis, overran: false,
       };
       live.add(entry);
       void settled.then(
@@ -2409,7 +2410,7 @@ export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Rec
         live.delete(entry);
         log("retro.duration", {
           age_ms: Math.max(0, clock.now() - entry.startedAtMs), ...ended, overran: entry.overran,
-          threshold_ms: RETRO_SHADOW_OVERRUN_MS, pid: entry.pid, run_id: entry.runId, basis: entry.basis,
+          threshold_ms: RETRO_SHADOW_OVERRUN_MS, pid: entry.pid, start_ticks: entry.startTicks, run_id: entry.runId, basis: entry.basis,
         });
       });
       return settled;
@@ -2420,7 +2421,7 @@ export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Rec
         if (entry.overran || ageMs <= RETRO_SHADOW_OVERRUN_MS) continue;
         entry.overran = true;
         log("retro.overrun", {
-          pid: entry.pid, run_id: entry.runId, age_ms: ageMs, threshold_ms: RETRO_SHADOW_OVERRUN_MS,
+          pid: entry.pid, start_ticks: entry.startTicks, run_id: entry.runId, age_ms: ageMs, threshold_ms: RETRO_SHADOW_OVERRUN_MS,
           detached_since: fixedClock(entry.startedAtMs).iso(), basis: entry.basis,
         });
       }
