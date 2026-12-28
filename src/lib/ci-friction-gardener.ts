@@ -573,6 +573,23 @@ export interface CiFrictionCausePrice {
   prs: number;
 }
 
+/** PRIMARY CONTROL: bound each priced cause's audit listing while sources_total retains its full size. */
+export const CI_FRICTION_SOURCES_CAP = 10;
+
+export interface CiFrictionCauseSource {
+  pr: number;
+  pr_url?: string;
+  head_sha?: string;
+  job_ids?: string[];
+}
+
+export interface CiFrictionAuditedCausePrice extends CiFrictionCausePrice {
+  sources: CiFrictionCauseSource[];
+  sources_total: number;
+  unidentified_rounds: number;
+  unattributed_minutes: number;
+}
+
 /** A fix is worth building when it repays itself within this long. */
 export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
 
@@ -707,14 +724,17 @@ export function priceCiFrictionCauses(
   ledgerRounds: readonly CiFrictionRound[],
   gateFireRates?: GateFireRateReport,
   nowMs?: number,
-): CiFrictionCausePrice[] {
-  const rows = new Map<string, { cause: CiFrictionCause; minutes: number; rounds: number; prSet: Set<number>; prs: number }>();
+): CiFrictionAuditedCausePrice[] {
+  const rows = new Map<string, { cause: CiFrictionCause; minutes: number; rounds: number; prSet: Set<number>; prs: number;
+    sourceRounds: CiFrictionRound[]; unattributedMinutes: number }>();
   for (const r of ledgerRounds) {
     const key = ciFrictionCauseKey(r.cause);
-    const row = rows.get(key) ?? { cause: r.cause, minutes: 0, rounds: 0, prSet: new Set<number>(), prs: 0 };
+    const row = rows.get(key) ?? { cause: r.cause, minutes: 0, rounds: 0, prSet: new Set<number>(), prs: 0,
+      sourceRounds: [], unattributedMinutes: 0 };
     row.minutes += nowMs === undefined ? r.minutes : r.minutes * ciFrictionRecencyWeight(r.at, nowMs);
     row.rounds += 1;
     row.prSet.add(r.pr);
+    row.sourceRounds.push(r);
     rows.set(key, row);
   }
   if (gateFireRates?.status === "measured") {
@@ -737,16 +757,33 @@ export function priceCiFrictionCauses(
       const hand = ledgerRounds.filter((r) => r.pricing === "median-proxy" && ciFrictionCauseKey(r.cause) === ciFrictionCauseKey(cause));
       const proxyMinutes = hand.reduce((sum, r) => sum + r.minutes * (nowMs === undefined ? 1 : ciFrictionRecencyWeight(r.at, nowMs)), 0);
       rows.set(ciFrictionCauseKey(cause), { cause, minutes: family.minutes + proxyMinutes, rounds: family.redRuns + hand.length,
-        prSet: new Set(), prs: family.redPrs + new Set(hand.map((r) => r.pr)).size });
+        prSet: new Set(), prs: family.redPrs + new Set(hand.map((r) => r.pr)).size,
+        sourceRounds: rows.get(ciFrictionCauseKey(cause))?.sourceRounds ?? [], unattributedMinutes: family.minutes });
     }
   }
   return [...rows.values()]
-    .map(({ cause, minutes, rounds, prSet, prs }) => ({
-      cause,
-      minutes: Math.round(minutes * 10) / 10,
-      rounds,
-      prs: prSet.size > 0 ? prSet.size : prs,
-    }))
+    .map(({ cause, minutes, rounds, prSet, prs, sourceRounds, unattributedMinutes }) => {
+      const sources = new Map<string, CiFrictionCauseSource>();
+      const newest = [...sourceRounds].sort((a, b) => (Date.parse(b.at ?? "") || 0) - (Date.parse(a.at ?? "") || 0));
+      for (const r of newest) {
+        const source: CiFrictionCauseSource = { pr: r.pr,
+          ...(r.auditPrUrl === undefined ? {} : { pr_url: r.auditPrUrl }),
+          ...(r.headSha === undefined ? {} : { head_sha: r.headSha }),
+          ...(r.jobIds?.length ? { job_ids: [...new Set(r.jobIds)].sort() } : {}) };
+        const key = JSON.stringify(source);
+        if (!sources.has(key)) sources.set(key, source);
+      }
+      return {
+        cause,
+        minutes: Math.round(minutes * 10) / 10,
+        rounds,
+        prs: prSet.size > 0 ? prSet.size : prs,
+        sources: [...sources.values()].slice(0, CI_FRICTION_SOURCES_CAP),
+        sources_total: sources.size,
+        unidentified_rounds: sourceRounds.filter(r => r.jobIds === undefined || r.jobIds.length === 0).length,
+        unattributed_minutes: Math.round(unattributedMinutes * 10) / 10,
+      };
+    })
     .sort((a, b) => b.minutes - a.minutes || b.rounds - a.rounds);
 }
 
