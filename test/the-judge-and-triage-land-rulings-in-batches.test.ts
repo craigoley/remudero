@@ -188,6 +188,16 @@ test("W1-T9054: an in-place judge pass keeps writing its ruling immediately", as
   assert.match(readFileSync(join(f.publicRoot, path(id)), "utf8"), /^  verify: auto$/m);
 });
 
+test("W1-T9054: a small batch still refuses a missing landing destination immediately", async t => {
+  const f = fixture(t), id = "W1-T990071";
+  f.add(id);
+  delete f.ports.openWorkspace;
+  await assert.rejects(f.run(), /neither a workspace nor a write root/);
+  assert.deepEqual(f.asked, [id]);
+  assert.equal(f.saved().rulings[id].ruling.action, "proceed", "the wiring error loses no judge answer");
+  assert.equal(f.landings.length, 0);
+});
+
 test("W1-T9054: an escalation and its inbox proposal wait for the batch", async t => {
   const f = fixture(t), id = "W1-T990080";
   f.add(id);

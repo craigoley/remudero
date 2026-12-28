@@ -1845,6 +1845,9 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const drops = riskStopWithdrawals((await ports.riskStopDrops?.()) ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
     ![...ruled, ...retire, ...withdraw].some((other) => other.task.id === d.task.id));
   const work = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops];
+  if (work.some(({ task }) => !opsIds.has(task.id)) && ports.writeRoot === undefined && ports.openWorkspace === undefined) {
+    throw new Error("machine judge: neither a workspace nor a write root was supplied");
+  }
   state.landingDue = Object.fromEntries(work.map(({ task }) => {
     const pin = taskRulingPin(task);
     const prior = state.landingDue?.[task.id];
