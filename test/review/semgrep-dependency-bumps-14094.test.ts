@@ -30,7 +30,7 @@ test("W1-T12956 criterion 2 in test/review/semgrep-dependency-bumps-14094.test.t
   // ~=1.45.2, and the SDK takes only an API of its own version: the two pins and the source move together.
   assert.match(runtime, /^opentelemetry-api==1\.45\.3 --hash=sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf$/m);
   assert.match(runtime, /^opentelemetry-sdk==1\.45\.3 --hash=sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d$/m);
-  const sourcePolicy = JSON.parse(read(".github/semgrep/source-build-policy.json"));
+  const sourcePolicy = JSON.parse(read(".github/semgrep/source-build-policy-1.190.json"));
   assert.deepEqual([sourcePolicy.source.name, sourcePolicy.source.sha256],
     ["semgrep-1.190.0.tar.gz", "fd5ce38bb72040db2abd2c90345342120084f121de451f1a18dc91bda112a699"]);
   assert.equal(isDependencyDeclarationPath(".github/semgrep/build-requirements.txt", () => "{}"), false,

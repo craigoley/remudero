@@ -159,7 +159,7 @@ class SourceQualificationControls(unittest.TestCase):
         inspect(table)
 
     def healthy_mcp_observations(self):
-        return {"versions": {"semgrep": "1.190.0+remudero.1", "mcp": "1.30.0"},
+        return {"versions": {"semgrep": "1.181.0+remudero.1", "mcp": "1.30.0"},
                 "initialized": True, "upstreamLifespan": True, "languages": True, "shutdown": True,
                 "listenerClosed": True, "disallowedLoopbackDenied": True, "tools": sorted(qualifier.MCP_TOOLS),
                 "localIdentityRead": True, "identityListenerClosed": True, "languageSentinels": True,
@@ -169,6 +169,12 @@ class SourceQualificationControls(unittest.TestCase):
 
     def test_mcp_missing_revised_partial_or_timeout_evidence_is_not_healthy(self):
         healthy = self.healthy_mcp_observations()
+        newest = copy.deepcopy(healthy)
+        newest["versions"]["semgrep"] = "1.190.0+remudero.1"
+        self.assertTrue(qualifier.validate_mcp_observations(newest)["mcpApiQualified"])
+        newest["versions"]["semgrep"] = "1.190.0"
+        with self.assertRaisesRegex(qualifier.QualificationBlocked, "IDENTITY"):
+            qualifier.validate_mcp_observations(newest)
         result = qualifier.validate_mcp_observations(healthy)
         self.assertTrue(result["mcpApiQualified"])
         self.assertFalse(result["runtimeQualified"])

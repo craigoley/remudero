@@ -11,13 +11,15 @@ const auditor=new URL('../.github/semgrep/runtime-compatibility-audit.py',import
 const cases=new URL('../.github/semgrep/test_runtime_compatibility_audit.py',import.meta.url);
 const workflow=new URL('../.github/workflows/semgrep-runtime-compatibility.yml',import.meta.url);
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+const recipeFiles=[['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],['prepare-source-build.py','ASSEMBLER_SHA256'],
+ ['source-build-policy.json','SOURCE_POLICY_SHA256'],['prepare-source-build-1.190.py','ASSEMBLER_1_190_SHA256'],['source-build-policy-1.190.json','SOURCE_POLICY_1_190_SHA256']] as const;
 
 test('Semgrep policy changes require pinned audit controls before every candidate execution phase',()=>{
  const flow=parse(readFileSync(workflow,'utf8')),job=flow.jobs['runtime-compatibility'];
  const scope=job.steps.find((s:any)=>s.id==='scope');
  for(const path of ['requirements.txt','build-requirements.txt','runtime-compatibility-audit.py',
   'runtime_audit_test_fixtures.py','test_runtime_compatibility_audit.py','runtime_audit_metadata_tests.py',
-  'runtime_source_recipe.py','prepare-source-build.py','source-build-policy.json'])assert.ok(scope.run.includes('.github/semgrep/'+path));
+  ...recipeFiles.map(([name])=>name)])assert.ok(scope.run.includes('.github/semgrep/'+path));
  assert.ok(scope.run.includes('.github/workflows/semgrep-runtime-compatibility.yml'));
  assert.ok(scope.run.includes('test-policy=true'));assert.ok(scope.run.includes('test-policy=false'));
  assert.equal(flow.on.pull_request.paths,undefined);assert.equal(flow.on.pull_request['paths-ignore'],undefined);
@@ -121,11 +123,10 @@ print(json.dumps({"positive":1,"refusedMutants":blocked,"inventory":len(ids)}))
 test('Semgrep source recipe stages only exact committed first-party bytes within the existing bound',()=>{
  const flow=parse(readFileSync(workflow,'utf8')),job=flow.jobs['runtime-compatibility'];
  const unit=job.steps.find((step:any)=>step.env?.AUDIT_PHASE==='unit');
- for(const [name,key] of [['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],
-  ['prepare-source-build.py','ASSEMBLER_SHA256'],['source-build-policy.json','SOURCE_POLICY_SHA256']] as const){
+ for(const [name,key] of recipeFiles){
   const raw=readFileSync(new URL('../.github/semgrep/'+name,import.meta.url));
   assert.ok(raw.length>0&&raw.length<=65536);assert.equal(job.env[key],hash(raw));
-  assert.ok(unit.run.includes('("'+name+'"'));
+  assert.ok(unit.run.includes('"'+name+'"'));
  }
  assert.ok(readFileSync(cases).length<=65536,'move unchanged controls, never raise the staging ceiling');
  assert.ok(unit.run.includes('assert 0 < size <= 65536'));
@@ -147,15 +148,23 @@ test('Semgrep source assembly stays in the isolated parent and cannot activate S
  assert.ok(verified>=0&&exec>verified);
  assert.ok(source.includes('validate_source_wheel(wheel)'));
  assert.ok(source.includes('"schema": "rmd-semgrep-source-assembly/v1"'));
- assert.ok(source.includes('raw_release("semgrep", "1.190.0", filename, sha256, inputs / filename)'));
+ assert.ok(source.includes('raw_release("semgrep", UPSTREAM_VERSION, filename, sha256, inputs / filename)'));
  assert.ok(source.includes('excluded.add("semgrep")'));
  assert.ok(code.includes('recipe.prepare_source_artifact(root, _raw_release, _once, _json_once)'));
  assert.ok(code.includes('result = audit_locked_artifacts(build, runtime, artifacts, api)'));
  assert.ok(code.includes('_require_original_audit(root, inventory)'));
  assert.ok(code.includes('_metadata_signature(built, api) == _metadata_signature(original, api)'));
  assert.ok(code.includes('recipe["cliVersion"]'));
- assert.ok(source.includes("m.version('semgrep')=='1.190.0+remudero.1'"));
- assert.ok(source.includes("semgrep-core version: 1.190.0 (c8296e84e1)"));
+ const installed=withAuditor(`
+seen = []
+for version in ("1.181.0+remudero.1", "1.190.0+remudero.1"):
+    p._source_recipe(version).verify_source_runtime(pathlib.Path("/unused"), lambda root, argv: seen.append(argv[-1]))
+print(json.dumps(seen))`);
+ for(const [index,cli,engine] of [[0,'1.181.0','0f6e09374a'],[1,'1.190.0','c8296e84e1']] as const){
+  assert.ok(installed[index].includes(`m.version('semgrep')=='${cli}+remudero.1' and semgrep.__VERSION__=='${cli}'`));
+  assert.ok(installed[index].includes(`semgrep-core version: ${cli} (${engine})`));
+  assert.equal(installed[index].includes("m.version('wcmatch')=='13.0.2'"),index===1);
+ }
  assert.ok(!source.includes('subprocess.run([sys.executable'));
  assert.ok(!source.includes('os.environ')&&!source.includes('sys.path'));
  assert.ok(source.includes('previous = os.umask(0o077)'));
@@ -215,4 +224,57 @@ print(json.dumps(seen))
  const run=spawnSync('python3',['-I','-S','-',auditor.pathname,repo.dir,repo.git('rev-parse','HEAD').trim()],{input:script,encoding:'utf8',timeout:20000,maxBuffer:1<<20});
  assert.equal(run.error,undefined);assert.equal(run.status,0,run.stderr);
  assert.deepEqual(JSON.parse(run.stdout),[true,true,'SOURCE_GIT_BYTES','LOCK_GIT_BYTES']);
+});
+
+/** Runs the committed auditor, never a candidate: `body` sees it as `p` and prints one JSON value. */
+const withAuditor=(body:string)=>{
+ const script='import hashlib, io, json, pathlib, sys, types, zipfile\nfrom unittest.mock import patch\n'
+  +'source = pathlib.Path(sys.argv[1])\np = types.ModuleType("auditor")\np.__file__ = str(source)\n'
+  +'exec(compile(source.read_bytes(), str(source), "exec", dont_inherit=True), p.__dict__)\n'+body;
+ const run=spawnSync('python3',['-I','-S','-B','-',auditor.pathname],{input:script,encoding:'utf8',timeout:10000});
+ assert.equal(run.status,0,run.stderr);return JSON.parse(run.stdout);
+};
+
+test('W1-T19573 criterion 1: the checker takes the reviewed Semgrep 1.181 and 1.190 runtimes and refuses any other',()=>{
+ const pin=(version:string,sha256:string)=>[version,sha256];
+ const mcp=pin('1.30.0','666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0');
+ const wcmatch=pin('13.0.2','e1ec0c2dd63ac766fdc8cedcc20786cb76593bdb7f6051665e756a07ef6d5cf9');
+ const old=pin('1.181.0+remudero.1','95b93c166f3ebaad3b407bfd4bf573499e1560b46c6500980e8d9acfc96fae52');
+ const next=pin('1.190.0+remudero.1','6924ae41bb102e7e5499b0a826f28e9809ed14536c69490b0cd32ac05732b4ea');
+ const cases=[{semgrep:old,mcp},{semgrep:next,mcp,wcmatch},
+  {semgrep:next,mcp},{semgrep:[next[0],old[1]],mcp,wcmatch},{semgrep:[old[0],next[1]],mcp},
+  {semgrep:['1.190.0',next[1]],mcp,wcmatch},{semgrep:['1.191.0+remudero.1',next[1]],mcp,wcmatch},{mcp}];
+ const seen=withAuditor(`
+out = []
+for pins in json.loads(${JSON.stringify(JSON.stringify(cases))}):
+    try:
+        out.append(p._runtime_recipe({name: tuple(pin) for name, pin in pins.items()})["cliVersion"])
+    except p.AuditBlocked as error:
+        out.append(error.code)
+print(json.dumps(out))`);
+ assert.deepEqual(seen,['1.181.0','1.190.0','SOURCE_RECIPE_WCMATCH','SOURCE_RECIPE_PIN','SOURCE_RECIPE_PIN',
+  'RUNTIME_RECIPE','RUNTIME_RECIPE','RUNTIME_RECIPE']);
+});
+
+test('W1-T19573 criterion 2: only the engine file of the approved 1.190 wheel may pass the 256 MiB file limit',()=>{
+ const seen=withAuditor(`
+api = types.SimpleNamespace(parse_wheel_filename=lambda name: ("semgrep", "1.0", (), {"any"}), sys_tags=lambda: ["any"])
+def code(path, approved, size):
+    sink = io.BytesIO()
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as wheel:
+        wheel.writestr(path, b"\\0" * size)
+    raw = sink.getvalue()
+    recipe = p._source_recipe()
+    recipe.SOURCE_WHEEL_SHA256 = hashlib.sha256(raw).hexdigest() if approved else recipe.SOURCE_WHEEL_SHA256
+    small = {"MAX_ARCHIVE": p.MAX_ARCHIVE >> 14, "MAX_ENGINE": p.MAX_ENGINE >> 14, "_source_recipe": lambda: recipe}
+    try:
+        with patch.multiple(p, **small):
+            p.scan_wheel("semgrep-1.0-py3-none-any.whl", raw, api)
+    except p.AuditBlocked as error:
+        return error.code
+engine, over = "semgrep/bin/semgrep-core", (256 << 6) + 1
+print(json.dumps([p.MAX_ARCHIVE >> 20, p.MAX_ENGINE >> 20, p._source_recipe().SOURCE_VERSION, code(engine, True, over),
+                  code(engine, True, (288 << 6) + 1), code(engine, False, over), code("semgrep/bin/other", True, over)]))`);
+ // DIST_INFO_IDENTITY is the next check after the size limit: this fixture has no dist-info on purpose.
+ assert.deepEqual(seen,[256,288,'1.190.0+remudero.1','DIST_INFO_IDENTITY','EXPANSION_BOUND','EXPANSION_BOUND','EXPANSION_BOUND']);
 });

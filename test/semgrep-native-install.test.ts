@@ -49,7 +49,7 @@ test("native Semgrep locks every build and runtime entry with an exact version a
   assert.equal(runtime.size, 67, "complete reviewed Linux closure, not only direct dependencies");
   assert.deepEqual(runtime.get("semgrep"), {
     version: "1.190.0+remudero.1",
-    sha256: "e10e1aaf1079f14d7aa5b9c27edbf0be1da9a1fcdf13829d741fcfb409cc9ada",
+    sha256: "6924ae41bb102e7e5499b0a826f28e9809ed14536c69490b0cd32ac05732b4ea",
   });
   assert.deepEqual(runtime.get("peewee"), {
     version: "3.18.3",

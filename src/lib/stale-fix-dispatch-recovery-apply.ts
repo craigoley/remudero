@@ -34,6 +34,7 @@ import {
   type StaleFixDispatchReceipt,
   type StaleFixDispatchReclaimedPrior,
 } from "./stale-fix-dispatch-recovery.js";
+import { readPidNamespace } from "./test-slot.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PR_OWNER_RECOVERY_AUTHORIZED_STEP = "pr_owner.recovery_authorized";
@@ -71,7 +72,10 @@ export interface LockHolder {
   run_id: string;
   host: string;
   startedAt: string;
+  pidNs?: string;
 }
+
+type ReclaimedPrior = StaleFixDispatchReclaimedPrior & Pick<LockHolder, "pidNs">;
 
 export type RecoveryGit = (args: string[], opts?: { cwd?: string; env?: Record<string, string> }) => Promise<RecoveryGitAnswer>;
 
@@ -191,7 +195,7 @@ interface AuthorizationRow {
   login: string;
   reason: string;
   ts: string;
-  priorClaim?: StaleFixDispatchReclaimedPrior;
+  priorClaim?: ReclaimedPrior;
 }
 
 function tupleFromAuthRow(row: Row): RecoveryTuple | undefined {
@@ -210,7 +214,7 @@ function parseAuthRow(row: Row): AuthorizationRow | undefined {
   const tuple = tupleFromAuthRow(row);
   if (!tuple || !nonEmpty(row.login) || !nonEmpty(row.ts) || !nonEmpty(row.reason)) return undefined;
   if (row.authorization_id !== recoveryAuthorizationId(tuple, row.login, row.ts)) return undefined;
-  const prior = row.prior_claim as StaleFixDispatchReclaimedPrior | undefined;
+  const prior = row.prior_claim as ReclaimedPrior | undefined;
   return {
     authorizationId: row.authorization_id, tuple, login: row.login, reason: row.reason, ts: row.ts,
     ...(prior !== undefined && typeof prior === "object" ? { priorClaim: prior } : {}),
@@ -300,6 +304,10 @@ export function parsePriorDispatchClaim(
   return { ok: true, claimMs, roundStartedAtMs };
 }
 
+function validPidNamespace(value: unknown): value is string {
+  return typeof value === "string" && /^pid:\[[0-9]+\]$/.test(value);
+}
+
 export function parseLockHolder(raw: string): LockHolder | undefined {
   let o: Record<string, unknown>;
   try {
@@ -308,8 +316,12 @@ export function parseLockHolder(raw: string): LockHolder | undefined {
     return void messageOf(error); // malformed bytes are not a holder; the caller holds on undefined
   }
   const pid = o?.pid;
-  const ok = typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && nonEmpty(o.run_id) && nonEmpty(o.host) && nonEmpty(o.startedAt);
-  return ok ? { pid, run_id: o.run_id as string, host: o.host as string, startedAt: o.startedAt as string } : undefined;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
+    !nonEmpty(o.run_id) || !nonEmpty(o.host) || !nonEmpty(o.startedAt)) return undefined;
+  return {
+    pid, run_id: o.run_id, host: o.host, startedAt: o.startedAt,
+    ...(validPidNamespace(o.pidNs) ? { pidNs: o.pidNs } : {}),
+  };
 }
 
 // ── evidence ─────────────────────────────────────────────────────────────────────────────────
@@ -357,7 +369,7 @@ interface ClaimContext {
 interface HeldClaim {
   path: string;
   storedRunId: string;
-  prior?: { holder: LockHolder; reclaimed: StaleFixDispatchReclaimedPrior };
+  prior?: { holder: LockHolder; reclaimed: ReclaimedPrior };
   release(): void;
 }
 
@@ -393,6 +405,10 @@ async function judgeHolder(
   return { ok: true, prior: priorMs };
 }
 
+export function fixClaimIdentityExtra(): { pidNs: string | undefined } {
+  return { pidNs: readPidNamespace() };
+}
+
 /** Take the claim O_EXCL. An occupied claim is reclaimed only for a proven-dead holder this
  *  invocation may replace, by compare-and-reclaim on its inode and raw bytes; anything else holds. */
 async function acquireClaim(ports: RecoveryPorts, key: string, runId: string, ctx: ClaimContext): Promise<HeldClaim | { reason: string }> {
@@ -400,7 +416,7 @@ async function acquireClaim(ports: RecoveryPorts, key: string, runId: string, ct
   const path = inflightLockPath(ports.inflightDir, key);
   const create = (): boolean => {
     try {
-      acquireInflightLock(ports.inflightDir, key, { reclaim: false, run_id: runId, info });
+      acquireInflightLock(ports.inflightDir, key, { reclaim: false, run_id: runId, info, extra: fixClaimIdentityExtra() });
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
@@ -432,7 +448,8 @@ async function acquireClaim(ports: RecoveryPorts, key: string, runId: string, ct
         holder,
         reclaimed: {
           run_id: holder.run_id, dispatchRunId: ctx.tuple.runId, claimMs: judged.prior, host: holder.host, pid: holder.pid,
-          startedAt: holder.startedAt, rawSha256: createHash("sha256").update(raw).digest("hex"), compareAndReclaim: "matched",
+          startedAt: holder.startedAt, ...(holder.pidNs === undefined ? {} : { pidNs: holder.pidNs }),
+          rawSha256: createHash("sha256").update(raw).digest("hex"), compareAndReclaim: "matched",
         },
       };
     }
@@ -473,14 +490,21 @@ function claimFacts(path: string, ours: string, prior: HeldClaim["prior"]): Stal
 /** Prior-lock evidence this recovery already compare-and-reclaimed, re-validated against history. */
 function recordedPrior(rows: readonly Row[], auth: AuthorizationRow, recoveryId: string, ctx: ClaimContext, file: ReceiptFile): HeldClaim["prior"] {
   const held = rows.filter((row) => row.step === PR_OWNER_RECOVERY_RECEIPT_STEP && row.recovery_id === recoveryId);
-  const reclaimedIn = (row: Row) => (row.liveness as StaleFixDispatchReceipt["liveness"] | undefined)?.fix_branch_claim?.reclaimedPrior;
+  const reclaimedIn = (row: Row): ReclaimedPrior | undefined =>
+    (row.liveness as StaleFixDispatchReceipt["liveness"] | undefined)?.fix_branch_claim?.reclaimedPrior;
   // Newest first: the crash-orphaned canonical file, then held receipts, then the authorization.
   const candidates = [auth.priorClaim, ...held.map(reclaimedIn), file.state === "valid" ? reclaimedIn(file.receipt) : undefined];
   for (const rp of candidates.reverse()) {
     if (rp === undefined || typeof rp?.run_id !== "string" || typeof rp.startedAt !== "string") continue;
     const parsed = parsePriorDispatchClaim(rp, ctx.tuple, rows, ctx.fixRoundClaimId);
     if (parsed.ok && parsed.claimMs === rp.claimMs) {
-      return { holder: { pid: rp.pid, run_id: rp.run_id, host: rp.host, startedAt: rp.startedAt }, reclaimed: rp };
+      return {
+        holder: {
+          pid: rp.pid, run_id: rp.run_id, host: rp.host, startedAt: rp.startedAt,
+          ...(validPidNamespace(rp.pidNs) ? { pidNs: rp.pidNs } : {}),
+        },
+        reclaimed: rp,
+      };
     }
   }
   return undefined;
@@ -888,12 +912,24 @@ async function applyUnderClaim(
 
 // ── default probes (the production ports in src/run-task.ts wire these) ──────────────────────
 
-/** Same-host liveness of a lock holder: dead, alive, reused (a newer process on the pid) or foreign. */
+/** Probe the holder's PID only when it belongs to this host and, on Linux, this PID namespace. */
 export function defaultProbeProcess(
   holder: LockHolder,
-  probe: { hostname: () => string; isPidAlive?: (pid: number) => boolean; startTime?: (pid: number) => number | null },
+  probe: {
+    hostname: () => string;
+    platform?: NodeJS.Platform;
+    pidNamespace?: () => string | undefined;
+    isPidAlive?: (pid: number) => boolean;
+    startTime?: (pid: number) => number | null;
+  },
 ): StaleFixDispatchProcess["state"] {
   if (!sameHost(holder.host, probe.hostname())) return "foreign_host";
+  if ((probe.platform ?? process.platform) === "linux") {
+    if (!validPidNamespace(holder.pidNs)) return "unknown";
+    const ownPidNs = (probe.pidNamespace ?? readPidNamespace)();
+    if (!validPidNamespace(ownPidNs)) return "unknown";
+    if (holder.pidNs !== ownPidNs) return "foreign_host";
+  }
   if (!(probe.isPidAlive ?? defaultIsPidAlive)(holder.pid)) return "dead";
   const started = (probe.startTime ?? defaultGetProcessStartTime)(holder.pid);
   const lockMs = Date.parse(holder.startedAt);

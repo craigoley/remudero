@@ -33,7 +33,7 @@ import zipfile
 import zlib
 from email.message import EmailMessage
 
-POLICY_SHA256 = "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4"
+POLICY_SHA256 = "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a"
 MAX_SOURCE = 2 << 20
 MAX_TAR = 16 << 20
 MAX_DONOR = 128 << 20
@@ -89,11 +89,10 @@ def load_policy():
     raw = stable_regular(pathlib.Path(__file__).absolute().with_name("source-build-policy.json"), 32768)
     need(sha(raw) == POLICY_SHA256, "POLICY_HASH")
     policy = json.loads(raw)
-    need(policy["schema"] == "rmd-semgrep-source-build-policy/v2", "POLICY_SCHEMA")
-    need(policy["upstreamVersion"] == "1.190.0" and
-         policy["distributionVersion"] == "1.190.0+remudero.1", "POLICY_IDENTITY")
-    need(policy["dependencyPatches"] == [{"from": "mcp==1.29.0", "to": "mcp==1.30.0"},
-                                         {"from": "wcmatch~=8.3", "to": "wcmatch==13.0.2"}], "POLICY_DEPENDENCY")
+    need(policy["schema"] == "rmd-semgrep-source-build-policy/v1", "POLICY_SCHEMA")
+    need(policy["upstreamVersion"] == "1.181.0" and
+         policy["distributionVersion"] == "1.181.0+remudero.1", "POLICY_IDENTITY")
+    need(policy["dependencyPatch"] == {"from": "mcp==1.29.0", "to": "mcp==1.30.0"}, "POLICY_DEPENDENCY")
     need(policy["pilotDefaultOff"] is True and policy["published"] is False and
          policy["runtimeQualified"] is False, "POLICY_BOUNDARY")
     return policy
@@ -132,17 +131,14 @@ def patch_project(raw, policy):
     need(original["name"] == "semgrep" and original["version"] == policy["upstreamVersion"], "PROJECT_IDENTITY")
     old_version = 'version = "' + policy["upstreamVersion"] + '"'
     new_version = 'version = "' + policy["distributionVersion"] + '"'
-    replaced = {row["from"]: row["to"] for row in policy["dependencyPatches"]}
-    need(len(replaced) == len(policy["dependencyPatches"]) > 0 and text.count(old_version) == 1, "PATCH_CONTEXT")
-    patched = text.replace(old_version, new_version, 1)
-    for old_dep, new_dep in replaced.items():
-        need(text.count('"' + old_dep + '"') == 1, "PATCH_CONTEXT")
-        need(original["dependencies"].count(old_dep) == 1 and new_dep not in original["dependencies"], "PATCH_DEPENDENCY")
-        patched = patched.replace('"' + old_dep + '"', '"' + new_dep + '"', 1)
+    old_dep, new_dep = policy["dependencyPatch"]["from"], policy["dependencyPatch"]["to"]
+    need(text.count(old_version) == 1 and text.count('"' + old_dep + '"') == 1, "PATCH_CONTEXT")
+    need(original["dependencies"].count(old_dep) == 1 and new_dep not in original["dependencies"], "PATCH_DEPENDENCY")
+    patched = text.replace(old_version, new_version, 1).replace('"' + old_dep + '"', '"' + new_dep + '"', 1)
     project = tomllib.loads(patched)["project"]
     expected = dict(original)
     expected["version"] = policy["distributionVersion"]
-    expected["dependencies"] = [replaced.get(dep, dep) for dep in original["dependencies"]]
+    expected["dependencies"] = [new_dep if dep == old_dep else dep for dep in original["dependencies"]]
     need(project == expected, "PATCH_SCOPE")
     need(project["scripts"] == policy["entryPoints"] and not project.get("dynamic") and
          not project.get("optional-dependencies"), "PROJECT_SCOPE")

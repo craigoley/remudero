@@ -880,7 +880,7 @@ async function rungCase(t: TestContext, failure: RungFailure): Promise<void> {
     }
   };
   let waits = 0;
-  let successor: InflightLockInfo | undefined;
+  let successor: (InflightLockInfo & { pidNs?: string }) | undefined;
   const shim = ghShim([
     { when: "commits/cafe1234/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "failure" }] }) },
     { when: "commits/cafe1234/status", stdout: JSON.stringify({ state: "failure", statuses: [] }) },
@@ -984,8 +984,11 @@ async function rungCase(t: TestContext, failure: RungFailure): Promise<void> {
                   const taken = acquireFixRoundClaim(inflightDir, key, "SUCCESSOR", (id, held) =>
                     fixRoundClaimEnded(ledger, id, held && probeFor(held, Date.now(), { headSha: "f00dfeed" })));
                   assert.equal(taken.endedRunId, done.branch_claim_run_id);
-                  successor = taken.handle.info;
                   t.after(() => taken.handle.release());
+                  successor = readInflightLock(inflightDir, key) ?? undefined;
+                  assert.ok(successor);
+                  const { pidNs: _pidNs, ...identity } = successor;
+                  assert.deepEqual(identity, taken.handle.info);
                 }
                 const failed = seen.foreignPolls > 1;
                 return { check_runs: [{ name: "coverage-shard (1/12)", status: failed ? "completed" : "in_progress",

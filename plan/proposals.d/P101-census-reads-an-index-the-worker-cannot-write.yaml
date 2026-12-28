@@ -15,6 +15,9 @@
 # R153: W1-T17210 (#24821) asks to rerun test/fixture-copy-census.test.ts after the harness commits, three assertions
 # rejecting its untracked test while the baseline passes 18/18; W1-T18210 (#24785) asks to rerun the snapshot, admission
 # and task-linter suites after the harness commit. A fifth and sixth task in three cycles.
+# R156: W1-T18711 (#24943) and W1-T18687 (#24957) each ask for a fixture-copy census rerun after the harness commits the new
+# test, because the census compares disk files with Git's tracked list. W1-T18640 and W1-T19503 report rmd census-membership
+# unrunnable (FETCH_HEAD read-only; rmd not on PATH), which is P88's verb gap.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
 status: open
