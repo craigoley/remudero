@@ -20,13 +20,10 @@ jobs:
     env:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # Trusted workflow literal binds committed auditor bytes without extra API reads.
-      AUDITOR_SHA256: 34192210118efc51a0c9d573c10ba56e9fa092617d8007d3894826867a7292d2
-      SOURCE_RECIPE_SHA256: 0649a24cfa1d6db9514e2b4ab59e07cc7b9c11e261d6fa2765e0607d9ba8fb92
-      ASSEMBLER_SHA256: 96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274
-      SOURCE_POLICY_SHA256: 5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a
-      # Semgrep 1.190 beside 1.181: the lock picks one of the two, and both stay bound.
-      ASSEMBLER_1_190_SHA256: df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b
-      SOURCE_POLICY_1_190_SHA256: 11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4
+      AUDITOR_SHA256: b7c1e59e67235f2e38800f96d1aa600ecd5fef0ab4329a1f54fb56c6f20a3389
+      SOURCE_RECIPE_SHA256: 0357ee2d39195294e5b498796b880780f317076161337576e11ec21382478b3d
+      ASSEMBLER_SHA256: df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b
+      SOURCE_POLICY_SHA256: 11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,8 +54,7 @@ jobs:
             .github/semgrep/build-requirements.txt .github/semgrep/runtime-compatibility-audit.py \
             .github/semgrep/runtime_audit_test_fixtures.py .github/semgrep/test_runtime_compatibility_audit.py \
             .github/semgrep/runtime_audit_metadata_tests.py \
-            .github/semgrep/runtime_source_recipe.py .github/semgrep/prepare-source-build.py \
-            .github/semgrep/source-build-policy.json \
+            .github/semgrep/runtime_source_recipe.py \
             .github/semgrep/prepare-source-build-1.190.py .github/semgrep/source-build-policy-1.190.json \
             .github/workflows/semgrep-runtime-compatibility.yml > "$RUNNER_TEMP/runtime-policy-changes"
           if test -s "$RUNNER_TEMP/runtime-policy-changes"; then
@@ -90,8 +86,7 @@ jobs:
           # PR checkout helper or reuse an auditor a prior build could replace.
           python -I -S - "$HEAD_SHA" "$AUDITOR_SHA256" "$AUDIT_PHASE" \
             "$AUDIT_ROOT" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" \
-            "$SOURCE_RECIPE_SHA256" "$ASSEMBLER_SHA256" "$SOURCE_POLICY_SHA256" \
-            "$ASSEMBLER_1_190_SHA256" "$SOURCE_POLICY_1_190_SHA256" <<'PY'
+            "$SOURCE_RECIPE_SHA256" "$ASSEMBLER_SHA256" "$SOURCE_POLICY_SHA256" <<'PY'
           import hashlib, os, pathlib, re, subprocess, sys, tempfile
           head, auditor_sha, phase, root, workspace, scratch, *source_shas = sys.argv[1:]
           assert re.fullmatch(r"[a-f0-9]{40}", head)
@@ -103,8 +98,7 @@ jobs:
                                     env=env, check=True, capture_output=True, timeout=15).stdout
           assert git("rev-parse", "HEAD").decode().strip() == head
           stage = pathlib.Path(tempfile.mkdtemp(prefix="semgrep-audit-code-", dir=scratch))
-          sources = ("runtime_source_recipe.py", "prepare-source-build.py", "source-build-policy.json",
-                     "prepare-source-build-1.190.py", "source-build-policy-1.190.json")
+          sources = ("runtime_source_recipe.py", "prepare-source-build-1.190.py", "source-build-policy-1.190.json")
           for name, expected in (("runtime-compatibility-audit.py", auditor_sha),
                                  *zip(sources, source_shas, strict=True)):
               assert re.fullmatch(r"[a-f0-9]{64}", expected)

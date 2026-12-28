@@ -66,16 +66,6 @@ APPROVED_SHARED_NAMESPACES = {
         ("protobuf", "6.33.6", "e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593"),
     }),
     "opentelemetry": frozenset({
-        ("opentelemetry-api", "1.37.0", "accf2024d3e89faec14302213bc39550ec0f4095d1cf5ca688e1bfb1c8612f47"),
-        ("opentelemetry-exporter-otlp-proto-common", "1.37.0", "53038428449c559b0c564b8d718df3314da387109c4d36bd1b94c9a641b0292e"),
-        ("opentelemetry-exporter-otlp-proto-http", "1.37.0", "54c42b39945a6cc9d9a2a33decb876eabb9547e0dcb49df090122773447f1aef"),
-        ("opentelemetry-instrumentation", "0.58b0", "50f97ac03100676c9f7fc28197f8240c7290ca1baa12da8bfbb9a1de4f34cc45"),
-        ("opentelemetry-instrumentation-requests", "0.58b0", "672a0be0bb5b52bea0c11820b35e27edcf4cd22d34abe4afc59a92a80519f8a8"),
-        ("opentelemetry-instrumentation-threading", "0.58b0", "eacc072881006aceb5b9b6831bcdce718c67ef6f31ac0b32bd6a23a94d979b4a"),
-        ("opentelemetry-proto", "1.37.0", "8ed8c066ae8828bbf0c39229979bdf583a126981142378a9cbe9d6fd5701c6e2"),
-        ("opentelemetry-sdk", "1.37.0", "8f3c3c22063e52475c5dbced7209495c2c16723d016d39287dfc215d1771257c"),
-        ("opentelemetry-semantic-conventions", "0.58b0", "5564905ab1458b96684db1340232729fce3b5375a06e140e8904c78e4f815b28"),
-        ("opentelemetry-util-http", "0.58b0", "6c6b86762ed43025fbd593dc5f700ba0aa3e09711aedc36fd48a13b23d8cb1e7"),
         ("opentelemetry-api", "1.45.3", "7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"),
         ("opentelemetry-exporter-http-transport", "0.66b3", "6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"),
         ("opentelemetry-exporter-otlp-common", "0.66b3", "3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"),
@@ -93,9 +83,6 @@ APPROVED_SHARED_NAMESPACES = {
 }
 # Exact path/body exceptions only inside an already approved whole artifact.
 APPROVED_SPECIAL_MEMBERS = {
-    ("opentelemetry-instrumentation", "0.58b0", "50f97ac03100676c9f7fc28197f8240c7290ca1baa12da8bfbb9a1de4f34cc45"): {
-        "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py": (673, "ddcfb83130a15563be3e97502e92073e9d0cf69643aa73c410dfa3721eafe265"),
-    },
     ("opentelemetry-instrumentation", "0.66b3", "fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447"): {
         "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py": (165, "98689cff4294d57d4da5905f2891c4e1d61b0dd43923c08e3e6ca4d1fc98b562"),
     },
@@ -191,16 +178,14 @@ APPROVED_SPECIAL_MEMBER_ALIASES = {
         ("setuptools", "84.0.0", "51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670"),
 }
 AUDIT_TEST_SOURCES = {
-    "runtime_audit_metadata_tests.py": "21944474f9a53aed122bb67e464091281548bb2c3904cbf62965da5a5576f70d",
+    "runtime_audit_metadata_tests.py": "1b3587ddcb64cd8992cca2a286f7ccca168f3fe443af262fd81d6dd759abe2ed",
     "runtime_audit_test_fixtures.py": "66d2d91312ab5006bef72ef6ab2daa2ea8816870e7c6f740ca296d428d58190d",
-    "test_runtime_compatibility_audit.py": "250af167eb28b5d2ca61c323a4760500e5be6b22f891685d1b0407934fcfabf9",
-    "runtime_source_recipe.py": "0649a24cfa1d6db9514e2b4ab59e07cc7b9c11e261d6fa2765e0607d9ba8fb92",
-    "prepare-source-build.py": "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274",
-    "source-build-policy.json": "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a",
+    "test_runtime_compatibility_audit.py": "af3891e0e8285df224b0b6550f5799ade0d767d4dfd41ca53d187c58e8d918b5",
+    "runtime_source_recipe.py": "0357ee2d39195294e5b498796b880780f317076161337576e11ec21382478b3d",
     "prepare-source-build-1.190.py": "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b",
     "source-build-policy-1.190.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
 }
-AUDIT_TEST_INVENTORY = "6686d1ed0d3849618423a10e94d1fbc69ec6af192141e792b46bf57abbdc7452"
+AUDIT_TEST_INVENTORY = "a83f785a26312ef6aaf4b4f81e74c830c4f96002a7d201e18fe9ed4abe8f3d01"
 
 
 class AuditBlocked(ValueError):
