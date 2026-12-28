@@ -17,6 +17,7 @@ import { addedLinesFromPatch, prAddedLinesFromPullFiles } from "../src/lib/sweep
 import type { WorkerResult } from "../src/lib/worker.js";
 import { decideRedBaseRefresh, redBaseRefreshFactsFromRest, runFixRung } from "../src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { cleanTypecheckPort } from "#test/helpers/run-task-test.js";
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -75,6 +76,7 @@ async function rung(facts: () => Promise<Record<string, unknown>>, ciFailures: R
     strikeCap: 1,
     initialReview: review("failure"),
     ciFailures,
+    partialRepairTypecheck: { typecheck: cleanTypecheckPort },
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: REPO_ROOT, reviewerMount: MOUNT },
     deps: {
       spawn: async () => {

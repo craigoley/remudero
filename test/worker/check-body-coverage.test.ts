@@ -9,6 +9,7 @@ import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { bodyCoverageSelfHealCriteria, deriveFixMode, renderFixPrompt } from "#src/lib/prompt-render.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { cleanTypecheckPort } from "#test/helpers/run-task-test.js";
 
 // Recorded round shape (PR #13946): every unmet reason is a proof-keyword gap, none executed_fail.
 const unmet = [{
@@ -189,6 +190,7 @@ test("W1-T10661 criterion 1: a recorded body-coverage round repairs the live Acc
     budgetUsd: 1,
     strikeCap: 1,
     initialReview: review("failure"),
+    partialRepairTypecheck: { typecheck: cleanTypecheckPort },
     reviewBase: {
       owner: "acme",
       repo: "remudero",
