@@ -155,6 +155,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "cli/commands/fix.ts:priorFixDispatchHold", class: "union", steps: ["fix.spawn_activity_after_abandon", "fix.spawn_reclaimed"], reason: ARCHIVED },
   { reader: "cli/commands/run-task-verb.ts:runTaskBody", class: "no_writer", steps: ["worktree.add"], reason: IN_HAND },
   { reader: "cli/commands/sweep.ts:buildSweepHook", class: "no_writer", steps: ["sweep.fix.context_unbound"], reason: IN_HAND },
+  { reader: "cli/commands/sweep.ts:buildSweepHook", class: "no_writer", steps: ["sweep.merge_probe.main_pin_absent", "sweep.merge_probe.main_pinned"], reason: IN_HAND },
   { reader: "lib/actions-view.ts:createActionsView", class: "display", steps: ["external_effect.reconciled"], reason: "shadow comparison of the actions view" },
   { reader: "lib/adaptive-wip.ts:fixRoundReaderFor", class: "union", steps: ["sweep.fix.claim_yielded", "worker.assignment"], reason: ARCHIVED },
   { reader: "lib/analytics-route.ts:captureCheckpointLine", class: "union", steps: ["worker.assignment"], reason: ARCHIVED },
