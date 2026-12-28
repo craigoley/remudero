@@ -1945,8 +1945,8 @@ function resolveOpenPrTaskId(pr: RawOpenPr, planOnlyFiling: boolean): string | u
 
 /** W1-T15880: a taskless or `unfiled` PR reads its `PR-<n>` rows, never rows keyed by the shared sentinel. */
 export function pendingAnswerForPr(taskId: string | undefined, prNumber: number, ledger: ReadonlyArray<Record<string, unknown>>,
-  questionLines: ReadonlyArray<Record<string, unknown>>): OpenPrView["pendingAnswer"] {
-  return operatorVerdictEvidence(reviewLedgerKeyFor(taskId, prNumber), ledger, questionLines);
+  questionLines: ReadonlyArray<Record<string, unknown>>, headRefName?: string): OpenPrView["pendingAnswer"] {
+  return operatorVerdictEvidence(reviewLedgerKeyFor(taskId, prNumber), ledger, questionLines, undefined, headRefName);
 }
 
 /**
@@ -2953,7 +2953,7 @@ export function* openPrViewSteps(
       supersessionVerdict: supersessionVerdicts.get(pr.number),
       // W1-T435: `pendingAnswer`'s producer: a steering note or answered clarification re-arms `blocked-fixable` under
       // the same strikeCapForAnswer ceiling.
-      pendingAnswer: pendingAnswerForPr(taskId, pr.number, ledger, questionLines),
+      pendingAnswer: pendingAnswerForPr(taskId, pr.number, ledger, questionLines, pr.headRefName),
     };
   });
   lap("views");
