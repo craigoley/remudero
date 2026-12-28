@@ -116,6 +116,8 @@ import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSu
 import { execWhitelistedProofAsync, memoizeAsyncProofExecutor, type WhitelistedProof } from "../../lib/review.js";
 import { admittedOutsideScope } from "../../lib/review-scope-admission.js";
 import { isReusableOutcome, proofReuseAuditShare } from "../../lib/proof-reuse-audit.js";
+import { ledgerColdReach } from "../../lib/ledger-cold-index.js";
+import { readGoldenReplayLedger } from "../../lib/replay-harness.js";
 
 export interface ReviewCommandHost {
   readonly GIT_UNTRACKED_FILES_ALL: string;
@@ -1533,17 +1535,23 @@ interface ProofAuditActivity {
   unavailable?: string;
 }
 
+/** The prior eligible rows' `agree` flags, oldest first; empty, so every proof is audited, when any of the history is out of reach.
+ *  The shared by-step reader is already declared `full-history` in the cold-archive registry, which covers this read. */
 async function proofReuseAgreementHistory(ledgerPath: string): Promise<{ agree: boolean }[]> {
-  const { rawLines, coldExcluded } = await readLedgerUnionRawLinesAsync(dirname(ledgerPath), {
-    step: PROOF_REUSE_SHADOW_STEP, order: "oldest-first", refuseIncomplete: true,
-  });
-  if (coldExcluded !== undefined) return [];
+  const stateDir = dirname(ledgerPath);
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await readGoldenReplayLedger(stateDir, [PROOF_REUSE_SHADOW_STEP]);
+  } catch (error) {
+    return []; // The reader throws on an unread ledger file, and that file may hold a disagreement.
+  }
+  // Checked after the read, so an archive moved to cold storage during it counts too.
+  if (ledgerColdReach(listedLedgerFiles(stateDir, { readdirSync }).cold, undefined) !== undefined) return [];
   // Compaction can put older rows in a newer rotation. Equal timestamps retain their ledger order.
-  const rows = rawLines.map(line => JSON.parse(line) as { ts?: string; eligible?: boolean; proofs?: { agree?: boolean }[] });
   return rows.filter(row => row.eligible === true)
-    .sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""))
+    .sort((a, b) => String(a.ts ?? "").localeCompare(String(b.ts ?? "")))
     .flatMap(row => Array.isArray(row.proofs)
-      ? row.proofs.flatMap(proof => typeof proof?.agree === "boolean" ? [{ agree: proof.agree }] : [])
+      ? (row.proofs as ({ agree?: unknown } | null)[]).flatMap(proof => typeof proof?.agree === "boolean" ? [{ agree: proof.agree }] : [])
       : []);
 }
 

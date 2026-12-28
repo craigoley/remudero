@@ -149,6 +149,18 @@ test("a cold archive makes the recorded audit share return to one", async t => {
   assert.equal((await review()).row.recorded_audit_share, 1);
 });
 
+test("an unreadable archive makes the recorded audit share return to one", async t => {
+  const { review, ledger } = reviewFixture(t);
+  await review();
+  assert.equal((await review()).row.recorded_audit_share, 1 / 3);
+
+  writeFileSync(join(ledger.dir, "ledger.2026-01-01T00-00-00-000Z.ndjson.gz"), "not a gzip archive");
+
+  const { row } = await review();
+  assert.equal(row.eligible, true);
+  assert.equal(row.recorded_audit_share, 1);
+});
+
 test("the audit share changes no verdict byte and no proof execution", async t => {
   const { review } = reviewFixture(t);
   const first = await review();
