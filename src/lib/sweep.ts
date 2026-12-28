@@ -12394,7 +12394,7 @@ export function ciShardRedNamingNoOwnedFile(
   changedFiles: readonly string[] | undefined,
 ): { check: string; path: string } | undefined {
   if (changedFiles === undefined || changedFiles.length === 0) return undefined;
-  const normalize = (path: string) => path.replace(/^(?:\.\/)+/, "");
+  const normalize = (path: string) => path.replace(/^(?:##\[error\])?(?:\.\/)*/, "");
   const owned = new Set(changedFiles.map(normalize));
   const aggregators = new Set([CI_GATE_CHECK_NAME, ...CI_MATRIX_AGGREGATORS.map((a) => a.aggregator)]);
   const shards = failures.filter((f) => !aggregators.has(f.name));
@@ -35674,7 +35674,8 @@ async function runSweepPinned(
               }
               // W1-T15123: a ci-shard tsc red naming only files this PR did not change is not the PR's own red — a fix round cannot touch the
               // named file, so it would spend a strike on nothing. One row per head names the check and the unowned path; no round opens.
-              const unownedShardRed = isBlockedCi(pr) ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
+              // While main is green its types check, so this PR broke that file: its own red, which a fix round can repair.
+              const unownedShardRed = isBlockedCi(pr) && mainLatestRun?.state !== "green" ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
               if (unownedShardRed !== undefined) {
                 if (!ledgerLines.some((line) => line.step === CI_SHARD_UNOWNED_RED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
                     line.check_name === unownedShardRed.check)) {
