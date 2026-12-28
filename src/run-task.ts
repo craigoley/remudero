@@ -3354,6 +3354,7 @@ import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageA
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
+import { routeRecurringProposalSafely } from "./lib/retro-proposal-route.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
 export { resolveRepoRoot };
 let composedRealGraph: ComposedRealGraph | undefined;
@@ -22843,6 +22844,10 @@ async function retroCommand(
     { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
+  // W1-T19757: a proposal that retrospectives keep adding to goes the way of a follow-up. It never stops the retro.
+  await withRetroPublicationCancellation(signal => routeRecurringProposalSafely(
+    join(resolveRepoLayout(checkoutRoot).planDir, "proposals.d"), dirname(ledgerPath), systemClock.date(),
+    (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }), { signal }));
 
   // W1-T2559: retro ships no code and supervises no worker, so G-17's Tier Invariant — which
   // exists to keep a supervisor strictly above what it reviews — does not bind it to plan
