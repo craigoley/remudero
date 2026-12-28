@@ -13,6 +13,7 @@ import { ProviderCapacityBlockedError } from "#src/lib/worker-provider.js";
 import { createClaudeExecutableCache, spawnWorker, type SpawnWorkerArgs, type WorkerSelectionAssignment } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
 import { fixedClaudeLadder, fixedClaudeTable, writeFixedClaudeTable } from "#test/helpers/claude-ladder.js";
+import { lineageSpawn } from "#src/lib/fix-lineage-replay.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const CAPABILITIES = fixedClaudeLadder();
@@ -65,11 +66,11 @@ function cohort(arm: ModelTrialArm, n: number, good: number, cost = 2, stage: "s
 }
 
 /** One real spawn, up to a stubbed SDK call: the model that call asked for, and the assignment recorded before it. */
-async function spawnModel(root: string, trial: ModelTrial, over: Partial<SpawnWorkerArgs> = {}, degraded?: string[]) {
+async function spawnModel(root: string, trial: ModelTrial, over: Partial<SpawnWorkerArgs> = {}, degraded?: string[], spawn = spawnWorker) {
   const now = Date.parse("2026-03-05T12:00:00.000Z");
   const assignments: WorkerSelectionAssignment[] = [];
   let called: string | undefined, recorded: WorkerSelectionAssignment | undefined;
-  const ended: unknown = await spawnWorker({
+  const ended: unknown = await spawn({
     cwd: root, permissionMode: "bypassPermissions" as const, settingsFile: join(REPO_ROOT, "settings", "worker.json"), prompt: "work",
     model: "opus", effort: "high", taskId: "W1-T1", workerClass: "implement", config: { claudeBin: "/unused", root, dailyCapUsd: 20 } as never,
     providerRouting: {
@@ -576,5 +577,14 @@ test("the row of a drawn task names the trial and arm in its own field when anot
     const away = await routed("codex", taskId), own = await routed("claude", taskId);
     assert.deepEqual([away.model_trial_elsewhere?.id, away.model_trial_elsewhere?.arm, away.model_trial], [trial.id, arm, undefined]);
     assert.deepEqual([own.model_trial?.id, own.model_trial?.arm, own.model_trial_elsewhere], [trial.id, arm, undefined]);
+  }
+});
+
+test("a repair comparison's worker keeps its pinned model while a trial is open for the case's task", async (t) => {
+  const root = scratch(t);
+  const pinned = lineageSpawn(spawnWorker, () => ({ claudeBin: "/unused", root }) as never);
+  for (const taskId of ["W1-T1", "W1-T2", "W1-T3", "W1-T4"]) for (const model of [BASELINE, CANDIDATE]) {
+    const { called, row } = await spawnModel(root, openTrial(), { taskId, model, mountProvider: "claude", workerClass: undefined }, undefined, pinned);
+    assert.deepEqual([called, row?.selected.model, row?.routing.model_trial], [model, model, undefined], `${taskId} pinned to ${model}`);
   }
 });
