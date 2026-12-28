@@ -739,6 +739,7 @@ export function staleRulingPins(records: RulingPins[], main: Map<string, string>
 }
 
 interface MachineJudgeState {
+  landingDue?: Record<string, { pin: string; since: string }>;
   unansweredWithdrawn?: Record<string, string>;
   /** W1-T19179: when each asked-for drop was rendered. A record a person opens again after it is left alone. */
   riskStopDropped?: Record<string, string>;
@@ -1412,9 +1413,9 @@ async function reconsiderReleasedFlakes(c: {
       c.ports.log("machine_judge.unavailable", { task_id: task.id, reason: judged.reason, flake_reconsidered: true });
       continue;
     }
-    c.state.flakeReleased[task.id] = key;
     c.ports.log("machine_judge.flake_reconsidered", { task_id: task.id, action: judged.ruling.action, verdict: judged.ruling.verdict, main_red: facts.mainRed });
     if (judged.ruling.action === "escalate") out.push(judged);
+    else c.state.flakeReleased[task.id] = key;
   }
   return out;
 }
@@ -1843,8 +1844,27 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   };
   const drops = riskStopWithdrawals((await ports.riskStopDrops?.()) ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
     ![...ruled, ...retire, ...withdraw].some((other) => other.task.id === d.task.id));
-  const publicWork = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops].some((item) => !opsIds.has(item.task.id));
-  const landingOps = !publicWork && ports.openOpsWorkspace !== undefined && ports.writeRoot === undefined;
+  const work = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops];
+  state.landingDue = Object.fromEntries(work.map(({ task }) => {
+    const pin = taskRulingPin(task);
+    const prior = state.landingDue?.[task.id];
+    const since = prior?.pin === pin ? prior.since : state.rulings?.[task.id]?.ruling.judgedAt ?? ports.clock.iso();
+    return [task.id, { pin, since }];
+  }));
+  writeAtomic(statePath, JSON.stringify(state) + "\n");
+  const ready = (ops: boolean): boolean => {
+    const group = work.filter(({ task }) => opsIds.has(task.id) === ops);
+    // A silence-policy withdrawal is already at its deadline; waiting for company cannot extend it.
+    return group.length > 0 && (ports.writeRoot !== undefined || group.length >= 5 ||
+      withdraw.some(({ task }) => opsIds.has(task.id) === ops) ||
+      group.some(({ task }) => Date.parse(state.landingDue![task.id]!.since) + 6 * 60 * 60 * 1000 <= ports.clock.now()));
+  };
+  const publicWork = ready(false);
+  const opsWithdraw = withdraw.some(({ task }) => opsIds.has(task.id));
+  const publicWithdraw = withdraw.some(({ task }) => !opsIds.has(task.id));
+  const landingOps = (!publicWork || (opsWithdraw && !publicWithdraw)) && ready(true) &&
+    ports.openOpsWorkspace !== undefined && ports.writeRoot === undefined;
+  if (!publicWork && !landingOps) return report;
   for (const items of [ruled, retire, withdraw, mechRetire, drops] as { task: Task }[][]) ofGroup(items, landingOps);
   if (ruled.length === 0 && retire.length === 0 && withdraw.length === 0 && mechRetire.length === 0 && drops.length === 0) return report;
 
@@ -2022,6 +2042,10 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
           }
         }
         writeAtomic(join(root, relPath), out.contents);
+        if (releasedFlakes.some((task) => task.id === r.task.id)) {
+          const evidence = retries.get(r.task.id)!;
+          (state.flakeReleased ??= {})[r.task.id] = `${r.task.risk_ruling!.pin}:${JSON.stringify([evidence.recovered, evidence.alsoFailed, evidence.alsoFailedPrs, evidence.prs, evidence.baseShas])}`;
+        }
         landed.push({ id: r.task.id, relPath, pin, sourcePin: taskRulingPin(shardRecord(text!, relPath)), action: r.ruling.action,
           ...(r.byOperator ? { operatorReleasePin: operatorReleasePin(r.task) } : {}) });
         if (r.ruling.action === "proceed") report.proceeded.push(r.task.id);
