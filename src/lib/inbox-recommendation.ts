@@ -395,7 +395,7 @@ function evidenceAt(git: GitRunner, plan: { planDir: string; planMonolith: strin
         return (await succeeds(git(["grep", "-q", "-e", `^- id: ${value}[[:space:]]*$`, ref, "--", plan.planMonolith, shardDir]))) ? "task" : undefined;
       }
       const path = value.replace(/:\d+(?:-\d+)?$/, "");
-      if (!/^[\w.-]+(?:\/[\w.-]+)+$/.test(path) || path.split("/").includes("..")) return undefined;
+      if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(path) || path.split("/").includes("..")) return undefined;
       return (await succeeds(git(["cat-file", "-e", `${ref}:${path}`]))) ? "path" : undefined;
     },
   };

@@ -1814,6 +1814,12 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/ci-shard-tsc-red-reproduction.md",
+      "title": "CI shard TypeScript failure reproduction",
+      "summary": "The hosted Typecheck step passed with no TypeScript diagnostics at the requested commit.",
+      "grepHint": "CI shard TypeScript failure reproduction"
+    },
+    {
       "path": "docs/recon/codeql-useless-assignment-to-local.md",
       "title": "Alert inventory for js/useless-assignment-to-local",
       "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
@@ -1828,7 +1834,7 @@
     {
       "path": "docs/recon/daemon-memory-census-loop-stall.md",
       "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
-      "summary": "This report measures the census's share of profiled stall time and how often census writes overlap a stall.",
+      "summary": "This report measures the census's share of profiled stall time, its run frequency, and its estimated overlap with stalls.",
       "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
     },
     {
@@ -2040,6 +2046,12 @@
       "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
       "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
+      "path": "docs/recon/six-minute-review-holds.md",
+      "title": "Six-minute review holds",
+      "summary": "Capacity and refresh holds account for 69.22% of unacted six-minute observations and 75.83% of their row-to-action waiting minutes in the seven-day window.",
+      "grepHint": "Six-minute review holds"
     },
     {
       "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
@@ -2322,6 +2334,12 @@
       "title": "Does systemd’s (sd-pam) member block the orphan-session census?",
       "summary": "The availability check ran on 2026-12-16 from 16:07:36 to 16:08:16 UTC.",
       "grepHint": "Does systemd’s (sd-pam) member block the orphan-session census?"
+    },
+    {
+      "path": "docs/research/security-api-unavailable-fix-round-dispatch.md",
+      "title": "Security status classification and fix round dispatch",
+      "summary": "The sweep separates a policy-only security API outage from a red PR with independent repair evidence; the latter can carry the outage status into a fix round.",
+      "grepHint": "Security status classification and fix round dispatch"
     },
     {
       "path": "docs/research/triage-relint-unavailable-census.md",

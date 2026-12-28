@@ -48,6 +48,7 @@ import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, host
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareCodeMapLine } from "../../lib/code-map.js";
+import { drawTrialArm, RECON_BRIEF_TRIAL } from "../../lib/orientation-cost.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
@@ -152,7 +153,7 @@ import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
-import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
+import { acquireDrainLock, defaultIsPidAlive, DrainLockError, type DrainLockHandle, type DrainLockInfo } from "../../lib/drain-lock.js";
 import { checkHarnessReviewerCodeFreshnessAsync, type ReviewerCodeFreshness } from "../../lib/self-sync.js";
 import { acquireInflightLock, InflightLockError, inflightLockPath, type InflightLockHandle } from "../../lib/inflight-lock.js";
 import { runDiagnoseThenRetry, type DiagnoseThenRetryResult, type AttemptOutcome, type FailureSignal } from "../../lib/classify.js";
@@ -1301,7 +1302,7 @@ export class ImplementBudgetBreach extends Error {
 
 export class ManagedCheckoutRefreshRefusedError extends RmdError {
   readonly reasonClass = "blocked_toolchain" as const;
-  constructor(readonly reason: string) {
+  constructor(readonly reason: string, readonly lockHolder?: DrainLockInfo) {
     super("git", GENERIC_EXIT_CODE, `managed checkout refresh refused: ${reason}`, { reason });
     this.name = "ManagedCheckoutRefreshRefusedError";
   }
@@ -1641,6 +1642,7 @@ async function commitAndPushRestartCheckpoint(
 }
 
 async function pushRestartCheckpoint(worktreePath: string, push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync): Promise<void> {
+  // head-postcondition-exempt: worker-commit
   await push(worktreePath, { prGates: false });
 }
 
@@ -3108,7 +3110,7 @@ function reportWorkerSourceSizeFollowup(
 }
 
 function isManagedCheckoutLockBusy(error: unknown): boolean {
-  return error instanceof ManagedCheckoutRefreshRefusedError && error.reason.startsWith("another dispatch holds ");
+  return error instanceof ManagedCheckoutRefreshRefusedError && error.lockHolder !== undefined;
 }
 
 function refreshManagedCheckout(
@@ -3123,16 +3125,37 @@ function refreshManagedCheckout(
   // W1-T4933: staged and swapped, never the in-place clear-then-fill of ensureInstallFresh, which empties a tree others are linked to.
   const runInstall = install ?? ((dir: string) => void stagedInstall(dir, { log, escalate }));
   // W1-T6356: the lock is taken SYNCHRONOUSLY (a cheap file create) so a busy lock still throws from the call itself, which is
-  // what retryWhileLockBusy's try/catch sees; only the git work after it is awaited.
+  // what waitOutLockHolders's try/catch sees; only the git work after it is awaited.
   let lock: DrainLockHandle;
   try {
     lock = acquireDrainLock(lockPath);
   } catch (error) {
-    throw new ManagedCheckoutRefreshRefusedError(`another dispatch holds ${lockPath} (${String((error as Error)?.message ?? error)})`);
+    if (error instanceof DrainLockError) {
+      throw new ManagedCheckoutRefreshRefusedError(`another dispatch holds ${lockPath} (${error.message})`, error.holder);
+    }
+    throw new ManagedCheckoutRefreshRefusedError(`could not acquire ${lockPath} (${String((error as Error)?.message ?? error)})`);
   }
   // Async, so a fetch over a slow origin never holds the daemon loop (2026-10-08 profile: 20.1 s and 29.5 s blocks).
   const git = async (...args: string[]) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8" })).stdout.trim();
   return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git);
+}
+
+export async function waitForManagedCheckout(
+  host: Pick<RunTaskHelperHost, "execFilePromise">, repoDir: string, lockPath: string,
+  log: RunTaskContext["log"], install?: Parameters<typeof refreshManagedCheckout>[4],
+  escalate?: (failure: StagedInstallFailure) => void, sleep?: (ms: number) => Promise<void>,
+): Promise<ManagedCheckoutRefresh> {
+  try {
+    return await waitOutLockHolders(
+      () => refreshManagedCheckout(host, repoDir, lockPath, log, install, escalate),
+      isManagedCheckoutLockBusy,
+      (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
+      { log, sleep },
+    );
+  } catch (error) {
+    log("managed_checkout.refresh_refused", { reason: String((error as Error)?.message ?? error) });
+    throw error;
+  }
 }
 
 async function refreshHeldManagedCheckout(
@@ -3596,6 +3619,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
     }
     dropTierRowsBeforePush(cwd, log);
     try {
+      // head-postcondition-exempt: worker-commit
       await gitPushRunBranchAsync(cwd);
     } catch (err) {
       const next = censusPushRefusal(err) ?? prePushGateRefusal(err);
@@ -5209,8 +5233,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     resolveRunMounts,
     probeVerdictKey,
     readProbeKeyInputs,
-    isManagedCheckoutLockBusy,
-    refreshManagedCheckout,
     buildSourceSizeGatePostureRuntime,
     reportWorkerSourceSizeFollowupWithGatePosture,
     endThrownRun,
@@ -6003,16 +6025,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4193 below. A refusal here is that same deferral, raised before a worktree exists.
   let checkoutRefresh: ManagedCheckoutRefresh;
   try {
-    checkoutRefresh = await waitOutLockHolders(
-      () => refreshManagedCheckout(repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
+    checkoutRefresh = await waitForManagedCheckout(
+      host, repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
         void tryEscalate(managedCheckoutInstallEscalation(failure, task.id, runId), { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
-      }),
-      isManagedCheckoutLockBusy,
-      (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
-      { log },
+      },
     );
   } catch (e) {
-    log("managed_checkout.refresh_refused", { reason: String((e as Error)?.message ?? e) });
     // W1-T4701: above the outer catch, so without this row the deferred run read as in flight forever.
     endThrownRun(log, verdictWritten, "managed_checkout.refresh", e, costUsd);
     await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
@@ -6241,6 +6259,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T19586: half of the tasks find a map of the repository in their checkout. Shared by recon and implement.
     const codeMapLine = await prepareCodeMapLine(task, { stateDir: dirname(ledgerPath), worktreePath, repo: `${owner}/${task.repo}` },
       (step, fields) => log(step, fields));
+    // W1-T19589: half of the tasks get a recon that is asked about the code they touch.
+    const reconBriefArm = drawTrialArm(dirname(ledgerPath), RECON_BRIEF_TRIAL, task.id);
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6262,7 +6282,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract,
+          reconBriefArm.withheld ? undefined : { codeMap: codeMapLine !== "" }) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock) + withPrerequisiteOutcomes("", codeMapLine),
       });
@@ -6328,6 +6349,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           num_turns: recon.numTurns,
           subtype: recon.subtype,
           attempt: 1,
+          ...reconBriefArm.fields,
           // W1-T6: every worker call ledgers the standard telemetry shape.
           ...workerLedgerFields(recon),
         });
@@ -6350,6 +6372,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             num_turns: recon.numTurns,
             subtype: recon.subtype,
             attempt: 2,
+            ...reconBriefArm.fields,
             ...workerLedgerFields(recon),
           });
           const reconVerdict2 = workerErrorVerdict(recon, costUsd, "recon");
@@ -7649,6 +7672,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       try {
         if (coverageRefusal) throw new FixRoundPushError("run-error", coverageRefusal, coverageRefusal.text);
+        // head-postcondition-exempt: worker-commit
         await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath));
       } catch (err) {
         const refusal = err instanceof FixRoundPushError ? err.refusal : censusPushRefusal(err) ?? prePushGateRefusal(err);
@@ -7719,6 +7743,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T1012: append the `Remudero-Task:` trailer to the tip commit after both push paths above and before either PR path
     // reads it. `appendTaskTrailerToCommit` amends only when the trailer is missing.
     if (appendTaskTrailerToCommit(worktreePath, taskId)) {
+      // head-postcondition-exempt: worker-commit
       await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath, { force: true }));
     }
     if (!prUrl) {

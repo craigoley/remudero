@@ -4,7 +4,8 @@
  * On 2026-12-25, 13 of 55 pull requests were red on their first CI run. Most broke an older test, and the others broke a
  * repository rule. The older test shared rare words with the diff each time, also when it imported nothing from the
  * changed file. So the plan holds the diff's own tests, the test files that share the rarest words with it, and every rule suite.
- * A test that walks all of `src/` can break without a word in common, so those that lately failed on several branches run too.
+ * A test that walks all of `src/` can break without a word in common, so those that lately failed on several branches run too,
+ * and one that failed on a single branch runs when it reads a changed file as text.
  *
  * A failure is judged as `attributeFailure` (coverage-narrow.ts) judges one: run again alone at the head, then at the merge
  * base. What cannot be judged is said, and is never a pass. scripts/nearby-suites.mjs is the edge: git, files, processes.
@@ -79,7 +80,7 @@ export function repeatedReds({ suites }: { suites: Record<string, number> }): st
 }
 
 /** In the order in which they are run, so that a part that runs out of time has reached the likeliest failures. */
-const SOURCES = ["own", "ranked", "recent", "rule"] as const;
+const SOURCES = ["own", "ranked", "recent", "reader", "rule"] as const;
 export type SuiteSource = (typeof SOURCES)[number];
 export interface PlannedSuite { suite: string; source: SuiteSource; ms: number; at_base: boolean }
 export interface SuitePlan {
@@ -87,7 +88,7 @@ export interface SuitePlan {
   /** How long this part's suites should take on a hosted runner. */
   predicted_ms: number;
   suites: PlannedSuite[];
-  /** Ranked or recently red suites that did not fit {@link RANKED_BUDGET_MS}, in any part. */
+  /** Ranked, recently red or reading suites that did not fit {@link RANKED_BUDGET_MS}, in any part. */
   left_out: string[];
 }
 
@@ -96,6 +97,8 @@ export interface PlanInput {
   /** `k/n`, both from 1. */
   part: string;
   own: readonly string[]; ranked: readonly string[]; recent: readonly string[]; rule: readonly string[];
+  /** Suites that lately failed, on however few branches, and read a changed file's text (source-text-readers.ts), in any order. */
+  readers?: readonly string[];
   /** The test files of the merge base. */
   atBase: ReadonlySet<string>;
   /** scripts/test-tier-manifest.json, as the harness has it. */
@@ -119,9 +122,13 @@ export function planSuites(input: PlanInput): SuitePlan {
   // The first list that holds a suite names its source.
   const source = new Map<string, SuiteSource>(input.own.map((suite) => [suite, "own"]));
   const left_out: string[] = [];
-  for (const [kind, list] of [["ranked", input.ranked], ["recent", input.recent]] as const) {
+  const rules = new Set(input.rule);
+  // Nothing ranks the readers, so the quickest go first: that reads the most of the diff in the time there is.
+  const readers = [...input.readers ?? []].sort((a, b) => weight(a) - weight(b) || (a < b ? -1 : 1));
+  for (const [kind, list, places] of [["ranked", input.ranked, RANKED_SUITES], ["recent", input.recent, RANKED_SUITES], ["reader", readers, Infinity]] as const) {
     let spent = 0;
-    for (const suite of list.filter((listed) => !source.has(listed)).slice(0, RANKED_SUITES)) {
+    // A rule suite runs in any case, so it takes none of the readers' time.
+    for (const suite of list.filter((listed) => !source.has(listed) && !(kind === "reader" && rules.has(listed))).slice(0, places)) {
       if (weight(suite) > RANKED_LONGEST_MS || spent + weight(suite) > RANKED_BUDGET_MS) {
         left_out.push(suite);
         continue;

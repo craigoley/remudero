@@ -20,7 +20,9 @@ import {
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, createKeptTexts, LEDGER_ROTATION_LOAD_LINES_PER_TURN, ledgerMemoHolders, memoCreationSite,
 } from "../src/lib/ledger-union.js";
-import { fixedClock } from "../src/lib/clock.js";
+import { fixedClock, systemClock } from "../src/lib/clock.js";
+import { boardClosedRowsDigest, createBoardSnapshotCache, type BoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
+import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 
 const MIB = 1024 * 1024;
@@ -536,4 +538,40 @@ test("W1-T9647: the source-map cache is the census's upper bound while maps are 
   ], { collect: () => {}, heapUsed: () => 0 });
   assert.deepEqual(measured[0], { name: "maps", holder: "source-map-cache", files: ["src/lib/read-plane.ts"], entries: 587, retained_bytes: 134 * MIB, grown_bytes: 134 * MIB });
   assert.equal(measured[1]!.error, "a census holder needs build or measure");
+});
+
+test("W1-T19578: the daemon's board cache keeps no disk copy of a closed row beside the row it holds", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-closed-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ROWS = 5_000;
+  const stamp = fixedClock(systemClock.now() - 3 * 24 * 60 * 60 * 1_000).iso();
+  const pr = (number: number): BoardPrRest => ({
+    number, url: `https://github.com/o/r/pull/${number}`, state: "MERGED", headRefName: `run-W1-T${number}-1`, headRefOid: `sha-${number}`,
+    body: `Remudero-Task: W1-T${number}\n${`line of ${number} `.repeat(200)}`, title: `pr ${number}`, autoMergeRequest: null, updatedAt: stamp,
+    mergedAt: stamp, authorLogin: "a",
+  });
+  assert.equal(createBoardSnapshotCache(dir, "o", "r").commitClosed(Array.from({ length: ROWS }, (_, i) => pr(i + 1))), true);
+  const gc = testCollector();
+  const heapUsed = async (): Promise<number> => {
+    for (let i = 0; i < 5; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      gc();
+    }
+    return process.memoryUsage().heapUsed;
+  };
+  // As the daemon runs it: its gateway seeds from the cache, walks a board that changed nothing, commits and records the walk.
+  let cache: BoardSnapshotCache | undefined = createBoardSnapshotCache(dir, "o", "r");
+  const known = cache.closedSeed()!;
+  assert.equal(cache.commitClosed([...known.values()]), true);
+  cache.recordClosedAttempt!({ ok: true, truncated: false, persisted: true });
+  const held = await heapUsed();
+  cache = undefined;
+  // The texts are the gateway's too, so what the cache alone keeps is its own objects. MEASURED: 675 bytes a row before, 400 after.
+  const perRow = (held - await heapUsed()) / ROWS;
+  assert.equal(known.size, ROWS, "the gateway's rows stay held through both readings");
+  assert.ok(perRow > 100, `positive control: the reading sees the cache's own rows (${Math.round(perRow)} bytes a row)`);
+  assert.ok(perRow < 540, `the cache keeps one object per closed row, not two disk copies beside it (${Math.round(perRow)} bytes a row)`);
+  const memo = new Map<number, { hash: string; source: BoardPrRest }>();
+  boardClosedRowsDigest(known.values(), memo);
+  assert.deepEqual(Object.keys(memo.get(1)!), ["hash", "source"], "the digest's memo keeps the hash and the row it hashed");
 });

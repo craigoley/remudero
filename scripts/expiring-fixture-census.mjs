@@ -1450,7 +1450,7 @@ export function formatReport({ population, reported, exempt, unread = [], alread
   if (unread.length > 0) {
     out.push(`  ${unread.length} fixture stamp(s) unread:`);
     for (const r of unread) {
-      out.push(`    - ${r.file}:${r.line}  ${r.field}="${r.stamp}"  --  goes red ${expiryDay(r.expiresAt)}`);
+      out.push(`    - ${r.file}:${r.line}  ${r.field}="${r.stamp}"  --  goes red ${expiryDay(r.expiresAt)}  no_reader -- no suite in the census file list reads this fixture`);
       out.push(`      no suite reads this file -- delete it, or read it from a suite.`);
     }
   }

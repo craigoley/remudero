@@ -25,6 +25,7 @@ import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, readOutsideRunModeAsync, armIfVerdictPermitsAsync, mergeTargetFromPrUrl, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
@@ -33,7 +34,8 @@ import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/compo
 import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
-import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
+import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthEvidence, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
+import { decideGatePosture, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
@@ -68,7 +70,7 @@ import {
 } from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
-import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
+import { realRiskJudge, resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { riskJudgmentAtHead, riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
 import type { OutsideRunMode } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
@@ -2961,8 +2963,12 @@ export async function runReview(host: ReviewCommandHost, args: {
           diff, config: args.config, outDir: join(snapshot.cwd, ".git", "rmd-review-visual"),
           headCheckoutDir: args.headCheckoutDir, baseCheckoutDir: args.baseCheckoutDir,
         });
+        // W1-T19587: the map of this head, beside the build's own; the clone's exclude keeps the checkout clean.
+        const codeMapLine = await prepareCodeMapLine(task,
+          { stateDir: dirname(args.ledgerPath), worktreePath: snapshot.cwd, repo: `${owner}/${repo}`, lane: "review" }, log);
         const prompt =
           buildReviewPrompt({
+            codeMapLine,
             task: { id: task.id, acceptance: criteria, ...narrative },
             prUrl,
             owner,
@@ -4186,6 +4192,7 @@ export async function readMoverRemoval(args: {
  * criteria resolution offline. Spread overrides onto existing production bindings so coverage
  * does not acquire an unreachable default branch or wrapper. */
 export interface ReviewCommandDeps {
+  gatePosture?: GatePostureRuntime & { spawn?: typeof spawnWorker };
   /** W1-T15005: test seam for the claim's process-local liveness key; the outer command releases it in finally. */
   onReviewClaim?: (release: () => void) => void;
   taskLookup?: TaskLookupOptions;
@@ -4904,6 +4911,23 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       subject_repo_dir: subjectCheckout.repoDir,
       target_owner: owner,
       target_repo: repo,
+    });
+    await decideGatePosture({
+      finding: { gate: "review:subject", finding: subjectCheckout.reason, evidence: [subjectCheckout.message],
+        recoverability: "recoverable", currentConsequence: "STOP", binding: true },
+      gatesState: { reviewer_health: reviewerHealthEvidence(join(config.root, "state")) },
+      prNumber: view.number, headSha: view.headRefOid,
+    }, {
+      ...deps.gatePosture, log,
+      judge: deps.gatePosture?.judge ?? (async (input) => {
+        if (isTestRunner() && deps.gatePosture?.spawn === undefined) throw new Error("live gate-posture judge disabled under the test runner");
+        const installRoot = resolveInstallRoot(config);
+        const settingsFile = renderWorkerSettings({ templatePath: join(installRoot, "settings", "worker.json"),
+          hooksDir: join(installRoot, "hooks"), outPath: join(config.root, "tmp", `gate-posture-settings-${runId}.json`) });
+        validateWorkerSettingsFile(settingsFile);
+        return realRiskJudge({ mount: resolveRiskJudgeMount(reviewMounts(repoRoot, installRoot)), cwd: repoRoot,
+          settingsFile, signal, log, spawn: deps.gatePosture?.spawn })(input);
+      }),
     });
     // W1-T4410: a refusal about THIS machine's checkout judges nothing about the PR, so no status is posted.
     console.error(

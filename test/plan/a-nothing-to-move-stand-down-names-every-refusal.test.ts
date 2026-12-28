@@ -20,7 +20,7 @@ test("W1-T14870 criterion 1: the mover's none answer lists every refused record 
   assert.equal(run.out.step, "none", run.lines.join("\n"));
   assert.equal(run.out.refused, 2, "positive control: the count origin/main reports");
   assert.deepEqual([...(run.out.refusals as Array<{ id: string; reason: string }>)].sort((a, b) => a.id.localeCompare(b.id)),
-    [{ id: "W1-T1", reason: "public_dependants" }, { id: "W1-T2", reason: "owned" }], "THE CLAIM: each refusal is named");
+    [{ id: "W1-T1", reason: "public_dependants", referrer: "W1-T2" }, { id: "W1-T2", reason: "owned", owner: "refs/rmd-dispatch/W1-T2" }], "THE CLAIM: each refusal is named");
 });
 
 test("W1-T14870 criterion 2: the nothing_to_move row carries the refusals, and a changed list writes a new row", async () => {

@@ -1,0 +1,26 @@
+# P103 — minted by R157 (RETRO-1798446651072). Highest prior id was P102 across the records and the MASTER-PLAN index.
+# The scout gardener keys a symptom by its ledger step name alone: scoutSymptoms (src/lib/scout-gardener.ts) groups rows in
+# a Map keyed by `step`, and keeps the rows' reason/error strings only as up to five sample reasons. Once one task citing
+# that step merges, scoutCoveredSteps treats the whole step as covered for SCOUT_MERGED_COVERAGE_MS. A step name that
+# records several distinct causes therefore gets one filing, one fix for whichever cause the worker could see, and the
+# other causes are counted as covered until the window lapses and the scout files the same step again.
+# R157 evidence: eleven follow-up harvest items from scout-filed tasks say the cited step spans several causes.
+# W1-T19555 (#24999): "the shared event name does not identify a single cause" (47 rows). W1-T19560 (twice): "this event
+# covers several distinct mechanisms" and "the event name combines distinct conditions". W1-T19562 (#25015): "the same
+# event records several distinct repair outcomes". W1-T19606: "the step combines multiple escalation paths". W1-T19559:
+# "recurrence does not establish a shared root cause". W1-T19516, W1-T19554, W1-T19557, W1-T19561 and W1-T19612 ask
+# to classify the cohort before coverage is claimed. Git holds 95 merges titled "the scout's uncovered recurring symptom".
+# Distinct from P97 (a correct verdict misread as a failure by step-name substring): here every row may be a real
+# failure, but one key covers several causes. Distinct from P68 (the worker cannot read the rows): even with the rows
+# in hand, the coverage rule credits a merged fix to every cause under its step.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading): a
+# symptom key that includes a cause class. Its identifier is a proposed name, so a remedy shipped under another name
+# must update this record.
+# R158: W1-T19606 asks to classify 39 escalation issues by refusal reason before a class-wide repair; W1-T19561 (#25058)
+# says connection resets are plausible but unconfirmed for nine payloads; W1-T19518 asks to correlate repeated daemon errors
+# by message, proposal and run before naming a failure.
+id: P103
+title: 'The scout keys a symptom by step name alone, so a merged fix for one cause covers every cause sharing that step'
+status: open
+falsifier: 'grep: scoutCauseKey in src/lib/scout-gardener.ts'
+source: 'R157 mint; DEBT (33)'

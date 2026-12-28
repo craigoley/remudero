@@ -11,6 +11,8 @@ import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { planDestinationRepository } from "./plan-destination.js";
+import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { targetProfileFor, targetProfiles, type SuiteRoot } from "./target-profiles.js";
@@ -1481,7 +1483,11 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   }
   if (minimum && Number(minimum[1]) === 0) return "the minimum match count must be a positive integer";
   const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
-  if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  if (!withPath) {
+    return absent
+      ? "a `grep-absent:` proof needs an explicit `in <path>` clause naming the file to search"
+      : "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  }
   const path = withPath[2];
   if (path.includes("..")) return `target \`${path}\` traverses out of the checkout (\`..\`)`;
   if (isAbsolute(path)) return `target \`${path}\` is an absolute path — a proof may only read files the PR head contains`;
@@ -6326,6 +6332,25 @@ export function reviewScopeContext(
   };
 }
 
+const opsPromiseSourcePath = (path: string | undefined): path is string =>
+  typeof path === "string" && /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
+
+/** Read the configured ops snapshot, never a similarly named path in the public checkout. */
+export async function readOpsPromiseSource(task: { id: string }, stateDir: string | undefined,
+  readSnapshot: typeof readOpsCatalogSnapshotAsync = readOpsCatalogSnapshotAsync) {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") throw new Error(`ops-catalog destination ${destination.outcome}`);
+  const snapshot = await readSnapshot({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir });
+  if (snapshot.outcome !== "ok" || snapshot.plan === undefined) throw new Error(`ops-catalog snapshot ${snapshot.outcome}`);
+  const record = snapshot.plan.byId.get(task.id);
+  if (record === undefined) throw new Error(`ops-catalog record ${task.id} is absent`);
+  const path = record.sourcePath;
+  if (!opsPromiseSourcePath(path)) throw new Error(`ops-catalog record ${task.id} has no source label`);
+  const promised = promisedFollowUps([`plan/${path}`], () => JSON.stringify([record]))
+    .map(promise => ({ ...promise, path }));
+  return { promised, planRecords: followUpPlanRecords(JSON.stringify(snapshot.plan.tasks)) };
+}
+
 /** Observe promises before decision claiming. Git reads are awaited, bounded and pinned to two immutable objects. */
 export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
@@ -6335,6 +6360,8 @@ export async function observePromisedFollowUps(args: {
   /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
   synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
+  stateDir?: string;
+  readOpsSnapshot?: typeof readOpsCatalogSnapshotAsync;
 }): Promise<PromisedFollowUpObservation> {
   const empty: PromisedFollowUpObservation = { state: "complete", promised: [], planRecords: [] };
   if (args.synthetic !== undefined) {
@@ -6345,6 +6372,7 @@ export async function observePromisedFollowUps(args: {
     return { state: "complete", promised: args.synthetic.promises.map(promise => ({ path: promise.path, text: promise.text, taskId: args.task.id })), planRecords: [] };
   }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
+  const opsSource = args.task.catalog === "ops" && opsPromiseSourcePath(args.task.sourcePath);
   const taskPath = args.task.sourcePath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
   // W1-T15846: a head-resolved design says the task has a record. With no usable path, its pinned copy is found by id.
   // An ops record is not in this checkout's plan, so it is never looked up there.
@@ -6362,7 +6390,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
-  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined && !opsSource ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
   const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
   /** The pinned plan files that hold `pattern`; the PR head is never searched. */
   const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
@@ -6381,6 +6409,21 @@ export async function observePromisedFollowUps(args: {
   };
   try {
     if (refused !== undefined && !recover) throw new Error(refused);
+    let ops: Awaited<ReturnType<typeof readOpsPromiseSource>> | undefined;
+    if (opsSource) {
+      at = { step: "ops-catalog-snapshot", path: args.task.sourcePath! };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        ops = await Promise.race([
+          readOpsPromiseSource(args.task, args.stateDir, args.readOpsSnapshot),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("promise source read deadline expired")), Math.max(1, deadline - performance.now()));
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+      if (performance.now() >= deadline) throw new Error("promise source read deadline expired");
+      if (paths.length === 0 && ops.promised.length === 0) return empty;
+    }
     at = { step: "rev-parse", path: "HEAD origin/main" };
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
@@ -6393,7 +6436,9 @@ export async function observePromisedFollowUps(args: {
     const atBase = new Set(present.length ? (await runGit(["ls-tree", "--name-only", baseSha!, "--", ...present])).trim().split("\n").filter(Boolean) : []);
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) { at = { step: "show-base", path }; baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`])); }
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
-    if (taskPath !== undefined) {
+    if (ops !== undefined) {
+      promised.push(...ops.promised);
+    } else if (taskPath !== undefined) {
       // W1-T15688: an absent own shard at the pinned base is named as such; the shard is never read from the PR head.
       at = { step: "show-task-source", path: taskPath };
       if (args.task.sealedRecord === undefined &&
@@ -6427,7 +6472,7 @@ export async function observePromisedFollowUps(args: {
     if (promised.length === 0) return empty;
     const filingPaths = await pinnedPlanMatches(baseSha!, "grep-filings", "-F", args.task.id);
     if (filingPaths.length > 256) throw new Error("promise filing corpus exceeds its bounded read limit");
-    const planRecords: FollowUpPlanRecord[] = [];
+    const planRecords: FollowUpPlanRecord[] = [...(ops?.planRecords ?? [])];
     for (const path of filingPaths) { at = { step: "show-filing", path }; planRecords.push(...followUpPlanRecords(await runGit(["show", `${baseSha}:${path}`]))); }
     at = { step: "rev-parse-recheck", path: "HEAD" };
     if ((await runGit(["rev-parse", "HEAD"])).trim() !== headSha) throw new Error("promise source head changed during observation");
@@ -6562,6 +6607,7 @@ export async function preparePromisedReviewDecision(args: {
   args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
     diff: input.diff, headSha: input.headSha, headCheckoutDir, task, synthetic: args.synthetic,
+    stateDir: dirname(ledgerPath),
   });
   args.onStep?.("follow-up-recover");
   const observation = await recoverPromisedFollowUpReports(sources, {
@@ -9721,6 +9767,8 @@ export interface ReviewPromptInput {
   proofEvidencePath?: string;
   /** W1-T15816: harness-captured base/head screenshots ({@link reviewVisualEvidence}); absent for a repo with no preview surface. */
   visualEvidence?: VisualEvidence;
+  /** W1-T19587: the line that says where the code map lies in the reviewer's checkout; empty for a task without one. */
+  codeMapLine?: string;
 }
 
 /** W1-T15816: the screenshots the harness captures for the routes a diff touches, or undefined when `config` declares no
@@ -9870,6 +9918,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "Name the affected criterion, exact constraint and changed behavior in a (c) FAIL; do not invent criteria.",
     ] : []),
     ...visualEvidenceLines(input.visualEvidence),
+    ...(input.codeMapLine ? ["", input.codeMapLine] : []),
     ``,
     `Do this:`,
     ...(input.evidencePath === undefined ? [
@@ -15190,9 +15239,24 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     const ownSocketRefusal = opts.description?.startsWith(REVIEWER_OWN_SANDBOX_SOCKET_PREFIX) === true;
     const repeatedSocketRefusal = ownSocketRefusal && opts.reviewInputDigest !== undefined &&
       hasPriorOwnSocketPendingReview(lines, opts.taskId, opts.sha, opts.reviewInputDigest);
+    const promiseSourceUnavailable = opts.description?.startsWith("remudero-review: cannot-evaluate — promise source ") === true;
+    const promiseSourceRetry = lines.find(line => line.step === "review.promise_source_retry" &&
+      line.task_id === opts.taskId && line.head_sha === opts.sha);
+    const priorPromiseSourceRetry = promiseSourceRetry !== undefined && promiseSourceRetry.run_id !== opts.runId;
+    const promiseSourceReason = opts.verdict?.criteria.find(criterion => criterion.claim === "promised follow-ups reported for harvest" &&
+      criterion.proof_exec === "cannot_evaluate")?.reason ?? opts.description;
+    if (opts.state === "pending" && promiseSourceUnavailable && promiseSourceRetry === undefined) appendLedger(opts.ledgerPath, {
+      run_id: opts.runId, task_id: opts.taskId, step: "review.promise_source_retry", head_sha: opts.sha,
+      source_kind: promiseSourceReason!.includes("ops-catalog") ? "ops-catalog" : "public-plan",
+      reason: promiseSourceReason,
+    });
+    const proofLoadFailed = !promiseSourceUnavailable && (opts.verdict?.criteria.some(criterion =>
+      criterion.proof_exec === "cannot_evaluate" && criterion.loadError !== undefined &&
+      criterion.claim !== "promised follow-ups reported for harvest") === true ||
+      MODULE_LOAD_ERROR_RE.test(opts.description ?? "") || /test files (?:could not|failed to) load/.test(opts.description ?? ""));
     if (opts.state === "pending" && opts.description?.startsWith("remudero-review: cannot-evaluate") &&
         !/^remudero-review: cannot-evaluate — promise harvest (?:unavailable:|corpus is unreadable)/.test(opts.description) && opts.prUrl &&
-        (!ownSocketRefusal || repeatedSocketRefusal) &&
+        (!ownSocketRefusal || repeatedSocketRefusal) && (!promiseSourceUnavailable || priorPromiseSourceRetry) &&
         !lines.some((line) => line.step === "review.cannot_evaluate_escalated" && line.task_id === opts.taskId && line.head_sha === opts.sha)) {
       // escalate.ts's functions are injected (a computed import() isn't bundled); unwired, escalation is skipped
       // and pending stands.
@@ -15217,12 +15281,18 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
             detail: `${opts.description}. The reviewer reported UNABLE (its tools or sandbox failed), so no verdict was judged.`,
             options: [{ label: "Repair reviewer toolchain", detail: "Fix the reviewer's sandbox or tools, then rerun this head's review." }],
           }
-          : {
+          : proofLoadFailed ? {
             summary: `PR ${opts.prUrl} proof runner cannot load test files`,
             detail: `${opts.description}. The toolchain refresh and one retry did not resolve the load error.`,
             options: [{ label: "Repair reviewer toolchain", detail: "Refresh the canonical install, then rerun this head's review." }],
+          } : {
+            summary: `PR ${opts.prUrl} ${opts.description}`,
+            detail: opts.description,
+            options: [{ label: "Restore review source", detail: "Restore access to the named review source, then rerun this head's review." }],
           }),
-        recommendation: "Repair reviewer toolchain",
+        recommendation: promiseSourceUnavailable || (!ownSocketRefusal && !proofLoadFailed &&
+          !opts.description.startsWith("remudero-review: cannot-evaluate — reviewer unable:"))
+          ? "Restore review source" : "Repair reviewer toolchain",
         consequence: "The required review remains pending and the PR cannot merge.",
       }, opts.issues);
       if (issueUrl) appendLedger(opts.ledgerPath, {

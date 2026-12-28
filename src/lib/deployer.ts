@@ -1563,7 +1563,7 @@ export interface RestartBackend {
   /** Perform the real restart. A script's refusal THROWS; the caller reports it verbatim and never retries,
    *  suppresses it, or falls back to another backend or `docker restart` (design (iii)). `bootedImage`
    *  starts that local image instead of the newest published one. */
-  restart: (bootedImage?: string) => void;
+  restart: (bootedImage?: string, beforeStart?: () => void) => void;
   /** Keep the image the healthy daemon now runs, so that a later rollback can start it. Never throws. */
   keepBootedImage?: () => void;
   /** The image a rollback starts, or why there is none. Omitted where the checkout alone is the code (launchd). */
@@ -1795,7 +1795,108 @@ export interface ServeReplaceHold {
   detail: string;
 }
 
+export interface PendingFreshnessRebuild {
+  reason: string;
+  since_ms: number;
+}
+export interface FreshnessRebuildHandoff extends PendingFreshnessRebuild {
+  requested_at_ms: number;
+  deadline_ms: number;
+}
+export interface FreshnessRebuildState {
+  pending(): PendingFreshnessRebuild | undefined;
+  setPending(record: PendingFreshnessRebuild | undefined): void;
+  handoff(): FreshnessRebuildHandoff | undefined;
+  setHandoff(record: FreshnessRebuildHandoff | undefined): void;
+  cadenceMs(nowMs: number): number | undefined;
+}
+
+/** One observation per tick: a pull, a skip, or a refusal before the pull. Intra-tick rows are not cadence. */
+export function deployTickCadenceMs(lines: readonly string[], nowMs: number): number | undefined {
+  const times = new Set<number>();
+  for (const line of lines) {
+    try {
+      const value: unknown = JSON.parse(line);
+      if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+      const row = value as { step?: unknown; phase?: unknown; ts?: unknown };
+      if (row.step !== "deploy.pulled" && row.step !== "deploy.skip" && row.step !== "deploy.abort_dirty_tree" &&
+          !(row.step === "deploy.not_idle" && row.phase === "pre-pull")) continue;
+      if (typeof row.ts !== "string") continue;
+      const at = Date.parse(row.ts);
+      if (Number.isFinite(at) && at <= nowMs) times.add(at);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      // A torn ledger append is no cadence observation.
+    }
+  }
+  const sorted = [...times].sort((a, b) => a - b);
+  return sorted.length < 2 ? undefined : sorted.at(-1)! - sorted.at(-2)!;
+}
+
+/** The same mounted state directory is visible to the daemon and the host deploy process. */
+export function freshnessRebuildState(stateDir: string): FreshnessRebuildState {
+  const read = (name: string): Record<string, unknown> | undefined => {
+    try {
+      const value: unknown = JSON.parse(readFileSync(join(stateDir, name), "utf8"));
+      if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`invalid ${name}`);
+      return value as Record<string, unknown>;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  };
+  const write = (name: string, record: unknown): void => {
+    const path = join(stateDir, name);
+    if (record !== undefined) { writeAtomic(path, JSON.stringify(record)); return; }
+    try { unlinkSync(path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  };
+  const pending = (record: Record<string, unknown> | undefined): PendingFreshnessRebuild | undefined => {
+    if (record === undefined) return undefined;
+    if (typeof record.reason !== "string" || typeof record.since_ms !== "number" || !Number.isFinite(record.since_ms)) {
+      throw new Error("invalid pending rebuild");
+    }
+    return { reason: record.reason, since_ms: record.since_ms };
+  };
+  return {
+    pending: () => {
+      const recorded = pending(read("DEPLOY_PENDING_REBUILD"));
+      if (recorded) return recorded;
+      const fit = read("DEPLOY_FIT_DEFERRAL");
+      return fit === undefined ? undefined : pending({ ...fit, reason: "restart-deferred-fit" });
+    },
+    setPending: record => write("DEPLOY_PENDING_REBUILD", record),
+    handoff: () => {
+      const record = read("FRESHNESS_REBUILD_HANDOFF");
+      const rebuild = pending(record);
+      if (!record || !rebuild) return undefined;
+      if (typeof record.requested_at_ms !== "number" || !Number.isFinite(record.requested_at_ms) ||
+          typeof record.deadline_ms !== "number" || !Number.isFinite(record.deadline_ms) || record.deadline_ms <= record.requested_at_ms) {
+        throw new Error("invalid freshness rebuild handoff");
+      }
+      return { ...rebuild, requested_at_ms: record.requested_at_ms, deadline_ms: record.deadline_ms };
+    },
+    setHandoff: record => write("FRESHNESS_REBUILD_HANDOFF", record),
+    cadenceMs: nowMs => deployTickCadenceMs(readFileSync(join(stateDir, LEDGER_FILENAME), "utf8").split("\n"), nowMs),
+  };
+}
+
+function settleFreshnessRebuildHandoff(deps: DeployDeps, action: "taken" | "lapsed"): void {
+  const handoff = deps.rebuildState?.handoff();
+  if (!handoff) return;
+  const expired = deps.now() >= handoff.deadline_ms;
+  if (action === "lapsed" && !expired) return;
+  deps.rebuildState!.setHandoff(undefined);
+  deps.log("deploy.freshness_rebuild_handoff", { ...handoff, action: expired ? "lapsed" : action });
+}
+
+function rebuildStateEffect(deps: DeployDeps, effect: () => void): void {
+  try { effect(); }
+  catch (error) { deps.log("deploy.freshness_rebuild_handoff", { action: "state_error", reason: String(error) }); }
+}
+
 export interface DeployDeps {
+  rebuildState?: FreshnessRebuildState;
   log: (step: string, data?: Record<string, unknown>) => void;
   now: () => number;
   /** git fetch origin (updates remote-tracking refs; never touches the working tree). */
@@ -2106,6 +2207,7 @@ function deferRecycleForFit(deps: DeployDeps, f: DeferredFit, err: Error, fromHe
 function retractRefusal(deps: DeployDeps, toHead: string, failedHead?: string): void {
   deps.setDrainRefusal?.(undefined); // a verified recycle ends the drain refusal's blocker list too
   deps.setFitDeferral?.(undefined);
+  rebuildStateEffect(deps, () => deps.rebuildState?.setPending(undefined));
   const prior = deps.refusalStreak?.();
   if (!prior) return;
   const instance = deps.refusalInstance?.() ?? "default";
@@ -2173,6 +2275,7 @@ export function restartConsole(deps: DeployDeps, toHead: string): { restarted: b
 /** Run ONE supervisor cycle: a no-op unless a trigger fires AND the daemon is idle; restarts only at a
  *  verified idle gap and self-heals a bad deploy by rollback. Never throws on a routine no-op. */
 export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployResult {
+  if (!opts.dryRun) rebuildStateEffect(deps, () => settleFreshnessRebuildHandoff(deps, "lapsed"));
   deps.fetch();
   const fromHead = deps.installHead();
   const origin = deps.originMain();
@@ -2321,6 +2424,11 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
       deps.log("deploy.resource_policy_live_failed", { drift, error: err instanceof Error ? err.message : String(err) });
     }
   }
+  if (!opts.dryRun && deps.rebuildState) rebuildStateEffect(deps, () => {
+    const previous = deps.rebuildState!.pending();
+    deps.rebuildState!.setPending(decision.deploy && decision.recycle
+      ? { reason: decision.reason, since_ms: previous?.since_ms ?? deps.now() } : undefined);
+  });
   if (!decision.deploy) {
     deps.clearDeferredSince?.(); // nothing being deferred — no active deploy attempt
     // W1-T1239: no later tick revisits the `up-to-date` skip, so a request it satisfies is CONSUMED here,
@@ -2477,7 +2585,9 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
 
   const kickstartAt = deps.now();
   try {
-    selection.backend.restart();
+    if (decision.recycle && deps.rebuildState) {
+      selection.backend.restart(undefined, () => rebuildStateEffect(deps, () => settleFreshnessRebuildHandoff(deps, "taken")));
+    } else selection.backend.restart();
   } catch (err) {
     const deferred = err instanceof Error ? deferredFits.get(err) : undefined;
     if (deferred) return deferRecycleForFit(deps, deferred, err as Error, fromHead, toHead);
@@ -3104,7 +3214,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       if (image === undefined) return { reason: "no image is recorded as booted" };
       return image === imageOf(imageShaContainer) ? { reason: "the last image that booted is the one that failed" } : { image };
     },
-    restart: (bootedImage) => observeSelectedRegistry(selectedObserver, "deploy-recycle", lifecycleTarget, () => {
+    restart: (bootedImage, beforeStart) => observeSelectedRegistry(selectedObserver, "deploy-recycle", lifecycleTarget, () => {
       if (selectedPacket !== undefined && trustedInstanceRegistryLaunchPacket(selectedInstance) !== selectedPacket) {
         throw new InstanceRegistryRuntimeError("revision_changed");
       }
@@ -3115,6 +3225,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         ...(bootedImage === undefined ? [] : ["--local-image", bootedImage])];
       const options = { env: { ...process.env, RMD_RECYCLE_CALLER: "deploy-tick" } };
       const runScript = (command: string[]) => {
+        beforeStart?.();
         if (selectedPacket === undefined) return exec("bash", command, options);
         const packet = selectedPacket.split("\n");
         try {
@@ -3190,6 +3301,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
 
   return {
     log,
+    rebuildState: freshnessRebuildState(join(o.stateRoot, "state")),
     now: clock,
     fetch: () => {
       fetchWithRefLockRetry();

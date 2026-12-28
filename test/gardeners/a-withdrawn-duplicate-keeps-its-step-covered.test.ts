@@ -23,7 +23,7 @@ function uncovered(successor: Partial<Task> | undefined, open: boolean, merged: 
   const clock = fixedClock(NOW);
   const spec = scoutGardenSpec({ repoRoot: "/unused", stateDir: "/unused", clock, log: () => {}, openWorkspace: () => { throw new Error("unexpected workspace"); } }, {
     clock, plan: () => ({ open: open ? next : [], all: [withdrawn, ...next], shards: new Map() }), mergedTasks: () => new Map(Object.entries(merged)),
-    mergedLastDay: () => 5, pricedSteps: () => new Set(), fileExists: () => true, mintTaskId: () => "W1-T9001",
+    mergedLastDay: () => 5, pricedSteps: () => new Set(), mergedCommits: async () => new Map(), fileExists: () => true, mintTaskId: () => "W1-T9001",
     ledger: (since, steps) => rows.filter((row) => row.ts >= since && (steps === undefined || steps.includes(row.step))),
   });
   return spec.inventory().uncovered.map((s) => s.step);

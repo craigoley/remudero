@@ -214,13 +214,13 @@ export function isGhRateLimitError(err: unknown): boolean {
 export const GH_CALL_TIMEOUT_MS = DEFAULT_GH_CALL_TIMEOUT_MS;
 
 /** A single GitHub API page can fail transiently while the rest of a board walk is healthy. */
-const BOARD_GH_SERVER_RETRY_ATTEMPTS = 3;
-const BOARD_GH_SERVER_RETRY_DELAY_MS = 250;
+const BOARD_GH_RETRY_ATTEMPTS = 3;
+const BOARD_GH_RETRY_DELAY_MS = 250;
 
-function isTransientGhServerFailure(err: unknown): boolean {
+function isTransientBoardApiFailure(err: unknown): boolean {
   const e = err as { message?: unknown; stderr?: unknown } | null;
   const detail = `${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`;
-  return /\bHTTP\s+(?:500|502|503|504)\b/i.test(detail);
+  return /\bHTTP\s+(?:500|502|503|504)\b|\bconnection reset by peer\b/i.test(detail);
 }
 
 /** Retry only an individual, idempotent board API page; persistent errors still reach the gateway catch. */
@@ -229,8 +229,8 @@ function runBoardApiRead<T>(read: () => T, sleepSync?: (ms: number) => void): T 
     try {
       return read();
     } catch (err) {
-      if (!isTransientGhServerFailure(err) || attempt + 1 >= BOARD_GH_SERVER_RETRY_ATTEMPTS) throw err;
-      sleepSync?.(BOARD_GH_SERVER_RETRY_DELAY_MS * (attempt + 1));
+      if (!isTransientBoardApiFailure(err) || attempt + 1 >= BOARD_GH_RETRY_ATTEMPTS) throw err;
+      sleepSync?.(BOARD_GH_RETRY_DELAY_MS * (attempt + 1));
     }
   }
 }

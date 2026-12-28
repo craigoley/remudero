@@ -15,7 +15,8 @@
  * (`node --import tsx`), and a diff that cannot never starts it.
  *
  * W1-T17061: the counts-only pass has the same kind of child for the reach ratchet's importer count, started only for
- * a diff whose suite names src/run-task.ts in a way its merge base did not (see runTaskImporterCount).
+ * a diff whose suite names src/run-task.ts in a way its merge base did not (see runTaskImporterCount). The import ring is
+ * counted by the same child, only for a diff whose source file gains an import of the repository (see importRingGrowth).
  *
  * W1-T5617 PARTLY REVERSES W1-T3225 for the census-admitted suites: `CENSUS_ADMITTED_MEMBERS`
  * (src/lib/ci-parity.ts) names suites measured under the fast-gate census bound, and only `rmd
@@ -3004,41 +3005,43 @@ function runTaskMentions(text) {
  * counter loads the selector's TypeScript, which plain `node scripts/census-precheck.mjs` cannot. A tree is `paths`
  * read from `root`, then `texts` laid over them (null removes a path). THROWS, naming why, on every way it can fail.
  */
-function measureReachViaChild({ root, trees, run = spawnSync }) {
+function measureReachViaChild({ root, trees, run, ring = false }) {
   const code = `
     const { readFileSync, existsSync } = await import("node:fs");
     const { join } = await import("node:path");
-    const { counter, root, trees } = JSON.parse(readFileSync(0, "utf8"));
-    const { measureReach, REACH_CODE_RE } = await import(counter);
+    const { counter, root, trees, ring } = JSON.parse(readFileSync(0, "utf8"));
+    const { importRing, measureReach, REACH_CODE_RE } = await import(counter);
     console.log(JSON.stringify(trees.map(({ paths, texts }) => {
       const files = new Map(paths.filter((p) => REACH_CODE_RE.test(p) && existsSync(join(root, p)))
         .map((p) => [p, readFileSync(join(root, p), "utf8")]));
       for (const [path, text] of Object.entries(texts)) text === null ? files.delete(path) : files.set(path, text);
+      if (ring) return importRing(files, { root });
       const { importerCount, importers } = measureReach(files, { root });
       return { importerCount, importers };
     })));
   `;
   const counter = new URL("./affected-reach-count.mjs", import.meta.url).href;
-  const res = run(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code],
-    { ...childOptions(SCRIPT_REPO), input: JSON.stringify({ counter, root, trees }) });
+  const res = (run ?? spawnSync)(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code],
+    { ...childOptions(SCRIPT_REPO), input: JSON.stringify({ counter, root, trees, ring }) });
   assertChildFinished(res, "reach count");
   if (res.status !== 0) {
     const stderr = String(res.stderr || "no diagnostic").trim();
     throw new Error(`the reach count child exited ${res.status}: ${(/^\w*Error.*$/m.exec(stderr)?.[0] ?? stderr).slice(0, 300)}`);
   }
   const counts = JSON.parse(String(res.stdout).trim());
-  if (!Array.isArray(counts) || counts.length !== trees.length ||
-      !counts.every((c) => Number.isInteger(c?.importerCount) && Array.isArray(c.importers))) {
-    throw new Error("the reach count child printed JSON that is not one { importerCount, importers } per tree");
+  const shaped = (c) => ring ? c !== null && typeof c === "object" && Object.values(c).every(Array.isArray)
+    : Number.isInteger(c?.importerCount) && Array.isArray(c.importers);
+  if (!Array.isArray(counts) || counts.length !== trees.length || !counts.every(shaped)) {
+    throw new Error(`the reach count child printed JSON that is not one ${ring ? "ring" : "{ importerCount, importers }"} per tree`);
   }
   return counts;
 }
 
-function reachCeiling(text, where) {
+function reachCeiling(text, where, field = "importerCount") {
   if (text === null) throw new Error(`${REACH_BASELINE} is missing ${where}`);
-  const { importerCount } = JSON.parse(text);
-  if (!Number.isFinite(importerCount)) throw new Error(`${REACH_BASELINE} records no importerCount ${where}`);
-  return importerCount;
+  const { [field]: ceiling } = JSON.parse(text);
+  if (!Number.isFinite(ceiling)) throw new Error(`${REACH_BASELINE} records no ${field} ${where}`);
+  return ceiling;
 }
 
 /** What main changed since the merge base that this branch did not: the suites' texts at `ref` (null: deleted) and
@@ -3119,6 +3122,43 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
       `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it, or, when that module is ` +
       `src/run-task.ts itself, from ${RUN_TASK_TEST_HELPER}; ` +
       "the ceiling can only fall, so raising it is never the repair"] };
+  } catch (e) {
+    return { violations: [], unmeasured: String(e?.message ?? e) };
+  }
+}
+
+/**
+ * The ring of files that all reach each other, which the same ratchet caps as `largestScc`. It is asked only when a
+ * changed source file imports a repository module it did not, and first over the sources alone, before and after this
+ * branch: about a second, where the whole tree takes four. The whole tree is read only once the ring has grown.
+ *
+ * @param {Omit<Parameters<typeof runTaskImporterCount>[0], "mainSince">} input
+ * @returns {{ violations: string[], unmeasured: string | null }}
+ */
+export function importRingGrowth({ root, changed, readHead, readBase, snapshot, run }) {
+  const none = { violations: [], unmeasured: null };
+  if (!addsImport({ changed, readHead, readBase }, IMPORT_SCOPE_RE, (spec) => /^[.#]/.test(spec))) return none;
+  const records = [readHead(REACH_BASELINE), readBase(REACH_BASELINE)].filter((text) => text !== null);
+  if (records.length === 0) return none;
+  try {
+    const all = snapshot ? censusSnapshotPaths(snapshot)
+      : gitOut(root, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]).split("\0").filter(Boolean);
+    const paths = all.filter((p) => !p.startsWith("test/"));
+    const own = changed.filter((p) => IMPORT_SCOPE_RE.test(p));
+    const [after, before] = measureReachViaChild({ root, run, ring: true,
+      trees: [{ paths, texts: {} }, { paths, texts: Object.fromEntries(own.map((p) => [p, readBase(p)])) }] });
+    if (Object.keys(after).length <= Object.keys(before).length) return none;
+    const [whole] = measureReachViaChild({ root, run, ring: true, trees: [{ paths: all, texts: {} }] });
+    const size = Object.keys(whole).length;
+    // The ceiling can only fall, so one this branch raised is no ceiling.
+    const ceiling = Math.min(...records.map((text) => reachCeiling(text, "on this branch", "largestScc")));
+    if (size <= ceiling) return none;
+    const joined = Object.keys(after).filter((p) => !Object.hasOwn(before, p));
+    const edges = own.flatMap((p) => (after[p] ?? []).filter((dep) => !(before[p] ?? []).includes(dep)).map((dep) => `${p} -> ${dep}`));
+    const some = (list) => list.slice(0, 5).join(", ") + (list.length > 5 ? ` and ${list.length - 5} more` : "");
+    return { unmeasured: null, violations: [`affected-reach: largestScc ${size} > ceiling ${ceiling}: this branch takes ${some(joined)} into the ring of ` +
+      `files that import each other, through ${some(edges)} — a type import counts too, so take what is needed from a module outside the ring, or have the ` +
+      "caller hand it in; the ceiling can only fall, so raising it is never the repair"] };
   } catch (e) {
     return { violations: [], unmeasured: String(e?.message ?? e) };
   }
@@ -3242,9 +3282,10 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         population: (extras) => ciCensusPopulation(listCiRuleSuites(root), extras) })];
     }
     // The full pass runs the reach ratchet itself, so only the counts-only pass, which starts no suite, counts it here.
-    const reach = values["counts-only"] ? runTaskImporterCount({ root, changed, ...readers, ...(snapshot
-      ? { snapshot } : { mainSince: { mergeBase, ref: values.base } }) }) : { violations: [], unmeasured: null };
-    violations = [...violations, ...reach.violations];
+    const reaches = values["counts-only"] ? [runTaskImporterCount({ root, changed, ...readers, ...(snapshot
+      ? { snapshot } : { mainSince: { mergeBase, ref: values.base } }) }), importRingGrowth({ root, changed, ...readers, snapshot })] : [];
+    const reach = { unmeasured: reaches.map((r) => r.unmeasured).find((reason) => reason !== null) ?? null };
+    violations = [...violations, ...reaches.flatMap((r) => r.violations)];
     // A snapshot has no history to compare with, and the run it was taken from has already asked.
     const unused = snapshot ? { violations: [], unmeasured: null } : unusedImportViolations({ root, changed, mergeBase });
     violations.push(...unused.violations);
