@@ -20,7 +20,7 @@ function assertDivergentZero(json: { divergent: unknown }): void {
 
 test('W1-T19035 criterion 1: the recorded count reports zero divergent files on the real tree', () => {
   const command = recordedCommand(readFileSync(join(REPO_ROOT, 'docs/forensics/tracked-source-write-scope.md'), 'utf8'));
-  const scratch = mkdtempSync(join(tmpdir(), 'w1-t19035-'));
+  const scratch = mkdtempSync(join(tmpdir(), 'rmd-w1-t19035-'));
   try {
     const result = spawnSync('bash', ['-c', command], {
       cwd: REPO_ROOT,
