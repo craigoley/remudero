@@ -6,8 +6,11 @@ import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { buildChildEntries, OUT_DIR, workerBundleName } from "#scripts/build-child-entries.mjs";
+
+interface Builder { buildChildEntries(options: { root: string; entries: { name: string; source: string }[]; workers: string[] }): Promise<unknown>; OUT_DIR: string; workerBundleName(module: string): string }
+const { buildChildEntries, OUT_DIR, workerBundleName } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "build-child-entries.mjs")).href)) as Builder;
 
 const BOOT = ["bundle-stack-map-boot.ts", "bundle-stack-map.ts", "raw-call-sites.ts"];
 const REPORT = `
@@ -31,14 +34,16 @@ async function built(withBoot: boolean, flags = ["--enable-source-maps"]): Promi
   mkdirSync(lib, { recursive: true });
   writeFileSync(join(root, "package.json"), '{"type":"module"}');
   if (withBoot) for (const name of BOOT) copyFileSync(join(REPO_ROOT, "src", "lib", name), join(lib, name));
-  writeFileSync(join(lib, "report.ts"), REPORT);
-  writeFileSync(join(lib, "thread.ts"), 'import { parentPort } from "node:worker_threads";\nimport { report } from "./report.js";\nparentPort!.postMessage(report());\n');
+  const report = join(lib, "report.ts");
+  writeFileSync(report, REPORT);
+  writeFileSync(join(lib, "thread.ts"), 'import { parentPort } from "node:worker_threads";\n' +
+    `import { report } from ${JSON.stringify(report)};\nparentPort!.postMessage(report());\n`);
   writeFileSync(join(root, "src", "main.ts"), `
 import { Worker } from "node:worker_threads";
-import { report } from "./lib/report.js";
+import { report } from ${JSON.stringify(report)};
 const main = report();
 const thread = await new Promise((resolve, reject) => {
-  new Worker(new URL("../${OUT_DIR}/${workerBundleName("src/lib/thread.ts")}", import.meta.url)).once("message", resolve).once("error", reject);
+  new Worker(${JSON.stringify(join(root, OUT_DIR, workerBundleName("src/lib/thread.ts")))}).once("message", resolve).once("error", reject);
 });
 console.log(JSON.stringify({ main, thread }));
 `);
