@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 
 // @ts-expect-error The executable JavaScript module has no declaration file.
 import { deriveSuiteAdmissionCalibration, main, readSuiteAdmissionCalibration } from "#scripts/calibrate-suite-admission.mjs";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const derivedAt = "2026-12-28T12:00:00.000Z";
@@ -124,7 +125,7 @@ test("W1-T12302 criterion 3: non-run receipts are excluded and missing calibrati
   const directory = join(scratch(t), "directory");
   mkdirSync(directory);
   assert.match(readSuiteAdmissionCalibration(directory).psiSomeAvg10.reason, /regular JSON file/);
-  t.mock.property(process, "env", { ...process.env, NODE_TEST_CONTEXT: "child", RMD_TEST_SLOT_DIR: undefined });
+  setProcessEnv(t, { NODE_TEST_CONTEXT: "child", RMD_TEST_SLOT_DIR: undefined });
   assert.equal(readSuiteAdmissionCalibration().loadPerEffectiveCore.line, "UNKNOWN");
 });
 
@@ -147,7 +148,7 @@ test("W1-T12302 criterion 4: written calibration records round-trip through the 
 
   const path = join(slots, calibrationName);
   const cliRecord = JSON.parse(readFileSync(path, "utf8"));
-  t.mock.property(process, "env", { ...process.env, RMD_TEST_SLOT_DIR: slots, RMD_TEST_SLOT_PARENT: undefined });
+  setProcessEnv(t, { RMD_TEST_SLOT_DIR: slots, RMD_TEST_SLOT_PARENT: undefined });
   const stdout = t.mock.method(console, "log", () => {});
   const stderr = t.mock.method(console, "error", () => {});
   assert.equal(main(["--help"]), 0);
