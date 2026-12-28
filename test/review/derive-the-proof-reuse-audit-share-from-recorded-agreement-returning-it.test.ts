@@ -80,7 +80,7 @@ test("an empty agreement history audits every proof", async t => {
   assert.equal(proofReuseAuditShare([]), 1);
   const { row } = await reviewFixture(t).review({ hostedPassVerdict: "fail" });
   assert.equal(row.eligible, true);
-  assert.equal(row.audit_share, 1);
+  assert.equal(row.recorded_audit_share, 1);
 });
 
 test("one disagreement returns the audit share to every proof", async t => {
@@ -88,9 +88,9 @@ test("one disagreement returns the audit share to every proof", async t => {
   assert.equal(proofReuseAuditShare([agreement, disagreement, agreement]), 1 / 2);
   const { review } = reviewFixture(t);
   await review();
-  assert.equal((await review({ hostedFailVerdict: "pass" })).row.audit_share, 1 / 3);
-  assert.equal((await review()).row.audit_share, 1);
-  assert.equal((await review()).row.audit_share, 1 / 3);
+  assert.equal((await review({ hostedFailVerdict: "pass" })).row.recorded_audit_share, 1 / 3);
+  assert.equal((await review()).row.recorded_audit_share, 1);
+  assert.equal((await review()).row.recorded_audit_share, 1 / 3);
 });
 
 test("consecutive agreements lower the audit share to the floor and no further", () => {
@@ -107,8 +107,9 @@ test("a hosted fail is never reusable, even when the host agrees", async t => {
   assert.equal(isReusableOutcome("pass", false), false);
   assert.equal(isReusableOutcome("pass", undefined), false);
   const { row } = await reviewFixture(t).review();
-  const proofs = row.proofs as Array<{ hosted: string; agree: boolean; reusable: boolean }>;
-  assert.deepEqual(proofs.map(p => [p.hosted, p.agree, p.reusable]), [["pass", true, true], ["fail", true, false]]);
+  const proofs = row.proofs as Array<{ hosted: string; agree: boolean }>;
+  assert.deepEqual(proofs.map(proof => [proof.hosted, proof.agree]), [["pass", true], ["fail", true]]);
+  assert.deepEqual(row.proof_reusability, [true, false]);
 });
 
 test("each eligible shadow row carries the audit share of the rows before it", async t => {
@@ -117,8 +118,8 @@ test("each eligible shadow row carries the audit share of the rows before it", a
     { at: "2026-01-03T00:00:00.000Z", rows: [shadowRow("2026-01-02T00:00:00.000Z", [agreement, {}])] },
     { at: "2026-01-04T00:00:00.000Z", gz: true, rows: [shadowRow("2026-01-01T00:00:00.000Z", [disagreement])] },
   ]);
-  assert.equal((await review()).row.audit_share, 1 / 2);
-  assert.equal((await review()).row.audit_share, 1 / 4);
+  assert.equal((await review()).row.recorded_audit_share, 1 / 2);
+  assert.equal((await review()).row.recorded_audit_share, 1 / 4);
 });
 
 test("an ineligible shadow row adds no agreement to the audit share", async t => {
@@ -127,14 +128,16 @@ test("an ineligible shadow row adds no agreement to the audit share", async t =>
   const { row } = await review({ eligible: false });
   assert.equal(row.eligible, false);
   assert.equal(Object.hasOwn(row, "audit_share"), false);
+  assert.equal(Object.hasOwn(row, "recorded_audit_share"), false);
+  assert.equal(Object.hasOwn(row, "proof_reusability"), false);
   assert.equal(Object.hasOwn(row, "proofs"), false);
-  assert.equal((await review()).row.audit_share, 1 / 3);
+  assert.equal((await review()).row.recorded_audit_share, 1 / 3);
 });
 
 test("a cold archive makes the recorded audit share return to one", async t => {
   const { review, ledger } = reviewFixture(t);
   await review();
-  assert.equal((await review()).row.audit_share, 1 / 3);
+  assert.equal((await review()).row.recorded_audit_share, 1 / 3);
 
   const indexPath = ledgerColdIndexPath(ledger.dir);
   mkdirSync(dirname(indexPath), { recursive: true });
@@ -143,17 +146,17 @@ test("a cold archive makes the recorded audit share return to one", async t => {
     last_ts: "2026-01-01T00:00:00.000Z",
   }) + "\n");
 
-  assert.equal((await review()).row.audit_share, 1);
+  assert.equal((await review()).row.recorded_audit_share, 1);
 });
 
 test("the audit share changes no verdict byte and no proof execution", async t => {
   const { review } = reviewFixture(t);
   const first = await review();
   const second = await review();
+  assert.equal(first.row.recorded_audit_share, 1);
+  assert.equal(second.row.recorded_audit_share, 1 / 3);
   assert.equal(first.row.audit_share, 1);
-  assert.equal(second.row.audit_share, 1 / 3);
-  assert.equal(first.row.execution_audit_share, 1);
-  assert.equal(second.row.execution_audit_share, 1);
+  assert.equal(second.row.audit_share, 1);
   const verdictBytes = (value: unknown) => JSON.stringify(value, (key, field) => key === "durationMs" ? undefined : field);
   assert.equal(verdictBytes(first.result), verdictBytes(second.result));
   assert.equal(first.result.proofUniqueRuns, 2);

@@ -1555,16 +1555,17 @@ async function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofRe
   const { record, ...hosted } = comparison;
   const proofs = (record.proofs ?? []).map(outcome => {
     const identity = { proof: outcome.proof, hosted: outcome.verdict, hosted_head: outcome.head, hosted_base: outcome.base };
-    const reused = activity?.reused.has(outcome.proof);
-    const host = reused ? undefined : input.hostCriteria.find(criterion => criterion.proof.trim() === outcome.proof)?.proof_exec;
-    const agree = reused || proofConcludedNothing(host) ? undefined : host !== undefined && HOSTED_VERDICT_AS_HOST[outcome.verdict] === host;
-    return { ...identity, ...(reused ? { reused: true } : { host: host ?? "not_judged" }), agree, reusable: isReusableOutcome(outcome.verdict, agree) };
+    if (activity?.reused.has(outcome.proof)) return { ...identity, reused: true, agree: undefined };
+    const host = input.hostCriteria.find(criterion => criterion.proof.trim() === outcome.proof)?.proof_exec ?? "not_judged";
+    return { ...identity, host, agree: proofConcludedNothing(host as ProofExecOutcome) ? undefined : HOSTED_VERDICT_AS_HOST[outcome.verdict] === host };
   });
   const agreed = proofs.filter(proof => proof.agree).length;
   const history = ledgerPath === undefined ? [] : await proofReuseAgreementHistory(ledgerPath);
   return { ...row, ...hosted, criteria_source: record.criteria_source,
-    ...(activity?.reused.size ? {} : { would_save_ms: input.hostProofMs }), audit_share: proofReuseAuditShare(history),
-    ...(activity ? { execution_audit_share: activity.share } : {}),
+    ...(activity?.reused.size ? {} : { would_save_ms: input.hostProofMs }), audit_share: activity?.share,
+    recorded_audit_share: proofReuseAuditShare(history),
+    // The flags use the same order as proofs, including repeated proof text.
+    proof_reusability: proofs.map(proof => isReusableOutcome(proof.hosted, proof.agree)),
     ...(activity?.unavailable ? { audit_unavailable: activity.unavailable } : {}),
     agreed, disagreed: proofs.filter(proof => proof.agree === false).length,
     no_result: proofs.filter(proof => "host" in proof && proof.agree === undefined).length, proofs };
