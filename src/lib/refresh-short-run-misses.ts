@@ -5,8 +5,8 @@
  * list of test files it ran. When main's own CI later fails a file that a merged pull request's short run left out, this
  * pass writes one row naming both, so the cost of the short run is a measured number and not the selector's estimate.
  *
- * When that happens more often than main ever went red while every pull request ran every test ({@link SWITCH_BOUNDS}),
- * it creates {@link AFFECTED_TESTS_OFF_REF} and raises one notice. CI reads the ref and runs every test again until a
+ * When that happens more often than main went red while every pull request ran every test ({@link SWITCH_BOUNDS}, scaled
+ * by how much merged), it creates {@link AFFECTED_TESTS_OFF_REF} and raises one notice. CI reads the ref and runs every test again until a
  * person deletes it. It changes no verdict on any pull request.
  *
  * A row is a CANDIDATE, not a verdict on the pull request: main's red run covers every merge since its last green run,
@@ -21,6 +21,7 @@ import type { GardenerDeps } from "./gardener.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { mutationVerdictArtifactZipRestArgs, readMutationVerdictZip, zipTextMembers } from "./mutation-verdict-pull.js";
 import type { SelectorShadowMainFailures } from "./selector-shadow-gardener.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const REFRESH_SHORT_RUN_ARTIFACT = "refresh-short-run";
 export const REFRESH_SHORT_RUN_MISS_STEP = "refresh_short_run.miss";
@@ -37,8 +38,26 @@ export const AFFECTED_TESTS_OFF_REF = "refs/rmd-switch/affected-tests-off";
  * every test (2,240 runs of main, 19 red spells). Flaky tests and pull requests that only break each other cause that
  * many without any skipped test, so only more than that is evidence against the short run. A BACKSTOP: it fires only
  * after the test selection itself has already missed.
+ *
+ * `merges` is the most main took in one such window then, rounded down to five. Each merge can turn main red, so a
+ * window with more merges allows proportionally more red spells ({@link switchLimit}). On 2026-12-28 the unscaled bound
+ * switched short runs off after 1,075 merges in 3 days, where the old rate of 0.9 red spells per 100 merges alone gives 10.
  */
-export const SWITCH_BOUNDS = [{ days: 3, worst: 7 }, { days: 7, worst: 10 }] as const;
+export const SWITCH_BOUNDS = [{ days: 3, worst: 7, merges: 470 }, { days: 7, worst: 10, merges: 845 }] as const;
+
+/** How many red spells a window that took `merges` merges may hold: never fewer than `worst`, however little merged. */
+export function switchLimit(bound: { worst: number; merges: number }, merges: number): number {
+  return Math.max(bound.worst, Math.floor((bound.worst * merges) / bound.merges));
+}
+
+/** The commits main took between two times, from the checkout's own origin/main. Main takes one squash commit a merge.
+ *  A checkout that is behind, or holds only part of the history, counts too few, which allows fewer red spells. */
+export async function countMainMerges(repoRoot: string, sinceMs: number, untilMs: number): Promise<number> {
+  const out = (await hostWorktreeGitAsync(repoRoot, ["rev-list", "--count", "--first-parent",
+    `--max-age=${Math.floor(sinceMs / 1000)}`, `--min-age=${Math.floor(untilMs / 1000)}`, "refs/remotes/origin/main"])).trim();
+  if (!/^\d+$/.test(out)) throw new Error("refresh short run: git gave no count of main's merges");
+  return Number(out);
+}
 
 export interface RefreshShortRun {
   pr: number;
@@ -70,6 +89,8 @@ export type RefreshShortRunInput = Pick<GardenerDeps, "stateDir" | "log" | "cloc
   repo: string;
   /** Test files main's CI failed at a sha (garden-registry.ts's selectorShadowMainFailures). */
   mainFailures: SelectorShadowMainFailures;
+  /** How many merges main took between two times ({@link countMainMerges}). Asked only past an unscaled bound. */
+  mainMerges: (sinceMs: number, untilMs: number) => Promise<number>;
   readJson?: (args: string[]) => Promise<unknown>;
   readZip?: (args: string[]) => Buffer;
   /** Raises the one notice that short runs are off. */
@@ -107,19 +128,31 @@ function readState(path: string): RefreshShortRunState {
 
 interface MainRun { id: number; sha: string; createdAtMs: number }
 
-/** The first window that holds more red spells with a miss than main's worst one did before short runs. */
-export function exceededSwitchBound(spells: readonly number[], now: number): { days: number; worst: number; count: number } | undefined {
-  return SWITCH_BOUNDS.map((bound) => ({ ...bound, count: spells.filter((at) => at <= now && now - at <= bound.days * DAY_MS).length }))
-    .find((bound) => bound.count > bound.worst);
+export interface ExceededSwitchBound { days: number; worst: number; count: number; merges: number; limit: number }
+
+/** The first window that holds more red spells with a miss than its merges allow. Spells and merges are both counted from
+ *  the last switch on, so merges from before it buy no spell after it. */
+export async function exceededSwitchBound(spells: readonly number[], now: number, mainMerges: RefreshShortRunInput["mainMerges"],
+  switchedAtMs = 0): Promise<ExceededSwitchBound | undefined> {
+  for (const bound of SWITCH_BOUNDS) {
+    const since = now - bound.days * DAY_MS;
+    const count = spells.filter((at) => at <= now && at >= since && at > switchedAtMs).length;
+    if (count <= bound.worst) continue; // no number of merges lowers the limit
+    const merges = await mainMerges(Math.max(since, switchedAtMs), now);
+    const limit = switchLimit(bound, merges);
+    if (count > limit) return { days: bound.days, worst: bound.worst, count, merges, limit };
+  }
+  return undefined;
 }
 
-function switchNotice(repo: string, bound: { days: number; worst: number; count: number }): Escalation {
+function switchNotice(repo: string, bound: ExceededSwitchBound): Escalation {
   return {
     class: "MANUAL",
     taskId: "affected-tests-switch",
     summary: "pull requests run every test again, because skipped tests broke main too often",
     detail: `Main went red ${bound.count} times in ${bound.days} days on a test that a merged pull request had skipped. ` +
       `The most it ever went red in ${bound.days} days while every pull request ran every test is ${bound.worst}. ` +
+      `For the ${bound.merges} merges it took this time, the limit is ${bound.limit}. ` +
       `Every pull request in ${repo} now runs the whole suite. The \`${REFRESH_SHORT_RUN_MISS_STEP}\` ledger rows name each test and pull request.`,
     options: [
       { label: "keep-full-runs", detail: "Do nothing. Full runs stay until the switch is removed." },
@@ -214,7 +247,7 @@ export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Prom
       state.judged[String(run.id)] = now;
     }
   }
-  const bound = exceededSwitchBound(Object.values(state.spells).filter((at) => at > (state.switchedAtMs ?? 0)), now);
+  const bound = await exceededSwitchBound(Object.values(state.spells), now, deps.mainMerges, state.switchedAtMs);
   if (bound !== undefined) {
     // The state is written last: a failed create or notice is tried again, on a ref that then already exists.
     const matching = `${base}/git/matching-refs/${AFFECTED_TESTS_OFF_REF.slice("refs/".length)}`;
@@ -231,7 +264,8 @@ export async function runRefreshShortRunMisses(deps: RefreshShortRunInput): Prom
     }
     const issueUrl = await deps.escalate(switchNotice(`${deps.owner}/${deps.repo}`, bound));
     state.switchedAtMs = now;
-    deps.log(REFRESH_SHORT_RUN_SWITCH_STEP, { ref: AFFECTED_TESTS_OFF_REF, spells: bound.count, days: bound.days, worst_before: bound.worst, issue_url: issueUrl });
+    deps.log(REFRESH_SHORT_RUN_SWITCH_STEP, { ref: AFFECTED_TESTS_OFF_REF, spells: bound.count, days: bound.days, worst_before: bound.worst,
+      merges: bound.merges, limit: bound.limit, issue_url: issueUrl });
   }
   writeAtomic(path, `${JSON.stringify(state)}\n`);
   const report: RefreshShortRunReport = { short_runs: Object.keys(state.runs).length, merged: merged.length, main_red_runs: redRuns, misses };

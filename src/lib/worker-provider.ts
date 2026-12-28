@@ -123,6 +123,8 @@ interface CodexSpawnArgs {
   cashTools?: readonly string[];
   /** The task's own `files:`. A commit made here never takes one of them for a file the sandbox left (W1-T18810). */
   declaredFiles?: readonly string[];
+  /** W1-T19748: the prompt says where the rules are, so Codex loads no project file and gets no prelude that sends it to read one. */
+  rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   runId?: string;
@@ -4120,7 +4122,7 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
-    "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
+    "-c", `project_doc_max_bytes=${args.rulesByPointer ? 0 : CODEX_PROJECT_DOC_MAX_BYTES}`, // 0 loads none (measured on 0.179.0)
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
@@ -7919,7 +7921,7 @@ async function spawnCodexWorkerInPrivateTemp(
   });
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
-  const prompt = CODEX_DOCTRINE_PRELUDE + codexGitPart(args) + args.prompt;
+  const prompt = (args.rulesByPointer ? "" : CODEX_DOCTRINE_PRELUDE) + codexGitPart(args) + args.prompt;
   process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();
