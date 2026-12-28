@@ -37,6 +37,22 @@ if [ -n "$MARKERS" ]; then
   exit 1
 fi
 
+# W1-T7741: the cold count took 48 s, so restrict it to staged src/test .ts/.mjs files.
+# Counts only, as in the author gate; bounded TAP suites stay in CI, as pre-push directs.
+if git diff --cached --name-only | grep -qE '^(src|test)/.*\.(ts|mjs)$'; then
+  CENSUS_STATUS=0
+  if CENSUS_BASE="$(git merge-base HEAD origin/main 2>/dev/null)"; then
+    node "$REPO_ROOT/scripts/census-precheck.mjs" --base "$CENSUS_BASE" --counts-only || CENSUS_STATUS=$?
+  else
+    CENSUS_STATUS=2
+  fi
+  if [ "$CENSUS_STATUS" -eq 1 ]; then
+    exit 1
+  elif [ "$CENSUS_STATUS" -ne 0 ]; then
+    echo "pre-commit: census-precheck could not measure (exit $CENSUS_STATUS); allowing commit; CI checks the censuses." >&2
+  fi
+fi
+
 # ── W1-T4430: THE TIER SEEDING THAT ONCE RAN HERE IS GONE ─────────────────────────────────────
 #
 # W1-T3311 made this hook run `scripts/test-tier-manifest.mjs --seed` on every commit that added a
