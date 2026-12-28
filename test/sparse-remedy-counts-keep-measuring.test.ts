@@ -31,15 +31,46 @@ test("an inconclusive observed count decrease never falls through to reopening a
   assert.equal(ciFrictionCauseState("check:scan", [task], rows, merge + 60_000).state, "measuring");
 });
 
-test("count credits remain available for substantial falls and exposure-based debits for equal or worse shares", () => {
+test("count credits remain available for substantial falls and debits for equal or worse shares on enough evidence", () => {
   assert.equal(judge({ k: 50, n: 200 }, { k: 10, n: 200 }).verdict, "credit");
   assert.equal(judge({ k: 8, n: 10 }, { k: 2, n: 10 }).verdict, "credit");
   assert.equal(judge({ k: 9, n: 10 }, { k: 6, n: 10 }).verdict, "pending");
-  assert.equal(judge({ k: 2, n: 100 }, { k: 2, n: 100 }).verdict, "debit");
-  assert.equal(judge({ k: 2, n: 100 }, { k: 3, n: 100 }).verdict, "debit");
+  assert.equal(judge({ k: 10, n: 100 }, { k: 10, n: 100 }).verdict, "debit");
+  assert.equal(judge({ k: 10, n: 100 }, { k: 12, n: 100 }).verdict, "debit");
   assert.equal(judge({ k: 2, n: 100 }, { k: 1, n: 10 }).verdict, "pending");
   assert.equal(judge({ k: 0, n: 100 }, { k: 1, n: 100 }).verdict, "unmeasurable");
   assert.equal(judge({ k: 1, n: 100 }, { k: 0, n: 0 }).verdict, "pending");
+});
+
+test("a remedy is not judged to have failed while even a perfect one could not yet be credited", () => {
+  // The equal-share judgements on record that filed another rung: before, after, and days since the merge.
+  const early: Array<[ShareWindow, ShareWindow, number]> = [
+    [{ k: 1, n: 1 }, { k: 1, n: 1 }, 0.1],
+    [{ k: 1, n: 16 }, { k: 1, n: 16 }, 0.7],
+    [{ k: 1, n: 110 }, { k: 3, n: 261 }, 3],
+    [{ k: 2, n: 521 }, { k: 3, n: 569 }, 3.2],
+  ];
+  for (const [before, after, days] of early) {
+    const seen = `${before.k}/${before.n} -> ${after.k}/${after.n}`;
+    assert.equal(judge(before, { k: 0, n: after.n }).verdict, "pending", `control: no hits at all would not be a credit either (${seen})`);
+    const result = judgeShareWindows(before, after, days, "check:scan", label);
+    assert.equal(result.verdict, "pending", seen);
+    assert.match(result.reason, /^measuring: /);
+  }
+});
+
+test("a cause that clearly grew after its remedy is a debit before a perfect remedy could be credited", () => {
+  // On record: 3 of 355 rounds before the merge and 14 of 375 after it, in 5.1 days.
+  assert.equal(judge({ k: 3, n: 355 }, { k: 0, n: 375 }).verdict, "pending", "control: a perfect remedy could not be credited yet");
+  assert.equal(judgeShareWindows({ k: 3, n: 355 }, { k: 14, n: 375 }, 5.1, "check:scan", label).verdict, "debit");
+});
+
+test("a full window settles an equal share however sparse its counts are", () => {
+  const equal = [{ k: 1, n: 16 }, { k: 1, n: 16 }] as const;
+  assert.equal(judgeShareWindows(...equal, 13.9, "check:scan", label).verdict, "pending");
+  assert.equal(judgeShareWindows(...equal, 14, "check:scan", label).verdict, "debit");
+  assert.equal(judgeShareWindows({ k: 1, n: 2 }, { k: 1, n: 2 }, 1, "flow", prHoursMetric("flow-remedy", "flow-blocker", []).label).verdict, "debit",
+    "durations keep their own rule");
 });
 
 test("count metrics reject invalid observations without manufacturing a verdict", () => {

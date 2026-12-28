@@ -18,7 +18,8 @@
  *    in equal windows before and after the remedy's BUILD merged (its `Remudero-Task:` trailer, never
  *    the filing PR's merge). A share is volume-invariant, so a quiet fleet is not a fixed cause. Credit
  *    needs a one-sided significant fall; debit needs the after-window to hold at least the evidence the
- *    before-window held with no such fall. Neither is a tuned constant: the bar scales with the cause.
+ *    before-window held with no such fall, and enough rounds that a perfect remedy would have been credited
+ *    (or a significant rise, or a full window). Neither is a tuned constant: the bar scales with the cause.
  * 3. WHAT HAPPENS NEXT ({@link ciFrictionCauseState}). A remedy that did not move the share reopens its
  *    cause one rung up (`ci-friction:<cause>#r<N>`), carrying what the last rung tried and measured; the
  *    third failed rung goes to a person instead of a fourth task.
@@ -148,6 +149,18 @@ function countFallProbability(before: ShareWindow, after: ShareWindow): { pValue
 }
 
 /**
+ * May an equal or worse share be called a failure yet? Both windows grow together from the merge, so equal evidence
+ * alone settled a remedy on one round each side (W1-T19389: 1/1 before, 1/1 after, 0.1 days), when even a perfect one
+ * could not have been credited. A debit waits until no hits at all would have been a credit, until the share rose
+ * significantly, or until the window is full and waiting adds nothing.
+ */
+function countsCanSettle(before: ShareWindow, after: ShareWindow, windowDays: number): boolean {
+  return windowDays * 86_400_000 >= CI_FRICTION_EFFECT_MAX_WINDOW_MS
+    || countFallProbability(before, { k: 0, n: after.n }).significant
+    || (share(after) > share(before) && countFallProbability(after, before).significant);
+}
+
+/**
  * Did the cause's share of fix rounds fall after the remedy merged? Windows are equal: `after` runs from
  * the latest post-merge span ending now, `before` spans the same length ending at the merge (each capped at
  * {@link CI_FRICTION_EFFECT_MAX_WINDOW_MS}).
@@ -174,7 +187,7 @@ export function ciFrictionRemedyEffect(rounds: readonly RemedyRound[], causeKey:
  * The one judgement every remedy effect shares (W1-T9060): a cause's share in a before window against the same share
  * after the merge. No cause in the before window is `unmeasurable`, never a verdict; a significant one-sided fall is a
  * credit. Count metrics use an exact pointwise tail; an inconclusive observed decrease keeps measuring.
- * Equal/worse shares retain the exposure-based debit rule. PR-hours keep their separate duration calculation.
+ * Equal/worse shares are debited on equal exposure, and for counts only once {@link countsCanSettle}. PR-hours keep their separate duration calculation.
  */
 export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windowDays: number, causeKey: string,
   label: { noun: string; share: string; sampleUnit?: "count" }): RemedyEffect {
@@ -200,7 +213,7 @@ export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windo
   // Equal evidence: the after window has seen as many rounds as the before window needed to show
   // the cause `before.k` times. A remedy is never debited on less evidence than it was filed on.
   const expectedAfter = share(before) * after.n;
-  if (expectedAfter >= before.k) return { verdict: "debit", before, after, windowDays, z, reason: `did not fall: ${line}` };
+  if (expectedAfter >= before.k && (label.sampleUnit !== "count" || countsCanSettle(before, after, windowDays))) return { verdict: "debit", before, after, windowDays, z, reason: `did not fall: ${line}` };
   return { verdict: "pending", before, after, windowDays, z, reason: `measuring: ${line}` };
 }
 
