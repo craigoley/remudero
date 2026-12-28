@@ -42103,9 +42103,9 @@ export async function cashReconcileCommand(rest: string[], host: { config?: () =
 const COMMANDS: readonly CommandSpec[] = [
   {
     name: "campaign",
-    syntax: "rmd campaign list | rmd campaign shadow <id>",
-    summary: "List campaigns or preview the shards a campaign would file.",
-    detail: "Read campaign specs in plan/campaigns and the managed repository list from the checkout. List prints each campaign ID and its repository count after opt-outs. Shadow prints the selected campaign's digest and appends one campaign.shadow_pass row to the instance ledger without filing anything.",
+    syntax: "rmd campaign <action>",
+    summary: "List or preview.",
+    detail: "Read campaign specs in `plan/campaigns` and the managed repository list from the checkout. Run `rmd campaign list` to print each campaign ID and its repository count after opt-outs. Run `rmd campaign shadow <id>` to print the selected campaign's digest and append one `campaign.shadow_pass` row to the instance ledger without filing anything.",
   },
   {
     name: "run-task",

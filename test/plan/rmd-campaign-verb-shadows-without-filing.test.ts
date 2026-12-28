@@ -32,13 +32,17 @@ function fixture(t: TestContext) {
   const config = join(fixtureHome, ".config", "remudero", "config.json");
   mkdirSync(dirname(config), { recursive: true });
   writeFileSync(config, JSON.stringify({ root: instanceRoot, claudeBin: process.execPath }));
-  const run = (...args: string[]) => spawnSync(join(REPO_ROOT, "bin", "rmd"), args, {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    timeout: 30_000,
-    env: { ...process.env, HOME: fixtureHome, GH_TOKEN: "fixture", RMD_SELF_SYNC_DONE: "1" },
-  });
-  const campaign = (...args: string[]) => run("campaign", ...args, "--repo-root", checkout);
+  const campaign = (...args: string[]) => {
+    const result = spawnSync(join(REPO_ROOT, "bin", "rmd"), ["campaign", ...args, "--repo-root", checkout], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      // Each filed proof can start with a cold loader cache in its private TMPDIR.
+      timeout: 120_000,
+      env: { ...process.env, HOME: fixtureHome, RMD_SELF_SYNC_DONE: "1" },
+    });
+    assert.ifError(result.error);
+    return result;
+  };
   return { campaign, checkout, config, instanceRoot };
 }
 
@@ -79,7 +83,7 @@ test("campaign refuses invalid invocations and unknown ids before writing the le
   for (const args of [["list", "extra"], ["shadow"], ["shadow", "alpha", "extra"]]) {
     const result = campaign(...args);
     assert.equal(result.status, 2, result.stderr);
-    assert.match(result.stderr, /usage:\n  rmd campaign list \| rmd campaign shadow <id>/);
+    assert.match(result.stderr, /usage:\n  rmd campaign <action>/);
   }
   const result = campaign("shadow", "unknown");
   assert.equal(result.status, 1, result.stderr);
@@ -95,11 +99,15 @@ test("the campaign verb is registered and listed in the regenerated cli referenc
   const { campaign } = fixture(t);
   const help = campaign("--help");
   assert.equal(help.status, 0, help.stderr);
-  const syntax = "rmd campaign list | rmd campaign shadow <id>";
+  const syntax = "rmd campaign <action>";
   assert.ok(help.stdout.includes(syntax));
   const reference = readFileSync(join(REPO_ROOT, "docs", "cli-reference.md"), "utf8");
   assert.ok(reference.includes("### `rmd campaign`\n"));
   assert.ok(reference.includes(`\n\`\`\`\n${syntax}\n\`\`\`\n`));
+  for (const invocation of ["rmd campaign list", "rmd campaign shadow <id>"]) {
+    assert.ok(help.stdout.includes(invocation));
+    assert.ok(reference.includes(invocation));
+  }
 });
 
 test("every verb already in the command table still dispatches to its handler", () => {

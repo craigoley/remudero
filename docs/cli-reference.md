@@ -15,7 +15,7 @@ Every `rmd <command>` this binary dispatches, rendered from the same `COMMANDS` 
 
 ```
 usage:
-  rmd campaign list | rmd campaign shadow <id>   # List campaigns or preview the shards a campaign would file.
+  rmd campaign <action>   # List or preview.
   rmd run-task <task-id> [--allow-stale] [--rerun]   # Dispatch one task from the origin/main plan blob, fetching first.
   rmd review <pr-number> [--repo <name>] [--override-capped-by <name> --override-capped-reason <text>]   # Post remudero-review on a hand-opened PR, materializing a worktree at its head.
   rmd merge-hold [--fix] <engage|release> [--pr <n> [--task <id>]] --by <name> --reason <text> --confirm   # Engage or release an attributable, durable PR or fleet auto-merge hold, or a per-PR fix hold.
@@ -157,13 +157,13 @@ command provably read-only.
 
 ### `rmd campaign`
 
-List campaigns or preview the shards a campaign would file.
+List or preview.
 
 ```
-rmd campaign list | rmd campaign shadow <id>
+rmd campaign <action>
 ```
 
-Read campaign specs in plan/campaigns and the managed repository list from the checkout. List prints each campaign ID and its repository count after opt-outs. Shadow prints the selected campaign's digest and appends one campaign.shadow_pass row to the instance ledger without filing anything.
+Read campaign specs in `plan/campaigns` and the managed repository list from the checkout. Run `rmd campaign list` to print each campaign ID and its repository count after opt-outs. Run `rmd campaign shadow <id>` to print the selected campaign's digest and append one `campaign.shadow_pass` row to the instance ledger without filing anything.
 
 ### `rmd run-task`
 
