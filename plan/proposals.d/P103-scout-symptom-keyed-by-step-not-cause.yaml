@@ -16,6 +16,9 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading): a
 # symptom key that includes a cause class. Its identifier is a proposed name, so a remedy shipped under another name
 # must update this record.
+# R158: W1-T19606 asks to classify 39 escalation issues by refusal reason before a class-wide repair; W1-T19561 (#25058)
+# says connection resets are plausible but unconfirmed for nine payloads; W1-T19518 asks to correlate repeated daemon errors
+# by message, proposal and run before naming a failure.
 id: P103
 title: 'The scout keys a symptom by step name alone, so a merged fix for one cause covers every cause sharing that step'
 status: open
