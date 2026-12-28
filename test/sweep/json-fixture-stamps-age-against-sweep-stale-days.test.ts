@@ -126,7 +126,7 @@ test("W1-T19078 criterion 4: a TypeScript fixture stamp is measured exactly as b
     assert.equal(before.exempt.length, 1);
     assert.equal(before.alreadyExpired.length, 1);
     const helper = "test/helpers/strict-reader.ts";
-    const texts = {
+    const texts: Record<string, string> = {
       ...tree, [FIXTURE]: JSON.stringify({ updated_at: freshStamp(4) }),
       [helper]: `loadJson("${basename(FIXTURE)}");\nconst ownStamp = { updated_at: "${freshStamp(1)}" };`,
     };
