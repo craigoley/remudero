@@ -19,18 +19,19 @@
 //     here by SOURCE assertions, the same technique test/mounts-wiring.test.ts already uses
 //     for an identical "used to be a literal, now reads a table" proof.
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { decideAlertPoll, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { validatePolicy } from "#src/lib/policy.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { headroomPolicyFromCurve } from "../src/run-task.js";
+import { daemonCommand, headroomPolicyFromCurve } from "#src/run-task.js";
 import { loadPolicy, policyPath } from "../src/lib/policy.js";
 import { execWhitelistedProof, type ProofSpawner, type WhitelistedProof } from "../src/lib/review.js";
 import { DEFAULT_PRUNE_GRACE_MS } from "../src/lib/worker.js";
@@ -68,6 +69,55 @@ async function alertPollTicks(t: TestContext, extra: Partial<DaemonDeps>) {
   }, { laneCount: 1 });
   return { rows, calls, sleeps };
 }
+
+test("alertPoll.enabled: daemonCommand reads the switch FROM the loaded policy", async (t) => {
+  const policyFile = policyPath(REPO_ROOT);
+  const committedPolicy = readFileSync(policyFile, "utf8");
+  for (const enabled of [false, true, undefined]) {
+    await t.test(`enabled=${enabled ?? "absent"}`, async (t) => {
+      const { dir } = ownedFixtureDir(t, "policy-alert-poll-command");
+      mkdirSync(join(dir, "state"));
+      const planPath = join(dir, "tasks.yaml");
+      writeFileSync(planPath, "[]\n");
+      const raw = parseYaml(committedPolicy);
+      if (enabled === undefined) delete raw.alertPoll;
+      else raw.alertPoll.enabled.value = enabled;
+      const policyText = stringifyYaml(raw);
+      const originalRead = fs.readFileSync as (...args: unknown[]) => unknown;
+      // Supply operator-edited policy bytes at the filesystem boundary; the command still loads and validates them.
+      const read = t.mock.method(fs, "readFileSync", ((...args: unknown[]) =>
+        args[0] === policyFile ? policyText : originalRead(...args)) as typeof fs.readFileSync);
+      syncBuiltinESMExports();
+      let reached = false;
+      try {
+        const code = await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
+          config: { root: dir, claudeBin: "/bin/true" },
+          repoRoot: REPO_ROOT,
+          startGithubAppRefresh: () => ({ armed: false }),
+          applyMemoryPolicy: () => ({ heap_growing_percent: 10 }),
+          checkStop: () => "test holds boot work",
+          checkPause: () => undefined,
+          readRunChildMode: () => "off",
+          buildSweepHook: () => async () => {},
+          buildSweepLightHook: () => async () => {},
+          runDaemon: async (_plan, deps) => {
+            reached = true;
+            assert.equal(deps.alertPollEnabled, enabled ?? true);
+            const { calls, rows } = await alertPollTicks(t, { alertPollEnabled: deps.alertPollEnabled });
+            assert.deepEqual(calls, enabled === false ? [] : [0]);
+            assert.equal(rows.filter((row) => row.step === "ops.alert_poll").length, enabled === false ? 0 : 1);
+            return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+          },
+        });
+        assert.equal(code, 0);
+        assert.equal(reached, true, "the command must reach the daemon dependency consumer");
+      } finally {
+        read.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  }
+});
 
 test("an enabled alert poll fires on the first idle tick as before", async (t) => {
   for (const extra of [{ alertPollEnabled: SHIPPED.values.alertPoll.enabled }, {}]) {
