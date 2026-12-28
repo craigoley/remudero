@@ -23346,11 +23346,13 @@ async function retroCommand(
 
     // Publication begins only after the local gate passes. A premature owned PR is updated in
     // place by pushing this same branch; the normal path publishes the branch for the first time.
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(worktreePath);
 
     // W1-T1012: append the run trailer after validation (commit-message-only; no tested file
     // changes), then update the same branch atomically before PR creation/body repair.
     if (appendTaskTrailerToCommit(worktreePath, runId)) {
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath, { force: true });
     }
 
@@ -34106,6 +34108,7 @@ async function finishPrivateTriagePublication(publication: PrivateTriagePublicat
       const entry = readFeedbackEntry(worktreePath, feedbackId);
       await observeFeedbackPublication(config.contributorAdmission === undefined ? undefined : { mode: "shadow", record: log },
         entry.contribution ? [entry.contribution] : [], publication.repository, "triage-publication");
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath);
       const message = hostWorktreeGit(worktreePath, ["log", "-1", "--format=%B"]);
       const create = ghPrCreateFillCommand(worktreePath, owner, repo, branch, message.split("\n")[0], undefined, undefined, { log });
@@ -34826,6 +34829,7 @@ async function triageCommandLocked(
     await observeFeedbackPublication(config.contributorAdmission === undefined ? undefined : { mode: "shadow", record: log },
       entry.contribution ? [entry.contribution] : [], `${owner}/${repo}`, "triage-publication");
     triagePushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(worktreePath);
     triagePushed = pushedBranchIds(worktreePath, log);
 
@@ -34860,6 +34864,7 @@ async function triageCommandLocked(
       await proposeFeedbackWithSummary(worktreePath, feedbackId, summarizeDeps, { proposalPr: prUrl });
       hostWorktreeGit(worktreePath, ["add", "-A", "--", "plan/feedback/"], { stdio: "inherit-stdout" });
       hostWorktreeGit(worktreePath, ["commit", "-m", `chore(triage): record proposal_pr for feedback#${feedbackId}`], { stdio: "inherit-stdout" });
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath);
     }
 
@@ -35111,6 +35116,7 @@ async function publishTriageInPlanDestination(i: {
   const filed = parseYaml(readFileSync(join(lane.worktreePath, taskPath), "utf8")) as Array<{ id?: string }> | null;
   const message = triageCommitMessage({ decision, feedbackId, taskId, proposalTaskPath: taskPath, proposalTaskId: filed?.[0]?.id });
   await commitArchitectSide(lane.worktreePath, message, log);
+  // head-postcondition-exempt: publication
   await gitPushRunBranchAsync(lane.worktreePath);
   const pushed = pushedBranchIds(lane.worktreePath, log);
   const prUrl = openTriageSidePr(lane, message, taskId, log, say);
@@ -35130,6 +35136,7 @@ async function publishTriageInPlanDestination(i: {
   }
   const publicMessage = triageCommitMessage({ decision, feedbackId, taskId });
   await commitArchitectSide(view.worktreePath, publicMessage, log);
+  // head-postcondition-exempt: publication
   await gitPushRunBranchAsync(view.worktreePath);
   const publicSide = { worktreePath: view.worktreePath, branch: view.branch, ...i.publicRepository };
   return { prUrls: [prUrl, openTriageSidePr(publicSide, publicMessage, taskId, log, say)], taskPath, pushed };
@@ -35525,6 +35532,7 @@ export async function planCommand(
       }
       const pushedBefore = planPushed;
       planPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
+      // head-postcondition-exempt: filing
       await gitPushRunBranchAsync(worktreePath);
       const pushedNow = pushedBranchIds(worktreePath, log);
       planPushed = pushedBefore === "unknown" || pushedNow === "unknown" ? "unknown" : [...(pushedBefore ?? []), ...(pushedNow ?? [])];
@@ -38550,6 +38558,7 @@ export async function approveCommand(
       materializeAndCommitApproveFragment(worktreePath, payload, `run ${runId}`, branch);
       preflightApprovePush(worktreePath, branch, payload.proposalId);
       approvePushStarted = true;
+      // head-postcondition-exempt: filing
       gitPushRunBranch(worktreePath);
       return branch;
     },
@@ -38568,6 +38577,7 @@ export async function approveCommand(
       preflightApprovePush(ownTree, branch, payload.proposalId);
       approvePushStarted = true;
       try {
+        // head-postcondition-exempt: filing
         gitPushRunBranch(ownTree, { destination: branch });
       } catch (e) {
         if (!isNonFastForwardRejection(e)) throw e;
@@ -38606,6 +38616,7 @@ export async function approveCommand(
         },
         () => log("approve.skill_written", { proposal_id: id, path: relPath }),
       );
+      // head-postcondition-exempt: filing
       gitPushRunBranch(path);
       return branch;
     },
@@ -38643,6 +38654,7 @@ export async function approveCommand(
     if (!removed.ok) throw new Error(`rmd approve: refusing lifecycle action for ${proposalId} — ${removed.reason}`);
     execFileSync("git", ["-C", path, "add", "-A", "--", action.skillPath], { stdio: "inherit" });
     execFileSync("git", ["-C", path, "commit", "-m", skillLifecycleApproveCommitMessage(action, proposalId)], { stdio: "inherit" });
+    // head-postcondition-exempt: filing
     gitPushRunBranch(path);
     return branch;
   };
@@ -39132,6 +39144,7 @@ async function approveBatchCommand(
         { lane: "approve-batch", branch, log });
       batchPushed = "unknown"; // W1-T9488: a push that throws leaves the branch's ids unknowable
       if (deps.progress) deps.progress.pushed = true;
+      // head-postcondition-exempt: filing
       gitPushRunBranch(worktreePath);
       batchPushed = pushedBranchIds(worktreePath, log);
       return branch;
@@ -40270,6 +40283,7 @@ export async function openMainRepairRevertPr(
     const refusalRow = { branch, offending_sha: request.offendingSha, ...anchorEvidence, ...staleProofEvidence };
     return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
       const body = renderMainRepairRevertBody(request, criteria);
+      // head-postcondition-exempt: publication
       await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });
       const subject = request.offendingPr !== undefined ? `revert #${request.offendingPr}` : `revert ${request.offendingSha.slice(0, 12)}`;
       const created = (await fetch(
@@ -40438,6 +40452,7 @@ export async function openMainRatchetRecordPr(
     const gates = request.gates.join(", ");
     await git(["add", "--", ...changed]);
     await git(["commit", "--quiet", "-m", `chore(ci): record the ceiling main crossed at ${head.slice(0, 12)}`, "-m", `Remudero-Task: ${taskId}`]);
+    // head-postcondition-exempt: publication
     await gitPushRunBranchAsync(wt, { stdio: "ignore" });
     const proofs = [...raised].flatMap(([path, rows]) =>
       Object.entries(rows).map(([row, value]) => `- main's ceiling for ${row} is recorded at ${value} | grep: "${row}": ${value} in ${path}`),
