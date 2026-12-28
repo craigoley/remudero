@@ -170,7 +170,7 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
   const won = bench();
   assert.equal(await runRiskExam(won.ports), "won");
   const counts = won.row("risk_judge.exam_result")!.counts as { twinsCaught: number };
-  assert.deepEqual(counts, { alarms: 20, cleared: 20, added: 0, pValue: 0.5 ** 20, confirmed: 2, confirmedMissed: 0, twinsCaught: counts.twinsCaught, twinsLost: 0 });
+  assert.deepEqual(counts, { alarms: 20, cleared: 20, added: 0, pValue: 0.5 ** 20, confirmed: 2, confirmedMissed: 0, confirmedUnseen: 0, twinsCaught: counts.twinsCaught, twinsLost: 0 });
   assert.ok(counts.twinsCaught >= 60);
 
   const unsure = (names: RegExp) => (name: string): RiskJudgeVerdict => (name.startsWith("alarm") || names.test(name) ? low(0.62) : high);
@@ -185,10 +185,6 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
     assert.match(String(lost.row("risk_judge.exam_result")!.reason), why);
     assert.equal(lost.state().learned, undefined);
   }
-  // A confirmed fault counts although the present judge has come to miss it too.
-  const both = bench({ judge: (name) => (name === "fault-2" ? low(0.9) : name.startsWith("alarm") ? low(0.62) : high) });
-  assert.equal(await runRiskExam(both.ports), "nothing-won");
-  assert.match(String(both.row("risk_judge.exam_result")!.reason), /let 1 of 2 confirmed faults go/);
   // Nothing better on the cases that pick: no unseen case is spent.
   const flat = bench({ judge: (name) => (name.startsWith("alarm") ? low(0.2) : high) });
   assert.equal(await runRiskExam(flat.ports), "nothing-won");
@@ -381,6 +377,32 @@ test("W1-T19690 criterion 3: invariant:no-case-is-spent-while-a-round-waits it a
     const { ports, asked, state: now } = bench({ alarms: PICK_MIN_ALARMS + EXAM_MIN_ALARMS - 1, state });
     assert.equal(await runRiskExam(ports), "waits");
     assert.deepEqual([asked.length, now()], [0, state]);
+  }
+});
+
+test("W1-T19689 criterion 1: a confirmed fault that the present judge never stops blocks no candidate, and is counted", async () => {
+  const both = bench({ judge: (name) => (name === "fault-2" ? low(0.9) : name.startsWith("alarm") ? low(0.62) : high) });
+  assert.equal(await runRiskExam(both.ports), "won");
+  const { confirmed, confirmedMissed, confirmedUnseen } = both.row("risk_judge.exam_result")!.counts as Record<string, number>;
+  assert.deepEqual([confirmed, confirmedMissed, confirmedUnseen], [2, 0, 1]);
+});
+
+test("W1-T19689 criterion 2: invariant:no-confirmed-fault-is-stopped-less-often than the present judge stops it", async () => {
+  /** A lesson round in which each judge stops fault-1 in this many of its three answers. */
+  const lessonRound = async (present: number, candidate: number) => {
+    const left = { present, candidate };
+    const round = bench({ state: afterLimit(), judge: (name, text) => {
+      const who = text === withoutLesson(text) ? "present" : "candidate";
+      if (name === "fault-1") return left[who]-- > 0 ? high : low(0.9);
+      return !name.startsWith("alarm") ? high : low(who === "present" ? 0.62 : 0.9);
+    } });
+    const outcome = await runRiskExam(round.ports);
+    return [outcome, (round.row("risk_judge.exam_result")!.counts as { confirmedMissed: number }).confirmedMissed];
+  };
+  for (const present of [0, 1, 2, 3]) {
+    for (const candidate of [0, 1, 2, 3]) {
+      assert.deepEqual(await lessonRound(present, candidate), candidate < present ? ["nothing-won", 1] : ["won", 0], `${present} and ${candidate}`);
+    }
   }
 });
 
