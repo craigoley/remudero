@@ -54,7 +54,8 @@ export function runTscEntry(argv, cwd = process.cwd(), spawn = spawnSync) {
   const routed = extra !== undefined && atGitRoot(cwd);
   if (routed) process.stderr.write(JSON.stringify({ step: 'typecheck.raw_routed', argv }) + '\n');
   const args = routed
-    ? ['--import', join(owner, 'node_modules', 'tsx', 'dist', 'loader.mjs'), join(owner, 'scripts', 'typecheck.mjs'), ...extra]
+    ? ['--import', join(owner, 'node_modules', 'tsx', 'dist', 'loader.mjs'), join(owner, 'src', 'lib', 'static-record-launch.ts'),
+      '--', process.execPath, '--import', join(owner, 'node_modules', 'tsx', 'dist', 'loader.mjs'), join(owner, 'scripts', 'typecheck.mjs'), ...extra]
     : [compiler, ...argv];
   const result = spawn(process.execPath, args, {
     // Either way the compiler runs under the fleet's Go memory limit (TYPECHECK_GOMEMLIMIT) unless one is set.

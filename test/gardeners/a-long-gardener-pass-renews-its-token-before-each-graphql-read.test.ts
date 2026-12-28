@@ -23,13 +23,14 @@ const at = (hoursBefore: number) => fixedClock(STARTED - hoursBefore * HOUR).iso
 
 const repository = (node: unknown) => JSON.stringify({ data: { repository: { p10: node } } });
 const OUTCOME = repository({ state: "MERGED", mergedAt: at(1), closedAt: at(1), mergedBy: { login: "someone" } });
+const NO_PULLS = JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } });
 const INTERVENTIONS = repository({ author: { login: "remudero-fleet" }, state: "OPEN", commits: { nodes: [] }, timelineItems: { nodes: [] } });
 
 /** A managed garden pass whose token was minted at STARTED, with a loop too busy to fire its renewal timer. */
 function harness(t: TestContext, name: "fix-lane" | "flow-remedy") {
   const saved = new Map(ENV_NAMES.map((key) => [key, process.env[key]]));
   t.after(() => { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
-  const shim = ghShim([{ when: "timelineItems", stdout: INTERVENTIONS }, { when: "mergedAt closedAt", stdout: OUTCOME }, { when: "pr list", stdout: "[]" }], { kind: "t18942-gh" });
+  const shim = ghShim([{ when: "timelineItems", stdout: INTERVENTIONS }, { when: "mergedAt closedAt", stdout: OUTCOME }, { when: "pullRequests(first:100", stdout: NO_PULLS }], { kind: "t18942-gh" });
   t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
   Object.assign(process.env, { [GARDENER_ORIGIN_ENV]: gardenerOriginEnv(name, "a5142db1-3dab-4f50-8f8f-a25cfb8e8db1")!, GH_APP_ID: "424242", GH_APP_INSTALLATION_ID: "777",
     GH_APP_PRIVATE_KEY_PATH: "/nonexistent/t18942-app-key.pem", PATH: `${shim.dir}:/usr/bin:/bin`, RMD_GH_CACHE_HOME: `${shim.dir}/cache`, RMD_GH_SHARED_READ_GAP_MS: "0" });
@@ -59,7 +60,7 @@ test("W1-T18942 criterion 1: a fix-lane pass that outlived its token renews it f
   assert.deepEqual(inventory.interventions.read, { ok: true, interventions: [] });
   assert.equal(h.mints(), 2, "the pass's first token, and one renewal");
   const asked = h.shim.calls();
-  for (const read of ["mergedAt closedAt", "timelineItems", "pr list"]) assert.equal(asked.filter((call) => call.includes(read)).length, 1, `the control: ${read} reached GitHub`);
+  for (const read of ["mergedAt closedAt", "timelineItems", "pullRequests(first:100"]) assert.equal(asked.filter((call) => call.includes(read)).length, 1, `the control: ${read} reached GitHub`);
   assert.throws(() => spec.inventory(), /GitHub reads require asynchronous inventory/, "no synchronous read is left to be refused");
 });
 

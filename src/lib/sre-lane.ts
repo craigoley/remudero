@@ -41,6 +41,7 @@ import {
 } from "./incident-templates.js";
 import {
   CONTROL_INTERVENTION_STEPS,
+  chargedByFixLane,
   deriveControlInterventions,
   interventionFieldsOfKey,
   interventionFromLedgerRow,
@@ -662,7 +663,11 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
 
   const feedback = readIncidentFeedback(deps.root, deps.landingStateRoot);
   const openOrigins = feedback.open;
-  const events = [...deps.readEvents()];
+  const routedHere = (key: string | undefined) => {
+    const fields = key === undefined ? undefined : interventionFieldsOfKey(key);
+    return fields === undefined || !chargedByFixLane(fields);
+  };
+  const events = deps.readEvents().filter((e) => routedHere(e.interventionKey));
   // An injected or lagging incident reader may not yet see this pass's writes. Include each once.
   for (const row of flowRows) {
     if (events.some((e) => e.fingerprint === row.fingerprint && e.ts === now && e.message === row.message)) continue;
@@ -675,6 +680,7 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
   // aggregateIncidents counts each key once, so a routing in both is counted once.
   const instanceOf = new Map(events.map((e) => [e.fingerprint, e.instance]));
   for (const routing of keyedRoutingEvidence(deps.stateDir, deps.log)) {
+    if (!routedHere(routing.interventionKey)) continue; // routed before this lane left it to the fix-lane gardener
     events.push({ ...routing, instance: instanceOf.get(routing.fingerprint) ?? deps.root });
   }
   // W1-T13131: no event reaches aggregation, a runbook or a filing without a resolved template.
@@ -1206,9 +1212,10 @@ async function readPullRequestDispositions(stateDir: string, prs: ReadonlySet<nu
 
 /**
  * Derive the control-surface interventions from the ledger, write each new one as an `operator.intervention` row,
- * and route every intervention (control and the PR-surface rows the fix-lane gardener wrote) as ONE
- * `incident.event` of kind `intervention` named by its cause class. The dedupe memory lives beside the fleet-flow
- * store, keyed by {@link interventionKey}: a re-read of the same window never routes a second event.
+ * and route every intervention as ONE `incident.event` of kind `intervention` named by its cause class: the control
+ * ones, and the hand builds the fix-lane gardener recorded. It charges its other pull-request rows itself
+ * ({@link chargedByFixLane}). The dedupe memory lives beside the fleet-flow store, keyed by {@link interventionKey}: a
+ * re-read of the same window never routes a second event.
  */
 export async function routeOperatorInterventions(
   input: FleetFlowInput & { readRoutingHistory?: InterventionRoutingHistory; readDispositions?: DispositionReader; log?: SreLaneInput["log"] },
@@ -1241,7 +1248,7 @@ export async function routeOperatorInterventions(
   const firstRead = new Map<string, number>();
   for (const row of rows) {
     const read = interventionFromLedgerRow(row);
-    if (!read) continue;
+    if (!read || chargedByFixLane(read)) continue;
     const key = interventionKey(read);
     all.set(key, read);
     const tsMs = typeof row.ts === "string" ? Date.parse(row.ts) : undefined;
