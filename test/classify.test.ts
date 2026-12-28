@@ -305,6 +305,29 @@ test("detectUsageLimitRefusal: 8:50pm (UTC) resolves to 20:50Z on the same day",
   assert.equal(detectUsageLimitRefusal(REFUSAL, NOW)?.resetsAtMs, RESET);
 });
 
+test("classify weekly-limit usage refusal: exact text and bare UTC reset", () => {
+  const matched = "You have hit your weekly limit";
+  assert.deepEqual(detectUsageLimitRefusal(matched, NOW), { matched });
+  assert.deepEqual(
+    detectUsageLimitRefusal(`Claude Code returned an error result: ${matched} · resets 8:50pm UTC.`, NOW),
+    { matched, resetsAtText: "8:50pm UTC", resetsAtMs: RESET },
+  );
+  assert.deepEqual(detectUsageLimitRefusal(`${matched} · reset  9pm utc`, NOW), {
+    matched,
+    resetsAtText: "9pm utc",
+    resetsAtMs: Date.parse("2026-08-30T21:00:00.000Z"),
+  });
+
+  assert.equal(detectUsageLimitRefusal("You are approaching your weekly limit · resets 8:50pm UTC", NOW), undefined);
+  assert.equal(detectUsageLimitRefusal(`${matched}s in several categories`, NOW), undefined);
+  for (const zone of ["", " PDT", " UTCish", " UTC+01:00", " UTC -01:00"]) {
+    assert.deepEqual(detectUsageLimitRefusal(`${matched} · resets 8:50pm${zone}`, NOW), {
+      matched,
+      resetsAtText: "8:50pm",
+    });
+  }
+});
+
 test("detectUsageLimitRefusal: pinned Codex subscription refusal families are provider-neutral", () => {
   const refusals = [
     "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again later.",
