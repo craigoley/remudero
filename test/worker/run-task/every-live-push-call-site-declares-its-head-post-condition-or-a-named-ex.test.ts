@@ -2,27 +2,57 @@
 // @census-reads: src/
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "@babel/parser";
-import { traverseFast, type Node } from "@babel/types";
+import { traverseFast, type CallExpression, type Identifier, type Node, type OptionalCallExpression } from "@babel/types";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-function pushCallees(callee: Node): string[] {
+interface CallPath {
+  node: CallExpression | OptionalCallExpression;
+  scope: {
+    getBinding(name: string): { identifier: Identifier; path: { node: Node } } | undefined;
+  };
+}
+
+const { default: traverse } = createRequire(import.meta.url)("@babel/traverse") as {
+  default: (file: ReturnType<typeof parse>, visitors: { "CallExpression|OptionalCallExpression": (path: CallPath) => void }) => void;
+};
+
+function pushCallees(callee: Node, resolve?: (name: string) => Node | undefined): string[] {
   // The implementation lane selects between an injected push and the production helper.
   if (callee.type === "LogicalExpression") {
-    const right = pushCallees(callee.right);
-    return callee.operator === "&&" ? right : [...pushCallees(callee.left), ...right];
+    const right = pushCallees(callee.right, resolve);
+    return callee.operator === "&&" ? right : [...pushCallees(callee.left, resolve), ...right];
   }
   if (callee.type === "ConditionalExpression") {
-    return [...pushCallees(callee.consequent), ...pushCallees(callee.alternate)];
+    return [...pushCallees(callee.consequent, resolve), ...pushCallees(callee.alternate, resolve)];
   }
   const name = (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && !callee.computed
     ? callee.property : callee;
   if (name.type === "Identifier" && (name.name === "gitPushRunBranch" || name.name === "gitPushRunBranchAsync")) {
     return [name.name];
   }
-  return [];
+  const initializer = callee.type === "Identifier" ? resolve?.(callee.name) : undefined;
+  return initializer ? pushCallees(initializer) : [];
+}
+
+function pushBindingInitializer(scope: CallPath["scope"], name: string): Node | undefined {
+  const binding = scope.getBinding(name);
+  if (!binding) return undefined;
+  const declaration = binding.path.node;
+  if (declaration.type === "AssignmentPattern") return declaration.right;
+  const pattern = declaration.type === "VariableDeclarator" ? declaration.id : declaration;
+  if (pattern.type === "ObjectPattern") {
+    // The sweep binds its production default in a destructured dependency object.
+    for (const property of pattern.properties) {
+      if (property.type === "ObjectProperty" && property.value.type === "AssignmentPattern" &&
+          property.value.left === binding.identifier) return property.value.right;
+    }
+  }
+  return declaration.type === "VariableDeclarator" && pattern.type === "Identifier"
+    ? declaration.init ?? undefined : undefined;
 }
 
 function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
@@ -43,18 +73,19 @@ function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
         exemptions.set(line, /^\s*head-postcondition-exempt:\s*(worker-commit|filing|publication)\s*$/.test(comment.value));
       }
     }
-    traverseFast(file, (node) => {
-      if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
-      const names = pushCallees(node.callee);
-      if (names.length === 0) return;
-      const { line } = node.loc!.start;
-      const exemption = exemptions.get(line - 1);
-      const declared = exemption ?? node.arguments.some((arg) => traverseFast(arg, (part) => {
-        if (part.type === "Identifier" && part.name === "expectedHeadSha") return traverseFast.stop;
-      }));
-      if (!declared) {
-        for (const name of new Set(names)) violations.push(`${path}:${line}: ${name}`);
-      }
+    traverse(file, {
+      "CallExpression|OptionalCallExpression"({ node, scope }) {
+        const names = pushCallees(node.callee, (name) => pushBindingInitializer(scope, name));
+        if (names.length === 0) return;
+        const { line } = node.loc!.start;
+        const exemption = exemptions.get(line - 1);
+        const declared = exemption ?? node.arguments.some((arg) => traverseFast(arg, (part) => {
+          if (part.type === "Identifier" && part.name === "expectedHeadSha") return traverseFast.stop;
+        }));
+        if (!declared) {
+          for (const name of new Set(names)) violations.push(`${path}:${line}: ${name}`);
+        }
+      },
     });
   }
   return violations;
@@ -82,9 +113,12 @@ test("an exemption marker with no reason or an unknown reason fails the census",
   const sources = new Map([
     ["src/worker-push.ts", `${marker}\n${call}`],
     ["src/missing.ts", `${marker.replace(/:.*/, ":")}\n${call}`],
+    ["src/no-colon.ts", `${marker.replace(/:.*/, "")}\n${call}`],
     ["src/unknown.ts", `${marker.replace(/:.*/, ": retry")}\n${call}`],
     ["src/bare.ts", "gitPushRunBranch(tree);"],
     ["src/bare-fallback.ts", "await (deps.push ?? gitPushRunBranchAsync)(tree);"],
+    ["src/bare-default.ts", "function checkpoint(push = gitPushRunBranchAsync) {\n  return push(tree);\n}"],
+    ["src/bare-destructured-default.ts", "const { pushImpl: push = gitPushRunBranchAsync } = deps;\npush(tree);"],
     ["src/bare-alternatives.ts", "await (ready ? gitPushRunBranch : deps.push ?? gitPushRunBranchAsync)(tree);"],
     ["src/guarded-with-invalid-marker.ts", "// head-postcondition-exempt: retry\ngitPushRunBranch(tree, { expectedHeadSha });"],
     ["src/separated.ts", "// head-postcondition-exempt: filing\n\ngitPushRunBranch(tree);"],
@@ -93,9 +127,12 @@ test("an exemption marker with no reason or an unknown reason fails the census",
   ]);
   assert.deepEqual(unguardedPushes(sources), [
     "src/missing.ts:2: gitPushRunBranchAsync",
+    "src/no-colon.ts:2: gitPushRunBranchAsync",
     "src/unknown.ts:2: gitPushRunBranchAsync",
     "src/bare.ts:1: gitPushRunBranch",
     "src/bare-fallback.ts:1: gitPushRunBranchAsync",
+    "src/bare-default.ts:2: gitPushRunBranchAsync",
+    "src/bare-destructured-default.ts:2: gitPushRunBranchAsync",
     "src/bare-alternatives.ts:1: gitPushRunBranch",
     "src/bare-alternatives.ts:1: gitPushRunBranchAsync",
     "src/guarded-with-invalid-marker.ts:2: gitPushRunBranch",
@@ -114,7 +151,11 @@ test("a push call that passes expectedHeadSha needs no exemption marker", () => 
 
   const source = [
     'import { gitPushRunBranch, gitPushRunBranchAsync } from "#src/lib/git-push.js";',
-    "function checkpoint(push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync) { return push(tree); }",
+    "function checkpoint(push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync) {",
+    "  function other(push: () => void) { push(); }",
+    "  return push(tree, { expectedHeadSha });",
+    "}",
+    "function unusedDefault(push = gitPushRunBranchAsync) { return push; }",
     "// gitPushRunBranch(tree);",
     "/*",
     "  gitPushRunBranchAsync(tree);",

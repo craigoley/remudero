@@ -262,6 +262,7 @@ async function main(): Promise<void> {
   }
   if (!branchOnOrigin) {
     log("PUSH FALLBACK", "worker in-sandbox push did not land branch → orchestrator pushes outside sandbox");
+    // head-postcondition-exempt: worker-commit
     gitPushRunBranch(worktreePath, { setUpstream: true });
     pushPath = "orchestrator git push OUTSIDE sandbox (in-sandbox push did not land the branch)";
   }

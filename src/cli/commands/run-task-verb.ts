@@ -1641,6 +1641,7 @@ async function commitAndPushRestartCheckpoint(
 }
 
 async function pushRestartCheckpoint(worktreePath: string, push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync): Promise<void> {
+  // head-postcondition-exempt: worker-commit
   await push(worktreePath, { prGates: false });
 }
 
