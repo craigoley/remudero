@@ -135,5 +135,12 @@ test("the number of settled tasks needs a trial to wait for, and the committed l
   }
   assert.equal(parseModelTrials(JSON.stringify({ trials: TRIALS }))[1]!.afterSettled, 10);
   const committed = readModelTrials(REPO_ROOT).find(({ id }) => id === "sonnet-5-6-low-vs-5-5");
-  assert.deepEqual([committed?.after, committed?.afterSettled], ["sonnet-5-6-vs-5-5", 340]);
+  assert.deepEqual([committed?.after, committed?.afterSettled], ["sonnet-5-6-vs-5-5", 200]);
+});
+
+test("the low-effort Sonnet trial takes over at 200 tasks per model and keeps the rules it was registered with", () => {
+  const low = readModelTrials(REPO_ROOT).find(({ id }) => id === "sonnet-5-6-low-vs-5-5")!;
+  assert.equal(low.afterSettled, 200);
+  assert.deepEqual(low.decision, { nonInferiorityMargin: 0.1, confidence: 0.9, minPerArm: 20, horizonHours: 48, stopOn: "2027-03-15",
+    clearlyBetterMaxCostRatio: 3 });
 });

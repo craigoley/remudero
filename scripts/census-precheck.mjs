@@ -1887,6 +1887,13 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
     remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
+  // W1-T19769: the suite compares the daemon's optional ports with the command that sets them.
+  { testFile: "test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts", gitFree: true,
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/daemon.ts", "src/cli/commands/daemon.ts", "test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts",
+    ].includes(p)) && readHead?.("test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts") != null,
+    remedy: "set the port in src/cli/commands/daemon.ts or remove it; an entry goes when its port is set or gone" },
   // W1-T19438: the suite walks every tracked Python file, so any branch that changes one can turn it red.
   { testFile: "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts",
     // A fixture tree that never had the suite starts no child.
