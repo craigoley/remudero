@@ -20,7 +20,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 export const WORKER_PAPERCUT_STEP = "worker.papercut";
 const ACCEPTED_FILING_STEP = "task_files_landing.opened";
 const LANDING_CLASS = "file-root-cause";
-const SHADOW_MS = 7 * 24 * 60 * 60 * 1_000;
+const DAY_MS = 24 * 60 * 60 * 1_000;
+const SHADOW_MS = 7 * DAY_MS;
 
 type PapercutTool = { name: string; owner: string };
 export type PapercutToolResolver = (name: string, provider?: string) => PapercutTool | undefined;
@@ -282,7 +283,16 @@ async function readPapercutInventory(
   return { shadow, recurring, unshared, unfiled };
 }
 
-function renderFiling(state: PapercutAction, taskId: string): string {
+/** How long a filed papercut may wait for its builder and still find the rows of the runs it cites. */
+const EVIDENCE_WAIT_DAYS = SHADOW_MS / DAY_MS;
+
+/** Every ledger row of the cited runs, over a trailing window that still reaches the oldest of them. */
+function citedRunRows(runs: ReportingRuns, nowMs: number): { run_ids: string[]; window_days: number } {
+  const oldestMs = Math.min(nowMs, ...[...runs.values()].map(({ day }) => Date.parse(day)).filter(Number.isFinite));
+  return { run_ids: [...runs.keys()].sort(), window_days: Math.ceil((nowMs - oldestMs) / DAY_MS) + EVIDENCE_WAIT_DAYS };
+}
+
+function renderFiling(state: PapercutAction, taskId: string, nowMs: number): string {
   const { tool, symptom, runs, fingerprint } = state.finding;
   const reports = [...runs].sort(([a], [b]) => a.localeCompare(b)).map(([run, { provider, day }]) => `${run} (${provider}, ${day})`);
   const regressionTitle = `${taskId}: reproduces and resolves the recurring ${tool.name} problem (${symptom})`;
@@ -293,6 +303,7 @@ function renderFiling(state: PapercutAction, taskId: string): string {
     title: `Fix the recurring worker tool problem with ${tool.name}: ${symptom}`,
     origin: state.origin,
     files: [tool.owner, regressionFile],
+    ledgerEvidence: citedRunRows(runs, nowMs),
     cost: runs.size,
     design: `Every cited run reported ${symptom} for ${tool.name}. Reproduce that symptom with an isolated regression test, starting from how the cited runs used the tool, and fix its cause. Return to the plan for rescoping if the observations prove distinct causes or a different owner.`,
     rationale: [
@@ -360,7 +371,7 @@ export function papercutGardenSpec(
         const taskId = heldIds?.[index];
         if (!taskId) throw new Error("papercuts: task ID was not reserved");
         const path = join("plan", "tasks.d", `${taskId}-papercut-${filingKey(action.finding.fingerprint)}.yaml`);
-        writeAtomic(join(workspace.root, path), renderFiling(action, taskId));
+        writeAtomic(join(workspace.root, path), renderFiling(action, taskId, clock.now()));
         return { path, origin: action.origin };
       });
       return {
