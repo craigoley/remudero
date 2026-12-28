@@ -1483,7 +1483,11 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   }
   if (minimum && Number(minimum[1]) === 0) return "the minimum match count must be a positive integer";
   const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
-  if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  if (!withPath) {
+    return absent
+      ? "a `grep-absent:` proof needs an explicit `in <path>` clause naming the file to search"
+      : "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  }
   const path = withPath[2];
   if (path.includes("..")) return `target \`${path}\` traverses out of the checkout (\`..\`)`;
   if (isAbsolute(path)) return `target \`${path}\` is an absolute path — a proof may only read files the PR head contains`;
