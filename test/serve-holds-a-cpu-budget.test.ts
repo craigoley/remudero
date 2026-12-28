@@ -12,7 +12,8 @@ import {
   evaluateIncidentInvariants, SERVE_CPU_BUDGET_RULE_ID, SERVE_CPU_BUDGET_STEP, SERVE_STEADY_CPU_BUDGET_CORES,
 } from "#src/lib/incident-invariants.js";
 import { readServeCpuLevel, SERVE_CPU_LEVEL_FILE } from "#src/lib/serve-cpu-level.js";
-import { cgroupCpuUsageUsec, createServeSupervisor, procCpuConsumers, SERVE_CPU_PROFILE_OVER_CORES, type GenerationProcess, type PreparedSlot, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
+import { cgroupCpuUsageUsec, procCpuConsumers, SERVE_CPU_PROFILE_OVER_CORES } from "#src/lib/serve-cpu-meter.js";
+import { createServeSupervisor, type GenerationProcess, type PreparedSlot, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
 import { GENERATION_MESSAGES, type GenerationMessage } from "#src/lib/serve-generation.js";
 import { SERVE_THREAD_PROFILE_STEP } from "#src/lib/serve-thread-profile.js";
 

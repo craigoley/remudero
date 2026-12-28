@@ -33,7 +33,7 @@ import { FIELD_TRIALS_REFRESH_STEP } from "./field-trials-refresh.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GARDEN_PASS_STEP } from "./garden-registry.js";
 import { openLedgerUnion } from "./ledger-union.js";
-import { framePlace } from "./log-request.js";
+import { framePlace } from "./frame-place.js";
 import { DAEMON_LOOP_STALL_STEPS, THREAD_USE_FRAMES, THREAD_USE_ROW_MS } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_ONE_IN, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
 import { SERVE_CPU_LEVEL_FILE, type ServeCpuLevel } from "./serve-cpu-level.js";
@@ -371,13 +371,13 @@ export function describe({ reason, kind, part, unit, now, level, cores }: CpuFin
   return reason === "steady" ? `${kind}: ${part}, ${s(now)} each ${unit}, ${round(cores)} cores` : `${kind}: ${part} is dearer, ${s(level)} to ${s(now)} each ${unit}, ${round(cores)} cores`;
 }
 
-/** The code that turns CPU into one kind's figures. */
+/** The code that turns CPU into one kind's figures: small files, so that a change to other code forgets nothing. */
 function countedBy(kind: string): string[] {
-  const names = "src/lib/loop-stall-profiler.ts", places = "src/lib/log-request.ts";
+  const names = "src/lib/loop-stall-profiler.ts", places = "src/lib/frame-place.ts";
   if (kind === "daemon") return [names, places];
   if (kind.startsWith("child: ")) return ["src/lib/run-child-cpu.ts", names, places];
   if (kind === "container") return ["src/lib/container-cpu-census.ts", "src/lib/started-processes.ts"];
-  return kind === "serve" ? ["src/lib/serve-supervisor.ts"] : ["src/lib/garden-child-cpu.ts"];
+  return kind === "serve" ? ["src/lib/serve-cpu-meter.ts"] : ["src/lib/garden-child-cpu.ts"];
 }
 
 /** Forgets what each kind measured before the code that counts it last changed, the day that ran both included. */
