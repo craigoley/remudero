@@ -155,18 +155,22 @@ test("an answer to a site decision goes to the site route and drops the decision
   ].map((r) => `${JSON.stringify({ ts: new Date(T0).toISOString(), ...r })}\n`).join(""));
   const { site } = nowOf(t, f);
   const before = site().decisions;
-  assert.equal(before.length, 2, "control: both escalations are open decisions first");
+  assert.equal(before.length, 3, "MANUAL offers two answers and BLOCKED offers one");
   const manual = before.find((d) => d.kind === "manual_approval")!;
-  const handled = before.find((d) => d.kind === "escalation")!;
+  const handled = before.find((d) => d.kind === "escalation" && d.taskId === "SITE-T2")!;
+  const manualHandled = before.find((d) => d.kind === "escalation" && d.taskId === "SITE-T1")!;
+  assert.equal(manualHandled.answer.path, "/v1/i/site/escalation/mark-handled");
+  assert.equal(manualHandled.answer.fields.issueUrl, MANUAL_URL);
   assert.equal(manual.answer.path, "/v1/i/site/manual/approve");
   await withServer(f.deps, async (url) => {
     const approved = await answer(url, manual, {});
     assert.equal(approved.status, 200, await approved.clone().text());
+    assert.deepEqual(site().decisions, [handled], "approving MANUAL drops both of its answers and leaves BLOCKED open");
     const marked = await answer(url, handled, { disposition: "acted" });
     assert.equal(marked.status, 200, await marked.clone().text());
   });
   assert.deepEqual([...f.closed].sort(), [MANUAL_URL, BLOCKED_URL]);
   assert.deepEqual(steps(siteLedger).filter((s) => s.startsWith("panel.")), ["panel.manual_approved", "panel.escalation_marked_handled"], "the answers land in the site's own ledger");
   assert.deepEqual(steps(f.coreLedger).filter((s) => s.startsWith("panel.")), [], "core's ledger records nothing");
-  assert.deepEqual(site().decisions, [], "both decisions leave the site's body");
+  assert.deepEqual(site().decisions, [], "both escalations' answers leave the site's body");
 });

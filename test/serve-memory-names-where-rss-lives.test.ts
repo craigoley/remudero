@@ -275,7 +275,8 @@ function fleet(t: { after: (fn: () => void) => void }, serveMemory: ServeDeps["s
 
 test("W1-T5355: serve's sample names each worker heap, every instance analytics cache, the goal board and the unattributed remainder", async (t) => {
   const timer = manualTimer();
-  const projector: TrackedWorker = { kind: "read-model-worker:spawn", thread: fakeThread(7, heapOf(900 * MB)) };
+  const thread = Object.assign(fakeThread(7, heapOf(900 * MB)), { cpuUsage: async () => ({ user: 7_000, system: 300 }) });
+  const projector: TrackedWorker = { kind: "read-model-worker:spawn", thread };
   const { deps, rows } = fleet(t, { ...timer, usage: () => USAGE, headroom: headroomAt(0.5), workers: () => [projector] });
   const server = buildServeServer(deps);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -300,7 +301,8 @@ test("W1-T5355: serve's sample names each worker heap, every instance analytics 
   const holders = samples[0].holders as HolderReading[];
   const byName = new Map(holders.map((holder) => [holder.name, holder]));
   assert.deepEqual(byName.get("worker-heap:read-model-worker:spawn"), {
-    name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB, parts: { "thread-7": { entries: 1, bytes: 900 * MB } },
+    name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB,
+    parts: { "thread-7": { entries: 1, bytes: 900 * MB, cpu_user_us: 7_000, cpu_system_us: 300 } },
   });
   assert.equal(byName.get("analytics:site")?.kind, "refreshable", "the site instance's analytics cache is named and sheddable");
   assert.equal(byName.get("goal-board")?.kind, "measured");
