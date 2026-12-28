@@ -345,6 +345,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/scout-repeats.ts:heldOn", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/scout-repeats.ts:latestDays", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/scout-repeats.ts:repeatReading", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
+  { reader: "lib/selector-shadow-gardener.ts:readSelectorShadowObservations", class: "union", steps: ["selector-shadow.observation"], reason: ARCHIVED },
   { reader: "lib/serve.ts:trackGithubCredentialState", class: "display", steps: ["github_app.token_refresh_failed", "github_app.token_refreshed"], reason: "now-page facts only" },
   { reader: "lib/spend-per-merged.ts:isSpendPerMergedInput", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
   { reader: "lib/spend-per-merged.ts:latestSpendPerMergedRow", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
