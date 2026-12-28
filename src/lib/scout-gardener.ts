@@ -121,6 +121,20 @@ export interface ScoutSymptom {
   repeat?: RepeatFault;
   /** W1-T18977: another test, on main or claimed by a task record, already has the name this step gives. */
   nameTaken?: boolean;
+  /** The scout's own earlier fixes of this step that merged, newest first. The step is back, so none of them ended it. */
+  earlier?: ScoutEarlierFix[];
+}
+
+/** One merged fix of a step that came back. */
+export interface ScoutEarlierFix {
+  task: string;
+  commit: string;
+  /** The UTC day it merged. */
+  merged: string;
+  /** The rows its own record counted when it was filed. */
+  rows?: number;
+  /** Whether its record quoted a reason today's rows still give; absent when it quoted none. */
+  sameReason?: boolean;
 }
 
 type ScoutFilingSymptom = Omit<ScoutSymptom, "reasons"> & { reasons?: string[] };
@@ -164,6 +178,8 @@ export interface ScoutSources {
   /** Task id → the instant its merge reached main, for merges since the given instant. `credited` holds the tasks whose plan record says merged. */
   mergedTasks: (sinceIso: string, credited: ReadonlySet<string>) => ReadonlyMap<string, number>;
   mergedLastDay: () => number;
+  /** Of these tasks, those whose build is on main, with the commit and the UTC day it merged, however long ago. */
+  mergedCommits: (ids: readonly string[]) => ReadonlyMap<string, { commit: string; merged: string }>;
   /** Steps a gardener's own scorecard already prices: covered by definition. */
   pricedSteps: () => ReadonlySet<string>;
   fileExists: (path: string) => boolean;
@@ -624,6 +640,46 @@ const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
 const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<unknown> =>
   new Set(rows.filter((r) => rowMs(r) >= nowMs - SCOUT_WINDOW_MS && rowMs(r) <= nowMs).map((r) => r.step));
 
+const REASONS_LEAD = "The rows say: ";
+
+/**
+ * Each symptom with the scout's merged fixes of the same step. MEASURED 2026-12-28: of 44 scout fixes merged before 10
+ * December, 20 had their step filed again, most of them 30 days or more later, and one new record in 17 named the fix that
+ * had not held. A builder that is not told repeats it. An investigation changed no source, so it is no earlier fix.
+ */
+function withEarlierFixes(sources: ScoutSources, plan: PlanInventory, symptoms: ScoutSymptom[]): ScoutSymptom[] {
+  const origins = new Set(symptoms.map((s) => scoutOrigin(s.step)));
+  const tried = plan.all.filter((t) => t.origin !== undefined && origins.has(t.origin) && !isScoutInvestigation(t));
+  if (tried.length === 0) return symptoms;
+  const commits = sources.mergedCommits(tried.map((t) => t.id));
+  return symptoms.map((symptom) => {
+    const earlier = tried.flatMap((t): ScoutEarlierFix[] => {
+      const build = t.origin === scoutOrigin(symptom.step) ? commits.get(t.id) : undefined;
+      if (build === undefined) return [];
+      const rows = / landed (\d+) ledger rows /.exec(t.title)?.[1];
+      const quoted = t.rationale?.split("\n").find((line) => line.trimStart().startsWith(REASONS_LEAD));
+      return [{ task: t.id, ...build, ...(rows === undefined ? {} : { rows: Number(rows) }),
+        ...(quoted === undefined || symptom.reasons.length === 0 ? {}
+          : { sameReason: symptom.reasons.some((reason) => withoutIds(quoted).includes(withoutIds(JSON.stringify(reason)))) }) }];
+    }).sort((a, b) => b.merged.localeCompare(a.merged) || b.task.localeCompare(a.task));
+    return earlier.length === 0 ? symptom : { ...symptom, earlier };
+  });
+}
+
+/** A reason without its numbers and commit ids: the same failure on another pull request is not a new reason. */
+const withoutIds = (reason: string): string => reason.replace(/\b[0-9a-f]{7,40}\b|\d+/g, "#");
+
+/** What a record says about the fixes that did not hold, so its builder does not repeat one. An investigation fixes nothing. */
+const earlierLines = (earlier: readonly ScoutEarlierFix[], total: number, investigation: boolean): string[] => [
+  `This step was fixed before and came back. ${earlier.map((fix) => `${fix.task} merged on ${fix.merged} as ${fix.commit}` +
+    (fix.rows === undefined ? "" : `, filed at ${fix.rows} rows in ${WINDOW_DAYS} days against ${total} now`) +
+    (fix.sameReason === undefined ? "" : fix.sameReason ? ", and its record quoted a reason the rows still give"
+      : ", and its record quoted none of the reasons the rows give now")).join("; ")}.`,
+  `Before you ${investigation ? "name the writer" : "change anything"}, read ${earlier.length === 1 ? "that change and its test" : "those changes and their tests"} (\`git show ${earlier[0]!.commit}\`). ` +
+    (investigation ? "The rows went on, so it may have changed code that does not write them."
+      : "Then say in the pull request why the rows went on: the change never ran where the rows are written, it covered another cause, it was reverted, or the cause is new. Your test must cover the case it left open."),
+];
+
 export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const nowMs = sources.clock.now();
   const plan = sources.plan();
@@ -650,7 +706,8 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
   const blocked = unprioritizedShare > SCOUT_UNPRIORITIZED_SHARE_BOUND;
   const claimed = new Set(plan.all.flatMap((t) => testNames(t.files ?? [])));
-  const selected = blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s));
+  const selected = withEarlierFixes(sources, plan,
+    blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s)));
   // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
@@ -726,7 +783,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
   const acceptance = investigation
     ? [{ claim: investigationClaim(symptom.step), proof: `grep: test("${taskId}: the writer of ${symptom.step} is located and named" in ${testPath}` }]
     : [{
-      claim: `${symptom.step} stops recurring: its cause is fixed rather than its rows hidden`,
+      claim: `${symptom.step} stops recurring: ${symptom.earlier ? `the case that ${symptom.earlier.map((fix) => fix.task).join(" and ")} left open` : "its cause"} is fixed rather than its rows hidden`,
       proof: `grep: test("${taskId}: ${symptom.step} no longer recurs" in ${testPath}`,
     }];
   return renderMachineShard({
@@ -749,7 +806,8 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
     rationale: [
       ...(repeat ? [...repeatLines(repeat), "The staged ledger rows are this daemon's own; the rows of another daemon named above are not among them."] : [symptom.overTarget ? `Every row of the ledger step ${symptom.step} says a measured value is above its own target, and it landed ${symptom.total} rows, some on each of the trailing ${WINDOW_DAYS} days. Bring the value back under the target; a higher target or a dropped row is not a fix.`
         : `The ledger step ${symptom.step} carries a failure shape and landed rows in both halves of the trailing ${SCOUT_WINDOW_MS / 86_400_000} days: ${symptom.older} in the older half, ${symptom.newer} in the newer.`]),
-      ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured" : "The rows say"}: ${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
+      ...(symptom.reasons?.length ? [`${symptom.overTarget ? "The newest row measured: " : REASONS_LEAD}${symptom.reasons.map((reason) => JSON.stringify(reason)).join("; ")}`] : []),
+      ...(symptom.earlier ? earlierLines(symptom.earlier, symptom.total, investigation) : []),
       ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
@@ -845,6 +903,31 @@ export function readMergedTasks(repoRoot: string, sinceIso: string, credited: Re
   return new Map([...merged, ...titled]);
 }
 
+/** The newest main commit whose `Remudero-Task:` trailer names each of `ids`: unlike readMergedTasks, with no limit on its age. */
+export function readMergedCommits(repoRoot: string, ids: readonly string[]): Map<string, { commit: string; merged: string }> {
+  const wanted = ids.filter((id) => /^W\d+-T\d+$/.test(id));
+  const found = new Map<string, { commit: string; merged: string }>();
+  if (wanted.length === 0) return found;
+  const git = (args: string[]) => hostWorktreeGit(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
+  let ref = "HEAD";
+  try {
+    git(["rev-parse", "--verify", "--quiet", "origin/main"]);
+    ref = "origin/main";
+  } catch {
+    // origin/main is absent here (a fresh clone or a fixture repo): HEAD's history answers, as in readMergedTasks.
+  }
+  const out = git(["log", ref, "-E", `--grep=^Remudero-Task: *(${wanted.join("|")}) *$`, "--format=%x01%h %cI%n%B"]);
+  for (const chunk of out.split("\u0001")) {
+    const [head, ...body] = chunk.split("\n");
+    const [commit, at] = (head ?? "").split(" ");
+    if (!commit || !at) continue;
+    for (const m of body.join("\n").matchAll(/^Remudero-Task:\s*(\S+)\s*$/gm)) {
+      if (!found.has(m[1]!)) found.set(m[1]!, { commit, merged: iso(Date.parse(at)).slice(0, 10) });
+    }
+  }
+  return found;
+}
+
 export function scoutGardenSpec(
   deps: GardenerDeps,
   sources: Partial<ScoutSources> & Pick<ScoutSources, "mintTaskId">,
@@ -865,6 +948,7 @@ export function scoutGardenSpec(
     },
     mergedTasks: (since, credited) => readMergedTasks(deps.repoRoot, since, credited),
     mergedLastDay: () => readMainHistory(deps.repoRoot, iso(clock.now() - 24 * 3_600_000)).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
+    mergedCommits: (ids) => readMergedCommits(deps.repoRoot, ids),
     pricedSteps: () => new Set(CI_FRICTION_LEDGER_STEPS),
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
     ...sources,
@@ -953,6 +1037,7 @@ export function scoutGardenSpec(
       merge_budget: i.budget, open: i.openQueue, unprioritized_share: Math.round(i.unprioritizedShare * 1000) / 1000, blocked: i.blocked,
       survival: i.tracked,
       ...(i.repeats.length > 0 ? { repeats: i.repeats } : {}),
+      ...(i.selected.some((s) => s.earlier) ? { returned: i.selected.flatMap((s) => (s.earlier ? [{ step: s.step, earlier: s.earlier.map((fix) => fix.task) }] : [])) } : {}),
       // Absent while the plan holds no such draft, so a scorecard with none is the one it always was.
       ...(i.testOnlyDrafts.total > 0 ? { test_only_fix_drafts: i.testOnlyDrafts } : {}),
     }),
