@@ -14961,10 +14961,9 @@ export async function ciLearningCommandWithDestination(
   const opsOrigins = [...await (ports.opsOrigins ?? ciLearningOpsOrigins)(stateRoot), ...(destination ? ciLearningStagedOrigins(stateRoot) : [])];
   const code = await command(rest, { ...prepared, opsOrigins, ...(landShards ? { landShards } : {}) });
   if (destination && drafts.length > 0) {
-    const log = (step: string, fields: Record<string, unknown> = {}) =>
-      appendLedger(join(stateRoot, "state", LEDGER_FILENAME), { run_id: `CI-LEARNING-${process.pid}`, task_id: "DAEMON", step, ...fields });
     try {
-      printCiLearningFiling(await (ports.file ?? fileCiLearningInDestination)(drafts, destination, opsOrigins, ciLearningDestinationDeps(stateRoot, repoRoot, log)), "the private plan");
+      const deps = ciLearningDestinationDeps(stateRoot, repoRoot, `CI-LEARNING-${process.pid}`);
+      printCiLearningFiling(await (ports.file ?? fileCiLearningInDestination)(drafts, destination, opsOrigins, deps), "the private plan");
     } catch (e) {
       console.error(ciLearningNotFiled(e));
     }
@@ -25795,7 +25794,8 @@ export interface CiLearningCadenceRunnerResult extends CiLearningCadenceRunResul
 }
 
 /** How this process files a lesson in the private plan: one id minter, whose ids go back when the landing refuses the record. */
-export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, log: (step: string, fields?: Record<string, unknown>) => void): CiLearningDestinationDeps {
+export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, runId: string): CiLearningDestinationDeps {
+  const log = (step: string, fields: Record<string, unknown> = {}) => appendLedger(join(stateRoot, "state", LEDGER_FILENAME), { run_id: runId, task_id: "DAEMON", step, ...fields });
   const minter = ciLearningTaskIdMinter(checkoutRoot, log);
   return { stateRoot, checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason) };
 }
@@ -25884,11 +25884,10 @@ export function buildCiLearningCadenceRunner(deps: {
     let git: CiLearningFilingResult["git"];
     if (filingError === undefined && (result.drafts.length > 0 || (!destination && pendingOrigins.length > 0))) {
       try {
-        const log = (step: string, fields: Record<string, unknown> = {}) =>
-          appendLedger(join(deps.root, "state", LEDGER_FILENAME), { run_id: `CI-LEARNING-${at.getTime()}`, task_id: "DAEMON", step, ...fields });
-        const mintTaskId = deps.mintTaskId ?? ciLearningTaskIdMinter(deps.checkoutRoot, log);
+        const mintTaskId = deps.mintTaskId ?? ciLearningTaskIdMinter(deps.checkoutRoot, (step, fields) =>
+          appendLedger(join(deps.root, "state", LEDGER_FILENAME), { run_id: `CI-LEARNING-${at.getTime()}`, task_id: "DAEMON", step, ...fields }));
         const filing: CiLearningFilingResult = destination
-          ? await (deps.fileInDestination ?? fileCiLearningInDestination)(result.drafts, destination, idempotencyOrigins, ciLearningDestinationDeps(deps.root, deps.checkoutRoot, log))
+          ? await (deps.fileInDestination ?? fileCiLearningInDestination)(result.drafts, destination, idempotencyOrigins, ciLearningDestinationDeps(deps.root, deps.checkoutRoot, `CI-LEARNING-${at.getTime()}`))
           : deps.fileShards
           ? deps.fileShards(result.drafts, deps.checkoutRoot, {
               mintTaskId,

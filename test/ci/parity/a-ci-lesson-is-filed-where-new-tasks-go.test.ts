@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { ciLearningDestination, fileCiLearningInDestination, withDestinationLessons } from "#src/lib/ci-learning-destination.js";
@@ -13,7 +13,7 @@ import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { subsystemsOf } from "#src/lib/task-linter.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { buildCiLearningCadenceRunner, ciLearningCommandWithDestination } from "#test/helpers/run-task-test.js";
+import { buildCiLearningCadenceRunner, ciLearningCommandWithDestination, ciLearningDestinationDeps } from "#test/helpers/run-task-test.js";
 
 const PLAN = { owner: "acme", repo: "private-plan" };
 const put = (root: string, rel: string, text: string): void => {
@@ -142,6 +142,16 @@ test("a landing that carries nothing says why for every draft it was given", asy
     gh: () => "[]", planPrPreflight: async () => ({ ok: false, failures: [{ check: "lint-plan", firstLine: "the public plan is closed" }], unreadable: [] }),
   }));
   assert.match(pub.error!, /the public plan is closed/, "the public landing says why too");
+});
+
+test("a filing's rows reach the ledger under its own run", async (t) => {
+  const { dir } = ownedFixtureDir(t, "ci-lesson-rows");
+  const deps = ciLearningDestinationDeps(dir, dir, "CI-LEARNING-1");
+  await deps.releaseTaskId("W1-T96001", "an id this run never held");
+  deps.log("ci_lesson.fixture", { landed: 1 });
+  deps.log("ci_lesson.bare");
+  const rows = readFileSync(join(dir, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(rows.map((r) => [r.run_id, r.step, r.landed]), [["CI-LEARNING-1", "ci_lesson.fixture", 1], ["CI-LEARNING-1", "ci_lesson.bare", undefined]]);
 });
 
 test("a lesson filed in the private plan is judged with the public ones", async (t) => {
