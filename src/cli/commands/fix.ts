@@ -680,6 +680,10 @@ export interface GeneratorFixResult {
   carriedOverlap?: string[];
   /** The pre-commit scope judgment refused the staged output. */
   scopeRefusal?: string;
+  /** W1-T19543: the refused output's paths, put back so the ordinary round starts from the tree it was given. */
+  discardedPaths?: string[];
+  /** Why the refused output could not be put back. */
+  discardError?: string;
   /**
    * Set only when a generator ran clean but its own `--check` still failed: a real failure. Nothing is committed, and the
    * caller falls through to the ordinary fix rung rather than retry this short-circuit forever.
@@ -975,6 +979,21 @@ async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
     }
   }
   return out;
+}
+
+/**
+ * W1-T19543: put back every path the generator changed after its commit was refused, and leave the paths that were dirty before it ran.
+ * Left in place, that output reads as a foreign edit at the first worker turn, so each round stood down and the sweep dispatched it again.
+ */
+async function discardGeneratorOutput(cwd: string, carried: ReadonlyMap<string, string>): Promise<string[]> {
+  const paths = [...(await dirtyPathDigests(cwd)).keys()].filter((path) => !carried.has(path));
+  if (paths.length === 0) return [];
+  const git = (...args: string[]) => hostWorktreeGitAsync(cwd, ["--literal-pathspecs", ...args]);
+  const tracked = (await git("ls-files", "-z", "--", ...paths)).split("\0").filter(Boolean);
+  if (tracked.length > 0) await git("restore", "--worktree", "--", ...tracked);
+  const known = new Set(tracked), created = paths.filter((path) => !known.has(path));
+  if (created.length > 0) await git("clean", "-fq", "--", ...created);
+  return paths;
 }
 
 export function fixCommandHelpers(host: FixCommandHost) {
@@ -1339,7 +1358,13 @@ async function runGeneratorFixForCiFailures(opts: {
     });
   } catch (error) {
     if (error instanceof GeneratorScopeRefusedError) {
-      return { applied: false, generators, scopeRefusal: error.message };
+      const refused = { applied: false, generators, scopeRefusal: error.message };
+      if (carried === undefined) return refused;
+      try {
+        return { ...refused, discardedPaths: await discardGeneratorOutput(opts.worktreePath, carried) };
+      } catch (discardError) {
+        return { ...refused, discardError: String(discardError) };
+      }
     }
     // W1-T15825: the commit found the generator's output on a path the worker left dirty — it cannot say whose bytes those are, so nothing is published.
     const paths = (error as { paths?: unknown } | null)?.paths;
@@ -5600,10 +5625,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         },
       });
       if (generatorResult.scopeRefusal !== undefined) {
-        // Preserve the refused output for inspection and let the next iteration take the ordinary rung.
+        // The refused output is put back, so the next iteration takes the ordinary rung from the tree this round was given.
         generatorScopeRefused = true;
+        lastGateSnapshot = undefined; // No worker turn followed this gate, so an unchanged tree isn't a strike that changed nothing.
         generatorPush = "refused";
-        deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: gateRoundStartSha, reason: generatorResult.scopeRefusal });
+        deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: gateRoundStartSha, reason: generatorResult.scopeRefusal,
+          ...(generatorResult.discardedPaths ? { discarded_paths: generatorResult.discardedPaths } : {}),
+          ...(generatorResult.discardError ? { discard_error: generatorResult.discardError } : {}) });
         deps.log("fix.done", { site: "rung.generator_fix", head_sha: gateRoundStartSha, subtype: "commit_refused" });
       }
       if (generatorPush === "refused") continue;
