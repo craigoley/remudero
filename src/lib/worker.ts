@@ -237,6 +237,7 @@ import {
   type EconomyFirstReason,
   type ProviderCapacity,
   OPENWEIGHT_FUNCTIONS,
+  writeScopeRefusal,
   ProviderCapacityBlockedError,
   type ProviderSelection,
   type ProviderMixing,
@@ -1320,7 +1321,7 @@ export interface SpawnWorkerArgs {
    * `bypassPermissions` (claude-code#20946), whereas a disallowed tool is never presented to the model at all. Default
    * UNRESTRICTED for the caller (W1-T2591); the claude.ai account-connector denies are merged in on every spawn (W1-T9489). */
   disallowedTools?: readonly string[];
-  /** W1-T15434: worktree directories `Write` is limited to on a Claude spawn; absent adds no limit. */
+  /** W1-T15434: worktree directories `Write` is limited to on Claude and cash spawns; absent adds no limit. */
   writeScope?: readonly string[];
   /** Models whose drafts already failed this proposal's lint; context fit still applies first. */
   avoidModels?: readonly string[];
@@ -1621,8 +1622,8 @@ export type GenericRouteLane = keyof typeof GENERIC_ROUTE_TOOL_BOUNDS;
 export const DISPATCH_LANE_TOOL_BOUNDS = {
   recon: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   diagnose: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
-  // W1-T15434: Claude `Write` is path-limited by DISPATCH_LANE_WRITE_SCOPES. The cash adapter enforces no such limit, so it gets none.
-  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
+  // W1-T19047: Claude and cash both limit Write to DISPATCH_LANE_WRITE_SCOPES.
+  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "Write", "RunCheck"] },
   // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
   // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
   review: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
@@ -1756,27 +1757,7 @@ export function dispatchLaneWriteFields(lane: DispatchLane): { writeScope?: read
   return writeScope === undefined ? {} : { writeScope };
 }
 
-/** Why `Write` may not touch `candidate`, or undefined when it resolves strictly inside a scoped directory of `cwd`.
- *  Symlinks are resolved first, and anything that cannot be resolved is refused. */
-export function writeScopeRefusal(cwd: string, writeScope: readonly string[], candidate: unknown): string | undefined {
-  const refusal = `Write is limited to ${writeScope.map((dir) => `${dir}/`).join(", ")} in this worktree (W1-T15434); ` +
-    "change an existing file elsewhere with Edit";
-  if (typeof candidate !== "string" || candidate === "" || candidate.split(sep).includes("..")) return refusal;
-  try {
-    const root = fs.realpathSync(cwd);
-    let existing = resolve(root, candidate);
-    const missing: string[] = [];
-    while (fs.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
-      missing.unshift(basename(existing));
-      existing = dirname(existing);
-    }
-    const target = join(fs.realpathSync(existing), ...missing);
-    return writeScope.some((dir) => target.startsWith(join(root, dir) + sep)) ? undefined : refusal;
-  } catch (error) {
-    // Fails closed: an unresolvable path is refused, and the refusal names why.
-    return `${refusal}: ${String(error)}`;
-  }
-}
+export { writeScopeRefusal } from "./worker-provider.js";
 
 /** The SDK `PreToolUse` gate for a write scope. A hook denial holds under `bypassPermissions`. */
 function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbackMatcher {
