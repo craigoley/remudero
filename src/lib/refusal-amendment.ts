@@ -137,6 +137,11 @@ export const REFUSAL_IMPLICATION: Readonly<Record<CriterionRefusalClass, { kind:
   },
 };
 
+/** A build whose worker can have refused a criterion: it opened nothing (`no_pr`), or it committed the rest and its open was
+ *  refused. The second carries a `report_excerpt` only when the worker's report held a categorized refusal. */
+const endedOnARefusal = (row: Record<string, unknown>): boolean =>
+  row.verdict === "no_pr" || (row.verdict === "failed" && row.stage === "pr_open.refused");
+
 /** One `no_pr` verdict row nominated for parsing — not yet known to carry a refusal. */
 export interface NoPrVerdictRow {
   readonly taskId: string;
@@ -152,6 +157,8 @@ export interface NoPrVerdictRow {
 export interface RefusalCandidate extends NoPrVerdictRow {
   readonly refusals: readonly WorkerRefusal[];
   readonly scopeRefusal?: NewPathScopeRefusal;
+  /** Set when the refusing build had committed work, so its verdict row says `failed` rather than `no_pr`. */
+  readonly sourceVerdict?: "failed";
   /** W1-T17680: a harness-verified replacement for a comment-only stale proof, written into the record's `proof:`. */
   readonly proofReplacement?: StaleProofReplacement;
 }
@@ -389,7 +396,7 @@ function amendmentSettled(recorded: readonly Record<string, unknown>[], mainSha:
 }
 
 /**
- * The LATEST verdict row per task, kept only when it is a recent `no_pr` carrying an excerpt and no
+ * The LATEST verdict row per task, kept only when it is a recent {@link endedOnARefusal} row carrying an excerpt and no
  * amendment has already been recorded for that same source run (W1-T5531: a main-red refusal is
  * re-offered once, when `mainSha` has moved). A later verdict of any kind
  * (a merged PR, a failure) supersedes the refusal, so a task that moved on is never held for it.
@@ -430,7 +437,7 @@ export function noPrVerdictRowsFromLedger(
     if (recorded && amendmentSettled(recorded, mainSha)) return;
     out.push({ taskId, runId, reportExcerpt: excerpt, ...revision });
   };
-  for (const [taskId, row] of latest) if (row.verdict === "no_pr") {
+  for (const [taskId, row] of latest) if (endedOnARefusal(row)) {
     const contractRevision = recordedPreDispatchRevision(row.pre_dispatch_contract_revision);
     nominate(taskId, row, row.run_id, contractRevision !== undefined ? { contractRevision } : {});
   }
@@ -482,6 +489,7 @@ export interface CategorizedRefusalRejoin {
   refusedContractRevision: string;
   contractRevision: string;
   receiptRecorded: boolean;
+  sourceVerdict?: "failed";
 }
 
 function readWorkerRefusalHold(stateRoot: string, taskId: string): {
@@ -510,13 +518,14 @@ export function activeCategorizedRefusal(
     if (row.step === "verdict") verdict = row;
     if (row.step === "run.start") start = row;
   }
-  if (verdict?.verdict !== "no_pr" || typeof verdict.run_id !== "string" || !verdict.run_id ||
+  if (verdict === undefined || !endedOnARefusal(verdict) || typeof verdict.run_id !== "string" || !verdict.run_id ||
     start?.run_id !== verdict.run_id) return undefined;
   const reportExcerpt = typeof verdict.report_excerpt === "string" ? verdict.report_excerpt : "";
   const refusals = extractRefusal(reportExcerpt);
   if (refusals.length === 0) return undefined;
   const contractRevision = recordedPreDispatchRevision(verdict.pre_dispatch_contract_revision);
-  return { taskId, runId: verdict.run_id, reportExcerpt, refusals, ...(contractRevision !== undefined ? { contractRevision } : {}) };
+  return { taskId, runId: verdict.run_id, reportExcerpt, refusals, ...(contractRevision !== undefined ? { contractRevision } : {}),
+    ...(verdict.verdict === "failed" ? { sourceVerdict: "failed" } : {}) };
 }
 
 /** The contract revision of the hold `source` wrote, or undefined when the task has no such hold. */
@@ -537,7 +546,7 @@ export function categorizedRefusalRejoin(
 ): CategorizedRefusalRejoin | undefined {
   if (!source) return undefined;
   const block = rows.findLast((row) => (row.task_id === task.id || row.task === task.id) && row.step === "dispatch.blocked_independent");
-  if (block && (block.run_id !== source.runId || block.verdict !== "no_pr")) return undefined;
+  if (block && (block.run_id !== source.runId || block.verdict !== (source.sourceVerdict ?? "no_pr"))) return undefined;
   const sourceRunId = source.runId;
   const recorded = rows.filter((row) => row.task_id === task.id && row.step === REFUSAL_AMENDMENT_STEP && row.source_run_id === sourceRunId);
   const refusedContractRevision = heldRefusalRevision(stateRoot, task.id, source, recorded.length > 0) ??
@@ -549,6 +558,7 @@ export function categorizedRefusalRejoin(
     sourceRunId,
     refusedContractRevision,
     contractRevision,
+    ...(source.sourceVerdict === undefined ? {} : { sourceVerdict: source.sourceVerdict }),
     receiptRecorded: rows.some((row) => row.task_id === task.id && row.step === "dispatch.harness_commit_retry" &&
       row.original_refusal === "categorized_worker_refusal" && row.original_run_id === sourceRunId &&
       row.refused_contract_revision === refusedContractRevision && row.contract_revision === contractRevision),

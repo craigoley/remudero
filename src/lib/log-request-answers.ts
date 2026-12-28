@@ -129,7 +129,8 @@ const answerPath = (id: string): string => `answers/${id}.md`;
 const named = (requests: ReadonlyArray<{ id: string }>): string => (requests.length === 1 ? requests[0]!.id : `${requests.length} requests`);
 
 interface TreeEntry { sha: string; size: number }
-interface Seen { state: string; attempts: number }
+type SeenState = "new" | "waiting for memory" | "running" | "waiting for a smaller read";
+interface Seen { state: SeenState; attempts: number }
 interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
@@ -281,7 +282,20 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         continue;
       }
       const mark = files.get(seenPath(id));
-      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
+      const markText = mark === undefined ? undefined : await branch.text(mark);
+      let seen: Seen;
+      try {
+        seen = markText === undefined ? { state: "new", attempts: 0 } : JSON.parse(markText) as Seen;
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+        refusals.push(refusal(id, "the seen marker is not valid JSON; submit a new request"));
+        continue;
+      }
+      if (seen === null || typeof seen !== "object" || !["new", "waiting for memory", "running", "waiting for a smaller read"].includes(seen.state)
+        || !Number.isSafeInteger(seen.attempts) || seen.attempts < 0) {
+        refusals.push(refusal(id, "the seen marker has no valid state and attempt count; submit a new request"));
+        continue;
+      }
       if (seen.attempts >= LOG_REQUEST_ATTEMPTS) refusals.push(refusal(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`));
       else mine.push({ id, text, request: parsed.request, seen });
     }
@@ -316,7 +330,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       // A restart ends a read as a stop does, but forgets `takeNext`; the marks on the branch still say how often it happened.
       const cutOff = Math.max(...fits.map((r) => r.seen.attempts));
       const batch = fits.slice(0, takeNext.get(furthest) ?? Math.ceil(fits.length / 2 ** cutOff));
-      const asked = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
+      const asked: OpenRequest[] = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
       const reading = ports.run(batch.map((r) => r.text));
       const run = await (furthest === READ_REACHES_MS[0] ? reading : besideShortReads(reading, new Set(batch.map(({ id }) => id))));

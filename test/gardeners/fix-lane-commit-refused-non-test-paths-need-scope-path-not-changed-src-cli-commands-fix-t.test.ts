@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { ratchetContractLines } from "#src/lib/compaction.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -134,7 +135,10 @@ test("W1-T16026 criterion 2: a round without the refusal keeps the prompt and wr
   const [spawn] = h.spawns;
   assert.ok(spawn);
   // The CI log envelope generates a fresh boundary every time. Hold its value constant for the byte comparison.
-  const prompt = spawn.prompt.replace(/(<\/?untrusted_external_data[^>]* boundary=")[\w-]+(?=">)/g, "$1fixture");
+  const shelllessContract = ratchetContractLines({ shellless: true }).join("\n");
+  assert.ok(spawn.prompt.includes(shelllessContract));
+  const prompt = spawn.prompt.replace(shelllessContract, ratchetContractLines().join("\n"))
+    .replace(/(<\/?untrusted_external_data[^>]* boundary=")[\w-]+(?=">)/g, "$1fixture");
   assert.equal(createHash("sha256").update(prompt).digest("hex"), "badbcd15a3afb61a40a1f606442b007a1d98b0fa3b934b7905139decfd34b1b3");
   assert.deepEqual(spawn.tools, ["Read", "Write", "Edit", "Grep", "Glob"]);
   assert.equal(spawn.cwd, h.repo.dir);

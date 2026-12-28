@@ -244,3 +244,32 @@ test("W1-T19414: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
     assert.AssertionError);
 });
+
+test("W1-T19585: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens survive compression");
+  assert.equal(executableDigest(source), executableDigest(before), "non-comment code lines match");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+  const previous = countCommentLines(before, "src/lib/daemon.ts").comments;
+  const comments = countCommentLines(source, "src/lib/daemon.ts").comments;
+  const bytes = (text: string) => parse(text, { sourceType: "module", plugins: ["typescript"] })
+    .comments!.reduce((sum, comment) => sum + Buffer.byteLength(comment.value), 0);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}; comment bytes: ${bytes(before)} -> ${bytes(source)}`);
+  assert.ok(previous > 0 && comments > 0, "both measurements see comments");
+  assert.ok(comments < previous, "comment lines decrease from the pre-compression source");
+  assert.ok(bytes(source) < bytes(before), "comment bytes decrease; rewrapping alone is insufficient");
+});
+
+test("W1-T19585: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assert.ok(countCommentLines(source, "src/lib/daemon.ts").comments < countCommentLines(before, "src/lib/daemon.ts").comments,
+    "the token comparison covers a compressed source");
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "a changed statement fails the shared comparator");
+  assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
+    assert.AssertionError);
+});
