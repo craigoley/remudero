@@ -1910,6 +1910,12 @@
       "grepHint": "Live GitHub merge-queue ruleset state"
     },
     {
+      "path": "docs/recon/merged-pr-wait-attribution-gh-rerun.md",
+      "title": "Merged-PR wait attribution with GitHub timestamps",
+      "summary": "Cohort: 83 merged PRs, trailing 24-hour window, UTC capture boundary: 2026-12-19T06:30:00Z",
+      "grepHint": "Merged-PR wait attribution with GitHub timestamps"
+    },
+    {
       "path": "docs/recon/merged-pr-wait-attribution.md",
       "title": "Merged-PR wait attribution (W1-T15532)",
       "summary": "Cohort: trailing 24-hour window; UTC capture boundary: 2026-12-19T06:30:00Z (window start 2026-12-18T06:30:00Z).",

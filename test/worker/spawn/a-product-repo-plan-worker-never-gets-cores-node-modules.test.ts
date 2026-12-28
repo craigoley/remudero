@@ -1,15 +1,16 @@
 // W1-T15903 — a retro/triage/plan lane cut in a product repo must not borrow core's node_modules.
 // Real git, real symlinks, and the real install root: the fallback under test is the production one.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
+import { dirname, join } from "node:path";
 import test, { after, type TestContext } from "node:test";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { FIXTURE_CONFIG_PATH_SEGMENTS } from "#src/lib/config.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { addLaneWorktree, materializePlanRoundWorktree, materializePlanRoundWorktreeAsync, prepareWorktreeToolchainAsync } from "#test/helpers/run-task-test.js";
 
 // An account-level dependency seed would replace the link under test with a private install.
 const savedSeedRoot = process.env.RMD_DEPENDENCY_SEED_ROOT;
@@ -21,31 +22,23 @@ after(() => {
 
 type Row = Record<string, unknown>;
 
-/** A clone of a one-commit origin tracking `manifest` as its package.json, and the lane cut from it. */
-async function cutLane(t: TestContext, manifest: string | undefined, runId: string, ownModules = false) {
-  const origin = gitRepo({ bare: true, kind: "t15903-origin" });
-  const seed = gitRepo({ kind: "t15903-seed" });
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t15903-`));
-  t.after(() => {
-    for (const dir of [root, origin.dir, seed.dir]) rmSync(dir, { recursive: true, force: true });
+function fixture(t: TestContext, manifest: string | undefined, ownModules: boolean) {
+  const { dir: root } = ownedFixtureDir(t, "plan-toolchain");
+  const { clone } = originWithClone(join(root, "clone"), {
+    scope: t,
+    seed: manifest === undefined ? {} : { "package.json": manifest },
   });
-  if (manifest !== undefined) writeFileSync(join(seed.dir, "package.json"), manifest);
-  seed.git("add", "-A");
-  seed.git("commit", "--quiet", "--allow-empty", "-m", "chore: seed");
-  seed.addRemote("origin", origin.dir);
-  seed.git("push", "--quiet", "origin", "main");
-  const clone = join(root, "clone");
-  execFileSync("git", ["clone", "--quiet", origin.dir, clone]);
-  if (ownModules) mkdirSync(join(clone, "node_modules"));
+  if (ownModules) mkdirSync(join(clone.dir, "node_modules"));
+  return { root, clone };
+}
+
+async function cutLane(t: TestContext, manifest: string | undefined, runId: string, ownModules = false) {
+  const { root, clone } = fixture(t, manifest, ownModules);
   const rows: Row[] = [];
-  // Loaded by URL, not a static import: the reach ratchet's ceiling on direct importers of src/run-task.ts is full.
-  const { addLaneWorktree } = await import(pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href) as {
-    addLaneWorktree(repoDir: string, worktreesDir: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void): Promise<{ worktreePath: string }>;
-  };
-  const { worktreePath } = await addLaneWorktree(clone, join(root, "worktrees"), runId, (step, extra = {}) => void rows.push({ step, ...extra }));
+  const { worktreePath } = await addLaneWorktree(clone.dir, join(root, "worktrees"), runId, (step, extra = {}) => void rows.push({ step, ...extra }));
   const modules = join(worktreePath, "node_modules");
   return {
-    clone,
+    clone: clone.dir,
     modules,
     skipped: rows.filter((row) => row.step === "worktree.node_modules_skipped"),
     provisioned: rows.find((row) => row.step === "worktree.node_modules"),
@@ -77,4 +70,54 @@ test("a core lane worktree still links core's node_modules", async (t) => {
   const other = await cutLane(t, product, "RETRO-2");
   assert.equal(existsSync(other.modules), false);
   assert.equal(other.skipped[0]?.lane, "retro");
+});
+
+test("a product repo plan round without its own node_modules is refused, not linked", async (t) => {
+  const { root, clone } = fixture(t, product, false);
+  const config = { root, claudeBin: "/bin/true" };
+  // The old cross-package fallback logs its failed provisioning attempt. Keep that write in the fixture.
+  const configFile = join(root, ...FIXTURE_CONFIG_PATH_SEGMENTS);
+  mkdirSync(dirname(configFile), { recursive: true });
+  writeFileSync(configFile, JSON.stringify(config));
+  const home = t.mock.method(os, "homedir", () => root);
+  syncBuiltinESMExports();
+  t.after(() => {
+    home.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const probe = clone.addWorktree(join(root, "probe"), "probe");
+  assert.equal(await prepareWorktreeToolchainAsync(clone.dir, probe.dir), false);
+  assert.equal(lstatSync(join(probe.dir, "node_modules"), { throwIfNoEntry: false }), undefined);
+
+  for (const materialize of [materializePlanRoundWorktree, materializePlanRoundWorktreeAsync]) {
+    const cut = clone.addWorktree(join(root, materialize.name), materialize.name);
+    const result = await materialize(config, clone.dir, 1, cut.git("rev-parse", "HEAD"), {
+      materialize: () => ({ worktreePath: cut.dir }),
+    });
+    assert.equal(result.worktreePath, undefined);
+    assert.equal(result.failure?.message, "plan round toolchain unavailable");
+    assert.equal(existsSync(cut.dir), false);
+  }
+});
+
+async function assertRoundLinks(t: TestContext, manifest: string, ownModules: boolean) {
+  const { root, clone } = fixture(t, manifest, ownModules);
+  const expected = realpathSync(join(ownModules ? clone.dir : REPO_ROOT, "node_modules"));
+  for (const materialize of [materializePlanRoundWorktree, materializePlanRoundWorktreeAsync]) {
+    const cut = clone.addWorktree(join(root, materialize.name), materialize.name);
+    const result = await materialize({ root, claudeBin: "/bin/true" }, clone.dir, 1, cut.git("rev-parse", "HEAD"), {
+      materialize: () => ({ worktreePath: cut.dir }),
+    });
+    assert.equal(result.worktreePath, cut.dir, result.failure?.message);
+    assert.equal(readlinkSync(join(cut.dir, "node_modules")), expected);
+  }
+}
+
+test("a product repo plan round links its own checkout's node_modules when there is one", async (t) => {
+  await assertRoundLinks(t, product, true);
+});
+
+test("a core plan round still links the install root's node_modules", async (t) => {
+  await assertRoundLinks(t, JSON.stringify({ name: "remudero" }), false);
 });

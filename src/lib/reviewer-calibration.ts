@@ -51,7 +51,7 @@ import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
 import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
-import { isVerdictOutcomeKind, VERDICT_OUTCOME_STEP, type VerdictOutcomeKind } from "./verdict-calibration.js";
+import { settledVerdict, unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
 /** One case review's outcome, per model under test. Written by the pass; the cadence reads them back. */
 export const REVIEW_CALIBRATION_CASE_STEP = "review.calibration.case" as const;
@@ -107,6 +107,7 @@ export interface CalibrationOutcomeInput {
   head_sha: string;
   merge_sha: string;
   outcome: VerdictOutcomeKind;
+  fix_cites_task?: boolean;
 }
 
 /** What the live review of a head left: its pull request and, when named, the model that reviewed it. */
@@ -164,9 +165,10 @@ function shuffled<T>(items: readonly T[], seed: string): T[] {
 }
 
 /**
- * The cases of one epoch, from `verdict_calibration.outcome` rows. A head with a `reverted` or
- * `followup_fixed` row is an escaped defect (right verdict FAIL); a head whose only row is `clean` is a
- * control (right verdict PASS). Per risk level, every escaped defect enters, and the seed draws as many
+ * The cases of one epoch, from `verdict_calibration.outcome` rows, by {@link settledVerdict}. A head that was reverted, or
+ * whose task a later fix names, is an escaped defect (right verdict FAIL); a head whose only row is `clean` is a
+ * control (right verdict PASS). A head whose rows settle nothing has no known answer: it is dropped and named, never
+ * a control. Per risk level, every escaped defect enters, and the seed draws as many
  * of that level's controls. A head with no reviewed pull request is dropped and named.
  */
 export function buildCalibrationCases(
@@ -174,23 +176,28 @@ export function buildCalibrationCases(
   reviewed: ReadonlyMap<string, CalibrationReviewedHead>,
   seed: string,
 ): { cases: CalibrationCase[]; dropped: Array<{ headSha: string; reason: string }> } {
-  const byHead = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind> }>();
+  const byHead = new Map<string, { taskId: string; mergeSha: string; rows: CalibrationOutcomeInput[] }>();
   for (const o of outcomes) {
     if (!o.head_sha) continue;
-    const entry = byHead.get(o.head_sha) ?? { taskId: o.task_id, mergeSha: o.merge_sha, kinds: new Set<VerdictOutcomeKind>() };
-    entry.kinds.add(o.outcome);
+    const entry = byHead.get(o.head_sha) ?? { taskId: o.task_id, mergeSha: o.merge_sha, rows: [] };
+    entry.rows.push(o);
     byHead.set(o.head_sha, entry);
   }
   const dropped: Array<{ headSha: string; reason: string }> = [];
   const strata = new Map<string, { escaped: CalibrationCase[]; controls: CalibrationCase[] }>();
-  for (const [headSha, { taskId, mergeSha, kinds }] of [...byHead].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [headSha, { taskId, mergeSha, rows }] of [...byHead].sort(([a], [b]) => a.localeCompare(b))) {
     const head = reviewed.get(headSha);
     const prNumber = head ? prNumberOf(head.prUrl) : undefined;
     if (!head || prNumber === undefined) {
       dropped.push({ headSha, reason: "no review.posted row names this head's pull request" });
       continue;
     }
-    const escaped = kinds.has("reverted") || kinds.has("followup_fixed");
+    const settled = settledVerdict(rows);
+    if (settled === "unsettled") {
+      dropped.push({ headSha, reason: "a later fix changed the same files and does not name the task, so its right verdict is not known" });
+      continue;
+    }
+    const escaped = settled === "faulty";
     const risk = head.risk ?? "unknown";
     const c: CalibrationCase = {
       caseId: headSha, taskId, headSha, mergeSha, kind: escaped ? "escaped-defect" : "control",
@@ -253,8 +260,9 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
   const models = new Map<string, CalibrationModel>();
   const since = nowMs - CALIBRATION_MODEL_WINDOW_DAYS * DAY_MS;
   for (const row of rows) {
-    if (row.step === VERDICT_OUTCOME_STEP && typeof row.head_sha === "string" && isVerdictOutcomeKind(row.outcome)) {
-      outcomes.push({ task_id: String(row.task_id ?? ""), head_sha: row.head_sha, merge_sha: typeof row.merge_sha === "string" ? row.merge_sha : "", outcome: row.outcome });
+    const outcome = verdictOutcomeOf(row);
+    if (outcome !== undefined) {
+      outcomes.push(outcome);
       continue;
     }
     if (row.step !== "review.posted") continue;
@@ -338,7 +346,7 @@ export function readCalibrationEpoch(stateDir: string): CalibrationEpoch | undef
 export function calibrationProtocolText(epoch: number, seed: string): string {
   return [
     `reviewer calibration (W1-T12145) epoch ${epoch}, seed ${seed}`,
-    "cases: verdict_calibration.outcome heads; reverted or followup_fixed is an escaped defect (right verdict FAIL),",
+    "cases: verdict_calibration.outcome heads; reverted, or followup_fixed by a fix naming the task, is an escaped defect (right verdict FAIL),",
     "clean only is a control (right verdict PASS); per risk level every escaped defect and as many seeded controls",
     "metrics: false-FAIL rate on controls, detection rate on escaped defects, each a 95% Wilson interval with its count",
     `subscription cases only while the fleet is idle and every measured usage window is below ${IDLE_LIMIT_PCT}%`,
@@ -766,6 +774,9 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
     refuse(`the ledger could not be read whole, so no case runs on a short count of earlier cases and spend: ${String((error as Error)?.message ?? error)}`);
     return { epoch: null, ran: 0, refused, scores: [], decisions: [] };
   }
+  // A case frozen on a fix that only changed the same files has no known answer, so it is not run and holds nothing up.
+  const unsettled = unsettledHeads(outcomes);
+  const answerable = (c: CalibrationCase): boolean => c.kind !== "escaped-defect" || !unsettled.has(c.headSha);
   const known = epoch === undefined ? new Set<string>() : escapedHeads(epoch.cases);
   const fresh = buildCalibrationCases(outcomes, reviewed, "count");
   const newEscaped = fresh.cases.filter((c) => c.kind === "escaped-defect" && !known.has(c.headSha)).length;
@@ -778,7 +789,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   if (epoch !== undefined && incidents.length > 0 && newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS) {
     const held = epoch;
     const heldRuns = allRuns.filter((r) => r.epoch === held.epoch);
-    incidentHold = incidentHoldsEpoch(held, models, incidents,
+    incidentHold = incidentHoldsEpoch({ cases: held.cases.filter(answerable) }, models, incidents,
       withRecordedDecisions(calibrationPairDecisions(held, models, heldRuns), recordedAll(held.epoch)),
       finishedCalibrationPairs(heldRuns));
   }
@@ -806,7 +817,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   let decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
   let ran = 0;
   const startable = frozeThisPass ? 0 : deps.casesPerPass;
-  for (const c of current.cases) {
+  for (const c of current.cases.filter(answerable)) {
     for (const model of models) {
       if (ran >= startable) break;
       const billing = billingOf(model);

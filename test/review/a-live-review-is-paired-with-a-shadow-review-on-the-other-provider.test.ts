@@ -455,7 +455,8 @@ test("W1-T15448 a pair is scored only when later history decides which verdict w
     shadow: { provider: "claude", model: "claude-sonnet-5-5", verdict: "PASS", criteria: [{ claim: C1, met: true }, { claim: C2, met: true }] },
   };
   const pair = shadowPairFromRow(pairRow)!;
-  const outcome = (kind: string, head = HEAD): Row => ({ step: "verdict_calibration.outcome", task_id: "W1-T1", head_sha: head, merge_sha: "m".repeat(40), outcome: kind });
+  const outcome = (kind: string, head = HEAD): Row => ({ step: "verdict_calibration.outcome", task_id: "W1-T1", head_sha: head, merge_sha: "m".repeat(40), outcome: kind,
+    ...(kind === "followup_fixed" ? { fix_cites_task: true } : {}) });
   await t.test("an undecided pair stays unscored", () => {
     assert.equal(scorePair(pair, { outcomes: [], laterReviews: [] }).decided, false);
     assert.deepEqual(newlyScoredPairRows([pairRow], "2026-12-01T06:00:00.000Z"), []);

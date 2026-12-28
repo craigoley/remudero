@@ -18,6 +18,7 @@ import { LEARNED_REVIEWER_STEP, learnedReviewersFromRows, type LearnedReviewers,
 import { pairScores, REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP } from "./review-shadow-pairs.js";
 import { CALIBRATION_ALPHA, calibrationRunFromRow, REVIEW_CALIBRATION_CASE_STEP, type CalibrationRun } from "./reviewer-calibration.js";
 import { mergeDifferenceSequence } from "./sequential-test.js";
+import { unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf } from "./verdict-calibration.js";
 
 type Row = Record<string, unknown>;
 type CaseKind = CalibrationRun["kind"];
@@ -71,13 +72,16 @@ function shadowCases(rows: readonly Row[]): Array<PairedCase & { headSha: string
   });
 }
 
-/** The calibration cases both providers gave a verdict on, per epoch; a provider with several models takes their mean. */
+/** The calibration cases both providers gave a verdict on, per epoch; a provider with several models takes their mean.
+ *  An escaped-defect case whose head's outcomes settle nothing has no right verdict, so it counts for neither. */
 function calibrationCases(rows: readonly Row[]): Array<PairedCase & { headSha: string }> {
+  const unsettled = unsettledHeads(rows.flatMap((row) => verdictOutcomeOf(row) ?? []));
   const runs = new Map<string, CalibrationRun>();
   for (const row of rows) {
     if (row.step !== REVIEW_CALIBRATION_CASE_STEP) continue;
     const run = calibrationRunFromRow(row);
-    if (run !== undefined && run.verdict !== null) runs.set(`${run.epoch}\0${run.caseId}\0${run.provider}:${run.model}`, run);
+    if (run === undefined || run.verdict === null || (run.kind === "escaped-defect" && unsettled.has(run.caseId))) continue;
+    runs.set(`${run.epoch}\0${run.caseId}\0${run.provider}:${run.model}`, run);
   }
   const cases = new Map<string, { headSha: string; kind: CaseKind; at: string } & Record<Compared, number[]>>();
   for (const run of runs.values()) {
@@ -188,7 +192,7 @@ export function learnedReviewerChangeRows(
 /** The steps the preference reads. */
 export const REVIEWER_ACCURACY_READ_STEPS = [
   "review.posted", "review.semantic_mode", REVIEW_SHADOW_PAIR_STEP, REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_CALIBRATION_CASE_STEP,
-  LEARNED_REVIEWER_STEP,
+  VERDICT_OUTCOME_STEP, LEARNED_REVIEWER_STEP,
 ];
 
 /** A `review.posted` row cut to the fields the risk join reads: the posted rows are most of the union's bytes. */
