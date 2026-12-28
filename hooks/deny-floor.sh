@@ -192,7 +192,7 @@ hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, w
   done
   return 0
 }
-gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; prints `<executable word>\037<next word>`
+gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; prints the executable and argv, separated by \037
   local -a t
   local n i=1 w prog remote=""
   t=()
@@ -208,7 +208,8 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; prints `<executa
   done
   [ "$i" -lt "$n" ] || return 0
   w="${t[$i]}"
-  printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"
+  printf '%s\037' "${t[@]:$i}"
+  printf '\n'
   prog="${w##*/}"
   i=$((i + 1))
   case "$prog" in
@@ -265,18 +266,21 @@ gh_whole_text_runs_gh() {  # $1 = shell text; base's whole-text verdict: a raw `
   printf '%s\n' "$1" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g' | grep -Eq '(^|[^A-Za-z0-9_/.-])gh[[:space:]]'
 }
 invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
-  local words w nx
+  local w nx rest
+  # Rule 10 reuses the completed walk. An empty result on success signals the text fallback.
+  gh_exec_argv=""
   case "$1" in *gh*) ;; *) return 1 ;; esac
-  if words="$(gh_exec_words "$1" 0 1)"; then :; else
+  if gh_exec_argv="$(gh_exec_words "$1" 0 1)"; then :; else
+    gh_exec_argv=""
     if gh_whole_text_runs_gh "$1"; then return 0; fi
     return 1
   fi
-  while IFS=$'\037' read -r w nx; do
+  while IFS=$'\037' read -r w nx rest; do
     case "$w" in
       gh|*/gh) return 0 ;;
       rmd|*/rmd|'$'*) if [ "$nx" = gh ]; then return 0; fi ;;
     esac
-  done <<< "$words"
+  done <<< "$gh_exec_argv"
   return 1
 }
 # W1-T14048: normalize variable-spelled rmd invocations only if the last assignment names rmd or */rmd.
@@ -1464,14 +1468,15 @@ gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh 
   return 1
 }
 
-# W1-T10311: rules 2, 5 and 10 classify the argv gh actually receives, including quoted words
-# and joined method flags. Skip redirections and heredoc bodies. Keep the raw-text checks as
-# backstops. Without jq, only those checks run. Rule 7 is W1-T1066's; invokes_gh is W1-T14048's, which made it read executed text only; W1-T5670 and W1-T9281 owned it before.
+# W1-T10311: classify quoted argv and joined method flags, skipping redirections and heredoc bodies.
+# Rules 2 and 5 use the original segment scan. Rule 10 uses the executable walk from W1-T14048,
+# with the original scan and text checks as fallback. Rule 7 retains W1-T1066's polling verdict.
 # Falsifier: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
 gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
-gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo=""
+gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
 gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts into the gh_av_* totals
   local w p1="" p2="" i1=0 at=0 np=0 endopts=0 skip=0 help=0 repo="" num="" redir=0
+  local api_target='repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)'
   local -a av
   av=()  # set, not just declared: bash 4+ under `set -u` calls a declared-only array unbound at ${#av[@]}
   for w in "$@"; do
@@ -1512,6 +1517,9 @@ gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts i
     if gh_api_is_write ${av[@]+"${av[@]:$i1}"}; then
       gh_av_write=1
       if printf '%s ' ${av[@]+"${av[@]:$i1}"} | grep -Eq 'repos/[^[:space:]]+/pulls/[0-9]+/merge([?[:space:]]|$)'; then gh_av_api_merge=1; fi
+      if [ -z "$gh_av_inv_api" ] && [[ ${av[*]:$i1} =~ $api_target ]]; then
+        gh_av_inv_api="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+      fi
     fi
   fi
   case "$p1 $p2" in
@@ -1577,7 +1585,39 @@ if printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api\b'; then
   done < <(printf '%s\n' "$gh_norm" | hr_tokens)
 fi
 
-if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+# W1-T18949: tally rule 10 from executable argv, apart from the earlier refusal scans.
+gh_exec_tally() {
+  local line i
+  local -a av
+  local gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
+  local gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+  while IFS= read -r line; do
+    IFS=$'\037' read -r -a av <<< "$line"
+    case "${av[0]-}" in
+      gh|*/gh) gh_argv_classify ${av[@]+"${av[@]:1}"} ;;
+      rmd|*/rmd|'$'*)
+        [ "${av[1]-}" = gh ] || continue
+        # rmd gh's options end at --, where ghCommand takes its argv.
+        for ((i = 2; i < ${#av[@]}; i++)); do
+          if [ "${av[$i]}" = -- ]; then
+            gh_argv_classify ${av[@]+"${av[@]:$((i + 1))}"}
+            break
+          fi
+        done ;;
+    esac
+  done <<< "$1"
+  gh_is_write="$gh_av_write"
+  gh_is_exempt="$gh_av_exempt"
+  if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then gh_is_exempt=1; fi
+  gh_inv_num="$gh_av_inv_num"
+  gh_inv_repo="$gh_av_inv_repo"
+  if [ -z "$gh_inv_num" ] && [ -n "$gh_av_inv_api" ]; then
+    gh_inv_repo="${gh_av_inv_api% *}"
+    gh_inv_num="${gh_av_inv_api#* }"
+  fi
+}
+
+gh_floor_legacy_flags() {
   gh_is_write=0
   while IFS= read -r gh_seg; do
     if gh_segment_api_is_write "$gh_seg"; then gh_is_write=1; fi
@@ -1596,6 +1636,17 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     case "$gh_text_n" in ''|*[!0-9]*) gh_text_n=999 ;; esac
     [ "$gh_text_n" -le "$gh_av_local" ] && gh_is_exempt=1
   fi
+  return 0
+}
+
+if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+  gh_floor_fallback=0
+  if [ "$have_jq" -eq 1 ] && [ -n "$gh_exec_argv" ]; then
+    gh_exec_tally "$gh_exec_argv"
+  else
+    gh_floor_fallback=1
+    gh_floor_legacy_flags
+  fi
 
   gh_broker_dir="${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero/gh-broker"
   gh_broker_live=0
@@ -1612,7 +1663,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     fi
   fi
 
-  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ] && [ "$gh_floor_fallback" -eq 1 ]; then
     gh_inv_num="$(printf '%s' "$gh_norm" | sed -n -E 's/.*gh[[:space:]]+(pr|issue)[[:space:]]+[a-z]+[[:space:]]+#?([0-9]+).*/\2/p' | head -1)"
     gh_inv_repo="$(printf '%s' "$gh_norm" | sed -n -E 's/.*(-R|--repo)[[:space:]=]+([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+).*/\2/p' | head -1)"
     if [ -n "$gh_av_inv_num" ]; then  # W1-T10311: the argv's number and repo, so `gh pr 'comment' 1 -R 'o/r'` is `o/r 1`
@@ -1624,6 +1675,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       gh_inv_repo="${gh_inv_api% *}"
       gh_inv_num="${gh_inv_api#* }"
     fi
+  fi
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
     case "$gh_inv_num" in ''|*[!0-9]*) ;; *)
       printf '%s %s\n' "${gh_inv_repo:-*}" "$gh_inv_num" >> "$gh_broker_dir/invalidations" 2>/dev/null || true ;;
     esac
@@ -1631,8 +1684,12 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
 
   if [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_broker_live" -eq 1 ]; then
     # `rmd gh` is paced by the broker. A RAW `gh` left once it is blanked out is routed, never floored.
-    gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')"
-    if invokes_gh "$gh_raw"; then
+    gh_raw="$gh_route_cmd"
+    case "$gh_route_cmd" in *rmd*)
+      gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')" ;;
+    esac
+    # The outer invokes_gh already found a call when removing the wrapper leaves the text identical.
+    if [ "$gh_raw" = "$cmd" ] || invokes_gh "$gh_raw"; then
       gh_class=interactive
       gh_agent=""
       [ "$have_jq" -eq 1 ] && gh_agent="$(printf '%s' "$input" | jq -r '.agent_id // .agent_type // ""' 2>/dev/null || true)"
