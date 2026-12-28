@@ -15,8 +15,9 @@ unit controls and a source PR's required-CI success are not evidence that the sc
 installed or that a whole-repository scan completed.
 
 The operator-approved replacement is the distinctly versioned source distribution
-`1.181.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.181.0` and
-MCP `1.30.0`. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
+`1.190.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.190.0` and
+MCP `1.30.0`. It replaced the same distribution of 1.181.0 (W1-T19446), whose exact pins held
+OpenTelemetry, protobuf and wcmatch below their patched versions. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
 remains mandatory in addition to the separately staged original and built audits.
 
 ## Scoped downstream source preparation
