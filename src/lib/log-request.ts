@@ -847,7 +847,9 @@ function loopBlockersFold(): Fold {
 }
 
 interface LogRequestWindow { sinceMs: number; untilMs: number }
-export interface LogRequestRead { files: number; unread: number; coldArchives: number }
+export interface LogRequestRead { files: number; unread: number; coldArchives: number;
+  /** When the first and the last archive that could not be read were cut: which part of the window is missing (W1-T19762). */
+  unreadCuts?: readonly [first: string, last: string] }
 export interface LogRequestAnswer extends LogRequestResult { read: LogRequestRead & { rows: number; replayed: number; undated: number; newest?: string } }
 
 interface RequestFold { wants(row: Row): number | undefined; add(row: Row, ms: number, replay: boolean): void; answer(read: LogRequestRead): LogRequestAnswer }
@@ -911,15 +913,23 @@ function requestFold(request: LogRequest): RequestFold {
 
 const cell = (text: string): string => text.replace(/[\\|]/g, "\\$&");
 
+/** The first thing a reader sees when rows are missing: how many files, and which part of the window they hold (W1-T19762). */
+function missingRows({ files, unread, unreadCuts, coldArchives }: LogRequestRead): string[] {
+  const all = files + unread + coldArchives;
+  if (unread + coldArchives === 0) return [];
+  const why = [...(unread === 0 ? [] : [`${unread} could not be read${unreadCuts === undefined ? "" : ` (cut from ${unreadCuts[0]} to ${unreadCuts[1]})`}`]),
+    ...(coldArchives === 0 ? [] : [`${coldArchives} ${coldArchives === 1 ? "is" : "are"} in cold storage`])];
+  return [`**This count is incomplete.** Of ${all} log files in its window, ${why.join(" and ")}. The true counts can be higher. Ask again under a new name.`, ""];
+}
+
 /** The answer page. The request is quoted, so a reader needs no second file. */
 export function renderLogAnswer(id: string, requestText: string, answer: LogRequestAnswer, at: string): string {
   const { read } = answer;
-  const lines = [`# Answer to ${id}`, "", `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
+  const lines = [`# Answer to ${id}`, "", ...missingRows(read), `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
     `- Ledger files read: ${read.files}`, `- Files that could not be read: ${read.unread}`,
     `- Older archives moved to cold storage and not read: ${read.coldArchives}`,
     `- Rows used: ${read.rows}`, `- Replayed copies skipped: ${read.replayed}`, `- Rows with no time, skipped: ${read.undated}`,
     `- Newest row used: ${read.newest ?? "none"}`, ...answer.facts.map((f) => `- ${f}`)];
-  if (read.unread > 0 || read.coldArchives > 0) lines.push("", "**This count is incomplete.** Some of the window could not be read.");
   if (read.rows === 0) lines.push("", "No row matched. Check the step names before you read this as zero.");
   for (const t of answer.tables) {
     lines.push("", `## ${t.title}`, "", `| ${t.columns.map(cell).join(" | ")} |`, `|${" --- |".repeat(t.columns.length)}`,
