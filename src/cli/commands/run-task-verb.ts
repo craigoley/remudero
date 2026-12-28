@@ -49,6 +49,7 @@ import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImp
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { drawTrialArm, RECON_BRIEF_TRIAL } from "../../lib/orientation-cost.js";
+import { ruleListForBuild } from "../../lib/rule-list-trial.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
@@ -5229,9 +5230,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     workerStateSensor,
     spawnInjected = false,
   } = ctx;
+  let rulesByPointer = false; // W1-T19748: set with the part below.
   let routedRuleHeadlines = ""; // W1-T13768: empty until the implement prompt's part is built.
   // W1-T13768: every spawn below passes here, so a first attempt, a retry and a resumed handoff route alike.
-  const spawn: typeof spawnWorker = (args) => dispatchSpawn(withProviderRuleHeadlines(args, routedRuleHeadlines));
+  // W1-T19748: a build without the list keeps its one line whoever runs it, in every attempt.
+  const spawn: typeof spawnWorker = (args) =>
+    dispatchSpawn(rulesByPointer ? { ...args, rulesByPointer: true } : withProviderRuleHeadlines(args, routedRuleHeadlines));
   // W1-T4655: set BEFORE the write, so no thrown-run exit (endThrownRun) writes a second verdict.
   let verdictWritten = false;
   let prOpened = false;
@@ -6419,12 +6423,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const ruleHeadlinesEnabled = opts.maskRules
       ? false
       : opts.workerRuleHeadlinesEnabled ?? loadDefaultPolicy().values.workerRuleHeadlines.enabled;
-    const ruleHeadlinesPart = buildRuleHeadlinesPart(
-      ruleHeadlinesEnabled,
-      join(worktreePath, "CLAUDE.md"),
-      undefined,
-      "CLAUDE.md",
-    );
+    const ruleSourcePath = join(worktreePath, "CLAUDE.md");
+    const fullRuleList = buildRuleHeadlinesPart(ruleHeadlinesEnabled, ruleSourcePath, undefined, "CLAUDE.md");
+    // W1-T19748: some tasks get one line that says where the rules are, and the rules no check enforces. A wipe-test pair has its own arms.
+    const ruleListArm = opts.maskRules || opts.workerRuleHeadlinesEnabled !== undefined ? { part: fullRuleList, byPointer: false, fields: {} }
+      : ruleListForBuild(fullRuleList, ruleSourcePath, dirname(ledgerPath), task.id);
+    const ruleHeadlinesPart = ruleListArm.part;
+    rulesByPointer = ruleListArm.byPointer;
     routedRuleHeadlines = ruleHeadlinesPart; // W1-T13768: `spawn` now drops it from a Codex-routed prompt.
     // W1-T3101: approved, opted-in skills for this task class, spending the same knowledge budget as matchedLearnings. Each is
     // withheld on a seeded share of tasks (taskArmWithheld, W1-T14137), giving a randomized control cohort.
@@ -6467,7 +6472,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.
-    log("prompt.manifest", { parts: buildPromptManifest(implementParts), learning_source_changes: sourceChangeSummary });
+    log("prompt.manifest", { parts: buildPromptManifest(implementParts), learning_source_changes: sourceChangeSummary, ...ruleListArm.fields });
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
