@@ -637,6 +637,12 @@ export const RECENT_RED_READS_PER_REFRESH = 60;
 /** PRIMARY CONTROL: the 100-run pages one refresh may list. */
 export const RECENT_RED_RUN_PAGES = 3;
 
+/** PRIMARY CONTROL: a run in which more suites than this failed is left out of the counts. Its change stopped the
+ *  tests from loading at all, which says nothing about any one suite. OBSERVED 2026-12-28: one branch put about 2,500
+ *  suites on the list, where every run of the week before had named 164 together. The preflight ranks a suite by its
+ *  failures per second of cost, so quick suites from that one branch took the turns of those that fail again and again. */
+export const RECENT_RED_RUN_MOST_SUITES = 250;
+
 /** One finished pull request run of ci.yml and the suites that failed in it. */
 export interface RecentRedRun { runId: number; branch: string; at: string; suites: string[] }
 export interface RecentRedFeed { read: number; runs: number }
@@ -759,12 +765,13 @@ export async function refreshRecentRedRunsAsync(owner: string, repo: string, sta
   return { read, runs: runs.length };
 }
 
-/** Each suite of `testFiles` that failed inside the window, with the number of distinct branches it failed on. */
+/** Each suite of `testFiles` that failed inside the window, with the number of distinct branches it failed on. A run that
+ *  failed more than {@link RECENT_RED_RUN_MOST_SUITES} counts for none of them. */
 export function recentRedSuites(runs: readonly RecentRedRun[], testFiles: readonly string[], now: number): Record<string, number> {
   const current = { files: Object.fromEntries(testFiles.map((file) => [file, file])) };
   const branches = new Map<string, Set<string>>();
   for (const run of runs) {
-    if (!inRedWindow(run, now)) continue;
+    if (!inRedWindow(run, now) || run.suites.length > RECENT_RED_RUN_MOST_SUITES) continue;
     for (const recorded of run.suites) {
       const suite = manifestEntryFor(current, recorded) as string | undefined;
       if (suite !== undefined) branches.set(suite, (branches.get(suite) ?? new Set()).add(run.branch));
