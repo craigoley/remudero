@@ -2,9 +2,11 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
-import { readLedgerDayRows, readWholeLedgerDayRows, type LedgerDayRows } from "#src/lib/ledger-day-rows.js";
+import { createLedgerDayRowsReader, readLedgerDayRows, readWholeLedgerDayRows, type LedgerDayRows } from "#src/lib/ledger-day-rows.js";
+import { compactedArchiveName } from "#src/lib/ledger.js";
+import { realLedgerFs } from "#src/lib/ledger-union.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const NOW = Date.parse("2026-11-24T12:00:00.000Z");
@@ -35,4 +37,34 @@ test("W1-T19745: a file that is gone for one read only is read again and holds n
   const read: typeof readLedgerDayRows = () => answers[reads++]!;
   assert.deepEqual(readWholeLedgerDayRows("state", NOW, read).rows, []);
   assert.equal(reads, 2);
+});
+
+test("W1-T19745: archives merged into one during the read are found in their merged file and hold nothing", (scope) => {
+  const ledger = writeLedger([row("R3", "2026-11-24T11:00:00.000Z")], { scope });
+  const early = row("R1", "2026-11-24T00:10:00.000Z");
+  const late = row("R2", "2026-11-24T04:10:00.000Z");
+  const sources = [TODAY, "ledger.2026-11-24T05-00-00-000Z.ndjson.gz"];
+  writeFileSync(join(ledger.dir, sources[0]!), gzipSync(`${JSON.stringify(early)}\n`));
+  writeFileSync(join(ledger.dir, sources[1]!), gzipSync(`${JSON.stringify(late)}\n`));
+  let merged = false;
+  const reader = createLedgerDayRowsReader("w1-t19745-merge", {
+    ...realLedgerFs,
+    // The merge lands after the listing named its sources and before the first one is opened.
+    readFileSync: (path) => {
+      if (!merged && path === join(ledger.dir, sources[0]!)) {
+        merged = true;
+        writeFileSync(join(ledger.dir, compactedArchiveName(late.ts)), gzipSync(`${JSON.stringify(early)}\n${JSON.stringify(late)}\n`));
+        for (const source of sources) rmSync(join(ledger.dir, source));
+      }
+      return realLedgerFs.readFileSync(path);
+    },
+  });
+  const seen: string[][] = [];
+  const day = readWholeLedgerDayRows(ledger.dir, NOW, (dir, nowMs) => {
+    const answer = reader(dir, nowMs);
+    seen.push(answer.read.unread);
+    return answer;
+  });
+  assert.deepEqual(day.rows.map((r) => r.run_id), ["R1", "R2", "R3"]);
+  assert.deepEqual(seen, [sources, []]);
 });
