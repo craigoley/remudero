@@ -2000,8 +2000,10 @@ function* ownFilesRefreshSteps(
 /** W1-T19764 — the new whole-code rules this merge has not been checked under, asked only when either side changed a test
  *  file. A pull request that carries no file of its own, a list or a tip that was not read: none, and the merge goes on. */
 function* newRulesSteps(prUrl: string, deps: DirectMergePreflightDeps, own: OwnFilesReadings | undefined, headSha: string | undefined): Steps<string[]> {
-  if (!deps.rulesUnseenByCi || !deps.judgeMergedHead || headSha === undefined || !own?.prFiles?.length || own.mainFiles === undefined) return [];
-  if (![...own.prFiles, ...own.mainFiles.files].some(isTestFile)) return [];
+  if (!deps.rulesUnseenByCi || !deps.judgeMergedHead || headSha === undefined) return [];
+  // A list that failed to read is already the "unread" cause and refreshes the branch; no list here means no reader is wired.
+  if (own === undefined || own.prFiles === undefined || own.mainFiles === undefined) return [];
+  if (own.prFiles.length === 0 || ![...own.prFiles, ...own.mainFiles.files].some(isTestFile)) return [];
   try {
     return yield* step(() => deps.rulesUnseenByCi!(prUrl, headSha));
   } catch (e) {

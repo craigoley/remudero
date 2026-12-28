@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { attemptArmAsync, logArmAttribution, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { attemptArmAsync, logArmAttribution, mergedHeadDeps, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import { judgeMergedHead, mergedHeadMoved, registerMergedTreeTypecheck, rulesUnseenByCi, type MergedHeadPorts, type MergedHeadTarget } from "#src/lib/merged-head-check.js";
+import type { loadConfig } from "#src/lib/config.js";
 import type { OwnFilesReadings } from "#src/lib/plan-pr-merge-safety.js";
 import { ruleVerdict } from "#src/lib/unseen-rules.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -183,6 +185,23 @@ test("W1-T19764: a rule main adds after the check passed sends the check round a
   const moved = await mergedHeadMoved(w.clone, w.target, w.mainSha);
   assert.equal(moved?.again, true);
   assert.match(moved!.reason, new RegExp(`adding the rule ${RULE}`));
+});
+
+test("W1-T19764: the merge step's own reader names the new rules from the managed clone", async (t) => {
+  const w = world(t, { pr: DIRTY, main: { [RULE]: rule() } });
+  const root = dirname(w.clone);
+  mkdirSync(join(root, "repos"));
+  symlinkSync(w.clone, join(root, "repos", "r"));
+  const old = process.env.RMD_GH_CACHE_HOME;
+  process.env.RMD_GH_CACHE_HOME = join(root, "gh-cache");
+  try {
+    const deps = mergedHeadDeps((() => ({ root })) as unknown as typeof loadConfig, w.ports);
+    const rules = await withGhShim([{ when: "/pulls/7", stdout: JSON.stringify({ number: 7, state: "open", base: { ref: "main" } }) }],
+      () => deps.rulesUnseenByCi(PR_URL, w.target.headSha));
+    assert.deepEqual(rules, [RULE]);
+  } finally {
+    if (old === undefined) delete process.env.RMD_GH_CACHE_HOME; else process.env.RMD_GH_CACHE_HOME = old;
+  }
 });
 
 test("W1-T19764: the new-rule check waits for the pull request's own checks", async (t) => {
