@@ -544,7 +544,7 @@ test("W1-T19578: the daemon's board cache keeps no disk copy of a closed row bes
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-closed-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ROWS = 5_000;
-  const stamp = systemClock.iso();
+  const stamp = fixedClock(systemClock.now() - 3 * 24 * 60 * 60 * 1_000).iso();
   const pr = (number: number): BoardPrRest => ({
     number, url: `https://github.com/o/r/pull/${number}`, state: "MERGED", headRefName: `run-W1-T${number}-1`, headRefOid: `sha-${number}`,
     body: `Remudero-Task: W1-T${number}\n${`line of ${number} `.repeat(200)}`, title: `pr ${number}`, autoMergeRequest: null, updatedAt: stamp,
