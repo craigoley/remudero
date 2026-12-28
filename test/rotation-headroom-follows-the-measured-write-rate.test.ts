@@ -149,9 +149,9 @@ test("W1-T4393: a rotation under the raised ceiling sheds no retained decision r
 
 test("W1-T4393: a first rotation with no measured rate keeps the fixed ceiling", () => {
   inTempState((path) => {
-    // No archive exists yet, so there is nothing to measure a rate against. The decision core alone
-    // exceeds the fixed ceiling: with no rate the W1-T244 shed must still bring it under that ceiling.
-    writeFileSync(path, [...rows("review.posted", "first", T0, 30, "r".repeat(90)), ...rows("worker.progress", "noise", T0 + 100, 20)].join("\n") + "\n");
+    // No archive exists yet, so there is nothing to measure a rate against. Droppable rows alone
+    // exceed the fixed ceiling: with no rate the W1-T244 shed must still bring the file under that ceiling.
+    writeFileSync(path, [...rows("inbox.draft_account", "first", T0, 30, "r".repeat(90)), ...rows("worker.progress", "noise", T0 + 100, 20)].join("\n") + "\n");
     assert.equal(rotate(path, T0 + 60_000).rotated, true);
 
     assert.ok(readFileSync(path).length < CEILING, "the live file converged under the FIXED ceiling");

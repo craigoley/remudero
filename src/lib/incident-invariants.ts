@@ -138,6 +138,10 @@ export const LEGACY_RELIEF_HEADROOM = 0.25;
 export const SERVE_MEMORY_DIP_HEADROOM = 1 / 8;
 /** W1-T19037: the rule id of a handoff whose two servers together left the container almost no memory. */
 export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
+/** W1-T19707: the rule id of a live ledger filled by rows a rotation may not drop. */
+export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
+/** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
+const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
 /** The supervisor's rows that end a handoff; each carries the lowest free memory it read while two servers ran. */
 const SERVE_HANDOFF_END_STEPS = ["serve.handoff_done", "serve.handoff_aborted"];
 
@@ -399,6 +403,22 @@ const RULES: readonly InvariantRule[] = [
       };
     },
   },
+  {
+    id: LEDGER_ROTATION_FULL_RULE_ID,
+    // One such rotation is the incident. Rotations come from every few minutes to about hourly, so the short window is an hour.
+    longMs: 12 * 60 * 60_000,
+    inputs: [LEDGER_ROTATION_OVER_LIMIT_STEP],
+    bad: (window) => {
+      const last = window.findLast((row) => row.step === LEDGER_ROTATION_OVER_LIMIT_STEP);
+      const steps = Array.isArray(last?.heaviest_steps)
+        ? (last.heaviest_steps as unknown[]).map((entry) => Array.isArray(entry) ? `${String(entry[0])}=${String(entry[1])}` : "?") : [];
+      return {
+        bad: last !== undefined,
+        message: `the live ledger holds ${String(last?.protected_bytes)} bytes no rotation may drop, over its limit of ` +
+          `${String(last?.limit_bytes)}; largest steps: ${steps.join(", ") || "unread"}`,
+      };
+    },
+  },
 ];
 
 /**
@@ -536,6 +556,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-memory-dip": "invariant.serve-memory-dip",
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
+  "ledger-rotation-full": "invariant.ledger-rotation-full",
 };
 
 /** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its

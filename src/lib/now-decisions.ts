@@ -8,7 +8,7 @@
  * | `task_question` | core's `plan/questions.ndjson`: a QUESTION with no later answer for its task, on an open task | `POST /v1/questions/answer {taskId, answer}` |
  * | `task_question` | a queued task's `needs_input` question with no answer (W1-T13940) | `POST /v1/questions/answer {taskId, answer}` |
  * | `manual_approval` | a board task whose open escalation is class MANUAL | `POST /v1/manual/approve {taskId, issueUrl}` |
- * | `escalation` | any other open escalation on the board | `POST /v1/escalation/mark-handled {taskId, issueUrl, class, disposition}` |
+ * | `escalation` | every open escalation on the board, including MANUAL beside Approve | `POST /v1/escalation/mark-handled {taskId, issueUrl, class, disposition}` |
  *
  * An escalation is answered on its OWN instance: another instance's routes are `/v1/i/<instance>/…`.
  *
@@ -155,7 +155,7 @@ export function instanceAnswerPath(instance: string, isCore: boolean, path: stri
   return isCore ? path : `/v1/i/${instance}/${path.slice("/v1/".length)}`;
 }
 
-/** Each open escalation on the board with an issue to act on: MANUAL ones are approved, the rest marked handled, each on its own instance's route. */
+/** Each open escalation with an issue offers mark-handled; MANUAL also offers Approve, each on its own instance's route. */
 export function escalationDecisions(instance: string, tasks: readonly BoardRow[], opened: ReadonlyMap<string, { class?: string; ts?: string }>, isCore = true): NowDecision[] {
   return tasks.flatMap((t): NowDecision[] => {
     if (!t.needsHuman || !t.escalationIssueUrl) return [];
@@ -164,11 +164,12 @@ export function escalationDecisions(instance: string, tasks: readonly BoardRow[]
     const askedAt = t.escalationOpenedAt ?? row?.ts;
     const title = firstLine(t.escalationTitle ?? t.title, TITLE_CHARS) || t.taskId;
     const base = { instance, taskId: t.taskId, title, prompt: bounded(t.escalationTitle ?? t.title), ...(askedAt ? { askedAt } : {}) };
+    const decisions: NowDecision[] = [];
     if (cls === "MANUAL") {
-      return [{ ...base, id: `manual:${t.taskId}:${t.escalationIssueUrl}`, kind: "manual_approval",
-        answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/manual/approve"), tier: ESCALATION_OPTION_ROUTES["/v1/manual/approve"], fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl }, input: "none" } }];
+      decisions.push({ ...base, id: `manual:${t.taskId}:${t.escalationIssueUrl}`, kind: "manual_approval",
+        answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/manual/approve"), tier: ESCALATION_OPTION_ROUTES["/v1/manual/approve"], fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl }, input: "none" } });
     }
-    return [{ ...base, id: `escalation:${t.taskId}:${t.escalationIssueUrl}`, kind: "escalation", options: [...ESCALATION_DISPOSITIONS],
+    return [...decisions, { ...base, id: `escalation:${t.taskId}:${t.escalationIssueUrl}`, kind: "escalation", options: [...ESCALATION_DISPOSITIONS],
       answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/escalation/mark-handled"), tier: ESCALATION_OPTION_ROUTES["/v1/escalation/mark-handled"],
         fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl, class: cls ?? "UNKNOWN" }, input: "choice" } }];
   });

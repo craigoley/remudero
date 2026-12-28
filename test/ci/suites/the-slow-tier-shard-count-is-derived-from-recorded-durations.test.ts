@@ -27,14 +27,14 @@ function uniform(n: number, minutes: number): Manifest {
 
 test("W1-T11206: the slow-tier shard count is never below 2, and rises when recorded durations grow", () => {
   assert.equal(count({ thresholdMs: 5000, files: { "test/a.test.ts": 6000, "test/b.test.ts": 6000 } }), 2);
-  // 12 files on 3 workers against a 14-minute budget (0.4 x 35): 7-minute files fit two shards
-  // (6 files, two rounds, 14 min); 12-minute files need four (3 files, one round, 12 min).
-  assert.equal(count(uniform(12, 7)), 2);
-  const grown = plan(uniform(12, 12));
+  // 12 files on 3 workers against a 10.5-minute budget (0.3 x 35): 5-minute files fit two shards
+  // (6 files, two rounds, 10 min); 9-minute files need four (3 files, one round, 9 min).
+  assert.equal(count(uniform(12, 5)), 2);
+  const grown = plan(uniform(12, 9));
   assert.equal(grown.count, 4);
-  assert.equal(grown.makespanMs, 12 * MIN);
+  assert.equal(grown.makespanMs, 9 * MIN);
   assert.ok(grown.makespanMs <= grown.budgetMs && grown.fits);
-  assert.ok(plan(uniform(12, 12), { ceilingMs: 35 * MIN }).count > count(uniform(12, 7)));
+  assert.ok(plan(uniform(12, 9), { ceilingMs: 35 * MIN }).count > count(uniform(12, 5)));
 });
 
 test("W1-T11206: a slow file longer than the budget by itself is reported as not fitting, never looped on", () => {
@@ -43,13 +43,36 @@ test("W1-T11206: a slow file longer than the budget by itself is reported as not
   assert.equal(result.count, 2);
 });
 
-test("on the shipped manifest no slow shard is planned longer than two fifths of its job's ceiling", () => {
+test("the slow shards are packed by the time each takes, not by the sum of its files", () => {
+  // Three workers take a shard's files in name order. Split by sum, the long file shares a shard and starts after three short ones.
+  const files: Record<string, number> = { "test/z.test.ts": 60 };
+  for (const name of "abcdefghijkl") files[`test/${name}.test.ts`] = 10;
+  const manifest = { thresholdMs: 5, files };
+  const names = Object.keys(files);
+  const slowest = (shards: string[][]) => Math.max(...shards.map((shard) => tier.predictMakespanMs(shard, manifest, tier.SLOW_TIER_WORKERS) as number));
+  const packed = tier.balanceSlowFilesByDuration(names, manifest, 2) as string[][];
+  assert.deepEqual(packed.flat().sort(), [...names].sort(), "every file runs once");
+  assert.equal(slowest(tier.balanceFilesByDuration(names, manifest, 2)), 70, "control: the split by sum");
+  assert.equal(slowest(packed), 60);
+
+  const shipped = tier.loadManifest(join(REPO_ROOT, "scripts/test-tier-manifest.json"));
+  const { slow } = tier.tierFiles(tier.listTestFiles(REPO_ROOT), shipped) as { slow: string[] };
+  const shards = (tier.balanceSlowFilesByDuration(slow, shipped, 14) as string[][]).slice(0, 14 - shipped.isolatedSlowFiles.length);
+  const walls = shards.map((shard) => tier.predictMakespanMs(shard, shipped, tier.SLOW_TIER_WORKERS) as number);
+  const medianMs = tier.medianMeasuredDurationMs(shipped);
+  const weights = shards.flat().map((file) => tier.weightedDurationMs(file, shipped, medianMs) as number);
+  // No split beats an even one, nor the longest single file.
+  const least = Math.max(...weights, weights.reduce((sum, ms) => sum + ms, 0) / tier.SLOW_TIER_WORKERS / walls.length);
+  assert.ok(Math.max(...walls) < 1.05 * least, `slowest ${Math.round(Math.max(...walls))} ms, least possible ${Math.round(least)} ms`);
+});
+
+test("on the shipped manifest no slow shard is planned longer than three tenths of its job's ceiling", () => {
   const manifest = tier.loadManifest(join(REPO_ROOT, "scripts/test-tier-manifest.json")) as Manifest;
   const { slow } = tier.tierFiles(tier.listTestFiles(REPO_ROOT), manifest) as { slow: string[] };
   const derived = plan(manifest, { testFiles: slow });
   const shards = tier.balanceSlowFilesByDuration(slow, manifest, derived.count) as string[][];
   const walls = shards.map((files) => tier.predictMakespanMs(files, manifest, tier.SLOW_TIER_WORKERS) as number);
-  assert.ok(Math.max(...walls) <= 14 * MIN, `slowest shard ${(Math.max(...walls) / MIN).toFixed(1)} min of ${derived.count}`);
+  assert.ok(Math.max(...walls) <= 10.5 * MIN, `slowest shard ${(Math.max(...walls) / MIN).toFixed(1)} min of ${derived.count}`);
   assert.deepEqual(shards.flat().sort(), [...slow].sort(), "every slow file still runs, once");
 });
 
@@ -85,7 +108,7 @@ test("W1-T11206: --print-slow-shards prints the matrix list and the count for $G
 test("W1-T11206: the sparse planner needs the manifest and scripts, without a test checkout", () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t11206-plan-"));
   try {
-    writeFileSync(join(dir, "manifest.json"), JSON.stringify(uniform(12, 12)));
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify(uniform(12, 9)));
     const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/test-tier-manifest.mjs"),
       "--root", dir, "--manifest", "manifest.json", "--print-slow-shards"], { cwd: dir, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);

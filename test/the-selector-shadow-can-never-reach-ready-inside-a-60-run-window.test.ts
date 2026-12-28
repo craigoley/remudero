@@ -12,7 +12,7 @@ import { test } from "node:test";
 // Namespace imports: the store and the replay are new, so this suite still loads (and fails) at the base sha.
 import * as gardener from "#src/lib/selector-shadow-gardener.js";
 import * as registry from "#src/lib/garden-registry.js";
-import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -326,9 +326,18 @@ test("an unreadable observation store fails the pass rather than folding an empt
   await assert.rejects(h.pass([liveRun(1)]), /observation store is unreadable: .*ledger\.ndjson/);
 });
 
-test("the observation step survives ledger rotation", () => {
+test("the observation step survives ledger rotation", async () => {
   assert.equal(gardener.SELECTOR_SHADOW_OBSERVATION_STEP, STEP);
-  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(STEP));
+  const h = harness();
+  const runs = [liveRun(1), liveRun(2)];
+  await h.pass(runs);
+  assert.equal(h.rows(STEP).length, 2, "control: both runs were stored before the rotation");
+  assert.equal(rotateLedger(join(h.stateDir, "ledger.ndjson"), { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
+  // The store is the live file and its archives together: a rotation loses no run and makes no run be stored again.
+  const report = await h.pass(runs);
+  assert.equal(report.runsComplete, 2);
+  assert.deepEqual((await gardener.readSelectorShadowObservations(h.stateDir)).observations.map((o) => o.runId).sort(), [1, 2]);
+  assert.equal(h.rows(STEP).length, 0, "no row of the step is in the live file after the rotation and the second pass");
 });
 
 test("the production garden pass runs the replay through its own GitHub reads", async () => {

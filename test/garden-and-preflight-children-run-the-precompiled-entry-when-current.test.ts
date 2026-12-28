@@ -168,8 +168,9 @@ test("W1-T8778: each switched spawn ledgers its entry kind and reason", async ()
   preopenGateLaunch(root, gate.log, "/h/bin/rmd", bare);
   assert.deepEqual(spawnedRows(gate.out).map((r) => r.extra), [
     { name: NAME, verb: "preflight --fast", kind: "bundle", reason: "source-hash-match",
-      hash: { computed: 0, reused: 1, bytes_read: 0, ms: 0 } },
-    { name: NAME, verb: "preflight --fast", kind: "tsx", reason: "no-manifest", hash: noHash },
+      hash: { computed: 0, reused: 1, bytes_read: 0, ms: 0 }, node_args: [] },
+    { name: NAME, verb: "preflight --fast", kind: "tsx", reason: "no-manifest", hash: noHash,
+      node_args: [], node_args_unavailable: "tsx launcher" },
   ]);
 });
 

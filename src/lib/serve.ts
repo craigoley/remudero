@@ -176,7 +176,7 @@ import { startLoopStallProfiler, type LoopStallProfiler, type LoopStallProfilerO
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { asyncGit, checkServiceFreshness } from "./self-sync.js";
 import { boundGitCall, GATEWAY_FETCH_TIMEOUT_MS } from "./git-fetch-retry.js";
-import { serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
+import { adoptBoardCatalogs, readBoardCatalogs, serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
 import { publishThreadPlan } from "./thread-plan.js";
 import { serveOnlyAdvanceIn, serveOnlyVerdict, type ServeOnlyAdvanceReader } from "./serve-own-code.js";
 import { changedPathsSince, serveRestartRelevant, touchesPerRequestPath, type ChangedPathsRead, type ChangedPathsReader } from "./serve-restart-relevance.js";
@@ -3401,9 +3401,10 @@ export function startIncidentInvariantsMonitor(
   deps: NonNullable<ServeDeps["incidentInvariants"]> & { log?: ServiceOptions["log"] } = {},
 ): (() => void) & { stallProfiler: LoopStallProfiler } {
   const readLedger = deps.readLedger;
-  // W1-T13828: the tail parses and holds only the lines some rule reads.
+  // W1-T13828: the tail parses and holds only the lines some rule reads. It keeps its window across a rotation, which
+  // archives most of those rows: the rules look back minutes to hours, and a busy file rotates every few minutes.
   const liveRows = readLedger ? () => readLedger(ledgerPath)
-    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE });
+    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE, keepAcrossRotation: true });
   const writeLedger = deps.writeLedger ?? appendLedger;
   const eventLoopLag = deps.eventLoopLag
     ?? createEventLoopLagMonitor(systemClock, () => monitorEventLoopDelay({ resolution: SERVE_LOOP_LAG_RESOLUTION_MS }));
@@ -3936,11 +3937,14 @@ export function buildServeServer(deps: ServeDeps): Server {
   return assembleServeServer(deps).server;
 }
 
-/** Production boot boundary: await the first GitHub App mint before binding. `ready` never rejects and is absent
- *  without App refresh, so Serve stays fail-open without the empty-token startup race. */
+/** Production boot boundary: await the first GitHub App mint and adopt the catalog before binding.
+ *  App readiness never rejects; an unreadable catalog retains its qualified public-plan fallback. */
 export async function buildReadyServeServer(deps: ServeDeps): Promise<Server> {
   const assembly = assembleServeServer(deps);
   if (assembly.githubAppReady) await assembly.githubAppReady;
+  const catalogs = await readBoardCatalogs(() => deps.board.planSource?.state === "unavailable" ? undefined : deps.board.plan,
+    dirname(deps.board.ledgerPath));
+  adoptBoardCatalogs(deps.board, catalogs);
   return assembly.server;
 }
 // ── CLI glue: port + token resolution (kept here, not run-task.ts, so both are unit-testable
