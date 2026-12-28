@@ -61,13 +61,13 @@ export function issueFor(entry, { runUrl, when, maxBody } = {}) {
 }
 
 /** Delivers every NEW drifting suite, continuing past a failed one so it cannot hide the rest. Returns the exit code. */
-export function deliverNewDrift({ reportText, deliverFn = deliver, env = process.env, log = console.log, error = console.error }) {
+export function deliverNewDrift({ reportText, deliverFn = deliver, env = process.env, repo, log = console.log, error = console.error }) {
   let code = 0;
   const workflow = isWorkflowAlertDelivery(env);
   for (const entry of parseNewDrift(reportText)) {
     const issue = issueFor(entry, { runUrl: env.RUN_URL, when: env.RUN_WHEN, maxBody: workflow ? MAX_WORKFLOW_ALERT_BODY : undefined });
     try {
-      const result = workflow ? stageWorkflowAlert({ ...issue, action: "raise" }, env) : deliverFn({ ...issue, anyLabel: true });
+      const result = workflow ? stageWorkflowAlert({ ...issue, action: "raise" }, env) : deliverFn({ ...issue, anyLabel: true, repo });
       const delivery = result.action === "staged" ? "queued alert"
         : result.action === "comment" ? `commented on #${result.number}` : `opened ${result.url}`;
       log(`clock-sweep-deliver: ${entry.suite} -> ${delivery}`);
@@ -121,7 +121,7 @@ export function main({
   log = console.log,
   error = console.error,
 } = {}) {
-  const { values } = parseArgs({ args: argv, options: { report: { type: "string" } } });
+  const { values } = parseArgs({ args: argv, options: { report: { type: "string" }, repo: { type: "string" } } });
   if (!values.report) {
     error("clock-sweep-deliver: --report is required");
     return 1;
@@ -133,7 +133,7 @@ export function main({
     error(`clock-sweep-deliver: cannot read the report ${values.report} -- ${err.message}`);
     return 1;
   }
-  const code = deliverNewDrift({ reportText, deliverFn, env, log, error });
+  const code = deliverNewDrift({ reportText, deliverFn, env, repo: values.repo, log, error });
   try {
     const recovered = recoveredSuites(reportText);
     if (recovered.size === 0) return code;
@@ -150,6 +150,7 @@ export function main({
     const keys = new Set([...recovered].map(issueKey));
     const numbers = resolveIssueFamily({
       source: SOURCE,
+      repo: values.repo,
       shouldClose: (key) => keys.has(key),
       body,
     });
