@@ -87,7 +87,14 @@ export async function mainWorkflowStateRows(
           const legacy = findMainRunGapDispatch(history, commit, workflow);
           const repair = prior ?? legacy ?? history.find((e) => e.step === "reconcile.repair_failed" && e.gap_id === id);
           const repairedHead = repair?.head ?? legacy?.head;
-          let coveringRun: boolean | undefined;
+          let repairedRunCount: Promise<number | undefined> | undefined;
+          // The workflow run list includes queued, in-progress, and completed runs.
+          const inFlight = async () => {
+            if (typeof repairedHead !== "string") return false;
+            repairedRunCount ??= reader.countWorkflowRuns(repairedHead, workflow);
+            const count = await repairedRunCount;
+            return count === undefined ? undefined : count > 0;
+          };
           rows.push({
             pipeline: "ci", target, desired: `${workflow} run covering main commit ${commit}`,
             evidence: { commit, workflow, head },
@@ -95,15 +102,12 @@ export async function mainWorkflowStateRows(
               missingReason: typeof repairedHead === "string" ? `no ${workflow} run found on repaired head ${repairedHead}` : undefined,
             },
             observe: async () => {
+              repairedRunCount = undefined;
               const own = await reader.countWorkflowRuns(commit, workflow);
               if (own === undefined || own > 0) return own === undefined ? undefined : true;
-              if (typeof repairedHead !== "string") return false;
-              const count = await reader.countWorkflowRuns(repairedHead, workflow);
-              coveringRun = count === undefined ? undefined : count > 0;
-              return coveringRun === true;
+              return inFlight();
             },
-            // The list counts queued runs too. An unreadable repair head leaves the in-flight check unknown.
-            inFlight: () => typeof repairedHead === "string" ? coveringRun : false,
+            inFlight,
             repair: async () => {
               if (!dispatched.has(workflow)) {
                 dispatched.set(workflow, Promise.resolve().then(() => reader.dispatch(workflow)));

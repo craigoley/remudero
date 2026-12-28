@@ -37,10 +37,12 @@ function fixture(dispatchCreatesRun = false, dispatchError?: Error) {
       if (dispatchError) throw dispatchError;
     },
   };
+  const rows = () => mainWorkflowStateRows(reader, triggers, ledger, 15);
   return {
     counts, dispatches, escalations, ledger, reader,
     advanceMain: () => { head = nextHead; },
-    pass: async () => reconcileFleetState(await mainWorkflowStateRows(reader, triggers, ledger, 15), ledger,
+    rows,
+    pass: async () => reconcileFleetState(await rows(), ledger,
       (event) => ledger.push(event), (event) => escalations.push(event.reason)),
   };
 }
@@ -56,6 +58,12 @@ test("W1-T10887: a repaired main-run gap is not escalated while its run covers t
     assert.ok(f.ledger.every((event) => event.step === (error ? "reconcile.repair_failed" : "reconcile.repaired")));
     f.advanceMain();
     // GitHub lists the run on the dispatch head as soon as it is queued, and continues listing it after completion.
+    const rows = await f.rows();
+    assert.equal(rows.length, workflows.length);
+    for (const row of rows) {
+      assert.equal(await row.inFlight?.(), true, row.target);
+      assert.equal(await row.observe(), true, row.target);
+    }
     await f.pass();
     await f.pass();
     assert.deepEqual(f.escalations, []);
