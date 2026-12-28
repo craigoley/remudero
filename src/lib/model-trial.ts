@@ -23,8 +23,8 @@
  *     A decided trial sends new tasks to its winner. A task keeps the arm it
  *     entered with, except that a harm stop takes every task off the candidate.
  *  6. HANDOVER ({@link handoverTo}): a trial whose candidate costs too much to win would hold its capability's tasks until its stop
- *     date. Once both arms have the settled tasks that the trial waiting for it names, it takes no new task, and the waiting one does.
- *     Tasks it has entered finish in it, and it ends when the last has settled. The rule reads counts and costs, never the success rates.
+ *     date. Once both arms will settle as many tasks as the trial waiting for it names, it takes no new task, and the waiting one does.
+ *     Tasks it has entered finish in it, so they count from their entry, and it ends when the last has settled. The rule reads counts and costs, never the success rates.
  *  7. CODEX: a trial of two Codex models is registered under its own key, {@link CODEX_TRIALS_KEY}, so no reader that runs
  *     Claude (sealed builds, review pairs, the public page) takes one. {@link routeCodexModelTrial} sets its arm ahead of
  *     the Codex row's order; steps 2 to 4 are the same.
@@ -99,8 +99,8 @@ export interface ModelTrial {
   /** The trial of the same capability that this one waits for. Until that one ends, a spawn meets it first, so this trial has
    *  sealed builds only. */
   after?: string;
-  /** The settled tasks per arm at which the trial in {@link after} hands over its new tasks, when its candidate costs too much to win.
-   *  Absent: only that trial's own end frees them. */
+  /** The settled tasks per arm that the trial in {@link after} ends with when it hands over its new tasks, because its candidate costs too
+   *  much to win. Every task it has entered will settle, so it hands over once that many have entered. Absent: only its own end frees them. */
   afterSettled?: number;
   /** Both models also build newly dispatched tasks in sealed copies. */
   pairedBuilds?: boolean;
@@ -203,6 +203,8 @@ export interface ModelTrialHandover {
   /** The most the candidate could have cost and still won. */
   max_cost_ratio: number;
   settled: Record<ModelTrialArm, number>;
+  /** The tasks each arm had taken: what it ends with. Absent: a handover from before W1-T19733, which waited for settled tasks. */
+  entered?: Record<ModelTrialArm, number>;
 }
 
 /** What a trial writes on a spawn's `worker.assignment` row. */
@@ -642,14 +644,16 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   };
 }
 
-/** The handover that `result` allows today, or undefined: `next` waits for the trial and compares its models now, both arms have the
- *  settled tasks it names, and the candidate leads nothing and costs more than it may even when it is clearly better. */
+/** The handover that `result` allows today, or undefined: `next` waits for the trial and compares its models now, both arms have entered
+ *  the tasks it names, and the candidate leads nothing and costs more than it may even when it is clearly better. An entered task always
+ *  settles, at the horizon if not before. Half of them must have settled already, because only those carry the cost that is judged here. */
 export function handoverTo(next: ModelTrial | undefined, result: ModelTrialResult, nowMs: number): ModelTrialHandover | undefined {
   const settled = { baseline: result.arms.baseline.settled, candidate: result.arms.candidate.settled };
+  const entered = { baseline: result.arms.baseline.assigned, candidate: result.arms.candidate.assigned };
   const most = Math.max(promotionCeiling("canaryMaxCostRatio"), result.decision.clearlyBetterMaxCostRatio ?? 0);
   if (next?.afterSettled === undefined || result.status !== "running" || result.default_arm !== "baseline" || result.cost_ratio === null
-    || result.cost_ratio <= most || ARMS.some((arm) => settled[arm] < next.afterSettled!)) return undefined;
-  return { to: next.id, at: fixedClock(nowMs).iso(), reason: "candidate-costs-too-much-to-win", cost_ratio: result.cost_ratio, max_cost_ratio: most, settled };
+    || result.cost_ratio <= most || ARMS.some((arm) => entered[arm] < next.afterSettled! || settled[arm] < next.afterSettled! / 2)) return undefined;
+  return { to: next.id, at: fixedClock(nowMs).iso(), reason: "candidate-costs-too-much-to-win", cost_ratio: result.cost_ratio, max_cost_ratio: most, settled, entered };
 }
 
 /** One result row per trial and UTC day. The latest result is kept beside the ledger, where the next spawn reads its stage
