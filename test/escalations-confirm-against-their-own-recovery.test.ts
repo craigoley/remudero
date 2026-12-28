@@ -226,8 +226,9 @@ test("W1-T4069: a starvation that outlasts its bound pages a person although the
 test("W1-T4069: the bounds are still learned after a real ledger rotation", async (t) => {
   const w = world(t, (now) => [...starvationPast(now), ...mainPast(now),
     ...Array.from({ length: 200 }, (_, i) => ({ ts: new Date(now).toISOString(), run_id: `n${i}`, task_id: "n", step: "ci.polling", detail: "x".repeat(64) }))]);
-  // Below the size of the rows it keeps, a rotation also sheds the oldest of them.
   assert.equal(rotateLedger(w.path, { ceilingBytes: 1_000 }).rotated, true);
+  // The live file of a host that rotated before W1-T19707, when a full file lost its oldest rows whatever they decide.
+  writeFileSync(w.path, "");
   assert.equal(w.rows().some((row) => String(row.step).startsWith("main.health.")), false, "main's rows left the live file, as on a host");
   assert.equal(confirmEscalation("dispatch-starvation", { edge: "open", sinceMs: 0, nowMs: 1, history: starvationEpisodes(w.rows()) }).basis, "no-history");
   assert.equal(confirmEscalation("main-health", { edge: "open", sinceMs: 0, nowMs: 1, history: await readMainHealthEpisodes(w.path) }).bound_ms, 30 * MIN);
