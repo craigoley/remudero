@@ -955,6 +955,20 @@ test("W1-T14632 criterion 2: the cost governor defers on today's cost across rot
   assert.equal(uncertain[0]!.unpriced_rows, deriveDayUnpricedRows(unionRows(fixture.stateDir), NOW_MS));
 });
 
+test("W1-T19745: the cost ceiling defers new dispatch while a ledger file of today cannot be read, and asks again on the next tick", (t) => {
+  const fixture = dayFixture();
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  const path = join(fixture.stateDir, MORNING_ROTATION);
+  const whole = readFileSync(path);
+  const deps = { checkCostGovernor: costGovernorGateFor(fixture.livePath, "GOVERNOR-RUN", () => NOW_MS) };
+  writeFileSync(path, whole.subarray(0, 30));
+  const held = checkDispatchGovernors(deps, 1000);
+  assert.equal(held?.kind, "unreadable");
+  assert.match(held.kind === "unreadable" ? held.error : "", new RegExp(MORNING_ROTATION));
+  writeFileSync(path, whole);
+  assert.equal(checkDispatchGovernors(deps, 1000), undefined);
+});
+
 test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-today (the governor's gate)", (t) => {
   // A union day cost under the ceiling: no deferral and no deferral row.
   const under = dayFixture({ unpriced: false });

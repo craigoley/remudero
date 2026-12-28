@@ -31,6 +31,7 @@ import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "
 import { CENSUS_COUNTS_STEP_JOB, LIGHT_GATE_SKIPPED_JOBS } from "./ci-parity.js";
 import { runPushGate, type PushGateKeyFields, type PushGateOutcome } from "./git-push.js";
 import { systemClock, type Clock } from "./clock.js";
+import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
 import { loadConfig } from "./config.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
@@ -446,8 +447,10 @@ export function preopenGateLaunch(
   rowExtra: Record<string, unknown> = {}, extraArgs: readonly string[] = [],
 ): { file: string; args: string[] } {
   const launch = childEntryArgv(harnessRoot, "run-task", "src/run-task.ts", ["preflight", "--fast", "--repo-root", cwd, ...extraArgs], undefined, { log });
-  log(CHILD_ENTRY_SPAWNED_STEP, { ...childEntrySpawnedRow("run-task", "preflight --fast", launch), ...rowExtra });
-  return launch.kind === "bundle" ? { file: process.execPath, args: launch.argv } : preopenGateCommand(cwd, harnessRmd, extraArgs);
+  const nodeArgs = launch.kind === "bundle" ? childHeapPolicyArgs() : [];
+  log(CHILD_ENTRY_SPAWNED_STEP, { ...childEntrySpawnedRow("run-task", "preflight --fast", launch), ...rowExtra,
+    node_args: nodeArgs, ...(launch.kind === "tsx" ? { node_args_unavailable: "tsx launcher" } : {}) });
+  return launch.kind === "bundle" ? { file: process.execPath, args: [...nodeArgs, ...launch.argv] } : preopenGateCommand(cwd, harnessRmd, extraArgs);
 }
 
 /** W1-T9556: the plain-node runner that holds the gate's deadline on its own loop and kills the gate's process group. */

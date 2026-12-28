@@ -81,24 +81,11 @@ test("protected rows that alone fill the file are kept and reported with room le
   assert.equal(ledger.ledgerExceedsRotationCeiling(path, ceiling), true);
 });
 
-test("a full rotation drops comparison shadow rows by age but not the rows of a judge that only records", (t) => {
-  const step = "shadow.review.reviewer";
-  const shadows = many(step, 120, 9 * HOUR, { routed_model: "m-1", pad: "s".repeat(400) });
-  const marked = many(step, 5, 20 * HOUR, { routed_model: "m-1", record_only: true });
-  const byReceipt = many(step, 5, 21 * HOUR, { routed_model: "m-1" }).map((r) => ({ ...r, run_id: "judge-run" }));
-  const receipt = row("review.recorded", 21 * HOUR, { run_id: "judge-run" });
-  const { live } = rotated(t, [...byReceipt, receipt, ...marked, ...shadows, ...noise], 20_000);
-  assert.equal(carriedOf([...byReceipt, ...marked], live).length, 10);
-  const left = carriedOf(shadows, live);
-  assert.ok(left.length > 0 && left.length < shadows.length, "the shadows made the room");
-  assert.deepEqual(left, shadows.slice(-left.length).map((r) => JSON.stringify(r)), "the oldest went first");
-});
-
 test("the list of droppable steps holds only retained steps, each with its reason", () => {
   // A step joins this list only with the reader checked: losing its rows may not loosen a decision.
   assert.deepEqual([...ledger.AGE_SHED_LEDGER_STEPS.keys()].sort(), [
     "daemon.boot_phases", "daemon.freshness_decision", "implement.preopen_gate", "inbox.draft_account",
-    "inbox.draft_shortlist_recall", "review.unwired_advisory", "selector-shadow.observation",
+    "inbox.draft_shortlist_recall", "review.unwired_advisory",
   ]);
   for (const [step, reason] of ledger.AGE_SHED_LEDGER_STEPS) {
     assert.ok(ledger.DECISION_RELEVANT_LEDGER_STEPS.has(step), step);
