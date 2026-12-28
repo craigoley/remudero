@@ -1814,6 +1814,12 @@
       "grepHint": "Can the cadence trial cash:gpt-6.2-sol before a host entry exists?"
     },
     {
+      "path": "docs/recon/ci-shard-tsc-red-reproduction.md",
+      "title": "CI shard TypeScript failure reproduction",
+      "summary": "The hosted Typecheck step passed with no TypeScript diagnostics at the requested commit.",
+      "grepHint": "CI shard TypeScript failure reproduction"
+    },
+    {
       "path": "docs/recon/codeql-useless-assignment-to-local.md",
       "title": "Alert inventory for js/useless-assignment-to-local",
       "summary": "W1-T18219, written 2026-12-23 against source commit `8c69387422`.",
