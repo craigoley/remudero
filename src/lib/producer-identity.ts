@@ -89,6 +89,7 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   OPS: producer("ops", "Ops"),
   PANEL: producer("panel", "Console Panel"),
   DEPLOY: producer("deploy", "Deploy Supervisor"),
+  DIGEST: producer("digest", "Digest"),
   ISSUES: producer("issues", "Issues Intake"),
   INTAKE: producer("intake", "Intake Cadence"),
   GOVERNOR: producer("governor", "Governor"),
