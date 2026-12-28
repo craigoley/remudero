@@ -143,3 +143,26 @@ test("W1-T19301: the compressed file keeps its executable tokens", ({ name }) =>
   assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
   assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
 });
+
+
+test("W1-T19502: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/run-task.ts", import.meta.url);
+  if (before === undefined) return;
+  const original = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8"));
+  t.diagnostic(`comments: ${original.commentLines} -> ${actual.commentLines} lines; ` +
+    `${original.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, original.tokens, "all executable token kinds and spellings survive");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T19502: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/run-task.ts", import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8"));
+  const original = snapshot(before);
+  assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+});
