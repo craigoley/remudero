@@ -15156,11 +15156,34 @@ export function ciLearningPlanOrigins(root: string): string[] {
   }
 }
 
-/** W1-T14833: the ops snapshot a filing pass dedupes against. A snapshot that cannot be read is not an
- *  empty ops catalog: the pass proceeds on the public origins alone, as it did before, and says so. */
+/** W1-T16529: keep deduping against ops origins while a live read is refused. */
+export async function dedupeOpsSnapshotRead(
+  stateDir: string,
+  deps: Pick<TaskLookupOptions, "readLastGood"> & { readLive?: typeof readEscalationOpsSnapshot } = {},
+): Promise<OpsCatalogSnapshot | undefined> {
+  const live = await (deps.readLive ?? readEscalationOpsSnapshot)(stateDir);
+  if (live === undefined || live.outcome === "ok") return live;
+
+  const destination = planDestinationRepository(stateDir);
+  const kept = destination.outcome === "named"
+    ? await (deps.readLastGood ?? readLastGoodOpsCatalogSnapshot)({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir })
+    : undefined;
+  if (kept?.outcome !== "ok") {
+    console.error(`rmd: the ops catalog read refused (${live.outcome}) — proceeding on the public origins alone`);
+    return live;
+  }
+
+  console.error(`rmd: the ops catalog read refused (${live.outcome}) — deduping with the last-good snapshot (${kept.ageMs} ms old)`);
+  // As in a live snapshot, the private plan and binding are available to callers but stay out of logs.
+  return Object.defineProperties<OpsCatalogSnapshot>({
+    outcome: "ok", identityDigest: kept.identityDigest,
+    counts: { treeEntries: 0, passes: 0, fetchedObjects: [], cachedObjects: 0, ...kept.counts },
+  }, { plan: { value: kept.plan }, binding: { value: kept.binding } });
+}
+
 async function readOpsSnapshotForDedupe(stateDir: string): Promise<OpsCatalogSnapshot | undefined> {
   try {
-    return await readEscalationOpsSnapshot(stateDir);
+    return await dedupeOpsSnapshotRead(stateDir);
   } catch (e) {
     console.error(`rmd: the ops catalog could not be read for already-filed findings (${(e as Error).message}) — proceeding on the public origins alone`);
     return undefined;
