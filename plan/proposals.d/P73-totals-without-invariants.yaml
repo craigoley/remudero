@@ -46,6 +46,9 @@
 # R156: the type and class tables agree (40 runs, $26.637 against $26.638, 61 turns each), the first agreement since R150.
 # The class table's shipped merges read n=14 against the union's 24, the same post-marker run population as P42's join.
 # Closure repeats R155 exactly (24 src merges of 39 attempts, 0.615) at $1.125 per merge. No writer change is named (DR-18(i)).
+# R157: closure prints src 102 merged of 65 attempts (1.569), a union numerator over a window denominator, so a rate
+# exceeds its population. Closure counts 76 attempts (src 65, triage 7, plan-lint 2, retro 2) against calibration's 40 runs.
+# Type and class tables agree a second cycle (40 runs, $20.472, 37 turns). No writer change is named (DR-18(i)).
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open
