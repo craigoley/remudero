@@ -281,7 +281,19 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         continue;
       }
       const mark = files.get(seenPath(id));
-      const seen: Seen = mark === undefined ? { state: "new", attempts: 0 } : JSON.parse(await branch.text(mark)) as Seen;
+      const markText = mark === undefined ? undefined : await branch.text(mark);
+      let seen: Seen;
+      try {
+        seen = markText === undefined ? { state: "new", attempts: 0 } : JSON.parse(markText) as Seen;
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e;
+        refusals.push(refusal(id, "the seen marker is not valid JSON; submit a new request"));
+        continue;
+      }
+      if (seen === null || typeof seen !== "object" || typeof seen.state !== "string" || !Number.isSafeInteger(seen.attempts) || seen.attempts < 0) {
+        refusals.push(refusal(id, "the seen marker has no valid state and attempt count; submit a new request"));
+        continue;
+      }
       if (seen.attempts >= LOG_REQUEST_ATTEMPTS) refusals.push(refusal(id, `the read was cut off ${seen.attempts} times by a daemon restart; ask for a shorter window or fewer steps`));
       else mine.push({ id, text, request: parsed.request, seen });
     }
