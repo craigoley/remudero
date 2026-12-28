@@ -421,12 +421,13 @@ test("W1-T14449 criterion 9: a recordOnly row the self-serve ledger judge admits
   const round = async (after: string) => {
     const r = verbRound(t, {});
     r.save(WRITE_ONLY_LEDGER_BASELINE, before);
-    r.save("src/lib/old.ts", 'log("c.main_row");\n');
+    r.save("src/lib/old.ts", 'log("a.gone", {});\nlog("c.main_row");\n');
     r.fixture.git("add", "."); r.fixture.git("commit", "-m", "test: seed ledger");
     r.fixture.git("update-ref", "refs/remotes/origin/main", "HEAD");
     const start = r.fixture.git("rev-parse", "HEAD");
     r.save(WRITE_ONLY_LEDGER_BASELINE, after);
     r.save("src/lib/new.ts", 'log("d.new_step");\n');
+    r.save("src/lib/reader.ts", 'export const reads = row => row.step === "a.gone";\n');
     r.fixture.git("add", "."); r.fixture.git("commit", "-m", "test: the round's ledger edit");
     const head = r.fixture.git("rev-parse", "HEAD");
     const verdict = await judgeSelfServeRound((args, input) => hostWorktreeGitAsync(r.fixture.dir, args, input === undefined ? {} : { input }),
