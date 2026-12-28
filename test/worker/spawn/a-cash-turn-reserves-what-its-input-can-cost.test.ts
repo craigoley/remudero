@@ -54,8 +54,8 @@ async function run(t: TestContext, model: string, replies: Array<Usage | undefin
     whole: bytes.map(size => openWeightReservationUsd(model, size)) };
 }
 
-test("W1-T10385: a later cash turn reserves from reported usage plus appended bytes", async t => {
-  await t.test("a second turn that appends 2 KB to a 3 MB body fits the $10 cap", async child => {
+test("a second turn that appends 2 KB to a 3 MB body reserves from the first turn's reported usage plus 2 KB, not 3 MB", async t => {
+  await t.test("the appended turn fits the $10 cap", async child => {
     const first = { input: 750_000, output: 40 };
     const { result, bytes, reserved, whole } = await run(child, CHAT, [first, { input: 751_000, output: 5 }],
       { prompt: "p".repeat(3_000_000), spentUsd: 2.5 });
@@ -64,6 +64,7 @@ test("W1-T10385: a later cash turn reserves from reported usage plus appended by
     assert.ok(bytes[0]! > 3_000_000 && appended > 2_048 && appended < 3_000, `appended ${appended} bytes`);
     assert.equal(reserved[0], whole[0], "the first turn has no predecessor");
     assert.equal(reserved[1], openWeightReservationUsd(CHAT, first.input + first.output + appended));
+    assert.ok(reserved[1]! <= whole[1]!);
     const settledUsd = (first.input * 2.3 + first.output * 11.5) / 1_000_000;
     assert.ok(2.5 + settledUsd + whole[1]! > 10, "the whole-body price would have been refused");
   });
@@ -73,17 +74,19 @@ test("W1-T10385: a later cash turn reserves from reported usage plus appended by
     assert.equal(result.isError, false, result.stderr);
     assert.deepEqual(reserved, [whole[0], ...[1, 2].map(turn => openWeightReservationUsd(model,
       usage[turn - 1]!.input + usage[turn - 1]!.output + bytes[turn]! - bytes[turn - 1]!))]);
+    assert.ok(reserved.every((amount, turn) => amount! <= whole[turn]!));
     assert.ok(reserved[2]! < whole[2]!);
   });
 });
 
-test("W1-T10385: without a reported predecessor the turn keeps the whole-body reservation", async t => {
+test("a first turn, a non-append body and a predecessor without usage keep the whole-body bound", async t => {
   const usage = { input: 5_000, output: 40 };
   for (const model of [CHAT, RESPONSES, CLAUDE]) await t.test(`${model} without predecessor usage`, async child => {
     // The third turn is the control: its predecessor reported usage, so it alone is tightened.
     const { result, reserved, whole } = await run(child, model, [undefined, usage, usage]);
     assert.equal(result.isError, false, result.stderr);
     assert.deepEqual(reserved.slice(0, 2), whole.slice(0, 2));
+    assert.ok(reserved.every((amount, turn) => amount! <= whole[turn]!));
     assert.ok(reserved[2]! < whole[2]!);
   });
   await t.test("a zero input count measures nothing", async child => {
@@ -107,8 +110,13 @@ test("W1-T10385: without a reported predecessor the turn keeps the whole-body re
     assert.ok(reserved[1]! < whole[1]!);
     assert.equal(reserved[2], whole[2]);
   });
-  await t.test("usage above the body's byte count never raises the bound", async child => {
+});
+
+test("the new bound is never larger than today's", async t => {
+  await t.test("usage above the body's byte count keeps the whole-body bound", async child => {
+    const usage = { input: 5_000, output: 40 };
     const { reserved, whole } = await run(child, CHAT, [{ input: 900_000, output: 40 }, usage]);
     assert.deepEqual(reserved, whole);
+    assert.ok(reserved.every((amount, turn) => amount! <= whole[turn]!));
   });
 });
