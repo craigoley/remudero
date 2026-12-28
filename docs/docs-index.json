@@ -1822,7 +1822,7 @@
     {
       "path": "docs/recon/daemon-memory-census-loop-stall.md",
       "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
-      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "summary": "This report measures the census's share of profiled stall time and how often census writes overlap a stall.",
       "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
     },
     {
