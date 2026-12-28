@@ -54,10 +54,15 @@ export interface GhBrokerProgress {
   expectedWaitMs: number;
 }
 
-/** `<cache root>/remudero/gh-broker`, the cache root resolved exactly as the read stamp's. */
+/** Match the deny-floor hook's cache precedence, treating empty overrides as unset. */
+export function ghReadCacheRoot(env: NodeJS.ProcessEnv): string | undefined {
+  return env.RMD_GH_CACHE_HOME || env.XDG_CACHE_HOME || (env.HOME !== undefined ? `${env.HOME}/.cache` : undefined);
+}
+
+/** `<cache root>/remudero/gh-broker`, sharing the read stamp's cache root. */
 export function ghBrokerDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const root = env.RMD_GH_CACHE_HOME ?? env.XDG_CACHE_HOME ?? (env.HOME !== undefined ? `${env.HOME}/.cache` : undefined);
-  return root === undefined || root === "" ? undefined : `${root}/remudero/gh-broker`;
+  const root = ghReadCacheRoot(env);
+  return root === undefined ? undefined : `${root}/remudero/gh-broker`;
 }
 
 export const GH_BROKER_SOCKET = "broker.sock";
