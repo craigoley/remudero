@@ -279,7 +279,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
+import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
@@ -24118,7 +24118,8 @@ export function costGovernorGateFor(
     // would put the same ledger snapshot in a different UTC day window.
     const consultationNow = now();
     // W1-T14632: every rotation cut today and the live file, read incrementally (ledger-read-intent: union).
-    const { rows } = readLedgerDayRows(dirname(ledgerPath), consultationNow);
+    // W1-T19745: a day with an unread file throws, which both dispatch paths read as "defer new dispatch".
+    const { rows } = readWholeLedgerDayRows(dirname(ledgerPath), consultationNow);
     const dayCostUsd = deriveDayCostUsd(rows, consultationNow);
     const unpricedRows = deriveDayUnpricedRows(rows, consultationNow);
     const policy = dailyCostCeilingUsd === undefined ? DEFAULT_SWEEP_POLICY : { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd };
