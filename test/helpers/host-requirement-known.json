@@ -15,6 +15,9 @@
     "procfs-default": 1,
     "host-guard": 1
   },
+  "test/ci/a-signalled-test-child-leaves-no-mutant-tree-for-typecheck.test.ts": {
+    "host-guard": 1
+  },
   "test/ci/gates/a-typecheck-told-to-end-is-ended-after-its-grace.test.ts": {
     "host-guard": 1
   },
@@ -206,6 +209,9 @@
   },
   "test/worker/a-worktree-a-live-process-is-working-in-is-never-reaped.test.ts": {
     "procfs-default": 1,
+    "host-guard": 1
+  },
+  "test/worker/codex-home-reads-are-attributed-per-run.test.ts": {
     "host-guard": 1
   },
   "test/worker/sandbox/the-orphan-sweep-reads-every-process-markers-without-one-ps-per-process.test.ts": {
