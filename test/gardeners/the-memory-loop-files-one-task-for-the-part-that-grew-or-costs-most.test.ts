@@ -7,7 +7,7 @@ import { systemClock } from "#src/lib/clock.js";
 import { fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
-import type { MemoryDecision } from "#src/lib/memory-decisions.js";
+import { MEMORY_DECISIONS, type MemoryDecision } from "#src/lib/memory-decisions.js";
 import { gitMemoryHistory, MEMORY_WASTE_OFF, memoryShard, runMemoryWaste, type MemoryFinding, type MemoryHistory, type MemoryWastePorts, type OpenTaskText } from "#src/lib/memory-waste.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -452,4 +452,18 @@ test("W1-T18963: main's history says what changed, what was cut and which task i
     { id: "W1-T7", title: "the read-plane thread holds less" }, { id: "W1-T8", title: "a daemon profile: 33% was unnamed, the total was not" });
   assert.deepEqual(await Promise.all(([["build", "C allocator"], ["fix-dispatch", "C allocator"], ["daemon", "unnamed"], ["review", "unnamed"], ["daemon", "thread: read-plane"], ["daemon", "total"]] as const)
     .map(([kind, part]) => history.task(kind, part))), ["W1-T5", undefined, "W1-T6", undefined, "W1-T7", undefined]);
+});
+
+test("W1-T19699: what core's loaded plans hold is one task for the loop, and their own spread is no second one", async (t) => {
+  // Medians of whole days on core, 2026-12-26 to 28: an old allowance of 350 MiB, from a wrong count, hid them.
+  const f = fleet(t, [...MEMORY_DECISIONS]);
+  for (const other of [189, 140, 196]) await f.next({ other });
+  assert.deepEqual(f.filed.map((x) => [x.reason, x.kind, x.part, x.level]), [["steady", "daemon", "plan-copies", 0]]);
+
+  // Once a task settled the size, the usual days file nothing and a real rise does.
+  const g = fleet(t, [...MEMORY_DECISIONS, { task: "W1-T1", kind: "daemon", part: "plan-copies", outcome: "accepted", bytes: 200 * MIB, reason: "needed" }]);
+  for (const other of [189, 140, 196, 145, 193, 150, 196, 189]) await g.next({ other });
+  assert.equal(g.filed.length, 0);
+  for (const other of [360, 370]) await g.next({ other });
+  assert.deepEqual(g.filed.map((x) => [x.reason, x.part]), [["growth", "plan-copies"]]);
 });

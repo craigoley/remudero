@@ -11,8 +11,9 @@ import { calibrateAuthorRuntime } from "#scripts/calibrate-author-runtime.mjs";
 import { fixedClock } from "#src/lib/clock.js";
 import { runGardenAsync, type GardenLandOpts } from "#src/lib/gardener.js";
 import {
-  DURATION_ADOPTION_CADENCE_MS, loadTestManifestProbe, readRecentRedRuns, RECENT_RED_READS_PER_REFRESH, RECENT_RED_SUITES_PATH,
-  RECENT_RED_WINDOW_MS, recentRedRunsPath, refreshRecentRedRunsAsync, refreshTestManifestProposalAsync, testGardenInventory, testGardenSpec,
+  DURATION_ADOPTION_CADENCE_MS, loadTestManifestProbe, readRecentRedRuns, RECENT_RED_READS_PER_REFRESH, RECENT_RED_RUN_MOST_SUITES,
+  RECENT_RED_SUITES_PATH, RECENT_RED_WINDOW_MS, recentRedRunsPath, recentRedSuites, refreshRecentRedRunsAsync, refreshTestManifestProposalAsync,
+  testGardenInventory, testGardenSpec,
 } from "#src/lib/test-gardener.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -276,6 +277,17 @@ test("W1-T17921 criterion 4: the gardener counts distinct branches and proposes 
   assert.deepEqual(readRecentRedSuites(root), { suites: { [COUNT_SUITE]: 4, [UNIT_SUITE]: 1 } });
   assert.equal(apply(), undefined, "a tree that already lists these suites drafts nothing");
   assert.deepEqual(inventory(undefined, NOW + 2 * RECENT_RED_WINDOW_MS), [], "a week with nothing read is not a week with nothing red");
+});
+
+test("a run whose change broke most suites lists none of them, and a suite it shares with other branches keeps their count", () => {
+  const many = Array.from({ length: RECENT_RED_RUN_MOST_SUITES + 1 }, (_, i) => `test/broken-${i}.test.ts`);
+  const at = fixedClock(NOW).iso();
+  const wide = { runId: 1, branch: "run-W1-T1-1", at, suites: many };
+  const usual = { runId: 2, branch: "run-W1-T2-1", at, suites: many.slice(0, 1) };
+  assert.deepEqual(recentRedSuites([wide], many, NOW), {}, "the broken change says nothing about a suite");
+  assert.deepEqual(recentRedSuites([wide, usual], many, NOW), { [many[0]!]: 1 }, "the other branch's failure still counts, and only that one");
+  assert.equal(Object.keys(recentRedSuites([{ ...wide, suites: many.slice(1) }], many, NOW)).length, RECENT_RED_RUN_MOST_SUITES,
+    "a run at the limit is an ordinary run");
 });
 
 test("the red-suite read is bounded, resumes after a failed read, and passes over a log GitHub deleted", async (t) => {

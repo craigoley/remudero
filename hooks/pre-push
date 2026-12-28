@@ -316,7 +316,7 @@ if [ -z "$head_sha" ]; then
 fi
 if has head-identity-gate.mjs tsx; then
   if [ -n "$head_ref" ] && [ "$head_ref" != "HEAD" ]; then
-    if ! node --import "$tsx_loader" "$gate_root/scripts/head-identity-gate.mjs" --head-ref "$head_ref"; then
+    if ! node --import "$tsx_loader" "$gate_root/scripts/head-identity-gate.mjs" --head-ref "$head_ref" --base-ref main; then
       echo "pre-push: head-identity-gate would REFUSE this head in CI — advisory here, so the push" >&2
       echo "pre-push: continues. Fix it before CI does: add an anchored \`Remudero-Task: <id>\` trailer" >&2
       echo "pre-push: to the head commit, or push a \`run-<taskId>-<epochMs>\` branch — or, with no filed" >&2
@@ -652,16 +652,22 @@ fi
 if has head-identity-gate.mjs tsx && [ -n "$head_ref" ] && [ -n "${_remote_sha:-}" ] \
    && [ "$_remote_sha" != "$zero_sha" ] && [ "${_local_sha:-}" != "$zero_sha" ] && [ "$head_sha" != "HEAD" ]; then
   if git cat-file -e "${_remote_sha}^{commit}" 2>/dev/null; then
-    RMD_IDT_REF="$head_ref" \
+    RMD_IDT_REF="$head_ref" RMD_IDT_OLD_SHA="$_remote_sha" RMD_IDT_NEW_SHA="$head_sha" \
     RMD_IDT_OLD="$(git log -1 --first-parent --no-merges --format=%B "$_remote_sha" 2>/dev/null)" \
     RMD_IDT_NEW="$(git log -1 --first-parent --no-merges --format=%B "$head_sha" 2>/dev/null)" \
     node --import "$tsx_loader" -e '
       const { pathToFileURL } = require("node:url");
+      const { spawnSync } = require("node:child_process");
       import(pathToFileURL(process.env.RMD_GATE_ROOT + "/scripts/head-identity-gate.mjs").href).then((gate) => {
         const { RMD_IDT_REF: headRef, RMD_IDT_OLD: oldMsg, RMD_IDT_NEW: newMsg } = process.env;
         if (!oldMsg || !newMsg) process.exit(2);
-        const was = gate.evaluateHeadIdentityGate({ headCommitMessage: oldMsg, headRef });
-        const now = gate.evaluateHeadIdentityGate({ headCommitMessage: newMsg, headRef });
+        // Judge each tip against main, including the old tip rather than reusing the new diff.
+        const pathsAt = (sha) => {
+          const diff = spawnSync("git", ["diff", "--name-only", "-z", "--no-renames", "origin/main..." + sha], { encoding: "utf8" });
+          return diff.error || diff.status !== 0 ? undefined : diff.stdout.split("\0").filter(Boolean);
+        };
+        const was = gate.evaluateHeadIdentityGate({ headCommitMessage: oldMsg, headRef, changedPaths: pathsAt(process.env.RMD_IDT_OLD_SHA) });
+        const now = gate.evaluateHeadIdentityGate({ headCommitMessage: newMsg, headRef, changedPaths: pathsAt(process.env.RMD_IDT_NEW_SHA) });
         if (was.ok && !now.ok) { console.error("identity LOST — the remote tip was " + was.message); process.exit(3); }
         process.exit(0);
       }, () => process.exit(2));

@@ -20,12 +20,13 @@
 // ranked table). THE RULE: every holder marked **file** becomes its own filed task, citing its census line and its
 // daemon.memory holder series (see src/lib/daemon-memory-census.ts's module doc).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeHeapSnapshot } from "node:v8";
 import { gzipSync } from "node:zlib";
 import type { DaemonMemoryGrowthRow } from "../src/lib/daemon-memory-census.js";
+import { buildChildEntries } from "./build-child-entries.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -172,31 +173,87 @@ const planPath = resolve(flag("--plan") ?? join(ROOT, "plan", "tasks.yaml"));
 let heldPlan: { tasks: unknown[] } | undefined;
 const planFiles = ["src/lib/plan.ts", "src/lib/daemon.ts", "src/run-task.ts", "src/lib/read-plane.ts"];
 
+interface MapHeapReading { maps_bytes: number; mapping_bytes: number }
+
+const countSource = JSON.stringify(pathToFileURL(join(ROOT, "src", "lib", "source-map-count.ts")).href);
+const settleChild = "const settle = () => { gc(); gc(); return process.memoryUsage().heapUsed; };";
+
+function heapChild<T>(label: string, code: string): T {
+  const run = spawnSync(process.execPath, ["--expose-gc", "--enable-source-maps", "--import", "tsx", "--input-type=module", "-e", code],
+    { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  const line = run.stdout?.trim().split("\n").at(-1) ?? "";
+  if (run.status !== 0 || !line.startsWith("{")) throw new Error(`${label} child failed (${run.status}): ${run.stderr?.slice(-400)}`);
+  return JSON.parse(line) as T;
+}
+
+type ModuleHeapReading = MapHeapReading & {
+  modules: number; graph_bytes: number; maps_parsed: number; maps_sized: number; bytecode_bytes: number; script_source_bytes: number;
+};
+
 /** A fresh child process importing the daemon's entry: what the module graph and its source maps retain. */
-function moduleChild(): { modules: number; graph_bytes: number; maps_parsed: number; maps_bytes: number; bytecode_bytes: number; script_source_bytes: number } {
+function moduleChild(): ModuleHeapReading {
   const code = `
     import { registerHooks, findSourceMap } from "node:module";
     import { getHeapCodeStatistics } from "node:v8";
     const loaded = new Set();
     registerHooks({ load(url, context, next) { if (url.startsWith("file:")) loaded.add(url); return next(url, context); } });
-    const settle = () => { gc(); gc(); return process.memoryUsage().heapUsed; };
+    ${settleChild}
     const before = settle();
     await import(${JSON.stringify(pathToFileURL(join(ROOT, "src", "run-task.ts")).href)});
+    const { sourceMapMappingBytes } = await import(${countSource});
     const afterImport = settle();
     const code = getHeapCodeStatistics();
     let parsed = 0;
-    for (const url of loaded) if (findSourceMap(url)) parsed += 1;
+    let sized = 0;
+    let mappingBytes = 0;
+    for (const url of loaded) {
+      const map = findSourceMap(url);
+      if (!map) continue;
+      parsed += 1;
+      const bytes = sourceMapMappingBytes(map);
+      if (bytes === undefined) continue;
+      sized += 1;
+      mappingBytes += bytes;
+    }
     const afterMaps = settle();
     console.log(JSON.stringify({ modules: loaded.size, graph_bytes: afterImport - before, maps_parsed: parsed, maps_bytes: afterMaps - afterImport,
+      maps_sized: sized, mapping_bytes: mappingBytes,
       bytecode_bytes: code.bytecode_and_metadata_size, script_source_bytes: code.external_script_source_size, source_maps_enabled: process.sourceMapsEnabled }));
     process.exit(0);`;
-  const run = spawnSync(process.execPath, ["--expose-gc", "--import", "tsx", "--input-type=module", "-e", code], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-  const line = run.stdout.trim().split("\n").at(-1) ?? "";
-  if (run.status !== 0 || !line.startsWith("{")) throw new Error(`module child failed (${run.status}): ${run.stderr.slice(-400)}`);
-  return JSON.parse(line);
+  return heapChild("module graph", code);
 }
 let moduleReading: ReturnType<typeof moduleChild> | undefined;
 const moduleRead = (): ReturnType<typeof moduleChild> => (moduleReading ??= moduleChild());
+
+async function bundleChild(): Promise<MapHeapReading> {
+  const dir = mkdtempSync(join(ROOT, ".heap-census-bundle-"));
+  try {
+    await buildChildEntries({ root: ROOT, outDir: dir, layoutDir: dir, entries: [{ name: "run-task", source: "src/run-task.ts" }], workers: [] });
+    const url = JSON.stringify(pathToFileURL(join(dir, "run-task.mjs")).href);
+    return heapChild("linked bundle", `
+      import { findSourceMap } from "node:module";
+      import { sourceMapMappingBytes } from ${countSource};
+      await import(${url});
+      ${settleChild}
+      const before = settle();
+      // Force Node's parse for calibration even when the indexed formatter handles the real daemon's stacks.
+      const mappingBytes = sourceMapMappingBytes(findSourceMap(${url}));
+      console.log(JSON.stringify({ maps_bytes: settle() - before, mapping_bytes: mappingBytes }));
+      process.exit(0);`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function mapByteCalibration(samples: readonly MapHeapReading[], sha: string, date: string): import("../src/lib/daemon-memory-census.js").CensusCalibration {
+  if (samples.some(({ maps_bytes, mapping_bytes }) => !(maps_bytes > 0 && mapping_bytes > 0))) {
+    throw new Error(`source-map calibration requires both heap growth and mapping bytes: ${JSON.stringify(samples)}`);
+  }
+  const entries = samples.reduce((sum, sample) => sum + sample.mapping_bytes, 0);
+  const ratio = samples.reduce((sum, sample) => sum + sample.maps_bytes, 0) / entries;
+  const spread = Math.max(...samples.map((sample) => Math.abs(sample.maps_bytes / sample.mapping_bytes / ratio - 1)));
+  return { per_entry_bytes: ratio, entries, spread, census_sha: sha.slice(0, 12), census_date: date };
+}
 
 let creditMemoKeep: unknown;
 const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
@@ -330,8 +387,16 @@ const ranking = census.rankHeapCensus(measured, { liveSetBytes, censusSha: sha, 
   memoryRows: memoryHistory.rows.filter((row): row is Record<string, unknown> & DaemonMemoryGrowthRow =>
     row.step === census.DAEMON_MEMORY_STEP),
   corpus: synthetic ? `synthetic corpus ${shape.rotations}x${shape.rowsPerRotation} rows, ${shape.closedPrs} closed PRs` : `private state copy ${stateCopy}` });
+const writeCalibration = args.includes("--write-calibration");
 const calibration = census.calibrationFrom(ranking);
-const extra = moduleReading ? { module_child: moduleReading } : {};
+const bundleReading = writeCalibration ? await bundleChild() : undefined;
+if (bundleReading) {
+  const modules = moduleRead();
+  if (modules.maps_sized !== modules.maps_parsed) {
+    throw new Error(`source-map calibration measured mapping bytes for ${modules.maps_sized} of ${modules.maps_parsed} module maps`);
+  }
+  calibration["source-maps.mapping-byte"] = mapByteCalibration([modules, bundleReading], sha, date);
+}
 if (args.includes("--snapshot")) {
   // Optional, in THIS process only: what the holders left behind, by constructor.
   const path = writeHeapSnapshot(join(resolve(out), "census.heapsnapshot"));
@@ -339,10 +404,10 @@ if (args.includes("--snapshot")) {
 }
 mkdirSync(resolve(out), { recursive: true });
 writeFileSync(join(resolve(out), "census.json"), `${JSON.stringify({ ...ranking, calibration, shape: synthetic ? shape : undefined, plan: planPath,
-  elapsed_ms: Date.now() - started, ...extra }, null, 2)}\n`);
+  elapsed_ms: Date.now() - started, module_child: moduleReading, bundle_child: bundleReading }, null, 2)}\n`);
 writeFileSync(join(resolve(out), "census.md"), census.renderHeapCensus(ranking));
 process.stdout.write(census.renderHeapCensus(ranking));
-if (args.includes("--write-calibration")) {
+if (writeCalibration) {
   const file = join(ROOT, "src", "lib", "daemon-memory-census.ts");
   const text = readFileSync(file, "utf8");
   const begin = "// census-calibration:begin\n";
@@ -350,7 +415,8 @@ if (args.includes("--write-calibration")) {
   const from = text.indexOf(begin);
   const to = text.indexOf(end);
   if (from < 0 || to < from) throw new Error("calibration markers not found");
-  const body = `export const DAEMON_MEMORY_CALIBRATION: Readonly<Record<string, CensusCalibration>> = ${JSON.stringify(calibration, null, 2).replace(/"([a-z_]+)":/g, "$1:")};\n`;
+  const merged = { ...census.DAEMON_MEMORY_CALIBRATION, ...calibration };
+  const body = `export const DAEMON_MEMORY_CALIBRATION: Readonly<Record<string, CensusCalibration>> = ${JSON.stringify(merged, null, 2).replace(/"([a-z_]+)":/g, "$1:")};\n`;
   writeFileSync(file, text.slice(0, from + begin.length) + body + text.slice(to));
   log(`calibration written to ${file}`);
 }
