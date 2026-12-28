@@ -329,14 +329,14 @@ function routedTree(t: TestContext) {
   commit(stringify(routingTable(true)), "reviews prefer Claude");
   commit("tiers: not a table\n", "a version the reader refuses");
   commit(stringify(routingTable(false)), "reviews go by headroom");
-  return { dir: repo.dir, bytes: readFileSync(path) };
+  // Git stamps commits from the host's clock, whatever this process reads, so the pass is timed from the commit itself.
+  return { dir: repo.dir, bytes: readFileSync(path), nowIso: new Date(repo.git("log", "-1", "--format=%cI")).toISOString() };
 }
 
 test("W1-T10878 the refresh pass builds the guidance from this checkout's routing table and records it", async (t) => {
   const root = ownedFixtureDir(t, "guidance-pass").dir, stateDir = join(root, "state"), outDir = join(stateDir, "field-trials");
   mkdirSync(outDir, { recursive: true });
-  const nowIso = new Date().toISOString();
-  const checkout = routedTree(t);
+  const checkout = routedTree(t), { nowIso } = checkout;
   writeFileSync(join(root, "consent.json"), JSON.stringify(consent()));
   const pass = async (args: string[], script = STAGE(0), build = buildFieldTrialsFlowSnapshot) => {
     const github = recordedPublish(), lines: string[] = [];
