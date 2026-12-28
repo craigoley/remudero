@@ -432,10 +432,11 @@ test("W1-T15068 criterion 1: alert-fix records a fix worker that never started a
   for (const step of ["alert-fix.no_pr", "alert-fix.error"]) {
     assert.equal(steps(readLedgerLines(ledgerPath)).includes(step), false, `a not-started fix writes no ${step}`);
   }
-  const withheld = await runAlertLane([ALERT], ALERT_POLICY, { ledgerPath, runId: "R", escalate: () => "unused",
+  const repository = { owner: "acme", repo: "fixture-repo" };
+  const withheld = await runAlertLane([ALERT], ALERT_POLICY, { repository, ledgerPath, runId: "R", escalate: () => "unused",
     dispatch: async () => { throw new WorkerNotStartedError("admission-abandoned"); } });
   assert.equal(withheld.dispatched.length, 0);
-  const next = await runAlertLane([ALERT], ALERT_POLICY, { ledgerPath, runId: "R2", escalate: () => "unused", dispatch: async () => {} });
+  const next = await runAlertLane([ALERT], ALERT_POLICY, { repository, ledgerPath, runId: "R2", escalate: () => "unused", dispatch: async () => {} });
   assert.equal(next.dispatched.length, 1, "the next pass dispatches the same alert");
 });
 

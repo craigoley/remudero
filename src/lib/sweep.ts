@@ -13869,6 +13869,22 @@ function opsScopeAmendmentRevision(
   return row && createHash("sha256").update(JSON.stringify([row.amendment_url, [...new Set(row.paths)].sort()])).digest("hex");
 }
 
+/** BACKSTOP: how long a red head's repair may take the approved files before main is merged in alone, as W1-T16109 did.
+ *  That merge costs one CI run, so a wait of about one run loses no more than it would have. */
+const OPS_AMENDMENT_REPAIR_WAIT_MS = 30 * 60_000;
+
+/** W1-T19765: whether the repair itself is owed the approved files at this head. A red that merging main alone cannot cure
+ *  is repaired in the push that takes main in (the fix rung merges it), so CI runs once and not twice. Only the round that
+ *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask. */
+function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: OpenPrView, nowMs: number): boolean {
+  if (pr.checksState !== "red" || !isBlockedCi(pr)) return false;
+  const atHead = (row: Record<string, unknown>) => row.task_id === pr.taskId && row.head_sha === pr.headSha;
+  const asked = lines.findLastIndex(row => row.step === "fix.scope_amendment" && row.catalog === "ops" &&
+    row.outcome === "created" && atHead(row));
+  const age = nowMs - Date.parse(String(lines[asked]?.ts));
+  return age < OPS_AMENDMENT_REPAIR_WAIT_MS && !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row));
+}
+
 /** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
  *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
  *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
@@ -13892,13 +13908,13 @@ function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalo
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" |
-    "readMainTip" | "log">,
+    "readMainTip" | "now" | "log">,
 ): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
-  "headContractOpsScopeRefreshFor" | "readHeadContractRefreshHistory">> {
+  "headContractOpsScopeRefreshFor" | "opsAmendmentRepairFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
   try {
     if (!prs.some(pr => pr.taskId !== undefined)) return {};
-    (deps.readLedger ?? readLedgerLines)(deps.ledgerPath); // Validate the live caller boundary; strict history supplies the rows.
+    const live = (deps.readLedger ?? readLedgerLines)(deps.ledgerPath); // Validates the live caller boundary; strict history supplies the rows.
     const history = await headContractRefreshHistory(deps);
     if (!history.complete) return {};
     const lines = history.lines; // Holds and attempts must both survive rotation in the same strict union.
@@ -13915,23 +13931,31 @@ export async function lightPassHeadContractRefresh(
       const revision = standingOn !== undefined && pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
       return standingOn !== undefined && revision !== undefined && revision !== standingOn ? [{ pr, revision }] : [];
     });
+    const readers = sweepTaskReaders.getStore();
+    const readOps = () => readBoundOpsCatalog(readers?.opsCatalogForContract, dirname(deps.ledgerPath));
+    const opsRevisionFor = (pr: OpenPrView) => opsScopeAmendmentRevision(lines, pr, readOps);
+    const nowMs = deps.now?.() ?? systemClock.now();
+    // A recent ask is read from the live file: its row time and the dispatches after it are not in the refresh history.
+    const repairOwed = (pr: OpenPrView): boolean => {
+      if (!opsAmendmentRepairOwed(live, pr, nowMs)) return false;
+      const revision = opsRevisionFor(pr);
+      return revision !== undefined && !headContractRefreshAttempted(lines, pr, revision, mainTip);
+    };
+    const repair = prs.some(repairOwed) ? { opsAmendmentRepairFor: repairOwed } : {};
     const selected = candidates.filter(({ pr, revision }) => !headContractRefreshAttempted(history.lines, pr, revision, mainTip))
       .sort((a, b) => a.pr.prNumber - b.pr.prNumber)[0];
     if (selected === undefined) {
       // An ops amendment uses the slot only when the existing public selection has no pending refresh.
-      const readers = sweepTaskReaders.getStore();
-      const ops = readers?.opsCatalogForContract;
       const updateBranch = deps.updateBranch;
-      const readOps = () => readBoundOpsCatalog(ops, dirname(deps.ledgerPath));
-      const opsRevisionFor = (pr: OpenPrView) => opsScopeAmendmentRevision(lines, pr, readOps);
       // W1-T16835: a fix-lane amendment row keeps its turn; a review refusal the current record answers comes after.
       const reviewRevisionFor = (pr: OpenPrView) => reviewScopeRefusalRevision(pr, readOps, readers?.reloadPlanForFixImpl);
       const sorted = [...prs].sort((a, b) => a.prNumber - b.prNumber);
       for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
         for (const candidate of sorted) {
           const revision = revisionFor(candidate);
-          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip)) continue;
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip) || repairOwed(candidate)) continue;
           return {
+            ...repair,
             readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
             headContractOpsScopeRefreshFor: pr => pr.prNumber === candidate.prNumber && pr.headSha === candidate.headSha &&
               pr.taskId === candidate.taskId
@@ -13939,9 +13963,10 @@ export async function lightPassHeadContractRefresh(
           };
         }
       }
-      return {};
+      return repair;
     }
     return {
+      ...repair,
       readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
       headContractHoldEvidenceFor: pr => pr.prNumber === selected.pr.prNumber && pr.headSha === selected.pr.headSha &&
         pr.taskId === selected.pr.taskId && deps.readTaskContractRevision?.(pr.taskId!) === selected.revision
@@ -20781,6 +20806,8 @@ export interface SweepDeps {
   headContractRefreshFor?: (pr: OpenPrView) => SweepDeps["updateBranch"];
   headContractOpsScopeRefreshFor?: (pr: OpenPrView) =>
     { revision: string; updateBranch: NonNullable<SweepDeps["updateBranch"]>; isCurrent: () => boolean } | undefined;
+  /** W1-T19765: whether this red head's repair, not a merge of main alone, takes the files its ops record was amended with. */
+  opsAmendmentRepairFor?: (pr: OpenPrView) => boolean;
   /** Complete scoped hold evidence only for the selected light-pass contract capability. */
   headContractHoldEvidenceFor?: (pr: OpenPrView) => readonly Record<string, unknown>[] | undefined;
   readHeadContractRefreshHistory?: () => Promise<{ complete: boolean; lines: readonly Record<string, unknown>[] }>;
@@ -33767,6 +33794,10 @@ async function runSweepPinned(
         ? renderClarificationQuestion(pr, reason, pr.strikeHistory ?? [])
         : undefined;
 
+    // W1-T19765: while the correction is newer than main's tip no merge base can read it, so the repair waits for main.
+    const opsAmendmentRepair = disposition === "blocked-fixable" && !deps.dryRun && deps.opsAmendmentRepairFor?.(pr) === true &&
+      await correctedRecordWait(() => {}) === undefined;
+
     // Is this action already true (deduped)? Keyed per disposition.
     let alreadyDone: boolean;
     // W1-T1000002: set ONLY when an operator hold stands over a PR GitHub ALREADY reports armed.
@@ -33964,7 +33995,7 @@ async function runSweepPinned(
         // W1-T9999: the seed's own rung decides, never an earlier rung's; an earlier run's seed with no rung row is settled.
         const seedRead = dispatchedThisHead ? fixSeedRead(ledgerLines, pr, deps.runId) : undefined;
         // W1-T13953: the round that asked the design question read the old record, so it is not this amendment's conflict round.
-        alreadyDone = designAmendmentRound?.dispatched === false || terminalDesignHold?.amended === true || terminalDesignHold?.mainAdoption === true || designReleasedByBody || metadataRed || emptyDiffReviewFailure(pr)
+        alreadyDone = designAmendmentRound?.dispatched === false || terminalDesignHold?.amended === true || terminalDesignHold?.mainAdoption === true || designReleasedByBody || opsAmendmentRepair || metadataRed || emptyDiffReviewFailure(pr)
           ? false
           : dispatchedThisHead && (seedRead?.kind ?? "live") === "live"; // no read: a taskless PR's key (W1-T9955)
         settleOrphanedFixSeed(pr, seedRead, ledgerLines);
@@ -35174,7 +35205,7 @@ async function runSweepPinned(
                 if (!waited) { acted = false; standDownReason = progressParkedReason; break; }
                 if (!await askProgress()) break;
               }
-              if (scopeAmendment && pendingAmendment && !liveAmendmentMerged) {
+              if (scopeAmendment && pendingAmendment && !liveAmendmentMerged && !opsAmendmentRepair) {
                 const reason = `fix report requests a scope amendment: ${refusedSameRed?.scopeAmendment ?? scopeAmendment.paths}`;
                 // The amendment is already the requested remedy. Keep its contract latch while it is pending, but ask a person only if the amendment writer ultimately refuses it.
                 extraDisposedFields = { ...extraDisposedFields, scope_amendment_red_checks: redCheckNames(pr) };

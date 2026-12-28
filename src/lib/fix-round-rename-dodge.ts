@@ -382,12 +382,12 @@ function pairsInHunks(
 type Scope = { parent?: Scope; inFunction: boolean; hoist?: Scope; names: Map<string, boolean> };
 
 /**
- * Offsets of the identifiers that resolve to a parameter, or to a const, let, var, catch or loop binding declared inside
- * a function body. Property, member, shorthand, import, export, function and class names are never recorded, and a source
+ * Offsets of pure alias declarations and identifiers resolving to parameters or function-local const, let, var, catch
+ * or loop bindings. Local offsets exclude property, member, shorthand, import, export, function and class names; a source
  * the parser cannot read answers none. TypeScript 7 ships no in-process parser, so acorn reads the type-stripped source.
  */
-function functionLocalOffsets(path: string, source: string): Set<number> {
-  const offsets = new Set<number>();
+function sourceNameOffsets(path: string, source: string): { locals: Set<number>; aliases: Set<number> } {
+  const offsets = { locals: new Set<number>(), aliases: new Set<number>() };
   if (!/\.[cm]?[jt]s$/i.test(path)) return offsets;
   const code = /ts$/i.test(path) ? valueSyntax(source) : source;
   if (code === undefined) return offsets;
@@ -444,6 +444,10 @@ function functionLocalOffsets(path: string, source: string): Set<number> {
       }
       case "VariableDeclaration":
         for (const { id, init } of node.declarations) {
+          if (id.type === "Identifier" && init?.type === "Identifier") {
+            offsets.aliases.add(id.start);
+            offsets.aliases.add(init.start);
+          }
           bind(id, node.kind === "var" ? scope.hoist! : scope);
           visit(id, scope);
           if (init) visit(init, scope);
@@ -507,7 +511,7 @@ function functionLocalOffsets(path: string, source: string): Set<number> {
   for (const { name, start, scope } of uses) {
     let owner: Scope | undefined = scope;
     while (owner && !owner.names.has(name)) owner = owner.parent;
-    if (owner?.names.get(name)) offsets.add(start);
+    if (owner?.names.get(name)) offsets.locals.add(start);
   }
   return offsets;
 }
@@ -516,13 +520,13 @@ function functionLocalOffsets(path: string, source: string): Set<number> {
 const DECLARES = /^(?:const|let|var|function|class|interface|type|enum|namespace)$/;
 
 /**
- * Whether a file still uses `old` in code. A declaration, an import, a comment, a literal, a type keyword in a type and
- * a contextual keyword spelled as syntax (`type Id =`, `} from "a"`, `get size()`) are not that use. For a name that was
- * not local, a parameter or function-local binding of the same spelling is another name.
+ * Whether a file still uses `old` in code. Declarations (including pure alias initializers), imports, comments, literals,
+ * type keywords in types and contextual keywords used as syntax (`type Id =`, `} from "a"`, `get size()`) are not uses.
+ * For a name that was not local, a parameter or function-local binding of the same spelling is another name.
  */
 function usesInCode(path: string, source: string, old: string, local: boolean): boolean {
   const { tokens, values } = producerTokens(path, source);
-  const locals = local ? undefined : functionLocalOffsets(path, source);
+  const { locals, aliases } = sourceNameOffsets(path, source);
   let importing = false;
   const inferred = values === undefined ? typePositions(tokens) : undefined;
   return tokens.some((token, i) => {
@@ -530,7 +534,7 @@ function usesInCode(path: string, source: string, old: string, local: boolean): 
     // `import(` and `import.meta` are expressions; any other import runs up to its module name.
     if (token.text === "import" && !/^[(.]$/.test(tokens[i + 1]?.text ?? "")) importing = true;
     else if (importing && /^["']/.test(token.text)) importing = false;
-    if (token.text !== old || importing || locals?.has(token.start)) return false;
+    if (token.text !== old || importing || aliases.has(token.start) || (!local && locals.has(token.start))) return false;
     if (DECLARES.test(previous) || (previous === "*" && tokens[i - 2]?.text === "function")) return false;
     const { name, typePosition } = classifyName(token, values, inferred?.[i] ?? false);
     if (name === false || typePosition) return false;
@@ -583,16 +587,16 @@ async function renamesInTrees(diff: string, readBefore: ReadSource, readAfter: R
   }
   // Read each changed source file once per side. Within a side, keep the Git reads sequential.
   const afterSources = new Map<string, string>();
-  const load = async (side: typeof before, read: ReadSource, localsOf?: typeof functionLocalOffsets): Promise<CodeByPath> => {
+  const load = async (side: typeof before, read: ReadSource, localsOf?: typeof sourceNameOffsets): Promise<CodeByPath> => {
     const result = new Map<string, Map<number, NameToken[]>>();
     for (const [file, lines] of side) {
       const source = await read(file);
-      result.set(file, namesOnLines(file, source, lines, localsOf?.(file, source)));
+      result.set(file, namesOnLines(file, source, lines, localsOf?.(file, source).locals));
     }
     return result;
   };
   // Only the base tree says what scope OLD had.
-  const [oldCode, newCode] = await Promise.all([load(before, readBefore, functionLocalOffsets), load(after, async (file) => {
+  const [oldCode, newCode] = await Promise.all([load(before, readBefore, sourceNameOffsets), load(after, async (file) => {
     const source = await readAfter(file);
     afterSources.set(file, source);
     return source;

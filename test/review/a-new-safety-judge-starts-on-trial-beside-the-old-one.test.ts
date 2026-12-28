@@ -14,7 +14,7 @@ import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { emptyExamState, promptWithLesson, withoutLesson, type ExamState, type JudgeSetup, type LearnedJudge } from "#src/lib/risk-judge-exam.js";
 import { examineRiskJudge, learnedJudgeForHead, type RiskExamHost } from "#src/lib/risk-judge-exam-run.js";
 import {
-  judgeBasis, learnedJudgeInForce, reviewLearnedJudge, ruleWithLearnedJudge, TRIAL_MIN_PAIRS, withoutLearnedJudge, type Ruled,
+  judgeBasis, learnedJudgeInForce, reviewLearnedJudge, ruleWithLearnedJudge, TRIAL_MIN_LABELS, TRIAL_MIN_PAIRS, withoutLearnedJudge, type Ruled,
 } from "#src/lib/risk-judge-trial.js";
 import {
   boundRiskJudgeDiff, buildRiskJudgePrompt, DEFAULT_RISK_POLICY, parseRiskPolicy, planRiskJudgeAction, readRiskPolicy, resolveRiskJudgeRoleMount,
@@ -75,18 +75,48 @@ test("W1-T19191 criterion 1: on trial a stop of either judge stands", async () =
 const ruling = (n: number, mine: string, before: string) =>
   ({ step: "risk_judge.decision", pr_number: n, head_sha: head(n), learned: "limit 0.6", learned_round: 3, learned_action: mine, old_action: before });
 const label = (n: number, value: string, by = "main_check") => ({ step: "risk_judge.stop_checked", pr_number: n, head_sha: head(n), label: value, decided_by: by });
+/** Stops of the old judge that were looked at, the last of them this many days ago. */
+const labelledStops = (count: number, days = 1, value = "false_alarm") =>
+  Array.from({ length: count }, (_, i) => [ruling(500 + i, "proceed", "escalate"), { ...label(500 + i, value), ts: ago(days + i) }]).flat();
 const pairs = (count: number) => Array.from({ length: count }, (_, i) => ruling(i + 1, "proceed", "proceed"));
 
 test("W1-T19191 criterion 2: a trial with too little evidence ends with the old judge back", () => {
-  const review = (days: number, count: number) => reviewLearnedJudge(learned({ since: ago(days) }), pairs(count), NOW);
+  const review = (days: number, count: number) => reviewLearnedJudge(learned({ since: ago(days) }), [...pairs(count - TRIAL_MIN_LABELS), ...labelledStops(TRIAL_MIN_LABELS)], NOW);
   assert.equal(review(13, 200).result, "stays");
   assert.equal(review(14, TRIAL_MIN_PAIRS).result, "ends-well");
   assert.equal(review(27, TRIAL_MIN_PAIRS - 1).result, "stays");
   const few = review(28, TRIAL_MIN_PAIRS - 1);
   assert.deepEqual([few.result, few.bar], ["goes-back", false]);
-  assert.match(few.reason, /too little evidence: 19 changes/);
+  assert.match(few.reason, /too little evidence in four weeks: 19 of 20 changes/);
   // One head ruled on twice is one change, and rows of another round are not this one's.
   assert.equal(reviewLearnedJudge(learned(), [...pairs(5), ...pairs(5), { ...ruling(9, "proceed", "proceed"), learned_round: 2 }], NOW).counts.ruled_by_both, 5);
+});
+
+test("W1-T19755 criterion 1: a trial does not end well while its stops get no labels, or got the last one long ago", () => {
+  const review = (days: number, stops: ReturnType<typeof labelledStops>) => reviewLearnedJudge(learned({ since: ago(days) }), [...pairs(200), ...stops], NOW);
+  for (const [stops, why] of [
+    [[], /^0 of 5 stops labelled/], [labelledStops(TRIAL_MIN_LABELS - 1), /^4 of 5 stops labelled/],
+    [labelledStops(TRIAL_MIN_LABELS, 4), /no stop labelled in the last three days/],
+    // A label on a change that no judge stopped shows nothing about stops.
+    [Array.from({ length: 9 }, (_, i) => ({ ...label(i + 1, "false_alarm"), ts: ago(1) })), /^0 of 5/],
+  ] as const) {
+    const stays = review(14, [...stops] as ReturnType<typeof labelledStops>);
+    assert.deepEqual([stays.result, why.test(stays.reason)], ["stays", true], stays.reason);
+    // The old judge comes back in the end, and the change may be tried again.
+    const back = review(28, [...stops] as ReturnType<typeof labelledStops>);
+    assert.deepEqual([back.result, back.bar], ["goes-back", false]);
+    assert.match(back.reason, /^too little evidence in four weeks/);
+  }
+  // A label that could settle nothing still shows that somebody looked.
+  const good = review(14, labelledStops(TRIAL_MIN_LABELS, 3, "unproven"));
+  assert.deepEqual([good.result, good.counts.stops_labelled], ["ends-well", TRIAL_MIN_LABELS]);
+  assert.match(good.reason, /205 changes ruled on by both, 5 stops labelled/);
+});
+
+test("W1-T19755 criterion 2: a trial does not end well before the known faults were asked again", () => {
+  const review = (provenAt: string) => reviewLearnedJudge(learned({ since: ago(20), provenAt }), [...pairs(200), ...labelledStops(9)], NOW);
+  assert.deepEqual([review(ago(20)).result, review(ago(20)).reason], ["stays", "the known faults not asked again since it began"]);
+  assert.equal(review(ago(13)).result, "ends-well");
 });
 
 test("W1-T19191 criterion 3: after the trial one in ten go-aheads is still held by the old judge's stop", async () => {
@@ -123,7 +153,7 @@ test("W1-T19191 criterion 4: a missed confirmed fault or more false alarms bring
 
 test("W1-T19191 criterion 3: a good trial ends with the learned judge live, and a later week keeps it", async (t) => {
   const { location, store, run } = host(t, { learned: learned() });
-  writeFileSync(join(location.stateDir, "ledger.ndjson"), pairs(TRIAL_MIN_PAIRS).map((row) => JSON.stringify({ ...row, ts: ago(2) }) + "\n").join(""));
+  writeFileSync(join(location.stateDir, "ledger.ndjson"), [...pairs(TRIAL_MIN_PAIRS), ...labelledStops(TRIAL_MIN_LABELS)].map((row) => JSON.stringify({ ts: ago(2), ...row }) + "\n").join(""));
   await run(() => HIGH, 95);
   const { learned: now } = store.readState();
   assert.deepEqual([now?.phase, now?.name, now?.since], ["live", "limit 0.6", ago(20)]);
