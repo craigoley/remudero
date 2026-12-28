@@ -25,6 +25,7 @@ import {
   closeSync, existsSync, fstatSync, linkSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { hostname } from "node:os";
 import { parse as parseYaml } from "yaml";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -1379,6 +1380,8 @@ export const CONTAINER_PRESSURE_FILE = "container-pressure.json";
 const SWAP_HISTORY_CAP = 4096;
 
 interface PressureStore {
+  writer?: unknown;
+  previousWriter?: unknown;
   prior?: { at: number; pswpin?: number; zswpin?: number; high?: number };
   /** [at, pages/s or null, 1 when stalled]: compact, since the store is rewritten on every verdict. */
   swap: Array<[number, number | null, 0 | 1]>;
@@ -1394,6 +1397,78 @@ interface PressureStore {
 }
 
 type PsiEntry = [number, number | null, 0 | 1, number | null, number | null];
+
+type PressureCounts = { swap: number; container: number; psi: number };
+interface PressureHistoryRead {
+  counts: PressureCounts | null;
+  oldest: number | null;
+  newest: number | null;
+}
+type PressureStoreRead = PressureStore & { historyRead: PressureHistoryRead };
+type PressureWriterPorts = Pick<ShadowMemoryPorts, "readFile" | "writeFile"> & Partial<Pick<ShadowMemoryPorts, "clock" | "write" | "stderr">>;
+
+function pressureCounts(store: Pick<PressureStore, "swap" | "container" | "psi">): PressureCounts {
+  return { swap: store.swap.length, container: store.container.length, psi: store.psi.length };
+}
+
+function pressureHistoryRead(parsed?: Partial<PressureStore>): PressureHistoryRead {
+  if (!parsed) return { counts: null, oldest: null, newest: null };
+  const result: PressureHistoryRead = { counts: { swap: 0, container: 0, psi: 0 }, oldest: null, newest: null };
+  for (const key of ["swap", "container", "psi"] as const) {
+    const entries = parsed[key];
+    if (!Array.isArray(entries)) continue;
+    result.counts![key] = entries.length;
+    for (const entry of entries) {
+      const at: unknown = Array.isArray(entry) ? entry[0] : undefined;
+      if (typeof at !== "number" || !Number.isFinite(at)) continue;
+      result.oldest = result.oldest === null ? at : Math.min(result.oldest, at);
+      result.newest = result.newest === null ? at : Math.max(result.newest, at);
+    }
+  }
+  return result;
+}
+
+function pressureIdentity<T>(read: ShadowMemoryPorts["readFile"], path: string, parse: (raw: string) => T | undefined): T | { unread: string } {
+  try { return parse(read(path)) ?? { unread: "malformed" }; }
+  catch (error) {
+    const reason = reasonOf(error);
+    return { unread: reason };
+  }
+}
+
+function writePressureStore(ports: PressureWriterPorts, root: string, before: PressureStoreRead, next: PressureStore,
+  caller: "readContainerPressure" | "markPsiStart", now: number, appended: PressureCounts, exclusive = false): void {
+  const read = before.historyRead.counts, written = pressureCounts(next), valid = pressureCounts(before);
+  const dropped = read === null ? null : { swap: read.swap + appended.swap - written.swap,
+    container: read.container + appended.container - written.container, psi: read.psi + appended.psi - written.psi };
+  const reason = before.unread ?? (read !== null && (read.swap > valid.swap || read.container > valid.container || read.psi > valid.psi)
+    ? "malformed" : before.historyRead.oldest !== null && now - before.historyRead.oldest > SWAP_STALL_HISTORY_MS
+      && caller === "readContainerPressure" ? "window" : dropped && Object.values(dropped).some(n => n > 0) ? "cap" : caller);
+  const writer = {
+    pid: process.pid, hostname: hostname(),
+    nspid: pressureIdentity(ports.readFile, "/proc/self/status", raw => {
+      const value = /^NSpid:\s*([\d\t ]+)$/m.exec(raw)?.[1];
+      return value ? value.trim().split(/\s+/).map(Number) : undefined;
+    }),
+    bootId: pressureIdentity(ports.readFile, "/proc/sys/kernel/random/boot_id", raw => STRICT_UUID.test(raw.trim()) ? raw.trim() : undefined),
+    processStart: pressureIdentity(ports.readFile, "/proc/self/stat", raw => parseProcStat(raw)?.start),
+    caller, now, read, written, appended, dropped, reason,
+  };
+  const content = `${JSON.stringify({ ...next, writer, ...(before.writer !== undefined ? { previousWriter: before.writer } : {}) })}\n`;
+  ports.writeFile(join(root, "state", CONTAINER_PRESSURE_FILE), content, exclusive ? { exclusive: true } : undefined);
+  if (read !== null && (written.swap < read.swap || written.container < read.container || written.psi < read.psi)) {
+    try {
+      (ports.write ?? installedSink)?.(join(root, "state", LEDGER_FILENAME), {
+        run_id: "pressure-store", task_id: "MEMORY-BUDGET", step: "memory_budget.pressure_store_shrunk",
+        writer, previousWriter: before.writer ?? null, before: read, after: written,
+        oldest: before.historyRead.oldest, newest: before.historyRead.newest, now, reason,
+      });
+    } catch (error) {
+      const log = ports.stderr ?? console.error;
+      log(`pressure store shrink ledger: ${reasonOf(error)}`);
+    }
+  }
+}
 
 export interface StrictPressureSample {
   version: 1;
@@ -1492,17 +1567,18 @@ function strictWindow(store: PressureStore, current: StrictPressureSample | unde
   return [];
 }
 
-function readPressureStore(read: ShadowMemoryPorts["readFile"], path: string, strictPsi = false): PressureStore {
+function readPressureStore(read: ShadowMemoryPorts["readFile"], path: string, strictPsi = false): PressureStoreRead {
   let parsed: Partial<PressureStore>;
   try {
     parsed = JSON.parse(read(path)) as Partial<PressureStore>;
   } catch (error) {
     // No store yet, or a torn one: no prior sample and no history, so the rate reads unmeasured.
-    return { swap: [], container: [], psi: [], unread: error instanceof SyntaxError ? "unparseable" : reasonOf(error) };
+    return { swap: [], container: [], psi: [], historyRead: pressureHistoryRead(), unread: error instanceof SyntaxError ? "unparseable" : reasonOf(error) };
   }
   if (strictPsi && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
-    return { swap: [], container: [], psi: [], unread: "strict-psi-malformed" };
+    return { swap: [], container: [], psi: [], historyRead: pressureHistoryRead(), unread: "strict-psi-malformed" };
   }
+  const historyRead = pressureHistoryRead(parsed);
   const finite = (...n: unknown[]): boolean => n.every((v) => typeof v === "number" && Number.isFinite(v));
   const prior = parsed.prior && finite(parsed.prior.at) ? parsed.prior : undefined;
   const swap = Array.isArray(parsed.swap)
@@ -1517,12 +1593,12 @@ function readPressureStore(read: ShadowMemoryPorts["readFile"], path: string, st
       nullable(s[3]) && nullable(s[4]))
     : [];
   if (strictPsi && (!Array.isArray(parsed.psi) || psi.length !== parsed.psi.length || parsed.psi.some(s => s.length !== 5))) {
-    return { swap: [], container: [], psi: [], unread: "strict-psi-malformed" };
+    return { swap: [], container: [], psi: [], historyRead, writer: parsed.writer, unread: "strict-psi-malformed" };
   }
   const validationObservation = strictSampleOf(parsed.validationObservation), validationMarker = strictTargetOf(parsed.validationMarker);
   const validationMalformed = (parsed.validationObservation !== undefined && !validationObservation) ||
     (parsed.validationMarker !== undefined && (!validationMarker || !validationObservation || !sameStrictSample(validationMarker.sample, validationObservation)));
-  return { ...(prior ? { prior } : {}), swap, container, psi,
+  return { ...(prior ? { prior } : {}), swap, container, psi, historyRead, writer: parsed.writer,
     ...(validationObservation ? { validationObservation } : {}), ...(validationMarker ? { validationMarker } : {}),
     ...(validationMalformed ? { validationMalformed: true as const } : {}) };
 }
@@ -1543,26 +1619,27 @@ export type StrictPsiStartMark =
   | { kind: "unknown"; reason: "write-failed"; at: number };
 
 /** The legacy three-argument boolean API and best-effort behavior remain unchanged. */
-export function markPsiStartAdmitted(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, root: string, at: number): boolean {
+export function markPsiStartAdmitted(ports: PressureWriterPorts, root: string, at: number): boolean {
   return markPsiStart(ports, root, at);
 }
 
 /** A recorded strict result means this synchronous write returned, not cross-process atomicity or a child start. */
-export function markStrictPsiStartAdmitted(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, root: string, target: StrictPsiTarget): StrictPsiStartMark {
+export function markStrictPsiStartAdmitted(ports: PressureWriterPorts, root: string, target: StrictPsiTarget): StrictPsiStartMark {
   return markPsiStart(ports, root, target.sample.sampleAt, { target });
 }
 
-function markPsiStart(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, root: string, at: number): boolean;
-function markPsiStart(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, root: string, at: number,
+function markPsiStart(ports: PressureWriterPorts, root: string, at: number): boolean;
+function markPsiStart(ports: PressureWriterPorts, root: string, at: number,
   options: { target: StrictPsiTarget }): StrictPsiStartMark;
-function markPsiStart(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, root: string, at: number,
+function markPsiStart(ports: PressureWriterPorts, root: string, at: number,
   options?: { target: StrictPsiTarget }): boolean | StrictPsiStartMark {
   const notRecorded = (reason: Extract<StrictPsiStartMark, { kind: "not-recorded" }>['reason']): boolean | StrictPsiStartMark =>
     options ? { kind: "not-recorded", reason, at } : false;
   let writing = false;
   try {
     const path = join(root, "state", CONTAINER_PRESSURE_FILE);
-    const { unread, validationMalformed, ...store } = readPressureStore(ports.readFile, path, options !== undefined);
+    const before = readPressureStore(ports.readFile, path, options !== undefined);
+    const { unread, validationMalformed, historyRead, ...store } = before;
     if (options) {
       if (!Number.isFinite(at)) return notRecorded("unavailable");
       if (unread !== undefined) return notRecorded(unread === "unparseable" || unread === "strict-psi-malformed" ? "malformed" : "unavailable");
@@ -1579,7 +1656,7 @@ function markPsiStart(ports: Pick<ShadowMemoryPorts, "readFile" | "writeFile">, 
     if (entry === undefined) return notRecorded("missing");
     entry[2] = 1;
     writing = true;
-    ports.writeFile(path, `${JSON.stringify(store)}\n`);
+    writePressureStore(ports, root, before, store, "markPsiStart", (ports.clock ?? systemClock).now(), { swap: 0, container: 0, psi: 0 });
     return options ? { kind: "recorded", at, sampleId: options.target.sample.sampleId } : true;
   } catch (error) {
     void error; // Legacy remains best-effort; strict mode reports unknown if a write may already have had effects.
@@ -1700,8 +1777,8 @@ function readContainerPressure(
     try {
       // A store this reader could not read (an errno) may hold hours of history: it is only ever created, never
       // replaced. An unparseable one cannot be a torn write (every write is whole) and is replaced, or it never learns.
-      if (store.unread !== undefined && store.unread !== "unparseable") ports.writeFile(path, `${JSON.stringify(next)}\n`, { exclusive: true });
-      else ports.writeFile(path, `${JSON.stringify(next)}\n`);
+      writePressureStore(ports, root, store, next, "readContainerPressure", now, { swap: 1, container: 1, psi: 1 },
+        store.unread !== undefined && store.unread !== "unparseable");
       observationWrite = "returned";
     } catch (error) {
       void error; // A thrown writer may already have replaced the file; strict evidence never calls that persisted.
