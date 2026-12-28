@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { readLedgerDayRows } from "./ledger-day-rows.js";
+import { readWholeLedgerDayRows } from "./ledger-day-rows.js";
 import { parseArgs } from "node:util";
 import { deriveRuntimePins, type RuntimePins } from "./benchmark-aa-readiness.js";
 import { benchmarkNonDispatchSpawn, type BenchmarkRevisionPin, type BenchmarkStackEvidence } from "./benchmark-run.js";
@@ -324,7 +324,7 @@ export function readSkillEvalSpendFit(config: Config, pin: Pick<SkillEvalRunInpu
   clock: Clock, policy: Policy): SkillEvalSpendFit {
   const nowMs = clock.now();
   // W1-T14632: today's rows from every rotation cut today and the live file (ledger-read-intent: union).
-  const { rows: lines } = readLedgerDayRows(dirname(ledgerPathFor(config)), nowMs);
+  const { rows: lines } = readWholeLedgerDayRows(dirname(ledgerPathFor(config)), nowMs);
   const bound = deriveDayUnpricedSpendBound(lines, nowMs);
   const fit: SkillEvalSpendFit = { dayCostUsd: deriveDayCostUsd(lines, nowMs), unpricedRows: deriveDayUnpricedRows(lines, nowMs),
     ...("boundUsd" in bound ? { unpricedBoundUsd: bound.boundUsd, unpricedBound: bound.steps } : {}),

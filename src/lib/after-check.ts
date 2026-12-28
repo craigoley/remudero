@@ -13,8 +13,11 @@
  * asks for that. Its `step` must appear once the merge is live, and `appears_when` counts the rows that show a chance to.
  * Silence without chances is not measured. Silence through enough of them is `never_ran`, and is handed to triage once.
  *
- * INVARIANT: the pass reopens nothing and changes no priority, credit or dispatch decision, and a failure that did not
- * become rarer files nothing, because a plain count is weak evidence.
+ * A gardener's own filing needs no `after_check` where its origin names the step it was filed for (W1-T19758). Its verdict
+ * keeps where the step's fall ranks among the compared ones, and {@link measuredRemedies} hands that to the overseer.
+ *
+ * INVARIANT: the pass reopens nothing and changes no priority or dispatch decision, and a failure that did not become rarer
+ * files nothing, because a plain count is weak evidence. Only a gardener's record of its own filings learns from a verdict.
  */
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -43,6 +46,8 @@ const SIMILAR_SIZE_FACTOR = 4;
 const MAX_SHARE_FALLING_AS_FAR = 0.1;
 /** Bump when {@link readStepHours} counts differently: it keys the kept per-archive counts. */
 const DIGEST_VERSION = "1";
+/** A step taken from an origin is judged only this soon after its windows end, so the first pass reads no month of archives. */
+const ORIGIN_CHECK_LATE_HOURS = 3 * DAY_HOURS;
 /** `appears_when`: a daemon can hold a restart back, so chances count from a day after the merge, over a day or more. */
 const CHANCES_AFTER_HOURS = DAY_HOURS;
 const FIRST_LOOK_HOURS = 2 * DAY_HOURS;
@@ -281,7 +286,9 @@ export const AFTER_CHECK_MERGE_LOG_ARGS: readonly string[] = ["log", "--grep=^Re
 
 /** The counts of the last scorecard, or its error: what {@link afterCheckDigestValue} reads, so the digest opens no ledger file. */
 type Scorecard = Record<string, unknown>;
-type JudgedVerdict = Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with"> & { /** The UTC day the verdict was given. A verdict stored before W1-T19273 has none. */ day?: string };
+type JudgedVerdict = Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with"> & { /** The UTC day the verdict was given. A verdict stored before W1-T19273 has none. */ day?: string;
+  /** W1-T19758: only on a verdict whose step came from the record's origin. */
+  remedy?: { origin: string } & Pick<AfterCheckVerdict, "before" | "after" | "compared" | "fell_as_far"> };
 interface AfterCheckState { day?: string; judged: Record<string, JudgedVerdict>; scorecard?: Scorecard }
 
 /** The state file {@link afterCheckPass} keeps beside the ledger. */
@@ -302,7 +309,9 @@ export interface AfterCheckPorts {
   stateDir: string;
   clock: Clock;
   /** Every record of this repository; it throws when a catalog could not be read. */
-  tasks: () => Promise<ReadonlyArray<Pick<Task, "id" | "after_check">>>;
+  tasks: () => Promise<ReadonlyArray<Pick<Task, "id" | "after_check" | "origin" | "acceptance">>>;
+  /** W1-T19758: the step a gardener's filing was meant to make rarer, read from its origin; undefined when it names none. */
+  originCheck?: (task: Pick<Task, "id" | "origin" | "acceptance">) => AfterCheckSpec | undefined;
   credited: () => ReadonlySet<string>;
   mergeLog: () => Promise<string>;
   record: (step: string, fields: Record<string, unknown>) => void;
@@ -323,7 +332,15 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
     const bodies = taskMergeTimes(await ports.mergeLog());
     const credited = ports.credited();
     const recent = (mergedMs: number): boolean => now - mergedMs <= SCORECARD_DAYS * DAY_HOURS * HOUR_MS;
-    const merged = tasks.map((task) => ({ task, mergedMs: mergeCredit(task.id, { bodies }) }))
+    const fromOrigin = new Map<string, string>();
+    const merged = tasks.map((task) => {
+      const mergedMs = mergeCredit(task.id, { bodies });
+      const late = mergedMs === undefined || now - afterCheckDueMs(mergedMs) > ORIGIN_CHECK_LATE_HOURS * HOUR_MS;
+      const check = task.after_check !== undefined || task.origin === undefined || (late && state.judged[task.id] === undefined) ? undefined : ports.originCheck?.(task);
+      if (check === undefined) return { task, mergedMs };
+      fromOrigin.set(task.id, task.origin!);
+      return { task: { ...task, after_check: check }, mergedMs };
+    })
       .filter(({ task, mergedMs }) => mergedMs !== undefined || (task.after_check !== undefined && credited.has(task.id)));
     const named: MergedRecord[] = merged.flatMap(({ task, mergedMs }) => (task.after_check === undefined ? [] : [{ id: task.id, mergedMs, check: task.after_check }]));
     const dueMs = (r: MergedRecord & { mergedMs: number }): number => r.check.appears_when === undefined ? afterCheckDueMs(r.mergedMs)
@@ -351,7 +368,9 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       ports.record(AFTER_CHECK_VERDICT_STEP, { checked_task: r.id, checked_step: r.check.step, ...(r.check.match === undefined ? {} : { match: r.check.match }),
         ...(r.check.has === undefined ? {} : { has: r.check.has }), ...(chance === undefined ? {} : { appears_when: chance }),
         ...(r.mergedMs === undefined ? {} : { merged_at: fixedClock(r.mergedMs).iso() }), ...verdict });
-      state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with, day: today() };
+      state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with, day: today(),
+        ...(!fromOrigin.has(r.id) ? {} : { remedy: { origin: fromOrigin.get(r.id)!, before: verdict.before, after: verdict.after,
+          compared: verdict.compared, fell_as_far: verdict.fell_as_far } }) };
     }
     // Windows reach a week back from a merge, so a later fix can share the step of a record that was judged alone.
     for (const r of named) {
@@ -388,6 +407,23 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       ports.record(AFTER_CHECK_SCORECARD_STEP, scorecard);
     },
   };
+}
+
+/** One gardener's merged filing that was measured, for the overseer. */
+export interface MeasuredRemedy { taskId: string; origin: string; before: number; after: number; compared: number; fellAsFar: number; verdict: "credit" | "debit" }
+
+/**
+ * The filings judged since `sinceDay` against steps that nobody aimed at (W1-T19758). A filing is a credit when fewer than half of
+ * the compared steps fell as far as its own. A fix that does nothing lands in either half equally often, and even odds is
+ * the point below which a gardener's class stops acting, so doing nothing earns nothing. A verdict that two records share, or
+ * that lacked evidence, says nothing about one filing and is left out.
+ */
+export function measuredRemedies(stateDir: string, sinceDay: string): MeasuredRemedy[] {
+  return Object.entries(readState(join(stateDir, AFTER_CHECK_STATE_FILE)).judged).flatMap(([taskId, v]) => {
+    if (v.remedy === undefined || v.verdict === "not_measured" || v.shared_with.length > 0 || (v.day ?? "") < sinceDay) return [];
+    const { origin, before, after, compared, fell_as_far: fellAsFar } = v.remedy;
+    return [{ taskId, origin, before, after, compared, fellAsFar, verdict: fellAsFar * 2 < compared ? "credit" as const : "debit" as const }];
+  });
 }
 
 const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;

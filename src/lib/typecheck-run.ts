@@ -29,6 +29,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writ
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { compilerBudget, compilerEnvironment, compilerReservationBytes } from "./compiler-budget.js";
 import { systemClock, type Clock } from "./clock.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle, type InflightLockInfo } from "./inflight-lock.js";
 import { appendProducerLedger } from "./ledger.js";
@@ -366,6 +367,9 @@ function runHeldTypecheck(
 ): number {
   const cold = !prepared.warm, inParts = prepared.passes.length > 1;
   const peak = typecheckAdmissionPeak(root, !cold);
+  const parentRss = process.memoryUsage().rss;
+  const scratchBytes = inParts ? TYPECHECK_OUTPUT_BYTES : 1024 ** 2;
+  const reservation = prepared.where === "plain" ? peak : compilerReservationBytes(peak, parentRss, scratchBytes);
   held?.beat();
   // W1-T15169: a holder waiting for its admission keeps beating, so no waiter reads it as gone.
   const testSlot = held === undefined ? opts.testSlot : { ...opts.testSlot, sleep: beatingSleep(held.beat, opts.testSlot?.sleep ?? sleepSync) };
@@ -373,13 +377,18 @@ function runHeldTypecheck(
   try {
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, never on a slot count.
     slot = opts.acquireSlot ? opts.acquireSlot(NPM_TYPECHECK_SLOT_LABEL)
-      : cold ? acquireTestSlot(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: peak, ...testSlot })
-      : staticLease(admitStaticWork(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: peak, ...testSlot }));
+      : cold ? acquireTestSlot(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: reservation, ...testSlot })
+      : staticLease(admitStaticWork(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: reservation, ...testSlot }));
     if (!testSlotExecutionAllowed(slot)) {
       log(JSON.stringify({ step: "typecheck.not_run", note: slot.note }));
       return 75;
     }
-    log(JSON.stringify({ step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note,
+    const budget = prepared.where === "plain" ? undefined : compilerBudget(testSlot?.memoryBytes ?? reservation, parentRss, scratchBytes);
+    if (prepared.where !== "plain" && budget === undefined) {
+      log("typecheck: reservation cannot hold parent, scratch and compiler; check not run");
+      return 75;
+    }
+    log(JSON.stringify({ budget, step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note,
       ...(inParts ? { parts: prepared.passes.length } : {}) }));
     // Read after any wait for a slot: a tight container runs tsc with fewer checkers, same diagnostics.
     const headroom = (testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
@@ -394,7 +403,7 @@ function runHeldTypecheck(
         const at = observations.push(undefined) - 1, reuse = watchTypecheckReuse(pass.buildInfo);
         pass.start();
         const res = (opts.spawn ?? (inParts ? captureSpawn : inheritSpawn))(
-          join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
+          join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, budget === undefined ? typecheckEnv(process.env) : compilerEnvironment(process.env, budget), held?.path,
         );
         observations[at] = { ...res.observation, reuse: reuse() };
         if (res.stdout) process.stdout.write(newDiagnostics(seen, res.stdout));
