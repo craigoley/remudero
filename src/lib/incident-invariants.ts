@@ -142,6 +142,10 @@ export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
 export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
 /** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
 const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
+/** W1-T19742: the rule id of a shared step block file that was wrong, or of a build pass that broke. */
+export const LEDGER_STEP_BLOCKS_WRONG_RULE_ID = "ledger-step-blocks-wrong";
+/** Written by stepBlocksBuilder (ledger-step-blocks-worker.ts) for each pass. */
+const LEDGER_STEP_BLOCKS_STEP = "ledger.step_blocks";
 /** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
 export const ERROR_REPORTS_REFUSED_RULE_ID = "error-reports-refused";
 /** The row incident-events.ts writes for each refused report, under its cap per minute. */
@@ -424,6 +428,21 @@ const RULES: readonly InvariantRule[] = [
     },
   },
   {
+    id: LEDGER_STEP_BLOCKS_WRONG_RULE_ID,
+    // One such pass is the incident: readers may have answered from the wrong file until the pass removed it, and a pass that
+    // breaks leaves every reader to unpack the archives again. Passes come minutes apart, so the short window is an hour.
+    longMs: 12 * 60 * 60_000,
+    inputs: [LEDGER_STEP_BLOCKS_STEP],
+    bad: (window) => {
+      const wrong = window.flatMap((row) => Array.isArray(row.different) ? row.different.map(String) : []);
+      const broken = window.findLast((row) => row.step === LEDGER_STEP_BLOCKS_STEP && typeof row.error === "string");
+      return {
+        bad: wrong.length > 0 || broken !== undefined,
+        message: `step block files of ${wrong.length} ledger archive(s) did not hold their archive's rows: ${wrong.join(", ") || "none"}; last build error: ${stringField(broken ?? {}, "error") ?? "none"}`,
+      };
+    },
+  },
+  {
     id: ERROR_REPORTS_REFUSED_RULE_ID,
     // One refusal is the incident: a report's template is a literal in its sender, so the same report is refused every time.
     // MEASURED 2026-12-28: every Console report had been refused since 2026-11-22 and only its own server log said so.
@@ -577,6 +596,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
   "ledger-rotation-full": "invariant.ledger-rotation-full",
+  "ledger-step-blocks-wrong": "invariant.ledger-step-blocks-wrong",
   "error-reports-refused": "invariant.error-reports-refused",
 };
 

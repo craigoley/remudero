@@ -1440,6 +1440,8 @@ import { movePlanTask } from "./lib/plan-task-move.js";
 import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
 import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
 import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { installStepBlocksBuilder } from "./lib/ledger-step-blocks-worker.js";
+import { availableMemoryMib } from "./lib/model-trial-builds.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -43794,6 +43796,9 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
+  // W1-T19742: the daemon builds the archives' shared step blocks, and a row of each pass goes to its ledger.
+  installStepBlocksBuilder(cmd, systemClock, (row) => appendLedger(ledgerPathFor(loadConfig()),
+    { run_id: "ledger-union", task_id: "_ledger", host: hostname(), ...row }), availableMemoryMib);
   const starvationSpool = { source: HOST_MEMORY_ALERT_SOURCE, host: hostname(), clock: systemClock };
   installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it

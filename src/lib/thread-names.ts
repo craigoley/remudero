@@ -23,6 +23,7 @@ export const THREAD_NAMES = {
   inboxBuild: "rmd-inbox-build",
   ledgerCompact: "rmd-ledger-cmpt",
   ledgerDigestCodec: "rmd-ledger-dgst",
+  ledgerStepBlocks: "rmd-ledger-step",
   loopStallWatchdog: "rmd-stall-watch",
   mergedRatchet: "rmd-merged-rtch",
   planReload: "rmd-plan-reload",

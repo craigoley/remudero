@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fixedClock } from "./clock.js";
+import { ledgerStepBlocks } from "./ledger-step-blocks.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { MODEL_TRIAL_REVIEW_STEP } from "./model-trial-reviews.js";
 import { modelTrialActive, readModelTrialResult, readModelTrials, type ModelTrial, type ModelTrialArm } from "./model-trial.js";
@@ -60,7 +61,8 @@ export function reviewingTrials(repo: string, stateDir: string, today: string, t
 export async function postedReviewsOfLastDay(stateDir: string, nowMs: number): Promise<Record<string, unknown>[]> {
   const unread: string[] = [];
   const miss = (path: string): void => { unread.push(path); };
-  const rows = await readLedgerUnionRecords(stateDir, { step: ["review.posted"], since: fixedClock(nowMs - 86_400_000).iso(),
+  const step = ["review.posted"];
+  const rows = await readLedgerUnionRecords(stateDir, { step, since: fixedClock(nowMs - 86_400_000).iso(), rotationLines: ledgerStepBlocks(stateDir, step),
     onUnreadArchive: miss, onUnreadLive: miss, onUnreadDirectory: miss });
   if (unread.length > 0) throw new Error(`the posted reviews could not be read: ${unread.join(", ")}`);
   return rows;

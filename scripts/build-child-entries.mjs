@@ -59,6 +59,8 @@ export const WORKER_ENTRIES = Object.freeze([
   "src/lib/merged-ratchet-worker.ts",
   // W1-T13333: the daemon's ledger compaction pass.
   "src/lib/ledger-compact-worker.ts",
+  // W1-T19742: the daemon's build pass for the ledger archives' shared step blocks.
+  "src/lib/ledger-step-blocks-worker.ts",
   // W1-T13692: serve's inbox build, which panel-graph.ts starts by inbox-view.ts's URL.
   "src/lib/inbox-view.ts",
 ]);
