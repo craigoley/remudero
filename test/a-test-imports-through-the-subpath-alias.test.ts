@@ -13,8 +13,9 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 // @ts-ignore the executable .mjs module has no declaration file.
-import { LOCATION_RELATIVE_ERE, aliasFor, hasLocationRelativeSpecifier, isTransientTestPath, main as codemodMain, rewriteSource } from "#scripts/test-location-codemod.mjs";
+import { LOCATION_RELATIVE_ERE, aliasFor, folderMembers, hasLocationRelativeSpecifier, isTransientTestPath, main as codemodMain, rewriteSource } from "#scripts/test-location-codemod.mjs";
 import { repoRoot } from "#test/helpers/repo-root.js";
+import { extractTestFeatures } from "#src/lib/test-placement.js";
 
 // The git repository the run is in: the W1-T10595 flake screen plants violations in a scratch copy and runs
 // this file there, so the census below must read that repository, not this file's own checkout.
@@ -123,10 +124,19 @@ test("W1-T9864: location-relative test files never rise above the merge base", (
     "a-capped-pr-with-repairable-proofs-is-repaired-not-escalated",
     "a-board-projection-shares-equal-string-values-within-its-rows",
     "a-backlog-gardener-prioritizes-or-retires-unprioritized-tasks",
+    // W1-T9868: batch 4 — learning, sre, rules, dispatch, infra, daemon, memory and deploy.
+    "a-ci-state-forensics-skill-is-selectable-and-bounded",
+    "a-github-actions-incident-pauses-the-lanes-that-spend-ci",
+    "a-posted-gate-never-shares-a-name-with-a-job",
+    "a-hand-build-takes-the-dispatch-claim-the-fleet-honours",
+    "a-reader-never-parses-a-half-written-config",
+    "a-build-is-not-resumed-for-a-tip-the-harness-wrote",
+    "a-container-projection-defers-only-when-its-flags-have-preceded-pressure",
+    "a-baked-path-fix-is-recycled-in-not-waited-out",
   ].map((name) => `test/${name}.test.ts`);
   // The representative files live in this file's checkout; the screen's scratch repository holds only its plants.
   const stillRelative = rewrittenAtBatch1.filter((f) => hasLocationRelativeSpecifier(readFileSync(join(repoRoot(), f), "utf8")));
-  assert.deepEqual(stillRelative, [], "the batch-1 representative tests import through the aliases");
+  assert.deepEqual(stillRelative, [], "the migrated batches' representative tests import through the aliases");
   assert.ok(
     atHead <= atBase,
     `${atHead} test files carry a location-relative specifier at HEAD, ${atBase} at merge base ${base.slice(0, 9)} — ` +
@@ -295,4 +305,76 @@ test("alias codemod fixtures use supplied scratch without mutating donors", () =
   }
   assert.equal(existsSync(dir), false);
   assert.deepEqual(readFileSync(donor), before);
+});
+
+test("W1-T9868: fixture paths keep their values after the rewritten test changes folders", () => {
+  const file = "test/original/probe.test.ts";
+  const source = [
+    '// @not-a-rule-suite: fixture paths are the subject.',
+    '// @ts-ignore keep this attached to the original import.',
+    'import { dirname, join } from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    'const __dirname = dirname(fileURLToPath(import.meta.url));',
+    'const root = join(__dirname, "..", "..");',
+    'const fixture = join(__dirname, "fixtures", "a b.json");',
+    'const dynamic = "a%20b.json?query#fragment";',
+    'const url = new URL(dynamic, import.meta.url);',
+    'const identity = <T>(value: T) => value;',
+    'export const values = identity([root, fixture, url.href]);',
+    '',
+  ].join("\n");
+  const rewritten = rewriteSource(source, file);
+  assert.notEqual(rewritten.text, source);
+  assert.ok(rewritten.text.startsWith(source.split("\n").slice(0, 3).join("\n")), "header markers and import pragmas stay in place");
+  assert.equal(rewriteSource(rewritten.text, file).text, rewritten.text, "a second pass changes nothing");
+  assert.equal(rewritten.text.includes("import.meta."), false, "executable fixture paths no longer depend on the caller");
+  const dir = aliasFixtureRoot();
+  try {
+    populateAliasPackage(dir);
+    const moved = join(dir, "deeper", "than", "before");
+    mkdirSync(moved, { recursive: true });
+    const entry = join(moved, "probe.ts");
+    writeFileSync(entry, rewritten.text + '\nprocess.stdout.write(JSON.stringify(values));\n');
+    const result = execFileSync(process.execPath, ["--import", import.meta.resolve("tsx"), entry], { cwd: tmpdir(), encoding: "utf8" });
+    assert.deepEqual(JSON.parse(result), [
+      repoRoot(), join(repoRoot(), "test/original/fixtures/a b.json"),
+      new URL("test/original/a%20b.json?query#fragment", `file://${repoRoot()}/`).href,
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const data = 'const fixture = "new URL(\\\"./a.json\\\", import.meta.url)";\n';
+  assert.equal(rewriteSource(data, file).text, data, "source examples remain data");
+  const census = [
+    'import { dirname, join } from "node:path";',
+    'import { fileURLToPath } from "node:url";',
+    'import { execFileSync } from "node:child_process";',
+    'const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");',
+    'const files = execFileSync("git", ["ls-files", "src/**/*.ts"], { cwd: ROOT });',
+  ].join("\n");
+  assert.equal(extractTestFeatures(file, census).kind, "rule");
+  assert.equal(extractTestFeatures(file, rewriteSource(census, file).text).kind, "rule", "root aliases preserve census placement");
+  const client = imp("../packages/api-client/src/client.js", "createDaemonClient");
+  assert.equal(rewriteSource(client, "test/client.test.ts").text, imp("@remudero/api-client/client", "createDaemonClient"), "workspace imports use their declared runtime export");
+});
+
+test("W1-T9868: folder selection includes moved and new tests and ignores deleted table entries", () => {
+  const root = aliasFixtureRoot();
+  try {
+    mkdirSync(join(root, "test/nested"), { recursive: true });
+    mkdirSync(join(root, "scripts/test-placement"), { recursive: true });
+    writeFileSync(join(root, "scripts/test-placement/subsystem-map.json"), readFileSync(join(ROOT, "scripts/test-placement/subsystem-map.json")));
+    writeFileSync(join(root, "scripts/test-placement/test-folders.tsv"), [
+      "test/moved.test.ts\tlearning\tunit\thigh",
+      "test/deleted.test.ts\tlearning\tunit\thigh",
+      "test/other.test.ts\tdeploy\tunit\thigh", "",
+    ].join("\n"));
+    writeFileSync(join(root, "test/nested/moved.test.ts"), imp("#src/lib/clock.js"));
+    writeFileSync(join(root, "test/fresh-daemon.test.ts"), imp("#src/lib/daemon.js"));
+    writeFileSync(join(root, "test/other.test.ts"), imp("#src/lib/clock.js"));
+    assert.deepEqual(folderMembers("learning", root), ["test/nested/moved.test.ts"]);
+    assert.deepEqual(folderMembers("daemon", root), ["test/fresh-daemon.test.ts"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

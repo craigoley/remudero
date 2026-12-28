@@ -10,24 +10,31 @@
 //   ../src/lib/x.js       -> #src/lib/x.js
 //   ../scripts/y.mjs      -> #scripts/y.mjs
 //   ./helpers/z.js, ./sibling.js, ../test/q.js -> #test/<path from test/>
+//   workspace modules with a public runtime export use that package specifier.
 //   a FIRST LINE `// test/<own-name>.test.ts` self-path comment is removed (it is false after a move).
+//   repo-root expressions, fixture directories and new URL(path, import.meta.url) use the shared root.
 // WHAT IT LISTS AND NEVER GUESSES: a relative specifier that leaves src/scripts/test (package.json, bin,
 // packages), import-like text INSIDE a string or template literal (source a test writes to a scratch file, hands
-// to `--eval` or feeds a recognizer: it resolves from where that code runs, not from the test's folder), a runtime read of ./fixtures, `import.meta.url`/`__dirname` path math, and a read of another
-// test by its `test/<name>` path. The repoRoot()/resolveTestPath helper (W1-T9860) is on main, but the codemod
-// does not yet rewrite those reads: most `test/<name>` hits are string literals in test data, not file reads, so
-// they stay reported for the batch task to judge.
+// to `--eval` or feeds a recognizer: it resolves from where that code runs, not from the test's folder),
+// self URLs, fixture strings and test/<name> strings (often test data). Rooted __dirname names are also
+// reported by the conservative text scan; their initializer no longer depends on the test's location.
 //
 // USAGE: node scripts/test-location-codemod.mjs [--folder <name> ...] [--files <list-file>] [--write] [file ...]
 //   --folder <name>  every test the placement table (scripts/test-placement/test-folders.tsv, W1-T9874) maps to
-//                    <name> or to a sub-folder of it (console-api covers console-api/board); when that file is absent the folder selects nothing and says so.
+//                    <name> or a sub-folder. Moved tests keep their reviewed assignment; new tests use placeTest.
+//                    When the table is absent the folder selects nothing and says so.
 //   --files <path>   a newline-separated list of test files.
 //   --write          write the rewrite in place; without it the codemod only reports (a dry run).
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseSync } from "@swc/core";
+import { tsImport } from "tsx/esm/api";
 import { repoRoot } from "./lib/repo-root.mjs";
+import { rewriteSource as rewriteRepoRoot } from "./test-repo-root-codemod.mjs";
+
+const { loadPlacementData, populationFor, placeFeatures } = await tsImport("../src/lib/test-placement.ts", import.meta.url);
 
 /** The specifier of a static `from "x"`, a side-effect `import "x"`, or a dynamic `import("x")`. */
 const SPECIFIER_RE = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])(\.{1,2}\/[^"'\n]*)\2/g;
@@ -58,6 +65,21 @@ const ALIASES = [
 /** The alias for a repo-relative target path, or null when the target is outside src/scripts/test. */
 export function aliasFor(target) {
   for (const [dir, alias] of ALIASES) if (target.startsWith(dir) && target.length > dir.length) return alias + target.slice(dir.length);
+  return null;
+}
+
+function workspaceAliasFor(target, root) {
+  const directory = /^packages\/[^/]+\//.exec(target)?.[0];
+  if (!directory) return null;
+  const manifestPath = resolve(root, directory, "package.json");
+  if (!existsSync(manifestPath)) return null;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (typeof manifest.name !== "string") return null;
+  for (const [subpath, entry] of Object.entries(manifest.exports ?? {})) {
+    const runtime = typeof entry === "string" ? entry : entry?.import;
+    if (!subpath.startsWith(".") || typeof runtime !== "string") continue;
+    if (posix.normalize(posix.join(directory, runtime)).replace(/\.ts$/, ".js") === target) return manifest.name + subpath.slice(1);
+  }
   return null;
 }
 
@@ -169,9 +191,9 @@ function snippetLiteralMask(text) {
  * Rewrite one test file's content.
  * @param {string} text   the file's source
  * @param {string} file   repo-relative posix path of the file (its depth decides what each specifier resolves to)
- * @returns {{ text: string, rewritten: number, selfPathRemoved: boolean, unresolved: string[] }}
+ * @returns {{ text: string, rewritten: number, selfPathRemoved: boolean, runtimeRewritten: number, unresolved: string[] }}
  */
-export function rewriteSource(text, file) {
+export function rewriteSource(text, file, root = repoRoot()) {
   const dir = posix.dirname(file);
   const unresolved = [];
   let rewritten = 0;
@@ -181,7 +203,8 @@ export function rewriteSource(text, file) {
       unresolved.push(`${spec} (import-like text inside a string or template literal — data, left as written)`);
       return whole;
     }
-    const alias = aliasFor(posix.normalize(posix.join(dir, spec)));
+    const target = posix.normalize(posix.join(dir, spec));
+    const alias = aliasFor(target) ?? workspaceAliasFor(target, root);
     if (alias === null) {
       unresolved.push(`${spec} (leaves src/, scripts/ and test/)`);
       return whole;
@@ -191,24 +214,132 @@ export function rewriteSource(text, file) {
   });
   const selfPath = new RegExp(`^//[ \\t]*${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*\\r?\\n`);
   const selfPathRemoved = selfPath.test(out);
-  const final = selfPathRemoved ? out.replace(selfPath, "") : out;
+  const withoutSelfPath = selfPathRemoved ? out.replace(selfPath, "") : out;
+  const rooted = rewriteRuntimePaths(withoutSelfPath, file);
+  const final = placeRootImports(recognizableRootNames(rooted.text), file);
   for (const line of final.split("\n")) {
     if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
     for (const [re, why] of RUNTIME_SHAPES) if (re.test(line)) unresolved.push(`${why}: ${line.trim().slice(0, 100)}`);
   }
-  return { text: final, rewritten, selfPathRemoved, unresolved };
+  return { text: final, rewritten, selfPathRemoved, runtimeRewritten: rooted.rewritten, unresolved };
+}
+
+/** Placement recognizes REPO_ROOT in an expression, including an imported alias. */
+function recognizableRootNames(source) {
+  const names = new Map(["test", "location"].flatMap((kind) => {
+    const old = `__${kind}RepoRoot`;
+    return source.includes(`import { REPO_ROOT as ${old} } from "#test/helpers/repo-root.js";`)
+      ? [[old, `__${kind}REPO_ROOT`]] : [];
+  }));
+  if (source.includes("function __locationURLBase() {")) names.set("__locationURLBase", "__locationREPO_ROOT_URL");
+  if (!names.size) return source;
+  const inString = stringLiteralMask(source);
+  return source.replace(/\b__(?:(?:test|location)RepoRoot|locationURLBase)\b/g, (name, offset) => inString[offset] ? name : names.get(name) ?? name);
+}
+
+/** Header markers and an import's @ts-ignore must keep their original targets. */
+function placeRootImports(source, file) {
+  const shebang = source.startsWith("#!") ? source.indexOf("\n") + 1 : 0;
+  const prefix = /^(?:(?:import \{ (?:REPO_ROOT as __(?:test|location)(?:RepoRoot|REPO_ROOT)|pathToFileURL as __locationPathToFileURL|join as __locationJoin) \} from "(?:#test\/helpers\/repo-root\.js|node:url|node:path)";\n)|(?:function __location(?:URLBase|REPO_ROOT_URL)\(\) \{[^\n]+\}\n))+/.exec(source.slice(shebang))?.[0];
+  if (!prefix) return source;
+  const rest = source.slice(0, shebang) + source.slice(shebang + prefix.length);
+  const bytes = Buffer.from(rest);
+  const tree = parseSync(rest, { syntax: "typescript", tsx: file.endsWith(".tsx") });
+  const lastImport = tree.body.filter((node) => node.type === "ImportDeclaration").at(-1);
+  const insertion = lastImport ? lastImport.span.end - 1 : tree.body.length ? tree.body[0].span.start - 1 : bytes.length;
+  const added = lastImport ? `\n${prefix.trimEnd()}` : prefix;
+  return Buffer.concat([bytes.subarray(0, insertion), Buffer.from(added), bytes.subarray(insertion)]).toString();
+}
+
+/** Keep fixture directories and URL bases fixed when their calling test changes folders. */
+function rewriteRuntimePaths(source, file) {
+  const original = source;
+  if (!/import\.meta\.|__dirname/.test(source)) return { text: source, rewritten: 0 };
+  let tree;
+  try { tree = parseSync(source, { syntax: "typescript", tsx: file.endsWith(".tsx") }); }
+  catch (error) {
+    if (error.code !== "GenericFailure") throw error;
+    return { text: source, rewritten: 0 };
+  }
+  source = rewriteRepoRoot(source, file).source;
+  tree = parseSync(source, { syntax: "typescript", tsx: file.endsWith(".tsx") });
+  const bytes = Buffer.from(source);
+  const text = (node) => bytes.subarray(node.span.start - 1, node.span.end - 1).toString();
+  const imports = new Map();
+  for (const item of tree.body) {
+    if (item.type !== "ImportDeclaration") continue;
+    for (const spec of item.specifiers) if (spec.type === "ImportSpecifier") {
+      imports.set(spec.local.value, [item.source.value.replace(/^node:/, ""), spec.imported?.value ?? spec.local.value]);
+    }
+  }
+  const called = (node, module, name) => node?.type === "CallExpression" && node.arguments.length === 1
+    && node.callee.type === "Identifier" && imports.get(node.callee.value)?.join(":") === `${module}:${name}`;
+  const meta = (node, key) => node?.type === "MemberExpression" && text(node).replace(/\s+/g, "") === `import.meta.${key}`;
+  const args = (node) => node.arguments.map((arg) => arg.expression);
+  const edits = [];
+  let url = false;
+  const directory = posix.dirname(file);
+  const rootName = "__locationREPO_ROOT";
+  const urlName = "__locationPathToFileURL";
+  const joinName = [...imports].find(([, entry]) => entry.join(":") === "path:join")?.[0] ?? "__locationJoin";
+  // A colliding user binding is reported by the ordinary unresolved scan, never overwritten.
+  if (new RegExp(`\\b(${rootName}|${urlName}|__locationJoin|__locationREPO_ROOT_URL)\\b`).test(source)) return { text: source, rewritten: 0 };
+  const rooted = directory === "." ? rootName : `${joinName}(${rootName}, ${JSON.stringify(directory)})`;
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    let replacement;
+    if (meta(node, "dirname") || (called(node, "path", "dirname") && called(args(node)[0], "url", "fileURLToPath")
+      && meta(args(args(node)[0])[0], "url"))) replacement = rooted;
+    else if (node.type === "NewExpression" && node.callee.value === "URL" && args(node).length === 2 && meta(args(node)[1], "url")) {
+      // Keep URL objects (and dynamic URL arguments), including trailing slash, encoding, query and fragment semantics.
+      const base = args(node)[1];
+      edits.push({ start: base.span.start - 1, end: base.span.end - 1, replacement: "__locationREPO_ROOT_URL()" });
+      url = true;
+      return;
+    }
+    if (replacement !== undefined) {
+      edits.push({ start: node.span.start - 1, end: node.span.end - 1, replacement });
+      return;
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value && typeof value === "object") visit(value);
+    }
+  };
+  visit(tree);
+  let output = bytes;
+  for (const edit of edits.toSorted((a, b) => b.start - a.start)) {
+    output = Buffer.concat([output.subarray(0, edit.start), Buffer.from(edit.replacement), output.subarray(edit.end)]);
+  }
+  let prefix = edits.length ? `import { REPO_ROOT as ${rootName} } from "#test/helpers/repo-root.js";\n` : "";
+  if (url) prefix += `import { pathToFileURL as ${urlName} } from "node:url";\n`;
+  if (edits.length && directory !== "." && joinName === "__locationJoin") prefix += 'import { join as __locationJoin } from "node:path";\n';
+  if (url) prefix += `function __locationREPO_ROOT_URL() { return ${urlName}(${rooted} + "/"); }\n`;
+  const rewritten = output.toString();
+  const insertion = rewritten.startsWith("#!") ? rewritten.indexOf("\n") + 1 : 0;
+  return { text: rewritten.slice(0, insertion) + prefix + rewritten.slice(insertion), rewritten: edits.length + (source !== original ? 1 : 0) };
 }
 
 /** The tests a placement table maps to `folder`; null when the table does not exist yet. */
 export function folderMembers(folder, root = repoRoot()) {
   const tsv = resolve(root, "scripts/test-placement/test-folders.tsv");
   if (!existsSync(tsv)) return null;
+  const folders = Array.isArray(folder) ? folder : [folder];
+  const selected = (destination) => folders.some((name) => destination === name || destination?.startsWith(`${name}/`));
   const members = [];
   for (const line of readFileSync(tsv, "utf8").split("\n")) {
     const [file, dest] = line.split("\t");
-    if (file && (dest === folder || dest?.startsWith(`${folder}/`))) members.push(file);
+    if (file && selected(dest)) members.push(file);
   }
-  return members;
+  const map = resolve(root, "scripts/test-placement/subsystem-map.json");
+  if (!existsSync(map)) return members.filter((file) => existsSync(resolve(root, file)));
+  const data = loadPlacementData(root);
+  const { population, features } = populationFor(root, data, randomUUID());
+  const reviewed = new Map(data.folders.map((row) => [posix.basename(row.testPath), row.folder]));
+  return [...features].filter(([file, feature]) => {
+    const destination = reviewed.get(posix.basename(file)) ?? placeFeatures(feature, data.map, population).folder;
+    return selected(destination);
+  }).map(([file]) => file);
 }
 
 function parseArgs(argv) {
@@ -227,21 +358,22 @@ export function main(argv, root = repoRoot()) {
   const opts = parseArgs(argv);
   const files = [...opts.files];
   if (opts.listFile) files.push(...readFileSync(opts.listFile, "utf8").split("\n").filter(Boolean));
-  for (const folder of opts.folders) {
-    const members = folderMembers(folder, root);
-    if (members === null) process.stderr.write(`--folder ${folder}: scripts/test-placement/test-folders.tsv does not exist yet — selects no test\n`);
+  if (opts.folders.length) {
+    const members = folderMembers(opts.folders, root);
+    if (members === null) process.stderr.write(`--folder ${opts.folders.join(", ")}: scripts/test-placement/test-folders.tsv does not exist yet — selects no test\n`);
     else files.push(...members);
   }
   let changed = 0;
-  for (const raw of files) {
+  for (const raw of new Set(files)) {
     const file = relative(root, resolve(root, raw)).split("\\").join("/");
     const abs = resolve(root, file);
-    const result = rewriteSource(readFileSync(abs, "utf8"), file);
+    const source = readFileSync(abs, "utf8");
+    const result = rewriteSource(source, file, root);
     for (const item of result.unresolved) process.stdout.write(`UNRESOLVED ${file}: ${item}\n`);
-    if (result.rewritten === 0 && !result.selfPathRemoved) continue;
+    if (result.text === source) continue;
     changed += 1;
     if (opts.write) writeFileSync(abs, result.text);
-    process.stdout.write(`${opts.write ? "REWROTE" : "WOULD REWRITE"} ${file}: ${result.rewritten} specifier(s)${result.selfPathRemoved ? ", self-path line removed" : ""}\n`);
+    process.stdout.write(`${opts.write ? "REWROTE" : "WOULD REWRITE"} ${file}: ${result.rewritten} specifier(s)${result.selfPathRemoved ? ", self-path line removed" : ""}${result.runtimeRewritten ? ", runtime paths rooted" : ""}\n`);
   }
   process.stdout.write(`${changed} of ${files.length} file(s) ${opts.write ? "rewritten" : "would change"}\n`);
   return 0;
