@@ -410,7 +410,7 @@ export function summarizeRoutedStarts(log: RowLog, everyMs: number = SPAWN_SUMMA
   };
   return {
     flush,
-    log(step, extra) {
+    log: (step, extra) => {
       if (step !== SPAWN_ROUTED_STEP || extra === undefined || extra.via !== "helper" || extra.reason !== undefined ||
         extra.error !== undefined || extra.timed_out !== undefined) return log(step, extra);
       const command = String(extra.command), kind = extra.kind === undefined ? null : String(extra.kind);
