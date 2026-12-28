@@ -8,9 +8,10 @@ import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import {
-  opsReviewCommentBody, opsReviewRecord, opsReviewRecordForHead, opsReviewRecordPath, readOpsReviewRecord, reviewCommand,
-  runReview, writeOpsReviewRecord, type OpsReviewRecord, type ReviewCommandHost,
+  opsReviewCommentBody, opsReviewRecord, opsReviewRecordForHead, opsReviewRecordPath, passDisputesStandingFailure,
+  readOpsReviewRecord, reviewCommand, runReview, standingReviewFailureFromHistory, writeOpsReviewRecord, type OpsReviewRecord, type ReviewCommandHost,
 } from "#src/cli/commands/review.js";
+import { reviewInputDigest } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 
@@ -197,4 +198,40 @@ test("W1-T14581: an ops task pr shows no reason or path", async () => {
   rmSync(join(stateDir, "review-records"));
   const written = writeOpsReviewRecord(stateDir, { owner: "o", repo: "r", prNumber: 1, headSha: run.head }, record);
   assert.ok("path" in written && readOpsReviewRecord(written.path).status === "found");
+});
+
+/** The standing FAIL as the next review reads it from GitHub: the real comment, and the status that comment came with. */
+async function standingOpsFail() {
+  const run = await reviewOpsFail();
+  const standing = standingReviewFailureFromHistory(
+    [{ context: "remudero-review", state: "failure", description: "remudero-review: failure — detailed evidence retained on host" }],
+    [{ commit_id: run.head, submitted_at: "2026-12-27T23:03:27Z", body: run.comment }], run.head);
+  assert.ok(standing, "CONTROL: the FAIL stands");
+  const criteria = [passClaim, failClaim].map((claim) =>
+    ({ claim, proof: "grep: x in src/marker.ts", met: true, reason: "met", proof_exec: "executed_pass" as const }));
+  const dispute = (inputDigest: string | undefined) => passDisputesStandingFailure({ state: "success", criteria }, run.head,
+    { runId: "review-PR42-later", inputDigest }, { kind: "readable", failures: [], standingFailure: standing } as never);
+  return { run, standing, dispute };
+}
+
+test("W1-T19494 criterion 1: a PASS on a changed pull request body replaces an ops task's FAIL", async () => {
+  const { run, standing, dispute } = await standingOpsFail();
+  assert.match(String(standing.runId), /^review-PR42-/, "the comment names the run that wrote it");
+  assert.equal(standing.inputDigest, run.rows.filter(row => row.step === "review.posted").at(-1)?.review_input_digest);
+  assert.equal(dispute(reviewInputDigest(run.head, "an edited body")), undefined);
+});
+
+test("W1-T19494 criterion 2: a PASS on the same or an unknown input still disputes an ops task's FAIL", async () => {
+  const { run, standing, dispute } = await standingOpsFail();
+  const failed = run.rows.filter(row => row.step === "review.posted").at(-1)!;
+  assert.ok(dispute(String(failed.review_input_digest)), "the same input is held");
+  assert.ok(dispute(undefined), "an unknown input is held");
+  assert.ok(standing.unmet.length > 0);
+});
+
+test("W1-T19494 criterion 3: the writer line adds only a run id and hashes to an ops task's comment", async () => {
+  const { run } = await standingOpsFail();
+  const extra = run.comment.split("\n").slice(1).filter(line => line.trim() !== "" && !/^\s*- /.test(line));
+  assert.ok(extra.length <= 1, extra.join("\n"));
+  for (const line of extra) assert.match(line, /^<!-- remudero-review writer run=review-PR42-\d+ input=v2:[0-9a-f]{64} code=(?:none|[0-9a-f]{40}) -->$/);
 });

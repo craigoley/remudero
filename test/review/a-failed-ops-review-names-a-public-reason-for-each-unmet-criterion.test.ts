@@ -153,7 +153,10 @@ test("W1-T14859 criterion 1: an ops FAIL's evidence comment and review body name
 
   assert.deepEqual(evidenceCriteria(run.evidence).map(c => c.reason), [DOWNGRADE_REASON, FLOOR_REASON, ""],
     "THE CLAIM: the evidence comment gives each unmet criterion its fixed-category public reason");
-  assert.deepEqual(run.body.split("\n").slice(2), [
+  const lines = run.body.split("\n");
+  // W1-T19494: the body ends in a blank line and the hidden line that names its writer, and nothing else is added.
+  assert.deepEqual(lines.splice(-2).map(line => line.replace(/run=\S+ input=\S+ code=\S+/, "…")), ["", "<!-- remudero-review writer … -->"]);
+  assert.deepEqual(lines.slice(2), [
     `- FAIL: ${DOWNGRADED}`, `  - ${DOWNGRADE_REASON}`, `- FAIL: ${FAILED}`, `  - ${FLOOR_REASON}`, `- PASS: ${PASSED}`,
   ], `THE CLAIM: the review body gives each unmet criterion the same public reason: ${run.body}`);
 
