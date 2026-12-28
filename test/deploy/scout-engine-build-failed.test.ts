@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ensureEngineTree, listEngines } from "#src/lib/engine-tree.js";
+import { buildEngineAfterStore, ensureEngineTree, listEngines } from "#src/lib/engine-tree.js";
 
 test("W1-T19517: the symptom is still recorded when its failure occurs", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-t19517-"));
@@ -30,6 +30,16 @@ test("W1-T19517: the symptom is still recorded when its failure occurs", async (
       });
     }
     assert.equal(rows.length, 2, "each actual failure remains visible");
+    assert.deepEqual(listEngines(state), []);
+
+    // Worktree retirement can remove the producer's checkout before the post-store pass reads HEAD.
+    rmSync(repoDir, { recursive: true, force: true });
+    await buildEngineAfterStore(repoDir, state, join(root, "store"), { kind: "present", hash },
+      (step, extra) => { rows.push({ step, extra }); });
+    assert.equal(rows.length, 3);
+    assert.equal(rows[2]?.step, "engine.build_failed");
+    assert.equal(rows[2]?.extra?.source_hash, hash);
+    assert.match(String(rows[2]?.extra?.reason), /^engine pass threw: .+/);
     assert.deepEqual(listEngines(state), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
