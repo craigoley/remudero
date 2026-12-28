@@ -88,8 +88,12 @@ test("every query name a read looks up is declared", async (t) => {
 
 test("each analytics version the contract names is served, and any other is refused", async (t) => {
   const get = await served(t);
-  const version = resolve((SPEC.paths["/v1/analytics"]!.get!.parameters ?? []).find((p) => p.name === "projectionVersion")!).schema as Schema;
-  for (const name of version.enum as string[]) {
+  const parameter = resolve((SPEC.paths["/v1/analytics"]!.get!.parameters ?? []).find((p) => p.name === "projectionVersion")!);
+  const versions = (parameter.schema as Schema).enum as string[];
+  for (const used of ["console-v1", "console-signals-v1", "usage-v2", "goals-v1", "routing-daily-v1"]) assert.ok(versions.includes(used), `the Console reads ${used}`);
+  assert.equal(parameter.required ?? false, false, "the route answers without a version");
+  assert.equal((await get("/v1/analytics")).status, 200);
+  for (const name of versions) {
     const answer = await get(`/v1/analytics?projectionVersion=${name}`);
     assert.equal(answer.status, 200, name);
     const body = await answer.json() as Record<string, unknown>;
