@@ -1046,7 +1046,7 @@ export function renderCommentCompressionShard(finding: CommentCompressionFinding
       "Compress repeated explanations. Preserve displaced historical detail in the PR review record and retain its citation; keep invariants, traps, falsifiers and text pinned by existing tests.",
       `Some comments are read by checks: keep each marker (such as a bound's kind) and each phrase a test matches. Before the push run test/bound-kind-declared.test.ts, test/spend-is-counted-once-at-its-producer.test.ts and every suite from \`git grep -l ${basename(finding.file)} -- test\`.`,
       "Never cut a comment in mid-sentence or end it with an ellipsis: rewrite it as a whole sentence, or leave it.",
-      "Joining short comment lines into longer ones is not a compression: compressionPinBase refuses a file whose comments hold as much text as before. Remove or shorten explanations that repeat the code, a test or a cited record.",
+      "Joining short comment lines into longer ones is not a compression: compressionPinBase refuses a file when it loses fewer words than lines. Remove or shorten explanations that repeat the code, a test or a cited record.",
       `Add the named regression in ${testFile}; compare executable tokens against the pre-compression source and verify a real comment-count reduction.`,
       "Read the pre-compression source with compressionPinBase from #test/helpers/compression-pin.js, never a frozen digest or token count: a frozen pin fails every later feature edit to the module (#16082).",
       "Return from the test when compressionPinBase answers undefined, which it does once main holds the compression: a test that demands a base there turns main red (#24256).",

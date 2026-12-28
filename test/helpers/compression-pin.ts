@@ -70,6 +70,15 @@ export function cutSentences(before: string, after: string, unifiedDiff: string)
   return cut;
 }
 
+function onlyRewrapped(before: string, after: string): { linesRemoved: number; wordsRemoved: number } | undefined {
+  const lines = (source: string) => source.split("\n").length - (source === "" || source.endsWith("\n") ? 1 : 0);
+  const linesRemoved = lines(before) - lines(after);
+  if (linesRemoved <= 0) return undefined;
+  const words = (source: string) => source.match(/[\p{L}\p{Nd}_]+/gu)?.length ?? 0;
+  const wordsRemoved = words(before) - words(after);
+  return wordsRemoved < linesRemoved ? { linesRemoved, wordsRemoved } : undefined;
+}
+
 /**
  * How much text the comment lines hold, without white space and comment markers. Joining short lines into longer ones
  * leaves it equal, so only a rewrite or a removal lowers it. A file that is not JavaScript or TypeScript marks comments with #.
@@ -109,12 +118,17 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
     if (!addsCompressionProof(gitOutput(realRoot, ["show", `${base}:${testPath}`]), committed)) return undefined;
   }
   const before = gitOutput(realRoot, ["show", `${base}:${sourcePath}`]);
-  const cut = cutSentences(before, readFileSync(join(realRoot, sourcePath), "utf8"),
+  const after = readFileSync(join(realRoot, sourcePath), "utf8");
+  const cut = cutSentences(before, after,
     gitOutput(realRoot, ["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", sourcePath]));
   assert.deepEqual(cut, [], `${sourcePath}: these comments now stop in mid-sentence; rewrite each as a whole sentence or restore it`);
-  const [had, has] = [before, readFileSync(join(realRoot, sourcePath), "utf8")].map((source) => commentTextLength(sourcePath, source));
-  assert.ok(has! < had!, `${sourcePath}: the comments hold as much text as before (${had} characters without spaces, now ${has}); ` +
-    "joining lines into longer ones compresses nothing, so remove or shorten repeated explanations");
+  const rewrapped = onlyRewrapped(before, after);
+  const counts = rewrapped && `removed lines: ${rewrapped.linesRemoved}, removed words: ${rewrapped.wordsRemoved}`;
+  const had = commentTextLength(sourcePath, before);
+  const has = commentTextLength(sourcePath, after);
+  assert.ok(has < had, `${sourcePath}: the comments hold as much text as before (${had} characters without spaces, now ${has}); ` +
+    "joining lines into longer ones compresses nothing, so remove or shorten repeated explanations" + (counts ? ` (${counts})` : ""));
+  assert.equal(rewrapped, undefined, `${sourcePath}: remove at least one word per removed line (${counts})`);
   return before;
 }
 
