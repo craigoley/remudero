@@ -1,25 +1,40 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deriveHeapCeiling, reclaimLedgerFields, type SlackReclaimRecord } from "#src/lib/daemon-memory-policy.js";
+import { createDaemonSlackReclaimer, readSlackSnapshot, reclaimLedgerFields } from "#src/lib/daemon-memory-policy.js";
 import { sampleDaemonMemory } from "#src/lib/daemon-memory-telemetry.js";
 
 test("W1-T9404: the reclaim row carries swap and the daemon heartbeat names the arena setting", async (t) => {
   await t.test("the reclaim projection preserves measured swap and omits unread endpoints", () => {
-    const record: SlackReclaimRecord = {
-      outcome: "reclaimed",
-      pool: "container",
-      rss_before_bytes: 4_000_000_000,
-      rss_after_bytes: 3_000_000_000,
-      heap_used_before_bytes: 500_000_000,
-      ceiling: deriveHeapCeiling([], 20, 1_000_000_000),
-    };
-    const measured = reclaimLedgerFields({ ...record, swap_before_bytes: 2_000_000_000, swap_after_bytes: 0 });
-    assert.equal(measured.reclaim_swap_before_bytes, 2_000_000_000);
-    assert.equal(measured.reclaim_swap_after_bytes, 0);
+    function reclaim(beforeSwapKiB: number | undefined, afterSwapKiB: number | undefined) {
+      let collected = false;
+      const reclaimer = createDaemonSlackReclaimer({
+        collect: () => { collected = true; },
+        setFlags: () => {},
+        snapshot: () => readSlackSnapshot({
+          rss: () => collected ? 3_000_000_000 : 4_000_000_000,
+          readFile: (path) => {
+            if (path !== "/proc/self/status") return "max";
+            const swap = collected ? afterSwapKiB : beforeSwapKiB;
+            if (swap === undefined) throw new Error("fixture status unreadable");
+            return `VmSwap: ${swap} kB\n`;
+          },
+        }),
+      });
+      return reclaimLedgerFields(reclaimer.reclaim());
+    }
 
-    const unread = reclaimLedgerFields(record);
-    assert.equal(Object.hasOwn(unread, "reclaim_swap_before_bytes"), false);
-    assert.equal(Object.hasOwn(unread, "reclaim_swap_after_bytes"), false);
+    const measured = reclaim(2_000_000, 0);
+    assert.equal(measured.reclaim_swap_before_bytes, 2_048_000_000);
+    assert.equal(measured.reclaim_swap_after_bytes, 0);
+    assert.equal(measured.reclaim_freed_bytes, 3_048_000_000);
+
+    const unreadBefore = reclaim(undefined, 0);
+    assert.equal(Object.hasOwn(unreadBefore, "reclaim_swap_before_bytes"), false);
+    assert.equal(unreadBefore.reclaim_swap_after_bytes, 0);
+
+    const unreadAfter = reclaim(0, undefined);
+    assert.equal(unreadAfter.reclaim_swap_before_bytes, 0);
+    assert.equal(Object.hasOwn(unreadAfter, "reclaim_swap_after_bytes"), false);
   });
 
   await t.test("the heartbeat sample reports the process environment or the default arm", (t) => {
