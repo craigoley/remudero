@@ -388,9 +388,22 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
-/** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
+/** Bump whenever the retained steps, row fields or head witnesses change: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "5";
+export const CI_FRICTION_DIGEST_VERSION = "6";
+
+/** Only sweep attribution and red checks, and scorecard cost, filing and reconsiderations, have history readers. */
+function ciFrictionHistoryRow(row: Record<string, unknown>): Record<string, unknown> {
+  const sweep = row.step === "sweep.disposed";
+  if (!sweep && row.step !== "ci-friction.scorecard") return row;
+  const fields = sweep ? ROUND_SWEEP_FIELDS
+    : ["step", "ts", "pr_url", "untracked", "cost_floor", "ownership_reconsiderations"];
+  const kept: Record<string, unknown> = {};
+  for (const field of fields) if (row[field] !== undefined) kept[field] = row[field];
+  if (sweep && !(Array.isArray(row.red_checks) && row.red_checks.some(check => typeof check === "string")) &&
+      typeof row.reason === "string" && checkNamedInReason(row.reason) !== undefined) kept.reason = row.reason;
+  return kept;
+}
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -416,7 +429,24 @@ export interface CiFrictionRotationDigests {
 export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepFsDeps): CiFrictionRotationDigests {
   const wanted = new Set(CI_FRICTION_LEDGER_STEPS);
   return {
-    steps: ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    steps: ledgerRotationDigests(stateDir, (rows) => {
+      const heads = new Set<string>();
+      const urls = new Set<string>();
+      return rows.flatMap(row => {
+        if (!wanted.has(row.step as string)) return [];
+        const kept = ciFrictionHistoryRow(row);
+        if (typeof kept.head_sha === "string") {
+          const pr = typeof kept.pr_number === "number" ? kept.pr_number : prNumberFromUrl(kept.pr_url);
+          const newPr = pr !== undefined && !heads.has(kept.head_sha);
+          const newUrl = typeof kept.pr_url === "string" && !urls.has(kept.head_sha);
+          if (row.step === "sweep.disposed" && !newPr && !newUrl && kept.reason === undefined &&
+              !(Array.isArray(kept.red_checks) && kept.red_checks.some(check => typeof check === "string"))) return [];
+          if (pr !== undefined) heads.add(kept.head_sha);
+          if (typeof kept.pr_url === "string") urls.add(kept.head_sha);
+        }
+        return [kept];
+      });
+    },
       { holder: "ci-friction-steps", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
     witnesses: ledgerRotationDigests(stateDir, ciFrictionHeadWitnesses,
       { holder: "ci-friction-head-witnesses", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
@@ -425,8 +455,8 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
 
 /**
  * The gardener's whole ledger history. Archived rotations are answered from durable digests, so a pass after
- * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged, or only what
- * `cut` returns of each.
+ * the first decompresses only rotations cut since the last one. Sweep and scorecard rows retain only their readers'
+ * fields; `cut` can narrow them further. Live rows take the same shape before replay dedupe.
  */
 export function readCiFrictionLedgerRecords(
   stateDir: string,
@@ -434,9 +464,10 @@ export function readCiFrictionLedgerRecords(
   digests: CiFrictionRotationDigests = ciFrictionRotationDigests(stateDir),
   cut?: (row: Record<string, unknown>) => Record<string, unknown>,
 ): LedgerRecord[] {
-  const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1]): LedgerRecord[] => {
-    const held = cut === undefined ? undefined : cutLedgerRows(cut);
-    const read = reader(stateDir, { ...options, ...held?.options });
+  const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1], project = (row: Record<string, unknown>) => row): LedgerRecord[] => {
+    const held = cutLedgerRows(cut ?? (row => row));
+    const accept = (row: Record<string, unknown>) => held.options.where(project(row));
+    const read = reader(stateDir, { ...options, ...held.options, where: accept });
     if (!read.ok) {
       const reason = read.archiveCount === 0
         ? "no ledger rotations"
@@ -445,9 +476,10 @@ export function readCiFrictionLedgerRecords(
           : "incomplete ledger union";
       throw new Error(`ci-friction ledger union unreadable: ${reason}`);
     }
-    return (held?.rows ?? read.rows) as LedgerRecord[];
+    for (const row of read.rows) accept(row);
+    return held.rows as LedgerRecord[];
   };
-  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps });
+  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps }, ciFrictionHistoryRow);
   const byRun = runPrIndex(rows);
   const byHead = headPrIndex(rows);
   const missing = new Set<string>();
