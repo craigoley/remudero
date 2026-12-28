@@ -162,7 +162,8 @@ test("W1-T18848 criterion 1: the status launch names its tsx loader import in ex
   const f = launcherFixture();
   t.after(() => rmSync(f.dir, { recursive: true, force: true }));
   const { exec_argv } = launch(f, "status", INHERITED);
-  assert.ok(exec_argv?.some((arg, index) => arg === "--import" && exec_argv[index + 1]?.includes("/node_modules/tsx/")),
+  assert.ok(exec_argv, "the status stub reports its Node arguments");
+  assert.ok(exec_argv.some((arg, index) => arg === "--import" && exec_argv[index + 1]?.includes("/node_modules/tsx/")),
     "status starts with a node --import of the installed tsx loader");
   assert.equal(exec_argv.some((arg) => arg.includes("node_modules/.bin/tsx")), false);
   // The tsx CLI also passes --import to its child, along with its own preflight.
