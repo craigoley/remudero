@@ -2654,7 +2654,12 @@ export function buildBaseReproductionProbe(
         }
       }
       const missing = files.filter((file) => !results.has(file));
-      if (missing.length === 0) return files.map((file) => results.get(file)!);
+      // One file that still fails on the trial merge already refuses the refresh, so the files after it are not run. Each says
+      // so in its own row and is not cached: it has no outcome to reuse. Main's own probe names every red, so it runs them all.
+      const failedOnMerge = () => deps.merge ? files.find((file) => results.get(file)?.outcome === "fails") : undefined;
+      const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
+        cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
+      if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
       let worktreePath = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
       const clock = deps.clock ?? systemClock;
@@ -2706,6 +2711,7 @@ export function buildBaseReproductionProbe(
         const read = deps.readFile ?? readFileAsync;
         await read(join(worktreePath, "node_modules", "tsx", "package.json"));
         for (const file of missing) {
+          if (failedOnMerge() !== undefined) break;
           const fileStarted = clock.now();
           try {
             await read(join(worktreePath, file));
@@ -2753,8 +2759,8 @@ export function buildBaseReproductionProbe(
         }
         catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
       }
-      if (setupError === undefined) for (const file of missing) baseReproductionHostCache.set(key(file), results.get(file)!);
-      return Object.assign(files.map((file) => results.get(file)!), setupError === undefined ? {} : { setup_error: setupError });
+      if (setupError === undefined) for (const file of missing) if (results.has(file)) baseReproductionHostCache.set(key(file), results.get(file)!);
+      return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
     });
     // The caller receives a rejection; settling the queue lets the next probe run (W1-T5528).
     baseReproductionQueue = pending.then(() => {}, (error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
