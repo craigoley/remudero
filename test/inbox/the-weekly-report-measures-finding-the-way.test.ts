@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { CODE_MAP_ARM, prepareCodeMapLine } from "#src/lib/code-map.js";
-import { CODE_MAP_TRIAL, runDigestCadenceReport } from "#src/lib/digest.js";
-import { armTrialPath, compareTrial, decideTrial, foldTrialRows, measureOrientation, readArmTrial, reportTrial, writeArmTrial,
+import { runDigestCadenceReport } from "#src/lib/digest.js";
+import { armTrialPath, CODE_MAP_TRIAL, compareTrial, decideTrial, foldTrialRows, measureOrientation, readArmTrial, reportTrial, writeArmTrial,
   type TrialBuild, type TrialState } from "#src/lib/orientation-cost.js";
 import { taskArmWithheld } from "#src/lib/task-arm.js";
 import { reportTokenWaste, workerCodexHome, workerTranscriptsDir } from "#src/lib/token-waste.js";

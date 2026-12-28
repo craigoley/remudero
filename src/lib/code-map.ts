@@ -11,8 +11,7 @@ import { join, posix } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
 import { systemClock } from "./clock.js";
 import { citation } from "./provenance.js";
-import { readArmTrial } from "./orientation-cost.js";
-import { TASK_ARM_UNIT, taskArmWithheld } from "./task-arm.js";
+import { CODE_MAP_TRIAL, drawTrialArm } from "./orientation-cost.js";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { excludeNodeModulesFromGit } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -20,10 +19,7 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 /** The checkout-relative directory the map is written to. Kept out of git by the common dir's `info/exclude`. */
 export const CODE_MAP_DIR = ".rmd-map";
 /** The draw that leaves half of the tasks without a map: an even split answers with the fewest builds. */
-export const CODE_MAP_ARM = { unit: "code-map", epoch: "code-map-v1", share: 0.5 } as const;
-
-/** W1-T19588: the share of tasks without the map: half until the verdict, then a tenth so a later loss still shows, or all of them. */
-const SHARE_AFTER = { keep: 0.1, remove: 1 } as const;
+export const CODE_MAP_ARM = CODE_MAP_TRIAL;
 /** Names the cache folder. A change to what is read from a file, or to how a line is written, is a new version. */
 const CACHE_VERSION = "v1";
 /** Trees kept per repository. A bound on disk, not on age: a tree's map never changes, and a new tree starts from the
@@ -419,12 +415,7 @@ export async function prepareCodeMapLine(
   context: { stateDir: string; worktreePath: string; repo: string; git?: TreeGit },
   log: (step: string, fields: Record<string, unknown>) => void,
 ): Promise<string> {
-  const trial = readArmTrial(context.stateDir, CODE_MAP_ARM);
-  const verdict = trial.kind === "read" ? trial.state.verdict?.verdict : undefined;
-  const share = verdict === undefined ? CODE_MAP_ARM.share : SHARE_AFTER[verdict];
-  const withheld = taskArmWithheld({ taskId: task.id, ...CODE_MAP_ARM, share });
-  const drawn = { arm: withheld ? "withheld" : "offered", arm_unit: TASK_ARM_UNIT, arm_epoch: CODE_MAP_ARM.epoch, arm_share: share,
-    ...(verdict === undefined ? {} : { verdict }), ...(trial.kind === "unreadable" ? { trial_unread: trial.reason } : {}) };
+  const { withheld, fields: drawn } = drawTrialArm(context.stateDir, CODE_MAP_TRIAL, task.id);
   if (withheld) {
     log("code_map.staged", drawn);
     return "";

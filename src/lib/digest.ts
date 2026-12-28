@@ -30,8 +30,7 @@ import {
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
-import { CODE_MAP_ARM } from "./code-map.js";
-import { foldTrialRows, isTrialRow, measureOrientation, readArmTrial, reportTrial, trialRow, writeArmTrial, type ArmTrial, type TrialState } from "./orientation-cost.js";
+import { ARM_TRIALS, foldTrialRows, isTrialRow, measureOrientation, readArmTrial, reportTrial, trialRow, writeArmTrial, type ArmTrial, type TrialState } from "./orientation-cost.js";
 import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { AFTER_CHECK_STATE_FILE, afterCheckDigestValue } from "./after-check.js";
@@ -1373,14 +1372,6 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
 // it weekly. W1-T19588: it also takes each trial one week further, see orientation-cost.ts. A trial's one verdict is a
 // file beside the ledger and a row in it, and the next build follows the file. See token-waste.ts.
 
-/** The basis of the numbers is in the record of W1-T19588. */
-export const CODE_MAP_TRIAL: ArmTrial = {
-  unit: CODE_MAP_ARM.unit, epoch: CODE_MAP_ARM.epoch, label: "the code map",
-  steps: ["code_map.staged", "code_map.unavailable"], laneField: "map_lane", verdictStep: "code_map.verdict",
-  from: "2026-12-28T07:43:00.000Z", builds: 2_500, days: 28, keepFall: 0.1, expectedFall: 0.2,
-};
-const WEEKLY_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL];
-
 /** Where a trial stands before this week's rows: what was read so far, or why it can't go on. */
 function openTrial(stateDir: string, trial: ArmTrial): { trial: ArmTrial; state?: TrialState; notice?: string } {
   const read = readArmTrial(stateDir, trial);
@@ -1411,7 +1402,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const sessionIds = new Set<string>();
   const stateDir = dirname(ledgerPath);
-  const trials = WEEKLY_TRIALS.map((trial) => ({ ...openTrial(stateDir, trial), rows: new Map<string, LedgerLine>() }));
+  const trials = ARM_TRIALS.map((trial) => ({ ...openTrial(stateDir, trial), rows: new Map<string, LedgerLine>() }));
   // A late digest leaves a gap before the week, so a trial reads on from where it stopped.
   const fromIso = trials.reduce((from, { state }) => state !== undefined && state.readThrough < from ? state.readThrough : from, sinceIso);
   const nowIso = fixedClock(now.getTime()).iso();

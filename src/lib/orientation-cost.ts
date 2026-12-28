@@ -7,7 +7,7 @@
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
-import { TASK_ARM_UNIT } from "./task-arm.js";
+import { TASK_ARM_UNIT, taskArmWithheld } from "./task-arm.js";
 
 // ── One run's transcripts
 
@@ -231,6 +231,8 @@ export interface ArmTrial {
   /** The unit its arm is drawn for, and the epoch its rows carry. */
   readonly unit: string;
   readonly epoch: string;
+  /** The share of tasks that work without it until the verdict. */
+  readonly share: number;
   /** What the side that is given something gets, for the report. */
   readonly label: string;
   /** The rows that record a side. One that carries `laneField` belongs to another lane, not to a build. */
@@ -246,6 +248,16 @@ export interface ArmTrial {
   readonly keepFall: number;
   readonly expectedFall: number;
 }
+
+/** W1-T19588: the basis of the numbers is in that task's record. */
+export const CODE_MAP_TRIAL: ArmTrial = {
+  unit: "code-map", epoch: "code-map-v1", share: 0.5, label: "the code map",
+  steps: ["code_map.staged", "code_map.unavailable"], laneField: "map_lane", verdictStep: "code_map.verdict",
+  from: "2026-12-28T07:43:00.000Z", builds: 2_500, days: 28, keepFall: 0.1, expectedFall: 0.2,
+};
+
+/** Every trial that the weekly report takes further. */
+export const ARM_TRIALS: readonly ArmTrial[] = [CODE_MAP_TRIAL];
 
 export interface TrialBuild {
   task: string;
@@ -311,6 +323,20 @@ export function writeArmTrial(stateDir: string, unit: string, state: TrialState)
   renameSync(`${path}.tmp`, path);
 }
 
+/** The share without it once a verdict is in: a tenth, so that a later loss still shows, or every task. */
+const SHARE_AFTER = { keep: 0.1, remove: 1 } as const;
+
+/** The side a task is on, and the fields that record it. A verdict is followed from the next draw on. While the trial's
+ *  file can't be read, tasks are drawn as if there were no verdict, and the row says so. */
+export function drawTrialArm(stateDir: string, trial: ArmTrial, taskId: string): { withheld: boolean; fields: Row } {
+  const read = readArmTrial(stateDir, trial);
+  const verdict = read.kind === "read" ? read.state.verdict?.verdict : undefined;
+  const share = verdict === undefined ? trial.share : SHARE_AFTER[verdict];
+  const withheld = taskArmWithheld({ taskId, unit: trial.unit, share, epoch: trial.epoch });
+  return { withheld, fields: { arm: withheld ? "withheld" : "offered", arm_unit: TASK_ARM_UNIT, arm_epoch: trial.epoch, arm_share: share,
+    ...(verdict === undefined ? {} : { verdict }), ...(read.kind === "unreadable" ? { trial_unread: read.reason } : {}) } };
+}
+
 const BUILD_STEPS = new Set(["implement.done", "implement.resumed"]);
 
 /** Whether a ledger row says something about a trial's builds. */
@@ -347,7 +373,6 @@ export function foldTrialRows(builds: readonly TrialBuild[], rows: readonly Row[
       if (own && task !== "" && !byTask.has(task)) {
         byTask.set(task, { task, run: text(row.run_id), at: text(row.ts), offered: row.arm === "offered" });
       }
-      continue;
     }
     const build = byTask.get(task);
     if (build === undefined) continue;
