@@ -41,3 +41,17 @@ test("a census snapshot asks git for each file by its object, after one listing 
   assert.deepEqual(snapshot.basePaths, Object.keys(snapshot.baseBlobs));
   assert.deepEqual(snapshot.mainBlobs, { "scripts/x-baseline.json": '{"x":1}\n' });
 });
+
+test("a census snapshot whose tree listing cannot be read is not written with files missing", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "census-bad-listing" });
+  mkdirSync(join(repo.dir, "src"));
+  writeFileSync(join(repo.dir, "src/a.ts"), "export const a = 1;\n");
+  repo.git("add", "--", "src");
+  repo.git("commit", "--quiet", "-m", "fixture: one census file");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const reasons: string[] = [];
+  const log = (_step: string, extra?: Record<string, unknown>) => { reasons.push(String(extra?.reason)); };
+  assert.equal(await writeFixCensusSnapshotAsync(repo.dir, log, async (root, args, options) =>
+    args[0] === "ls-tree" ? "src/a.ts\n" : hostWorktreeGitAsync(root, args, options)), undefined);
+  assert.match(reasons.join("\n"), /census tree listing unreadable: src\/a\.ts/);
+});

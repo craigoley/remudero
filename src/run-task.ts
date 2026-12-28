@@ -10163,9 +10163,11 @@ function* writeFixCensusSnapshotSteps(
     // The tree names each file's object and size in one read, so no later read looks a path up or asks for a size.
     function* blobs(args: string[]): Steps<CensusBlob[]> {
       return (yield* step(() => runGit(root, ["ls-tree", "-r", "-l", ...args], { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
-        .split("\n").flatMap((line) => {
+        .split("\n").filter(Boolean).flatMap((line) => {
           const [, oid, size, path] = /^\d+ \S+ ([a-f0-9]+) +(\d+|-)\t(.+)$/.exec(line) ?? [];
-          return path !== undefined && censusPath(path) ? [{ path, oid: oid!, size: Number(size) || 0 }] : [];
+          // Left out, a file no line names would read as one the base never had.
+          if (path === undefined) throw new Error(`census tree listing unreadable: ${line.slice(0, 200)}`);
+          return censusPath(path) ? [{ path, oid: oid!, size: Number(size) || 0 }] : [];
         });
     }
     // W1-T15795: one tracked-file read serves both lists. headPaths keeps the census roots; listedPaths is git's
