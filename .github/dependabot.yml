@@ -74,6 +74,15 @@ updates:
         update-types:
           - version-update:semver-major
 
+  - package-ecosystem: docker
+    directory: /deploy/cloudflared
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      prefix-development: chore
+      include: scope
+
   # Keeps the SHA-pinned actions in .github/workflows fresh — Dependabot
   # bumps the pinned SHA and the trailing version comment together.
   - package-ecosystem: github-actions
