@@ -2724,11 +2724,12 @@ export function buildBaseReproductionProbe(
               });
             };
             const first = await run();
-            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
-            // gives no answer leaves the first one standing and says why.
+            // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
+            // run that gives no answer leaves the first one standing and says why. W1-T19730: a trial merge carries the pull
+            // request's own diff, so its first failure stands; a pass on a retry would send a red it caused to a refresh.
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
-            if (first === "fail") {
+            if (first === "fail" && !deps.merge) {
               try { second = await run(); }
               catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
