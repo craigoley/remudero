@@ -161,6 +161,20 @@ test("W1-T19089 criterion 4: on a 56 GiB host core's high is its 16/45 share and
   assert.ok(site > 2304 * MIB);
 });
 
+test("serve's weighted memory.high reaches 95 percent of its pinned memory.max on a large enough host", (t) => {
+  const maxMib = 7680;
+  const midHostMib = 32 * 1024;
+  const shareMib = Math.floor((midHostMib - HOST_RESERVE_MIB) * 10 / 45);
+  const capMib = Math.floor(maxMib * 95 / 100);
+  for (const [hostMib, highMib] of [[midHostMib, shareMib], [BIG_HOST_MIB, capMib]] as const) {
+    const { root, env } = install(hostMib * 1024);
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { max, high } = policyOf(root, { ...env, RMD_SERVE_MEMORY_LIMIT_MIB: String(maxMib) }, "serve", "remudero-serve");
+    assert.equal(max, maxMib * MIB, `serve's pinned memory.max on a ${hostMib} MiB host`);
+    assert.equal(high, highMib * MIB, `serve's memory.high on a ${hostMib} MiB host`);
+  }
+});
+
 test("W1-T19089 criterion 5: an operator's RMD_MEMORY_WEIGHTS override still replaces the default fleet list", (t) => {
   const { root, env } = installBigHost(t);
   const defaultHigh = policyOf(root, env, "build", "remudero-daemon").high;
