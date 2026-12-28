@@ -27585,8 +27585,16 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       const d = deps("queue-judge", raiseDuplicate);
       // W1-T17743: the plan case's ops source: the pass ranks ops records too, each re-rank through the ops plan landing.
       const judge = productionQueueJudgeGarden(d, { repoRoot, stateDir, stateRoot: config.root, log }, queueJudgeRunTaskPorts({ owner, repo, repoRoot, stateDir, root: config.root, log }));
-      const pass = gardenPass(judge.spec, d);
-      return withDue(async () => { await pass(); await judge.settled(); }, pass.due!);
+      const spec = judge.spec;
+      const pass = gardenPass(spec, d);
+      return withDue(async () => {
+        await pass();
+        try {
+          await judge.settled();
+        } catch (error) {
+          log(`${spec.name}.gardener_failed`, { error: String((error as Error)?.message ?? error) });
+        }
+      }, pass.due!);
     }
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
