@@ -1,0 +1,221 @@
+{
+  "test/a-group-bounded-host-git-call-stops-the-helpers-git-forked.test.ts": {
+    "procfs-default": 1
+  },
+  "test/a-red-main-repairs-itself-fix-pr-then-revert-pr.test.ts": {
+    "host-guard": 2
+  },
+  "test/a-watchdog-tick-that-never-exits-is-killed-at-a-deadline.test.ts": {
+    "procfs-default": 2
+  },
+  "test/author-low-footprint-native.test.ts": {
+    "host-guard": 4
+  },
+  "test/ci/a-foreign-pid-whose-cwd-is-unreadable-does-not-hold-a-dead-fix-worktree.test.ts": {
+    "procfs-default": 1,
+    "host-guard": 1
+  },
+  "test/ci/gates/a-typecheck-told-to-end-is-ended-after-its-grace.test.ts": {
+    "host-guard": 1
+  },
+  "test/ci/gates/an-unreadable-cwd-probe-reason-names-the-process-it-could-not-read.test.ts": {
+    "host-guard": 1,
+    "procfs-default": 1
+  },
+  "test/ci/gates/make-the-process-cwd-census-fail-closed-for-a-foreign-owner-pid-namespac.test.ts": {
+    "procfs-default": 1,
+    "host-guard": 1
+  },
+  "test/ci/gates/the-preopen-gate-keeps-why-a-step-failed.test.ts": {
+    "host-guard": 1
+  },
+  "test/ci/gates/the-sandboxed-preopen-gate-measures-its-tmp-and-compile-cache.test.ts": {
+    "host-guard": 1
+  },
+  "test/ci/parity/a-runaway-refusal-names-the-host-load-it-ran-under.test.ts": {
+    "procfs-default": 2
+  },
+  "test/ci/parity/the-long-fast-checks-run-beside-the-type-check.test.ts": {
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-dead-test-slot-owner-is-proven-ended-by-its-scope.test.ts": {
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-foreign-namespace-test-slot-owner-is-proven-ended-by-its-cgroup-identity.test.ts": {
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-procfs-view-that-hides-processes-never-proves-an-absence.test.ts": {
+    "host-guard": 1,
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-sibling-namespace-waiter-never-frees-a-live-owners-test-slot.test.ts": {
+    "host-guard": 2,
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-slow-shard-that-stops-finishing-ends-itself-before-the-job-ceiling-and-names-what-was-running.test.ts": {
+    "host-guard": 2
+  },
+  "test/ci/suites/a-static-admission-record-whose-writer-is-proven-dead-is-removed.test.ts": {
+    "host-guard": 2,
+    "procfs-default": 1
+  },
+  "test/ci/suites/a-test-run-alive-after-its-stream-ends-names-what-holds-it.test.ts": {
+    "host-guard": 1
+  },
+  "test/ci/suites/a-test-slot-probe-requires-root-procfs-identity.test.ts": {
+    "host-guard": 1,
+    "procfs-default": 2
+  },
+  "test/ci/suites/a-test-slot-whose-owner-pid-namespace-ended-is-reclaimed.test.ts": {
+    "host-guard": 2,
+    "procfs-default": 2
+  },
+  "test/ci/suites/a-wipe-test-pair-fired-by-the-cadence-leaves-the-daemon-loop-free.test.ts": {
+    "procfs-default": 1
+  },
+  "test/ci/suites/an-aged-foreign-test-slot-whose-owner-start-time-no-process-has-is-reclaimed.test.ts": {
+    "host-guard": 1,
+    "procfs-default": 1
+  },
+  "test/ci/suites/an-owner-lane-releases-its-own-test-slot-by-exact-identity.test.ts": {
+    "host-guard": 1
+  },
+  "test/ci/suites/the-fast-tier-shard-ends-itself-before-its-job-ceiling-and-names-the-files-it-did-not-report.test.ts": {
+    "host-guard": 1
+  },
+  "test/console-api/read-model/an-oracle-slice-runs-in-a-child-that-exits.test.ts": {
+    "procfs-default": 3
+  },
+  "test/console-api/serve/thread-names-reach-the-os-on-linux.test.ts": {
+    "host-guard": 2
+  },
+  "test/daemon/a-child-the-daemon-starts-runs-below-its-loop.test.ts": {
+    "host-guard": 1
+  },
+  "test/daemon/a-product-daemon-answers-from-its-own-ledger.test.ts": {
+    "host-guard": 1,
+    "procfs-default": 1
+  },
+  "test/daemon/a-promoted-daemon-renames-its-process-title.test.ts": {
+    "procfs-default": 1
+  },
+  "test/daemon/an-idle-daemon-parks-only-when-nothing-it-started-still-runs.test.ts": {
+    "host-guard": 2
+  },
+  "test/dependency-seeds-cli.test.ts": {
+    "host-guard": 1
+  },
+  "test/dependency-seeds.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/an-orphaned-mac-ssh-client-to-the-fleet-host-is-ended-by-the-janitor.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/fleet-transcript-enrollment.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/fleet-transcript-writer-admission.test.ts": {
+    "procfs-default": 3,
+    "host-guard": 1
+  },
+  "test/deploy/fleet-transcript-writer-coordination.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/the-fleet-claude-transcript-store-is-bounded.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/the-janitor-archives-idle-fleet-transcripts-off-the-state-disk.test.ts": {
+    "host-guard": 1
+  },
+  "test/deploy/the-janitor-reaps-idle-regenerable-caches.test.ts": {
+    "procfs-default": 1
+  },
+  "test/deploy/the-nightly-reclaim-reaches-the-root-disk-while-the-fleet-runs.test.ts": {
+    "host-guard": 2
+  },
+  "test/dispatch-memory-governor.test.ts": {
+    "procfs-default": 1
+  },
+  "test/gardeners/a-disk-cleanup-that-keeps-failing-pages-someone.test.ts": {
+    "host-guard": 1
+  },
+  "test/inbox/lanes-held-for-headroom-past-their-own-history-page-the-operator.test.ts": {
+    "host-guard": 1
+  },
+  "test/inbox/serve-spawns-nothing-synchronous-for-inbox-anchors-and-registry-locks.test.ts": {
+    "procfs-default": 1
+  },
+  "test/infra/a-lock-holder-start-time-on-linux-reads-proc-without-spawning.test.ts": {
+    "host-guard": 2
+  },
+  "test/infra/a-short-disk-runs-every-cleanup-by-itself.test.ts": {
+    "host-guard": 2
+  },
+  "test/infra/an-owned-tree-with-an-unreadable-folder-is-still-removed.test.ts": {
+    "host-guard": 1
+  },
+  "test/many-gardener-receipts-fit-a-bounded-cost-summary.test.ts": {
+    "host-guard": 1
+  },
+  "test/memory/a-container-throttled-at-memory-high-ends-its-youngest-disposable-round.test.ts": {
+    "host-guard": 1
+  },
+  "test/memory/a-store-tidy-up-that-is-still-working-is-not-stopped.test.ts": {
+    "host-guard": 1
+  },
+  "test/memory/a-worker-descendant-over-its-memory-bound-is-stopped.test.ts": {
+    "procfs-default": 2
+  },
+  "test/review/a-base-proof-tree-reuses-an-install-keyed-by-its-lockfile-instead-of-npm-ci.test.ts": {
+    "procfs-default": 1,
+    "host-guard": 1
+  },
+  "test/review/a-repair-proof-that-passes-at-the-base-is-replaced.test.ts": {
+    "host-guard": 1
+  },
+  "test/review/review-width-and-fix-admission-take-their-flow-allocation-shares-when-enforced.test.ts": {
+    "procfs-default": 1
+  },
+  "test/review/the-daemon-admits-no-new-child-while-its-own-cgroup-throttles-at-memory-high.test.ts": {
+    "procfs-default": 3
+  },
+  "test/scratch-mounts.test.ts": {
+    "gnu-flag": 1
+  },
+  "test/shadow-instance-safety.test.ts": {
+    "host-guard": 1
+  },
+  "test/test-slot-parent.test.ts": {
+    "host-guard": 1
+  },
+  "test/the-mac-janitor-purges-inactive-directories-in-each-account-root.test.ts": {
+    "host-guard": 1
+  },
+  "test/the-test-slot-pool-is-sized-by-measured-capacity.test.ts": {
+    "host-guard": 1
+  },
+  "test/worker-home-poisoned-slot.test.ts": {
+    "procfs-default": 1
+  },
+  "test/worker/a-container-out-of-memory-event-takes-a-disposable-child-before-the-daemon.test.ts": {
+    "host-guard": 8
+  },
+  "test/worker/a-waiting-child-says-what-its-memory-is-made-of.test.ts": {
+    "host-guard": 2,
+    "procfs-default": 1
+  },
+  "test/worker/a-worktree-a-live-process-is-working-in-is-never-reaped.test.ts": {
+    "procfs-default": 1,
+    "host-guard": 1
+  },
+  "test/worker/sandbox/the-orphan-sweep-reads-every-process-markers-without-one-ps-per-process.test.ts": {
+    "host-guard": 3,
+    "procfs-default": 2
+  },
+  "test/worker/spawn/codex-native-cache.test.ts": {
+    "host-guard": 1
+  },
+  "test/worker/spawn/fleet-claude-transcript-launch.test.ts": {
+    "host-guard": 1
+  }
+}

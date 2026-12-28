@@ -11,6 +11,8 @@ import { requiresLinux, requiresPosix } from "#test/helpers/host-requirement.js"
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HELPER = "test/helpers/host-requirement.ts";
+/** What main held when the census landed: per test file, the number of findings of each kind. It only shrinks. */
+const KNOWN = "test/helpers/host-requirement-known.json";
 const PROCFS_ALLOWLIST = new Map([
   ["test/a-memory-estimate-is-learned-from-measured-tree-peaks.test.ts",
     "The real sampler asserts a positive peak on Linux and undefined on other hosts."],
@@ -138,7 +140,9 @@ function census(root: string): { files: string[]; findings: Finding[] } {
     else {
       const workflow = parse(source);
       let cursor = 0;
-      for (const job of Object.values(workflow?.jobs ?? {}) as Array<{ steps?: Array<{ run?: string }> }>) {
+      for (const job of Object.values(workflow?.jobs ?? {}) as Array<{ "runs-on"?: unknown; steps?: Array<{ run?: string }> }>) {
+        // GitHub's own Linux machines have the GNU tools. Any other or missing runner is judged.
+        if (typeof job["runs-on"] === "string" && /^ubuntu-[\w.-]+$/.test(job["runs-on"])) continue;
         for (const step of job.steps ?? []) for (const flag of gnuFlags(step.run ?? "")) {
           const offset = source.indexOf(flag, cursor);
           findings.push({ file, line: source.slice(0, offset).split("\n").length, kind: "gnu-flag", detail: flag });
@@ -149,6 +153,52 @@ function census(root: string): { files: string[]; findings: Finding[] } {
   }
   return { files, findings };
 }
+
+type Counts = Record<string, Partial<Record<Finding["kind"], number>>>;
+const REMEDY: Record<Finding["kind"], string> = {
+  "host-guard": `use requiresLinux or requiresPosix from ${HELPER}`,
+  "procfs-default": `declare the host with requiresLinux from ${HELPER}, or inject the probe`,
+  "gnu-flag": "use a form that BSD and GNU tools both accept",
+};
+const countOf = (counts: Counts, file: string, kind: string): number => counts[file]?.[kind as Finding["kind"]] ?? 0;
+function countFindings(findings: Finding[]): Counts {
+  const counts: Counts = {};
+  for (const { file, kind } of findings) (counts[file] ??= {})[kind] = countOf(counts, file, kind) + 1;
+  return counts;
+}
+const show = (f: Finding): string => `${f.file}:${f.line}: ${f.kind}: ${f.detail}; ${REMEDY[f.kind]}`;
+/** Every finding of a file and kind that holds more of them than the known list states. */
+function unlisted(findings: Finding[], known: Counts): Finding[] {
+  const counts = countFindings(findings);
+  return findings.filter(f => countOf(counts, f.file, f.kind) > countOf(known, f.file, f.kind));
+}
+/** The entries that state more than the tree holds, or more than the merge base's list does. */
+function listDefects(findings: Finding[], known: Counts, base: Counts | undefined): string[] {
+  const counts = countFindings(findings);
+  return Object.entries(known).flatMap(([file, kinds]) => Object.entries(kinds).flatMap(([kind, stated]) => {
+    const held = countOf(counts, file, kind);
+    const allowed = base ? countOf(base, file, kind) : stated;
+    return [
+      ...(held < stated ? [`${KNOWN}: ${file} ${kind} states ${stated}, but the file holds ${held}; lower or remove the entry`] : []),
+      ...(stated > allowed ? [`${KNOWN}: ${file} ${kind} states ${stated}, but the merge base states ${allowed}; ${REMEDY[kind as Finding["kind"]]}`] : []),
+    ];
+  }));
+}
+/** The merge base's list under today's names, so a moved test keeps its entry. Undefined on the change that adds the list. */
+function knownAtBase(root: string): Counts | undefined {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  if (git("ls-tree", "--name-only", base, "--", KNOWN).trim() === "") return undefined;
+  const listed = JSON.parse(git("show", `${base}:${KNOWN}`)) as Counts;
+  const moved = git("diff", "--name-status", "-z", "-M", "--diff-filter=R", base, "HEAD", "--", "test").split("\0");
+  for (let i = 0; i + 2 < moved.length; i += 3) {
+    const [from, to] = [moved[i + 1]!, moved[i + 2]!];
+    if (listed[from]) listed[to] = listed[from];
+    delete listed[from];
+  }
+  return listed;
+}
+const knownList = (): Counts => JSON.parse(readFileSync(join(REPO_ROOT, KNOWN), "utf8")) as Counts;
 
 let measured: ReturnType<typeof census> | undefined;
 function realCensus() {
@@ -169,13 +219,51 @@ test("W1-T9310: requiresLinux never skips on Linux and names its reason elsewher
 });
 
 test("W1-T9310: a test names its host requirement only through the shared helper", () => {
-  const findings = realCensus().filter(f => f.kind !== "gnu-flag");
-  assert.equal(findings.length, 0, findings.map(f => `${f.file}:${f.line}: ${f.kind}: ${f.detail}`).join("\n"));
+  const findings = unlisted(realCensus(), knownList()).filter(f => f.kind !== "gnu-flag");
+  assert.equal(findings.length, 0, findings.map(show).join("\n"));
 });
 
 test("W1-T9310: no shell text a test can run uses a GNU-only flag", () => {
-  const findings = realCensus().filter(f => f.kind === "gnu-flag");
-  assert.equal(findings.length, 0, findings.map(f => `${f.file}:${f.line}: ${f.detail}`).join("\n"));
+  const findings = unlisted(realCensus(), knownList()).filter(f => f.kind === "gnu-flag");
+  assert.equal(findings.length, 0, findings.map(show).join("\n"));
+});
+
+test("W1-T9310: the known list of host-only tests only shrinks", t => {
+  assert.deepEqual(listDefects(realCensus(), knownList(), knownAtBase(REPO_ROOT)), []);
+
+  const held = (file: string, times: number): Finding[] =>
+    Array.from({ length: times }, (_, i) => ({ file, line: i + 1, kind: "host-guard" as const, detail: "skips by platform" }));
+  const listed = (count: number): Counts => ({ "test/a.test.ts": { "host-guard": count } });
+  const two = held("test/a.test.ts", 2);
+  assert.deepEqual(unlisted(two, listed(2)), []);
+  assert.deepEqual(unlisted(two, listed(1)), two, "a finding above its entry is refused");
+  assert.deepEqual(unlisted(two, {}), two, "a file that is not listed is refused");
+  assert.match(show(two[0]!), /^test\/a\.test\.ts:1: host-guard: .*requiresLinux/);
+  assert.deepEqual(listDefects(two, listed(2), listed(2)), []);
+  assert.deepEqual(listDefects(two, listed(2), listed(3)), [], "a lowered entry is accepted");
+  assert.deepEqual(listDefects(two, listed(2), undefined), [], "the change that adds the list has nothing to compare with");
+  assert.match(listDefects(two, listed(3), listed(3)).join("\n"), /states 3, but the file holds 2/, "a stale entry is refused");
+  assert.match(listDefects(two, listed(2), listed(1)).join("\n"), /the merge base states 1/, "a raised entry is refused");
+  assert.match(listDefects(two, listed(2), {}).join("\n"), /the merge base states 0/, "a new entry is refused");
+
+  const repo = gitRepo({ scope: t, kind: "host-requirement-known" });
+  const commit = (file: string, body: string) => {
+    mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
+    writeFileSync(join(repo.dir, file), body);
+    repo.git("add", file);
+    repo.git("commit", "-qm", file);
+  };
+  assert.throws(() => knownAtBase(repo.dir), "a git failure is not read as a list that is absent");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  assert.equal(knownAtBase(repo.dir), undefined);
+  commit("test/a.test.ts", "// a test long enough for git to see that it moved\n".repeat(5));
+  commit(KNOWN, JSON.stringify(listed(2)));
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  commit(KNOWN, JSON.stringify(listed(5)));
+  assert.deepEqual(knownAtBase(repo.dir), listed(2), "the base's list is read, not this branch's");
+  repo.git("mv", "test/a.test.ts", "test/b.test.ts");
+  repo.git("commit", "-qm", "move");
+  assert.deepEqual(knownAtBase(repo.dir), { "test/b.test.ts": { "host-guard": 2 } }, "a moved test keeps its entry");
 });
 
 test("W1-T9310: the census reddens on each planted violation", t => {
@@ -198,6 +286,12 @@ test("W1-T9310: the census reddens on each planted violation", t => {
     put(file, file.endsWith(".yml") ? "jobs: {}\n" : 'test("portable", () => {});');
     assert.deepEqual(census(repo.dir).findings, [], "removing the planted violation restores green");
   }
+  const flagged = (runner: string): number => {
+    put(".github/workflows/collect.yml", workflow.replace("    steps:", `    runs-on: ${runner}\n    steps:`));
+    return census(repo.dir).findings.length;
+  };
+  assert.equal(flagged("ubuntu-26.04"), 0, "GitHub's Linux runner has the GNU tools");
+  for (const runner of ["macos-15", "${{ matrix.os }}", "[self-hosted, ubuntu-26.04]"]) assert.equal(flagged(runner), 1, runner);
   for (const body of [
     'const linux = process.platform === "linux"; test("x", { skip: !linux }, () => {});',
     'test("x", t => { if (!existsSync("/proc/self/stat")) t.skip("no proc"); });',
