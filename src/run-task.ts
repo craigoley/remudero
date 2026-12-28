@@ -416,7 +416,7 @@ import { sameHost } from "./lib/host-identity.js";
 import { gitBlobSha, isDuplicateKeyError, repairDuplicateKeyShard } from "./lib/plan-shard-repair.js";
 import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGardenPass, type GardenWorkspace } from "./lib/knowledge-gardener.js";
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
-import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
+import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
@@ -27269,10 +27269,20 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     openWorkspace: daemonGardenWorkspace(ctx, garden),
     prState: (prUrl: string) => gardenPrState(owner, repo, prUrl, ghJson),
     closePr: (prUrl: string, reason: string) => gardenClosePr(owner, repo, prUrl, reason, (args) => ghJsonAsync(args)),
-    // The daemon's tick persists the open-PR list; reading it and origin/main's ref is two file reads, no gh call.
+    // The open-PR snapshot and origin/main's ref are local reads.
     pendingSignal: (prUrl: string) => {
-      const open = readOpenBoardSnapshot(config.root, owner, repo);
-      return gardenPendingSignal(prUrl, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(repoRoot));
+      const at = gardenPrRepository(prUrl, { owner, repo });
+      const slug = `${at.owner}/${at.repo}`.toLowerCase();
+      if (slug === `${owner}/${repo}`.toLowerCase()) {
+        const open = readOpenBoardSnapshot(config.root, owner, repo);
+        return gardenPendingSignal(prUrl, open.ok ? open.snapshot.rows : undefined, readOriginMainSha(repoRoot));
+      }
+      const open = readOpenBoardSnapshot(config.root, at.owner, at.repo);
+      if (!open.ok) return undefined;
+      const destination = planDestinationRepository(stateDir);
+      const mainSha = destination.outcome === "named" && `${destination.owner}/${destination.repo}`.toLowerCase() === slug
+        ? readOriginMainSha(destination.checkoutDir) : undefined;
+      return gardenPendingSignal(prUrl, open.snapshot.rows, mainSha);
     },
     log,
     ...(escalate ? { escalate } : {}),
