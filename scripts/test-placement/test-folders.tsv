@@ -1667,7 +1667,7 @@ test/declared-routes-sees-every-route-shape.test.ts	console-api	unit	medium
 test/declared-scope-exempts-what-dispatch-cannot-reach.test.ts	plan	unit	high
 test/declared-scope-unreachable-task.test.ts	plan	unit	high
 test/dedicated-target-plan-freshness.test.ts	plan	integration	medium
-test/dedup-stand-downs-name-themselves.test.ts	console-api/board	unit	high
+test/dedup-stand-downs-name-themselves.test.ts	review	unit	high
 test/degraded-retention.test.ts	ledger	unit	high
 test/delegation-profile-escalation.test.ts	inbox	unit	high
 test/delegation-profile-redaction.test.ts	inbox	unit	high
@@ -1887,7 +1887,7 @@ test/fix-dedup-seed.test.ts	github	integration	low
 test/fix-error-class-field.test.ts	worker/run-task	unit	high
 test/fix-lane-commit-refused-no-anchored-commit-message-line-in-the-report.test.ts	fix-lane	unit	medium
 test/fix-lane-commit-refused-the-task-declares-no-files-so-there-is-no-surface-to-stage.test.ts	worker/sandbox	unit	medium
-test/fix-lane-commit-refused-the-worker-changed-nothing.test.ts	worker/run-task	unit	high
+test/fix-lane-commit-refused-the-worker-changed-nothing.test.ts	fix-lane	unit	high
 test/fix-lane-fix-outcome-unstated.test.ts	gardeners	unit	high
 test/fix-lane-routing-learns-from-commit-acceptance.test.ts	fix-lane	unit	medium
 test/fix-mode-gate-failures.test.ts	fix-lane	unit	medium
@@ -2280,7 +2280,7 @@ test/no-consumer-resolves-a-base-from-the-local-main-ref.test.ts	ci	integration	
 test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts	daemon	integration	medium
 test/no-daemon-loop-path-builds-the-unbatched-gateway.test.ts	infra	integration	none
 test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts	infra	integration	medium
-test/no-draft-pull-request-ever-sits-on-the-board.test.ts	ci/gates	integration	high
+test/no-draft-pull-request-ever-sits-on-the-board.test.ts	rules	integration	high
 test/no-garden-pass-runs-on-a-sync-driver-beside-the-async-port.test.ts	gardeners	integration	medium
 test/no-get-route-writes-state.test.ts	console-api/serve	integration	medium
 test/no-hand-rolled-fetch-check.test.ts	ci/gates	integration	medium
@@ -2626,7 +2626,7 @@ test/retired-task-open-pr-disposition.test.ts	worker	unit	high
 test/retirement-reaches-its-reader.test.ts	console-api/board	unit	medium
 test/retro-acceptance-block-shape.test.ts	plan	unit	medium
 test/retro-acceptance-repair.test.ts	learning	integration	medium
-test/retro-cash-divert.test.ts	worker/spawn	unit	high
+test/retro-cash-divert.test.ts	learning	unit	high
 test/retro-changeset-claim.test.ts	plan	unit	medium
 test/retro-closure-per-attempt-never-searches-history.test.ts	learning	unit	high
 test/retro-gateway-batched.test.ts	console-api/board	unit	high
