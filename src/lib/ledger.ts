@@ -1194,6 +1194,19 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "followup.deduped",
 ]);
 
+/** W1-T19707: the only retained steps a rotation may drop by age once the live file is full, each with why losing a row
+ * loosens nothing. Every other retained step stays, a new one from its first day: a dropped hold, strike or spent limit
+ * reads as permission. OBSERVED 2026-12-27 12:07Z: 3,080 rows of every step went by age alone. */
+export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
+  ["selector-shadow.observation", "its reader takes the archives as well as the live file"],
+  ["implement.preopen_gate", "its readers take the archives as well as the live file"],
+  ["review.unwired_advisory", "an advisory line a person reads; no code decides from it"],
+  ["daemon.freshness_decision", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
+  ["daemon.boot_phases", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
+  ["inbox.draft_account", "the heartbeat counts draft cost from it; it starts and stops no draft"],
+  ["inbox.draft_shortlist_recall", "the heartbeat measures a shadow shortlist from it; it changes no draft"],
+]);
+
 /** W1-T2244: one operator override of a risk-judge escalation. VERDICT and CONFIDENCE are copied at write
  *  time, so the row stays self-contained after the escalation rotates away. */
 export interface RiskOverrideRecord {
@@ -1358,6 +1371,7 @@ function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown>
 export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200 x the 70% of rows newest for their task
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
 export const SWEEP_DISPOSED_STANDING_WINDOW_MS = 7 * 24 * 3_600_000; // W1-T5517: dueRepairFilings' default window
+const LEDGER_SHED_TARGET_SHARE = 0.9; // a full file is cut to this share of its limit, so the next append does not refill it
 export const LEDGER_CORE_TARGET_SHARE = 0.9; // W1-T5517: the carried core's declared share of the fixed ceiling
 const SWEEP_REPAIR_DISPOSITIONS: ReadonlySet<unknown> = new Set(["blocked-fixable", "blocked-ambiguous", "stale", "conflicted"]);
 
@@ -1388,7 +1402,7 @@ export function ledgerExceedsRotationCeiling(
     typeof rate === "number" && Number.isFinite(rate) && rate > 0
     ? Math.min(ceilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER, Math.max(ceilingBytes, effective))
     : ceilingBytes;
-  return fsDeps.statSize(path) > limit;
+  return fsDeps.statSize(path) > Math.max(limit, protectedCeilingBytes(carried));
 }
 
 /** Parsed once; every retention pass tracks identity, so file order is recoverable without re-matching. */
@@ -1795,6 +1809,7 @@ interface CarriedPrefix {
   sha256?: unknown;
   rateBytesPerHour?: unknown;
   effectiveCeilingBytes?: unknown;
+  protectedOverLimit?: unknown;
 }
 
 function readCarriedPrefix(ledgerPath: string): CarriedPrefix | null {
@@ -1806,6 +1821,13 @@ function readCarriedPrefix(ledgerPath: string): CarriedPrefix | null {
     }
     return null;
   }
+}
+
+/** W1-T19707: the limit that leaves a tenth of the file free above rows a rotation may not drop; 0 unless such rows alone filled it. */
+function protectedCeilingBytes(carried: CarriedPrefix | null): number {
+  const bytes = carried?.bytes;
+  return carried?.protectedOverLimit === true && typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0
+    ? Math.ceil(bytes / LEDGER_SHED_TARGET_SHARE) : 0;
 }
 
 /** Leading bytes already archived; an unknown prefix duplicates the snapshot, never loses a row. */
@@ -2482,13 +2504,16 @@ function rotateLedgerLocked(
     : fixedCeilingBytes;
 
   // ── THE CONVERGENCE INVARIANT (W1-T244): post-rotation the ledger must be strictly below the ceiling. Shed
-  // the oldest retained lines, never a correction (W1-T5551) or W1-T9938's repeat marker, and leave a pointer
-  // naming the archive. Falsifier: test/ledger-rotation-convergence.test.ts
+  // the oldest rows of AGE_SHED_LEDGER_STEPS and leave a pointer naming the archive. Rows that decide stay: when they
+  // alone fill the file, its limit follows them and ledger.rotation_over_limit says so (W1-T19707). Falsifier: test/ledger-rotation-convergence.test.ts
   // (docs/forensics/ledger.md#rotateledger). ───────────────
   let shedCount = 0;
   let shedPointerBytes = 0;
-  const targetBytes = Math.floor(ceilingBytes * 0.9);
-  if (keptBytes + tailBytes >= ceilingBytes) {
+  let protectedOverLimit = false;
+  const targetBytes = Math.floor(ceilingBytes * LEDGER_SHED_TARGET_SHARE);
+  // W1-T19707: at the backstop no hour of room is left, so the droppable rows go once the target is passed.
+  const atBackstop = ceilingBytes >= fixedCeilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER;
+  if (keptBytes + tailBytes >= (atBackstop ? targetBytes : ceilingBytes)) {
     // Reserve the pointer line, sized for a 6-digit shed_count.
     shedPointerBytes = Buffer.byteLength(
       JSON.stringify({
@@ -2502,10 +2527,9 @@ function rotateLedgerLocked(
       "utf8",
     );
     // Shed to a target below the ceiling, so the next append does not push straight back over.
-    const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
-    const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
-      !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true) &&
-      !(p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json) || outcomeNeeds(p.json)))); // W1-T17015, W1-T19072: never shed for an open PR.
+    // W1-T19707: only the listed steps and the rows of a comparison shadow, which reviewerDurationTail never counts.
+    const sheddable = keptCandidates.filter((p) => AGE_SHED_LEDGER_STEPS.has(p.step ?? "") ||
+      (p.step === "shadow.review.reviewer" && p.json !== undefined && p.json.record_only !== true && !recordedRuns.has(String(p.json.run_id))));
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
@@ -2513,20 +2537,16 @@ function rotateLedgerLocked(
       stillKept.delete(victim);
       keptBytes -= Buffer.byteLength(victim.raw + "\n", "utf8");
       shedCount++;
-      // A boot and its hold evidence have the same lifetime, even under the byte ceiling.
-      const opsHold = victim.step === "daemon.boot" ? opsHoldsByBoot.get(victim.json?.run_id) : undefined;
-      if (opsHold !== undefined && stillKept.delete(opsHold)) {
-        keptBytes -= Buffer.byteLength(opsHold.raw + "\n", "utf8");
-        shedCount++;
-      }
     }
+    protectedOverLimit = keptBytes + tailBytes + shedPointerBytes >= targetBytes;
     keptCandidates = keptCandidates.filter((p) => stillKept.has(p));
     keptLines = keptCandidates.map((p) => p.raw);
   }
 
   if (refusedRemedies.length > 0) {
     const survivorsWithRefusals = new Set(keptCandidates);
-    const target = shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
+    const target = protectedOverLimit ? Math.ceil(keptBytes / LEDGER_SHED_TARGET_SHARE)
+      : shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
     let spareBytes = target - keptBytes - tailBytes;
     for (const refusal of refusedRemedies.reverse()) {
       const bytes = Buffer.byteLength(refusal.raw, "utf8") + 1;
@@ -2593,6 +2613,10 @@ function rotateLedgerLocked(
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)
       : "") +
+    (protectedOverLimit
+      ? rotationRow("ledger.rotation_over_limit", { protected_bytes: coreBytes.length, limit_bytes: ceilingBytes,
+        raised_limit_bytes: protectedCeilingBytes({ bytes: coreBytes.length, protectedOverLimit }), heaviest_steps: coreRecord.heaviest_steps }, nowIso)
+      : "") +
     (coreShare > LEDGER_CORE_TARGET_SHARE ? rotationRow("ledger.rotation_core_over_target", coreRecord, nowIso) : "");
   const newLiveContent = coreContent + noteContent + pointerContent + tail;
   let replaced: number | undefined;
@@ -2616,6 +2640,7 @@ function rotateLedgerLocked(
   }
   writeFileAtomic(ledgerCarriedPrefixPath(path), JSON.stringify({
     bytes: coreBytes.length, sha256: sha256Hex(coreBytes), rateBytesPerHour, effectiveCeilingBytes: ceilingBytes, core: coreRecord,
+    ...(protectedOverLimit ? { protectedOverLimit } : {}),
   }));
 
   return {

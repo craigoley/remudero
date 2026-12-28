@@ -109,3 +109,29 @@ test("W1-T18803: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentLines < previous.commentLines, "comment lines decrease");
   assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
 });
+
+function w1T19697Snapshots() {
+  const sourcePath = "src/lib/drain.ts";
+  const previous = compressionPinBase(sourcePath, import.meta.url);
+  if (previous === undefined) return undefined;
+  return {
+    previous: snapshot(previous),
+    actual: snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8")),
+  };
+}
+
+test("W1-T19697: comment compression preserves executable code", () => {
+  const pair = w1T19697Snapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(pair.actual.commentLines < pair.previous.commentLines, "comment lines decrease");
+  assert.ok(pair.actual.commentBytes < pair.previous.commentBytes, "comment bytes decrease");
+});
+
+test("W1-T19697: the compressed file keeps its executable tokens", () => {
+  const pair = w1T19697Snapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
+});
