@@ -29,8 +29,12 @@ export const EXAM_MAX_OUTPUT_TOKENS = 8_000;
 /** Room for what the worker program adds to a prompt without tools. */
 const PROGRAM_TOKENS = 30_000;
 export const EXAM_EVERY_MS = 7 * 24 * 60 * 60_000;
-/** The fewest unseen false alarms an exam can be won on: 5 cleared and none added is the first result under 5 percent. */
-export const EXAM_MIN_ALARMS = 5;
+/** The fewest false alarms that pick a candidate. */
+export const PICK_MIN_ALARMS = 5;
+/** PRIMARY CONTROL: the fewest unseen false alarms that start an exam. Five cleared and none added is the first result under
+ *  5 percent, so with 20 a candidate that clears a quarter of them wins 59 times in 100. With 5 it won 1 time in 1,000, and
+ *  each exam uses up its unseen cases. */
+export const EXAM_MIN_ALARMS = 20;
 /** PRIMARY CONTROL: how likely luck alone may be to give a result this good. */
 export const EXAM_MAX_P = 0.05;
 /** With 60 planted faults found and none lost, the true loss is under 5 percent (95 percent confidence). */
@@ -419,13 +423,14 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
   const seen = oldestFirst.filter((item) => state.used.includes(item.pullRequest));
   const unseen = oldestFirst.filter((item) => !state.used.includes(item.pullRequest));
   // The first round has no used cases, so its oldest unseen ones pick, and they are never examined.
-  const forPicking = [...seen, ...unseen.splice(0, Math.max(0, EXAM_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms);
+  const forPicking = [...seen, ...unseen.splice(0, Math.max(0, PICK_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms);
   // A case that settles while the exam runs does not join it.
   const examined = state.open?.examined;
   const examAlarms = examined === undefined ? unseen.slice(0, SIZES.examAlarms) : unseen.filter((item) => examined.includes(item.pullRequest));
   const examTwins = twinsOf(usable, false, SIZES.examTwins);
   const ready = { unseen_false_alarms: examAlarms.length, planted_faults: examTwins.length };
-  if (examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
+  // An open round goes on with the cases it started with, also when one of them has changed its label since.
+  if (state.open === undefined && examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
   if (examTwins.length < EXAM_MIN_TWINS_CAUGHT) return wait(`the exam needs ${EXAM_MIN_TWINS_CAUGHT} planted faults and has ${examTwins.length}`, ready);
   const refusal = await ports.refusal();
   if (refusal !== undefined) return wait(refusal, ready);
