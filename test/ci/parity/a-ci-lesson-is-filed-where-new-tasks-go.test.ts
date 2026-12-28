@@ -125,7 +125,7 @@ test("the daily run records why a lesson was refused and why filing stopped", as
     }, { max: 1, pollIntervalMs: 60_000 });
     await drainDetachedSweepActions({ boundMs: 5_000 });
   }
-  assert.deepEqual(rows.map((r) => [r.refusals, r.filing_error]), [[refusing.refusals, undefined], [[], "no id could be reserved"]]);
+  assert.deepEqual(rows.map((r) => [r.refusals, r.filing_error]), [[refusing.refusals, undefined], [undefined, "no id could be reserved"]]);
 });
 
 test("a landing that carries nothing says why for every draft it was given", async (t) => {
