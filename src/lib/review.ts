@@ -11919,6 +11919,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/select-affected-suites\\.mjs$",
   "^scripts/select-executed-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
+  // W1-T19753: decides that a failed ci-shard is main's failure and passes it.
+  "^scripts/main-owns-red\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
   "^scripts/expiring-fixture-census\\.mjs$",

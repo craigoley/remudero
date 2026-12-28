@@ -1150,7 +1150,8 @@ const SEED_ROWS: readonly SeedRow[] = [
       "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
       "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
       "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
-      "triage as one incident. Nothing else decides on the row.",
+      "triage as one incident. A scout filing needs no `after_check`: its origin names the step, and its class record learns " +
+      "from the verdict through the overseer.",
     writer: ["afterCheckPass"],
     outcomes: ["fell", "did_not_fall", "appeared", "never_ran", "not_measured"],
   },
