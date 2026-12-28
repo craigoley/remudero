@@ -11,6 +11,7 @@ import { landOpsPlanTaskFiles } from "#src/lib/plan-gardener.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { subsystemsOf } from "#src/lib/task-linter.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { buildCiLearningCadenceRunner, ciLearningCommand, ciLearningCommandWithDestination, ciLearningDestinationDeps } from "#test/helpers/run-task-test.js";
@@ -116,6 +117,7 @@ test("the daily run records why a lesson was refused and why filing stopped", as
   const rows: Record<string, unknown>[] = [];
   for (const result of [refusing, failing]) {
     await runDaemon(oneTask, {
+      ...hostIndependentDaemonDeps(),
       refreshMerged: () => () => false,
       runOne: async (id) => ({ taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" }), sleep: async () => {}, sweep: async () => {},
       log: (step, fields) => { if (step === "ci_learning_cadence.ran") rows.push(fields!); },
