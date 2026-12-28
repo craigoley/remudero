@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { createReadStream, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { createGunzip } from "node:zlib";
 
 const STEPS = ["worker.assignment", "worker.attempt"];
 const DEFAULT_TOLERANCE_MS = 2000;
@@ -204,34 +205,57 @@ export function attributeCodexHomeReads(samples, attempts, { toleranceMs = DEFAU
   return { runs: [...runs.values()], unjoined };
 }
 
-async function readAttempts(states, frames, toleranceMs) {
-  if (!states.length) return { attempts: [], coverage: [] };
-  const { listedLedgerFiles, openLedgerUnion } = await import("#src/lib/ledger-union.ts");
-  const { ledgerColdReach } = await import("#src/lib/ledger-cold-index.ts");
+/** The NDJSON lines of one named ledger file, plain or gzip. A read error rejects the iteration. */
+async function* ledgerLines(file) {
+  const source = createReadStream(file);
+  const input = file.endsWith(".gz") ? source.pipe(createGunzip()) : source;
+  if (input !== source) source.on("error", (error) => input.destroy(error));
+  input.setEncoding("utf8");
+  let rest = "";
+  for await (const chunk of input) {
+    const lines = (rest + chunk).split("\n");
+    rest = lines.pop();
+    yield* lines;
+  }
+  yield rest;
+}
+
+/**
+ * Read only the ledger files the operator names, each plain or gzip NDJSON. It lists no directory and fetches no
+ * archive, so an unnamed rotation is not read; each file's report names what it yielded and every row or read it lost.
+ */
+export async function readLedgerFiles(files, frames, toleranceMs) {
   const rows = [];
   const coverage = [];
   let earliest = Infinity;
   for (const frame of frames) for (const sample of frame) earliest = Math.min(earliest, sample.startedAtMs);
-  if (earliest === Infinity) return { attempts: [], coverage };
-  for (const state of states) {
-    const forms = { live: 0, plain: 0, gzip: 0 };
-    const report = { state, forms, rows: 0, newestTs: null, gaps: {} };
-    const gap = (kind) => () => { report.gaps[kind] = (report.gaps[kind] ?? 0) + 1; };
-    // Account for the cold index without the union reader's advisory shadow append.
-    const { cold, ...corpusSnapshot } = listedLedgerFiles(state, { readdirSync, readFileSync }, gap("unreadDirectory"));
-    if (ledgerColdReach(cold, undefined) !== undefined) gap("coldExcluded")();
-    for await (const row of openLedgerUnion(state, {
-      corpusSnapshot, step: STEPS,
-      // Read earlier assignments too: pre-spawn work can delay a launch beyond the join tolerance.
-      where: (row) => row.step === STEPS[0] ? row.worker_assignment?.selected?.provider === "codex"
-        : rowTime(row) >= earliest - toleranceMs && typeof row.worker_duration_ms === "number",
-      onSourceRead: ({ form }) => { forms[form]++; },
-      onUnreadArchive: gap("unreadArchive"), onUnreadLive: gap("unreadLive"),
-      onMalformedRow: gap("malformedRow"), onOversizedRow: gap("oversizedRow"),
-    })) {
-      report.rows++;
-      if (Number.isFinite(rowTime(row)) && (report.newestTs === null || rowTime(row) > Date.parse(report.newestTs))) report.newestTs = row.ts;
-      rows.push(row);
+  if (!files.length || earliest === Infinity) return { attempts: [], coverage };
+  // Read earlier assignments too: pre-spawn work can delay a launch beyond the join tolerance.
+  const wanted = (row) => row.step === STEPS[0] ? row.worker_assignment?.selected?.provider === "codex"
+    : row.step === STEPS[1] && rowTime(row) >= earliest - toleranceMs && typeof row.worker_duration_ms === "number";
+  for (const file of files) {
+    const report = { file, form: file.endsWith(".gz") ? "gzip" : "plain", lines: 0, rows: 0, newestTs: null, gaps: {} };
+    const gap = (kind) => { report.gaps[kind] = (report.gaps[kind] ?? 0) + 1; };
+    try {
+      for await (const line of ledgerLines(file)) {
+        if (!line.trim()) continue;
+        report.lines++;
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch (error) {
+          gap(error instanceof SyntaxError ? "malformedRow" : "unparsedRow");
+          continue;
+        }
+        if (row === null || typeof row !== "object" || Array.isArray(row)) gap("malformedRow");
+        else if (wanted(row)) {
+          report.rows++;
+          if (Number.isFinite(rowTime(row)) && (report.newestTs === null || rowTime(row) > Date.parse(report.newestTs))) report.newestTs = row.ts;
+          rows.push(row);
+        }
+      }
+    } catch (error) {
+      gap(`unreadFile:${error?.code ?? error?.name ?? "unknown"}`);
     }
     coverage.push(report);
   }
@@ -239,10 +263,10 @@ async function readAttempts(states, frames, toleranceMs) {
 }
 
 export async function main([command, ...args], { ports = proc, log = console.log } = {}) {
-  if (command !== "sample") throw new Error("usage: sample --codex-home <path> [--state <ledger-dir>] [--samples 61] [--interval-ms 1000] [--tolerance-ms 2000]");
+  if (command !== "sample") throw new Error("usage: sample --codex-home <path> [--ledger <ledger.ndjson[.gz]>] [--samples 61] [--interval-ms 1000] [--tolerance-ms 2000]");
   const { values } = parseArgs({ args, options: {
     "codex-home": { type: "string", multiple: true, default: [] },
-    state: { type: "string", multiple: true, default: [] },
+    ledger: { type: "string", multiple: true, default: [] },
     samples: { type: "string", default: "61" },
     "interval-ms": { type: "string", default: "1000" },
     "tolerance-ms": { type: "string", default: String(DEFAULT_TOLERANCE_MS) },
@@ -252,7 +276,7 @@ export async function main([command, ...args], { ports = proc, log = console.log
   const { startMs, endMs, frames, gaps } = await sampleCodexHomeReads({
     homes: values["codex-home"], count: integer(values.samples), intervalMs: integer(values["interval-ms"]),
   }, ports);
-  const { attempts, coverage } = await readAttempts(values.state, frames, toleranceMs);
+  const { attempts, coverage } = await readLedgerFiles(values.ledger, frames, toleranceMs);
   log(JSON.stringify({ start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString(),
     samples: frames.length, toleranceMs, gaps, ledger: coverage, attemptCandidates: attempts.length,
     ...attributeCodexHomeReads(frames, attempts, { toleranceMs }),

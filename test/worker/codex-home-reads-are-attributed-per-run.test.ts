@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 
 type Sample = {
   pid: number;
@@ -27,9 +31,12 @@ type ProcPorts = {
 };
 
 // @ts-expect-error -- plain .mjs script with no declaration file.
-const { attributeCodexHomeReads, codexAttemptsFromLedger, sampleCodexHomeReads } = await import("#scripts/codex-home-read-attribution.mjs") as {
+const { attributeCodexHomeReads, codexAttemptsFromLedger, readLedgerFiles, sampleCodexHomeReads } = await import("#scripts/codex-home-read-attribution.mjs") as {
   attributeCodexHomeReads: (samples: Sample[][], attempts: Attempt[], opts?: { toleranceMs: number }) => Report;
   codexAttemptsFromLedger: (rows: Record<string, unknown>[]) => Attempt[];
+  readLedgerFiles: (files: string[], frames: Sample[][], toleranceMs: number) => Promise<{
+    attempts: Attempt[]; coverage: { file: string; form: string; lines: number; rows: number; gaps: Record<string, number> }[];
+  }>;
   sampleCodexHomeReads: (options: { homes: string[]; count: number; intervalMs: number }, ports?: ProcPorts) => Promise<{
     startMs: number; endMs: number; frames: Sample[][]; gaps: { racedReads: number; deniedReads: number };
   }>;
@@ -112,6 +119,32 @@ test("ambiguous starts, PID reuse and missing intervals cannot add bytes to a ru
   assert.deepEqual(result.unjoined.map(({ reason, sqliteReadIntervals }) => [reason, sqliteReadIntervals]), [
     ["ambiguous-start", 0], ["ambiguous-start", 0], ["no-matching-attempt", 0],
   ]);
+});
+
+test("W1-T10053: only the named ledger files are read, plain or gzip, and every lost row or file is reported", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-codex-home-ledger-"));
+  try {
+    const ndjson = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n");
+    const [assignment, receipt] = attempt("right", "run-right", 9100, "implement");
+    const live = join(dir, "ledger.ndjson");
+    const rotated = join(dir, "ledger.1.ndjson.gz");
+    const unnamed = join(dir, "ledger.2.ndjson");
+    writeFileSync(live, `${ndjson([receipt, { step: "worker.attempt", ts: "2000-01-01T00:00:00.000Z", worker_duration_ms: 1 }])}\n{not json\n[1]\n`);
+    writeFileSync(rotated, gzipSync(ndjson([assignment, { step: "review.verdict", ts: new Date(9000).toISOString() }])));
+    writeFileSync(unnamed, `${ndjson([...attempt("hidden", "run-hidden", 9100, "review")])}\n`);
+    const missing = join(dir, "absent.ndjson");
+    const { attempts, coverage } = await readLedgerFiles([live, rotated, missing], [[sample(10000, 100)]], 200);
+    assert.deepEqual(attempts.map(({ id, runId, lane }) => ({ id, runId, lane })), [{ id: "right", runId: "run-right", lane: "implement" }]);
+    assert.deepEqual(coverage.map(({ file, form, lines, rows, gaps }) => ({ file, form, lines, rows, gaps })), [
+      { file: live, form: "plain", lines: 4, rows: 1, gaps: { malformedRow: 2 } },
+      { file: rotated, form: "gzip", lines: 2, rows: 1, gaps: {} },
+      { file: missing, form: "plain", lines: 0, rows: 0, gaps: { "unreadFile:ENOENT": 1 } },
+    ]);
+    const nothingSampled = await readLedgerFiles([live], [], 200);
+    assert.deepEqual(nothingSampled, { attempts: [], coverage: [] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the default proc ports capture a real Linux sampling window", { skip: process.platform !== "linux" }, async () => {

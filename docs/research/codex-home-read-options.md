@@ -16,18 +16,18 @@ The positive control used two local readers with process name `codex` and a temp
 
 ## Fleet measurement method
 
-Run the [sampler](../../scripts/codex-home-read-attribution.mjs) on the Linux host with visibility into the fleet's `/proc` and read access to the ledger union. Supply each ledger directory as a separate `--state` argument and each absolute path the kernel reports for the shared home as a `--codex-home` argument. A host path and container bind path can both be needed. Use a window long enough to observe worker completions and ordinary capacity probes. For example, with `HOST_CODEX_HOME` and `CORE_LEDGER_DIR` set to paths verified on the host:
+Run the [sampler](../../scripts/codex-home-read-attribution.mjs) on the Linux host with visibility into the fleet's `/proc` and read access to the ledger files. Supply each ledger file to read, the live `ledger.ndjson` and any plain or `.gz` rotation covering the window, as a separate `--ledger` argument. The sampler lists no directory and fetches no cold archive, so a file not named is not read. Supply each absolute path the kernel reports for the shared home as a `--codex-home` argument. A host path and container bind path can both be needed. Use a window long enough to observe worker completions and ordinary capacity probes. For example, with `HOST_CODEX_HOME` and `CORE_LEDGER_DIR` set to paths verified on the host:
 
 ```sh
 node --import tsx scripts/codex-home-read-attribution.mjs sample \
   --codex-home "$HOST_CODEX_HOME" --codex-home /home/node/.codex \
-  --state "$CORE_LEDGER_DIR" --samples 1801 --interval-ms 1000 --tolerance-ms 2000
+  --ledger "$CORE_LEDGER_DIR/ledger.ndjson" --samples 1801 --interval-ms 1000 --tolerance-ms 2000
 ```
 
 - Each scan reads Linux `stat`, `status` and `io` and uses `readlink` for FD targets. It recognizes SQLite files and sidecars directly under the supplied paths. It records PPID and `NSpid` with the start time and checks the PID lifetime again after reading the counter. The sampler never opens the database, `cmdline`, `environ` or `cwd`.
 - Adjacent observations of one PID lifetime contribute their `read_bytes` delta to `sqliteWindowReadBytes` when a matching FD appears at both endpoints. `sqliteFdSeconds` sums those spans. The `sqliteReadIntervals` count distinguishes qualifying zero-byte intervals from absent coverage. Coverage is a lower bound because opens between scans, short processes and the final interval can be missed. Even within a qualifying interval, bytes can include other files, devices and waited-for children. [Linux process I/O accounting](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)
 - The report pairs `worker.attempt.selection_assignment_id` with the Codex `worker.assignment` ID and reads the ledger's lane evidence. It estimates start from the attempt timestamp minus `worker_duration_ms` and checks the preceding assignment timestamp. The tolerance covers kernel boot-time rounding and ordinary launch and receipt overhead. Post-run capacity reads can delay the attempt receipt. Missing durations, late receipts, overlapping start candidates and workers still running at collection time can all leave PIDs unjoined. Corroborate an unjoined PID's role before counting it as a capacity probe. [Ledger receipt producer](../../src/lib/benchmark-run.ts) · [Codex spawn and capacity probe](../../src/lib/worker-provider.ts)
-- Check the sampled process counts, ledger form counts, latest relevant timestamp and read gaps when recording bytes per run and per confirmed probe.
+- Check the sampled process counts, each ledger file's line and row counts, latest relevant timestamp and read gaps when recording bytes per run and per confirmed probe.
 
 ## Retention and relocation settings
 
