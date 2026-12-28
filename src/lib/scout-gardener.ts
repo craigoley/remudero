@@ -299,7 +299,18 @@ function requireScoutRuns(sources: ScoutSources): ReadonlySet<string> {
 
 /** W1-T13208: an investigation's one claim; a record whose first claim reads so asks for no fix. */
 const investigationClaim = (step: string): string => `the code that writes ${step} is located and named`;
-export const isScoutInvestigation = (t: Task): boolean => /^the code that writes \S+ is located and named$/.test(t.acceptance?.[0]?.claim ?? "");
+export const isScoutInvestigation = (t: Pick<Task, "acceptance">): boolean => /^the code that writes \S+ is located and named$/.test(t.acceptance?.[0]?.claim ?? "");
+/** A step whose rows are mostly normal waits (see `withoutScoutWaits`), so a plain count of them says nothing about a fix. */
+const WAITING_STEP = "automerge.direct_merge_preflight_refused";
+/**
+ * W1-T19758: the step whose rows a merged scout filing should have made rarer, for the after-check. Undefined for a filing whose
+ * success a row count cannot show: an investigation, a repeated ending, and an alarm that writes a row on good days too.
+ */
+export function scoutAfterCheck(task: Pick<Task, "origin" | "acceptance">): { step: string } | undefined {
+  const step = task.origin?.startsWith("scout:") ? task.origin.slice("scout:".length) : undefined;
+  if (step === undefined || isRepeatCause(step) || !isFailureShapedStep(step) || step === WAITING_STEP || isScoutInvestigation(task)) return undefined;
+  return { step };
+}
 const INVESTIGATION_NOTE = "Filed by the scout gardener (W1-T5454) as an INVESTIGATION (W1-T13208): its builder locates and names the code that writes this step and changes no source. The scout files the fix record from the writer it names once this merges, and never debits an investigation for rows that continued. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person.";
 const NO_WRITER_LINE = "The rows name no file of their own: locate the code that writes this step first, then fix its cause.";
 const investigationTitle = (step: string): string => `THE SCOUT'S INVESTIGATION OF AN UNCOVERED RECURRING SYMPTOM — ${step}: locate and name the code that writes it, with no fix`;
