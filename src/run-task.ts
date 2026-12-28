@@ -1811,6 +1811,7 @@ export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
 import { alertFixBodyDeps, judgeOpenedAlertFixBody, type AlertFixAcceptanceCheck, type AlertFixBodyRead } from "./lib/alert-fix-body.js";
 import { planPrPreflightAtCommitAsync } from "./lib/plan-pr-emitter.js";
+import { ciLearningDestination, ciLearningStagedOrigins, fileCiLearningInDestination, withDestinationLessons, type CiLearningDestinationFiling } from "./lib/ci-learning-destination.js";
 // receipt.js / ledger-replay.js: only receiptCommand/replayCommand read these, and both moved to
 // src/lib/report-commands.ts (W1-T2888), which imports them directly.
 import {
@@ -14934,17 +14935,50 @@ async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): 
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
+  ports: { file?: typeof fileCiLearningInDestination; opsOrigins?: typeof ciLearningOpsOrigins; stateRoot?: string } = {},
 ): Promise<number> {
   const prepared = await readTaskIdDestinationForMinter(checks);
   let stateRoot: string | undefined;
   try {
-    stateRoot = loadConfig().root;
+    stateRoot = ports.stateRoot ?? loadConfig().root;
   } catch {
     // An unreadable config is refused by the command itself with its own message; there is no state root to read ops from.
     stateRoot = undefined;
   }
+  if (stateRoot === undefined) return command(rest, prepared);
+  // The command is synchronous and the private plan's landing is not, so it hands its drafts over and they are filed after it.
+  const drafts: Parameters<typeof fileCiLearningInDestination>[0][number][] = [];
+  let destination: PlanDestinationRepository | undefined;
+  let landShards: typeof landCiLearningShards | undefined;
+  try {
+    destination = ciLearningDestination(stateRoot);
+    if (destination) landShards = (handed) => (drafts.push(...handed), { filed: [], skipped: [], refused: [] });
+  } catch (e) {
+    landShards = () => { throw e; }; // the command names it beside the drafts it could not file
+  }
   // W1-T14833: the ops catalog's origins, so a finding already filed there is not drafted again.
-  return command(rest, { ...prepared, ...(stateRoot === undefined ? {} : { opsOrigins: await ciLearningOpsOrigins(stateRoot) }) });
+  const opsOrigins = [...await (ports.opsOrigins ?? ciLearningOpsOrigins)(stateRoot), ...(destination ? ciLearningStagedOrigins(stateRoot) : [])];
+  const code = await command(rest, { ...prepared, opsOrigins, ...(landShards ? { landShards } : {}) });
+  if (destination && drafts.length > 0) {
+    try {
+      const deps = ciLearningDestinationDeps(stateRoot, repoRoot, `CI-LEARNING-${process.pid}`);
+      printCiLearningFiling(await (ports.file ?? fileCiLearningInDestination)(drafts, destination, opsOrigins, deps), "the private plan");
+    } catch (e) {
+      console.error(ciLearningNotFiled(e));
+    }
+  }
+  return code;
+}
+
+const ciLearningNotFiled = (e: unknown): string => `  NOT FILED — the landing bridge could not run (${(e as Error).message}); the drafts above stand unfiled`;
+
+function printCiLearningFiling(filing: CiLearningFilingResult, by = "the task linter"): void {
+  for (const f of filing.filed) console.log(`  FILED ${f.taskId} -> ${f.relPath}`);
+  for (const sk of filing.skipped) console.log(`  ALREADY IN THE PLAN (not re-filed): ${sk}`);
+  // A refusal is NAMED. A rung that silently dropped what the linter would not accept would be
+  // reporting a clean run over a record it could not write.
+  for (const rf of filing.refused) console.log(`  REFUSED by ${by} (${rf.reason}): ${rf.findingId}`);
+  for (const rf of filing.carryRefused ?? []) console.log(`  CARRY REFUSED (${rf.reason}): ${rf.path}`);
 }
 
 export function ciLearningCommand(
@@ -15093,16 +15127,11 @@ export function ciLearningCommand(
         renderShard: ciLearningShardYaml,
         recordVerdict: ciLearningRecordVerdict,
       });
-      for (const f of filing.filed) console.log(`  FILED ${f.taskId} -> ${f.relPath}`);
-      for (const sk of filing.skipped) console.log(`  ALREADY IN THE PLAN (not re-filed): ${sk}`);
-      // A refusal is NAMED. A rung that silently dropped what the linter would not accept would be
-      // reporting a clean run over a record it could not write.
-      for (const rf of filing.refused) console.log(`  REFUSED by the task linter (${rf.reason}): ${rf.findingId}`);
-      for (const rf of filing.carryRefused ?? []) console.log(`  CARRY REFUSED (${rf.reason}): ${rf.path}`);
+      printCiLearningFiling(filing);
     } catch (e) {
       // NAMED, never swallowed: "drafted but not filed" is a different outcome from "filed", and an
       // operator reading this must be able to tell them apart.
-      console.error(`  NOT FILED — the landing bridge could not run (${(e as Error).message}); the drafts above stand unfiled`);
+      console.error(ciLearningNotFiled(e));
     }
   }
 
@@ -25763,6 +25792,14 @@ export interface CiLearningCadenceRunnerResult extends CiLearningCadenceRunResul
   carryRefused: FeedbackRefusal[];
 }
 
+/** How this process files a lesson in the private plan: one id minter, whose ids go back when the landing refuses the record. */
+export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, runId: string): CiLearningDestinationFiling {
+  const log = (step: string, fields: Record<string, unknown> = {}) => appendLedger(join(stateRoot, "state", LEDGER_FILENAME), { run_id: runId, task_id: "DAEMON", step, ...fields });
+  const minter = ciLearningTaskIdMinter(checkoutRoot, log);
+  return { stateRoot, repoRoot: checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason),
+    renderShard: ciLearningShardYaml, recordVerdict: ciLearningRecordVerdict };
+}
+
 /** THE SCHEDULED CI-LEARNING RUNG (W1-T3324) — extracted so the daemon's arm and a test drive the SAME body, and so the four defects below are pinned by a
  * falsifier rather than by inspection. IT FILES. The previous arm minted drafts and returned counts; `rmd ci-learning` typed by hand was the only caller
  * that filed. Two callers, one wired: six drafts were minted on 2026-09-07 and 2026-09-08 and the plan held zero ci-learning records. IT PASSES THE REAL
@@ -25785,6 +25822,8 @@ export function buildCiLearningCadenceRunner(deps: {
   pendingOrigins?: typeof ciLearningPendingOrigins;
   mergedOrigins?: (checkoutRoot: string) => string[] | Promise<string[]>;
   mintTaskId?: ((filingBranch?: string) => string) & { async?: (filingBranch: string) => Promise<string> };
+  /** Files into the private plan this host names for new tasks; a test stands in for the landing. */
+  fileInDestination?: typeof fileCiLearningInDestination;
   recordFire?: (root: string, at: Date) => void;
   recordAttempt?: (root: string, at: Date) => void;
   windowDays?: number;
@@ -25808,12 +25847,22 @@ export function buildCiLearningCadenceRunner(deps: {
       throw e;
     }
     const planOrigins = deps.planOrigins ?? [...new Set([...ciLearningPlanOrigins(deps.checkoutRoot), ...await ciLearningOpsOrigins(deps.root)])];
-    const pendingOrigins = (deps.pendingOrigins ?? ciLearningPendingOrigins)(deps.root, deps.checkoutRoot);
+    // A host whose new tasks go to a private plan files there; one injected filer keeps the whole run on its own path.
+    let destination: PlanDestinationRepository | undefined;
+    let filingError: string | undefined;
+    try {
+      destination = deps.fileShards || deps.landShards ? undefined : ciLearningDestination(deps.root);
+    } catch (e) {
+      filingError = String((e as Error)?.message ?? e); // the run still measures its window; its row says why nothing was filed
+    }
+    // With a destination, a draft queued for the public plan can never land, so it holds no check back.
+    const pendingOrigins = destination ? ciLearningStagedOrigins(deps.root) : (deps.pendingOrigins ?? ciLearningPendingOrigins)(deps.root, deps.checkoutRoot);
     // W1-T4190: and what origin/main already holds, so a merged finding never takes a draft slot.
     const mergedOrigins = await (deps.mergedOrigins ?? ciLearningMergedOriginsAsync)(deps.checkoutRoot);
     const idempotencyOrigins = [...new Set([...planOrigins, ...pendingOrigins, ...mergedOrigins])];
     const handFix = deps.handFixInput ? await deps.handFixInput(at) : await ciLearningHandFixInput(deps.root, deps.checkoutRoot, at);
-    const lessonRead = deps.loadLessons?.() ?? readCheckoutCiLessons(deps.checkoutRoot, await readMergedCiLessonsAsync(deps.checkoutRoot));
+    const publicLessons = deps.loadLessons?.() ?? readCheckoutCiLessons(deps.checkoutRoot, await readMergedCiLessonsAsync(deps.checkoutRoot));
+    const lessonRead = destination ? await withDestinationLessons(publicLessons, destination) : publicLessons;
     const { result, filedLessons } = mintCiLearningFromPlan({
       corpus, window, alreadyFiledFindingIds: idempotencyOrigins, handFix, stateRoot: deps.root, runId: `CI-LEARNING-${at.getTime()}`,
       readLessons: () => lessonRead,
@@ -25830,14 +25879,16 @@ export function buildCiLearningCadenceRunner(deps: {
     // drafts already exist, and losing the whole firing to a filer exception turns a partial success into nothing.
     let filed = 0;
     let skipped = 0;
-    let refused = 0;
+    let refusals: CiLearningFilingResult["refused"] = [];
     let carryRefused: FeedbackRefusal[] = [];
     let git: CiLearningFilingResult["git"];
-    if (result.drafts.length > 0 || pendingOrigins.length > 0) {
+    if (filingError === undefined && (result.drafts.length > 0 || (!destination && pendingOrigins.length > 0))) {
       try {
         const mintTaskId = deps.mintTaskId ?? ciLearningTaskIdMinter(deps.checkoutRoot, (step, fields) =>
           appendLedger(join(deps.root, "state", LEDGER_FILENAME), { run_id: `CI-LEARNING-${at.getTime()}`, task_id: "DAEMON", step, ...fields }));
-        const filing: CiLearningFilingResult = deps.fileShards
+        const filing: CiLearningFilingResult = destination
+          ? await (deps.fileInDestination ?? fileCiLearningInDestination)(result.drafts, destination, idempotencyOrigins, ciLearningDestinationDeps(deps.root, deps.checkoutRoot, `CI-LEARNING-${at.getTime()}`))
+          : deps.fileShards
           ? deps.fileShards(result.drafts, deps.checkoutRoot, {
               mintTaskId,
               planOrigins: idempotencyOrigins,
@@ -25853,11 +25904,13 @@ export function buildCiLearningCadenceRunner(deps: {
             });
         filed = filing.filed.length;
         skipped = filing.skipped.length;
-        refused = filing.refused.length;
+        refusals = filing.refused;
         carryRefused = filing.carryRefused ?? [];
         git = filing.git;
-      } catch {
-        // Counts stay zero — "drafted but not filed" is a distinct outcome and the row below says so.
+        filingError = filing.error;
+      } catch (e) {
+        // Counts stay zero — "drafted but not filed" is a distinct outcome and the row below says so, with the cause.
+        filingError = String((e as Error)?.message ?? e);
       }
     }
     // W1-T4115: the same window, read once, also says how often each gate fires and what it costs.
@@ -25881,7 +25934,9 @@ export function buildCiLearningCadenceRunner(deps: {
       lessonRecurrences,
       filedCount: filed,
       skippedCount: skipped,
-      refusedCount: refused,
+      refusedCount: refusals.length,
+      refusals,
+      ...(filingError === undefined ? {} : { filingError }),
       carryRefusedCount: carryRefused.length,
       carryRefused,
       ...(git ? { git } : {}),

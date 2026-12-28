@@ -8836,6 +8836,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
                       filed: result.filedCount,
                       skipped: result.skippedCount,
                       refused: result.refusedCount,
+                      ...(result.refusals?.length ? { refusals: result.refusals } : {}),
+                      ...(result.filingError === undefined ? {} : { filing_error: result.filingError }),
                       carry_refused: result.carryRefusedCount ?? 0,
                       carry_refusals: result.carryRefused ?? [],
                       git_driver: result.git?.driver ?? "none",
