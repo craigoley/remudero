@@ -5,13 +5,16 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
 import { buildBenchmarkAaReport, parseAaTrialManifest, type AaLedgerEvidence, type AaRow,
   type BenchmarkAaReport } from "../src/lib/benchmark-aa.js";
 import { activateBenchmarkPaidPilot, parsePaidPilotRequest, type PaidPilotEvidence, type PaidPilotProtocol } from "../src/lib/benchmark-paid-pilot.js";
 import { fixedClock, type Clock } from "../src/lib/clock.js";
-import type { Config } from "../src/lib/config.js";
+import { FIXTURE_CONFIG_PATH_SEGMENTS, type Config } from "../src/lib/config.js";
+import { fixLineageReplayCommand, type FixLineagePorts } from "#src/lib/fix-lineage-replay.js";
+import { appendLedger } from "#src/lib/ledger.js";
+import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import {
   gradeHeadWithReviewerExecutor, PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, PAIRED_PR_URL_RE, pairedAttemptRoot,
@@ -19,10 +22,14 @@ import {
   type PairedAttemptRequest, type PairedTrialInput, type PairedTrialResult, type SealedPairedAttemptOptions,
 } from "../src/lib/paired-trial.js";
 import type { AcceptanceCriterion, Task } from "../src/lib/plan.js";
+import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import type { TaskCaseFile } from "../src/lib/task-case-file.js";
+import { withTempDir } from "#src/lib/tmp.js";
 import type { spawnWorker, SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from "../src/lib/worker.js";
-import { runTask } from "../src/run-task.js";
-import { gitRepo, type GitRepo } from "./helpers/git-repo.js";
+import { fixLineageProductionInput, runTask } from "../src/run-task.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { gitRepo, originWithClone, type GitRepo } from "./helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const HOUR = 3_600_000;
@@ -491,4 +498,93 @@ test("a sealed attempt carries the skills part its request is given, and an empt
   assert.ok(skilled!.includes(draft), "the arm given the draft skill carries it");
   assert.ok(!unskilled!.includes("draft-procedure"), "the other arm of the same dispatcher does not");
   assert.equal(unskilled, unhooked, "an empty skills part renders exactly the prompt a dispatcher without the hook renders");
+});
+
+// W1-T19493: one whole replay case through the production ports. Only the models and GitHub are fakes: the repository, the
+// repair's own worktree and commit, the shadow review and the ledger are real. OBSERVED 2026-12-27: with every port a fake,
+// the replay's tests passed while each repair on the host was thrown away at its commit.
+const LINEAGE_TASK = "W1-T42";
+const LINEAGE_PR = "https://github.com/example/project/pull/42";
+const lineageAcceptance = [{ claim: "the guard rejects a negative input", proof: "grep: input < 0 in lib/guard.ts" }];
+
+/** The host's shape, and its state directory: `$HOME`'s config, a checkout with installed dependencies that its ignore list names, one failed review. */
+async function lineageHost(t: TestContext, dir: string) {
+  const root = join(dir, "root");
+  const source = join(root, "repos", "project");
+  mkdirSync(dirname(source), { recursive: true });
+  const { clone: repo } = originWithClone(source, { scope: t });
+  const put = (path: string, text: string) => { mkdirSync(dirname(join(source, path)), { recursive: true }); writeFileSync(join(source, path), text); };
+  put(".gitignore", "node_modules\n");
+  put("package.json", `${JSON.stringify({ name: "project", version: "1.0.0" })}\n`);
+  put("node_modules/dep/index.js", "module.exports = 1;\n");
+  put("plan/tasks.yaml", JSON.stringify([{ id: LINEAGE_TASK, title: "guard inputs", repo: "project", type: "implement",
+    risk: "low", verify: "auto", depends_on: [], status: "queued", files: ["lib/guard.ts"], acceptance: lineageAcceptance }]));
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "base");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const base = repo.git("rev-parse", "HEAD");
+  put("lib/guard.ts", "export const guard = (input: number) => input;\n");
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", `add the guard\n\nRemudero-Task: ${LINEAGE_TASK}`);
+  const head = repo.git("rev-parse", "HEAD");
+  const file = join(dir, ...FIXTURE_CONFIG_PATH_SEGMENTS);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ claudeBin: "/bin/true", root, installRoot: REPO_ROOT }));
+  const body = `Adds the guard.\n\nRemudero-Task: ${LINEAGE_TASK}\n`;
+  const pr = { number: 42, state: "open", html_url: LINEAGE_PR, title: "add the guard", body, created_at: new Date().toISOString(), user: { login: "fleet" },
+    head: { ref: `run-${LINEAGE_TASK}-1`, sha: head, repo: { full_name: "example/project" } }, base: { ref: "main", sha: base, repo: { full_name: "example/project" } } };
+  const gh = ghShim([{ when: "/statuses", stdout: "[[]]" }, { when: "pulls/42/files", stdout: "[]" }, { when: "pulls/42", stdout: JSON.stringify(pr) },
+    { when: "api", stdout: "{}" }], { kind: "lineage-case" });
+  const { HOME, PATH } = process.env;
+  Object.assign(process.env, { HOME: dir, PATH: `${gh.dir}:${PATH ?? ""}` });
+  t.after(() => { Object.assign(process.env, { HOME, PATH }); });
+  const state = join(root, "state");
+  mkdirSync(state, { recursive: true });
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  for (const row of [
+    { step: "implement.done", ts: ago(30), provider: "claude", model: "claude-builder" },
+    { step: "review.posted", ts: ago(20), pr_url: LINEAGE_PR, head_sha: head, merge_base_sha: base, state: "failure",
+      decision_verdict: { summary: "failed", criteria: [{ ...lineageAcceptance[0], met: false, reason: "a negative input passes" }] },
+      evaluator_provenance: { provider: "claude", routedModel: "claude-reviewer" } },
+    { step: "fix.done", ts: ago(10), repair_pr_url: LINEAGE_PR, head_sha: head, strike: 1, provider: "claude", served_model: "claude-fix" },
+  ]) appendLedger(ledgerLivePath(state), { run_id: "seed", task_id: LINEAGE_TASK, ...row });
+  return state;
+}
+
+const lineageAnswer = (args: Parameters<typeof spawnWorker>[0], over: Partial<WorkerResult>): WorkerResult => ({
+  sessionId: "fresh-session", text: "", blocks: [], stderr: "", exit: { kind: "exit", code: 0 }, costUsd: 0.2, notionalCostUsd: 0.2, numTurns: 1,
+  permissionDenials: [], childEnvKeys: [], model: args.model, servedModel: args.model, effort: "high", provider: args.mountProvider,
+  tokens: { input: 40, output: 10, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed", modelUsage: {}, compactionEvents: [],
+  qualitySuspect: false, subtype: "success", isError: false, apiError: false,
+  continuation: args.continuation ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" } : undefined, ...over,
+} as unknown as WorkerResult);
+
+test("W1-T19493 criterion 1: a case with installed dependencies runs from its failed review to one verdict per arm", async t => {
+  await withTempDir("lineage-case", async dir => {
+    const state = await lineageHost(t, dir);
+    const spawned: string[] = [];
+    const spawn = (async (args: Parameters<typeof spawnWorker>[0]) => {
+      if (args.model === "claude-reviewer") {
+        spawned.push("review");
+        const guarded = readFileSync(join(args.cwd, "lib/guard.ts"), "utf8").includes("input < 0");
+        return lineageAnswer(args, { text: guarded ? "REVIEW_VERDICT 1: PASS" : "REVIEW_VERDICT 1: FAIL (c) - a negative input passes" });
+      }
+      spawned.push(`fix ${args.model}`);
+      // Installed dependencies are at hand, and arm D's model repairs the wrong file.
+      assert.equal(readFileSync(join(args.cwd, "node_modules/dep/index.js"), "utf8"), "module.exports = 1;\n");
+      if (args.model === "gpt-other") writeFileSync(join(args.cwd, "lib/other.ts"), "export const other = 1;\n");
+      else writeFileSync(join(args.cwd, "lib/guard.ts"), "export const guard = (input: number) => { if (input < 0) throw new Error(\"negative\"); return input; };\n");
+      return lineageAnswer(args, {});
+    }) as typeof spawnWorker;
+    const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other",
+      capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
+    const code = await fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
+    const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay", "fix.lineage_replay.case"]);
+    assert.deepEqual(rows.filter(row => row.arm).map(row => [row.arm, row.skipped_reason, row.shadow_verdict]),
+      [["A", null, "pass"], ["B", null, "pass"], ["C", "builder-transcript-absent", null], ["D", null, "fail"]]);
+    assert.ok(rows.filter(row => row.arm !== "C" && row.arm).every(row => row.token_usage_state === "observed" && row.notional_cost_usd === 0.2));
+    // A failing review is asked a second time.
+    assert.deepEqual(spawned, ["fix claude-fix", "review", "fix claude-fix", "review", "fix gpt-other", "review", "review"]);
+    assert.equal(code, 0);
+  });
 });
