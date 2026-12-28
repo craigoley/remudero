@@ -1,17 +1,17 @@
 diff --git a/docs/knowledge-garden-log.md b/docs/knowledge-garden-log.md
 --- a/docs/knowledge-garden-log.md
 +++ b/docs/knowledge-garden-log.md
-@@ -173,0 +174,6 @@
+@@ -179,0 +180,6 @@
 +
-+## Pass 2026-12-28T02:21:14.340Z
++## Pass 2026-12-28T07:14:52.918Z
 +
-+- retire coverage-ratchet-refusals-repaired-by-hand: Workers offered it have rarely used it, compared with other learnings.
++- retire a-roster-error-needs-a-second-derivation: Workers offered it have rarely used it, compared with other learnings.
 +
 +Learnings used when offered: 22%. Dangling Why pointers: 1.
-diff --git a/learnings/ci.yaml b/learnings/ci.yaml
---- a/learnings/ci.yaml
-+++ b/learnings/ci.yaml
-@@ -636,1 +636,2 @@
+diff --git a/learnings/architecture.yaml b/learnings/architecture.yaml
+--- a/learnings/architecture.yaml
++++ b/learnings/architecture.yaml
+@@ -296,1 +296,2 @@
 -  lifecycle: active
-+  # knowledge gardener: retire coverage-ratchet-refusals-repaired-by-hand
++  # knowledge gardener: retire a-roster-error-needs-a-second-derivation
 +  lifecycle: superseded

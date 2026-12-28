@@ -233,3 +233,7 @@ export function installOwnBundleStackMap(bundled: boolean): boolean {
   const file = rawCallSites(2)[0]?.getFileName();
   return bundled && process.sourceMapsEnabled && typeof file === "string" && installBundleStackMap(file);
 }
+
+// W1-T19594: scripts/build-child-entries.mjs puts this module first in every bundle, a program's or a thread's, and marks the
+// isolate, so the reader is in place before any other module can format a stack.
+installOwnBundleStackMap((globalThis as { __rmd_bundled?: boolean }).__rmd_bundled === true);

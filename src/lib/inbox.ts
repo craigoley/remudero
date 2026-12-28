@@ -2716,6 +2716,16 @@ function draftMissingPathViolations(task: import("./plan.js").Task, facts: Draft
     out.push({ check: "draft-test-unplaced", severity: "block",
       message: `${task.id}: new test ${JSON.stringify(path)} does not match its computed placement; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
   }
+  for (const criterion of task.acceptance ?? []) {
+    const grep = /^\s*grep:\s*(.*)$/i.exec(String(criterion.proof ?? ""));
+    const split = grep && /^(.*?)\s+in\s+(\S*[./*]\S*)$/i.exec(grep[1]!.trim());
+    const path = split?.[2];
+    if (!path || !/^test\/[\w./-]+\.test\.ts$/.test(path)) continue;
+    if (task.files?.includes(path) || facts.pathExistsAtBase?.(path) === true) continue;
+    if (dirname(path) === dirname(expected)) continue;
+    out.push({ check: "draft-test-unplaced", severity: "block",
+      message: `${task.id}: grep proof names new test ${JSON.stringify(path)} outside its computed placement; a new test goes in ${JSON.stringify(dirname(expected) + "/")}, the folder placeTest computes` });
+  }
   return out;
 }
 
@@ -4767,9 +4777,14 @@ export function draftRefusalReason(row: Record<string, unknown>, again: boolean)
   return drafts ? reason.slice(0, 4000) : undefined;
 }
 
-/** Did approve stop before reading the draft (main moved, or a plan repository was silent)? Not a refusal of it. */
+/** Git's own words when GitHub refuses its sign-in. Each starts a line, so a draft that quotes one inside a sentence is not read as one. */
+const GIT_SIGN_IN_REFUSED = /^(?:remote: Invalid username or token|fatal: (?:Authentication failed|could not read Username) for )/m;
+
+/** Did approve stop for a cause outside the draft (main moved, a plan repository was silent, or GitHub refused git's sign-in)?
+ *  Not a refusal of it. */
 export function approveStoppedBeforeDraft(row: Record<string, unknown>): boolean {
-  return row.step === "approve.error" && /— the base is stale —|^plan destination is unreadable at /.test(String(row.error ?? ""));
+  const error = String(row.error ?? "");
+  return row.step === "approve.error" && (/— the base is stale —|^plan destination is unreadable at /.test(error) || GIT_SIGN_IN_REFUSED.test(error));
 }
 
 /** Injectable filesystem for {@link writeRatificationShards}, testable without a worktree. */

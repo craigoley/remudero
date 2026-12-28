@@ -19,16 +19,6 @@ MCP_PIN = ("1.30.0", "666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ff
 # One row for each approved release. A wheel records the hashes of its assembler and policy,
 # so a release keeps those two files unchanged for as long as a lock names it.
 RELEASES = {
-    "1.181.0+remudero.1": {
-        "assembler": ("prepare-source-build.py", "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274"),
-        "policy": ("source-build-policy.json", "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a"),
-        "wheel": "95b93c166f3ebaad3b407bfd4bf573499e1560b46c6500980e8d9acfc96fae52",
-        "engine": ("14f4b18720d881156bc0cc507b19130aa8d8db0882a5a479fb3919aadefca857", "0f6e09374a"),
-        "source": "4c0905288ccf9ee5330e766f1c677a31642a4cc0aac5a95097e7563f3f3a92fa",
-        "donor": ("cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314",
-                  "c142ec04a2ed144970cb0a92f6877651dd3c088505eec737bb7f4db7ae5f0ffa"),
-        "wcmatch": None,
-    },
     "1.190.0+remudero.1": {
         "assembler": ("prepare-source-build-1.190.py", "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b"),
         "policy": ("source-build-policy-1.190.json", "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4"),

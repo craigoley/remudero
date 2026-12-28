@@ -28,7 +28,7 @@ import types
 import unittest
 from datetime import datetime, timezone
 
-METADATA_TESTS_SHA256 = "21944474f9a53aed122bb67e464091281548bb2c3904cbf62965da5a5576f70d"
+METADATA_TESTS_SHA256 = "1b3587ddcb64cd8992cca2a286f7ccca168f3fe443af262fd81d6dd759abe2ed"
 FIXTURES_SHA256 = "66d2d91312ab5006bef72ef6ab2daa2ea8816870e7c6f740ca296d428d58190d"
 APPROVED_PIP_SHA = "71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e"
 RAW_CONFIGURATION_NAMES = (
@@ -233,7 +233,7 @@ class AuditSyntheticModuleTests(unittest.TestCase):
         self.assertFalse(self.p.approved_special_member(*identity, "sitecustomize.py", b"unreviewed", ("site", "sitecustomize.py")))
 
     def test_default_special_inventory_is_bounded_nested_and_digest_bound(self):
-        self.assertEqual(sum(map(len, self.p.APPROVED_SPECIAL_MEMBERS.values())), 84)
+        self.assertEqual(sum(map(len, self.p.APPROVED_SPECIAL_MEMBERS.values())), 83)
         self.assertEqual({identity[0] for identity in self.p.APPROVED_SPECIAL_MEMBERS}, {"setuptools", "opentelemetry-instrumentation"})
         for identity, paths in self.p.APPROVED_SPECIAL_MEMBERS.items():
             self.assertRegex(identity[2], r"^[a-f0-9]{64}$")
@@ -242,9 +242,9 @@ class AuditSyntheticModuleTests(unittest.TestCase):
                 self.assertRegex(member_sha, r"^[a-f0-9]{64}$")
                 self.assertTrue(path.startswith("setuptools/_vendor/") or path == "opentelemetry/instrumentation/auto_instrumentation/sitecustomize.py")
 
-    def test_default_namespace_inventory_is_two_roots_and_25_versioned_artifacts(self):
+    def test_default_namespace_inventory_is_two_roots_and_15_versioned_artifacts(self):
         self.assertEqual(set(self.p.APPROVED_SHARED_NAMESPACES), {"google", "opentelemetry"})
-        self.assertEqual(sum(map(len, self.p.APPROVED_SHARED_NAMESPACES.values())), 25)
+        self.assertEqual(sum(map(len, self.p.APPROVED_SHARED_NAMESPACES.values())), 15)
         for identities in self.p.APPROVED_SHARED_NAMESPACES.values():
             for name, version, artifact_sha in identities:
                 self.assertTrue(name and version)
@@ -772,7 +772,7 @@ EXPECTED_TEST_IDS = (
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_cannot_shadow_namespace",
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_claims_cannot_collide",
     "AuditSyntheticModuleTests.test_cross_project_exclusive_import_prefixes_cannot_shadow",
-    "AuditSyntheticModuleTests.test_default_namespace_inventory_is_two_roots_and_25_versioned_artifacts",
+    "AuditSyntheticModuleTests.test_default_namespace_inventory_is_two_roots_and_15_versioned_artifacts",
     "AuditSyntheticModuleTests.test_default_special_inventory_is_bounded_nested_and_digest_bound",
     "AuditSyntheticModuleTests.test_direct_url_dependency_is_rejected_without_fetch",
     "AuditSyntheticModuleTests.test_duplicate_distribution_identity_is_not_a_complete_set",

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isMainModule, parseArgv } from "./lib/argv.mjs";
 
-const VERSION = "1.181.0";
+const VERSION = "1.190.0";
 const RULE_ID = "rmd-native-qualification-sentinel";
 const PARSER_RULE_ID = "rmd-original-typescript-parser-marker";
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");

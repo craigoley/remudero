@@ -15,20 +15,21 @@ unit controls and a source PR's required-CI success are not evidence that the sc
 installed or that a whole-repository scan completed.
 
 The operator-approved replacement is the distinctly versioned source distribution
-`1.181.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.181.0` and
-MCP `1.30.0`. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
+`1.190.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.190.0` and
+MCP `1.30.0`. It replaced the same distribution of 1.181.0 (W1-T19446), whose exact pins held
+OpenTelemetry, protobuf and wcmatch below their patched versions. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
 remains mandatory in addition to the separately staged original and built audits.
 
 ## Scoped downstream source preparation
 
-`.github/semgrep/prepare-source-build.py` prepares a distinctly versioned
-`semgrep==1.181.0+remudero.1` distribution. It hash-checks the exact original sdist
-and Linux x86_64 wheel against `source-build-policy.json`. The only source changes
-are the pyproject distribution version and the exact MCP requirement to 1.30.0.
+`.github/semgrep/prepare-source-build-1.190.py` prepares a distinctly versioned
+`semgrep==1.190.0+remudero.1` distribution. It hash-checks the exact original sdist
+and Linux x86_64 wheel against `source-build-policy-1.190.json`. The only source changes
+are the pyproject distribution version and two exact requirements: MCP 1.30.0 and wcmatch 13.0.2.
 Python/package payloads are sourced from the sdist and must match the upstream
 wheel's installed `.data/purelib` payloads. The approved CE engine and its complete
 native-library inventory retain their original bytes and modes. The engine is not
-recompiled; the Python protocol/engine version remains 1.181.0, separately recorded
+recompiled; the Python protocol/engine version remains 1.190.0, separately recorded
 from the local distribution version.
 
 Preparation is inert: no package import, build hook, child process, network request,
@@ -38,9 +39,9 @@ not exist. No existing output or input is overwritten. Example after independent
 obtaining and verifying the approved archives:
 
 ```sh
-python3 -I -S .github/semgrep/prepare-source-build.py \
-  --source-archive /private/inputs/semgrep-1.181.0.tar.gz \
-  --engine-donor /private/inputs/semgrep-1.181.0-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_x86_64.whl \
+python3 -I -S .github/semgrep/prepare-source-build-1.190.py \
+  --source-archive /private/inputs/semgrep-1.190.0.tar.gz \
+  --engine-donor /private/inputs/semgrep-1.190.0-cp310.cp311.cp312.cp313.cp314.cp315.py310.py311.py312.py313.py314.py315-none-manylinux_2_34_x86_64.whl \
   --output-dir /private/owned-parent/new-build
 ```
 
@@ -52,10 +53,9 @@ bit-identity is claimed. The 256-MiB bound remains for every file but one: the a
 `semgrep-core` of the exact approved 1.190.0 wheel (256.4 MiB) up to 288 MiB, and refuses a
 file of that size anywhere else.
 
-Semgrep 1.190.0 has its own assembler and policy beside these (W1-T19573):
-`prepare-source-build-1.190.py` and `source-build-policy-1.190.json`. A wheel records the hashes of the assembler and policy that
-made it, so an approved release keeps its files unchanged for as long as a lock names it. The
-1.190.0 policy also moves wcmatch to exactly 13.0.2.
+A wheel records the hashes of the assembler and policy that made it, so an approved release keeps
+both files unchanged for as long as a lock names it. The next release gets its own two files
+beside these, on main before the lock moves; the retired pair goes after that (W1-T19575).
 
 Preparation itself changes no runtime or findings/merge policy. Scan's separate
 `source-runtime-qualification.py --install-root` composition first runs all seven
@@ -186,15 +186,14 @@ and [PEP 794](https://peps.python.org/pep-0794/).
 
 ## Trusted source-recipe staging, before lock adoption
 
-The compatibility workflow stages six regular, committed first-party files for
+The compatibility workflow stages four regular, committed first-party files for
 every phase: the auditor, `runtime_source_recipe.py`, and the assembler and policy of each approved release.
 Each is checked against its independent workflow SHA256 before execution; unit
 controls additionally bind their complete source inventory. A mutable checkout,
 symlink, wrong digest or unknown recipe cannot replace those committed bytes.
 
 The recipe has one row for each approved release, picked by the Semgrep version in the lock. A
-row accepts only its own reviewed local distribution and the pins of its policy: MCP 1.30.0, and for 1.190.0 also
-wcmatch 13.0.2. A version without a row is refused.
+row accepts only its own reviewed local distribution and the pins of its policy, MCP 1.30.0 and wcmatch 13.0.2. A version without a row is refused.
 Source assembly occurs in the isolated parent, after checking the recorded Linux
 x86_64, CPython 3.12.15 and zlib 1.3 profile. The exact whole-wheel hash must match
 before the wheel joins the original-artifact population. Raw TLS acquisition is

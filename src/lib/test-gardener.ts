@@ -10,6 +10,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, runGardenAsync, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenLandOpts, type GardenSpec } from "./gardener.js";
 import { baseReproductionFiles, RULE_CHECKS_CHECK } from "./base-reproduction.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync } from "./github-transport.js";
+import { retryTransientGhRead } from "./garden-registry.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import { FLAKE_INCIDENT_POLICY, flakeIncidentOriginFile } from "./flake-incident-gardener.js";
 
@@ -533,7 +534,7 @@ async function refreshProposalsAsync(
   stateDir: string,
   io: { readJson?: (args: string[]) => Promise<unknown>; download?: (args: string[]) => Promise<string> },
 ): Promise<LedgerProposalFeed & { coverage: LedgerProposalFeed }> {
-  const readJson = io.readJson ?? ghJsonAsync;
+  const readJson = (args: string[]) => retryTransientGhRead(() => (io.readJson ?? ghJsonAsync)(args));
   const download = io.download ?? ((args: string[]) => ghTextAsync(args));
   const runs = await readJson(["api", `repos/${owner}/${repo}/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=10`,
     "--jq", "[.workflow_runs[] | {id, status, conclusion}]"]);
@@ -694,7 +695,7 @@ function failedSuiteEvidence(kind: "shard" | "rule-checks"): { push: (line: stri
  * run's `rule-checks` failure was posted before the cancel and counts; its shards may only have been cut off.
  */
 export async function refreshRecentRedRunsAsync(owner: string, repo: string, stateDir: string, io: RecentRedIo = {}): Promise<RecentRedFeed> {
-  const readJson = io.readJson ?? ghJsonAsync;
+  const readJson = (args: string[]) => retryTransientGhRead(() => (io.readJson ?? ghJsonAsync)(args));
   const readLines = io.readLines ?? ghLinesAsync;
   const api = `repos/${owner}/${repo}`;
   const now = (io.clock ?? systemClock).now(), since = now - RECENT_RED_WINDOW_MS;

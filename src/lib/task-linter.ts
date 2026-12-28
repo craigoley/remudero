@@ -320,8 +320,11 @@ export function exportsWithoutProductionCaller(
 // ── SIZING (Rule 19) ─────────────────────────────────────────────────────────
 // Count concerns from `files:` and outside modules named in criteria, never criteria (W1-T4, W1-T3E).
 
-/** Extensionless basename with `.test` folded away: a test and its module share one name. */
+/** Extensionless basename with `.test` folded away: a test and its module share one name. A golden verdict is
+ *  always `criteria.yaml`, so its folder names it: a lesson and its own verdict are one concern. */
 export function moduleIdFromPath(path: string): string | undefined {
+  const verdict = /^test\/fixtures\/golden-verdicts\/([^/]+)\/criteria\.yaml$/.exec(path)?.[1];
+  if (verdict !== undefined) return verdict.toLowerCase();
   const m = path.match(/([^/\\]+)\.[A-Za-z0-9]+$/);
   if (!m) return undefined;
   return m[1].replace(/\.test$/, "").toLowerCase();

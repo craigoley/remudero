@@ -14,7 +14,7 @@ import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
-import { PROOF_SANDBOX_REQUIRED_ENV, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
+import { PROOF_SANDBOX_REQUIRED_ENV, grepProofTargetKindAt, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
 import { certainStaleProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
@@ -134,7 +134,7 @@ export function sharedStaleGreps(root, deps = {}) {
 
 /** The criteria this gate runs, in criterion order, and the ones it counts without running.
  *  With `classifyGreps` (the shared rule), each visible dialect `grep:` proof's staleness is that rule's verdict. */
-function planProofDiscrimination(criteria, mergeBase, classifyGreps) {
+function planProofDiscrimination(criteria, mergeBase, classifyGreps, readTargetKind) {
   const plan = { proofs: [], credited: 0, guarded: 0, sharedStale: undefined, sharedUnavailable: undefined };
   const greps = [];
   for (const criterion of criteria) {
@@ -176,10 +176,10 @@ function planProofDiscrimination(criteria, mergeBase, classifyGreps) {
       continue;
     }
     const proof = criterion.proof?.trim() ?? "";
-    if (!proof || parseWhitelistedProof(proof) === null) continue;
+    if (!proof || (parseWhitelistedProof(proof) ?? parseWhitelistedProof(proof, undefined, readTargetKind)) === null) continue;
     plan.proofs.push(proof);
     // A holdout criterion is hidden from the shared rule (it judges visible criteria), so it keeps check-proof's exit.
-    if (classifyGreps && !criterion.holdout && isDialectGrepProof(proof)) greps.push(criterion);
+    if (classifyGreps && !criterion.holdout && isDialectGrepProof(proof, readTargetKind)) greps.push(criterion);
   }
   if (greps.length > 0) {
     try {
@@ -231,8 +231,8 @@ function judgeProofDiscrimination(plan, results) {
 
 /** Evaluate every executable criterion.  Exit 5 is `check-proof`'s stable, reviewer-owned name
  * for head/base parity.  Other reviewer outcomes are deliberately outside this task's scope. */
-export function evaluateProofDiscrimination(criteria, mergeBase, runProof, { classifyGreps } = {}) {
-  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps);
+export function evaluateProofDiscrimination(criteria, mergeBase, runProof, { classifyGreps, readTargetKind } = {}) {
+  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps, readTargetKind);
   return judgeProofDiscrimination(plan, plan.proofs.map((proof) => runProof(proof, mergeBase)));
 }
 
@@ -254,8 +254,9 @@ export function proofPoolSize(proofCount, readParallelism = availableParallelism
 export async function evaluateProofDiscriminationConcurrently(criteria, mergeBase, runProof, {
   poolSize = proofPoolSize,
   classifyGreps,
+  readTargetKind,
 } = {}) {
-  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps);
+  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps, readTargetKind);
   const results = new Array(plan.proofs.length);
   let next = 0;
   const worker = async () => {
@@ -432,10 +433,10 @@ export function executorDigestsAt(root) {
 }
 
 /** The proofs this gate executes for `criteria`, in order: the same filter {@link evaluateProofDiscrimination} applies. */
-export function discriminationProofs(criteria) {
+export function discriminationProofs(criteria, readTargetKind) {
   return criteria.filter((criterion) => !criterion.satisfied_by && criterion.kind !== "guard")
     .map((criterion) => criterion.proof?.trim() ?? "")
-    .filter((proof) => proof !== "" && parseWhitelistedProof(proof) !== null);
+    .filter((proof) => proof !== "" && (parseWhitelistedProof(proof) ?? parseWhitelistedProof(proof, undefined, readTargetKind)) !== null);
 }
 
 /** One judged proof as the record names it: check-proof's head and base outcome lines and its exit verdict. */
@@ -621,7 +622,7 @@ export const RECORD_SANDBOXED = "bwrap";
  * starts outlives it. The checkouts are cut before the first proof starts: git can't add two worktrees at once.
  * Without a working sandbox the proofs still run and can still fail the check, and the record says so.
  */
-export function separateProofTrees(root, headSha, count, { git = defaultGit, probeSandbox = probeProofSandbox, runInTree = runCheckProofAsync } = {}) {
+export function separateProofTrees(root, headSha, criteria, { git = defaultGit, probeSandbox = probeProofSandbox, runInTree = runCheckProofAsync } = {}) {
   const status = probeSandbox();
   const sandboxed = status.mode === "bwrap";
   const parent = mkdtempSync(join(tmpdir(), "rmd-proof-trees-"));
@@ -639,16 +640,18 @@ export function separateProofTrees(root, headSha, count, { git = defaultGit, pro
     return tree;
   };
   let ready;
+  let headRoot;
+  const readTargetKind = (path) => grepProofTargetKindAt(headRoot ??= cut(), path);
   try {
-    ready = Array.from({ length: count }, cut);
+    ready = Array.from({ length: discriminationProofs(criteria, readTargetKind).length }, cut);
   } catch (error) {
     remove();
     throw error;
   }
-  let headTree;
   return {
+    readTargetKind,
     // The shared stale rule greps the head, so it reads a checkout of the head too, never the check's own (main's) copy.
-    classifyGreps: (criteria, base) => certainStaleProofs(criteria, headTree ??= cut(), base),
+    classifyGreps: (criteria, base) => certainStaleProofs(criteria, headRoot ??= cut(), base),
     sandbox: sandboxed ? RECORD_SANDBOXED : `none: ${status.reason}`,
     runProof: (proof, base) => runInTree(proof, base, { root: ready.shift() ?? cut(), env: sandboxed ? { [PROOF_SANDBOX_REQUIRED_ENV]: "1" } : {} }),
     remove,
@@ -665,17 +668,19 @@ export async function mainConcurrent(argv, deps = {}) {
   const sharedRule = deps.sharedStaleRule === true;
   if (!run.separateTrees) {
     return reportProofDiscrimination(run, await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, run.runProof,
-      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? sharedStaleGreps(root) : undefined) }));
+      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? sharedStaleGreps(root) : undefined),
+        readTargetKind: (path) => grepProofTargetKindAt(root, path) }));
   }
   const copy = run.mainCopy ? mainCopyOf(root, run.payload.headSha, run.mergeBase, deps.git) : undefined;
   if (copy?.setup.length > 0) {
     run.log.log(`proof-discrimination: the head's own copy judges — its setup differs from main's: ${copy.setup.slice(0, 5).join(", ")}`);
     return OWN_COPY_EXIT;
   }
-  const separate = separateProofTrees(root, run.payload.headSha, discriminationProofs(run.criteria).length, deps);
+  const separate = separateProofTrees(root, run.payload.headSha, run.criteria, deps);
   try {
     const result = await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, separate.runProof,
-      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? separate.classifyGreps : undefined) });
+      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? separate.classifyGreps : undefined),
+        readTargetKind: separate.readTargetKind });
     const code = reportProofDiscrimination({ ...run, sandbox: separate.sandbox, checkSha: copy?.sha }, result);
     if (code === 0 || copy === undefined || !copy.changesCheck()) return code;
     run.log.log("proof-discrimination: main's copy refuses a head that changes the check itself; the head's own copy judges.");
