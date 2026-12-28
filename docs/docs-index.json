@@ -350,6 +350,12 @@
       "grepHint": "W1-T17136 operator transcript recovery"
     },
     {
+      "path": "docs/audits/w1-t17219-authoritative-record.md",
+      "title": "W1-T17219 authoritative ops-catalog record",
+      "summary": "The authoritative record is pinned below, with its complete declared contract and the resolution of every direct evidence reference.",
+      "grepHint": "W1-T17219 authoritative ops-catalog record"
+    },
+    {
       "path": "docs/audits/w1-t17298-ci-log-retrieval.md",
       "title": "Retrieve the CI logs the committed forensic account cites and record the outcome of each run",
       "summary": "GitHub records both cited Actions runs for PR #21229 as failures.",
@@ -1808,9 +1814,15 @@
       "grepHint": "Alert inventory for js/useless-assignment-to-local"
     },
     {
+      "path": "docs/recon/daemon-memory-census-cadence.md",
+      "title": "Daemon memory census cadence and ledger attribution",
+      "summary": "The live daemon memory census samples process memory and heap holders on a three-minute timer.",
+      "grepHint": "Daemon memory census cadence and ledger attribution"
+    },
+    {
       "path": "docs/recon/daemon-memory-census-loop-stall.md",
       "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
-      "summary": "STATUS: recon only. This change adds this file and nothing else; no code, cadence or policy changes.",
+      "summary": "This report measures the census's share of profiled stall time and how often census writes overlap a stall.",
       "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
     },
     {

@@ -46,7 +46,7 @@ function recordingSpawn(map: Record<string, { status: number; stdout?: string; s
 // ── acceptance 1: the fast mode runs the curated npm-script gates and reports each ──────────
 // step's own pass/fail ───────────────────────────────────────────────────────────────────────
 
-test("FAST_GATE_STEPS: the curated list names fourteen fast gates, including W1-T4433's tree-derived rule runner and W1-T6435's census-precheck, plus the eight measured census entries", () => {
+test("FAST_GATE_STEPS: the curated list names fifteen fast gates, including W1-T4433's tree-derived rule runner and W1-T6435's census-precheck, plus the eight measured census entries", () => {
   const scripts = FAST_GATE_STEPS.map((s) => s.script).sort();
   assert.deepEqual(scripts, [
     "api-client:check",
@@ -68,6 +68,7 @@ test("FAST_GATE_STEPS: the curated list names fourteen fast gates, including W1-
     "learnings-budget-ratchet",
     "lint-plan:fast",
     "no-hand-rolled-fetch:check",
+    "prompt-surface-gate",
     "rule-checks:population",
     "source-size-signal",
     "worker-branch-shape:check",

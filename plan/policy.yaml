@@ -797,6 +797,14 @@ sweep:
     value: true
     origin: "net-new"
 
+  # MEASURED at 87e56d845a (2026-12-27): automaticBranchReapSteps defaults to --prune
+  # and --archive-stale. Lift that existing behavior into a named gate, committed on.
+  # Off, the automatic classifier only ledgers branch_reap.hygiene_shadow and pushes nothing.
+  # Explicit rmd reap-branches --prune is unchanged; archival still needs its own arm below.
+  armBranchPrune:
+    value: true
+    origin: "lifted:src/run-task.ts:automaticBranchReapSteps"
+
   # ARMS the repo-hygiene branch lane's ACT mode. Operator ruling 2026-11-01: "Build act mode, flag
   # off". Off, `rmd reap-branches` names the stale held run branches (no PR, tip not in main, not
   # named in source, task unclaimed; 7 days old when the task is merge-credited, 14 when not) and

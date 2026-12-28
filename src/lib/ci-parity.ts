@@ -2957,6 +2957,13 @@ export const FAST_GATE_STEPS: FastGateStep[] = [
       "The absence is a decision, not an omission",
   },
   {
+    job: "prompt-surface-gate",
+    ciJob: "commitlint",
+    ciCheck: "prompt-surface-gate",
+    script: "prompt-surface-gate",
+    reason: "same-class — runs the hosted prompt evidence check locally against the merge-base diff",
+  },
+  {
     job: "lint-plan",
     ciJob: "commitlint",
     ciCheck: "lint-plan",

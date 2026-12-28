@@ -192,7 +192,7 @@ export const PREOPEN_GATE_MODE_ENV = "RMD_PREOPEN_GATE";
  */
 export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; environmentLine?: Record<string, string>; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[]; lintPlanMergeBase?: string } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
 
-/** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
+/** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its failed tests, else its last lines. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
 /** How much of the line that made a step an environment one a gate row keeps. */
 const ENVIRONMENT_LINE_MAX_CHARS = 300;
@@ -212,12 +212,67 @@ function withoutLintAdvisories(lines: string[]): string[] {
   });
 }
 
+/** Lines of a TAP result block that say nothing about why the test failed. */
+const TAP_NOISE = /^\s*(?:---|duration_ms: .*|type: '\w+'|failureType: '\w+')$/;
+/** What one failed test of a TAP report said. `end` is the part that is kept when it is cut. */
+interface TapFailure { name: string; said: string; end: "first" | "last" }
+
 /**
- * The last whole lines of `detail` that fit {@link GATE_DETAIL_MAX_BYTES}, a refusing plan lint's warnings left out first
- * ({@link withoutLintAdvisories}); one over-long line is cut from its end.
+ * Each failed test of a TAP report. A test marked TODO or SKIP did not fail the run, and a group that failed only through a
+ * test inside it is named by that test. A file that broke outside any test has no message in its block: node prints what the
+ * file wrote as `# ` lines above it, so those are what it said, and as in other output their end is kept.
+ */
+function tapFailures(lines: readonly string[]): TapFailure[] {
+  const failures: TapFailure[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const indent = /^(\s*)not ok \d+ /.exec(lines[i]!)?.[1];
+    if (indent === undefined || lines[i + 1] !== `${indent}  ---`) continue;
+    const end = lines.indexOf(`${indent}  ...`, i + 1);
+    const [name, ...block] = lines.slice(i, end === -1 ? lines.length : end) as [string, ...string[]];
+    const above = i;
+    i += block.length;
+    if (/ # (?:TODO|SKIP)\b/.test(name) || block.includes(`${indent}  failureType: 'subtestsFailed'`)) continue;
+    if (block.includes(`${indent}  error: 'test failed'`)) {
+      let from = above;
+      while (from > 0 && lines[from - 1]!.startsWith(`${indent}# `)) from -= 1;
+      const printed = lines.slice(from, above).filter((line) => !line.startsWith(`${indent}# Subtest: `));
+      if (printed.length > 0) {
+        failures.push({ name, said: printed.join("\n"), end: "last" });
+        continue;
+      }
+    }
+    // The place comes after the message, so that a cut takes the place first.
+    const said = block.filter((line) => !TAP_NOISE.test(line));
+    const place = said.filter((line) => line.startsWith(`${indent}  location: `));
+    failures.push({ name, said: [...said.filter((line) => !place.includes(line)), ...place].join("\n"), end: "first" });
+  }
+  return failures;
+}
+
+/** `text` cut to `bytes` on a character boundary, keeping its first or its last part. */
+function cutTo(text: string, bytes: number, end: "first" | "last"): string {
+  const whole = Buffer.from(text);
+  if (whole.length <= bytes) return text;
+  return (end === "first" ? whole.subarray(0, bytes) : whole.subarray(whole.length - bytes)).toString("utf8").replace(/^\uFFFD+|\uFFFD+$/g, "");
+}
+
+/** Every failed test within {@link GATE_DETAIL_MAX_BYTES}: names come first in the budget, and what is left is shared equally. */
+function tapFailureDetail(failures: readonly TapFailure[]): string {
+  const names = failures.map(({ name }) => name).join("\n");
+  const each = Math.floor((GATE_DETAIL_MAX_BYTES - Buffer.byteLength(names) - failures.length) / failures.length);
+  if (each <= 0) return cutTo(names, GATE_DETAIL_MAX_BYTES, "first");
+  return failures.map(({ name, said, end }) => `${name}\n${cutTo(said, each, end)}`).join("\n").trimEnd();
+}
+
+/**
+ * What a gate row keeps of `detail`, at most {@link GATE_DETAIL_MAX_BYTES}. A refusing plan lint's warnings are left out first
+ * ({@link withoutLintAdvisories}). Longer output keeps the failed tests of a TAP report, which prints each one where it ran and
+ * not at the end; any other output keeps its last whole lines, and one over-long line is cut from its end.
  */
 export function gateDetailTail(detail: string): string {
   const lines = withoutLintAdvisories(detail.trimEnd().split("\n"));
+  const failures = Buffer.byteLength(lines.join("\n")) > GATE_DETAIL_MAX_BYTES ? tapFailures(lines) : [];
+  if (failures.length > 0) return tapFailureDetail(failures);
   const kept: string[] = [];
   let bytes = 0;
   for (let i = lines.length - 1; i >= 0; i--) {

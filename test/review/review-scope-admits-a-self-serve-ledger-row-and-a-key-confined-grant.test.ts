@@ -178,6 +178,35 @@ test("W1-T17470 criterion 5: a keyed grant refuses another element, code outside
   assert.equal(plainGrant.refusal, undefined);
 });
 
+const KEYED_FILE = "src/config.ts";
+const parameterPropertyFile = (value: number) =>
+  `export class Config { constructor(public value: number) {} }\nexport const config = { target: ${value} };\n`;
+
+test("W1-T18661 criterion 1: a keyed grant on a constructor parameter property is refused with a reason naming it", async () => {
+  const { admission } = await keyed(KEYED_FILE, "target", parameterPropertyFile(1), parameterPropertyFile(2));
+  assert.match(admission.notes[0]!, /^keyed grant src\/config\.ts#target not admitted: at the head: strip mode cannot read .*parameter property/);
+  assert.doesNotMatch(admission.notes[0]!, /does not parse/);
+});
+
+test("W1-T18661 criterion 2: a keyed grant on a constructor parameter property still admits nothing", async () => {
+  const { admission, refusal } = await keyed(KEYED_FILE, "target", parameterPropertyFile(1), parameterPropertyFile(2));
+  assert.equal(admission.paths.size, 0);
+  assert.equal(refusal?.defect, "canonical-task-scope-exceeded");
+  assert.match(refusal!.message, /outside its merge-base scope: "src\/config\.ts"\./);
+});
+
+test("W1-T18661 criterion 3: an unparsable keyed file keeps the does-not-parse reason", async () => {
+  const { admission } = await keyed(KEYED_FILE, "target", "export const config = { target: 1 };\n", "export const config = { target: };\n");
+  assert.match(admission.notes[0]!, /^keyed grant src\/config\.ts#target not admitted: at the head: does not parse:/);
+});
+
+test("W1-T18661 criterion 4: an annotated TypeScript file with a confined keyed edit is still admitted", async () => {
+  const annotated = (value: number) => `export const config: Record<string, number> = { target: ${value}, other: 0 };\n`;
+  const { admission, refusal } = await keyed(KEYED_FILE, "target", annotated(1), annotated(2));
+  assert.deepEqual([...admission.paths], [KEYED_FILE], admission.notes.join("\n"));
+  assert.equal(refusal, undefined);
+});
+
 test("W1-T17470 criterion 7: renderFixPrompt names the self-serve baseline exception and the keyed grant's confinement", () => {
   const prompt = renderFixPrompt({
     task: { id: TASK, title: "scope admission", files: ["src/lib/review-scope-admission.ts"] },

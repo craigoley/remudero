@@ -55,6 +55,7 @@ const EXPECTED_LEFT: Record<string, [string, string]> = {
   "api-client-drift": LIGHT("api-client-drift"),
   "no-hand-rolled-fetch": LIGHT("no-hand-rolled-fetch"),
   "source-size": LIGHT("source-size"),
+  "prompt-surface-gate": LIGHT("prompt-surface-gate"),
   "lint-plan": LIGHT("lint-plan"),
   ...Object.fromEntries(parity.CENSUS_ADMITTED_MEMBERS.map((m) => [m.job, LIGHT("rule-checks")])),
 };
