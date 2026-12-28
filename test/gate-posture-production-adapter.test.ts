@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { reviewerHealthEvidence, reviewerHealthStatePath } from "#src/lib/reviewer-health.js";
 
 import {
   decideGatePosture,
@@ -328,4 +332,26 @@ test("W1-T3954: a bounded production-shaped run records the operator ruling befo
   assert.equal(result.decision.outcome, "REPAIR");
   assert.equal(result.followup?.action, "filed");
   assert.ok(order.indexOf("gate_posture.intent") < order.indexOf("followup"));
+});
+
+test("reviewer-health evidence reports missing and unreadable checkpoints without selecting a route", (t) => {
+  const dir = ownedFixtureDir(t, "review-posture-health").dir;
+  const path = reviewerHealthStatePath(dir);
+  assert.deepEqual(reviewerHealthEvidence(dir, null), {
+    observe_only: true, reviewer_code_sha: null, status: "unavailable", reason: "reviewer-health checkpoint absent",
+  });
+  for (const text of ["{torn", '{"version":"older"}', '{"version":"reviewer-health-v1","shas":null}']) {
+    writeFileSync(path, text);
+    const evidence = reviewerHealthEvidence(dir, HEAD);
+    assert.equal(evidence.observe_only, true);
+    assert.equal(evidence.status, "unavailable");
+    assert.match(evidence.reason!, /reviewer-health evidence unreadable/);
+  }
+  writeFileSync(path, '{"version":"reviewer-health-v1"}');
+  const evidence = reviewerHealthEvidence(dir, null);
+  assert.equal(evidence.status, "available");
+  assert.equal(evidence.current, null);
+  assert.deepEqual(evidence.model_incidents, []);
+  writeFileSync(join(dir, "file"), "not a directory");
+  assert.equal(reviewerHealthEvidence(join(dir, "file"), HEAD).status, "unavailable");
 });

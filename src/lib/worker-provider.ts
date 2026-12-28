@@ -111,12 +111,9 @@ interface CodexSpawnArgs {
   /** The validated worker policy whose PreToolUse floor is translated onto the Codex CLI. */
   settingsFile: string;
   resumeSessionId?: string;
-  /** W1-T2800: `spawnWorker` establishes this redirected home before provider selection
-   * (`perRunWorkerHomeDir` + `materializeWorkerHome`, as Claude has since W1-T18).
-   * Pass it explicitly: relying on `args.env.HOME` copy order silently restores the leak on reorder. */
+  /** W1-T2800: `spawnWorker` materializes this home before selection; pass explicitly to avoid HOME copy-order leaks. */
   workerHome: string;
-  /** W1-T2800 — `workerZdotdir(config)`, the SAME value the Claude path passes, so a directly
-   *  invoked zsh cannot reach the operator's zdotdir (W1-T1C compinit contamination). */
+  /** W1-T2800: Claude's `workerZdotdir(config)` also isolates directly invoked zsh (W1-T1C). */
   zdotdir?: string;
   env?: Record<string, string>;
   effort?: string;
@@ -147,14 +144,12 @@ interface CodexSpawnArgs {
     kind: "working" | "tool-executing" | "message"; tsMs: number; text?: string; toolName?: string; toolInput?: unknown; cwd?: string;
   }) => void;
   clockBound?: { boundMs: number; now?: () => number; pollMs?: number };
-  /** W1-T9245 — the caller's cancel, as `SpawnWorkerArgs.signal` is for Claude: aborting it (or passing it aborted) tears the
-   * process group down through `teardownOnce`, so an `end_round` abort stops the worker instead of letting it run on. */
+  /** W1-T9245: caller cancellation, including an already-aborted signal, tears down the group through `teardownOnce`. */
   signal?: AbortSignal;
 }
 
-/** W1-T6027: how a worker's process ended. `exit` carries a code (0 included) and `signal` the signal's name, each as the
- * runner OBSERVED it. `unobserved` is for a runner that saw no process end: the cash HTTP runner, or a claude envelope with
- * no SDK throw. It is never read as exit 0. Re-exported by worker.ts beside `WorkerResult.exit`. */
+/** W1-T6027: observed code or signal; cash HTTP and Claude without an SDK throw report `unobserved`, never exit 0.
+ * Re-exported by worker.ts beside `WorkerResult.exit`. */
 export type WorkerExit = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "unobserved" };
 
 const HARNESS_CAPABILITIES = ["preToolInterception", "resume", "configuredCompaction", "servedModelIdentity",
@@ -6382,23 +6377,17 @@ export function openWeightIncrementalTypecheck(argv: readonly string[], cwd: str
   return [...argv, "--incremental", "--tsBuildInfoFile", buildInfo];
 }
 
-// ── W1-T6091: THE unit_test CHECK RUNS THE DIFF'S AFFECTED SUITES ────────────────────────────
-// MEASURED 2026-10-06: the whole suite is ~21 min against OPENWEIGHT_CHECK_TIMEOUT_MS's 10, so a
-// whole-tree unit_test always timed out, at ~70 core-minutes a call, and left no ledger row.
+// W1-T6091: select affected suites; the whole suite exceeded the 10-minute timeout (2026-10-06).
 
 /** A tree with this marker uses the affected-suites model; consumers use the basename rule. */
 export const OPENWEIGHT_UNIT_TEST_SELECTOR_MARKER = "scripts/diff-class.mjs";
-/** PRIMARY CONTROL: above this many selected suites the check refuses rather than run. At the
- *  cap below, forty suites is the most that plausibly finishes inside OPENWEIGHT_CHECK_TIMEOUT_MS. */
+/** PRIMARY CONTROL: refuse selections above the plausible OPENWEIGHT_CHECK_TIMEOUT_MS capacity. */
 export const OPENWEIGHT_UNIT_TEST_MAX_SUITES = 40;
-/** `--test-concurrency` for a harness-scoped run: node's default is cores-1, which on the fleet
- *  host is 7 suites at once per lane, each spawning git and tsx. W1-T6090's testRunConcurrency
- *  replaces this constant when it lands. */
+/** Scoped `--test-concurrency`; avoids node's cores-1 default. W1-T6090's testRunConcurrency supersedes it. */
 export const OPENWEIGHT_UNIT_TEST_CONCURRENCY = 2;
 /** Prefix that runs a scoped check below the daemon's own priority. */
 export const OPENWEIGHT_UNIT_TEST_NICE: readonly string[] = ["nice", "-n", "10"];
-/** BACKSTOP on computing the selection itself (git reads plus the census listings): it fires
- *  only when a listing hangs, and the overrun is a refusal naming it. */
+/** BACKSTOP: a hung git/census listing produces a named refusal. */
 export const OPENWEIGHT_UNIT_TEST_SELECTION_TIMEOUT_MS = 2 * 60_000;
 /** One row per run_check call, any check. Deliberately NOT in DECISION_RELEVANT_LEDGER_STEPS
  *  (lib/ledger.ts): nothing decides on it; it prices the check, so rotation may archive it. */
@@ -7389,21 +7378,16 @@ export async function spawnOpenWeightWorker(
   let budgetHeldUsd = 0;
   let pendingReservation: CashBudgetAttempt | undefined;
   let azureOpenAi429Unbilled = false;
-  // Metered SEPARATELY from conversation turns (W1-T3558). They share the day cap — one cap is the
-  // only way it bounds total Azure spend — but are counted apart so an operator can read what web
-  // access cost, and how often it was refused, without inferring it from a conversation total.
+  // W1-T3558: web searches share the Azure day cap but report costs and refusals separately.
   let webSearchAttempted = 0;
   let webSearchAccepted = 0;
   let webSearchRefused = 0;
   let webSearchUsd = 0;
-  // Identity for this run's reservations. The run id is not sufficient on its own: the tool loop
-  // sends one paid request PER TURN, and each needs its own settleable row.
+  // Each paid turn needs a settleable request identity beyond the run id.
   const runRequestPrefix = `${args.runId ?? args.taskId ?? "openweight"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
-    // W1-T3880: verified FIRST, before `env`/the API key below are even read — a refused grant
-    // must never reach the point where a real credential is used on its behalf. `capabilityGrant`
-    // is absent for every caller that does not opt in, so this is a no-op until one does.
+    // W1-T3880: verify an optional grant before reading credentials; refused grants cannot use them.
     if (args.capabilityGrant) {
       const verification = verifyCapabilityGrant(args.capabilityGrant.store, args.capabilityGrant.request);
       if (!verification.ok) {
@@ -7411,16 +7395,12 @@ export async function spawnOpenWeightWorker(
       }
     }
     const env = args.env ?? process.env;
-    // Built once, before any model tool call.  The Azure key stays in `env` for the HTTPS request
-    // below, but never crosses this distinct process boundary into `run_check`.
+    // Build once before tool calls; the HTTPS credential must not cross into `run_check`.
     const checkEnv = openWeightCheckEnv(args.workerHome, env, args.workerEnv);
     const webSearchConsented = cashWebSearchEnabled(config);
     const tools = openWeightTools(args.tools, webSearchConsented);
-    // W1-T10837: THE ONE RESOLVER, read here for the key (and again below, beside price, for the
-    // endpoint -- see `openWeightEndpoint`). A deployment named in `cashDeploymentEndpoints` is
-    // NOT READY when its own `keyEnv` is unset: it must never borrow the default key, which bills a
-    // different account (design iii), so that case is a DISTINCT, named refusal rather than the
-    // plain "requires RMD_OPENWEIGHT_API_KEY" message an unmapped deployment gets.
+    // W1-T10837: resolve the deployment's own key (endpoint via openWeightEndpoint below).
+    // A mapped deployment missing keyEnv gets a distinct refusal; borrowing the default bills another account.
     const cashTarget = cashDeploymentTarget(config, selection.model, env);
     if (!cashTarget.ok) {
       if (cashTarget.reason === "no-endpoint") throw new Error("cash provider requires workerProviders.cashEndpoint");
@@ -7436,13 +7416,10 @@ export async function spawnOpenWeightWorker(
     const responses = usesResponses ? new CashResponsesConversation(OPENWEIGHT_OUTPUT_CONTRACT, args.prompt) : undefined;
     const maxTurns = args.maxTurns ?? 1;
     if (!Number.isInteger(maxTurns) || maxTurns <= 0) throw new Error("openweight maxTurns must be a positive integer");
-    // Both per-deployment lookups resolve once, PRICE FIRST. The ORDER is load-bearing: an unknown
-    // deployment must refuse on its missing PRICE row (W1-T3597, "refuses before transport rather than
-    // borrowing a rate"), not on its missing request-shape row. W1-T3608.
+    // W1-T3608: resolve once, price before request shape; unknown prices must refuse first (W1-T3597).
     openWeightPriceFor(selection.model);
     const temperatureField = openWeightTemperatureField(selection.model);
-    // Resolved ONCE, beside the temperature field and before the turn loop, so an unsupported
-    // request refuses before the first reservation rather than once per turn.
+    // Resolve before the loop so unsupported requests refuse before any reservation.
     const responseFormatField = openWeightResponseFormatField(selection.model, args.responseFormat);
     const endpoint = openWeightEndpoint(config, selection.model);
     const capacityEndpoint = cashDeploymentEndpoint(config, selection.model);
@@ -7543,18 +7520,13 @@ export async function spawnOpenWeightWorker(
       sessionId = typeof payload.id === "string" ? payload.id : sessionId;
       const message = payload.choices?.[0]?.message;
       if (!message) throw new Error("openweight response has no assistant message");
-      // A TRUNCATED REPLY IS A NAMED FAILURE, NOT A SHORT ANSWER. Checked AFTER settlement above so
-      // the turn is still billed honestly -- the tokens were spent whether or not the answer is
-      // usable -- and before the content can be returned or appended to the conversation.
+      // Reject truncation after billing the spent tokens, before returning or appending content.
       if (openWeightReplyIsTruncated(payload.choices?.[0]?.finish_reason)) {
         throw new OpenWeightTruncatedReplyError(String(payload.choices?.[0]?.finish_reason), turnCompletionTokens);
       }
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls as OpenWeightToolCall[] : [];
       for (const call of calls) observeWorkerToolLineage(toolLineage, { type: "tool_use", turnId: requestId, id: call.id, name: call.function?.name });
-      // UNFENCED ONLY WHEN A STRUCTURED REPLY WAS ASKED FOR. A prose lane may legitimately contain a
-      // fenced code block as part of its answer, and unwrapping that would corrupt it; a lane that
-      // requested `responseFormat` asked for a document, so a fence around the whole reply is a
-      // wrapper rather than content.
+      // Unfence only structured replies; prose fences are content, not document wrappers.
       if (typeof message.content === "string") {
         text = args.responseFormat === undefined ? message.content : openWeightUnfence(message.content);
       }

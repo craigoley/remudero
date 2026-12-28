@@ -188,9 +188,9 @@ export function ciFrictionRemedyEffect(rounds: readonly RemedyRound[], causeKey:
 /**
  * The one judgement every remedy effect shares (W1-T9060): a cause's share in a before window against the same share
  * after the merge. No cause in the before window is `unmeasurable`, never a verdict; a significant one-sided fall is a
- * credit. Count metrics use an exact pointwise tail; an inconclusive observed decrease keeps measuring.
- * Equal/worse shares are debited on equal exposure, and counts also need {@link countsCanSettle}; a significant rise in a count
- * is a debit at once. PR-hours keep their separate duration calculation.
+ * credit. An inconclusive decrease keeps measuring for counts and for PR-hours within the settle window.
+ * Counts use an exact pointwise tail and also need {@link countsCanSettle} to debit an equal/worse share on equal exposure.
+ * A significant rise in a count is a debit at once.
  */
 export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windowDays: number, causeKey: string,
   label: { noun: string; share: string; sampleUnit?: "count" }): RemedyEffect {
@@ -213,6 +213,9 @@ export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windo
   const significant = label.sampleUnit === "count" ? exact?.significant === true : z <= ONE_SIDED_Z;
   if (after.n > 0 && significant) return { verdict: "credit", before, after, windowDays, z, ...measured, reason: `fell: ${line}` };
   if (label.sampleUnit === "count" && fell) return { verdict: "pending", before, after, windowDays, z, ...measured, reason: `measuring: ${line}` };
+  if (fell && windowDays * 86_400_000 < CI_FRICTION_EFFECT_SETTLE_WINDOW_MS) {
+    return { verdict: "pending", before, after, windowDays, z, reason: `measuring: ${line}` };
+  }
   // Equal evidence: the after window has seen as many rounds as the before window needed to show
   // the cause `before.k` times. A remedy is never debited on less evidence than it was filed on.
   const expectedAfter = share(before) * after.n;
