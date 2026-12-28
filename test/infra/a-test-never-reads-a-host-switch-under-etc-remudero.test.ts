@@ -15,8 +15,9 @@
  * WHAT "BUILT BY HAND" MEANS HERE: an object literal, at an `env` key or bound to an `...env` name, that
  * passes the caller's PATH through as `PATH: process.env.PATH` and does not spread process.env. Passing
  * PATH through is what an env that REPLACES the process env has to do; an override fragment merged into
- * process.env later has no reason to. A literal that prepends a stub dir to PATH is not read as one: that
- * is a wider population the census does not judge yet.
+ * process.env later has no reason to.
+ * A literal that prepends a stub dir to PATH on one line or across lines is also read as hand-built
+ * when it does not spread process.env.
  *
  * A script reads the seams it holds and those of every seam-holding script it names outside a comment
  * (serve-container.sh sources scratch-mounts.sh; edge-heal.sh runs serve-container.sh).
@@ -117,7 +118,7 @@ export function envLiterals(text: string): string[] {
 /** True when the literal replaces the process env: its PATH carries the parent's PATH (as is, or with a stub directory
  *  prepended: `${dir}:${process.env.PATH}`, `[dir, process.env.PATH].join(...)`) and it spreads no process.env. */
 export function isHandBuiltEnv(literal: string): boolean {
-  return /(?:^|[\s,{])PATH\s*:\s*(?:\[[^\]\n]*|[^,\n]*)\bprocess\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
+  return /(?:^|[\s,{])PATH\s*:\s*(?:\[[^\]]*|[^,\n]*)\bprocess\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
 }
 
 /** The seams of `seams` a hand-built literal leaves at the host default: none when it spreads deadHostSwitchEnv(). */
@@ -370,6 +371,36 @@ test("W1-T14646 criterion 2: the census names a deploy seam missing from HOST_SW
     writeFileSync(file, fixtureTest(body));
     assert.deepEqual(hostSwitchCensus(root).offenders, [], body);
   }
+});
+
+const MULTILINE_PATH = [
+  "PATH: [",
+  "  stubDir,",
+  "  process.env.PATH,",
+  '].join(":"),',
+].join("\n");
+
+test("W1-T18137 criterion 1: a stub dir prepended to PATH across lines is a hand-built env", () => {
+  assert.equal(isHandBuiltEnv(MULTILINE_PATH), true);
+});
+
+test("W1-T18137 criterion 2: a spread-first env stays clean and a multi-line prepend without it is one offender", () => {
+  const reads = new Map([["serve-container.sh", new Set(["RMD_SCRATCH_CHECKOUTS_SWITCH"])]]);
+  const path = "test/deploy/fixture.test.ts";
+  const pinned = fixtureTest(["...deadHostSwitchEnv(),", MULTILINE_PATH].join("\n"));
+  assert.deepEqual(hostSwitchOffenders([{ path, text: pinned }], reads).offenders, []);
+
+  const unpinned = fixtureTest(MULTILINE_PATH);
+  const { offenders } = hostSwitchOffenders([{ path, text: unpinned }], reads);
+  assert.equal(offenders.length, 1);
+  assert.match(offenders[0]!, /leaves RMD_SCRATCH_CHECKOUTS_SWITCH at the host default/);
+});
+
+test("W1-T18137 criterion 3: the census header states the stub-dir prepend is judged", () => {
+  // @source-text-subject: this criterion checks the census header's description.
+  const [header] = readFileSync(new URL(import.meta.url), "utf8").split("*/", 1);
+  assert.match(header!, /prepends a stub dir to PATH on one line or across lines is also read as hand-built/);
+  assert.doesNotMatch(header!, /census does not judge/);
 });
 
 test("W1-T17865 criterion 3: a hand-built env leaving a newly derived seam at its host default is refused, and passes once pinned", (t) => {
