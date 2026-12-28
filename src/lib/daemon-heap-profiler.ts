@@ -143,6 +143,12 @@ export function openInspectorSession(): HeapProfilerSession {
 export interface DaemonHeapProfilerOptions {
   log: (step: string, extra: Record<string, unknown>) => void;
   intervalMs?: number;
+  /** The rows' steps; the daemon's unless another process names its own (serve-heap-profile.ts). */
+  steps?: { profile: string; failed: string };
+  /** Rows to write before the profiler stops itself; without it, it goes on until it is stopped. */
+  readings?: number;
+  /** Adds to a row, or names its frames, before it is written. */
+  describe?: (row: Record<string, unknown>) => Record<string, unknown>;
   openSession?: () => HeapProfilerSession;
   monotonicMs?: () => number;
   setTimer?: (fn: () => void, ms: number) => { unref?: () => unknown };
@@ -162,6 +168,8 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
   const monotonicMs = opts.monotonicMs ?? (() => performance.now());
   const setTimer = opts.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearTimer = opts.clearTimer ?? ((timer: { unref?: () => unknown }) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+  const steps = opts.steps ?? { profile: DAEMON_HEAP_PROFILE_STEP, failed: DAEMON_HEAP_PROFILE_FAILED_STEP };
+  let left = opts.readings ?? Infinity;
   let stopped = false;
   let timer: { unref?: () => unknown } | undefined;
   let session: HeapProfilerSession | undefined;
@@ -174,13 +182,13 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
     session = undefined;
     // A refused stop is written, then the session closes either way: closing it ends the sampling with it.
     if (open) void open.post("HeapProfiler.stopSampling").then(() => open.close(), (error: unknown) => {
-      opts.log(DAEMON_HEAP_PROFILE_FAILED_STEP, { stage: "stop", reason: reasonOf(error) });
+      opts.log(steps.failed, { stage: "stop", reason: reasonOf(error) });
       open.close();
     });
   };
   const recordError = (stage: string, error: unknown): void => {
     if (stopped) return;
-    opts.log(DAEMON_HEAP_PROFILE_FAILED_STEP, { stage, reason: reasonOf(error) });
+    opts.log(steps.failed, { stage, reason: reasonOf(error) });
     stop();
   };
   const schedule = (): void => {
@@ -196,8 +204,10 @@ export function startDaemonHeapProfiler(opts: DaemonHeapProfilerOptions): () => 
       const read_ms = Math.round(monotonicMs() - began);
       const current = foldHeapProfile(profile.head);
       if (stopped) return;
-      opts.log(DAEMON_HEAP_PROFILE_STEP, { ...rankHeapProfile(current, previous), read_ms });
+      const row = { ...rankHeapProfile(current, previous), read_ms };
+      opts.log(steps.profile, opts.describe?.(row) ?? row);
       previous = current;
+      if (--left <= 0) return stop();
     } catch (error) {
       recordError("read", error);
       return;
