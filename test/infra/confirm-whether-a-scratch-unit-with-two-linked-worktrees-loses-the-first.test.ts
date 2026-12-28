@@ -32,7 +32,7 @@ function setup(t: TestContext) {
   git(main, "worktree", "add", "--detach", join(unit, "beta"), "main");
   age(unit);
 
-  // Use the sweep's discovery order so the first linked worktree is removed before the injected failure.
+  // Use the sweep's discovery order to inject the failure on the second removal.
   const entries = execFileSync("find", [unit, "-name", "node_modules", "-prune", "-o", "-name", ".git", "-prune", "-print"], { encoding: "utf8" }).trimEnd().split("\n");
   assert.equal(entries.length, 2);
   const [first, second] = entries.map(dirname);
@@ -90,10 +90,14 @@ test("W1-T19430 criterion 1: first worktree bytes reach the live SUMMARY when th
   assert.equal(existsSync(first), false, live.stdout);
   assert.equal(registered(first), false, live.stdout);
   assert.equal(live.summary?.endsWith("mode=live"), true, live.stdout);
-  assert.deepEqual({
-    freed: live.summary?.match(/\bbytes_freed=(\d+) /)?.[1],
-    tally: live.tally?.match(/\((\d+) bytes\) in 1 entries$/)?.[1],
-  }, { freed: String(firstBytes), tally: String(firstBytes) }, live.stdout);
+  assert.deepEqual(
+    {
+      freed: live.summary?.match(/\bbytes_freed=(\d+) /)?.[1],
+      tally: live.tally?.match(/\((\d+) bytes\) in 1 entries$/)?.[1],
+    },
+    { freed: String(firstBytes), tally: String(firstBytes) },
+    `Expected ${firstBytes} bytes from the first linked worktree in the live SUMMARY and reclaim tally.\n${live.stdout}`,
+  );
 });
 
 test("W1-T19430 criterion 3: a second worktree whose removal fails is kept on disk and adds no reclaim bytes", t => {
@@ -105,8 +109,10 @@ test("W1-T19430 criterion 3: a second worktree whose removal fails is kept on di
   assert.equal(registered(second), true, live.stdout);
   if (live.tally === undefined) {
     assert.ok(live.stdout.includes("reclaim-total: nothing to reclaim in any root this pass"), live.stdout);
+    assert.match(live.summary ?? "", /\bbytes_freed=0 /, live.stdout);
   } else {
     assert.ok(live.tally.endsWith(`(${firstBytes} bytes) in 1 entries`), live.stdout);
+    assert.ok(live.summary?.includes(` bytes_freed=${firstBytes} `), live.stdout);
   }
 });
 
@@ -114,6 +120,7 @@ test("W1-T19430 criterion 4: a dry run projects both worktrees into SUMMARY and 
   const { first, second, unitBytes, registered, sweep } = setup(t);
   const dry = sweep("1");
   assert.ok(dry.summary?.startsWith(`SUMMARY class=sweep bytes_freed=${unitBytes} `) && dry.summary.endsWith("mode=dry-run"), dry.stdout);
+  assert.ok(dry.tally?.includes(": would reclaim ") && dry.tally.endsWith(`(${unitBytes} bytes) in 1 entries`), dry.stdout);
   for (const path of [first, second]) {
     assert.equal(existsSync(join(path, "payload")), true, dry.stdout);
     assert.equal(registered(path), true, dry.stdout);
