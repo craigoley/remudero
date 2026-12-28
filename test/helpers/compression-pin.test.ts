@@ -8,6 +8,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 
 const SOURCE = "src/lib/module.ts";
 const PIN = "test/compress-module.test.ts";
+const COMMENTED_SOURCE = "// Reads every listed file.\n// Missing entries are skipped.\n// Returns results.\nexport const x = 1;\n";
 
 function fixture(pinAtBase: boolean, before = "// a long\n// explanation\nexport const x = 1;\n", after = "// short\nexport const x = 1;\n") {
   const repo = gitRepo({ kind: "compression-pin" });
@@ -32,7 +33,8 @@ test("compressionPinBase returns the merge-base source when the diff adds the pi
 });
 
 test("compressionPinBase is inert once the pin exists at the merge base", () => {
-  const { repo, pinUrl } = fixture(true);
+  const { repo, pinUrl } = fixture(true, COMMENTED_SOURCE,
+    "// Reads listed files. Missing entries are skipped. Returns results.\nexport const x = 1;\n");
   assert.equal(compressionPinBase(SOURCE, pinUrl, repo.dir), undefined);
 });
 
@@ -61,4 +63,23 @@ test("a compression that cuts a comment in mid-sentence fails its pin, and a who
     (error: Error) => JSON.stringify((error as assert.AssertionError).actual) === JSON.stringify(["4: One rule reads"]));
   assert.equal(run("/** Blocks at high risk; a missing value stays silent. */\nexport const x = 1;\n// One rule reads two files.\nexport const y = 2;\n"), before);
   assert.equal(run("export const x = 1;\nexport const y = 2;\n"), before, "removing a whole comment cuts no sentence");
+});
+
+test("rewrap criterion 1: a pin refuses a compression that only joins comment lines", () => {
+  const { repo, pinUrl } = fixture(false, COMMENTED_SOURCE,
+    "// Reads every listed file. Missing entries are skipped. Returns results.\nexport const x = 1;\n");
+  assert.throws(() => compressionPinBase(SOURCE, pinUrl, repo.dir), /removed lines: 2, removed words: 0/);
+});
+
+test("rewrap criterion 2: a compression that removes text passes, and so does one that only shortens lines", () => {
+  const run = (after: string) => {
+    const { repo, pinUrl } = fixture(false, COMMENTED_SOURCE, after);
+    return compressionPinBase(SOURCE, pinUrl, repo.dir);
+  };
+  assert.equal(run("// Reads listed files. Missing entries are skipped.\n// Returns results.\nexport const x = 1;\n"), COMMENTED_SOURCE);
+  const shortened = COMMENTED_SOURCE.replace("every listed", "each listed");
+  assert.equal(run(shortened), COMMENTED_SOURCE);
+  assert.equal(run(shortened.trimEnd()), COMMENTED_SOURCE, "a missing final newline does not remove a physical line");
+  assert.throws(() => run("// Reads listed files. Missing entries are skipped. Returns results.\nexport const x = 1;\n"),
+    /removed lines: 2, removed words: 1/);
 });

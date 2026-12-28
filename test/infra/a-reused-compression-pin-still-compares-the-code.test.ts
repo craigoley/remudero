@@ -17,7 +17,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 const MODULE = "src/lib/module.ts";
 const PIN = "test/compress-module.test.ts";
 const LONG = "// one\n// two\n// three\nexport const value = 1;\n";
-const SHORT = "// one to three\nexport const value = 1;\n";
+const SHORT = "// three\nexport const value = 1;\n";
 const proof = (id: number, title = "comment compression preserves executable code") => `test("W1-T${id}: ${title}", () => {});\n`;
 
 /** origin/main holds LONG and a pin with one proof; the branch's commit writes `module` and `pin`. */
