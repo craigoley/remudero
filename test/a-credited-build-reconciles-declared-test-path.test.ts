@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { lintTask } from "../src/lib/task-linter.js";
-import type { Task } from "../src/lib/plan.js";
+import { lintTask } from "#src/lib/task-linter.js";
+import type { Task } from "#src/lib/plan.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MISSING = "test/w1-t3747-does-not-exist.test.ts";
 const PROOF = `unit test: ${MISSING}`;
-const gate = (await import(pathToFileURL(join(fileURLToPath(new URL(".", import.meta.url)), "..", "scripts", "acceptance-author-gate.mjs")).href)) as {
+const gateModule = "#scripts/acceptance-author-gate.mjs";
+const gate = (await import(gateModule)) as {
   evaluateGate: (input: Record<string, unknown>) => { ok: boolean; defect?: string; message: string };
+  main: (argv: string[], opts: { root: string }) => void | Promise<void>;
 };
 
 function task(over: Partial<Task> = {}): Task {
@@ -95,4 +98,88 @@ test("W1-T3747 wiring: the author-time gate applies the same refusal to a credit
   });
   assert.equal(result.ok, false);
   assert.equal(result.defect, "credited-test-path");
+});
+
+const OLD_TEST = "test/old-a.test.ts";
+const CONSOLIDATED_TEST = "test/new.test.ts";
+
+async function runConsolidationGate(t: TestContext, proofPaths: readonly string[]) {
+  const { dir: root, git } = gitRepo({ scope: t });
+  mkdirSync(join(root, "test"));
+  mkdirSync(join(root, "plan/tasks.d"), { recursive: true });
+  writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
+  writeFileSync(join(root, "plan/tasks.d/W1-T9051.yaml"), [
+    "- id: W1-T9051",
+    "  title: Consolidate test suites",
+    "  repo: remudero",
+    "  type: implement",
+    "  status: queued",
+    "  verify: auto",
+    "  risk: low",
+    "  depends_on: []",
+    `  files: [${OLD_TEST}, ${CONSOLIDATED_TEST}]`,
+    "  acceptance:",
+    ...proofPaths.flatMap((path) => [
+      `    - claim: ${path} contains the test`,
+      `      proof: "unit test: ${path}"`,
+    ]),
+  ].join("\n") + "\n");
+  writeFileSync(join(root, OLD_TEST), "// Existing test cases\n");
+  git("add", "plan", "test");
+  git("commit", "-qm", "file consolidation task and seed its old suite");
+  const base = git("rev-parse", "HEAD");
+
+  renameSync(join(root, OLD_TEST), join(root, CONSOLIDATED_TEST));
+  git("add", "-A", "test");
+  git("commit", "-qm", "consolidate test cases");
+  const eventPath = join(root, "event.json");
+  writeFileSync(eventPath, JSON.stringify({ pull_request: {
+    body: "Remudero-Task: W1-T9051",
+    user: { login: "a-human" },
+    base: { sha: base },
+    head: { sha: git("rev-parse", "HEAD") },
+  } }));
+
+  const error = t.mock.method(console, "error", () => {});
+  const priorExit = process.exitCode;
+  try {
+    await gate.main(["--event-path", eventPath], { root });
+    return { exitCode: process.exitCode, stderr: error.mock.calls.map(({ arguments: args }) => args.join(" ")).join("\n") };
+  } finally {
+    process.exitCode = priorExit;
+  }
+}
+
+test("W1-T9051: a consolidation that deletes a declared test path is not refused by credited-test-path", async (t) => {
+  const result = await runConsolidationGate(t, [CONSOLIDATED_TEST]);
+  assert.equal(result.exitCode, 0, result.stderr);
+});
+
+test("W1-T9051: a proof's test path is still required at head even when the diff deletes it", async (t) => {
+  const result = await runConsolidationGate(t, [CONSOLIDATED_TEST, OLD_TEST]);
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, /REFUSED \(credited-test-path\)/);
+  assert.ok(result.stderr.includes(`${OLD_TEST} is absent`), result.stderr);
+});
+
+test("credited test path requires both a recorded deletion and a surviving test proof", () => {
+  const t = task({
+    files: [OLD_TEST, CONSOLIDATED_TEST],
+    acceptance: [{ claim: "the consolidated suite runs", proof: `unit test: ${CONSOLIDATED_TEST}` }],
+  });
+
+  const withoutDeletion = creditedTestPathViolations(t, {
+    creditedBuild: true,
+    moduleExists: (path) => path === CONSOLIDATED_TEST,
+  });
+  assert.equal(withoutDeletion.length, 1);
+  assert.ok(withoutDeletion[0].message.includes(`${OLD_TEST} is absent`));
+
+  const withoutProof = creditedTestPathViolations(t, {
+    creditedBuild: true,
+    creditedDeletedFiles: [OLD_TEST],
+    moduleExists: () => false,
+  });
+  assert.equal(withoutProof.length, 2);
+  assert.ok(withoutProof[0].message.includes(`${OLD_TEST} is absent`));
 });
