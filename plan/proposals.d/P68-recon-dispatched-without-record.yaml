@@ -58,6 +58,9 @@
 # R156: recon-without-spec reads 27 runs over 26 tasks (R155: 16; W1-T18649 twice), and ten of those tasks shipped.
 # #24923 (W1-T17447, 00:59Z) ledgers an unlocatable record as task_record.absent, which names the absence but delivers no record.
 # W1-T18650, W1-T18877, W1-T18511 and W1-T19512 each ask a later rung to retrieve the private record. No discharge (DR-18(i)).
+# R157: recon-without-spec reads 2 runs (W1-T18905, W1-T19578; R156: 27), and W1-T18905 shipped #25005. Scout-task
+# harvest items (W1-T19554, W1-T19557, W1-T19560, W1-T19561) still ask for an authorized ledger export or private catalog
+# citation. No discharge is claimed (DR-18(i)); the falsifier does not match.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

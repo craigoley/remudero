@@ -40,26 +40,15 @@ export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
 export const PLAN_MOVE_STAND_DOWN = "plan.move.stand_down";
 export const PLAN_MOVE_JANITOR_STEP = "plan.move.janitor_step";
 
-/**
- * W1-T14870: refusals that only record where a record already is (landed, retired, moved, closed, or bound to another
- * repository) are counted by reason in the stand-down row, never listed. On the real plan they are about 5,300 of
- * 5,400 refusals, and listing each made one row about 225 KB, enough for rotation's byte shed to evict other steps'
- * rows. Every other refusal is listed by id with its reason, so a record that could move and does not is named. The
- * mover's own none answer still lists every refusal.
- */
-export const COUNTED_ONLY_REFUSALS: ReadonlySet<string> = new Set(["merged", "retired", "already_moved", "not_open", "target_not_bound"]);
-
-/** The stand-down row's refusal fields: the listed refusals and every refusal's count by reason, in reason order. */
+/** The stand-down row lists every refusal and its counts in reason order. */
 export function standDownRefusals(refusals: unknown): Json {
   if (!Array.isArray(refusals)) return {};
   const counts = new Map<string, number>();
-  const listed: Json[] = [];
   for (const refusal of refusals) {
     const reason = refusal !== null && typeof refusal === "object" && typeof (refusal as Json).reason === "string" ? String((refusal as Json).reason) : "unknown";
     counts.set(reason, (counts.get(reason) ?? 0) + 1);
-    if (!COUNTED_ONLY_REFUSALS.has(reason)) listed.push(refusal as Json);
   }
-  return { refusals: listed, refused_by_reason: Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b))) };
+  return { refusals, refused_by_reason: Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b))) };
 }
 /** BACKSTOP: a mover child that never answers is killed, so the in-flight guard frees; the next step converges. */
 export const PLAN_TASK_MOVE_CHILD_TIMEOUT_MS = 30 * 60_000;

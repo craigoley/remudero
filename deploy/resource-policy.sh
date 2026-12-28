@@ -58,7 +58,10 @@ RMD_BUILD_CPU_SHARES="${RMD_BUILD_CPU_SHARES:-512}" # the operator session's wei
 # org.systemd.property.MemoryHigh, which runc's systemd cgroup driver hands to the container's scope
 # unit; Docker keeps it in HostConfig.Annotations, where the W1-T4267 drift check reads it back.
 RMD_HOST_RESERVE_MIB="${RMD_HOST_RESERVE_MIB:-${RMD_HOST_OVERHEAD_MIB}}"
-RMD_MEMORY_WEIGHTS="${RMD_MEMORY_WEIGHTS:-remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2}"
+# The default fleet is every non-retired daemon in .remudero/daemon-instances.yaml plus remudero-serve.
+RMD_MEMORY_WEIGHTS="${RMD_MEMORY_WEIGHTS:-remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2 \
+remudero-ops-daemon=2 remudero-oleyarcade-daemon=2 remudero-wreckterra-daemon=2 remudero-askthebot-daemon=2 \
+remudero-wordisles-daemon=2 remudero-wildtrails-daemon=2 remudero-neondrift-daemon=2}"
 # Observed steady working sets plus headroom (MiB): core 4.5 GB main + one 3.5 GB tsc run; serve
 # ~5 GB before #10349; console ~1.5 GB; site ~1 GB. SITE IS SIZED BY ITS RESTART LINE, NOT ITS
 # WORKING SET (2026-10-15): the daemon's memory governor restarts at daemonMemory.restartShare 0.5
@@ -277,7 +280,7 @@ resource_policy_tuned_high() {
 # peaks fit, the formula governs and the limits shrink to it. The only other exception is an unreadable
 # MemTotal, where there is no budget to share and the caller keeps today's arithmetic. Whenever the
 # formula holds, its invariant is per container: its limit plus the other containers' peaks equals the
-# budget, so any one container at its limit beside the rest at their peaks fits the host. The four limits
+# budget, so any one container at its limit beside the rest at their peaks fits the host. The limits
 # are NOT disjoint shares and are not meant to sum to the host.
 
 # The full id of running container $1. W1-T19065: the tuner reads the policy several times a tick, so it lists the running

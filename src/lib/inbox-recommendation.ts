@@ -48,8 +48,10 @@ export interface StoredRecommendation extends InboxRecommendation {
   /** The repository and fixed main commit the writer read this advice against; absent from a legacy entry, which proves neither. */
   repository?: string;
   sourceCommit?: string;
-  /** The task record's blob on main the fingerprint was taken over; absent when the item names no task. */
+  /** The task record's file blob on main; absent when the item names no task. */
   shardBlob?: string;
+  /** The task's independently stable identity when its record lives in the monolith. */
+  recordIdentity?: string;
 }
 
 /** A recommendation as the inbox serves it: the route is attached here, never stored. */
@@ -154,12 +156,14 @@ function servedFields(r: InboxRecommendation): InboxRecommendation {
   };
 }
 
-/** What one captured pass of the selected repository says is current: each shard task's blob, and the tasks that
- *  live in the plan monolith. Read from {@link recommendationSourcePath}, never from the recommendation store. */
+/** What one captured pass of the selected repository says is current: each task's shard blob or monolith row hash,
+ *  and the monolith task ids. Read from {@link recommendationSourcePath}, never from the recommendation store. */
 export interface RecommendationQualification {
   repository: string;
   commit: string;
   tasks: Record<string, string>;
+  /** Whole-file Git blobs retained for the store's historical shardBlob field. */
+  taskBlobs?: Record<string, string>;
   monolith: string[];
 }
 
@@ -170,24 +174,27 @@ export function recommendationSourcePath(stateDir: string): string {
 /** The writer's last captured source, or undefined when none is readable or well shaped. */
 export function readRecommendationSource(stateDir: string): RecommendationQualification | undefined {
   const raw = readJsonObject<unknown>(recommendationSourcePath(stateDir));
-  const { repository, commit, tasks, monolith } = raw as Partial<Record<keyof RecommendationQualification, unknown>>;
+  const { repository, commit, tasks, taskBlobs, monolith } = raw as Partial<Record<keyof RecommendationQualification, unknown>>;
   if (typeof repository !== "string" || repository === "" || typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit)) return undefined;
   if (!tasks || typeof tasks !== "object" || Array.isArray(tasks) || !Object.values(tasks).every((b) => typeof b === "string")) return undefined;
   if (!isStringArray(monolith)) return undefined;
-  return { repository, commit, tasks: tasks as Record<string, string>, monolith };
+  if (taskBlobs !== undefined && (!taskBlobs || typeof taskBlobs !== "object" || Array.isArray(taskBlobs) || !Object.values(taskBlobs).every((b) => typeof b === "string"))) return undefined;
+  return { repository, commit, tasks: tasks as Record<string, string>, ...(taskBlobs ? { taskBlobs: taskBlobs as Record<string, string> } : {}), monolith };
 }
 
 /** The qualification narrowed to the given proposals' tasks, so the persisted stores carry only what they cite. */
 export function narrowQualification(source: RecommendationQualification, proposalIds: Iterable<string>): RecommendationQualification {
   const tasks: Record<string, string> = {};
+  const taskBlobs: Record<string, string> = {};
   const monolith = new Set<string>();
   for (const id of proposalIds) {
     const taskId = recommendationTaskId(id);
     if (taskId === undefined) continue;
     if (source.tasks[taskId] !== undefined) tasks[taskId] = source.tasks[taskId]!;
+    if (source.taskBlobs?.[taskId] !== undefined) taskBlobs[taskId] = source.taskBlobs[taskId]!;
     if (source.monolith.includes(taskId)) monolith.add(taskId);
   }
-  return { repository: source.repository, commit: source.commit, tasks, monolith: [...monolith] };
+  return { repository: source.repository, commit: source.commit, tasks, ...(source.taskBlobs ? { taskBlobs } : {}), monolith: [...monolith] };
 }
 
 /** The item's current recommendation with its route, or undefined: none stored, a changed source, a fleet item, or no
@@ -205,7 +212,8 @@ export function recommendationFor(proposal: { id: string; summary: string }, lan
     if (stored.repository !== source.repository) return undefined;
   } else {
     currentBlob = source.tasks[taskId];
-    if (currentBlob !== undefined ? stored.shardBlob !== currentBlob : stored.shardBlob !== undefined || !source.monolith.includes(taskId) || stored.sourceCommit !== source.commit) return undefined;
+    const storedIdentity = source.monolith.includes(taskId) ? stored.recordIdentity : stored.shardBlob;
+    if (currentBlob !== undefined ? storedIdentity !== currentBlob : stored.shardBlob !== undefined || !source.monolith.includes(taskId) || stored.sourceCommit !== source.commit) return undefined;
   }
   if (stored.sourceFingerprint !== recommendationFingerprint(proposal, lane, currentBlob)) return undefined;
   const route = optionAction(stored.action, lane, proposal.id);
@@ -233,7 +241,7 @@ export interface RecommendationEvidence {
 export interface PinnedRecommendationEvidence extends RecommendationEvidence {
   repository: string;
   commit: string;
-  /** Every shard task's blob and the plan-monolith task ids, at the pinned commit. */
+  /** Every task's shard blob or monolith row hash, and the plan-monolith task ids, at the pinned commit. */
   qualification(): Promise<RecommendationQualification>;
   /** Throws when the selected repository's main moved off the pinned commit. With `reading`, a main that only moved
    *  forward is accepted while the named task's record is unchanged (no task: any forward move). */
@@ -279,14 +287,16 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
       const commit = (await git(["rev-parse", "--verify", "origin/main^{commit}"])).trim();
       if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("recommendation source commit is unreadable");
       const at = evidenceAt(git, plan, commit);
-      // Include monolith records with their actual immutable blob, so unchanged IDs cannot certify changed text.
+      // Hash each monolith record independently, so sibling edits cannot invalidate an unchanged task.
       const recordsAt = async (ref: string) => {
         const shards = await evidenceAt(git, plan, ref).shards();
         const listing = await git(["ls-tree", ref, "--", plan.planMonolith]);
         const monolith: string[] = [];
+        let monolithBlob: string | undefined;
         if (listing.trim() !== "") {
           const match = /^\d+ blob ([0-9a-f]{40})\t([^\n]+)\n?$/.exec(listing);
           if (!match || match[2] !== plan.planMonolith) throw new Error("recommendation source monolith identity is unreadable");
+          monolithBlob = match[1];
           const parsed: unknown = parseYaml(await git(["show", ref + ":" + plan.planMonolith]));
           if (!Array.isArray(parsed)) throw new Error("recommendation source monolith is malformed");
           const seen = new Set<string>();
@@ -294,10 +304,10 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
             const id: unknown = row && typeof row === "object" ? row.id : undefined;
             if (typeof id !== "string" || !/^[A-Z][A-Z0-9]*-T[A-Za-z0-9]+$/.test(id) || seen.has(id)) throw new Error("recommendation source monolith task identity is malformed");
             seen.add(id);
-            if (!shards.has(id)) { monolith.push(id); shards.set(id, { path: plan.planMonolith, blob: match[1]! }); }
+            if (!shards.has(id)) { monolith.push(id); shards.set(id, { path: plan.planMonolith, blob: createHash("sha256").update(JSON.stringify(row)).digest("hex") }); }
           }
         }
-        return { shards, monolith };
+        return { shards, monolith, monolithBlob };
       };
       let pendingRecords: ReturnType<typeof recordsAt> | undefined;
       const records = () => pendingRecords ??= recordsAt(commit);
@@ -323,9 +333,13 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
         },
         qualification: async () => {
           const tasks: Record<string, string> = {};
-          const { shards, monolith } = await records();
-          for (const [id, shard] of shards) tasks[id] = shard.blob;
-          return { repository: selected.repository, commit, tasks, monolith };
+          const taskBlobs: Record<string, string> = {};
+          const { shards, monolith, monolithBlob } = await records();
+          for (const [id, shard] of shards) {
+            tasks[id] = shard.blob;
+            taskBlobs[id] = monolith.includes(id) ? monolithBlob ?? shard.blob : shard.blob;
+          }
+          return { repository: selected.repository, commit, tasks, taskBlobs, monolith };
         },
         assertUnchanged: async (reading) => {
           await assertRepository();
@@ -532,6 +546,8 @@ interface CurrentItem {
   proposal: { id: string; summary: string };
   lane: InboxOptionLane;
   shard?: { path: string; blob: string };
+  sourceBlob?: string;
+  recordIdentity?: string;
   fingerprint: string;
 }
 
@@ -564,7 +580,9 @@ function importSeedOnce(deps: RecommendationBackfill, items: Map<string, Current
       action: r.action, ...(typeof r.text === "string" ? { text: r.text } : {}), why: r.why, evidence: r.evidence, obsolete: r.obsolete,
       ...(typeof r.group === "string" ? { group: r.group } : {}),
       generatedAt: typeof r.generatedAt === "string" ? r.generatedAt : (deps.clock ?? systemClock).iso(),
-      source: "operator-session-seed", ...stamp, sourceFingerprint: item.fingerprint, ...(item.shard ? { shardBlob: item.shard.blob } : {}),
+      source: "operator-session-seed", ...stamp, sourceFingerprint: item.fingerprint,
+      ...(item.shard ? { shardBlob: item.sourceBlob ?? item.shard.blob,
+        ...(item.recordIdentity !== item.sourceBlob ? { recordIdentity: item.recordIdentity } : {}) } : {}),
     };
     imported.push(id);
   }
@@ -656,14 +674,19 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
     const taskId = recommendationTaskId(proposal.id);
     const shard = taskId === undefined ? undefined : shards.get(taskId);
     if (captured && taskId !== undefined && captured.tasks[taskId] === undefined && !captured.monolith.includes(taskId)) continue;
-    items.set(proposal.id, { proposal, lane, ...(shard ? { shard } : {}), fingerprint: recommendationFingerprint(proposal, lane, shard?.blob) });
+    const recordIdentity = shard?.blob;
+    items.set(proposal.id, { proposal, lane, ...(shard ? { shard } : {}),
+      ...(shard ? { sourceBlob: captured?.taskBlobs?.[taskId!] ?? shard.blob, recordIdentity } : {}),
+      fingerprint: recommendationFingerprint(proposal, lane, recordIdentity) });
   }
   const path = recommendationStorePath(deps.stateDir);
   const store = readRecommendationStore(path);
   for (const [id, stored] of Object.entries(store)) {
     const item = items.get(id);
-    if (item && recommendationTaskId(id) !== undefined && stored?.shardBlob !== item.shard?.blob) {
-      // Keep historical bytes until a new qualified answer replaces them; current readers already omit the old blob.
+    const taskId = recommendationTaskId(id);
+    const storedIdentity = captured?.monolith.includes(taskId ?? "") ? stored?.recordIdentity : stored?.shardBlob;
+    if (item && taskId !== undefined && storedIdentity !== item.recordIdentity) {
+      // Keep historical bytes until a new qualified answer replaces them; current readers already omit the old record.
       tick.dropped += 1;
     }
   }
@@ -741,7 +764,8 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
       action: a.action, ...(typeof a.text === "string" && a.text.trim() !== "" ? { text: a.text } : {}), why: a.why, evidence: a.evidence, obsolete: a.obsolete,
       ...(typeof a.group === "string" && a.group.trim() !== "" ? { group: a.group } : {}),
       generatedAt: (deps.clock ?? systemClock).iso(), source: "writer", ...stamp,
-      sourceFingerprint: item.fingerprint, ...(item.shard ? { shardBlob: item.shard.blob } : {}),
+      sourceFingerprint: item.fingerprint, ...(item.shard ? { shardBlob: item.sourceBlob ?? item.shard.blob,
+        ...(item.recordIdentity !== item.sourceBlob ? { recordIdentity: item.recordIdentity } : {}) } : {}),
     };
     writeAtomic(path, JSON.stringify(latest, null, 2) + "\n");
     tick.written += 1;

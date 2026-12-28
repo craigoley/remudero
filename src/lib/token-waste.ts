@@ -13,6 +13,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { loadConfig } from "./config.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { CLAUDE_TRANSCRIPTS_REL, workerClaudeCredentialDir } from "./worker-home.js";
 import { FOUNDRY_CLAUDE_PRICES, OPENWEIGHT_PRICES } from "./worker-provider.js";
@@ -300,6 +301,8 @@ export interface TokenWasteRun {
   /** Set only for fix rounds: the directory `fix.done` recorded, `null` when it recorded none. Such a
    *  round is matched by this alone: going by its run id would be a guess. */
   worktreeDir?: string | null;
+  /** W1-T19588: the Codex threads of the run. Their rollouts are read beside its Claude sessions, under the same cap. */
+  codexThreads?: readonly string[];
 }
 
 const projectSuffix = (dirName: string): string => `-${dirName.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -341,11 +344,35 @@ function reviewSnapshotTranscripts(transcriptsDir: string, projects: readonly st
   return paths;
 }
 
+/** Where Codex keeps the rollout of each thread: the configured home, as its workers get it. */
+export function workerCodexHome(): string {
+  let configured: string | undefined;
+  try {
+    configured = loadConfig().workerProviders?.codexHome;
+  } catch (error) {
+    void error; // deliberate: a host without a readable config runs Codex from the default home below.
+  }
+  return configured ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+}
+
+/** Every rollout by its thread. The file name ends in the thread's id: `rollout-<time>-<thread>.jsonl`. */
+function codexRollouts(home: string): Map<string, string> {
+  const dir = join(home, "sessions");
+  return new Map((readdirSync(dir, { recursive: true }) as string[]).flatMap((name) => {
+    const thread = /rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([^/]+)\.jsonl$/.exec(name)?.[1];
+    return thread === undefined ? [] : [[thread, join(dir, name)] as const];
+  }));
+}
+
+/** What a caller is handed for each run: the text of its transcripts and the sessions they are of, or why they weren't read. */
+export type RunTranscripts = { texts: readonly string[]; sessions: ReadonlySet<string> } | { reason: string };
+
 /** Measure `runs` (give them newest first) and fold them by class. `bytesLeft` falls only for a run that
  *  fits, so a run past the remaining budget is skipped and a later, smaller run that fits is still measured. */
 export function reportTokenWaste(
   runs: readonly TokenWasteRun[],
-  opts: { transcriptsDir?: string; maxBytes?: number; ledgeredSessionIds?: ReadonlySet<string> } = {},
+  opts: { transcriptsDir?: string; codexHome?: string; maxBytes?: number; ledgeredSessionIds?: ReadonlySet<string>;
+    onTranscripts?: (runId: string, read: RunTranscripts) => void } = {},
 ): TokenWasteReport {
   const transcriptsDir = opts.transcriptsDir ?? workerTranscriptsDir();
   const maxBytes = opts.maxBytes ?? TOKEN_WASTE_MAX_BYTES;
@@ -361,12 +388,15 @@ export function reportTokenWaste(
   const classes = new Map<string, WasteClassTotals>();
   const attributed = new Set<string>(); // transcript file names are session ids
   let snapshots: Map<string, string | null> | undefined;
+  let rollouts: Map<string, string> | undefined;
   // A fix round run inside one of its build run's own directories is already measured by that run.
   const runDirs = new Set(runs.filter((r) => r.worktreeDir === undefined).map((r) => `run-${r.runId}`));
   const ofListedRun = (dir: string): boolean => runDirs.has(dir) || runDirs.has(dir.replace(DERIVED_RUN_DIR, ""));
   const measured = runs.filter((r) => !r.worktreeDir || !ofListedRun(basename(r.worktreeDir))).map((input): RunWaste => {
     const { runId, taskClass, reviewSessionIds } = input;
     let run: RunWaste;
+    let texts: string[] | undefined;
+    const sessions = new Set<string>();
     try {
       const paths = storeError ? [] : runTranscriptPaths(transcriptsDir, projects, input, runDirs);
       if (!storeError && paths.length === 0 && reviewSessionIds?.length) {
@@ -376,8 +406,15 @@ export function reportTokenWaste(
           if (path) paths.push(path);
         }
       }
+      for (const thread of input.codexThreads ?? []) {
+        const path = (rollouts ??= codexRollouts(opts.codexHome ?? workerCodexHome())).get(thread);
+        if (path === undefined) continue; // the caller sees that the session is missing
+        paths.push(path);
+        sessions.add(thread);
+      }
       // Noted before reading: a matched run past the cap or unreadable is unmeasured, not unattributed.
-      for (const path of paths) attributed.add(basename(path, ".jsonl"));
+      for (const path of paths) sessions.add(basename(path, ".jsonl"));
+      for (const session of sessions) attributed.add(session);
       const bytes = paths.reduce((sum, path) => sum + statSync(path).size, 0);
       if (input.worktreeDir === null) run = { runId, state: "unmeasured", reason: "no recorded worktree directory" };
       else if (storeError) run = { runId, state: "unmeasured", reason: storeError };
@@ -388,11 +425,14 @@ export function reportTokenWaste(
       } else {
         bytesLeft -= bytes;
         budget.bytesRead += bytes;
-        run = measureRunWaste(runId, paths.map((path) => readFileSync(path, "utf8")));
+        texts = paths.map((path) => readFileSync(path, "utf8"));
+        run = measureRunWaste(runId, texts);
       }
     } catch (error) {
       run = { runId, state: "unmeasured", reason: `transcript unreadable: ${(error as Error).message}` };
     }
+    if (texts !== undefined) opts.onTranscripts?.(runId, { texts, sessions });
+    else if (run.state === "unmeasured") opts.onTranscripts?.(runId, { reason: run.reason.split(":")[0]! });
     const totals = classes.get(taskClass) ?? { taskClass, measuredRuns: 0, unmeasuredRuns: 0, unmeasuredReasons: [], patterns: {} };
     classes.set(taskClass, totals);
     if (run.state === "unmeasured") {

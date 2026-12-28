@@ -1,5 +1,6 @@
 /** Repository maintenance cadence; legacy reaper exports are unreachable from production dispatch. */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
@@ -10,6 +11,7 @@ import { type Clock, clockFromMillisFn, systemClock } from "./clock.js";
 import { readNamespaceBootMs } from "./dispatch-claim.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, readFileIfExists } from "./fs-race-safe.js";
+import { parseProcStat } from "./host-memory-ledger.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 
 /** How old an unreachable object must be before it is eligible. The SECOND of the two barriers:
@@ -1008,6 +1010,11 @@ function completeMaintenanceSurvey(survey: MaintenanceSurvey): boolean {
     Number.isSafeInteger(survey.activeLanes) && survey.activeLanes >= 0;
 }
 
+/** Deferrals that end by themselves once the daemon is idle. Low disk or a lock held elsewhere may not. */
+const FULL_GC_NEEDS_QUIET = "full GC requires quiet admission";
+const INCREMENTAL_LOAD_LIMIT = "incremental load limit";
+const LOAD_DEFERRALS: readonly string[] = [FULL_GC_NEEDS_QUIET, INCREMENTAL_LOAD_LIMIT];
+
 export function decideRepositoryMaintenance(
   survey: MaintenanceSurvey, state: MaintenanceState, policy: MaintenancePolicy, now: number,
 ): { verdict: "healthy" | "incremental-due" | "full-gc-due" | "deferred";
@@ -1021,14 +1028,14 @@ export function decideRepositoryMaintenance(
   if (survey.disk !== "healthy") return decision("deferred", `disk verdict ${survey.disk}`);
   if (survey.gcLog !== null) {
     if (survey.activeLanes === 0 && !survey.queueBusy) return decision("full-gc-due", "persistent Git failure marker");
-    if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "full GC requires quiet admission");
+    if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", FULL_GC_NEEDS_QUIET);
     // W1-T10750: a store that is never fully quiet is not starved. The incremental pass runs under its normal
     // load limit, and once the marker has outlived one maintenance interval the full gc is admitted beside the lanes —
     // its prune window never reaches past the oldest live consumer, so it deletes nothing a lane can still name.
     if (now - (state.gcLogSince ?? now) >= policy.intervalMs) return decision("full-gc-due", "quiet admission starved past the maintenance interval");
     return decision("incremental-due", "incremental maintenance beside a persistent Git failure marker");
   }
-  if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", "incremental load limit");
+  if (survey.activeLanes > policy.maxActiveLanes) return decision("deferred", INCREMENTAL_LOAD_LIMIT);
   return decision("incremental-due", "daily incremental maintenance due");
 }
 
@@ -1047,6 +1054,41 @@ export function readMaintenanceState(path: string): MaintenanceState {
   return state;
 }
 
+/** The object stores a daemon keeps tidy, each with the file its maintenance state lives in. */
+export function maintenanceStores(root: string): Array<{ repo: string; statePath: string }> {
+  const repos = new Set<string>();
+  const reposRoot = join(root, "repos");
+  if (existsSync(reposRoot)) {
+    for (const name of readdirSync(reposRoot)) {
+      const repo = join(reposRoot, name);
+      if (existsSync(join(repo, ".git"))) repos.add(repo);
+    }
+  }
+  const daemonRepo = join(root, "remudero");
+  if (existsSync(join(daemonRepo, ".git"))) repos.add(daemonRepo);
+  return [...repos].map((repo) => ({ repo,
+    statePath: join(root, "state", `repository-maintenance-${createHash("sha256").update(repo).digest("hex").slice(0, 16)}.json`) }));
+}
+
+/** When a resting daemon should be up again to retry a failed tidy-up, over all its stores. Maintenance runs only inside a
+ *  daemon, so without this a store that failed just before the daemon parked waits for the next day's wake. The wait doubles
+ *  with every failure and has no ceiling: a store that keeps failing soon costs no more than that daily wake. */
+export function maintenanceRetryDueAt(root: string, policy: Pick<MaintenancePolicy, "backoffMs">): number | undefined {
+  let due: number | undefined;
+  for (const { statePath } of maintenanceStores(root)) {
+    let state: MaintenanceState;
+    try { state = readMaintenanceState(statePath); } catch {
+      // The rung reads the same file on every tick and reports one it cannot read; that is no reason to stay up.
+      continue;
+    }
+    const awaited = state.lastOutcome === "fail" || (state.lastOutcome === "defer" && LOAD_DEFERRALS.includes(state.lastReason ?? ""));
+    if (state.failures === 0 || state.lastFailure === undefined || !awaited) continue;
+    const at = Math.max(state.nextEligibleAt, state.nextSurveyAt, state.lastFailure + policy.backoffMs * 2 ** (state.failures - 1));
+    due = Math.min(due ?? at, at);
+  }
+  return due;
+}
+
 function saveMaintenanceState(path: string, state: MaintenanceState): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
@@ -1057,8 +1099,35 @@ function saveMaintenanceState(path: string, state: MaintenanceState): void {
 export type MaintenanceChild = { ok: true; stdout: string; warned?: true } |
   { ok: false; timedOut: boolean; error: string };
 
+/** The CPU time a process group has used so far, or undefined where `/proc` cannot say. */
+export function processGroupCpu(pgid: number, proc = "/proc"): number | undefined {
+  let names: string[];
+  try { names = readdirSync(proc); } catch {
+    // No /proc (macOS), or none we may read: progress is unknown either way, so the time limit alone decides, as it always did.
+    return undefined;
+  }
+  let spent: number | undefined;
+  for (const name of names) {
+    if (!/^[0-9]+$/.test(name)) continue;
+    let raw: string;
+    try { raw = readFileSync(join(proc, name, "stat"), "utf8"); } catch {
+      // It ended while it was read, and its parent now holds its time. One we may not read is not ours: git runs as this user.
+      continue;
+    }
+    if (Number(raw.slice(raw.lastIndexOf(") ") + 2).split(" ")[2]) !== pgid) continue;
+    const cpu = parseProcStat(raw)?.cpu;
+    if (cpu !== undefined) spent = (spent ?? 0) + cpu.own + cpu.waited;
+  }
+  return spent;
+}
+
+/** Lets a child outlive `timeoutMs` for as long as each such stretch used CPU, up to `maxMs` in all. */
+export interface MaintenanceExtension { maxMs: number; cpu?: (pgid: number) => number | undefined; clock?: Clock }
+
 /** A private process group bounds Git and its descendants; Git owns the database lock. */
-export function runMaintenanceGit(repo: string, args: readonly string[], timeoutMs: number): Promise<MaintenanceChild> {
+export function runMaintenanceGit(
+  repo: string, args: readonly string[], timeoutMs: number, extend?: MaintenanceExtension,
+): Promise<MaintenanceChild> {
   return new Promise((resolve) => {
     const grouped = process.platform !== "win32";
     // Git can return zero when another maintainer owns its database lock. Its default
@@ -1090,7 +1159,23 @@ export function runMaintenanceGit(repo: string, args: readonly string[], timeout
     });
     child.on("error", (error) => { spawnError = error.message; });
     // W1-T9651: the group is signalled at a loop-available budget, so a held loop never stops a finished git.
-    const bound = boundChildByLoopTime({ kill: (kind) => (signal(kind as NodeJS.Signals), true) }, timeoutMs, { escalateAfterMs: 1000 });
+    // A stopped gc keeps none of its work, so on a busy host a large store could never finish inside one fixed limit.
+    const clock = extend?.clock ?? systemClock;
+    const startedAt = clock.now();
+    let spent = 0;
+    const stillWorking = (): boolean => {
+      if (!extend || child.pid === undefined || clock.now() - startedAt + timeoutMs > extend.maxMs) return false;
+      const now = (extend.cpu ?? processGroupCpu)(child.pid);
+      if (now === undefined || now === spent) return false;
+      spent = now;
+      return true;
+    };
+    const arm = (): ReturnType<typeof boundChildByLoopTime> => boundChildByLoopTime({ kill: (kind) => {
+      if (kind === "SIGTERM" && stillWorking()) { bound.cancel(); bound = arm(); }
+      else signal(kind as NodeJS.Signals);
+      return true;
+    } }, timeoutMs, { escalateAfterMs: 1000 });
+    let bound = arm();
     child.on("close", (code) => {
       process.removeListener("exit", teardown);
       const timedOut = bound.timedOut;
@@ -1320,7 +1405,7 @@ export async function runRepositoryMaintenance(
     let result: MaintenanceChild;
     maintenanceCommandsRunning++;
     try {
-      result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs);
+      result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs, { maxMs: policy.intervalMs });
     } finally {
       maintenanceCommandsRunning--;
     }

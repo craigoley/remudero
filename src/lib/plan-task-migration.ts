@@ -374,8 +374,8 @@ function credited(pr: MergedPull, tasks: Plan["byId"]): string[] {
   return task && pr.changedPaths && refusesAsPlanOnly(task, pr.changedPaths) ? ids.filter(id => id !== branch) : ids;
 }
 const runRefOwner = (ref: string) => ref.startsWith("refs/heads/") ? taskIdFromRunBranch(ref.slice(11)) : undefined;
-const ownedByOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
-  open.some(pr => taskIdsNamedByPull(String(pr.headRefName), String(pr.body)).includes(id) || page(pr.files).nodes.some(file => paths.includes(String(file.path))));
+const owningOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
+  open.find(pr => taskIdsNamedByPull(String(pr.headRefName), String(pr.body)).includes(id) || page(pr.files).nodes.some(file => paths.includes(String(file.path))));
 
 /** Whether `id` is owned: a dispatch claim or run branch names it, or an open pull request names it by its run branch or
  *  `Remudero-Task:` trailer, or edits one of `paths` (the record's own shard). An open pull request that only edits the
@@ -385,17 +385,20 @@ const ownedByOpenPull = (id: string, paths: readonly string[], open: Json[]) =>
 export function taskOwned(id: string, paths: readonly string[], remote: Map<string, string>, open: Json[]): boolean {
   if (remote.has(`refs/rmd-dispatch/${id}`)) return true;
   for (const ref of remote.keys()) if (runRefOwner(ref) === id) return true;
-  return ownedByOpenPull(id, paths, open);
+  return owningOpenPull(id, paths, open) !== undefined;
 }
 
-function indexedOwnership(remote: ReadonlyMap<string, string>) {
-  const runOwners = new Set<string>();
+function indexedOwner(remote: ReadonlyMap<string, string>) {
+  const runOwners = new Map<string, string>();
   for (const ref of remote.keys()) {
     const id = runRefOwner(ref);
-    if (id !== undefined) runOwners.add(id);
+    if (id !== undefined && !runOwners.has(id)) runOwners.set(id, ref.slice("refs/heads/".length));
   }
-  return (id: string, path: string, open: Json[]) =>
-    remote.has(`refs/rmd-dispatch/${id}`) || runOwners.has(id) || ownedByOpenPull(id, [path], open);
+  return (id: string, path: string, open: Json[]): number | string | undefined => {
+    const claim = `refs/rmd-dispatch/${id}`;
+    if (remote.has(claim)) return claim;
+    return runOwners.get(id) ?? (owningOpenPull(id, [path], open)?.number as number | undefined);
+  };
 }
 
 export interface PreviewState {
@@ -600,12 +603,13 @@ async function filingRanks(root: string, commit: string, dirs: readonly string[]
  */
 export interface AnswerRestsOn { publicPaths: string[]; opsPaths: string[]; owners: string[]; reservations: string[]; pulls: OwningPull[]; openIds: string[] }
 export interface OwningPull { number: number; head: string; names: string[] }
+type MigrationRefusal = { id: string; reason: string; owner?: number | string; referrer?: string };
 
 /** The preview's whole answer, before it is printed; `permission` is never granted. W1-T14345: `batch` is every task
  *  one move step may carry, oldest filing first; `candidate` is its first. */
 export interface MigrationSelection {
   outcome: "candidate" | "none"; permission: "not_granted"; publicCommit: string; opsCommit: string;
-  controls: Json; candidate: Json | undefined; batch: Json[]; refused: Array<{ id: string; reason: string }>;
+  controls: Json; candidate: Json | undefined; batch: Json[]; refused: MigrationRefusal[];
   /** Set only on `none`, and only when no refusal rests on a file outside the plan. */
   restsOn?: AnswerRestsOn;
 }
@@ -687,16 +691,16 @@ export async function citingFiles(root: string, commit: string, ids: readonly st
 
 /** A lead is blocked by any refused namer it reaches other than itself. Propagate at most two distinct witnesses per
  * record: even in a cycle, one of two must be someone other than the lead. */
-function leadsWithRefusedNamers(leadsByNamer: ReadonlyMap<string, readonly string[]>, refusedNamers: ReadonlySet<string>): Set<string> {
+function refusedNamerByLead(leadsByNamer: ReadonlyMap<string, readonly string[]>, refusedNamers: ReadonlySet<string>): Map<string, string> {
   const witnesses = new Map<string, string[]>();
-  const blocked = new Set<string>();
+  const blocked = new Map<string, string>();
   for (const refused of refusedNamers) {
     const queue = [refused];
     for (const id of queue) {
       const seen = witnesses.get(id) ?? witnesses.set(id, []).get(id)!;
       if (seen.length === 2 || seen.includes(refused)) continue;
       seen.push(refused);
-      if (id !== refused) blocked.add(id);
+      if (id !== refused && !blocked.has(id)) blocked.set(id, refused);
       for (const lead of leadsByNamer.get(id) ?? []) queue.push(lead);
     }
   }
@@ -717,11 +721,11 @@ export async function selectPlanTaskMigration(
   const judge = liveHeadJudge(o, { public: pub.paths, ops: ops.paths });
   const tasks = pub.plan.byId;
   const initial = await readState(o, publicRefs, opsRefs, { reader }), knownMerged = new Set(initial.recent.flatMap(pr => credited(pr, tasks)));
-  const initiallyOwned = indexedOwnership(publicRefs);
+  const initialOwner = indexedOwner(publicRefs);
   await judge(initial, []);
   // A positive search control is an actual known run PR, not an invented task or an age-based grant.
   const control = [...initial.recent].reverse().find(pr => taskIdFromRunBranch(String(pr.headRefName)) !== undefined);
-  const refused: Array<{ id: string; reason: string }> = [];
+  const refused: MigrationRefusal[] = [];
   const publicPrerequisites = publicReferences(pub.plan.tasks);
   const atBase = { commit: o.publicCommit, ids: pub.plan.byId };
   // Oldest filing first; records filed in one commit keep the reverse dispatch order the preview always read.
@@ -761,7 +765,7 @@ export async function selectPlanTaskMigration(
     const orig = pub.originals.get(t.id)!;
     if (!isHistory(t) && knownMerged.has(t.id)) return "merged";
     if (t.repo !== o.publicRepo.split("/")[1]) return "target_not_bound";
-    if (initiallyOwned(t.id, orig.path, initial.open)) return "owned";
+    if (initialOwner(t.id, orig.path, initial.open) !== undefined) return "owned";
     if (!orig.single || !orig.shard) return "not_single_shard";
     if (alreadyMoved(orig)) return "already_moved";
     // W1-T14858: the ops gate judges a record as moved history by its status alone, so a retired record whose status is
@@ -779,9 +783,9 @@ export async function selectPlanTaskMigration(
   }
   // A selected member already brings every namer reachable from it. A route to a permanent refusal therefore
   // cannot disappear as the batch grows. Supersession still needs the current batch, as checked in groupOf.
-  const blockedLeads = leadsWithRefusedNamers(leadsByNamer, refusedNamers);
-  /** The record's group, or undefined when any member cannot move or would leave a superseded_by unresolved in ops. */
-  const groupOf = (lead: Task): Task[] | undefined => {
+  const blockedLeads = refusedNamerByLead(leadsByNamer, refusedNamers);
+  /** The record's group, or the id of a member that refuses it or would leave a superseded_by unresolved in ops. */
+  const groupOf = (lead: Task): Task[] | string => {
     const group = new Map<string, Task>([[lead.id, lead]]);
     const queue = [lead];
     while (queue.length > 0) {
@@ -792,20 +796,21 @@ export async function selectPlanTaskMigration(
       }
     }
     const members = [...group.values()];
-    if (members.some(m => m !== lead && refusedNamers.has(m.id))) return undefined;
     const lands = (id: string) => group.has(id) || inBatch.has(id) || ops.plan.byId.has(id);
-    if (members.some(m => m.superseded_by !== undefined && !lands(m.superseded_by))) return undefined;
-    return members;
+    const blocker = members.find(m => m !== lead && refusedNamers.has(m.id)) ??
+      members.find(m => m.superseded_by !== undefined && !lands(m.superseded_by));
+    return blocker?.id ?? members;
   };
   for (const task of ordered) {
     if (inBatch.has(task.id)) continue;
     const original = pub.originals.get(task.id)!;
-    const ownershipRefusal = knownMerged.has(task.id) ? "merged" : task.repo !== o.publicRepo.split("/")[1] ? "target_not_bound" :
-      initiallyOwned(task.id, original.path, initial.open) ? "owned" : undefined;
+    const ownershipRefusal = knownMerged.has(task.id) ? "merged" : task.repo !== o.publicRepo.split("/")[1] ? "target_not_bound" : undefined;
     if (ownershipRefusal) { refused.push({ id: task.id, reason: ownershipRefusal }); continue; }
+    const owner = initialOwner(task.id, original.path, initial.open);
+    if (owner !== undefined) { refused.push({ id: task.id, reason: "owned", owner }); continue; }
     // W1-T14825: an unnamed record is a group of one, selected exactly as before.
-    const group = blockedLeads.has(task.id) ? undefined : named.has(task.id) ? groupOf(task) : [task];
-    if (group === undefined) { refused.push({ id: task.id, reason: "public_dependants" }); continue; }
+    const group = blockedLeads.get(task.id) ?? (named.has(task.id) ? groupOf(task) : [task]);
+    if (typeof group === "string") { refused.push({ id: task.id, reason: "public_dependants", referrer: group }); continue; }
     const reason = !original.single || !original.shard ? "not_single_shard" : alreadyMoved(original) ? "already_moved" : undefined;
     if (reason) { refused.push({ id: task.id, reason }); continue; }
     if (task.retirement !== undefined) {
@@ -862,14 +867,14 @@ export async function selectPlanTaskMigration(
   }
   // Independently re-read selected ownership, both source heads and each selected task's API credit before answering.
   const finalPublic = await refs(o.publicRoot, o.publicRepo), finalOps = await refs(o.opsRoot, o.opsRepo);
-  const finallyOwned = indexedOwnership(finalPublic);
+  const finalOwner = indexedOwner(finalPublic);
   for (const member of batch.length > 0 ? batch : [undefined]) {
     const last = await readState(o, finalPublic, finalOps, { id: member ? String(member.id) : undefined, control, reader });
     stable(initial, last, carried, tasks); await judge(last, carried);
     if (member && control) {
       if (!historyIds.has(String(member.id)) && searchedMerged(last, String(member.id), control, tasks)) return unknown("candidate_credit_changed");
       const task = pub.plan.byId.get(String(member.id))!;
-      if (finallyOwned(task.id, String(member.sourcePath), last.open)) return unknown("ownership_changed");
+      if (finalOwner(task.id, String(member.sourcePath), last.open) !== undefined) return unknown("ownership_changed");
     }
   }
   const candidate = batch[0];

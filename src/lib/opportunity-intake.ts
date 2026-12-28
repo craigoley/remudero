@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
+import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { systemClock, type Clock } from "./clock.js";
 import { partitionCodeqlQualityAlerts, codeqlQualityProposalId, codeqlSecurityRulePackages, CODEQL_SECURITY_OPPORTUNITY_PREFIX } from "./codeql-quality-intake.js";
 import { catalogOrigins } from "./catalog-origins.js";
@@ -27,6 +28,16 @@ import { readStandingRetroDebt, mineFollowups, followupProposalId, type LedgerRe
 import { DEFAULT_RISK_POLICY, readRiskPolicy, realRiskJudge, resolveRiskJudgeMount, type RiskJudgeInput, type RiskJudgeVerdict, type RiskPolicy } from "./risk-judge.js";
 import { loadCreditStore } from "./status.js";
 import { gateFireRatesPath } from "./gate-fire-rate.js";
+import { WorkerNotStartedError } from "./worker.js";
+
+export function opportunityRiskJudge(opts: Pick<Parameters<typeof realRiskJudge>[0], "mount" | "cwd" | "settingsFile" | "log" | "spawn">): (input: RiskJudgeInput) => Promise<RiskJudgeVerdict> {
+  const spawn = opts.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+  return realRiskJudge({ ...opts, spawn: async (args) => {
+    const result = await spawn(args);
+    if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+    return result;
+  } });
+}
 
 export interface OpportunityCandidate {
   source: "standing-debt" | "codeql-security" | "codeql-quality" | "ci-friction" | "followup" | "benchmark-readiness";
@@ -325,7 +336,7 @@ function opportunityIntakePortsOver(ws: GardenCheckout | GardenCheckoutAsync, ga
     riskJudge: (input) => {
       if (!judge) {
         const mounts = loadMounts(mountsPath(ws.root));
-        judge = realRiskJudge({ mount: mounts.machine_filing_judge ?? resolveRiskJudgeMount(mounts), cwd: ws.root, settingsFile: join(ws.root, "settings", "worker.json"), log: garden.log });
+        judge = opportunityRiskJudge({ mount: mounts.machine_filing_judge ?? resolveRiskJudgeMount(mounts), cwd: ws.root, settingsFile: join(ws.root, "settings", "worker.json"), log: garden.log });
       }
       return judge(input);
     },

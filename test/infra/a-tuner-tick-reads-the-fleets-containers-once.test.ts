@@ -87,6 +87,7 @@ function fleet(availableMib = 16_000) {
       env: {
         PATH: `${at("bin")}:${process.env.PATH}`, T: root, FAULT: fault, RMD_CGROUP_ROOT: at("cg"), RMD_VMSTAT_PATH: at("vmstat"), RMD_HOST_PSI_MEMORY_PATH: at("psi"),
         RMD_MEMINFO_PATH: at("meminfo"), RMD_RESOURCE_POLICY_REGISTRY: at("registry.yaml"), RMD_CPU_PROC_ROOT: at("proc"),
+        RMD_MEMORY_WEIGHTS: NAMES.map((name) => `${name}=2`).join(" "),
         RMD_CPU_WEIGHT_OBSERVER_CLIENT: at("bin", "observer"), RMD_MEMORY_HIGH_SUDO: "env",
       },
     });

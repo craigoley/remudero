@@ -4207,6 +4207,27 @@ export function reviewerHealthStatePath(stateDir: string): string {
   return join(stateDir, REVIEWER_HEALTH_FILENAME);
 }
 
+/** Read the existing checkpoint as evidence only; never evaluate incidents or select a review route. */
+export function reviewerHealthEvidence(stateDir: string, codeSha: string | null = loadedReviewerCodeSha()) {
+  const identity = { observe_only: true as const, reviewer_code_sha: codeSha };
+  try {
+    const text = readOptional(reviewerHealthStatePath(stateDir));
+    if (text === undefined) return { ...identity, status: "unavailable" as const, reason: "reviewer-health checkpoint absent" };
+    const saved = JSON.parse(text) as Partial<ReviewerHealthState> | null;
+    if (saved?.version !== REVIEWER_HEALTH_VERSION) throw new Error("unsupported reviewer-health checkpoint version");
+    const state = { ...emptyReviewerHealthState(), ...saved };
+    return {
+      ...identity, status: "available" as const, seeded_at: state.seededAt,
+      current: codeSha === null ? null : judgeReviewerSha(state, codeSha),
+      incident_id: state.incident?.id ?? null,
+      model_incidents: Object.values(state.modelIncidents).map(({ id, model }) => ({ id, model })),
+    };
+  } catch (error) {
+    return { ...identity, status: "unavailable" as const,
+      reason: `reviewer-health evidence unreadable (${String((error as Error)?.message ?? error)})` };
+  }
+}
+
 /** git in a directory, for the default seams: the hardened leaf, off the event loop. */
 export function gitIn(dir: string): GitText {
   const git = (args: string[]) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });

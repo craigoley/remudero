@@ -138,7 +138,8 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { OVERLAP_SHADOW_STEP, observedOverlapShadow, overlapShadowPayload, type ObservedOpenPrScope } from "./observed-overlap.js";
-import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readImplementDurationsMs, type DerivedDrainWait, type DrainWaitLane } from "./deployer.js";
+import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, freshnessRebuildState, readDrainWaitLanes, readImplementDurationsMs,
+  type DerivedDrainWait, type DrainWaitLane, type FreshnessRebuildHandoff, type FreshnessRebuildState, type PendingFreshnessRebuild } from "./deployer.js";
 import { predictRecycleWaitRuns, recycleWaitAdmits, soonestRecycleWaitRun, type RecycleWaitInput } from "./recycle-wait-admission.js";
 import { recycleLetsBuildsStay } from "./recycle-yield.js";
 import { evaluatePauseTier, isRecyclePauseDetail, type PauseTier, type PauseTierInput } from "./fleet-control.js";
@@ -1844,6 +1845,7 @@ async function compactWhenRotationLockFrees(
 }
 
 export interface DaemonDeps {
+  rebuildState?: FreshnessRebuildState;
   /** Immutable identity of the code loaded at boot, independent of later checkout changes. */
   loadedCodeSha?: string;
   /** W1-T13286: the selection-timing row's own clock, so timing never consumes a reading of `now` a decision depends on. */
@@ -1864,6 +1866,8 @@ export interface DaemonDeps {
   primaryPlanCommit?: () => string | undefined;
   repositoryMaintenanceRunning?: () => boolean;
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
+  /** When a failed tidy-up of an object store is due again; a parked daemon wakes for it. */
+  maintenanceRetryDueAtMs?: () => number | undefined;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
   /** W1-T18324: plans the operator's waiting notes on this target, whatever else is queued. */
@@ -2378,6 +2382,7 @@ export const RETRO_SHADOW_OVERRUN_MS = 60 * 60_000;
 
 interface WatchedRetro {
   startedAtMs: number;
+  startTicks: string;
   pid: number | null;
   runId: string | null;
   /** "spawned" ages from this process's spawn; "adopted" from a boot's adoption, so its age is a lower bound. */
@@ -2388,14 +2393,14 @@ interface WatchedRetro {
 /** W1-T11790: one detached retro's shadow watch: `observe` writes at most one `retro.overrun` row per retro, and its
  *  settlement writes one `retro.duration` row. `watch` returns the promise it was handed, unchanged. */
 export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Record<string, unknown>) => void): {
-  watch: <T>(settled: Promise<T>, ident: { pid?: number; runId?: string; basis: WatchedRetro["basis"] }) => Promise<T>;
+  watch: <T>(settled: Promise<T>, ident: { pid?: number; startTicks?: string; runId?: string; basis: WatchedRetro["basis"] }) => Promise<T>;
   observe: (nowMs: number) => void;
 } {
   const live = new Set<WatchedRetro>();
   return {
     watch(settled, ident) {
       const entry: WatchedRetro = {
-        startedAtMs: clock.now(), pid: ident.pid ?? null, runId: ident.runId ?? null, basis: ident.basis, overran: false,
+        startedAtMs: clock.now(), startTicks: ident.startTicks ?? "unknown", pid: ident.pid ?? null, runId: ident.runId ?? null, basis: ident.basis, overran: false,
       };
       live.add(entry);
       void settled.then(
@@ -2405,7 +2410,7 @@ export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Rec
         live.delete(entry);
         log("retro.duration", {
           age_ms: Math.max(0, clock.now() - entry.startedAtMs), ...ended, overran: entry.overran,
-          threshold_ms: RETRO_SHADOW_OVERRUN_MS, pid: entry.pid, run_id: entry.runId, basis: entry.basis,
+          threshold_ms: RETRO_SHADOW_OVERRUN_MS, pid: entry.pid, start_ticks: entry.startTicks, run_id: entry.runId, basis: entry.basis,
         });
       });
       return settled;
@@ -2416,7 +2421,7 @@ export function retroDurationWatch(clock: Clock, log: (step: string, extra?: Rec
         if (entry.overran || ageMs <= RETRO_SHADOW_OVERRUN_MS) continue;
         entry.overran = true;
         log("retro.overrun", {
-          pid: entry.pid, run_id: entry.runId, age_ms: ageMs, threshold_ms: RETRO_SHADOW_OVERRUN_MS,
+          pid: entry.pid, start_ticks: entry.startTicks, run_id: entry.runId, age_ms: ageMs, threshold_ms: RETRO_SHADOW_OVERRUN_MS,
           detached_since: fixedClock(entry.startedAtMs).iso(), basis: entry.basis,
         });
       }
@@ -5240,6 +5245,44 @@ function bootLedgerReads(live: readonly string[] = []): BootLedgerReads {
   return { live, history: live, liveRows: restartCycleLedgerRows(live).rows, archivedStarts: [], stoppedCycleRows: [] };
 }
 
+/** The daemon stays alive while the host replaces it, so the entrypoint cannot boot a second copy first. */
+export async function freshnessRebuildHandoff(input: {
+  state?: FreshnessRebuildState;
+  pending?: PendingFreshnessRebuild;
+  clock: Clock;
+  sleep: (ms: number) => Promise<void>;
+  pollIntervalMs: number;
+  interrupted: () => boolean;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}): Promise<Record<string, unknown> | undefined> {
+  const { state, pending, clock, log } = input;
+  if (!state || !pending || input.interrupted()) return undefined;
+  let handoff: FreshnessRebuildHandoff;
+  try {
+    const current = state.pending();
+    if (!current) return undefined; // the tick may have resolved the drift while the daemon drained
+    const cadenceMs = state.cadenceMs(clock.now());
+    if (cadenceMs === undefined || cadenceMs <= 0) return { ...current, lapse: "deploy cadence unobserved" };
+    const requestedAtMs = clock.now();
+    handoff = { ...current, requested_at_ms: requestedAtMs, deadline_ms: requestedAtMs + cadenceMs };
+    state.setHandoff(handoff);
+  } catch (error) {
+    return { ...pending, error: String(error), lapse: "rebuild handoff state unavailable" };
+  }
+  log("daemon.freshness_rebuild_handoff", { ...handoff, cadence_ms: handoff.deadline_ms - handoff.requested_at_ms });
+  // BACKSTOP: exactly the tick's observed interval. A take does not end the wait: the container replacement
+  // ends this process. If the backend refuses or dies, the ordinary freshness exit still follows this deadline.
+  while (clock.now() < handoff.deadline_ms) {
+    if (input.interrupted()) {
+      try { state.setHandoff(undefined); }
+      catch (error) { return { ...handoff, error: String(error), lapse: "handoff cancellation failed" }; }
+      return undefined;
+    }
+    await input.sleep(Math.min(input.pollIntervalMs, handoff.deadline_ms - clock.now()));
+  }
+  return { ...handoff, lapse: "deploy did not replace this daemon within its observed interval" };
+}
+
 /** W1-T18933: a waiting async function keeps every named argument it was called with, even one it has since replaced. So
  *  the arguments arrive in a list that is emptied, and only the loop's own current plan stays in memory. */
 export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
@@ -6316,6 +6359,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const rebuildState = deps.rebuildState ?? (heapShadowStateDir === undefined ? undefined : freshnessRebuildState(heapShadowStateDir));
   let nearLimitHeapTelemetry = deps.nearLimitHeapTelemetry;
   let nearLimitFailureReported = false;
   const nearLimitFailure = ({ reason }: { reason: unknown }): void => {
@@ -7894,15 +7938,18 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   let handoffStart: Promise<HandoffAttempt | undefined> | undefined;
   let measuredStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
+  let pendingRebuild: PendingFreshnessRebuild | undefined;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
     dispatchLatchAtMs?: number,
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
     closeDirectMergeAdmissions("freshness_exit");
+    try { pendingRebuild = rebuildState?.pending(); }
+    catch (error) { log("daemon.freshness_rebuild_handoff", { action: "state_error", reason: String(error) }); }
     // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
     // different tree for a standby to run, so never prepare a handover for the same-sha request path.
-    if (deps.handoff?.enabled() && freshness.restartRequest === undefined &&
+    if (!pendingRebuild && deps.handoff?.enabled() && freshness.restartRequest === undefined &&
         (deps.loadedCodeSha ?? freshness.oldSha) !== freshness.newSha) {
       handoffStart ??= deps.handoff.begin(freshness.newSha);
     }
@@ -7968,6 +8015,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     preparedFreshnessExit = undefined;
     sweepEndedEarly = false;
     measuredStandbyReady = undefined;
+    pendingRebuild = undefined;
     // The standby runs the code of this decision; the next one starts its own.
     void handoffStart?.then((attempt) => attempt?.abort("restart_withdrawn", "a pause outranked the decided restart"));
     handoffStart = undefined;
@@ -7978,6 +8026,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   ): Promise<DaemonSummary> => {
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     deps.takeRequestedHeapSnapshot?.();
+    const rebuildWait = await freshnessRebuildHandoff({ state: rebuildState, pending: pendingRebuild, clock: daemonClock,
+      sleep: deps.sleep, pollIntervalMs, interrupted: () => signalStop !== undefined || deps.checkStop?.() !== undefined, log });
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
     const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
@@ -7999,6 +8049,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ...(requested ? { restart_request: { origin: requested.origin, requested_at: requested.requestedAt,
         request_to_exit_ms: Math.max(0, daemonClock.now() - Date.parse(requested.requestedAt)) } } : {}) });
     log("daemon_selfrestart_for_freshness", { old_sha: freshness.oldSha, new_sha: freshness.newSha, pre_exit_pass: preExitPass,
+      ...(rebuildWait ? { rebuild_handoff_lapsed: rebuildWait } : {}),
       ...(advanceSinceMs !== undefined && advanceEvidence ? advanceEvidence : {}),
       ...(sweepEndedEarly ? { sweep_ended_early: true } : {}) });
     if (handoff && handedOff) {
@@ -8836,6 +8887,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
                       filed: result.filedCount,
                       skipped: result.skippedCount,
                       refused: result.refusedCount,
+                      ...(result.refusals?.length ? { refusals: result.refusals } : {}),
+                      ...(result.filingError === undefined ? {} : { filing_error: result.filingError }),
                       carry_refused: result.carryRefusedCount ?? 0,
                       carry_refusals: result.carryRefused ?? [],
                       git_driver: result.git?.driver ?? "none",
@@ -11124,7 +11177,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           // Twice the shortest park, or a hold that cannot be settled would keep the daemon up for its next try.
           const heldPageDueAt = () => deps.heldPageDueAtMs?.(2 * PARK_MIN_WAIT_MS);
           const heldPageDueAtMs = heldPageDueAt();
-          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity);
+          const wakeAtMs = Math.min(wait?.wakeAtMs ?? Infinity, drainedPlan?.dueAtMs ?? Infinity, productNotesReport?.dueAtMs ?? Infinity, heldPageDueAtMs ?? Infinity,
+            deps.maintenanceRetryDueAtMs?.() ?? Infinity);
           if (upFor !== undefined) staysUp(upFor);
           else if (wait!.startable !== undefined) staysUp("task_can_start", wait!.startable);
           else if (wakeAtMs - daemonClock.now() < PARK_MIN_WAIT_MS) staysUp("work_due_soon");

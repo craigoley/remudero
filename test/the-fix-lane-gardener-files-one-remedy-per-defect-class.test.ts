@@ -230,12 +230,14 @@ test("the real intervention reader batches its GraphQL reads 25 PRs at a time an
     { number: 94, headRefName: "run-unfiled-1791000000004", author: { login: "craigoley" }, createdAt: iso(-24 * 30), files: [{ path: "src/run-task.ts" }] },
   ];
   const read = await withGh(t, [
+    { when: "files(first:100)", stdout: JSON.stringify({ data: { repository: Object.fromEntries(listed.map(p => [`p${p.number}`, { files: { nodes: p.files } }])) } }) },
+    { when: "pullRequests(first:100", stdout: JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "end" }, nodes: listed.map(({ files: _files, ...p }) => p) } } } }) },
     { when: "api graphql", stdout: JSON.stringify({ data: { repository: nodes } }) },
-    { when: "pr list", stdout: JSON.stringify(listed) },
   ], async calls => {
     const r = await readOperatorInterventions({ owner: "acme", repo: "remudero" }, prs, since);
-    assert.equal(calls().filter(c => c.startsWith("api graphql")).length, 2, "26 PRs are read in two batches of at most 25");
-    assert.match(calls().find(c => c.startsWith("pr list"))!, /--repo acme\/remudero --state all/);
+    assert.equal(calls().filter(c => /\bp(1|26):/.test(c)).length, 2, "26 PRs are read in two batches of at most 25");
+    assert.deepEqual(calls().filter(c => c.includes("files(first:100)")).map(c => c.match(/number:\d+/g)), [["number:90", "number:91"]],
+      "files are read only for the operator's unfiled PRs in the window");
     return r;
   });
   assert.equal(read.ok, true);

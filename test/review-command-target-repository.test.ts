@@ -3,11 +3,18 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import { postReviewStatusGuarded } from "#src/lib/review.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import type { GatePostureOutcome, GatePostureRuntime } from "#src/lib/gate-posture.js";
+import type { RiskJudgeInput, RiskJudgeVerdict } from "#src/lib/risk-judge.js";
+import type { spawnWorker } from "#src/lib/worker.js";
+import { emptyReviewerHealthState, ingestReviewerHealthRows, reviewerHealthEvidence, reviewerHealthStatePath,
+  saveReviewerHealthState } from "#src/lib/reviewer-health.js";
 import {
   buildBaseProofDir,
   resolveReviewSubjectCheckout,
@@ -18,7 +25,6 @@ import {
   type ReviewRunResult,
 } from "#src/run-task.js";
 
-const REPO_ROOT = join(import.meta.dirname, "..");
 const CONTROLLER_HEAD = execFileSync("git", ["-C", REPO_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 
 function taskYaml(id: string, claim: string, repo = "portal"): string {
@@ -449,4 +455,146 @@ test("W1-T4204: review without --repo outside a checkout names --repo in its ref
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /pass --repo <owner>\/<repo>/);
   assert.doesNotMatch(cli.stderr, /RUN-TASK ERROR/);
+});
+
+function healthCheckpoint(root: string, regressed: boolean): void {
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const state = emptyReviewerHealthState();
+  state.seededAt = new Date().toISOString();
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    ts: state.seededAt, step: "review.posted", reviewer_code_sha: "b".repeat(40),
+    pr_url: `https://github.com/acme/portal/pull/${i + 1}`, head_sha: "baseline-head", state: "success",
+  }));
+  ingestReviewerHealthRows(state, [...rows, ...Array.from({ length: 30 }, (_, i) => ({
+    ts: state.seededAt, step: regressed ? "review.semantic_setup_refused" : "review.posted",
+    reviewer_code_sha: CONTROLLER_HEAD, pr_url: `https://github.com/acme/portal/pull/${i + 121}`,
+    head_sha: "current-head", state: "success", reason: "head-task-metadata-unavailable",
+  }))]);
+  saveReviewerHealthState(reviewerHealthStatePath(stateDir), state);
+}
+
+async function postureReview(t: TestContext, options: {
+  healthy?: boolean; regressed?: boolean; consequence?: GatePostureOutcome; productionJudge?: boolean;
+  runtime?: GatePostureRuntime & { spawn?: typeof spawnWorker };
+} = {}) {
+  const root = ownedFixtureDir(t, "review-refusal-posture").dir;
+  healthCheckpoint(root, options.regressed === true);
+  const healthPath = reviewerHealthStatePath(join(root, "state"));
+  const before = readFileSync(healthPath, "utf8");
+  const head = options.healthy ? initTargetRepo(root).head : "a".repeat(40);
+  const inputs: RiskJudgeInput[] = [];
+  const effects: string[] = [];
+  const judge = async (input: RiskJudgeInput): Promise<RiskJudgeVerdict> => {
+    inputs.push(input);
+    return { verdict: "low", confidence: 1, reasons: ["selected posture"], gateConsequence: options.consequence ?? "LAND" };
+  };
+  const code = await reviewCommand("8", ["--repo", "acme/portal"], {
+    enforceReviewSubjectCheckout: true,
+    fetchView: () => restPull("Remudero-Task: W1-TARGET", head),
+    loadConfig: () => ({ root, installRoot: REPO_ROOT }) as Config,
+    gatePosture: { ...(options.productionJudge ? {} : { judge }), ...options.runtime },
+    fetchHead: () => { effects.push("fetch"); },
+    postReviewPending: async () => { effects.push("pending"); return { posted: true }; },
+    materialize: () => { effects.push("materialize"); return { worktreePath: undefined,
+      failure: { errorClass: "other", message: "skip worktree" } }; },
+    runReview: async () => { effects.push("review"); return verdict(head); },
+    postStatus: async () => { effects.push("status"); return { posted: true }; },
+    arm: () => { effects.push("arm"); return "armed"; },
+  });
+  const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(readFileSync(healthPath, "utf8"), before, "observing health never changes its checkpoint");
+  return { code, effects, inputs, rows, root };
+}
+
+test("production review refusals send deterministic findings and reviewer-health evidence through gate posture", async (t) => {
+  const result = await postureReview(t, { regressed: true });
+  assert.equal(result.inputs.length, 1);
+  assert.deepEqual(result.inputs[0]!.gatesState.gate_finding, {
+    gate: "review:subject", finding: "review-subject-missing", recoverability: "recoverable",
+    current_consequence: "STOP", binding: true,
+    evidence: [`explicit review target acme/portal has no managed checkout at ${join(result.root, "repos", "portal")}`],
+  });
+  assert.deepEqual(result.inputs[0]!.gatesState.reviewer_health, reviewerHealthEvidence(join(result.root, "state")));
+  assert.equal(result.inputs[0]!.prNumber, 8);
+  assert.equal(result.inputs[0]!.headSha, "a".repeat(40));
+  assert.equal(result.rows.find((row) => row.step === "gate_posture.decision")?.consequence, "STOP");
+
+  const prompts: string[] = [];
+  const production = await postureReview(t, { productionJudge: true, regressed: true, runtime: {
+    spawn: async (args) => {
+      prompts.push(args.prompt);
+      assert.equal(existsSync(args.settingsFile!), true);
+      const text = execFileSync(process.execPath, ["-e", 'console.log("RISK_VERDICT: low\\nRISK_CONFIDENCE: 1\\nRISK_GATE_CONSEQUENCE: LAND\\nRISK_REASON: bounded")'], { encoding: "utf8" });
+      return { sessionId: "posture", costUsd: 0, numTurns: 1, text, blocks: [text], stderr: "", subtype: "success",
+        isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "haiku", effort: "medium",
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false };
+    },
+  } });
+  assert.equal(prompts.length, 1, "the default production judge reaches the provider boundary");
+  assert.match(prompts[0]!, /review-subject-missing/);
+  assert.match(prompts[0]!, /reviewer_health:/);
+  assert.match(prompts[0]!, /"state":"regressed"/);
+  assert.equal(production.code, 1);
+  assert.deepEqual(production.effects, []);
+});
+
+test("a healthy production review path does not spawn the gate-posture judge", async (t) => {
+  const refused = await postureReview(t);
+  assert.equal(refused.inputs.length, 1, "positive control: the refusal does invoke the judge");
+  const healthy = await postureReview(t, { healthy: true });
+  assert.equal(healthy.code, 0);
+  assert.deepEqual(healthy.inputs, []);
+  assert.deepEqual(healthy.effects, ["fetch", "pending", "materialize", "review"]);
+  assert.equal(healthy.rows.some((row) => row.step === "gate_posture.decision"), false);
+});
+
+test("gate-posture fallback preserves a production review refusal", async (t) => {
+  for (const runtime of [
+    { judge: async () => { throw new Error("judge offline"); } },
+    { judge: async () => ({ verdict: "low" as const, confidence: 1, reasons: ["missing consequence"] }) },
+    { runRiskJudge: async () => { throw new Error("judge transport unavailable"); } },
+  ]) {
+    const result = await postureReview(t, { runtime });
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.effects, []);
+    const decision = result.rows.find((row) => row.step === "gate_posture.decision");
+    assert.equal(decision?.consequence, "STOP");
+    assert.equal(decision?.fallback, true);
+    assert.match(String(decision?.reason), /no parseable gate consequence|judge transport unavailable/);
+  }
+});
+
+test("reviewer-health evidence and judge output cannot publish a refused review", async (t) => {
+  for (const regressed of [false, true]) {
+    for (const consequence of ["LAND", "LAND+DEBT", "REPAIR", "STOP"] as const) {
+      const result = await postureReview(t, { regressed, consequence, runtime: {
+        fileDebt: () => { throw new Error("a binding refusal must not file debt"); },
+        repair: () => { throw new Error("a binding refusal must not run a repair"); },
+      } });
+      assert.equal(result.inputs.length, 1);
+      assert.equal(result.code, 1);
+      assert.deepEqual(result.effects, []);
+      assert.equal(result.rows.find((row) => row.step === "gate_posture.decision")?.consequence, "STOP");
+      assert.equal(result.rows.some((row) => row.step === "review.posted"), false);
+    }
+  }
+});
+
+test("reviewer-health evidence does not independently change review verdicts or routing", async (t) => {
+  for (const healthy of [false, true]) {
+    const normal = await postureReview(t, { healthy });
+    const regressed = await postureReview(t, { healthy, regressed: true });
+    assert.equal(normal.code, regressed.code);
+    assert.deepEqual(normal.effects, regressed.effects);
+    if (!healthy) {
+      assert.equal(normal.inputs.length, 1);
+      assert.equal(regressed.inputs.length, 1);
+      const evidence = (run: typeof normal) => run.inputs[0]!.gatesState.reviewer_health as { current: { state: string }; observe_only: boolean };
+      assert.equal(evidence(normal).current.state, "healthy");
+      assert.equal(evidence(regressed).current.state, "regressed");
+      assert.equal(evidence(regressed).observe_only, true);
+    }
+  }
 });

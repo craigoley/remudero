@@ -203,3 +203,52 @@ Acceptance proofs:
 grep -arn -- 'slow-tier shard measurement' docs/investigation.md
 grep -arn -- '27 min budget result' docs/investigation.md
 ```
+
+
+## Light sweep open-PR read delays (W1-T19648, 2026-12-28)
+
+OPEN_PR_VIEWS_MEASUREMENT: OBSERVED from the supplied seven-day extraction, not a fresh host-ledger scan. Window: 2026-12-21T09:13:21.630Z inclusive to 2026-12-28T09:13:21.630Z exclusive. All 9,515 rows parsed: 5,275 `sweep_light.pre_review_timing` and 4,240 `sweep_light.views_fallback`. Latest row is 2026-12-28T09:11:38.234Z. The extraction summary attests one live source, zero plain sources, 256 gzip sources and no unread archives; archive completeness was not independently re-extracted. Positive controls are both nonempty step populations and their agreement with the summary.
+
+For `phase_ms.open_pr_views`, nearest-rank median is **28.357 s**, p90 **65.884 s**, maximum **771.666 s** (5,275 observations); 1,644 phases exceed 60 s. Percentiles sort milliseconds and select rank ceil(p × n), without imputing missing stages as zero. These are logged completed timing rows, not every attempted read. `views_source` populations are own_read 1,731, fallback 1,457, last_good 1,783 and tick_read 304.
+
+Available stage timings (seconds; each stage has its own observed population):
+
+| Stage | n | Median | p90 |
+|---|---:|---:|---:|
+| base_tip | 2013 | 1.264 | 3.829 |
+| ci_failures | 1682 | 2.677 | 26.714 |
+| codeql_alerts | 1780 | 0.024 | 0.113 |
+| dependency_identities | 2005 | 0.000 | 0.001 |
+| ledger_read | 2013 | 0.124 | 0.321 |
+| merge_conflicts | 1971 | 0.000 | 0.002 |
+| merge_states | 1972 | 8.467 | 19.777 |
+| open_pr_list | 2019 | 17.996 | 40.936 |
+| plan_filing_files | 2005 | 0.510 | 5.825 |
+| plan_read | 2012 | 0.052 | 0.150 |
+| required_contexts | 2012 | 0.966 | 3.240 |
+| review_metadata_recovery | 1651 | 0.004 | 0.009 |
+| review_queue_holds | 1780 | 0.007 | 5.616 |
+| review_reuse | 1838 | 2.299 | 8.391 |
+| review_status_history | 1651 | 1.923 | 6.386 |
+| scanner_blockers | 1787 | 6.705 | 17.445 |
+| supersession | 1854 | 0.000 | 0.001 |
+| views | 1651 | 0.414 | 1.060 |
+| workflow_runs | 1855 | 14.981 | 55.690 |
+
+Fallback reasons: slow_read **4,237**, read_failed **3**; rate_limited, no_snapshot and snapshot_too_old each have zero events in this supplied step corpus. These zeros describe recorded reasons only. The three read_failed errors name `UND_ERR_SOCKET other side closed` on the open-pulls request. Fallback events and timing rows are separate populations without an exact per-pass join; 4,237 is not a count of unique transport timeouts.
+
+The union of supplied row fields contains no pacer gap, per-stage paced-call counts, prefetch-use counters or transport timeout outcomes. Those measurements are **unobserved**, not zero. Gap arithmetic is **unverified**. At source HEAD `8d341128ba1e88553336d050a2849a855a4877ff` (0 commits behind local origin/main), the slow staged pass at 2026-12-22T02:12:44.192Z, tick `861a8a86-1423-4350-827f-7b436a03a609`, has own_read phase 742.774 s, open_pr_list 107.114 s, workflow_runs 361.357 s, merge_states 65.483 s and ci_failures 60.400 s (OBSERVED). For each stage the requested comparison is N_stage × gap versus that duration; both operands on the pacing side are missing, so no numeric pacing share can be established. Even a known fixed gap would give a scheduling approximation rather than an additive stage cost: first slots, overlapping requests, retries and other users of the pacer matter (INFERRED). The maximum phase has no stage timings.
+
+Stage totals need not equal phase time: `src/cli/commands/sweep.ts` readViews includes `withoutMergedPrs`; stage timings come from view building and can belong to an older or continuing read when fallback is selected. Durations alone cannot separate network, queue, event-loop delay or merged-PR filtering.
+
+PREFETCH_AND_TIMEOUT: Source inspection of `rollupPrefetchRead` in `src/lib/tick-read-worker.ts` shows two first-page prefetches per eligible own-repository head with a nonempty SHA: check-runs and combined status. Gate-kept answers create resolved entries without pacing; otherwise each starts through `paceGhEntryAsync`. The list walk (`fetchOpenPrsRestSteps` in `src/lib/open-prs-rest.ts`) uses the same own-head filter and consumes map entries on demand. A check-run read or pagination failure can skip that head's combined-status read because `openPrWithRollupSteps` catches the rollup error; its already-started status prefetch is then unused. Duplicate heads can overwrite map entries and later require reads again. Thus two reads per eligible row are scheduled in the ungated ordinary case, not two guaranteed consumed reads. Additional check-run pages are demand reads.
+
+The historical number of prefetched check-run/status reads whose heads the walk did not consume is **unobserved**: these rows contain neither list heads nor consumed keys nor prefetch outcomes. Source formulas cannot supply a historical count. In `createGhCallPacer.waitAsync` (`src/lib/github-transport.ts`), lastCallAt reserves the future slot before sleeping. An unused prefetch that entered that wait retains its queued slot; map deletion or abandonment does not cancel or refund it. It may delay later stage calls even if its result is never consumed (INFERRED); wasted slots and their time cost are unobserved. Gate-kept reads do not spend these slots.
+
+There are two distinct uses of 60 s. `DEFAULT_GH_CALL_TIMEOUT_MS` in `github-transport.ts` defaults an individual transport operation's budget. The real asynchronous child executor uses loop-available time, with SIGTERM then a 5 s SIGKILL grace; synchronous calls use their configured child timeout. HTTP reads receive timeoutMs and broker/cadence/admission paths may add waiting before execution, so this is not a universal 60 s end-to-end phase bound. `LIGHT_PASS_VIEWS_DEADLINE_MS` in `light-pass-open-pr-list.ts` reuses the constant for a plain setTimeout race against the whole views promise. When it wins and a snapshot no older than 15 minutes exists, the caller returns slow_read fallback. Without a usable snapshot it continues awaiting the read. Timer delivery may itself be delayed.
+
+The fallback deadline does not abort the underlying read. The own-read inFlight slot clears only when its promise resolves or rejects; subsequent passes share that promise while it runs, and successful completion refreshes lastGood. A served tick read follows its separate producer. A transport timeout that eventually rejects an entire own read clears that slot on settlement; a per-PR error caught by rollup hydration can instead let the overall read continue. Therefore a fallback-timed-out own read continues holding the slot, whereas a settled failed read does not. The ledger establishes recorded slow_read fallback choices, not that individual calls reached a transport deadline; timeout-ended call counts, continued-slot durations and causal linkage are unobserved.
+
+TEST_GAP_AND_RECOMMENDATION: `test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts`, W1-T12530 criterion 4, explicitly constructs `createGhCallPacer({ minGapMs: 5 })` on a fake 25-PR board with 200 ms read delays. It asserts more than four overlapping reads and that per-PR reads wait on the pacer. It establishes concurrency and pacing participation under a **5 ms** test gap, not a production under-one-minute guarantee or savings at the production gap. Production pacing reads its normal gap dynamically and may widen on rate pressure; this extraction records none of those values.
+
+Recommend one bounded observation change for one seven-day window: record per-stage effective gap and paced-call/wait totals, prefetch started/consumed/unused totals, and transport timeout outcomes under a read identifier joining fallback and timing rows. Preserve pacing and timeout policy. Expected direct phase-time reduction is **none**: this is measurement, with overhead not yet measured. It would make a later unused-prefetch or pacing proposal quantifiable; no seconds-saved claim or timeout/pacer reduction is supported by this window.

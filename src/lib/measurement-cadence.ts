@@ -4137,6 +4137,9 @@ export interface CiLearningCadenceRunResult {
   unreadableCount: number;
   /** Positive recurrences of previously-filed lessons in this window. Never claims a partial window held. */
   lessonRecurrences: CiLessonRecurrenceObservation;
+  /** Each refused draft with its reason, and why the filing as a whole ended early. */
+  refusals?: { findingId: string; reason: string }[];
+  filingError?: string;
 }
 
 /** W1-T14140: the held gates whose NEWEST filed lesson (highest reopen, then highest watermark) reads `recurred`, each

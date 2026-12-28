@@ -17,7 +17,7 @@ function ledger(): Row[] {
     ...["A", "B", "C", "D"].map(arm => ({ step: "fix.lineage_replay", ts: at, arm, case_key: `private-case-${i}`, run_id: "private-run",
       fixer_model: arm === "D" ? "gpt-5" : "claude-sonnet-4", fixer_provider: arm === "D" ? "codex" : "claude",
       shadow_verdict: arm === "A" || i < 6 ? "pass" : "fail", skipped_reason: null,
-      regressed_criteria: i === 0 ? [1] : [], tokens: { input: 100 + i, output: 999 }, wall_ms: 60_000 * (i + 1),
+      regressed_criteria: i === 0 ? [1] : [], tokens: { input: 100 + i, output: 999 }, wall_ms: 60_000 * (i + 1), notional_cost_usd: 0.5 * (i + 1),
       pr_url: `https://github.com/private/repo/pull/${i}`, head_sha: "private-head", task_id: "private-task",
       branch: "private-branch", session_id: "private-session", prompt: "private-prompt", reason: "private-review-reason" })),
     { step: "fix.lineage_replay.case", case_key: `private-case-${i}`, run_id: "private-run", ts: at },
@@ -31,19 +31,19 @@ function derived(lines = ledger()) {
 
 test("field-trials fix-lineage: the derivation writes per-arm rows and per-pair paired counts with a McNemar p-value", () => {
   const { input } = derived();
-  assert.deepEqual([input.asOf, input.windowStart], [at, at]);
-  assert.deepEqual(input.rows[0], { arm: "A", fixerModel: "claude-sonnet-4", cases: 12, nextReviewPasses: 12,
-    regressedCriteriaCases: 1, medianInputTokens: 105.5, medianWallMinutes: 6.5 });
+  assert.equal(input.asOf, at);
+  assert.deepEqual(input.rows[0], { arm: "fresh", fixerModel: "claude-sonnet-4", cases: 12, passes: 12,
+    medianUsd: 3.25, medianMinutes: 6.5 });
   assert.equal(input.rows.length, 4);
   const secondModel = ledger().map(r => ({ ...r, case_key: `${r.case_key}-second-model`, fixer_model: "another-fixer" }));
-  const models = derived([...ledger(), ...secondModel]).input.rows.filter(r => r.arm === "A");
+  const models = derived([...ledger(), ...secondModel]).input.rows.filter(r => r.arm === "fresh");
   assert.deepEqual(models.map(r => [r.fixerModel, r.cases]), [["another-fixer", 12], ["claude-sonnet-4", 12]]);
   assert.equal(input.pairs.length, 6);
-  assert.ok(Math.abs(input.pairs[0]!.pValue - 0.03125) < 1e-12);
-  assert.deepEqual({ ...input.pairs[0], pValue: 0.03125 }, { left: "A", right: "B", pairs: 12, bothPass: 6, bothFail: 0,
-    paidOnly: 6, controlOnly: 0, discordant: 6, pValue: 0.03125 });
+  assert.ok(Math.abs(input.pairs[0]!.mcnemarP - 0.03125) < 1e-12);
+  assert.deepEqual({ ...input.pairs[0], mcnemarP: 0.03125 }, { armA: "fresh", armB: "fresh-notes", bothPass: 6,
+    bothFail: 0, onlyA: 6, onlyB: 0, mcnemarP: 0.03125 });
   const swapped = ledger().map(r => r.arm === "A" ? { ...r, shadow_verdict: "fail" } : r);
-  assert.equal(derived(swapped).input.pairs[0]!.controlOnly, 6);
+  assert.equal(derived(swapped).input.pairs[0]!.onlyB, 6);
   assert.equal(derived([...ledger(), ...ledger()]).input.rows[0]!.cases, 12);
   assert.equal(deriveFixLineageInput(ledger().filter(r => r.step !== "fix.lineage_replay.case")).state, "withheld");
 });
@@ -52,22 +52,22 @@ test("field-trials fix-lineage: skipped arms are counted per reason and never fo
   const lines = ledger().map(r => r.arm === "C" ? { ...r, skipped_reason: "builder-transcript-absent", shadow_verdict: null }
     : r.arm === "D" ? { ...r, skipped_reason: "fix-attempt: private-error-details", shadow_verdict: null } : r);
   const { input } = derived(lines);
-  assert.deepEqual(input.rows.map(r => r.arm), ["A", "B"]);
-  assert.deepEqual(input.skipped, [{ arm: "C", reason: "builder-transcript-absent", cases: 12 },
-    { arm: "D", reason: "fix-attempt", cases: 12 }]);
+  assert.deepEqual(input.rows.map(r => r.arm), ["fresh", "fresh-notes"]);
+  assert.deepEqual(input.skipped, [{ arm: "fork", reason: "builder-transcript-absent", count: 12 },
+    { arm: "other-lab", reason: "fix-attempt", count: 12 }]);
   assert.equal(input.pairs.length, 1);
   const thin = lines.filter(r => r.arm !== "C" || !String(r.case_key).endsWith("-0") && !String(r.case_key).endsWith("-1") && !String(r.case_key).endsWith("-2"));
-  assert.deepEqual(derived(thin).input.skipped.map(r => r.arm), ["D"]);
-  const missing = ledger().map(r => ({ ...r, tokens: null, wall_ms: null }));
-  assert.equal(derived(missing).input.rows[0]!.medianInputTokens, null);
-  assert.equal(derived(missing).input.rows[0]!.medianWallMinutes, null);
+  assert.deepEqual(derived(thin).input.skipped.map(r => r.arm), ["other-lab"]);
+  const missing = ledger().map(r => ({ ...r, notional_cost_usd: null, wall_ms: null }));
+  assert.equal(derived(missing).input.rows[0]!.medianUsd, null);
+  assert.equal(derived(missing).input.rows[0]!.medianMinutes, null);
 });
 
 test("field-trials fix-lineage: no identifier or text enters the file and a row under 10 cases is withheld", async t => {
   const lines = ledger().filter(r => !(r.arm === "D" && Number(String(r.case_key).split("-").at(-1)) >= 9));
   const result = derived(lines);
-  assert.deepEqual(result.input.rows.map(r => r.arm), ["A", "B", "C"]);
-  assert.ok(result.input.pairs.every(p => p.left !== "D" && p.right !== "D"));
+  assert.deepEqual(result.input.rows.map(r => r.arm), ["fresh", "fresh-notes", "fork"]);
+  assert.ok(result.input.pairs.every(p => p.armA !== "other-lab" && p.armB !== "other-lab"));
   assert.ok(!JSON.stringify(result.input).includes("private"));
   assert.equal(deriveFixLineageInput(lines.filter(r => Number(String(r.case_key).split("-").at(-1)) < 9)).state, "withheld");
   const repo = gitRepo({ scope: t });
@@ -104,7 +104,8 @@ test("field-trials fix-lineage: the site import stages the file and an unchanged
   const deps = { siteUrl: pathToFileURL(site.dir).href, fetch, writeProof: async () => ({ ok: true as const }) };
   const first = await syncFieldNoteSiteImport(input, deps);
   assert.equal(first.state, "staged", JSON.stringify(first));
-  assert.deepEqual(JSON.parse(content), derived().input);
+  assert.deepEqual(JSON.parse(content), { schema: "fix-lineage-v1", consent: { by: "owner", at: JSON.parse(content).consent.at },
+    ...derived().input });
   assert.equal(opened, 1);
   writeFileSync(join(site.dir, SITE_FIX_LINEAGE_FILE), content);
   site.git("add", SITE_FIX_LINEAGE_FILE); site.git("commit", "-qm", "published data");
@@ -128,4 +129,23 @@ console.log(JSON.stringify({ outcome: "staged" }));`);
   const noConsent = await syncFieldNoteSiteImport({ ...input, fixLineage: { ...input.fixLineage, receipts: [] } }, deps);
   assert.equal(noConsent.state, "withheld");
   assert.equal(opened, 2);
+});
+
+test("W1-T19659 criterion 1: the Fixes file holds the keys, arm names and reasons that the site reads, and no others", () => {
+  const lines = ledger().map(r => r.arm === "D" ? { ...r, skipped_reason: "codex:capacity-unread", shadow_verdict: null } : r);
+  const { input } = derived(lines);
+  assert.deepEqual(Object.keys(input).sort(), ["asOf", "pairs", "rows", "skipped"]);
+  for (const row of input.rows) {
+    assert.deepEqual(Object.keys(row).sort(), ["arm", "cases", "fixerModel", "medianMinutes", "medianUsd", "passes"]);
+  }
+  for (const pair of input.pairs) {
+    assert.deepEqual(Object.keys(pair).sort(), ["armA", "armB", "bothFail", "bothPass", "mcnemarP", "onlyA", "onlyB"]);
+  }
+  assert.deepEqual(input.rows.map(r => r.arm), ["fresh", "fresh-notes", "fork"]);
+  assert.deepEqual(input.skipped, [{ arm: "other-lab", reason: "codex-capacity-unread", count: 12 }]);
+});
+
+test("W1-T19659 criterion 2: with skipped arms but no graded row the Fixes file is withheld", () => {
+  const lines = ledger().map(r => r.arm === undefined ? r : { ...r, skipped_reason: "fix-attempt", shadow_verdict: null });
+  assert.deepEqual(deriveFixLineageInput(lines), { state: "withheld", reason: "no-row-reaches-the-case-minimum" });
 });

@@ -16,7 +16,7 @@ import { resolveServiceTokens, serviceTokensPath } from "#src/lib/serve.js";
 
 const GOOD = {
   permissions: { deny: ["Read(~/.ssh/**)"], allow: [], ask: [] },
-  hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "x" }] }] },
+  hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "x", onFailure: "block" }] }] },
   sandbox: {
     enabled: true,
     failIfUnavailable: true,
@@ -526,4 +526,27 @@ test("W1-T14821 the schema marker still reads the original SandboxSettingsSchema
 
 test("W1-T14821 a sdk.d.ts with no SandboxSettings alias is a parser fault", () => {
   assert.throws(() => sandboxSchemaDeclarationMarker("declare const SandboxSettingsSchema: () => z.ZodObject<{}>;"), /PARSER FAULT/);
+});
+
+type HookSettings = { hooks: { PreToolUse: { matcher: string; hooks: Record<string, unknown>[] }[] } };
+const committedTemplate = (): HookSettings => JSON.parse(readFileSync(WORKER_SETTINGS_TEMPLATE_PATH, "utf8")) as HookSettings;
+
+test("a worker's safety hook refuses the tool call when the hook itself fails", () => {
+  const hooks = committedTemplate().hooks.PreToolUse.flatMap((group) => group.hooks);
+  assert.ok(hooks.some((hook) => String(hook.command).includes("deny-floor.sh")), "the template still runs the safety hook");
+  assert.deepEqual(hooks.map((hook) => hook.onFailure), hooks.map(() => "block"));
+  // A slow check now refuses the call, so its limit leaves room for a stalled host.
+  assert.ok(hooks.every((hook) => Number(hook.timeout) >= 30));
+});
+
+test("worker settings are refused when any hook would let the call through on its own failure", () => {
+  for (const onFailure of [undefined, "continue", true]) {
+    const settings = committedTemplate();
+    settings.hooks.PreToolUse[0]!.hooks[0]!.onFailure = onFailure;
+    assert.throws(() => validateWorkerSettings(settings), (error: unknown) =>
+      error instanceof WorkerSettingsError && /hooks\.PreToolUse\[0\]\.hooks\[0\]\.onFailure must be "block"/.test(error.message));
+  }
+  const second = committedTemplate();
+  second.hooks.PreToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: "other.sh" }] });
+  assert.throws(() => validateWorkerSettings(second), /hooks\.PreToolUse\[1\]\.hooks\[0\]\.onFailure/);
 });
