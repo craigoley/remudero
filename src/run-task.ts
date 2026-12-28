@@ -1327,6 +1327,7 @@ import type { LedgerLine } from "./lib/ledger.js";
 import { clockFromDateFn, clockFromMillisFn, fixedClock, systemClock, type Clock } from "./lib/clock.js";
 import { createTaskFilingHistoryInvocation, resolveTaskFilingHistory,
   type FilingHistoryOptions, type TaskFilingHistoryInvocation } from "./lib/task-filing-history.js";
+import { recordWithheldReason } from "./lib/review-record.js";
 import { type ReviewReplayInput } from "./lib/review-outcome-class.js";
 import { refreshReviewReplaySample, reviewReplayGardenSpec } from "./lib/review-replay-sample.js";
 import { feedbackLineagePayload, feedbackLineageSnapshot, observeFeedbackInputs, observeFeedbackPublication, type AdmissionObserver, type FeedbackAdmissionContext } from "./lib/contributor-admission.js";
@@ -12890,7 +12891,7 @@ export async function benchmarkReviewerReplayCommand(rest: string[], deps: Parti
   });
 }
 
-export function fixLineageProductionInput(): FixLineagePorts {
+export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorker): FixLineagePorts {
   let loaded: Config | undefined;
   const config = () => (loaded ??= loadConfig());
   const stateDir = () => dirname(ledgerPathFor(config()));
@@ -12901,7 +12902,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
     source: string; base: string; view: RestPullRow; destination: ReturnType<typeof planDestinationRepository>;
   }>();
   // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
-  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
+  const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawn);
   const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
     readRows: (steps, inputsSinceMs) => readFixLineageLedger(stateDir(), steps, inputsSinceMs),
@@ -12961,7 +12962,7 @@ export function fixLineageProductionInput(): FixLineagePorts {
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
         }));
-        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : await commit(), result);
+        await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
     shadow: async (trial, prepared, head, argv) => {
@@ -13000,10 +13001,12 @@ export function fixLineageProductionInput(): FixLineagePorts {
       }).finally(() => releaseReviewWorktree(head.dir));
       const actual = verdict?.evaluatorProvenance;
       const model = actual?.servedModel ?? actual?.routedModel;
-      if (code !== 0 || !verdict || verdict.headSha !== head.sha || verdict.verdictWithheld || verdict.reviewerOutcome !== "success" ||
+      // The exit code says nothing here: a shadow review publishes nothing, so it ends as withheld with every verdict.
+      const withheld = verdict && recordWithheldReason(verdict);
+      if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        throw new Error(verdict?.verdictWithheld ?? "pinned-shadow-verdict-unavailable");
+        throw new Error(withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`);
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },

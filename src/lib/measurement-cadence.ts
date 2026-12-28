@@ -1563,7 +1563,7 @@ export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
 export interface FixLineageCadencePorts {
   stateDir: string;
   clock?: Clock;
-  /** The `rmd fix-lineage-replay` entry over its production ports. It tells `onStopped` which hold stopped it. */
+  /** The `rmd fix-lineage-replay` entry over its production ports. It tells `onStopped` what stopped it. */
   replay: (argv: string[], onStopped: (reason: string) => void) => number | Promise<number>;
 }
 
@@ -1636,7 +1636,7 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
       sample = fixLineageSample(rows, now);
     }
     return { status: code === 0 ? "measured" : "refused",
-      ...(code === 0 ? {} : { refusedReason: stopped !== undefined ? `the replay stopped because no worker may start: ${stopped}; a later run goes on`
+      ...(code === 0 ? {} : { refusedReason: stopped !== undefined ? `the replay stopped because ${stopped}; a later run goes on`
         : `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
       pendingCases, sample: { waitingCases: sample.recent, tooOldCases: sample.tooOld, startedCases: sample.startedCases,
         fullSets: sample.fullSets, buildNotReadCases: sample.buildNotRead }, ...mintFixLineageProposals(rows, ports.stateDir) };
