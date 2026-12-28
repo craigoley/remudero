@@ -54,6 +54,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "compaction selects from the local archives, so a moved one drops out of its input" },
   { file: "src/lib/ledger-compact.ts", site: "compactWindow", cold: "full-history",
     reason: "compaction selects from the local archives, so a moved one drops out of its input" },
+  { file: "src/lib/ledger-step-blocks.ts", site: "runStepBlocksPass", cold: "never-reaches",
+    reason: "keeps one packed copy per local archive; a moved archive loses its copy, and its readers answer for the move" },
   { file: "src/lib/ledger-evidence.ts", site: "recordedLedgerSteps", cold: "full-history",
     reason: "lists the local archives for their step names, so a moved archive's steps would vanish" },
   { file: "src/lib/ledger-projector.ts", site: "listRotations", cold: "full-history",
