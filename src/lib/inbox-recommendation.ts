@@ -48,7 +48,7 @@ export interface StoredRecommendation extends InboxRecommendation {
   /** The repository and fixed main commit the writer read this advice against; absent from a legacy entry, which proves neither. */
   repository?: string;
   sourceCommit?: string;
-  /** The task record's blob on main the fingerprint was taken over; absent when the item names no task. */
+  /** The task record's identity on main (shard blob or monolith row hash); absent when the item names no task. */
   shardBlob?: string;
 }
 
@@ -154,8 +154,8 @@ function servedFields(r: InboxRecommendation): InboxRecommendation {
   };
 }
 
-/** What one captured pass of the selected repository says is current: each shard task's blob, and the tasks that
- *  live in the plan monolith. Read from {@link recommendationSourcePath}, never from the recommendation store. */
+/** What one captured pass of the selected repository says is current: each task's shard blob or monolith row hash,
+ *  and the monolith task ids. Read from {@link recommendationSourcePath}, never from the recommendation store. */
 export interface RecommendationQualification {
   repository: string;
   commit: string;
@@ -233,7 +233,7 @@ export interface RecommendationEvidence {
 export interface PinnedRecommendationEvidence extends RecommendationEvidence {
   repository: string;
   commit: string;
-  /** Every shard task's blob and the plan-monolith task ids, at the pinned commit. */
+  /** Every task's shard blob or monolith row hash, and the plan-monolith task ids, at the pinned commit. */
   qualification(): Promise<RecommendationQualification>;
   /** Throws when the selected repository's main moved off the pinned commit. With `reading`, a main that only moved
    *  forward is accepted while the named task's record is unchanged (no task: any forward move). */
@@ -279,7 +279,7 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
       const commit = (await git(["rev-parse", "--verify", "origin/main^{commit}"])).trim();
       if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("recommendation source commit is unreadable");
       const at = evidenceAt(git, plan, commit);
-      // Include monolith records with their actual immutable blob, so unchanged IDs cannot certify changed text.
+      // Hash each monolith record independently, so sibling edits cannot invalidate an unchanged task.
       const recordsAt = async (ref: string) => {
         const shards = await evidenceAt(git, plan, ref).shards();
         const listing = await git(["ls-tree", ref, "--", plan.planMonolith]);
@@ -294,7 +294,7 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
             const id: unknown = row && typeof row === "object" ? row.id : undefined;
             if (typeof id !== "string" || !/^[A-Z][A-Z0-9]*-T[A-Za-z0-9]+$/.test(id) || seen.has(id)) throw new Error("recommendation source monolith task identity is malformed");
             seen.add(id);
-            if (!shards.has(id)) { monolith.push(id); shards.set(id, { path: plan.planMonolith, blob: match[1]! }); }
+            if (!shards.has(id)) { monolith.push(id); shards.set(id, { path: plan.planMonolith, blob: createHash("sha256").update(JSON.stringify(row)).digest("hex") }); }
           }
         }
         return { shards, monolith };
