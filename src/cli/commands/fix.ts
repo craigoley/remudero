@@ -443,7 +443,7 @@ const preflightRepairLines = ({ reason, detail }: FixPreflightRefusal): string[]
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
-  headGuard: { branch: string; startHead: string; unread: (reason: string) => void },
+  headGuard: { branch: string; startHead: string; unread: (reason: string) => void; retry: (attempt: number, reason: string) => void },
   budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {},
 ): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
@@ -484,7 +484,21 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const cleanHeads = new Set<string>();
   const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
     try {
-      const tip = (await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`])).split(/\s/)[0];
+      let answer: string;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          answer = await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`]);
+          break;
+        } catch (error) {
+          const reason = String((error as { stderr?: string })?.stderr || (error as Error)?.message || error).slice(0, 500);
+          const transportFailure = /(?:returned error:|HTTP(?:\/[\d.]+)?[ :]+)\s*5\d\d\b|SSL|TLS|connection|failed to connect|could not resolve host|couldn't resolve host|timed? ?out|timeout/i.test(reason);
+          if (attempt >= 3 || !transportFailure) throw error;
+          const waitMs = Math.min(attempt * 2000, remaining());
+          headGuard.retry(attempt + 1, reason);
+          await delay(waitMs, undefined, { signal });
+        }
+      }
+      const tip = answer.split(/\s/)[0];
       if (!tip) throw new Error("the remote branch has no readable head");
       const startHead = headGuard.startHead;
       if (tip === startHead || tip === head || cleanHeads.has(tip)) return undefined;
@@ -6461,7 +6475,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (candidate) {
             const checked = await checkFixRoundPreflight(worktree, priorHeadSha, candidate, () => {},
               { branch: opts.branch, startHead: priorHeadSha,
-                unread: reason => deps.log("fix.gate_read_error", { site, reason }) },
+                unread: reason => deps.log("fix.gate_read_error", { site, reason }),
+                retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site, read: "remote_head_reapply", attempt, reason }) },
               opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck);
             if (checked.outcome === "passed" && await onOriginalHead()) {
               await git(["merge", "--ff-only", "--no-edit", candidate]);
@@ -7731,7 +7746,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const preflight = (sha: string) => checkFixRoundPreflight(opts.worktreePath, start, sha,
         suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: sha, start_head_sha: start }),
         { branch: opts.branch, startHead: preflightStartHead,
-          unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }) },
+          unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }),
+          retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, attempt, reason }) },
         opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck);
       let result = await preflight(head);
