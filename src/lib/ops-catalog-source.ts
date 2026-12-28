@@ -840,11 +840,16 @@ const sharedDefaultOpsCatalogApi = (): OpsCatalogApi => (processDefaultApi ??= d
 export const OPS_CATALOG_MAX_OFFER_BYTES = 8 * 1024 * 1024;
 interface OfferedOpsCatalogBlobCounts { offered: number; kept: number; refused: number }
 
-/**
- * W1-T13691: the blobs a run child for `taskId` is offered, when the api's newest ok read holds that task: one JSON
- * line with the repository id and each blob's [sha, byte length], then the blob bytes in that order. Memory only.
- */
 export function keptOpsCatalogBlobsForChild(taskId: string, api: OpsCatalogApi | undefined = processDefaultApi): Buffer | undefined {
+  const payload = keptOpsCatalogBlobsForChildUncapped(taskId, api);
+  return payload && payload.length <= OPS_CATALOG_MAX_OFFER_BYTES ? payload : undefined;
+}
+
+/**
+ * W1-T13691: frame the kept blobs when the api's newest ok read holds `taskId`: one JSON line with the repository id
+ * and each blob's [sha, byte length], then the blob bytes in that order. The sender judges the total size.
+ */
+export function keptOpsCatalogBlobsForChildUncapped(taskId: string, api: OpsCatalogApi | undefined = processDefaultApi): Buffer | undefined {
   const newest = api && newestOkBinding.get(api);
   if (!api || !newest || !newest.taskIds.has(taskId)) return undefined;
   const kept = keptBlobs.get(api)?.get(newest.repositoryId);
@@ -855,8 +860,7 @@ export function keptOpsCatalogBlobsForChild(taskId: string, api: OpsCatalogApi |
   }
   if (blobs.length === 0) return undefined;
   const header = JSON.stringify({ repositoryId: newest.repositoryId, blobs: blobs.map(([blobSha, bytes]) => [blobSha, bytes.length]) });
-  const payload = Buffer.concat([Buffer.from(`${header}\n`), ...blobs.map(([, bytes]) => bytes)]);
-  return payload.length <= OPS_CATALOG_MAX_OFFER_BYTES ? payload : undefined;
+  return Buffer.concat([Buffer.from(`${header}\n`), ...blobs.map(([, bytes]) => bytes)]);
 }
 
 function offerHeader(line: Uint8Array): { repositoryId: number; blobs: Array<[string, number]> } | undefined {

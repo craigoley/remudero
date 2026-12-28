@@ -71,7 +71,7 @@ function fixture(overrides: Partial<FixLineagePorts> = {}) {
     }),
     attempt: async (_trial, request, _prepared, judge) => {
       requests.push(request);
-      await judge({ dir: "/sealed/replay", sha: armHead }, {
+      await judge(async () => ({ dir: "/sealed/replay", sha: armHead }), {
         provider: request.pin.provider, servedModel: request.pin.model, sessionId: "fresh-session",
         continuation: request.arm === "C" ? { mode: "resumed", reason: "same-provider", from: "claude", to: "claude" }
           : request.arm === "B" ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" } : undefined,

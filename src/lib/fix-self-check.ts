@@ -155,9 +155,11 @@ function refusalClause(proof: string, run: OpenPullRequestProofResult, mergeBase
   if (run.status === CHECK_PROOF_EXIT.noMatch && !run.error && !run.signal && !COLLECTED_NOTHING_CAUSE.test(run.stdout ?? "")) {
     return `${said} names a test title that no test file holds. Write that title in one test, character for character, with no escaped character.`;
   }
-  // Without a base this is a test-only build, or one whose base could not be read: the opener decides it.
-  if (proof_exec !== "executed_stale" || mergeBase === undefined) return undefined;
+  if (proof_exec !== "executed_stale") return undefined;
+  // A comment-only match is read at the head, so the opener refuses it from a test-only build and a guard as well.
   if ((run.stdout ?? "").includes(COMMENT_ONLY_DISCRIMINATION_LINE)) return `${said} matches only comments. The code your change adds must hold that text.`;
+  // Without a base this is a guard, a test-only build, or one whose base could not be read: the opener decides it.
+  if (mergeBase === undefined) return undefined;
   return `${said} also passes on main without your change, so it does not show what the change does. Make the proof exercise ` +
     "the behaviour this criterion adds. If main already does what the criterion asks, change nothing and say so in your report.";
 }

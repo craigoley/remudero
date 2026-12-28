@@ -15,8 +15,9 @@
  * WHAT "BUILT BY HAND" MEANS HERE: an object literal, at an `env` key or bound to an `...env` name, that
  * passes the caller's PATH through as `PATH: process.env.PATH` and does not spread process.env. Passing
  * PATH through is what an env that REPLACES the process env has to do; an override fragment merged into
- * process.env later has no reason to. A literal that prepends a stub dir to PATH is not read as one: that
- * is a wider population the census does not judge yet.
+ * process.env later has no reason to.
+ * A literal that prepends a stub dir to PATH on one line or across lines is also read as hand-built
+ * when it does not spread process.env.
  *
  * A script reads the seams it holds and those of every seam-holding script it names outside a comment
  * (serve-container.sh sources scratch-mounts.sh; edge-heal.sh runs serve-container.sh).
@@ -33,27 +34,39 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { DEAD_SCRATCH_SWITCH, HOST_SWITCH_SEAMS, deadHostSwitchEnv, installNoLiveRemote } from "#test/setup/no-live-remote.js";
 
-/** One `${RMD_<NAME>:-/etc/remudero/<file>}` default: the script (repo-relative), the seam and its host path. */
+/** One shell host-path default with its repo-relative script and override seam. */
 export interface HostSwitchDefault {
   script: string;
   seam: string;
   hostPath: string;
 }
 
-const HOST_DEFAULT = /\$\{(RMD_[A-Z0-9_]+):-(\/etc\/remudero\/[^}]*)\}/g;
+type DeployScript = { path: string; text: string };
 
-/** Every host switch default in the given deploy scripts, once per script and seam. */
-export function hostSwitchDefaults(scripts: ReadonlyArray<{ path: string; text: string }>): HostSwitchDefault[] {
+const HOST_DEFAULT = /\$\{(RMD_[A-Z0-9_]+):-(\/etc\/remudero\/[^}]*)\}/g;
+const HOST_INVENTORY_DEFAULT = /\$\{(RMD_[A-Z0-9_]+):-(\/etc\/(?:fstab|docker\/daemon\.json|systemd\/system(?:\/[^/\s}]+\.d)?))\}/g;
+
+function collectHostDefaults(scripts: readonly DeployScript[], pattern: RegExp): HostSwitchDefault[] {
   const out: HostSwitchDefault[] = [];
   for (const { path, text } of scripts) {
     const seen = new Set<string>();
-    for (const m of text.matchAll(HOST_DEFAULT)) {
+    for (const m of text.matchAll(pattern)) {
       if (seen.has(m[1]!)) continue;
       seen.add(m[1]!);
       out.push({ script: path, seam: m[1]!, hostPath: m[2]! });
     }
   }
   return out;
+}
+
+/** Every /etc/remudero host switch default, once per script and seam. */
+export function hostSwitchDefaults(scripts: readonly DeployScript[]): HostSwitchDefault[] {
+  return collectHostDefaults(scripts, HOST_DEFAULT);
+}
+
+/** Host defaults tracked for inventory only. */
+function hostDefaultInventory(scripts: readonly DeployScript[]): HostSwitchDefault[] {
+  return collectHostDefaults(scripts, HOST_INVENTORY_DEFAULT);
 }
 
 /** "deploy/<script>: <seam> ..." for each default whose seam the shared setup does not pin. */
@@ -64,7 +77,7 @@ export function missingSeams(defaults: readonly HostSwitchDefault[], known: read
 
 /** Script basename -> every seam it reads: its own, plus those of each seam-holding script it names on a
  *  line that is not a comment, followed to a fixed point. */
-export function seamsReadByScript(scripts: ReadonlyArray<{ path: string; text: string }>): Map<string, Set<string>> {
+export function seamsReadByScript(scripts: readonly DeployScript[]): Map<string, Set<string>> {
   const own = new Map<string, Set<string>>();
   for (const d of hostSwitchDefaults(scripts)) {
     const name = basename(d.script);
@@ -105,7 +118,7 @@ export function envLiterals(text: string): string[] {
 /** True when the literal replaces the process env: its PATH carries the parent's PATH (as is, or with a stub directory
  *  prepended: `${dir}:${process.env.PATH}`, `[dir, process.env.PATH].join(...)`) and it spreads no process.env. */
 export function isHandBuiltEnv(literal: string): boolean {
-  return /(?:^|[\s,{])PATH\s*:\s*(?:\[[^\]\n]*|[^,\n]*)\bprocess\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
+  return /(?:^|[\s,{])PATH\s*:\s*(?:\[[^\]]*|[^,\n]*)\bprocess\.env\.PATH\b/.test(literal) && !/\.\.\.\s*(?:[\w$.]+\()?process\.env\b/.test(literal);
 }
 
 /** The seams of `seams` a hand-built literal leaves at the host default: none when it spreads deadHostSwitchEnv(). */
@@ -167,9 +180,10 @@ function expectedSeamsFromDeploy(root: string): string[] {
 export function hostSwitchCensus(root: string, known: readonly string[] = HOST_SWITCH_SEAMS) {
   const scripts = deployScripts(root);
   const defaults = hostSwitchDefaults(scripts);
+  const inventory = hostDefaultInventory(scripts);
   const reads = seamsReadByScript(scripts);
   const tests = hostSwitchOffenders(readTree(root, "test", (n) => n.endsWith(".ts")), reads);
-  return { defaults, reads, missing: missingSeams(defaults, known), ...tests };
+  return { defaults, inventory, reads, missing: missingSeams(defaults, known), ...tests };
 }
 
 function tmpRoot(t: { after: (fn: () => void) => void }, name: string): string {
@@ -258,6 +272,54 @@ const fixtureTest = (envBody: string, script = "serve-container.sh"): string => 
   "",
 ].join("\n");
 
+test("W1-T18135 criterion 1: the census inventories fstab, Docker daemon JSON and systemd unit directory defaults in deploy scripts", () => {
+  const { inventory } = hostSwitchCensus(REPO_ROOT);
+  const runtime = "deploy/install-container-runtime-mount-order.sh";
+  assert.deepEqual(inventory.sort((a, b) => a.seam.localeCompare(b.seam)), [
+    { script: runtime, seam: "RMD_CONTAINERD_DROPIN_DIR", hostPath: "/etc/systemd/system/containerd.service.d" },
+    { script: runtime, seam: "RMD_DOCKER_DAEMON_JSON", hostPath: "/etc/docker/daemon.json" },
+    { script: runtime, seam: "RMD_DOCKER_DROPIN_DIR", hostPath: "/etc/systemd/system/docker.service.d" },
+    { script: runtime, seam: "RMD_FSTAB_FILE", hostPath: "/etc/fstab" },
+    { script: runtime, seam: "RMD_SYSTEMD_UNIT_DIR", hostPath: "/etc/systemd/system" },
+    { script: "deploy/install-host-units.sh", seam: "RMD_UNIT_DIR", hostPath: "/etc/systemd/system" },
+  ]);
+});
+
+test("W1-T18135 criterion 3: the existing /etc/remudero census keeps its pinned seams, deploy-default check and hand-built env check", (t) => {
+  assert.deepEqual([...HOST_SWITCH_SEAMS].sort(), [
+    "RMD_CLOUDFLARED_TOKEN_FILE", "RMD_SCRATCH_CHECKOUTS_SWITCH", "RMD_SCRATCH_SWITCH", "RMD_SERVE_BLUE_GREEN_SWITCH",
+  ]);
+
+  const root = tmpRoot(t, "host-default-inventory");
+  mkdirSync(join(root, "deploy"));
+  mkdirSync(join(root, "test"));
+  const script = "deploy/mixed-defaults.sh";
+  writeFileSync(join(root, script), [
+    'test -e "${RMD_NEW_SWITCH:-/etc/remudero/new.on}"',
+    'test -r "${RMD_FSTAB_FILE:-/etc/fstab}"',
+    'test -w "${RMD_FSTAB_FILE:-/etc/fstab}"',
+    "",
+  ].join("\n"));
+  const launch = join(root, "test", "launch.test.ts");
+  writeFileSync(launch, fixtureTest(PASS_PATH, basename(script)));
+
+  const unpinned = hostSwitchCensus(root);
+  assert.deepEqual(unpinned.inventory, [{ script, seam: "RMD_FSTAB_FILE", hostPath: "/etc/fstab" }]);
+  assert.deepEqual(unpinned.defaults, [{ script, seam: "RMD_NEW_SWITCH", hostPath: "/etc/remudero/new.on" }]);
+  assert.deepEqual(unpinned.reads, new Map([[basename(script), new Set(["RMD_NEW_SWITCH"])]]));
+  assert.deepEqual(unpinned.missing, [
+    "deploy/mixed-defaults.sh: RMD_NEW_SWITCH (default /etc/remudero/new.on) is not in HOST_SWITCH_SEAMS (test/setup/no-live-remote.ts)",
+  ]);
+  assert.deepEqual(unpinned.offenders, [
+    "test/launch.test.ts: an env built by hand runs mixed-defaults.sh and leaves RMD_NEW_SWITCH at the host default — spread deadHostSwitchEnv() first",
+  ]);
+
+  writeFileSync(launch, fixtureTest(`${PASS_PATH}, RMD_NEW_SWITCH: \"/fixture/new.on\"`, basename(script)));
+  const pinned = hostSwitchCensus(root, [...HOST_SWITCH_SEAMS, "RMD_NEW_SWITCH"]);
+  assert.deepEqual(pinned.missing, []);
+  assert.deepEqual(pinned.offenders, []);
+});
+
 test("W1-T14646 criterion 2: the census names a deploy seam missing from HOST_SWITCH_SEAMS and a test that hands a seam script a hand-built env", (t) => {
   // The real tree is clean, and the scan saw its corpus: the defaults, and the hand-built envs this task fixed.
   const live = hostSwitchCensus(REPO_ROOT);
@@ -309,6 +371,36 @@ test("W1-T14646 criterion 2: the census names a deploy seam missing from HOST_SW
     writeFileSync(file, fixtureTest(body));
     assert.deepEqual(hostSwitchCensus(root).offenders, [], body);
   }
+});
+
+const MULTILINE_PATH = [
+  "PATH: [",
+  "  stubDir,",
+  "  process.env.PATH,",
+  '].join(":"),',
+].join("\n");
+
+test("W1-T18137 criterion 1: a stub dir prepended to PATH across lines is a hand-built env", () => {
+  assert.equal(isHandBuiltEnv(MULTILINE_PATH), true);
+});
+
+test("W1-T18137 criterion 2: a spread-first env stays clean and a multi-line prepend without it is one offender", () => {
+  const reads = new Map([["serve-container.sh", new Set(["RMD_SCRATCH_CHECKOUTS_SWITCH"])]]);
+  const path = "test/deploy/fixture.test.ts";
+  const pinned = fixtureTest(["...deadHostSwitchEnv(),", MULTILINE_PATH].join("\n"));
+  assert.deepEqual(hostSwitchOffenders([{ path, text: pinned }], reads).offenders, []);
+
+  const unpinned = fixtureTest(MULTILINE_PATH);
+  const { offenders } = hostSwitchOffenders([{ path, text: unpinned }], reads);
+  assert.equal(offenders.length, 1);
+  assert.match(offenders[0]!, /leaves RMD_SCRATCH_CHECKOUTS_SWITCH at the host default/);
+});
+
+test("W1-T18137 criterion 3: the census header states the stub-dir prepend is judged", () => {
+  // @source-text-subject: this criterion checks the census header's description.
+  const [header] = readFileSync(new URL(import.meta.url), "utf8").split("*/", 1);
+  assert.match(header!, /prepends a stub dir to PATH on one line or across lines is also read as hand-built/);
+  assert.doesNotMatch(header!, /census does not judge/);
 });
 
 test("W1-T17865 criterion 3: a hand-built env leaving a newly derived seam at its host default is refused, and passes once pinned", (t) => {

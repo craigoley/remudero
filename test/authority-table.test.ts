@@ -443,7 +443,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "recovery-ref-push": "37782b31e45ff7f0",
   "task-id-reservation-ref-push": "06b424963c926d98",
   "task-id-reservation-ref-release": "c6ac7b5fd6ee2cdb", // W1-T17987: the row names the releasing step
-  "prune-deletable-branches": "2f4e46d3c8e96e77",
+  "prune-deletable-branches": "2b0abbbffb73f6c5",
   "archive-stale-held-branches": "b8134fe7b813372a",
   "garden-close-released-decision-pr": "75172268133ee97f",
   "machine-judge-withdraw-stale-pr": "1c41d52cc9386916",
