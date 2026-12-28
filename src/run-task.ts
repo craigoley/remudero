@@ -2728,7 +2728,8 @@ export function buildBaseReproductionProbe(
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
             if (first === "fail") {
-              try { second = await run(); } catch (error) { unanswered = String(error); }
+              try { second = await run(); }
+              catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
             const outcome = second === "pass" ? second : first;
             const reason = second === "pass" ? BASE_PROBE_FAILED_ONCE
