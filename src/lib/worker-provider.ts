@@ -3884,6 +3884,7 @@ interface WorkerCommandHook {
   type: "command";
   command: string;
   timeout?: number;
+  onFailure: "block";
 }
 
 interface WorkerPreToolUseHook {
@@ -3899,6 +3900,8 @@ interface WorkerPreToolUseHook {
  *
  * Fail closed on an unreadable hook shape. A worker policy without its floor is not a weaker but
  * acceptable profile: it is a different authority boundary.
+ *
+ * A judge may pass the committed template, whose hooks directory is a placeholder: it is the `hooks/` beside `settings/`.
  */
 export function codexPreToolUseProfile(settingsFile: string): string[] {
   const settings = validateWorkerSettingsFile(settingsFile);
@@ -3925,8 +3928,9 @@ export function codexPreToolUseProfile(settingsFile: string): string[] {
         }
         return {
           type: "command",
-          command: commandHook.command,
+          command: commandHook.command.replaceAll("${HOOKS_DIR}", () => join(dirname(dirname(settingsFile)), "hooks")),
           ...(commandHook.timeout === undefined ? {} : { timeout: commandHook.timeout }),
+          onFailure: "block",
         };
       }),
     };
@@ -3937,7 +3941,7 @@ export function codexPreToolUseProfile(settingsFile: string): string[] {
       const commands = entry.hooks
         .map((hook) =>
           `{type=${JSON.stringify(hook.type)},command=${JSON.stringify(hook.command)}` +
-          `${hook.timeout === undefined ? "" : `,timeout=${hook.timeout}`}}`,
+          `${hook.timeout === undefined ? "" : `,timeout=${hook.timeout}`},onFailure=${JSON.stringify(hook.onFailure)}}`,
         )
         .join(",");
       return `{matcher=${JSON.stringify(entry.matcher)},hooks=[${commands}]}`;
