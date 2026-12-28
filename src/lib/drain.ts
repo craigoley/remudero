@@ -837,8 +837,7 @@ export function targetPlanAbsent(path: string, stat: (p: string) => unknown = st
       stat(p);
       return false;
     } catch (err) {
-
-
+      /* ENOENT means absent; other stat failures mean present but unreadable. */
       return (err as NodeJS.ErrnoException)?.code === "ENOENT";
     }
   };
@@ -1228,7 +1227,7 @@ function packDisjointFirst(
       try {
         reserve.onPassedOver(task, { passedFor, holders });
       } catch (error) {
-
+        /* An observer failure cannot change admission; deliberately ignore it. */
         void error;
       }
     }
@@ -1836,7 +1835,7 @@ export async function prefetchLiveStates(
           if (outcome === "timeout") timedOut.add(t.id);
           else states.set(key, outcome);
         } catch (e) {
-          void e;                                                                              
+          void e; /* A rejected or throwing read is UNKNOWN, as a failed read always was. */
         } finally {
           if (timer) clearTimeout(timer);
         }
@@ -2083,11 +2082,11 @@ export function resolveReleases(deps: ReleaseReaders, plan?: Plan): ReleaseResol
   let ledgerUnreadable: string | undefined;
   let durableUnreadable: string | undefined;
   try { lines = deps.readLedgerLines?.() ?? []; } catch (e) {
-
+    /* Preserve unreadable history as distinct from an empty history. */
     ledgerUnreadable = String((e as Error)?.message ?? e);
   }
   try { durable = deps.readDurableReleases?.() ?? new Map(); } catch (e) {
-
+    /* Refuse machine receipts that cannot exclude a human hold. */
     durableUnreadable = String((e as Error)?.message ?? e);
   }
   const { authors, reapproval, unknownHistory } = qualifyReleaseEvidence(lines, durable, releaseContractPins(plan?.tasks ?? []));
@@ -2500,6 +2499,7 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       result = await (start?.governor ? runExpeditedPastWip(deps.log!, next, start.governor, () => deps.runOne(next.id)) : deps.runOne(next.id));
     } catch (e) {
       await flushLifetimePressure();
+      /* Apply the same classifier as parallel settlement to delivery failures. */
 
       const delivery = laneDeliveryFailure(e);
       if (delivery) {
@@ -2727,7 +2727,7 @@ export async function checkExpeditedStart(
   try {
     queued = deps.checkQueueGovernor?.();
   } catch (error) {
-
+    /* Keep the ordinary per-dispatch fail-closed verdict after this second read. */
     return { verdict: { kind: "unreadable", source: "queue", error: error instanceof Error ? error.message : String(error) } };
   }
   const canPass = queued ? await canExpeditePastWip(queued, plan, deps) : false;
@@ -2859,8 +2859,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
     delete summaryFields.error;
     try { log("drain.summary", summaryFields); }
     catch (error) {
-
-
+      /* A failed fatal reporter must not replace the original failure reason. */
+      /* Without an owned fatal reason, preserve the logger's legacy throw. */
       if (failure === undefined) throw error;
     }
     return s;
@@ -3203,7 +3203,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         log("drain.iteration", { task: t.id, attempted: attempted.length, max, lane: true });
       } catch (reason) {
         rememberFault(t.id, phase, reason);
-        break;                                                                    
+        break; /* Close new starts, but never abandon an invoked sibling. */
       }
     }
     if (started.length === 0 && newBuildRefusal && dispatchState.fault === undefined) {
