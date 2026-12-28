@@ -90,6 +90,14 @@ test("W1-T10790: an unreadable stdin body sent to the fleet host is refused", (t
   run("ssh remudero sh <<BODY\n$SCRIPT\nBODY", /unresolved expansion in stdin heredoc/);
   run("cat probe.sh | ssh remudero sh");
   run("ssh remudero wc -l <missing");
+  // Data consumers do not treat stdin as a program, regardless of the local producer.
+  run("printf '%s\\n' 'rm -f /tmp/fixture.lock' | ssh remudero wc -l");
+  // Local heredoc and pipe text are treated as data, not as fleet commands.
+  run("cat <<'BODY' | cat\nssh remudero 'rm -f /tmp/fixture.lock'\nBODY");
+  run("printf '%s\\n' 'ssh remudero rm -f /tmp/fixture.lock' | cat");
+  // The local parser still reaches executable commands after a heredoc and after a pipe.
+  run("cat <<'BODY'\nignored text\nBODY\nssh remudero 'rm -f /tmp/fixture.lock'", /rm -f/);
+  run("printf ok | ssh remudero 'rm -f /tmp/fixture.lock'", /rm -f/);
 });
 
 test("W1-T10790: read-only stdin probes and stdin data still run", (t) => {
