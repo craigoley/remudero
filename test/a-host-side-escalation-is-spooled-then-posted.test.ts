@@ -249,6 +249,7 @@ test("the daemon's spool drain posts through gh as the fleet", async (t) => {
   mkdirSync(dir, { recursive: true });
   spoolEscalation(dir, escalation(), meta(T0));
   const gh = ghShim([
+    { when: "--jq .private", stdout: "true" },
     { when: "issues?labels=needs-human", stdout: "[]" },
     { when: "issue create", stdout: "https://github.com/example/fleet/issues/77" },
   ], { kind: "host-spool-gh" });

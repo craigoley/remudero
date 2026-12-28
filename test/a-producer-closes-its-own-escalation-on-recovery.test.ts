@@ -179,13 +179,13 @@ test("W1-T8866: a producer closes its own escalation on recovery", async (t) => 
 
   await t.test("the default closeIssue port runs the real gh issue gateway: `gh issue close <url> --comment`", () => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}producer-closes-default-`));
-    const shim = ghShim([], { kind: "producer-closes-default-gh" });
+    const shim = ghShim([{ when: "--jq .private", stdout: "true" }], { kind: "producer-closes-default-gh" });
     const savedPath = process.env.PATH;
     try {
       const ports = productionGardenerOverseerPorts({ stateDir: dir, repoRoot: dir, owner: "o", repo: "r", fetch: () => ({}), log: () => {} });
       process.env.PATH = `${shim.dir}:${savedPath}`;
       ports.closeIssue!("https://github.com/o/r/issues/7", "the gardener recovered");
-      assert.deepEqual(shim.calls(), ["issue close https://github.com/o/r/issues/7 --repo o/r --comment the gardener recovered"]);
+      assert.deepEqual(shim.calls(), ["api repos/o/r --jq .private", "issue close https://github.com/o/r/issues/7 --repo o/r --comment the gardener recovered"]);
     } finally {
       process.env.PATH = savedPath;
       rmSync(dir, { recursive: true, force: true });
@@ -195,7 +195,10 @@ test("W1-T8866: a producer closes its own escalation on recovery", async (t) => 
 
   await t.test("the default closeIssue port surfaces a gh failure instead of reporting a phantom close", () => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}producer-closes-default-fail-`));
-    const shim = ghShim([{ when: "issue close", stderr: "gh: HTTP 502 (fixture)", exit: 1 }], { kind: "producer-closes-default-fail-gh" });
+    const shim = ghShim([
+      { when: "--jq .private", stdout: "true" },
+      { when: "issue close", stderr: "gh: HTTP 502 (fixture)", exit: 1 },
+    ], { kind: "producer-closes-default-fail-gh" });
     const savedPath = process.env.PATH;
     try {
       const ports = productionGardenerOverseerPorts({ stateDir: dir, repoRoot: dir, owner: "o", repo: "r", fetch: () => ({}), log: () => {} });
