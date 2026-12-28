@@ -12852,7 +12852,7 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
           permissionMode: "bypassPermissions", effort: mount.effort, maxTurns: mount.maxTurns,
           maxBudgetUsd: prepared.budgetUsd, clockBound: { boundMs: sealedAttemptClockBound() },
           runId: `fix-lineage-${basename(root)}`, taskId: trial.taskId,
-        }).catch((error: unknown) => { throw new LineageInterruptedError(String((error as Error)?.message ?? error), { cause: error }); }));
+        }).catch((error: unknown) => { throw new LineageInterruptedError(String((error as Error)?.message ?? error)); }));
         await judge(result.isError || result.apiError || result.usageRefusal || result.notStarted ? null : commit, result);
       });
     },
@@ -12872,17 +12872,16 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       const diff = () => hostWorktreeGitAsync(head.dir, ["diff", "--no-ext-diff", "--no-textconv", base, head.sha, "--"], { maxBuffer: 1 << 26 });
       let verdict: ReviewRunResult | undefined;
       let reviewerError: string | undefined;
-      let interrupted: string | undefined;
+      let ended: string | undefined;
       const spawnReviewer: typeof spawnWorker = async args => {
         // A repair already paid for still gets its verdict when a hold begins after it, as a live review does.
-        const result = await spawnPinned({ ...args, readWorkerAdmissionHold: () => undefined }).catch((error: unknown) => {
-          interrupted ??= "ended without a result";
-          throw error;
-        });
+        const result = await spawnPinned({ ...args, readWorkerAdmissionHold: () => undefined });
         const served = result.servedModel ?? result.routedModel;
-        interrupted ??= result.notStarted ?? (result.usageRefusal ? "usage-refused" : result.apiError ? "api-error"
+        ended ??= result.notStarted ? `not started (${result.notStarted})`
+          : result.usageRefusal ? "refused by its usage limit"
+          : result.apiError ? "stopped by a provider error"
           : result.exit?.kind === "signal" ? `killed by ${result.exit.signal}`
-          : served !== undefined && served !== trial.reviewer?.model ? `served by ${served}` : undefined);
+          : served !== undefined && served !== trial.reviewer?.model ? `served by ${served}` : undefined;
         return result;
       };
       registerReviewerCheckout(head.dir);
@@ -12916,9 +12915,8 @@ export function fixLineageProductionInput(spawn: typeof spawnWorker = spawnWorke
       if (!verdict || verdict.headSha !== head.sha || withheld || verdict.reviewerOutcome !== "success" ||
           actual?.provider !== trial.reviewer?.provider || model !== trial.reviewer?.model ||
           (verdict.state !== "success" && verdict.state !== "failure")) {
-        const why = (withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`) +
-          (reviewerError === undefined ? "" : `: ${reviewerError}`);
-        throw interrupted === undefined ? new Error(why) : new LineageInterruptedError(`${why}: reviewer ${interrupted}`);
+        throw new LineageInterruptedError([withheld ?? `pinned-shadow-verdict-unavailable (review exit ${code})`, reviewerError,
+          ended && `the reviewer was ${ended}`].filter(Boolean).join(": "));
       }
       return { verdict: verdict.state === "success" ? "pass" : "fail", criteria: verdict.criteria };
     },

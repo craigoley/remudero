@@ -603,11 +603,14 @@ test("a comparison's workers are live to the orphan sweep, and a review that fai
     }) as typeof spawnWorker;
     const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other", modelIncident: async () => false,
       capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
-    await fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
+    const run = () => fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
+    assert.equal(await run(), 3, "a review with no verdict ends the run and keeps the case");
+    assert.equal(new Set(runs).size, 2, "one repair and its review, each under a run of its own");
+    await run();
     const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay"]);
-    assert.deepEqual(rows.filter(row => row.arm === "A" || row.arm === "D").map(row => row.skipped_reason), Array(2).fill(
-      "shadow-or-teardown: required-semantic-spawn_error: semantic reviewer changed the disposable checkout"));
-    assert.equal(new Set(runs).size, 6, "three repairs and three reviews, each under a run of its own");
+    assert.deepEqual(rows.map(row => [row.arm, row.interrupted, row.skipped_reason]), [["A", true], ["A", false], ["B", true]].map(arm => [...arm,
+      "shadow-or-teardown: required-semantic-spawn_error: semantic reviewer changed the disposable checkout"]),
+      "an arm that ends so twice is settled with its reason");
     assert.deepEqual(runs.filter(active), [], "a run whose worker ended is held no longer");
   });
 });
@@ -642,7 +645,7 @@ test("a review ended from outside keeps its case once, and a fleet hold does not
     };
     const killed = await run();
     assert.deepEqual([killed.code, killed.last.arm, killed.last.interrupted, killed.last.headroom_short, killed.last.shadow_verdict], [3, "A", true, true, null]);
-    assert.match(String(killed.last.skipped_reason), /reviewer killed by SIGKILL$/);
+    assert.match(String(killed.last.skipped_reason), /the reviewer was killed by SIGKILL$/);
     assert.match(stops.at(-1)!, /^arm A of W1-T42 was interrupted: .*SIGKILL$/, "the run's row says what ended it");
     // While the incident lasts nothing is started or paid for.
     incident = true;
@@ -658,7 +661,7 @@ test("a review ended from outside keeps its case once, and a fleet hold does not
     };
     const first = await run();
     assert.deepEqual([first.code, first.last.arm, first.last.interrupted], [3, "B", true]);
-    assert.match(String(first.last.skipped_reason), /reviewer served by claude-other$/);
+    assert.match(String(first.last.skipped_reason), /the reviewer was served by claude-other$/);
     ports.attempt = async (trial, request, prepared, judge) => {
       ending = request.arm === "B" ? "throws" : {};
       return spawnB(trial, request, prepared, judge);
@@ -667,7 +670,7 @@ test("a review ended from outside keeps its case once, and a fleet hold does not
     assert.equal(second.code, 0);
     assert.deepEqual(second.rows.filter(row => row.arm && row.headroom_short !== true).map(row => [row.arm, row.interrupted, row.shadow_verdict]).sort(),
       [["A", false, "pass"], ["B", false, null], ["C", false, null], ["D", false, "pass"]]);
-    assert.match(String(second.rows.find(row => row.arm === "B" && row.headroom_short !== true)?.skipped_reason), /worker abandoned: reviewer ended without a result$/);
+    assert.match(String(second.rows.find(row => row.arm === "B" && row.headroom_short !== true)?.skipped_reason), /required-semantic-spawn_error: worker abandoned$/);
     assert.deepEqual((await run()).code, 0);
     assert.deepEqual(spawned, [], "a finished case is not run again");
   });

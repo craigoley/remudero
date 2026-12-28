@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { WORKER_PROVIDER_IDS, isWorkerProviderId, workerModel, type Config, type WorkerProviderId } from "./config.js";
+import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
 import { whilePairedCopyLive } from "./inflight-lock.js";
 import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
@@ -279,8 +280,13 @@ export async function withLineageWorktree<T>(source: string, trial: FixLineageCa
 
 type FixReceipt = Pick<WorkerResult, "provider" | "sessionId" | "servedModel" | "routedModel" | "continuation" |
   "tokens" | "tokenUsageState" | "notionalCostUsd" | "sdkReportedUsageRatedUsd" | "isError" | "apiError" | "exit" | "usageRefusal" | "notStarted" | "spawnWithheld">;
-/** W1-T19665: something outside the case ended a paid worker or gave it another model: a kill, a provider error, an incident. */
-export class LineageInterruptedError extends Error {}
+/** W1-T19665: a paid worker ended without what it was started for: a repair that never came back, or a review with no
+ *  verdict, which a live review would be asked for again too. */
+export class LineageInterruptedError extends RmdError {
+  constructor(message: string) {
+    super("child_process", GENERIC_EXIT_CODE, message);
+  }
+}
 type ShadowGrade = { verdict: "pass" | "fail"; criteria: readonly Pick<CriterionVerdict, "claim" | "proof" | "met">[] };
 
 export interface FixLineagePorts {
@@ -436,8 +442,9 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
   return { shadow_verdict: after.verdict, unmet_after: unmet.map(c => c.id), regressed_criteria: regressions };
 }
 
-/** An arm an earlier run settled is kept, under that run's id so its pairs still join. `held`: headroom still holds an arm
- * back, or no worker may start. `ran`: a worker was started for an arm now. `interrupted`: an arm to be run again later. `stopped`: why no worker may start; the next
+/** `interrupted`: the arm that is to be run again, and why.
+ * An arm an earlier run settled is kept, under that run's id so its pairs still join. `held`: headroom still holds an arm
+ * back, or no worker may start. `ran`: a worker was started for an arm now. `stopped`: why no worker may start; the next
  * arm and the next case would meet the same hold, so the run ends there. `fault`: the repairs were paid for and gave no
  * verdict. That is likely true of the next one too, so the run ends, and the case is finished: kept, it would be the first
  * case of every later run. */
