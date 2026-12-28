@@ -338,10 +338,12 @@ export function drawTrialArm(stateDir: string, trial: ArmTrial, taskId: string):
 }
 
 const BUILD_STEPS = new Set(["implement.done", "implement.resumed"]);
+/** What else says something about a build. The weekly read opens the archives too, so none of these needs to outlive a rotation. */
+const OUTCOME_STEPS = new Set([...BUILD_STEPS, "recon.done", "implement.scope_needed", "review.posted"]);
 
 /** Whether a ledger row says something about a trial's builds. */
 export const isTrialRow = (row: Row, trial: ArmTrial): boolean => typeof row.step === "string" &&
-  (trial.steps.includes(row.step) || BUILD_STEPS.has(row.step) || row.step === "recon.done" || row.step === "implement.scope_needed" || row.step === "review.posted");
+  (trial.steps.includes(row.step) || OUTCOME_STEPS.has(row.step));
 
 /** The fields of such a row that the trial reads. A posted review carries its whole verdict, which is not kept. */
 export function trialRow(row: Row, trial: ArmTrial): Row {
