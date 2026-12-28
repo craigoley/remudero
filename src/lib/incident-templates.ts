@@ -272,6 +272,9 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("serve-handoff-memory-dip",
     "serve's container was down to {free_bytes} free bytes, limit {limit_bytes}, while two servers ran; ended with {step} for {sha}",
     ["free_bytes", "limit_bytes", "step", "sha"]),
+  invariant("ledger-rotation-full",
+    "the live ledger holds {protected_bytes} bytes no rotation may drop, over its limit of {limit_bytes}; largest steps: {steps}",
+    ["protected_bytes", "limit_bytes", "steps"]),
   invariant("model-trial-fault", "model trial {trial} cannot decide: {fault}", ["trial", "fault"], "src/lib/model-trial-health.ts"),
   {
     id: "ci.test-failure", literal: "{title}", placeholders: ["title"], kinds: ["test_failure"], sources: ["ci"],

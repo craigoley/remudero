@@ -217,6 +217,7 @@ function costAccumulator(runtime: ReturnType<typeof parseGardenerRuntime>, obser
     const stamp = Date.parse(row.ts);
     if (!Number.isFinite(stamp) || stamp < from || stamp > through) return;
     const parent = row.step === "garden.lifecycle" || row.step === "garden.pass";
+    if (!parent && row.origin === undefined) return;
     const name = parent ? row.name : row.origin?.state === "linked" ? row.origin.name : undefined;
     const passId = parent ? row.passId : row.origin?.state === "linked" ? row.origin.passId : undefined;
     const scoped = parent ? row.repository === runtime.repository && row.daemonRunId === runtime.daemonRunId
@@ -307,6 +308,12 @@ export async function captureGardenerSpendSource(stateDir: string, clock: Clock 
       if (stamp > cutoff && stamp <= clock.now()) return;
       if (callRow) calls.add(row, raw);
       if (!parent && spendRoleOf(row) !== "produced") return;
+      if (!parent && !Object.hasOwn(row, "gardener_origin") &&
+        (row.repository === undefined || small(row.repository) !== undefined) &&
+        (row.daemon_run_id === undefined || small(row.daemon_run_id) !== undefined)) {
+        if (!Number.isFinite(stamp) || stamp > cutoff) complete = false;
+        return;
+      }
       const identity = fingerprintLedgerLine(raw);
       if (seen.has(identity) || overflow) return;
       if (seen.size >= GARDENER_SPEND_MAX_IDENTITIES) { overflow = true; return; }
