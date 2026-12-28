@@ -296,6 +296,12 @@
       "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
     },
     {
+      "path": "docs/audits/w1-t13212-restoration-draft.md",
+      "title": "W1-T13212 ops shard restoration draft",
+      "summary": "This draft updates the existing W1-T13212 shard in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T13212 ops shard restoration draft"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -396,6 +402,12 @@
       "title": "CI friction remedies",
       "summary": "The ci-friction gardener prices observed fix rounds and files governed implementation work only against a located repair subject. For a cause eligible for a ne…",
       "grepHint": "CI friction remedies"
+    },
+    {
+      "path": "docs/ci-timing/timed-out-shard-per-test-timings.md",
+      "title": "Timed-out shard per-test timings",
+      "summary": "Whether the slowdown extended beyond the named tests: UNKNOWN. The specified head has no timed-out CI or coverage shard jobs, so it supplies no timed-out per-t…",
+      "grepHint": "Timed-out shard per-test timings"
     },
     {
       "path": "docs/cli-reference.md",
@@ -1538,6 +1550,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16604-authoritative-record.md",
+      "title": "W1-T16604 clock-signature growth-check record",
+      "summary": "This note recovers the six acceptance criteria for “Make the clock-signature check judge growth, not serialized text” and compares them with the named tests in…",
+      "grepHint": "W1-T16604 clock-signature growth-check record"
+    },
+    {
       "path": "docs/forensics/w1-t16831-record-location.md",
       "title": "W1-T16831 task record location",
       "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
@@ -1800,6 +1818,12 @@
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
+      "path": "docs/recon/escalation-filing-and-reason-quoting.md",
+      "title": "Escalation filing and reason quoting",
+      "summary": "Private issue routing and quoted refusal evidence use the shared escalation API; public ops review reasons use fixed categories.",
+      "grepHint": "Escalation filing and reason quoting"
     },
     {
       "path": "docs/recon/expedite-yield-filing-fallback.md",

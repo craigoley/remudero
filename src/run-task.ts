@@ -30,6 +30,7 @@ import {
   CI_LOG_BARE_TIMESTAMP_RE,
   CI_LOG_DIAGNOSTIC_RE,
   type GeneratorFixResult,
+  GeneratorScopeRefusedError,
   type FixRungGateRemedyScopeDeadlock,
   type FixRebaseFacts,
   type FixRebaseDecision,
@@ -94,6 +95,8 @@ import {
   RECON_MAX_TURNS,
   ManagedCheckoutRefreshRefusedError,
   type RunTaskCommandHost,
+  type GeneratorCommitOptions,
+  type GeneratorCommitResult,
   type GitRunner,
   type WorkerStateSensor,
   type SyncedPlan,
@@ -1760,6 +1763,8 @@ import {
   resolvePlanCriteriaAtHeadAsync,
   type PlanCriteriaAtHeadResult,
   parseWhitelistedProof,
+  grepProofTargetKindAt,
+  type GrepProofTargetReader,
   resolveNameFilteredCandidates,
   execWhitelistedProof,
   execWhitelistedProofAsync,
@@ -8392,15 +8397,7 @@ export function carriedSourceEditDigests(cwd: string, git: (cwd: string, args: s
  * index to that snapshot — content the caller staged before this call survives, content this call staged is undone, and the working tree is never touched
  * (never `git reset --hard` / `git checkout -- .`, which would also destroy working-tree content this function never staged). The commit's own refusal is
  * always rethrown unchanged. */
-export function commitGeneratorOutputViaGit(opts: {
-  cwd: string;
-  message: string;
-  git?: (cwd: string, args: string[]) => string;
-  /** W1-T15824: digests taken before the generator ran ({@link carriedSourceEditDigests}); those paths are never committed. */
-  carried?: ReadonlyMap<string, string>;
-  /** Exact paths admitted by the caller after observing the generator output. */
-  paths?: readonly string[];
-}): { sha: string; changed: boolean } {
+export function commitGeneratorOutputViaGit(opts: GeneratorCommitOptions): GeneratorCommitResult {
   const git = opts.git ?? hostWorktreeGit;
   const { paths } = opts;
   if (paths?.length === 0) return { sha: "", changed: false };
@@ -8424,7 +8421,17 @@ export function commitGeneratorOutputViaGit(opts: {
     process.stderr.write(
       `commitGeneratorOutputViaGit: snapshot.error ${String((e as Error)?.message ?? e)}\n`,
     );
+    if (opts.scopeJudge) throw e;
   }
+  const rollbackIndex = () => {
+    if (preTree === null) return;
+    try {
+      git(opts.cwd, ["read-tree", preTree]);
+    } catch (rollbackError) {
+      // Report rollback failure while preserving the original refusal.
+      process.stderr.write(`commitGeneratorOutputViaGit: rollback.error ${String((rollbackError as Error)?.message ?? rollbackError)}\n`);
+    }
+  };
   let checkIndex = paths !== undefined || carried !== undefined;
   if (paths) {
     git(opts.cwd, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
@@ -8438,37 +8445,39 @@ export function commitGeneratorOutputViaGit(opts: {
       // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
       git(opts.cwd, ["reset", "-q", "--", ...carried.keys()]);
     } catch (resetError) {
-      if (preTree !== null) {
-        try {
-          git(opts.cwd, ["read-tree", preTree]);
-        } catch (rollbackError) {
-          process.stderr.write(`commitGeneratorOutputViaGit: rollback.error ${String((rollbackError as Error)?.message ?? rollbackError)}\n`);
-        }
-      }
+      rollbackIndex();
       throw resetError;
     }
   }
-  const staged = checkIndex ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
-  if (staged.trim().length === 0) return { sha: "", changed: false };
-  try {
-    git(opts.cwd, ["commit", "-m", opts.message]);
-  } catch (commitError) {
-    if (preTree !== null) {
-      try {
-        git(opts.cwd, ["read-tree", preTree]);
-      } catch (rollbackError) {
-        // (v): a rollback that itself fails must say so, not fail silently — but the ORIGINAL
-        // commit error is still what gets rethrown below, never this one.
-        process.stderr.write(
-          `commitGeneratorOutputViaGit: rollback.error ${String((rollbackError as Error)?.message ?? rollbackError)}\n`,
-        );
-      }
+  const commit = (): GeneratorCommitResult => {
+    try {
+      git(opts.cwd, ["commit", "-m", opts.message]);
+    } catch (commitError) {
+      rollbackIndex();
+      throw commitError;
     }
-    // (iii): the commit's own refusal text must still reach the caller, unmodified.
-    throw commitError;
+    return { sha: git(opts.cwd, ["rev-parse", "HEAD"]).trim(), changed: true };
+  };
+  const judge = opts.scopeJudge;
+  if (judge) {
+    try {
+      const staged = nulPaths(git(opts.cwd, ["diff", "--cached", "--no-renames", "--name-only", "-z"]));
+      if (staged.length === 0) return { sha: "", changed: false };
+      const refused = judge(staged, (args) => {
+        // Compare the prospective commit's blobs to the PR merge base, with HEAD still unmoved.
+        const [command, object] = args;
+        return git(opts.cwd, command === "show" && object?.startsWith("HEAD:")
+          ? ["show", object.slice("HEAD".length)] : args);
+      });
+      if (refused.length > 0) throw new GeneratorScopeRefusedError(refused);
+    } catch (error) {
+      rollbackIndex();
+      throw error;
+    }
+    return commit();
   }
-  const sha = git(opts.cwd, ["rev-parse", "HEAD"]).trim();
-  return { sha, changed: true };
+  const staged = checkIndex ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
+  return staged.trim().length === 0 ? { sha: "", changed: false } : commit();
 }
 
 /** W1-T2551: this repo's OWN `package.json` `scripts` map, read fresh from `worktreePath` — the declared-pairing source {@link declaredGeneratorScriptFor}
@@ -19244,7 +19253,8 @@ export function runPreflightProofs(
 
   // W1-T3729: a criterion the plan credits to an earlier merge carries no proof text and is stale
   // BY CONSTRUCTION — the gate skips it, so this does too, on the same truthiness test.
-  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim()) !== null);
+  const readGrepTargetKind: GrepProofTargetReader = (path) => (grepProofTargetKindAt(repoRoot, path) === "file" ? "file" : undefined);
+  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim(), undefined, readGrepTargetKind) !== null);
   if (executable.length === 0) {
     return {
       ok: true,
@@ -19258,10 +19268,10 @@ export function runPreflightProofs(
     };
   }
 
-  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase).map((row) => row.proof);
+  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase, {}, readGrepTargetKind).map((row) => row.proof);
   for (const c of executable) {
     const proof = (c.proof ?? "").trim();
-    if (isDialectGrepProof(proof)) continue;
+    if (isDialectGrepProof(proof, readGrepTargetKind)) continue;
     const run = spawn(
       process.execPath,
       checkProofLaunchArgv(proof, mergeBase, deps.childRoot, [], deps.childStore),
@@ -42914,7 +42924,7 @@ import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, revi
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
 import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
-import { classEstimate, classTypical } from "./lib/host-memory-learning.js";
+import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
@@ -44068,7 +44078,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
       activeWorkers: activeWorkerCount(), readActiveWorkers: activeWorkerCount, reviewReservations: 0,
       readPressure: ports.readFixPressure ?? (() => productionFixPressure(DEFAULT_SWEEP_POLICY.memoryFloorMib, ledgerPath(), classEstimate("fix").estimateMib)),
-      readEstimate: classEstimate, readTypical: classTypical, readResidents: () => productionFixAdmissionResidents(cfg().root),
+      readEstimate: classEstimate, readTypical: classTypical, readSurvival: classSurvival, readResidents: () => productionFixAdmissionResidents(cfg().root),
       log: ports.log ?? log,
     }).claim(pr)),
     ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),

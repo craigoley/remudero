@@ -47,6 +47,11 @@
 # R152: the gather names 28 recons without a spec (R151: 8), two of them W1-T16459 runs; the tasks of thirteen shipped
 # (W1-T13686, W1-T16266, W1-T16267, W1-T16380, W1-T17337, W1-T17365, W1-T17396, W1-T17840, W1-T19048, W1-T19077,
 # W1-T19404, W1-T19406, W1-T19414), so a recon without a spec is still no evidence that its task failed.
+# R154: four writer changes merged this window: #24801 (W1-T16392, 17:58Z) inlines a record the worker cannot open,
+# #24821 (W1-T17210, 19:33Z) ledgers task_record.absent, #24857 (W1-T16338, 20:14Z) delivers a missing public record and
+# #24849 (W1-T16262, 21:52Z) stamps task_record present or absent. Recon-without-spec still reads 19 runs (17 tasks; R153: 20),
+# every run started 19:46Z-21:51Z, most after #24857. Five of those tasks shipped (W1-T18214, W1-T18215, W1-T18233,
+# W1-T19455, W1-T19459). No discharge is claimed (DR-18(i)): the daemon's deployed base is unread and the falsifier does not match.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

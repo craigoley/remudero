@@ -92,3 +92,92 @@ If the reach suite fails with a complete test summary, `fixCensusSnapshotSteps` 
 | `rev-parse HEAD`, `rev-parse origin/main`, `merge-base <headSha> <mainSha>` | Current identity against the snapshot's captured identity. |
 | `diff --name-only <mergeBase> <headSha> -- <reach-baseline>`, `diff HEAD -- <reach-baseline>`, `diff --cached HEAD -- <reach-baseline>` | Whether the branch, saved work, or index edits the reach baseline. |
 | `show <mergeBase>:<reach-baseline>`, `show <mainSha>:<reach-baseline>` | The historical baseline contents used to recognize the inherited resolution migration. Equivalent texts are captured in `baseBlobs` and `mainBlobs` once identity is validated. |
+
+## Census admission scan on 2026-12-27
+
+Measured on a clean checkout of the locally pinned `origin/main` at
+`5a95ba27cf79666c851eebef89bbd63dd64ca749` with Node v24.24.0. The implementation branch was one
+commit behind. The controller's `listAdmittedCensusMembers` launches a fresh Node child under
+`tsx` with a 120 s bound. The checkout run used real Git. For the snapshot run,
+`censusSnapshotListedPaths` produced the child input from the clean tree's tracked list, and
+`snapshotReaderGit` served the same probe in process. Both input lists contained 16,354 paths.
+[Admission child and snapshot path producer](../../scripts/census-precheck.mjs)
+
+### admission child phase timings
+
+These are wall-clock seconds measured inside the actual admission child's code. A temporary
+spawn wrapper added timers around the imports and a module load hook timed discovery in memory.
+Each mode started with its own tsx cache. The per-hit row includes the test file read and
+`sourceTextReaderOf`, with the separately timed nested `runtimeClosure` work subtracted.
+The child totals include startup, path and hit normalization, result assembly, and output.
+The snapshot column starts at the child and excludes the parent's path-list construction.
+[Reader discovery and runtime closure](../../src/lib/source-text-readers.ts)
+
+| Phase | Checkout (s) | Snapshot (s) |
+| --- | ---: | ---: |
+| tsx preload | 0.450 | 0.080 |
+| Import admission table under tsx | 8.273 | 12.218 |
+| Import reader module under tsx | <0.001 | <0.001 |
+| `ls-files` or snapshot list response | 0.297 | 0.002 |
+| Probe grep | 1.651 | 2.964 |
+| Per-hit read and parse, excluding closure | 6.900 | 7.176 |
+| `runtimeClosure` walks (9 calls) | 5.108 | 7.559 |
+| Instrumented child, end to end | 24.050 | 30.968 |
+| Uninstrumented child with the same tsx cache | 23.689 | 15.583 |
+
+The uninstrumented reruns returned the same ordered member rows as their instrumented runs.
+The elapsed-time differences include the effect of warming the tsx caches.
+
+### probe hit count and kept reader count
+
+Both probes hit the same 3,603 files. Discovery kept 1,294 readers, including 18 with a subject
+declaration and no walk. The child admitted 340 census-shaped readers with nonempty walks and 8
+static admission-table rows, for 348 member rows. The population controls found readers of both
+`src/` and `test/` paths. The controller then removed trigger-listed members from the walk roster,
+leaving 289 rows, of which 281 were structural readers.
+
+### joined admitted members per merged diff
+
+The sample is the ten most recent PRs landed on `main` through the measured SHA. GitHub confirmed
+each merge and its landed SHA. Changed paths come from
+`git diff --name-only --no-renames <landed-sha>^ <landed-sha>`. For each diff, the replay uses
+the same roster from measured main, filters it through `withoutTriggerJoinedSuites`, and counts
+each row for which any changed path starts with any walk. The last column also deduplicates by
+test file, as the controller does when assembling the selected suites. This measures walk joins
+before evaluating explicit triggers.
+[Controller join](../../scripts/census-precheck.mjs)
+
+| Merged PR | Changed paths | Static rows joined | Structural rows joined | All admitted rows joined | Distinct walk-joined suites |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [#24879](https://github.com/craigoley/remudero/pull/24879) | 1 | 8 | 64 | 72 | 67 |
+| [#24849](https://github.com/craigoley/remudero/pull/24849) | 4 | 8 | 95 | 103 | 98 |
+| [#24807](https://github.com/craigoley/remudero/pull/24807) | 8 | 8 | 87 | 95 | 90 |
+| [#24878](https://github.com/craigoley/remudero/pull/24878) | 1 | 1 | 36 | 37 | 37 |
+| [#24875](https://github.com/craigoley/remudero/pull/24875) | 2 | 8 | 87 | 95 | 90 |
+| [#24873](https://github.com/craigoley/remudero/pull/24873) | 1 | 1 | 36 | 37 | 37 |
+| [#24868](https://github.com/craigoley/remudero/pull/24868) | 2 | 8 | 92 | 100 | 95 |
+| [#24844](https://github.com/craigoley/remudero/pull/24844) | 2 | 3 | 43 | 46 | 45 |
+| [#24861](https://github.com/craigoley/remudero/pull/24861) | 7 | 8 | 93 | 101 | 96 |
+| [#24867](https://github.com/craigoley/remudero/pull/24867) | 1 | 1 | 36 | 37 | 37 |
+
+The 340 discovered structural admissions were 3.6–9.4 times the 36–95 structural readers
+that joined a diff. That is 245–304 extra structural readers per diff, including 59
+removed from walk matching by the trigger tables.
+
+### dominant phase and narrowing
+
+The instrumented children used 20% to 26% of the 120 s bound. Importing the table under tsx was the largest
+individual phase in both runs. Reading and parsing hits plus walking their closures together
+took 12.008 s in checkout mode and 14.735 s in snapshot mode, the largest block of work.
+The probe itself took under 3 s in both modes. These runs establish where completed scans
+spend time. Attribution of any historical timeout requires a phase trace from that run.
+
+To target the import, make the child load the admitted projection of `CENSUS_POPULATION` and
+the reader runtime policy without loading the full CI parity module graph. To target the reader
+pass, use an admission-specific probe with the marker and Git arms of the existing pattern.
+The admission filter requires a marker or a recognized Git walk, even when an ordinary read call
+supplies a walk. A checkout replay that removed only the `readFile(Sync)?` arm from the probe cut
+hits from 3,603 to 1,024, eliminating 2,579 candidate parses (72%). It returned the same ordered
+348 admission rows, including their walk lists. The broader discovery call serves other consumers
+that need ordinary readers, including the membership command.
+[Admission table and reader policy](../../src/lib/ci-parity.ts)

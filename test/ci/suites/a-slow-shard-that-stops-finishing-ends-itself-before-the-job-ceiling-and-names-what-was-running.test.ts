@@ -26,7 +26,7 @@ function fixture(t: TestContext, files: Record<string, string>) {
   symlinkSync(join(REPO_ROOT, "src"), join(dir, "src"), "junction");
   mkdirSync(join(dir, "scripts"));
   copyFileSync(join(REPO_ROOT, "scripts/test-with-retry.mjs"), join(dir, "scripts/test-with-retry.mjs"));
-  for (const file of ["lib", "coverage-merge-ratchet.mjs", "pure-test-pool.mjs", "test-tier-manifest.mjs"]) {
+  for (const file of ["lib", "coverage-merge-ratchet.mjs", "pure-test-pool.mjs", "run-with-deadline.mjs", "test-tier-manifest.mjs"]) {
     symlinkSync(join(REPO_ROOT, "scripts", file), join(dir, "scripts", file), file === "lib" ? "junction" : "file");
   }
   for (const [file, body] of Object.entries(files)) {

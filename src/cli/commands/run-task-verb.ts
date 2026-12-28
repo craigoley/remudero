@@ -172,6 +172,23 @@ import { readWorktreeBase } from "../../lib/worker.js";
 
 export type GitRunner = (args: string[], stdin?: string) => string;
 
+export interface GeneratorCommitOptions {
+  cwd: string;
+  message: string;
+  git?: (cwd: string, args: string[]) => string;
+  /** Digests captured before generation, so carried edits stay out of the commit. */
+  carried?: ReadonlyMap<string, string>;
+  /** Exact paths admitted by the caller after observing the generator output. */
+  paths?: readonly string[];
+  /** Return the refused staged paths. The Git reader exposes staged blobs as HEAD:<path>. */
+  scopeJudge?: (staged: readonly string[], readStagedGit: GitRunner) => readonly string[];
+}
+
+export interface GeneratorCommitResult {
+  sha: string;
+  changed: boolean;
+}
+
 /** W1-T8141: a fix round its spawn ended for a pending recycle. `recoveryRef` holds the whole worktree, `indexRecoveryRef` the
  *  staged work when the index differs. With `keepError` nothing was reset and the worktree is as the worker left it. */
 export interface FixRoundYield {
@@ -359,7 +376,7 @@ export interface RunTaskCommandHost {
 >;
   readonly readFixRoundCommitsViaGit: (worktreePath: string, sinceSha: string) => FixRoundCommit[];
   readonly runNpmScriptViaSpawn: (script: string, cwd: string) => { status: number; stdout: string; stderr: string };
-  readonly commitGeneratorOutputViaGit: (opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean };
+  readonly commitGeneratorOutputViaGit: (opts: GeneratorCommitOptions) => GeneratorCommitResult;
   readonly carriedSourceEditDigests: (cwd: string, git?: (cwd: string, args: string[]) => string) => Map<string, string>;
   readonly readPackageScriptsFor: (worktreePath: string) => Readonly<Record<string, string>>;
   readonly runFixRung: (opts: {
@@ -516,7 +533,7 @@ export interface RunTaskCommandHost {
     
     runGeneratorScript?: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
     
-    commitGeneratorOutput?: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
+    commitGeneratorOutput?: (opts: GeneratorCommitOptions) => GeneratorCommitResult | Promise<GeneratorCommitResult>;
     
     carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string>;
     
@@ -6475,7 +6492,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
     // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
     // the same `prompt.linted` line, never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery, ...taskRecordMarker(recordPath, workerContract) });
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery,
+      ...taskRecordMarker(recordPath, workerContract),
+      record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none" });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.
