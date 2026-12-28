@@ -238,6 +238,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/garden-registry.ts:conflictGardenPass", class: "no_writer", steps: ["conflict_garden.report"], reason: IN_HAND },
   { reader: "lib/gardener-overseer.ts:classifyGardenerStep", class: "union", steps: ["evidence_coverage.pass", "flow.report", "host_resource.failed", "machine_judge.failed", "retro.error", "retro.marker.advanced", "retro.no_op", "retro.preflight_failed", "retro_aborted_integrity", "selector-shadow.report"], reason: ARCHIVED },
   { reader: "lib/github-delivery-log.ts:absorb", class: "union", steps: ["github.delivery.redelivered"], reason: ARCHIVED },
+  { reader: "lib/github-delivery-log.ts:loggedDeliveries", class: "display", steps: ["github.delivery"], reason: "turns one row into its deliveries for a log answer, which reads the archives; no act follows" },
   { reader: "lib/github-transport.ts:withGhCadenceLock", class: "no_writer", steps: ["give-up", "locked", "wait"], reason: NOT_A_STEP },
   { reader: "lib/github-transport.ts:withGhCadenceLockAsync", class: "no_writer", steps: ["give-up", "locked", "wait"], reason: NOT_A_STEP },
   { reader: "lib/idle-lane-accounting.ts:idleLaneCauseForStep", class: "no_writer", steps: ["daemon.admission_stood_down", "daemon.boot_gate.deferred", "daemon.cost_governor", "daemon.queue_governor", "dispatch.lane_parked", "dispatch.new_build_held", "dispatch.value.refused", "dispatch.wip_deferred"], reason: IN_HAND },

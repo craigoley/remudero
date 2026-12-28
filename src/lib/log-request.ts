@@ -18,6 +18,7 @@ import { CONTAINER_CPU_LINES, CONTAINER_CPU_STEP, ENDED_CHILDREN } from "./conta
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
 import { framePlace } from "./frame-place.js";
+import { loggedDeliveries } from "./github-delivery-log.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
@@ -867,8 +868,8 @@ export function logRequestFolds(requests: readonly LogRequest[]): { windows: Log
     windows: requests.map(requestWindow),
     add(row, line) {
       let replay: boolean | undefined;
-      // W1-T19727: a summary row of started programs counts as the starts it stands for.
-      for (const one of routedStarts(row)) for (const fold of folds) {
+      // W1-T19727, W1-T19728: a summary row counts as the started programs or the webhook deliveries it stands for.
+      for (const one of routedStarts(row).flatMap(loggedDeliveries)) for (const fold of folds) {
         const ms = fold.wants(one);
         if (ms === undefined) continue;
         if (replay === undefined) {
