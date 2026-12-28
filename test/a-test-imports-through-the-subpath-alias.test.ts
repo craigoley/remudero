@@ -378,3 +378,51 @@ test("W1-T9868: folder selection includes moved and new tests and ignores delete
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("W1-T9868: workspace imports without a matching runtime export stay unresolved", () => {
+  const root = aliasFixtureRoot();
+  try {
+    const directory = join(root, "packages", "example");
+    mkdirSync(directory, { recursive: true });
+    const manifest = join(directory, "package.json");
+    writeFileSync(manifest, JSON.stringify({
+      name: "@fixture/example",
+      exports: {
+        ".": { types: "./src/private.ts", import: "./src/index.js" },
+        "./types": { types: "./src/types.ts" },
+        "./client": "./src/client.ts",
+      },
+    }));
+    const file = "test/probe.test.ts";
+    assert.equal(rewriteSource(imp("../packages/example/src/index.js"), file, root).text,
+      imp("@fixture/example"), "the manifest's public runtime export is recognized");
+    assert.equal(rewriteSource(imp("../packages/example/src/client.js"), file, root).text,
+      imp("@fixture/example/client"), "a TypeScript runtime target maps to its JavaScript specifier");
+    for (const spec of ["../packages/example/src/private.js", "../packages/example/src/types.js"]) {
+      const result = rewriteSource(imp(spec), file, root);
+      assert.equal(result.text, imp(spec), "type-only and private targets keep their original specifiers");
+      assert.equal(result.rewritten, 0);
+      assert.deepEqual(result.unresolved, [`${spec} (leaves src/, scripts/ and test/)`]);
+    }
+    writeFileSync(manifest, JSON.stringify({ name: "@fixture/example" }));
+    const spec = "../packages/example/src/index.js";
+    const result = rewriteSource(imp(spec), file, root);
+    assert.equal(result.text, imp(spec), "a package without an exports map has no declared runtime alias");
+    assert.equal(result.rewritten, 0);
+    assert.deepEqual(result.unresolved, [`${spec} (leaves src/, scripts/ and test/)`]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T9868: malformed runtime paths are preserved and reported while imports are rewritten", () => {
+  const runtime = 'const fixture = new URL("fixtures/a.json", import.meta.url);\nconst unfinished = ;\n';
+  const result = rewriteSource(imp("../src/lib/config.js") + "\n" + runtime, "test/probe.test.ts");
+  assert.equal(result.text, imp("#src/lib/config.js") + "\n" + runtime);
+  assert.equal(result.rewritten, 1);
+  assert.equal(result.runtimeRewritten, 0, "the real parser's syntax error prevents runtime path rewriting");
+  assert.deepEqual(result.unresolved, [
+    `path derived from the file's own location: ${runtime.split("\n")[0]}`,
+    `runtime read of ./fixtures: ${runtime.split("\n")[0]}`,
+  ]);
+});
