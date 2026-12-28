@@ -330,6 +330,7 @@ async function keptTrees(cache: string): Promise<string[]> {
     throw error;
   });
   const dated = await Promise.all(names.filter((name) => /^[0-9a-f]{40,64}$/.test(name))
+    // One that another run is removing right now counts as the oldest.
     .map(async (name) => ({ name, at: await stat(join(cache, name)).then((s) => s.mtimeMs, () => 0) })));
   return dated.sort((a, b) => b.at - a.at).map(({ name }) => name);
 }
@@ -435,7 +436,9 @@ export async function prepareCodeMapLine(
     });
     return renderCodeMapLine(task.id);
   } catch (error) {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(dir, { recursive: true, force: true }).catch((left: unknown) => {
+      void left; // deliberate: a half-written map is git-ignored and no prompt names it, so the build may start beside it.
+    });
     log("code_map.unavailable", { ...drawn, reason: String((error as Error)?.message ?? error) });
     return "";
   }
