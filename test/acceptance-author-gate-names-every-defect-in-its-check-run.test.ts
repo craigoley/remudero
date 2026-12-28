@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { restoreProcessEnv, setProcessEnv } from "#test/helpers/process-env.js";
 
 type Defect = { criterion: number; proof: string; defect: string; why: string };
 type Verdict = { ok: boolean; defect?: string; defects?: Defect[]; message: string };
@@ -39,14 +40,18 @@ function fixture(t: TestContext) {
       assert.equal(result.signal, null);
       return result;
     }
-    const priorEnv = process.env;
+    const priorEnv = { ...process.env };
     const priorExit = process.exitCode;
     const priorOut = console.log;
     const priorErr = console.error;
     const priorWrite = process.stdout.write;
     let stdout = "", stderr = "";
     try {
-      process.env = env;
+      setProcessEnv(t, {
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_STEP_SUMMARY: summary,
+        GITHUB_ACTIONS: actions ? "true" : undefined,
+      });
       console.log = (...args: unknown[]) => { stdout += args.join(" ") + "\n"; };
       console.error = (...args: unknown[]) => { stderr += args.join(" ") + "\n"; };
       process.stdout.write = ((chunk: string | Uint8Array) => {
@@ -56,7 +61,7 @@ function fixture(t: TestContext) {
       main([], { root: dir });
       return { stdout, stderr, status: process.exitCode };
     } finally {
-      process.env = priorEnv;
+      restoreProcessEnv(priorEnv);
       process.exitCode = priorExit;
       console.log = priorOut;
       console.error = priorErr;
