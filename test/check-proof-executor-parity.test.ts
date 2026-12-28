@@ -4,9 +4,9 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { defaultProofSpawner, execWhitelistedProof, parseWhitelistedProof, type ProofSpawner } from "#src/lib/review.js";
+import { defaultProofSpawner, defaultProofTimeoutMs, execWhitelistedProof, parseWhitelistedProof, type ProofSpawner } from "#src/lib/review.js";
 import { COMMANDS } from "#src/run-task.js";
-import { checkProofCommand, checkProofTimeoutMs, CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
+import { checkProofCommand, CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
 import { loadDefaultPolicy } from "#src/lib/policy.js";
 
 // ── W1-T387: check-proof and the reviewer's executor CANNOT be two different programs ───────────
@@ -155,7 +155,7 @@ function assertBaselineNoMatch(spawn?: ProofSpawner): void {
   const saved = process.env.NODE_TEST_CONTEXT;
   delete process.env.NODE_TEST_CONTEXT;
   try {
-    const outcome = execWhitelistedProof(w!, REPO_ROOT, checkProofTimeoutMs(), spawn);
+    const outcome = execWhitelistedProof(w!, REPO_ROOT, defaultProofTimeoutMs(), spawn);
     assert.equal(outcome, "no-match", "zero tests are literally titled with this fixture's name in the resolved file");
   } finally {
     if (saved !== undefined) process.env.NODE_TEST_CONTEXT = saved;
@@ -173,7 +173,7 @@ test("W1-T18616 criterion 1: the parity baseline passes the live proof timeout, 
   const call = source.split("\n").find((line) => line.includes(callStart));
   assert.ok(call, "the baseline executor call must exist");
   assert.ok(!call.includes(["60", "_000"].join("")), "the baseline must not hard-code the old timeout");
-  assert.ok(call.includes(callStart + ["checkProofTimeoutMs", "()"].join("")), "the baseline must pass the policy reader's result");
+  assert.ok(call.includes(callStart + ["defaultProofTimeoutMs", "()"].join("")), "the baseline must pass the policy reader's result");
 });
 
 test("W1-T18616 criterion 2: the baseline child is spawned with the loaded policy proof timeout", () => {
