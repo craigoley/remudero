@@ -71,12 +71,24 @@ export function cutSentences(before: string, after: string, unifiedDiff: string)
 }
 
 /**
+ * How much text the comment lines hold, without white space and comment markers. Joining short lines into longer ones
+ * leaves it equal, so only a rewrite or a removal lowers it. A file that is not JavaScript or TypeScript marks comments with #.
+ */
+export function commentTextLength(sourcePath: string, source: string): number {
+  const script = /\.[cm]?[jt]sx?$/.test(sourcePath);
+  return source.split("\n").reduce((sum, line) => {
+    const text = script ? (COMMENT_LINE.test(line) ? commentText(line) : "") : (/^\s*#(?!!)(.*)/.exec(line)?.[1] ?? "");
+    return sum + text.replace(/\s+/g, "").length;
+  }, 0);
+}
+
+/**
  * The merge-base version of `sourcePath` when the diff from `git merge-base origin/main HEAD`
  * ADDS the test at `testUrl` (pass `import.meta.url`), HEAD's committed version when that test is
  * untracked (W1-T11312: it is being added), else `undefined`. W1-T18623: a pin that gains a compression
  * proof counts as added, because a module compressed again reuses its pin file. A git failure throws
  * rather than reading as "not added", so a missing base never silently disables the comparison.
- * A module whose comments the diff cut in mid-sentence is refused here, so every pin checks it.
+ * A module whose comments the diff cut in mid-sentence, or only wrapped again, is refused here, so every pin checks it.
  */
 export function compressionPinBase(sourcePath: string, testUrl: string, root = REPO_ROOT): string | undefined {
   const realRoot = realpathSync(root);
@@ -100,6 +112,9 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
   const cut = cutSentences(before, readFileSync(join(realRoot, sourcePath), "utf8"),
     gitOutput(realRoot, ["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", sourcePath]));
   assert.deepEqual(cut, [], `${sourcePath}: these comments now stop in mid-sentence; rewrite each as a whole sentence or restore it`);
+  const [had, has] = [before, readFileSync(join(realRoot, sourcePath), "utf8")].map((source) => commentTextLength(sourcePath, source));
+  assert.ok(has! < had!, `${sourcePath}: the comments hold as much text as before (${had} characters without spaces, now ${has}); ` +
+    "joining lines into longer ones compresses nothing, so remove or shorten repeated explanations");
   return before;
 }
 
