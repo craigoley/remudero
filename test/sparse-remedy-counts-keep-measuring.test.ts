@@ -63,12 +63,13 @@ test("a cause that clearly grew after its remedy is a debit before a perfect rem
   // On record: 3 of 355 rounds before the merge and 14 of 375 after it, in 5.1 days.
   assert.equal(judge({ k: 3, n: 355 }, { k: 0, n: 375 }).verdict, "pending", "control: a perfect remedy could not be credited yet");
   assert.equal(judgeShareWindows({ k: 3, n: 355 }, { k: 14, n: 375 }, 5.1, "check:scan", label).verdict, "debit");
+  assert.equal(judgeShareWindows({ k: 3, n: 355 }, { k: 14, n: 354 }, 5.1, "check:scan", label).verdict, "debit", "a clear rise needs no equal volume");
 });
 
-test("a full window settles an equal share however sparse its counts are", () => {
+test("a week each side settles an equal share however sparse its counts are", () => {
   const equal = [{ k: 1, n: 16 }, { k: 1, n: 16 }] as const;
-  assert.equal(judgeShareWindows(...equal, 13.9, "check:scan", label).verdict, "pending");
-  assert.equal(judgeShareWindows(...equal, 14, "check:scan", label).verdict, "debit");
+  assert.equal(judgeShareWindows(...equal, 6.9, "check:scan", label).verdict, "pending");
+  assert.equal(judgeShareWindows(...equal, 7, "check:scan", label).verdict, "debit");
   assert.equal(judgeShareWindows({ k: 1, n: 2 }, { k: 1, n: 2 }, 1, "flow", prHoursMetric("flow-remedy", "flow-blocker", []).label).verdict, "debit",
     "durations keep their own rule");
 });
