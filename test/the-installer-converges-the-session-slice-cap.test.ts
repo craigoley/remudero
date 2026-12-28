@@ -26,6 +26,7 @@ function withTree(body: (root: string, run: (args: string[], env?: Record<string
           RMD_NODE_MAX_OLD_SPACE_MB: "8192",
           RMD_SERVICE_UID: "1000",
           RMD_MEMINFO_PATH: join(root, "meminfo"),
+          RMD_MEMORY_WEIGHTS: "remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2",
           ...env,
         },
       });
@@ -58,7 +59,18 @@ test("the installer renders the session slice cap from host RAM, MemoryHigh only
   });
 });
 
-test("a current session slice cap is never rewritten, even the operator's hand-written one", () => {
+test("W1-T19089: with the default fleet list the session slice cap is its 24/69 share", () => {
+  withTree((root, run) => {
+    // Empty is unset to the policy, so this reads the shipped default list rather than the pinned four.
+    const install = run(["--install"], { RMD_MEMORY_WEIGHTS: "" });
+    assert.equal(install.status, 0, String(install.stderr));
+    const text = readFileSync(dropinOf(root), "utf8");
+    assert.match(text, /= weight 24\/69 of a 13940 MiB budget/);
+    assert.deepEqual(directives(text), ["[Slice]", "CPUWeight=30", "MemoryHigh=4864M"]);
+  });
+});
+
+test("a current session slice cap is never rewritten,even the operator's hand-written one", () => {
   withTree((root, run) => {
     mkdirSync(join(root, "systemd", "user-1000.slice.d"), { recursive: true });
     const hand = "[Slice]\nCPUWeight=30\nMemoryHigh=6G\n";

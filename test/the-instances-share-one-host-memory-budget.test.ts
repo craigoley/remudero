@@ -10,11 +10,13 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { parse } from "yaml";
 
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   MEMORY_HIGH_ANNOTATION,
   decideDeployTrigger,
@@ -26,18 +28,18 @@ import { readDaemonMemoryPolicy } from "../src/lib/daemon-memory-policy.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { hostIndependentPolicyEnv } from "./helpers/host-independent-policy-env.js";
 
-const REPO_ROOT = join(import.meta.dirname, "..");
 const MIB = 1024 * 1024;
 const GB = 1e9;
 const HOST_KB = 16371996; // the fleet host's MemTotal, read 2026-10-09 (15988 MiB)
 const HOST_RESERVE_MIB = 2048;
 /** Observed steady working sets, 2026-10-09: core main 4.5 GB + one tsc run 3.5 GB; serve ~5 GB. */
 const INSTANCES = [
-  { container: "remudero-daemon", role: "build", workingSet: 8.0 * GB },
-  { container: "remudero-serve", role: "serve", workingSet: 5.0 * GB },
-  { container: "remudero-console-daemon", role: "build", workingSet: 1.5 * GB },
-  { container: "remudero-site-daemon", role: "build", workingSet: 1.0 * GB },
+  { container: "remudero-daemon", role: "build", weight: 16, workingSet: 8.0 * GB },
+  { container: "remudero-serve", role: "serve", weight: 10, workingSet: 5.0 * GB },
+  { container: "remudero-console-daemon", role: "build", weight: 3, workingSet: 1.5 * GB },
+  { container: "remudero-site-daemon", role: "build", weight: 2, workingSet: 1.0 * GB },
 ] as const;
+const FOUR_CONTAINER_WEIGHTS = INSTANCES.map(({ container, weight }) => `${container}=${weight}`).join(" ");
 /**
  * The most an IDLE site daemon was charged when its memory governor restarted it: the largest rss+swap
  * across all 189 site daemon.heap_pressure_exit rows from 2026-10-14T08:38Z to 2026-10-15T10:28Z
@@ -45,8 +47,9 @@ const INSTANCES = [
  * a 0.7 GB heap and are not an idle boot.
  */
 const SITE_IDLE_BOOT_MAX_MIB = 942;
-/** A host big enough that every weighted share clears its floor (site's 2/31 needs a 35.7 GiB budget). */
-const BIG_HOST_MIB = 40 * 1024;
+/** A 56 GiB host leaves enough budget for site's 2/45 share to clear its 2304 MiB floor. */
+const BIG_HOST_MIB = 56 * 1024;
+const BIG_BUDGET_MIB = BIG_HOST_MIB - HOST_RESERVE_MIB;
 /** A container created before any policy: no limits, no annotations (Docker reports null). */
 const BARE = { Memory: 0, MemorySwap: 0, CpuShares: 0, MemoryReservation: 0, Annotations: null };
 
@@ -57,6 +60,12 @@ function install(hostKb = HOST_KB): { root: string; env: NodeJS.ProcessEnv } {
   writeFileSync(join(root, "meminfo"), `MemTotal:       ${hostKb} kB\nMemFree:          100000 kB\n`);
   // W1-T12027: pinned, so a host that runs the fleet does not answer for the fixture.
   return { root, env: { PATH: process.env.PATH, RMD_MEMINFO_PATH: join(root, "meminfo"), ...hostIndependentPolicyEnv(root) } };
+}
+
+function installBigHost(t: TestContext) {
+  const fixture = install(BIG_HOST_MIB * 1024);
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  return fixture;
 }
 
 /** Each instance's expected limits, read as drift against a bare container through the shipped reader. */
@@ -70,6 +79,15 @@ function policyOf(root: string, env: NodeJS.ProcessEnv, role: "serve" | "build",
   assert.ok(drift, `${container}: the policy was unreadable`);
   const field = (f: ResourcePolicyDrift["field"]) => drift.find((d) => d.field === f)?.expected ?? 0;
   return { max: field("Memory"), swap: field("MemorySwap"), high: field("MemoryHigh") };
+}
+
+function registryHighs(root: string, env: NodeJS.ProcessEnv): number[] {
+  const { instances } = parse(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")) as {
+    instances: Record<string, { container_name: string; retired?: boolean }>;
+  };
+  return Object.values(instances)
+    .filter((row) => row.retired !== true)
+    .map(({ container_name }) => policyOf(root, env, "build", container_name).high);
 }
 
 /** W1-T11130: the observed working-set floors, which count as a container's peak until it has learned one. */
@@ -104,7 +122,7 @@ test("each instance's memory.high sits above its working set and below its share
     }
     assert.ok(hostMib - 2048 - 5632 - 2048 - 2304 < FLOORS_MIB["remudero-daemon"]!, "positive control: core's formula is below its floor here");
     assert.equal(policyOf(root, env, "build", "remudero-daemon").max, FLOORS_MIB["remudero-daemon"]! * MIB);
-    // Where the working sets fit (a 40 GiB host), memory.max is the same formula and memory.high clears each working set.
+    // On a 56 GiB host, memory.max is the same formula and memory.high clears each working set.
     for (const { container, role, workingSet } of INSTANCES) {
       const p = policyOf(big.root, big.env, role, container);
       assert.equal(p.max, sharedMax(BIG_HOST_MIB, container, role) * MIB, `${container}: memory.max on the big host`);
@@ -112,16 +130,77 @@ test("each instance's memory.high sits above its working set and below its share
       assert.ok(p.high > workingSet, `${container}: memory.high ${p.high / MIB} MiB above its ${workingSet / GB} GB working set`);
     }
 
-    // Where the working sets fit (a 40 GiB host), the weighted shares decide and sum to the budget.
-    const budget = (BIG_HOST_MIB - HOST_RESERVE_MIB) * MIB;
+    // On a 56 GiB host, the registry instances and serve fit in the same budget.
     const highs = INSTANCES.map(({ container, role }) => policyOf(big.root, big.env, role, container).high);
-    const sum = highs.reduce((n, h) => n + h, 0);
-    assert.ok(sum <= budget, `memory.high sums to ${sum / MIB} MiB against a ${budget / MIB} MiB budget`);
-    assert.equal(highs[0], Math.floor((budget / MIB) * 16 / 31) * MIB, "core's high is its 16/31 weighted share, not a floor");
+    const sum = registryHighs(big.root, big.env).reduce((n, h) => n + h, highs[1]!);
+    assert.ok(sum <= BIG_BUDGET_MIB * MIB, `memory.high sums to ${sum / MIB} MiB against a ${BIG_BUDGET_MIB} MiB budget`);
+    assert.equal(highs[0], Math.floor(BIG_BUDGET_MIB * 16 / 45) * MIB, "core's high is its 16/45 weighted share");
     assert.ok(highs[0]! > highs[2]! && highs[0]! > highs[3]!, "core outweighs console and site");
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(big.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19089 criterion 3: the ten live registry instances' memory.high shares sum to at most the 56 GiB host budget", (t) => {
+  const { root, env } = installBigHost(t);
+  const highs = registryHighs(root, env);
+  assert.equal(highs.length, 10);
+  assert.ok(highs.every((high) => high > 0), "all ten registry instances have a memory.high");
+  const serve = policyOf(root, env, "serve", "remudero-serve").high;
+  assert.ok(serve > 0, "serve also draws from the budget");
+  const sum = highs.reduce((total, high) => total + high, serve);
+  assert.ok(sum <= BIG_BUDGET_MIB * MIB, `fleet memory.high sums to ${sum / MIB} MiB against a ${BIG_BUDGET_MIB} MiB budget`);
+});
+
+test("W1-T19089 criterion 4: on a 56 GiB host core's high is its 16/45 share and site's clears its 2304 MiB floor", (t) => {
+  const { root, env } = installBigHost(t);
+  assert.equal(policyOf(root, env, "build", "remudero-daemon").high, Math.floor(BIG_BUDGET_MIB * 16 / 45) * MIB);
+  const site = policyOf(root, env, "build", "remudero-site-daemon").high;
+  assert.equal(site, Math.floor(BIG_BUDGET_MIB * 2 / 45) * MIB);
+  assert.ok(site > 2304 * MIB);
+});
+
+test("serve's weighted memory.high reaches 95 percent of its pinned memory.max on a large enough host", (t) => {
+  const maxMib = 7680;
+  const midHostMib = 32 * 1024;
+  const shareMib = Math.floor((midHostMib - HOST_RESERVE_MIB) * 10 / 45);
+  const capMib = Math.floor(maxMib * 95 / 100);
+  for (const [hostMib, highMib] of [[midHostMib, shareMib], [BIG_HOST_MIB, capMib]] as const) {
+    const { root, env } = install(hostMib * 1024);
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { max, high } = policyOf(root, { ...env, RMD_SERVE_MEMORY_LIMIT_MIB: String(maxMib) }, "serve", "remudero-serve");
+    assert.equal(max, maxMib * MIB, `serve's pinned memory.max on a ${hostMib} MiB host`);
+    assert.equal(high, highMib * MIB, `serve's memory.high on a ${hostMib} MiB host`);
+  }
+});
+
+test("W1-T19089 criterion 5: an operator's RMD_MEMORY_WEIGHTS override still replaces the default fleet list", (t) => {
+  const { root, env } = installBigHost(t);
+  const defaultHigh = policyOf(root, env, "build", "remudero-daemon").high;
+  const override = { ...env, RMD_MEMORY_WEIGHTS: FOUR_CONTAINER_WEIGHTS };
+  const overrideHigh = policyOf(root, override, "build", "remudero-daemon").high;
+  assert.equal(overrideHigh, Math.floor(BIG_BUDGET_MIB * 16 / 31) * MIB);
+  assert.ok(overrideHigh > defaultHigh, "using only the four configured weights increases core's share");
+});
+
+test("W1-T19089 criterion 6: a container named in neither the default nor the override takes the unlisted weight", (t) => {
+  const { root, env } = installBigHost(t);
+  for (const [weights, total] of [[undefined, 50], [FOUR_CONTAINER_WEIGHTS, 36]] as const) {
+    const note = execFileSync("bash", [
+      "-c", 'source "$1"; resource_policy_build_args remudero-unknown-daemon; printf "%s\\n" "$RESOURCE_POLICY_NOTE"',
+      "policy", join(root, "deploy", "resource-policy.sh"),
+    ], { encoding: "utf8", env: { ...env, RMD_MEMORY_WEIGHTS: weights, RMD_MEMORY_WEIGHT_UNLISTED: "5" } });
+    assert.ok(note.includes(`memory.high ${Math.floor(BIG_BUDGET_MIB * 5 / total)} MiB = weight 5/${total}`), note);
+  }
+});
+
+test("W1-T19089 criterion 7: on a 56 GiB host each of the four daemons' memory.high sits above its working set and below its memory.max", (t) => {
+  const { root, env } = installBigHost(t);
+  for (const { container, role, weight, workingSet } of INSTANCES) {
+    const { max, high } = policyOf(root, env, role, container);
+    assert.equal(high, Math.floor(BIG_BUDGET_MIB * weight / 45) * MIB, `${container} receives its weighted share`);
+    assert.ok(high > workingSet && high < max, `${container}: ${workingSet} < ${high} < ${max}`);
   }
 });
 

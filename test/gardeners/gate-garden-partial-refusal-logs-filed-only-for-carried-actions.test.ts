@@ -100,6 +100,8 @@ async function partialFiling(t: TestContext, kind: "false-positive" | "compress"
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const deps = {
     repoRoot: repo.dir, stateDir: join(repo.dir, "state"),
+    // The commit's own time: git keeps the real clock when the clock sweep moves this process's.
+    clock: fixedClock(Date.parse(repo.git("log", "-1", "--format=%cI"))),
     log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, extra }); },
     openWorkspace: () => { throw new Error("the filing test supplies its checkout"); },
   };

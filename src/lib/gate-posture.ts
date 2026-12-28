@@ -19,6 +19,8 @@ export interface GatePostureFinding {
   evidence?: readonly string[];
   recoverability: GatePostureRecoverability;
   currentConsequence: GatePostureOutcome;
+  /** Evidence may inform the judgment without releasing this deterministic refusal. */
+  binding?: true;
 }
 
 export interface GatePostureInput {
@@ -64,6 +66,7 @@ export function buildGatePostureRiskJudgeInput(input: Required<Pick<GatePostureI
         ...(finding.evidence === undefined ? {} : { evidence: [...finding.evidence] }),
         recoverability: finding.recoverability,
         current_consequence: finding.currentConsequence,
+        ...(finding.binding ? { binding: true } : {}),
       },
     },
     planContext: input.planContext ?? {},
@@ -200,6 +203,13 @@ export async function decideGatePosture(input: GatePostureInput, deps: GatePostu
   const consequence = judgment.verdict.gateConsequence;
   if (consequence === undefined) {
     return logDecision(deps, finding, fallbackDecision(finding, "no parseable gate consequence — restoring current gate behaviour", judgment));
+  }
+
+  if (finding.binding) {
+    return logDecision(deps, finding, {
+      ...fallbackDecision(finding, `binding deterministic refusal retained; ${judgment.action.reason}`, judgment),
+      fallback: consequence !== finding.currentConsequence,
+    });
   }
 
   const effectiveConsequence =

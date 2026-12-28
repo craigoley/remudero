@@ -2596,7 +2596,10 @@ function holdInboxResult(state: InboxClassifyState, generation: object, fp: Inbo
  */
 export function classifyAllProposalsMemo(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan): ClassifiedInbox {
   const state = inboxClassifyState(deps);
-  const fp = inboxFingerprint(deps, state, readPlanSnapshot);
+  return classifyInboxFingerprint(deps, state, inboxFingerprint(deps, state, readPlanSnapshot));
+}
+
+function classifyInboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, fp: InboxFingerprint): ClassifiedInbox {
   const reused = reusableResult(state, fp);
   if (reused !== undefined) return reused;
   const generation = state.generation = {};
@@ -3276,7 +3279,7 @@ function inboxShapeOf(
 /** Every operator-owned item with its plain message and state, off the SAME classification
  *  `GET /v1/inbox` renders. W1-T13456: the projection lives in inbox-thread-items.ts, which the
  *  `inbox-threads` view shares. */
-function operatorThreadItems(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan, classified: ThreadListInbox = classifyAllProposalsMemo(deps, readPlanSnapshot), storedPlain?: PlainStore): InboxThreadItem[] {
+function operatorThreadItems(deps: PanelGraphDeps, _readPlanSnapshot: (() => Plan) | undefined, classified: ThreadListInbox, storedPlain?: PlainStore): InboxThreadItem[] {
   const plainStore = storedPlain ?? readPlainStore(plainStorePath(join(deps.inboxRoot, "state")));
   return operatorThreadItemsOf(classified, plainStore, deps.inboxSourceIdentity ?? deps.inboxAuditScope);
 }
@@ -4081,21 +4084,26 @@ export function buildInboxThreadReadRoute(deps: PanelGraphDeps): Route {
     handler: jsonAction(validateThreadRead, async (input, _req, res) => {
       const proposalId = proposalIdOfThread(input.threadId)!;
       await renewLateInbox(deps);
-      const classified = deps.inboxFromSlowLane ? await inboxRead(deps) : undefined;
-      const qualified = qualifyMaintainedInbox(deps);
-      if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }
-      // Bind bookkeeping to the exact maintained evidence captured above, including a source change during qualification.
-      if (deps.inboxFromSlowLane && (!classified || !qualified || classified.snapshotKey !== qualified.key)) {
-        sendJson(res, 503, { error: "inbox_snapshot_pending", detail: "The maintained Inbox evidence changed; retry after it is qualified." });
-        return;
-      }
+      let classified: ThreadListInbox;
       if (deps.inboxFromSlowLane) {
+        const read = await inboxRead(deps);
+        const qualified = qualifyMaintainedInbox(deps);
+        if (qualified && "status" in qualified) { sendJson(res, qualified.status, qualified.body); return; }
+        // Bind bookkeeping to the exact maintained evidence captured above, including a source change during qualification.
+        if (!read || !qualified || read.snapshotKey !== qualified.key) {
+          sendJson(res, 503, { error: "inbox_snapshot_pending", detail: "The maintained Inbox evidence changed; retry after it is qualified." });
+          return;
+        }
         const expected = deps.inboxSourceIdentity ?? deps.inboxAuditScope;
-        const captured = classified?.persisted?.snapshotScope;
+        const captured = read.persisted?.snapshotScope;
         if (!expected || captured?.instance !== expected.instance || captured.repository !== expected.repository || captured.root !== deps.inboxRoot) {
           sendJson(res, 503, { error: "inbox_snapshot_pending", detail: "The maintained Inbox evidence has no matching source scope." });
           return;
         }
+        classified = read;
+      } else {
+        const state = inboxClassifyState(deps);
+        classified = classifyInboxFingerprint(deps, state, await inboxFingerprintSliced(deps, state));
       }
       const item = operatorThreadItems(deps, undefined, classified).find((candidate) => candidate.proposalId === proposalId);
       if (!item || deps.inboxFromSlowLane && item.state === "retired") {

@@ -1476,7 +1476,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
         const admitSuites = () => {
           const waitStartedAt = Date.now();
           slot = queue.admit();
-          receipt.testSlot = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, note: slot.note };
+          receipt.testSlot = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, note: slot.note,
+            cpuObservation: slot.cpuObservation };
           receipt.suiteQueue = { ...receipt.suiteQueue, outcome: 'admitted', waitedMs: Date.now() - (staticEndedAt ?? waitStartedAt) };
           if (!testSlotExecutionAllowed(slot)) throw refusal('test-slot-wait-bound', `author preflight NOT_RUN (${slot.note})`);
           // Bind head/tree, dependencies, the slot's owner nonce and every allocation before work starts.

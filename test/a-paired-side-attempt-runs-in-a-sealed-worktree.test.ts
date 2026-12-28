@@ -26,7 +26,7 @@ import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import type { TaskCaseFile } from "../src/lib/task-case-file.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import type { spawnWorker, SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from "../src/lib/worker.js";
-import { fixLineageProductionInput, runTask } from "../src/run-task.js";
+import { fixLineageProductionInput, orphanSweepRunActive, runTask } from "../src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, originWithClone, type GitRepo } from "./helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -576,7 +576,7 @@ test("W1-T19493 criterion 1: a case with installed dependencies runs from its fa
       else writeFileSync(join(args.cwd, "lib/guard.ts"), "export const guard = (input: number) => { if (input < 0) throw new Error(\"negative\"); return input; };\n");
       return lineageAnswer(args, {});
     }) as typeof spawnWorker;
-    const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other",
+    const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other", modelIncident: async () => false,
       capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
     const code = await fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
     const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay", "fix.lineage_replay.case"]);
@@ -586,5 +586,127 @@ test("W1-T19493 criterion 1: a case with installed dependencies runs from its fa
     // A failing review is asked a second time.
     assert.deepEqual(spawned, ["fix claude-fix", "review", "fix claude-fix", "review", "fix gpt-other", "review", "review"]);
     assert.equal(code, 0);
+  });
+});
+
+test("a comparison's workers are live to the orphan sweep, and a review that fails leaves its reason on the row", async t => {
+  await withTempDir("lineage-case", async dir => {
+    const state = await lineageHost(t, dir);
+    const active = orphanSweepRunActive("DAEMON-1", join(state, "inflight"));
+    const runs: string[] = [];
+    const spawn = (async (args: Parameters<typeof spawnWorker>[0]) => {
+      const role = args.model === "claude-reviewer" ? "review" : "fix";
+      runs.push(String(args.runId));
+      assert.equal(active(String(args.runId)), true, `the sweep would kill the live ${role} worker of ${args.runId}`);
+      writeFileSync(join(args.cwd, role === "review" ? "left-behind.txt" : "lib/guard.ts"), "export const guard = 1;\n");
+      return lineageAnswer(args, role === "review" ? { text: "REVIEW_VERDICT 1: PASS" } : {});
+    }) as typeof spawnWorker;
+    const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other", modelIncident: async () => false,
+      capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
+    const run = () => fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
+    assert.equal(await run(), 3, "a review with no verdict ends the run and keeps the case");
+    assert.equal(new Set(runs).size, 2, "one repair and its review, each under a run of its own");
+    await run();
+    const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay"]);
+    assert.deepEqual(rows.map(row => [row.arm, row.interrupted, row.skipped_reason]), [["A", true], ["A", false], ["B", true]].map(arm => [...arm,
+      "shadow-or-teardown: required-semantic-spawn_error: semantic reviewer changed the disposable checkout"]),
+      "an arm that ends so twice is settled with its reason");
+    assert.deepEqual(runs.filter(active), [], "a run whose worker ended is held no longer");
+  });
+});
+
+test("a review ended from outside keeps its case once, and a fleet hold does not take a paid repair's review away", async t => {
+  await withTempDir("lineage-case", async dir => {
+    const state = await lineageHost(t, dir);
+    let ending: Partial<WorkerResult> | "throws" = { exit: { kind: "signal", signal: "SIGKILL" }, subtype: "error_during_execution", isError: true };
+    let incident = false;
+    const spawned: string[] = [];
+    const spawn = (async (args: Parameters<typeof spawnWorker>[0]) => {
+      spawned.push(String(args.model));
+      if (args.model !== "claude-reviewer") {
+        assert.equal(args.readWorkerAdmissionHold, undefined, "a repair still waits for a fleet hold");
+        writeFileSync(join(args.cwd, "lib/guard.ts"), "export const guard = (input: number) => { if (input < 0) throw new Error(\"negative\"); return input; };\n");
+        return lineageAnswer(args, {});
+      }
+      assert.equal(args.readWorkerAdmissionHold?.(dir), undefined, "the review of a paid repair starts under a hold");
+      assert.notEqual(args.readWorkerAdmissionHold, undefined);
+      if (ending === "throws") throw new Error("worker abandoned");
+      return lineageAnswer(args, { text: "REVIEW_VERDICT 1: PASS", ...ending });
+    }) as typeof spawnWorker;
+    const ports: FixLineagePorts = { ...fixLineageProductionInput(spawn), log: () => {}, otherModel: () => "gpt-other",
+      modelIncident: async () => incident,
+      capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
+    const stops: string[] = [];
+    const run = async () => {
+      spawned.length = 0;
+      const code = await fixLineageReplayCommand(["--sample", "--confirm-spend"], { ...ports, onStopped: why => { stops.push(why); } });
+      const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay", "fix.lineage_replay.case"]);
+      return { code, last: rows.at(-1)!, rows };
+    };
+    const killed = await run();
+    assert.deepEqual([killed.code, killed.last.arm, killed.last.interrupted, killed.last.headroom_short, killed.last.shadow_verdict], [3, "A", true, true, null]);
+    assert.match(String(killed.last.skipped_reason), /the reviewer was killed by SIGKILL$/);
+    assert.match(stops.at(-1)!, /^arm A of W1-T42 was interrupted: .*SIGKILL$/, "the run's row says what ended it");
+    // While the incident lasts nothing is started or paid for.
+    incident = true;
+    await run();
+    assert.deepEqual(spawned, []);
+    incident = false;
+    // The case comes back. A is reviewed; B is interrupted for the first time, then again, which settles it.
+    ending = {};
+    const spawnB = ports.attempt;
+    ports.attempt = async (trial, request, prepared, judge) => {
+      ending = request.arm === "B" ? { servedModel: "claude-other" } : {};
+      return spawnB(trial, request, prepared, judge);
+    };
+    const first = await run();
+    assert.deepEqual([first.code, first.last.arm, first.last.interrupted], [3, "B", true]);
+    assert.match(String(first.last.skipped_reason), /the reviewer was served by claude-other$/);
+    ports.attempt = async (trial, request, prepared, judge) => {
+      ending = request.arm === "B" ? "throws" : {};
+      return spawnB(trial, request, prepared, judge);
+    };
+    const second = await run();
+    assert.equal(second.code, 0);
+    assert.deepEqual(second.rows.filter(row => row.arm && row.headroom_short !== true).map(row => [row.arm, row.interrupted, row.shadow_verdict]).sort(),
+      [["A", false, "pass"], ["B", false, null], ["C", false, null], ["D", false, "pass"]]);
+    assert.match(String(second.rows.find(row => row.arm === "B" && row.headroom_short !== true)?.skipped_reason), /required-semantic-spawn_error: worker abandoned$/);
+    assert.deepEqual((await run()).code, 0);
+    assert.deepEqual(spawned, [], "a finished case is not run again");
+  });
+});
+
+test("a repair ended from outside is run again once, and an incident is read for the exact pinned model", async t => {
+  await withTempDir("lineage-case", async dir => {
+    const state = await lineageHost(t, dir);
+    let repair: Partial<WorkerResult> | "throws" = "throws";
+    let started = 0;
+    const spawn = (async (args: Parameters<typeof spawnWorker>[0]) => {
+      started++;
+      if (repair === "throws") throw new Error("provider process lost");
+      return lineageAnswer(args, repair);
+    }) as typeof spawnWorker;
+    const production = fixLineageProductionInput(spawn);
+    const ports: FixLineagePorts = { ...production, log: () => {}, otherModel: () => "gpt-other", modelIncident: async () => false,
+      capacity: async provider => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }], model: provider }) };
+    const run = async () => {
+      const code = await fixLineageReplayCommand(["--sample", "--confirm-spend"], ports);
+      const rows: Row[] = await readGoldenReplayLedger(state, ["fix.lineage_replay"]);
+      return { code, arms: rows.map(row => [row.arm, row.interrupted, row.skipped_reason]) };
+    };
+    const lost = await run();
+    assert.deepEqual(lost, { code: 3, arms: [["A", true, "fix-attempt: provider process lost"]] });
+    assert.equal(started, 1, "nothing else starts in that run");
+    repair = { apiError: true, isError: true };
+    const refused = await run();
+    assert.deepEqual([refused.code, refused.arms.slice(1)], [3, [["A", false, "fix-worker-incomplete"], ["B", true, "fix-worker-incomplete"]]]);
+
+    // The live reading: the status page names one model, and only the pin on that model waits.
+    const incident = { incidents: [{ name: "Elevated errors on Claude Opus 5.5", status: "investigating",
+      incident_updates: [{ body: "Requests to Claude Opus 5.5 fail." }], components: [] }] };
+    const read = t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify(incident)));
+    const held = (provider: "claude" | "codex", model: string) => production.modelIncident!({ provider, model });
+    assert.deepEqual([await held("codex", "claude-opus-5-5"), await held("claude", "claude-sonnet-5-5"), await held("claude", "claude-opus-5-5")], [false, false, true]);
+    assert.equal(read.mock.callCount(), 1);
   });
 });
