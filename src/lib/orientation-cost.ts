@@ -334,7 +334,7 @@ export function drawTrialArm(stateDir: string, trial: ArmTrial, taskId: string):
   const share = verdict === undefined ? trial.share : SHARE_AFTER[verdict];
   const withheld = taskArmWithheld({ taskId, unit: trial.unit, share, epoch: trial.epoch });
   return { withheld, fields: { arm: withheld ? "withheld" : "offered", arm_unit: TASK_ARM_UNIT, arm_epoch: trial.epoch, arm_share: share,
-    ...(verdict === undefined ? {} : { verdict }), ...(read.kind === "unreadable" ? { trial_unread: read.reason } : {}) } };
+    ...(verdict === undefined ? {} : { trial_verdict: verdict }), ...(read.kind === "unreadable" ? { trial_unread: read.reason } : {}) } };
 }
 
 const BUILD_STEPS = new Set(["implement.done", "implement.resumed"]);

@@ -167,13 +167,13 @@ test("W1-T19588 criterion 3: the verdict of keep or remove is written once and t
   const [tenth, half] = [at(0.1), at(0.5)];
   assert.ok(tenth.length > 0 && tenth.length < half.length && tenth.every((id) => half.includes(id)));
   const freed = half.find((id) => !tenth.includes(id))!;
-  assert.deepEqual(await drawn(freed).then((r) => [r.arm, r.arm_share, r.verdict]), ["offered", 0.1, "keep"], "a task that worked without the map gets it now");
+  assert.deepEqual(await drawn(freed).then((r) => [r.arm, r.arm_share, r.trial_verdict]), ["offered", 0.1, "keep"], "a task that worked without the map gets it now");
   assert.equal((await drawn(tenth[0]!)).arm, "withheld", "a tenth goes on without it");
 
   // Nothing was shown to help, so nobody gets the map.
   writeArmTrial(f.dir, "code-map", state(builds(2_500, (_, i) => ({ tokens: around(100_000, i) }))));
   assert.match(f.digest(undefined), /the code map: VERDICT remove after 2500 first builds/);
-  assert.deepEqual(await drawn(ids.find((id) => !half.includes(id))!).then((r) => [r.arm, r.arm_share, r.verdict, r.line]), ["withheld", 1, "remove", ""]);
+  assert.deepEqual(await drawn(ids.find((id) => !half.includes(id))!).then((r) => [r.arm, r.arm_share, r.trial_verdict, r.line]), ["withheld", 1, "remove", ""]);
   assert.match(f.digest(undefined), /the code map: REMOVED on 2027-01-08, no task gets it: input tokens /);
 
   // Fewer tokens don't buy worse work, and a clear fall in scope stops is enough on its own.
