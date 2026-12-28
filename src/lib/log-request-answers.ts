@@ -129,7 +129,8 @@ const answerPath = (id: string): string => `answers/${id}.md`;
 const named = (requests: ReadonlyArray<{ id: string }>): string => (requests.length === 1 ? requests[0]!.id : `${requests.length} requests`);
 
 interface TreeEntry { sha: string; size: number }
-interface Seen { state: string; attempts: number }
+type SeenState = "new" | "waiting for memory" | "running" | "waiting for a smaller read";
+interface Seen { state: SeenState; attempts: number }
 interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
@@ -290,7 +291,8 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
         refusals.push(refusal(id, "the seen marker is not valid JSON; submit a new request"));
         continue;
       }
-      if (seen === null || typeof seen !== "object" || typeof seen.state !== "string" || !Number.isSafeInteger(seen.attempts) || seen.attempts < 0) {
+      if (seen === null || typeof seen !== "object" || !["new", "waiting for memory", "running", "waiting for a smaller read"].includes(seen.state)
+        || !Number.isSafeInteger(seen.attempts) || seen.attempts < 0) {
         refusals.push(refusal(id, "the seen marker has no valid state and attempt count; submit a new request"));
         continue;
       }

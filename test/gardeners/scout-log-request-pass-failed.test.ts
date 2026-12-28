@@ -28,7 +28,8 @@ function world() {
 }
 
 test("W1-T19555: log_request.pass_failed no longer recurs", async (t) => {
-  for (const marker of ["{", "null", "[]", '{"state":"running","attempts":"1"}', '{"state":"running","attempts":-1}', '{"attempts":0}']) {
+  for (const marker of ["{", "null", "[]", '{"state":"running","attempts":"1"}', '{"state":"running","attempts":-1}',
+    '{"state":"running","attempts":1.5}', '{"state":"unknown","attempts":0}', '{"attempts":0}']) {
     await t.test(marker, async () => {
       const w = world();
       // The branch's file editor can leave a malformed marker beside otherwise valid requests.
