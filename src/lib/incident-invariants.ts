@@ -142,6 +142,10 @@ export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
 export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
 /** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
 const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
+/** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
+export const ERROR_REPORTS_REFUSED_RULE_ID = "error-reports-refused";
+/** The row incident-events.ts writes for each refused report, under its cap per minute. */
+const REPORT_REFUSED_STEP = "incident.refused";
 /** The supervisor's rows that end a handoff; each carries the lowest free memory it read while two servers ran. */
 const SERVE_HANDOFF_END_STEPS = ["serve.handoff_done", "serve.handoff_aborted"];
 
@@ -419,6 +423,22 @@ const RULES: readonly InvariantRule[] = [
       };
     },
   },
+  {
+    id: ERROR_REPORTS_REFUSED_RULE_ID,
+    // One refusal is the incident: a report's template is a literal in its sender, so the same report is refused every time.
+    // MEASURED 2026-12-28: every Console report had been refused since 2026-11-22 and only its own server log said so.
+    // Errors are rare, so the short window is an hour.
+    longMs: 12 * 60 * 60_000,
+    inputs: [REPORT_REFUSED_STEP],
+    bad: (window) => {
+      const first: IncidentInvariantRow = window[0] ?? {};
+      return {
+        bad: window.length > 0,
+        // One source line, so incident-templates.ts quotes it whole.
+        message: `core refused ${window.length} error report(s); first: source=${stringField(first, "source") ?? "unknown"} kind=${stringField(first, "kind") ?? "unknown"} reason=${stringField(first, "reason") ?? "unknown"}. A refused report is lost: its sender must name a template of incident-templates.ts`,
+      };
+    },
+  },
 ];
 
 /**
@@ -557,6 +577,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
   "ledger-rotation-full": "invariant.ledger-rotation-full",
+  "error-reports-refused": "invariant.error-reports-refused",
 };
 
 /** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its

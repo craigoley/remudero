@@ -2592,6 +2592,7 @@
     "test/daemon/a-task-the-dispatcher-declines-does-not-keep-an-idle-daemon-up.test.ts": 1500,
     "test/daemon/a-task-whose-pull-request-was-seen-merged-waits-for-a-newer-merged-list.test.ts": 7200,
     "test/daemon/a-test-that-runs-the-daemon-loop-reads-no-memory-figure-from-its-host.test.ts": 4200,
+    "test/daemon/a-thread-gets-task-ids-through-the-log-requests-branch.test.ts": 3900,
     "test/daemon/a-waiting-daemon-and-fix-round-let-go-of-the-ledger-they-read.test.ts": 6600,
     "test/daemon/a-webhook-for-a-product-repository-wakes-that-repositorys-daemon.test.ts": 2200,
     "test/daemon/a-worktree-janitor-reports-what-it-would-retire.test.ts": 4700,

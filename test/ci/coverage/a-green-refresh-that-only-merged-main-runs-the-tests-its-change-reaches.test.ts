@@ -326,6 +326,7 @@ function world() {
   };
   const pass = () => runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, clock: fixedClock(Date.parse(at(30))),
     log: (name, extra) => { rows.push({ step: name, ...extra }); }, mainFailures: async () => gh.failed,
+    mainMerges: async () => assert.fail("one miss asks for no count of merges"),
     escalate: async () => assert.fail("one miss is no reason to switch"),
     readZip: (args) => { gh.downloads++; return zip("record.json", gh.artifacts[/artifacts\/(\d+)\/zip/.exec(args[1]!)![1]!]!); },
     readJson: async (args) => {
@@ -367,7 +368,7 @@ test("W1-T17961 criterion 6: a red run of main is matched only to merges since m
 test("W1-T17961 criterion 6: an unreadable answer from GitHub fails the pass and is never read as no miss", async () => {
   for (const broken of ["/actions/artifacts?", "/pulls?", "status=success"]) {
     const stateDir = scratch("broken");
-    await assert.rejects(runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, log: () => undefined, mainFailures: async () => [], escalate: async () => "",
+    await assert.rejects(runRefreshShortRunMisses({ owner: "o", repo: "r", stateDir, log: () => undefined, mainFailures: async () => [], mainMerges: async () => 0, escalate: async () => "",
       clock: fixedClock(Date.parse(at(30))), readZip: () => zip("record.json", record(1, sha("1"), ["test/a.test.ts"])),
       readJson: async (args) => (args[1]!.includes(broken) ? null : args[1]!.includes("/actions/artifacts?") ? [1]
         : args[1]!.includes("/pulls?") ? [{ number: 1, merged_at: at(10), head: sha("1") }] : []) }), /refresh short run: /, broken);
