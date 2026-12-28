@@ -67,6 +67,8 @@ test("W1-T19760 criterion 2: a fix in the same file comes first, then the one wh
 });
 
 test("W1-T19760 criterion 3: a fix that did not hold, was never measured or is not alike is not named", async (t) => {
+  // The same fix, held, measured, alike and on main, is named: each case below takes one of these away.
+  assert.equal((await pass(t, [{ id: "W1-T90001", step: "gadget.push_failed" }])).symptom.held?.task, "W1-T90001");
   for (const [why, fix, built] of [
     ["half of the untouched steps fell as far", { id: "W1-T90001", step: "gadget.push_failed", fellAsFar: 12 }],
     ["too little evidence", { id: "W1-T90001", step: "gadget.push_failed", judged: { verdict: "not_measured", why: "logs-missing" } }],
@@ -84,6 +86,7 @@ test("W1-T19760 criterion 3: a fix that did not hold, was never measured or is n
 test("W1-T19760 criterion 4: naming a like fix does not mark that fix's own step as covered", async (t) => {
   const { symptom } = await pass(t, [{ id: "W1-T90001", step: "gadget.push_failed" }]);
   const record = recordOf(symptom);
+  assert.match(record.rationale!, /W1-T90001/, "the record names the fix");
   const covered = scoutCoveredSteps({ open: [record], all: [record], shards: new Map() } as never, new Map(), NOW, new Set());
   assert.deepEqual([covered.has(STEP), covered.has("gadget.push_failed")], [true, false]);
 });
