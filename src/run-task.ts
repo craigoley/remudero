@@ -2008,8 +2008,13 @@ async function inspectFreshReviewerWorktree(
  * `linked-lockfile-mismatch` remains the helper's diagnostic-only observation: it says the tree
  * is runnable but may explain a later module resolution result. Missing source or a failed link
  * means `bin/rmd` cannot be proven runnable, so this path refuses before spawning it. */
-function prepareWorktreeToolchain(repoDir: string, worktreePath: string): boolean {
+function prepareWorktreeToolchain(
+  repoDir: string,
+  worktreePath: string,
+  resolveSource: (target: string) => string | undefined = (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
+): boolean {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -2131,7 +2136,7 @@ class UnprovenFreshTreeError extends RmdError {
 }
 
 function prepareFreshTreeToolchain(repoDir: string, worktreePath: string): boolean {
-  if (!prepareWorktreeToolchain(repoDir, worktreePath)) return false;
+  if (!prepareWorktreeToolchain(repoDir, worktreePath, resolveNodeModulesSource)) return false;
   matchTreePackages(repoDir, worktreePath, () => {
     const config = loadConfig();
     return { depsRoot: join(config.root, "deps"), log: (step, fields) => appendLedger(ledgerPathFor(config), {
@@ -11139,8 +11144,9 @@ export async function materializePlanRoundWorktreeAsync(
   return { worktreePath: undefined, failure: { errorClass: "other", message: "plan round toolchain unavailable" } };
 }
 
-async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
+export async function prepareWorktreeToolchainAsync(repoDir: string, worktreePath: string): Promise<boolean> {
   const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+    resolveSource: (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
     log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
       run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
     }),
@@ -22531,6 +22537,20 @@ function lanePackageName(dir: string): string | undefined {
   }
 }
 
+/** Read the package from the cut worktree. Only core can reuse the running installation. */
+function resolveLaneNodeModulesSource(repoDir: string, worktreePath: string): {
+  source: string | undefined;
+  targetHasNone: boolean;
+} {
+  const core = lanePackageName(PUBLIC_CHECKOUT);
+  if (core !== undefined && lanePackageName(worktreePath) === core) {
+    return { source: resolveNodeModulesSource(repoDir), targetHasNone: false };
+  }
+  const own = join(repoDir, "node_modules");
+  const targetHasNone = !existsSync(own);
+  return { source: targetHasNone ? undefined : own, targetHasNone };
+}
+
 // Cuts a lane's `run-<runId>` worktree branch, ledgering a failed add before rethrowing
 // (W1-T2528) — shared by retro/triage/plan. Defined AFTER runTask (not beside `nextLaneEpochMs`):
 // tests static-scan for the FIRST `worktreeAdd(...` match to prove runTask's own guards precede it.
@@ -22541,13 +22561,10 @@ export async function addLaneWorktree(
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesRoot, branch);
   let targetHasNone = false;
-  // Read after the add, when the worktree's own package.json says which repository this lane is in.
   const resolveSource = (target: string): string | undefined => {
-    const core = lanePackageName(PUBLIC_CHECKOUT);
-    if (core !== undefined && lanePackageName(worktreePath) === core) return resolveNodeModulesSource(target);
-    const own = join(target, "node_modules");
-    targetHasNone = !existsSync(own);
-    return targetHasNone ? undefined : own;
+    const selection = resolveLaneNodeModulesSource(target, worktreePath);
+    targetHasNone = selection.targetHasNone;
+    return selection.source;
   };
   try {
     // W1-T2621: thread the caller's own ledger through — `worktreeAdd` now emits the
@@ -31670,7 +31687,8 @@ export async function createFixRungWorktreeWithToolchain(
   repoDir: string,
   worktreePath: string,
   branch: string,
-  prepare: (repoDir: string, worktreePath: string) => boolean = prepareWorktreeToolchain,
+  prepare: (repoDir: string, worktreePath: string) => boolean =
+    (dir, path) => prepareWorktreeToolchain(dir, path, resolveNodeModulesSource),
 ): Promise<FixHeadRecovery | undefined> {
   const recovery = await createFixRungWorktree(repoDir, worktreePath, branch);
   if (!prepare(repoDir, worktreePath)) {
