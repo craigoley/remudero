@@ -2048,6 +2048,12 @@
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
     },
     {
+      "path": "docs/recon/six-minute-review-holds.md",
+      "title": "Six-minute review holds",
+      "summary": "Capacity and refresh holds account for 69.22% of unacted six-minute observations and 75.83% of their row-to-action waiting minutes in the seven-day window.",
+      "grepHint": "Six-minute review holds"
+    },
+    {
       "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
       "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)",
       "summary": "Recommendation: do not widen the entry gate. Making both dispositions eligible adds no",
