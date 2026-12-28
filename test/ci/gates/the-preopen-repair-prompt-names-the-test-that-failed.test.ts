@@ -51,6 +51,8 @@ test("the repair prompt names the test that failed when passing tests follow it"
   ].join("\n")));
   assert.match(prompt, /^not ok 31 - no file exceeds its baseline$/m);
   assert.match(prompt, /src\/a\.ts: 5 bare catches > baseline 4/);
+  assert.match(prompt, /^  location: '.*suite\.test\.mjs:/m);
+  assert.doesNotMatch(prompt, /failureType|duration_ms/, "lines that do not say why are left out");
   assert.doesNotMatch(prompt, /(?:before|after) \d+ holds/, "a test that passed is not evidence of the failure");
 });
 
@@ -65,6 +67,21 @@ test("every failed test is named, however long the first one's error is", async 
   for (const said of ["the long one", "the inner one", "inner broke", "the last one", "last broke"]) assert.ok(prompt.includes(said), said);
   assert.doesNotMatch(prompt, /known and accepted|after \d+ holds/);
   assert.doesNotMatch(prompt, /subtests? failed/, "a group that failed only through its own test adds nothing");
+});
+
+test("a file that breaks outside a test keeps what it printed before it broke", async (t) => {
+  const prompt = await prompted(t, recorded(t, [
+    passing(30, "before"),
+    `process.on("exit", () => { console.error("progress\\n".repeat(400)); throw new Error("12 files broke the rule: " + Array.from({ length: 12 }, (_, i) => "src/offender-" + i + ".ts").join(" ")); });`,
+  ].join("\n")));
+  assert.match(prompt, /12 files broke the rule: .*src\/offender-0\.ts .*src\/offender-11\.ts/);
+  assert.doesNotMatch(prompt, /before \d+ holds/);
+});
+
+test("each of a dozen failed tests keeps the start of its message", async (t) => {
+  const title = (i: number): string => `rule ${i} ${"n".repeat(80)}`;
+  const prompt = await prompted(t, recorded(t, Array.from({ length: 12 }, (_, i) => `test("${title(i)}", () => assert.fail("why${i}: ${"x".repeat(200)}"));`).join("\n")));
+  for (let i = 0; i < 12; i++) assert.ok(prompt.includes(title(i)) && prompt.includes(`why${i}: x`), `test ${i}`);
 });
 
 test("more failed tests than fit are still named from the first one", () => {

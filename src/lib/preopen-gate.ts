@@ -213,34 +213,55 @@ function withoutLintAdvisories(lines: string[]): string[] {
 }
 
 /** Lines of a TAP result block that say nothing about why the test failed. */
-const TAP_NOISE = /^\s*(?:---|duration_ms: .*|type: '\w+')$/;
+const TAP_NOISE = /^\s*(?:---|duration_ms: .*|type: '\w+'|failureType: '\w+')$/;
+/** What one failed test of a TAP report said. `end` is the part that is kept when it is cut. */
+interface TapFailure { name: string; said: string; end: "first" | "last" }
 
-/** Each failed test of a TAP report, as its name line and then what it said. A test marked TODO or SKIP did not fail the run,
- *  and a group that failed only through a test inside it is named by that test. */
-function tapFailures(lines: readonly string[]): string[][] {
-  const failures: string[][] = [];
+/**
+ * Each failed test of a TAP report. A test marked TODO or SKIP did not fail the run, and a group that failed only through a
+ * test inside it is named by that test. A file that broke outside any test has no message in its block: node prints what the
+ * file wrote as `# ` lines above it, so those are what it said, and as in other output their end is kept.
+ */
+function tapFailures(lines: readonly string[]): TapFailure[] {
+  const failures: TapFailure[] = [];
   for (let i = 0; i < lines.length; i++) {
     const indent = /^(\s*)not ok \d+ /.exec(lines[i]!)?.[1];
     if (indent === undefined || lines[i + 1] !== `${indent}  ---`) continue;
     const end = lines.indexOf(`${indent}  ...`, i + 1);
-    const block = lines.slice(i, end === -1 ? lines.length : end);
-    i += block.length - 1;
-    if (/ # (?:TODO|SKIP)\b/.test(block[0]!) || block.includes(`${indent}  failureType: 'subtestsFailed'`)) continue;
-    failures.push(block.filter((line) => !TAP_NOISE.test(line)));
+    const [name, ...block] = lines.slice(i, end === -1 ? lines.length : end) as [string, ...string[]];
+    const above = i;
+    i += block.length;
+    if (/ # (?:TODO|SKIP)\b/.test(name) || block.includes(`${indent}  failureType: 'subtestsFailed'`)) continue;
+    if (block.includes(`${indent}  error: 'test failed'`)) {
+      let from = above;
+      while (from > 0 && lines[from - 1]!.startsWith(`${indent}# `)) from -= 1;
+      const printed = lines.slice(from, above).filter((line) => !line.startsWith(`${indent}# Subtest: `));
+      if (printed.length > 0) {
+        failures.push({ name, said: printed.join("\n"), end: "last" });
+        continue;
+      }
+    }
+    // The place comes after the message, so that a cut takes the place first.
+    const said = block.filter((line) => !TAP_NOISE.test(line));
+    const place = said.filter((line) => line.startsWith(`${indent}  location: `));
+    failures.push({ name, said: [...said.filter((line) => !place.includes(line)), ...place].join("\n"), end: "first" });
   }
   return failures;
 }
 
-/** `text` cut from its end to `bytes`, on a character boundary. */
-const headOf = (text: string, bytes: number): string => Buffer.from(text).subarray(0, Math.max(0, bytes)).toString("utf8").replace(/\uFFFD+$/, "");
+/** `text` cut to `bytes` on a character boundary, keeping its first or its last part. */
+function cutTo(text: string, bytes: number, end: "first" | "last"): string {
+  const whole = Buffer.from(text);
+  if (whole.length <= bytes) return text;
+  return (end === "first" ? whole.subarray(0, bytes) : whole.subarray(whole.length - bytes)).toString("utf8").replace(/^\uFFFD+|\uFFFD+$/g, "");
+}
 
 /** Every failed test within {@link GATE_DETAIL_MAX_BYTES}: names come first in the budget, and what is left is shared equally. */
-function tapFailureDetail(failures: readonly string[][]): string {
-  const size = (line: string): number => Buffer.byteLength(line) + 1;
-  const names = failures.reduce((sum, [name]) => sum + size(name!), 0);
-  const each = Math.floor((GATE_DETAIL_MAX_BYTES - names) / failures.length);
-  if (each <= 1) return headOf(failures.map(([name]) => name).join("\n"), GATE_DETAIL_MAX_BYTES);
-  return failures.map(([name, ...said]) => [name, headOf(said.join("\n"), each - 1)].join("\n")).join("\n").trimEnd();
+function tapFailureDetail(failures: readonly TapFailure[]): string {
+  const names = failures.map(({ name }) => name).join("\n");
+  const each = Math.floor((GATE_DETAIL_MAX_BYTES - Buffer.byteLength(names) - failures.length) / failures.length);
+  if (each <= 0) return cutTo(names, GATE_DETAIL_MAX_BYTES, "first");
+  return failures.map(({ name, said, end }) => `${name}\n${cutTo(said, each, end)}`).join("\n").trimEnd();
 }
 
 /**
