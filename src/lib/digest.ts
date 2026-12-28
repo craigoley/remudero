@@ -1451,7 +1451,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     if (state.builds.length === 0 && state.verdict === undefined) return [];
     const told = reportTrial(state, trial, now);
     writeArmTrial(stateDir, trial.unit, told.state);
-    if (told.row !== undefined) appendLedger(ledgerPath, { run_id: runId, task_id: "DIGEST", ...told.row });
+    if (told.row !== undefined) appendLedger(ledgerPath, { run_id: runId, task_id: "DAEMON", ...told.row });
     return told.lines;
   });
   // A week without a run or a session still says what the safety judge did.
