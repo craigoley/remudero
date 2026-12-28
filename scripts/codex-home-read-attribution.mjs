@@ -238,7 +238,7 @@ async function readAttempts(states, frames, toleranceMs) {
   return { attempts: codexAttemptsFromLedger(rows), coverage };
 }
 
-async function main([command, ...args]) {
+export async function main([command, ...args], { ports = proc, log = console.log } = {}) {
   if (command !== "sample") throw new Error("usage: sample --codex-home <path> [--state <ledger-dir>] [--samples 61] [--interval-ms 1000] [--tolerance-ms 2000]");
   const { values } = parseArgs({ args, options: {
     "codex-home": { type: "string", multiple: true, default: [] },
@@ -251,15 +251,16 @@ async function main([command, ...args]) {
   if (toleranceMs === null) throw new Error("--tolerance-ms must be a nonnegative integer");
   const { startMs, endMs, frames, gaps } = await sampleCodexHomeReads({
     homes: values["codex-home"], count: integer(values.samples), intervalMs: integer(values["interval-ms"]),
-  });
+  }, ports);
   const { attempts, coverage } = await readAttempts(values.state, frames, toleranceMs);
-  console.log(JSON.stringify({ start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString(),
+  log(JSON.stringify({ start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString(),
     samples: frames.length, toleranceMs, gaps, ledger: coverage, attemptCandidates: attempts.length,
     ...attributeCodexHomeReads(frames, attempts, { toleranceMs }),
     method: "Process read_bytes deltas with a matching SQLite FD at both endpoints. Coverage is a lower bound: short PIDs, gaps and final intervals are missed. Bytes span devices and can include unrelated reads. Start-time joins are inferred; unjoined PIDs include possible probes and uncovered runs.",
   }, null, 2));
+  return 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await main(process.argv.slice(2));
+  process.exitCode = await main(process.argv.slice(2));
 }
