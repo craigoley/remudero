@@ -16,8 +16,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
-import { ownTokenChildEnv } from "./cli-token-renewal.js";
 import type { PreparedMainEntry } from "./child-entry-store.js";
+import { COPIED_GH_TOKEN_ENV } from "./cli-token-renewal.js";
 import { threadName } from "./thread-names.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -4185,7 +4185,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
   const spawnDetached = (args: string[], label: string) => {
     const log = openLog(label);
     try {
-      const child = spawn(rmdBin, args, { cwd: repoRoot, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, ...ownTokenChildEnv(process.env) } });
+      const child = spawn(rmdBin, args, { cwd: repoRoot, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, [COPIED_GH_TOKEN_ENV]: "1" } });
       child.unref();
     } finally {
       closeSync(log.fd);
@@ -4213,7 +4213,7 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
       let child: ReturnType<typeof spawn>;
       try {
         child = (s.spawn ?? spawn)(join(tree.path, "bin", "rmd"), [...sourceArgs, ...args], {
-          cwd: tree.path, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, RMD_SELF_SYNC_DONE: "1", ...ownTokenChildEnv(process.env) },
+          cwd: tree.path, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, RMD_SELF_SYNC_DONE: "1", [COPIED_GH_TOKEN_ENV]: "1" },
         });
       } finally {
         closeSync(log.fd);

@@ -2369,12 +2369,15 @@ export async function spawnRmdReviewForFreshTree(
     const exitDir = makeTempDir("review-exit");
     const exitFile = join(exitDir, "cause");
     const sourceArgs = prepared.source ? ["--main-entry-source", JSON.stringify(prepared.source)] : [];
+    // A daemon's installation token is copied at spawn and may expire during proof execution.
+    // An App-backed child mints its own fresh token in main(); other callers keep their identity.
+    const appConfigured = Boolean(parentEnv.GH_APP_ID && parentEnv.GH_APP_INSTALLATION_ID && parentEnv.GH_APP_PRIVATE_KEY_PATH);
     const child = spawn(join(worktree, "bin", "rmd"), [...sourceArgs, "review", ...args, REVIEW_EXIT_CAUSE_FLAG, exitFile], {
       cwd: worktree,
       // W1-T4055: stderr is piped only to be TEED — every byte still reaches this process's stderr.
       stdio: ["inherit", "inherit", "pipe", "pipe"],
       // The child IS at origin/main, so a self-sync there is a refusal and a wasted fetch.
-      env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...ownTokenChildEnv(parentEnv) }),
+      env: reviewAdmissionEnv({ ...parentEnv, RMD_SELF_SYNC_DONE: "1", ...(appConfigured ? { GH_TOKEN: "" } : {}) }),
     });
     // W1-T18794: the review runs in this child, so its memory is that review's own in the daemon's memory.high check.
     noteReviewLaneChild(child.pid, child);
@@ -3318,7 +3321,7 @@ import { hasThreadEvent, inboxThreadId, readThread, verifiedInboxInput, type Inb
 import { gatherActorEvidence } from "./lib/actor-evidence.js";
 import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./lib/github-event-wake.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
-import { armCliTokenRenewal, ownTokenChildEnv } from "./lib/cli-token-renewal.js";
+import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
 import { disposeMeasuredWipeTestAttemptsSteps, branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readPatchIdEquivalenceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry, type PatchIdMiss } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the

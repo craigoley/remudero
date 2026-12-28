@@ -591,7 +591,8 @@ function* settleHandoffs(deps: FleetLaneDeps<number | Promise<number>>, store: D
       changed = true;
       continue;
     }
-    if (!exited && !stopped) {
+    // One child can hold several drafts, so a draft whose own approve stopped also waits here for that child to end.
+    if (!exited) {
       const inFlight = deps.handoffInFlight?.(id);
       if (inFlight === true) continue;
       // A started child with a live pid is still running; with no start row, only a gateway that says it
