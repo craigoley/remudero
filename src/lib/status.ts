@@ -3998,7 +3998,9 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const taskRows = indexedTaskRows(ledgerLines, task.id, deps.ledgerIndex);
   const refusalSource = activeCategorizedRefusal(task.id, taskRows);
   const latch = independentFailureLatch(
-    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files, task,
+    ledgerLines, task.id, deps.ledgerIndex, now(),
+    // A build that committed work keeps its latch's own releases: the refusal's hold file is what keeps it from dispatch.
+    refusalSource?.sourceVerdict === undefined ? refusalSource?.runId : undefined, () => preDispatchContractRevision(task), task.files, task,
   );
   if (latch.release) projection.independentBlockRelease = latch.release;
   if (latch.blocked) {

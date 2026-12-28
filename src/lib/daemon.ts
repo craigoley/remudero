@@ -2070,7 +2070,7 @@ export interface DaemonDeps {
    *  selection pass ledgers the unrecorded ones, and a `provider_recovered` one lifts this process's own hold. */
   independentBlockReleases?: () => ReadonlyMap<string, IndependentBlockRelease>;
   categorizedRefusalRejoinFor?: (taskId: string) => {
-    sourceRunId: string; refusedContractRevision: string; contractRevision: string; receiptRecorded: boolean;
+    sourceRunId: string; refusedContractRevision: string; contractRevision: string; receiptRecorded: boolean; sourceVerdict?: "failed";
   } | undefined;
   /** W1-T6358: renews the breaker gate's ledger snapshot; forwarded into tick selection and every lane refill. */
   beginSelectionPass?: NextRunnableOpts["beginSelectionPass"];
@@ -12156,7 +12156,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         log("dispatch.harness_commit_retry", {
           task_id: task.id,
           original_run_id: rejoin.sourceRunId,
-          original_verdict: "no_pr",
+          original_verdict: rejoin.sourceVerdict ?? "no_pr",
           original_refusal: "categorized_worker_refusal",
           refused_contract_revision: rejoin.refusedContractRevision,
           contract_revision: rejoin.contractRevision,
