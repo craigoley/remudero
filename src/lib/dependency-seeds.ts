@@ -172,7 +172,7 @@ function npmVersion(env: NodeJS.ProcessEnv, root?: string): string {
   return version;
 }
 
-function processStart(pid: number): string | undefined {
+function dependencySeedProcessStart(pid: number): string | undefined {
   if (process.platform === "darwin") {
     const start = Date.parse(execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" }, stdio: ["ignore", "pipe", "pipe"],
@@ -211,7 +211,7 @@ function namespaceAlive(namespace: string, uid?: number): boolean | undefined {
 }
 
 function lockEvidence(overrides: Partial<DependencySeedLockEvidence> = {}): DependencySeedLockEvidence {
-  return { hostname, bootIdentity, pidNamespace, processStart, namespaceAlive, isPidAlive: pid => {
+  return { hostname, bootIdentity, pidNamespace, processStart: dependencySeedProcessStart, namespaceAlive, isPidAlive: pid => {
     try { process.kill(pid, 0); return true; }
     catch (error) {
       // ESRCH proves absence; EPERM and other failures carry undefined to the caller's unverifiable verdict.
