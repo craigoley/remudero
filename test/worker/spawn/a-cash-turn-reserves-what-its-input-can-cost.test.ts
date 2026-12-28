@@ -54,8 +54,17 @@ async function run(t: TestContext, model: string, replies: Array<Usage | undefin
     whole: bytes.map(size => openWeightReservationUsd(model, size)) };
 }
 
-test("a second turn that appends 2 KB to a 3 MB body reserves from the first turn's reported usage plus 2 KB, not 3 MB", async t => {
-  await t.test("the appended turn fits the $10 cap", async child => {
+// The two top-level titles are the task's proof names, verbatim: the proofs and the assertion gate find these tests by them.
+//
+// OBSERVED by the build round in the retained ledger, not re-measured since: 17,736 cash attempts, 2026-11-03 to 2026-12-28.
+// Reserved but not spent: $688-$797 on later turns, $285-$394 on first turns. The ledger has per-attempt totals, hence ranges.
+// Reserved/settled, one-turn vs multi-turn attempts: gpt-6-luna 2.13 vs 7.11, claude-haiku-5-5 1.65 vs 3.83,
+// claude-sonnet-5-5 7.24 vs 14.08, gpt-6.1-terra 7.90 vs 2.89, gpt-oss-120b 5.70 vs 5.09, gpt-5-nano 3.28 vs 2.73,
+// gpt-5.6-luna 8.57 vs 8.71, claude-opus-5-5 none vs 2.83.
+// Refusals since 2026-09-15: 98 of about 1,600 were on later turns; this bound admits about 46 of them, at most 69.
+// NOT OBSERVED: the shared allowance file, whose per-request rows would split first from later turns exactly.
+test("W1-T10385: a later cash turn reserves from reported usage plus appended bytes", async t => {
+  await t.test("a second turn that appends 2 KB to a 3 MB body fits the $10 cap", async child => {
     const first = { input: 750_000, output: 40 };
     const { result, bytes, reserved, whole } = await run(child, CHAT, [first, { input: 751_000, output: 5 }],
       { prompt: "p".repeat(3_000_000), spentUsd: 2.5 });
@@ -77,9 +86,17 @@ test("a second turn that appends 2 KB to a 3 MB body reserves from the first tur
     assert.ok(reserved.every((amount, turn) => amount! <= whole[turn]!));
     assert.ok(reserved[2]! < whole[2]!);
   });
+  await t.test("the new bound is never larger than today's, whatever the first turn reported", async child => {
+    // The body is a little over 20 KB, so these counts sit below it, around it and above it.
+    for (const input of [1, 5_000, 20_000, 40_000]) {
+      const { bytes, reserved, whole } = await run(child, CHAT, [{ input, output: 40 }, { input: 100, output: 5 }]);
+      const measured = openWeightReservationUsd(CHAT, input + 40 + bytes[1]! - bytes[0]!);
+      assert.deepEqual(reserved, [whole[0], Math.min(whole[1]!, measured)], `first turn reported ${input} input tokens`);
+    }
+  });
 });
 
-test("a first turn, a non-append body and a predecessor without usage keep the whole-body bound", async t => {
+test("W1-T10385: without a reported predecessor the turn keeps the whole-body reservation", async t => {
   const usage = { input: 5_000, output: 40 };
   for (const model of [CHAT, RESPONSES, CLAUDE]) await t.test(`${model} without predecessor usage`, async child => {
     // The third turn is the control: its predecessor reported usage, so it alone is tightened.
@@ -110,10 +127,7 @@ test("a first turn, a non-append body and a predecessor without usage keep the w
     assert.ok(reserved[1]! < whole[1]!);
     assert.equal(reserved[2], whole[2]);
   });
-});
-
-test("the new bound is never larger than today's", async t => {
-  await t.test("usage above the body's byte count keeps the whole-body bound", async child => {
+  await t.test("usage above the body's byte count never raises the bound", async child => {
     const usage = { input: 5_000, output: 40 };
     const { reserved, whole } = await run(child, CHAT, [{ input: 900_000, output: 40 }, usage]);
     assert.deepEqual(reserved, whole);
