@@ -40,25 +40,36 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
   chmodSync(join(fx.repo.dir, helper), 0o755);
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const pushes: string[] = [];
-  const budgetMs = mode === "hang" ? 5000 : mode === "short-budget" ? 1500 : 30_000;
+  // No outcome waits for this many milliseconds: a loaded host must not spend the budget on the checkouts before the read.
+  const endsBudget = mode === "hang" || mode === "short-budget";
+  const budgetMs = endsBudget ? 61_000 : 120_000;
   let budgetSignal: AbortSignal | undefined;
   let budgetSignals = 0;
   let probeAborted: boolean | undefined;
   let retriesAtDeadline: number | undefined;
   const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
-  // Observe the real deadline without replacing its clock, cancellation, or the Git wrapper.
-  const timeoutObserver = mode === "hang" || mode === "short-budget"
+  const nativeNow = performance.now.bind(performance);
+  const budgetEnd = new AbortController();
+  let elapsedMs = 0;
+  // The test ends the budget at the point it names: the clock the preflight reads passes the deadline, and the one
+  // signal it made for that deadline aborts. The retry wait, the Git wrapper and its process group stay real.
+  const endBudget = (): void => {
+    elapsedMs = budgetMs;
+    budgetEnd.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  };
+  const clockObserver = endsBudget ? t.mock.method(performance, "now", () => nativeNow() + elapsedMs) : undefined;
+  const timeoutObserver = endsBudget
     ? t.mock.method(AbortSignal, "timeout", (ms: number) => {
-      const signal = nativeTimeout(ms);
-      if (ms === budgetMs) {
-        budgetSignals++;
-        budgetSignal = signal;
-        signal.addEventListener("abort", () => {
-          retriesAtDeadline = rows.filter(row => row.step === "fix.gate_read_retry").length;
-        }, { once: true });
-      }
-      return signal;
+      if (ms !== budgetMs) return nativeTimeout(ms);
+      budgetSignals++;
+      budgetSignal = budgetEnd.signal;
+      budgetSignal.addEventListener("abort", () => {
+        retriesAtDeadline = rows.filter(row => row.step === "fix.gate_read_retry").length;
+      }, { once: true });
+      return budgetSignal;
     }) : undefined;
+  const requestCount = (): number => existsSync(requestLog) ? readFileSync(requestLog, "utf8").trim().split("\n").length : 0;
+  let secondRead: NodeJS.Timeout | undefined;
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
   const review = { state: "failure" as const, criteria: [], testTheater: false, summary: "initial failure",
     floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: fx.start, reviewerOutcome: "ci-log" };
@@ -105,6 +116,14 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
             if (mode === "empty") writer.git("push", "-q", "origin", "--delete", branch);
             else fx.repo.git("remote", "set-url", "origin", "retry-fixture::origin");
           }
+          // The first retry wait has started once this row's caller resumes.
+          if (step === "fix.gate_read_retry" && mode === "short-budget") setImmediate(endBudget);
+          // The second read hangs once its own process has logged the request.
+          if (step === "fix.gate_read_retry" && mode === "hang") secondRead ??= setInterval(() => {
+            if (requestCount() < 2) return;
+            clearInterval(secondRead);
+            endBudget();
+          }, 20);
           if (step === "fix.gate_read_retry" && (mode === "recover" || mode === "moved")) {
             if (mode === "moved") writer.git("push", "-q", "origin", `HEAD:refs/heads/${branch}`);
             fx.repo.git("remote", "set-url", "origin", origin);
@@ -114,6 +133,8 @@ if (${mode === "hang"} && readFileSync(log, "utf8").trim().split("\\n").length >
       },
     }, { ...fixCommandHost(), checkFixCensusSnapshotAsync: async () => ({}) });
   } finally {
+    clearInterval(secondRead);
+    clockObserver?.mock.restore();
     timeoutObserver?.mock.restore();
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
@@ -167,7 +188,7 @@ test("W1-T18640 criterion 2: a remote-head read that keeps failing is still repo
   assert.deepEqual(run.pushes, [run.remoteHead]);
 });
 
-test("W1-T18640 criterion 3: a remote-head probe that outlives the affected-suite budget ends the preflight at the budget, retries included", { timeout: 60_000 }, async t => {
+test("W1-T18640 criterion 3: a remote-head probe that outlives the affected-suite budget ends the preflight at the budget, retries included", { timeout: 120_000 }, async t => {
   for (const mode of ["hang", "short-budget"] as const) {
     const run = await round(t, mode);
     assert.equal(run.requests, mode === "hang" ? 2 : 1);
