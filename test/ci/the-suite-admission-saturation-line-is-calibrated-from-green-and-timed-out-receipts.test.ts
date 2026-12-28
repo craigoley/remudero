@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -148,6 +148,7 @@ test("W1-T12302 criterion 4: written calibration records round-trip through the 
 
   const path = join(slots, calibrationName);
   const cliRecord = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(statSync(path).mode & 0o777, 0o600);
   setProcessEnv(t, { RMD_TEST_SLOT_DIR: slots, RMD_TEST_SLOT_PARENT: undefined });
   const stdout = t.mock.method(console, "log", () => {});
   const stderr = t.mock.method(console, "error", () => {});

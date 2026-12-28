@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { writeAtomic } from '../src/lib/fs-race-safe.ts';
 import { sharedTestSlotDir } from '../src/lib/static-record-launch.ts';
 import { isMainModule, parseArgv } from './lib/argv.mjs';
 
@@ -110,6 +110,25 @@ function readJson(path) {
   } finally { closeSync(fd); }
 }
 
+function writeCalibration(path, record) {
+  const stage = `${path}.calibration-${process.pid}-${randomUUID()}`;
+  let fd;
+  try {
+    fd = openSync(stage, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    writeFileSync(fd, JSON.stringify(record, null, 2) + '\n');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(stage, path);
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd);
+    try { unlinkSync(stage); } catch (cleanupError) {
+      if (cleanupError.code !== 'ENOENT') error.cleanupError = cleanupError;
+    }
+    throw error;
+  }
+}
+
 export function readSuiteAdmissionCalibration(path = defaultPath()) {
   let reason = 'shared host test-slot directory unavailable';
   if (path !== undefined) {
@@ -138,7 +157,7 @@ export function main(argv) {
     if (!path) throw new Error('shared host test-slot directory unavailable');
     const receipts = positionals.map((file) => ({ path: resolve(file), receipt: readJson(file) }));
     const record = deriveSuiteAdmissionCalibration(receipts, new Date().toISOString());
-    writeAtomic(path, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 });
+    writeCalibration(path, record);
     return 0;
   } catch (error) {
     console.error(`suite admission calibration could not be written: ${error.message}`);
