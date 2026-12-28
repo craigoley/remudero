@@ -132,14 +132,14 @@ so the payload type alone must not turn it into an accepted human answer.
 | Repository / author class / content | Post-anchor count | No-anchor count | sole-vote harm count |
 | --- | --- | --- | --- |
 | core / owner login / `+1` | 0 | 0 | 0 |
-| core / admin, not owner / `+1` | UNKNOWN: runtime anchor store unavailable | UNKNOWN: runtime anchor store unavailable | UNKNOWN: anchor and accepted-answer histories unavailable |
+| core / admin, not owner / `+1` | UNKNOWN: runtime anchor store unavailable | UNKNOWN: runtime anchor store unavailable | 0, answered by the 2026-12-26 Update |
 | core / other / `+1` | UNKNOWN: runtime anchor store unavailable | UNKNOWN: runtime anchor store unavailable | 0 under installed authority: bot refused |
 | ops / owner login / `+1` | 0 | 0 | 0 |
 | ops / admin, not owner / `+1` | 0 | 0 | 0 |
 | ops / other / `+1` | 0 | 0 | 0 |
 
-The **sole-vote harm count is UNKNOWN** for the observed population: the admin `+1` needs
-its anchor and the full accepted-answer set. This metric counts post-anchor `+1` reactions
+The **sole-vote harm count is 0** for the observed population, as answered by the 2026-12-26 Update:
+the admin `+1` needs its anchor and the full accepted-answer set. This metric counts post-anchor `+1` reactions
 that would be the sole accepted answer on their issue before the proposed exclusion. It
 cannot be derived by counting GitHub votes alone; authorized comments and already-recorded
 answers must be considered. The admin-path **no-anchor `+1` count is UNKNOWN** for core
