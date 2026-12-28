@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+// @ts-ignore executable helper has no declaration file.
+import { ghWhenEligible } from "#scripts/gh-when-eligible.mjs";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -201,4 +204,30 @@ test("W1-T7740: the refusal names eligibility and the bounded waiter reads once"
     assert.equal(existsSync(`${f.stamp}.lock`), false);
     assert.deepEqual(f.shim.calls(), []);
   });
+});
+
+test("W1-T7740: unexpected admission lock errors propagate without stamping or launching gh", async (t) => {
+  const f = fixture(t, "0");
+  const previous = f.seed();
+  const lock = `${f.stamp}.lock`;
+  const failure = Object.assign(new Error("admission lock access denied"), { code: "EACCES" });
+  const realMkdir = fs.mkdirSync;
+  const mkdir = t.mock.method(fs, "mkdirSync", (...args: Parameters<typeof fs.mkdirSync>) => {
+    if (args[0] === lock) throw failure;
+    return Reflect.apply(realMkdir, fs, args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(ghWhenEligible(["--", "pr", "view", "1"], f.env), (error) => {
+      assert.equal(error, failure, "preserve the unexpected filesystem error for the caller");
+      return true;
+    });
+    assert.deepEqual(mkdir.mock.calls.map(({ arguments: args }) => args[0]), [dirname(f.stamp), lock]);
+    assert.equal(statSync(f.stamp).mtimeMs, previous);
+    assert.equal(existsSync(lock), false);
+    assert.deepEqual(f.shim.calls(), []);
+  } finally {
+    mkdir.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
