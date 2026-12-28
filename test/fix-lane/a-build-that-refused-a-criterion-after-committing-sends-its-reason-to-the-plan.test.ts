@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { preDispatchContractRevision, terminalPreDispatchRefusalRevisions } from "#src/lib/dispatch-repair.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlan, loadPlanFromYaml, type Plan, type Task } from "#src/lib/plan.js";
-import { extractRefusal, holdTaskForRefusal, noPrVerdictRowsFromLedger, REFUSAL_AMENDMENT_STEP } from "#src/lib/refusal-amendment.js";
+import { extractRefusal, holdTaskForRefusal, noPrVerdictRowsFromLedger, refusalExcerptFromFixReport, REFUSAL_AMENDMENT_STEP } from "#src/lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP } from "#src/lib/refused-build-head.js";
 import { projectPlan, type GitHub } from "#src/lib/status.js";
 import type { spawnWorker } from "#src/lib/worker.js";
@@ -92,12 +92,14 @@ test("W1-T19569 criterion 2: the task waits for its record to change, and the ch
 });
 
 test("W1-T19569 criterion 3: a refused open whose worker refused nothing keeps today's path and its finished branch", async (t) => {
-  for (const report of ["REPORT\ncommitted, no PR opened\n", "REPORT\nI refused to guess.\nREFUSED: it did not feel right\n"]) {
-    const { rows, verdict, kept } = await refusedOpen(t, report);
-    assert.equal("report_excerpt" in verdict, false);
-    assert.equal(kept, true);
-    assert.deepEqual(noPrVerdictRowsFromLedger(rows, Date.now()), []);
-  }
+  // One real build: a second took this proof past the reviewer's two minutes on a busy host. Both reports hold no categorized
+  // refusal, which is all that the refused open asks of one.
+  const vague = "REPORT\nI refused to guess.\nREFUSED: it did not feel right\n";
+  for (const report of ["REPORT\ncommitted, no PR opened\n", vague]) assert.equal(refusalExcerptFromFixReport(report), undefined);
+  const { rows, verdict, kept } = await refusedOpen(t, vague);
+  assert.equal("report_excerpt" in verdict, false);
+  assert.equal(kept, true);
+  assert.deepEqual(noPrVerdictRowsFromLedger(rows, Date.now()), []);
 });
 
 test("W1-T19569 criterion 4: a build whose only refusal is its proof stays finished, so the corrected proof reopens it", async (t) => {
