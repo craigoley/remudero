@@ -50,7 +50,7 @@ function filing(dir: string, land = landing()) {
   const minted: string[] = [];
   const released: string[] = [];
   return { minted, released, deps: {
-    stateRoot: dir, checkoutRoot: dir, log: () => {}, land,
+    stateRoot: dir, repoRoot: dir, log: () => {}, land,
     mintTaskId: async (branch: string) => `W1-T${96000 + minted.push(branch)}`,
     releaseTaskId: async (id: string) => released.push(id),
   } };
@@ -179,12 +179,12 @@ test("the command files its drafts in the private plan too", async (t) => {
   }) as never;
   const opsOrigins = async () => [];
   const f = filing(h.dir, landing());
-  assert.equal(await ciLearningCommandWithDestination([], checks, command, { opsOrigins, file: (d, at, held) => fileCiLearningInDestination(d, at, held, f.deps) }), 0);
+  assert.equal(await ciLearningCommandWithDestination([], checks, command, { stateRoot: h.dir, opsOrigins, file: (d, at, held) => fileCiLearningInDestination(d, at, held, f.deps) }), 0);
   assert.ok(lines.some((l) => l.includes("FILED W1-T96001")), lines.join("\n"));
-  await ciLearningCommandWithDestination([], checks, command, { opsOrigins, file: async () => { throw new Error("no landing"); } });
+  await ciLearningCommandWithDestination([], checks, command, { stateRoot: h.dir, opsOrigins, file: async () => { throw new Error("no landing"); } });
   assert.ok(lines.some((l) => l.includes("NOT FILED") && l.includes("no landing")));
   put(h.dir, "state/plan-destination.json", "{");
-  await ciLearningCommandWithDestination([], checks, command, { opsOrigins });
+  await ciLearningCommandWithDestination([], checks, command, { stateRoot: h.dir, opsOrigins });
   assert.ok(lines.some((l) => l.startsWith("threw no lesson can be filed")));
   ciLearningCommand(["--force"], { root: h.dir, planOrigins: [], loadWindow: () => window(9801) as never, loadLessons: () => ({ status: "measured", lessons: [] }),
     landShards: () => { throw new Error("the plan is unread"); } });

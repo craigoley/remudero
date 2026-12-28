@@ -8,22 +8,19 @@ import { readMergedCiLessonsAsync, type FiledCiLessonsRead } from "./ci-lesson-r
 import { ciLearningShardRelDir, ciLearningShardRelPath, stagedTaskFileOrigins, taskFilesLandingBranchAsync, type CiLearningFiledShard,
   type CiLearningFilingResult, type TaskFileInput } from "./feedback-landing.js";
 import { ciLearningRecordVerdict, ciLearningShardYaml, type CiLearningShardDraft } from "./measurement-cadence.js";
-import { landOpsPlanTaskFiles } from "./plan-gardener.js";
+import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "./plan-gardener.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
-export interface CiLearningDestinationDeps {
-  stateRoot: string;
-  /** The public checkout: the code the plan checks run from. */
-  checkoutRoot: string;
-  log: (step: string, extra?: Record<string, unknown>) => void;
+/** What the shared landing needs, and the ids the records are filed under. */
+export type CiLearningDestinationFiling = Pick<ProductionPlanGardenOpsOptions, "stateRoot" | "repoRoot" | "log"> & {
   /** Reserve a task id for the branch that will carry the record. */
   mintTaskId: (filingBranch: string) => Promise<string>;
   /** Give back the id of a record the landing did not take. */
   releaseTaskId: (taskId: string, reason: string) => Promise<unknown>;
   /** The shared landing of task files, replaceable so a test lands nothing. */
   land?: typeof landOpsPlanTaskFiles;
-}
+};
 
 /** The repository this host names for new tasks; undefined when they stay in the public plan. */
 export function ciLearningDestination(stateRoot: string): PlanDestinationRepository | undefined {
@@ -45,7 +42,7 @@ export async function withDestinationLessons(lessons: FiledCiLessonsRead, at: Pl
 
 /** File each draft in the private plan. A draft counts as filed once the shared landing holds it; every other draft is refused with the reason. */
 export async function fileCiLearningInDestination(
-  drafts: readonly CiLearningShardDraft[], at: PlanDestinationRepository, planOrigins: readonly string[], deps: CiLearningDestinationDeps,
+  drafts: readonly CiLearningShardDraft[], at: PlanDestinationRepository, planOrigins: readonly string[], deps: CiLearningDestinationFiling,
 ): Promise<CiLearningFilingResult> {
   const branch = await taskFilesLandingBranchAsync({ owner: at.owner, repo: at.repo });
   const shardDir = ciLearningShardRelDir(at.checkoutDir);
@@ -75,7 +72,7 @@ export async function fileCiLearningInDestination(
   }
   if (inputs.length === 0) return { filed: [], skipped, refused };
   const pin = (await hostWorktreeGitAsync(at.checkoutDir, ["rev-parse", "refs/remotes/origin/main"])).trim();
-  const landing = await (deps.land ?? landOpsPlanTaskFiles)({ repoRoot: deps.checkoutRoot, stateRoot: deps.stateRoot, log: deps.log }, at, inputs, pin);
+  const landing = await (deps.land ?? landOpsPlanTaskFiles)({ repoRoot: deps.repoRoot, stateRoot: deps.stateRoot, log: deps.log }, at, inputs, pin);
   const kept = new Set([...landing.landed, ...landing.waiting]);
   const reasons = new Map([...landing.refused, ...landing.setAside].map((r) => [r.path, r.reason]));
   for (const lost of offered.filter((o) => !kept.has(o.relPath))) {

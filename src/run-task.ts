@@ -1811,7 +1811,7 @@ export { diffAnchor };
 export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-acceptance.js";
 import { alertFixBodyDeps, judgeOpenedAlertFixBody, type AlertFixAcceptanceCheck, type AlertFixBodyRead } from "./lib/alert-fix-body.js";
 import { planPrPreflightAtCommitAsync } from "./lib/plan-pr-emitter.js";
-import { ciLearningDestination, ciLearningStagedOrigins, fileCiLearningInDestination, withDestinationLessons, type CiLearningDestinationDeps } from "./lib/ci-learning-destination.js";
+import { ciLearningDestination, ciLearningStagedOrigins, fileCiLearningInDestination, withDestinationLessons, type CiLearningDestinationFiling } from "./lib/ci-learning-destination.js";
 // receipt.js / ledger-replay.js: only receiptCommand/replayCommand read these, and both moved to
 // src/lib/report-commands.ts (W1-T2888), which imports them directly.
 import {
@@ -14935,13 +14935,12 @@ async function readTaskIdDestinationForMinter(checks: TaskIdDestinationChecks): 
 /** The production CLI awaits its new source reads; the report/landing API stays synchronous. */
 export async function ciLearningCommandWithDestination(
   rest: string[], checks: TaskIdDestinationChecks = {}, command: typeof ciLearningCommand = ciLearningCommand,
-  ports: { file?: typeof fileCiLearningInDestination; opsOrigins?: typeof ciLearningOpsOrigins } = {},
+  ports: { file?: typeof fileCiLearningInDestination; opsOrigins?: typeof ciLearningOpsOrigins; stateRoot?: string } = {},
 ): Promise<number> {
   const prepared = await readTaskIdDestinationForMinter(checks);
   let stateRoot: string | undefined;
   try {
-    const stateDir = checks.destinationStateDir?.();
-    stateRoot = stateDir === undefined ? loadConfig().root : dirname(stateDir);
+    stateRoot = ports.stateRoot ?? loadConfig().root;
   } catch {
     // An unreadable config is refused by the command itself with its own message; there is no state root to read ops from.
     stateRoot = undefined;
@@ -25794,10 +25793,10 @@ export interface CiLearningCadenceRunnerResult extends CiLearningCadenceRunResul
 }
 
 /** How this process files a lesson in the private plan: one id minter, whose ids go back when the landing refuses the record. */
-export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, runId: string): CiLearningDestinationDeps {
+export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, runId: string): CiLearningDestinationFiling {
   const log = (step: string, fields: Record<string, unknown> = {}) => appendLedger(join(stateRoot, "state", LEDGER_FILENAME), { run_id: runId, task_id: "DAEMON", step, ...fields });
   const minter = ciLearningTaskIdMinter(checkoutRoot, log);
-  return { stateRoot, checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason) };
+  return { stateRoot, repoRoot: checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason) };
 }
 
 /** THE SCHEDULED CI-LEARNING RUNG (W1-T3324) — extracted so the daemon's arm and a test drive the SAME body, and so the four defects below are pinned by a
