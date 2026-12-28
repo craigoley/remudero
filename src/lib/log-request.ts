@@ -935,6 +935,21 @@ export const renderLogRefusal = (id: string, why: string, at: string): string =>
 /** What a request file may be called, for the guide and for the page a file with another name gets. */
 export const LOG_REQUEST_NAME_RULE = "A name is 3 to 100 letters, digits, hyphens and underscores, starts with a letter or digit, and ends in .json.";
 
+/** W1-T19739: the form that asks for task ids instead of an answer from the logs, and the most ids one request gets. */
+export const TASK_ID_REQUEST_FORM = "reserve_ids";
+export const TASK_ID_REQUEST_MOST = 10;
+const TASK_ID_GUIDE = `## Get task ids
+
+Commit \`requests/<name>.json\` with only these fields:
+
+\`\`\`json
+{"instance": "core", "form": "${TASK_ID_REQUEST_FORM}", "count": 2}
+\`\`\`
+
+\`count\` goes up to ${TASK_ID_REQUEST_MOST}, and is 1 when you leave it out. The answer names each \`W1-T\` id and its holder, usually within five minutes.
+The core daemon reserves them on origin, so two threads never get the same id. To get more ids, use a new name.
+`;
+
 /** The guide kept at the top of the branch, written from this file so it never drifts from what is accepted. */
 export function logRequestGuide(): string {
   const text = Object.keys(LOG_REQUEST_TEXT_FIELDS);
@@ -952,7 +967,9 @@ Waiting requests are answered in up to three shared reads of the logs, by how fa
 the last week, then older ones. **Ask for a day or less when you can.** A longer window needs more free memory, and it waits or starts
 again when the host runs short. To ask again, use a new name.
 
-Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
+To get task ids instead of an answer from the logs, see the end of this page.
+
+Every request to the logs has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
 (exact values of the text fields below; group \`by\` any other field instead).
 
 | form | answers | extra fields |
@@ -981,5 +998,6 @@ Text fields you can name: ${text.join(", ")}. \`reason\` and \`error\` come back
 Any number or true/false field can be named too, as \`outer.inner\` when it is nested. A name that points at a person, an account or a key is refused.
 
 Use the host desk instead for a fault that needs the rows themselves, or for a fact about the host.
-`;
+
+${TASK_ID_GUIDE}`;
 }
