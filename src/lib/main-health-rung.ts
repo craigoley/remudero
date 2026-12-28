@@ -2503,6 +2503,7 @@ export function buildMainHealthRung(
       const ruling = await judgeAnotherAttempt(record, red, sha, stalled);
       if (!ruling) return true;
       if (!record.redAtParent && ruling.verdict !== "escalate") {
+        if (lane.startHold?.() !== undefined) return true;
         fixProgress.delete(record.offendingSha);
         const approach = ruling.verdict === "change-approach" ? ` Take this approach: ${ruling.approach}` : "";
         const reason =
