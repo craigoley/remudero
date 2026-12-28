@@ -34,7 +34,7 @@ function failingReport(unreached = ["unreached"], passed = ["recovered", "also-r
 function run(t: TestContext, args: string[], route: GhShimRoute, report?: string) {
   const { dir } = ownedFixtureDir(t, "sweep-recovery");
   const shim = ghShim([
-    { when: "issue list --state open --label", exit: 1, stderr: "label-filtered lookup" },
+    { when: "issue list --repo owner/repo --state open --label", exit: 1, stderr: "label-filtered lookup" },
     route,
     { when: "issue create", stdout: "https://github.com/owner/repo/issues/100" },
   ], { parent: dir });
@@ -52,9 +52,14 @@ function run(t: TestContext, args: string[], route: GhShimRoute, report?: string
     writeFileSync(file, report);
     args = ["--report", file];
   }
-  const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", script), ...args], { cwd: REPO_ROOT, env, encoding: "utf8" });
+  const result = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", script), ...args, "--repo", "owner/repo"], { cwd: REPO_ROOT, env, encoding: "utf8" });
   assert.ifError(result.error);
-  return { ...result, calls: shim.calls() };
+  const sent = shim.calls();
+  // The repository is proved on every call here; the tests then compare the rest of each command.
+  for (const call of sent.filter((line) => /^issue (?:list|create|comment|close) /.test(line))) {
+    assert.match(call, /^issue (?:list|create|(?:comment|close) \d+) --repo owner\/repo(?: |$)/);
+  }
+  return { ...result, calls: sent.map((call) => call.replace(" --repo owner/repo", "")) };
 }
 
 const closes = (calls: string[]) => calls.filter((call) => call.startsWith("issue close "));
