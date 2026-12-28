@@ -3694,11 +3694,7 @@ export function writeSyncLine(fd: 1 | 2, line: string): void {
 // ── WORKER STATE SENSOR (W1-T942) ───────────────────────────────────────────────────────────
 
 /** The ledger `step` a `worker.state` TRANSITION rides — see {@link buildWorkerStateSensor}.
- *  Deliberately NOT added to `DECISION_RELEVANT_LEDGER_STEPS` (lib/ledger.ts): nothing in THIS
- *  task decides off it (rendering/detection is explicitly W1-T943/944/945's job, design note
- *  vii) — the moment one of those lands and reads it back, that task adds the entry, the same
- *  "derived from consumers, not hardcoded" discipline `test/ledger-rotation.test.ts` already
- *  enforces for every other step in that set. */
+ *  W1-T8621: `findStalledWorkers` reads it back from the live file, so rotation keeps each run's newest row. */
 export const WORKER_STATE_LEDGER_STEP = "worker.state";
 
 /** One bounded, structured row per observed stream event. Unlike `worker.state` (transitions),
