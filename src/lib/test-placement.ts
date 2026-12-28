@@ -440,8 +440,11 @@ export function readerFor(repoRoot: string): (repoPath: string) => string | unde
  *  Each is kept as JSON, because a string cut from a text keeps that whole text in memory. */
 let scansOfLastTree: ReadonlyMap<string, string> = new Map();
 
-/** Features for every test at the tree, and the IDF population over them, kept for {@link populationOf}. `onScan` hears of
- *  each text that no earlier tree had. */
+/** Features for every test at the tree, and the IDF population over the REVIEWED ones, kept for {@link populationOf}.
+ *  Weighed over every test, a module lost weight with each test that imported it, so a new test could move an old,
+ *  unchanged one: from October to December agreement with the reviewed map wore from 0.959 to 0.9499 and main went red.
+ *  A reviewed test is found by its basename, so moving it into its folder keeps it. A tree that holds none of them (a
+ *  fixture) weighs over all its tests. `onScan` hears of each text that no earlier tree had. */
 export function populationFor(repoRoot: string, data: PlacementData, treeSha: string, onScan: (text: string) => void = () => {}): { population: TestPopulation; features: ReadonlyMap<string, TestFeatures> } {
   const read = readerFor(repoRoot);
   const scans = new Map<string, string>();
@@ -464,7 +467,9 @@ export function populationFor(repoRoot: string, data: PlacementData, treeSha: st
   scansOfLastTree = scans;
   const cached = populationBySha.get(treeSha);
   if (cached) return { population: cached, features };
-  const population = buildPopulation([...features.values()]);
+  const reviewed = new Set(data.folders.map((row) => posix.basename(row.testPath)));
+  const weighed = [...features].filter(([path]) => reviewed.has(posix.basename(path))).map(([, f]) => f);
+  const population = buildPopulation(weighed.length > 0 ? weighed : [...features.values()]);
   populationBySha.set(treeSha, population);
   return { population, features };
 }

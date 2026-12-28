@@ -17,8 +17,6 @@ export interface MemoryDecision {
 }
 
 export const MEMORY_DECISIONS: readonly MemoryDecision[] = [
-  { task: "W1-T18963", kind: "daemon", part: "plan-copies", outcome: "accepted", bytes: 350 * 1024 * 1024,
-    reason: "Since W1-T18932 each loaded plan counts whole, though plans share most of their tasks: 348 MiB counted on 2026-12-25 where the heap samples held about 100." },
   { task: "W1-T19578", kind: "daemon", part: "board-snapshot.closed", outcome: "accepted", bytes: 96 * 1024 * 1024,
     reason: "The census counts 3,201 bytes a closed pull request with its text: 63 MB for 19,690 on 2026-12-28, about 300 more a day. " +
       "MEASURED offline on a copy of that board file: the cache itself keeps 17.2 MiB beside the gateway it seeds, 12.1 once this task " +

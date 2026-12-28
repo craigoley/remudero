@@ -73,6 +73,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  fixtureCopySignaturesThatMayRise,
   isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
@@ -189,6 +190,12 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
   if (scoped.length === 0 && !changed.includes(FIXTURE_COPY_BASELINE)) return [];
   const headBaseline = parseOr(readHead(FIXTURE_COPY_BASELINE), JSON.parse, {});
   const baseBaseline = parseOr(readBase(FIXTURE_COPY_BASELINE), JSON.parse, {});
+  // A text both trees hold is read once. Under unchanged ceilings only a count that rose can be refused, so a branch
+  // whose changed files add nothing to any count is answered from those files alone (the full count took 5 s of CPU).
+  const known = new Map();
+  const texts = (read) => scoped.map(read).filter((text) => text !== null);
+  if (FIXTURE_COPY_SIGNATURES.every((sig) => (headBaseline[sig] ?? 0) === (baseBaseline[sig] ?? 0)) &&
+      fixtureCopySignaturesThatMayRise(texts(readBase), texts(readHead), known).length === 0) return [];
   const headTexts = new Map();
   for (const name of testFiles) {
     const text = readHead(`test/${name}`);
@@ -203,8 +210,8 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
     if (text === null) baseTexts.delete(name);
     else baseTexts.set(name, text);
   }
-  const head = countFixtureCopiesInTexts(headTexts);
-  const base = countFixtureCopiesInTexts(baseTexts);
+  const head = countFixtureCopiesInTexts(headTexts, known);
+  const base = countFixtureCopiesInTexts(baseTexts, known);
   return FIXTURE_COPY_SIGNATURES.filter((sig) =>
     caused(head[sig], headBaseline[sig] ?? 0, base[sig], baseBaseline[sig] ?? 0),
   ).map(
@@ -406,7 +413,11 @@ export function unusedImportViolations({ root, changed, mergeBase, spawn = spawn
   if (!existsSync(UNUSED_IMPORTS_CHILD) || !changed.some((p) => /^(?:src|scripts|packages)\/.+\.(?:ts|mjs)$/.test(p))) return { violations: [], unmeasured: null };
   const run = spawn(process.execPath, [UNUSED_IMPORTS_CHILD, "--root", root, "--base", mergeBase], { encoding: "utf8" });
   if (run.status === 0) return { violations: [], unmeasured: null };
-  if (run.status !== 1) return { violations: [], unmeasured: (run.stderr || String(run.error ?? `exit ${run.status}`)).trim().split("\n").at(-1) };
+  // Node also exits with 1 when the child crashes, as it does on a Node too old for the child's syntax. A crash names no import.
+  if (run.status !== 1 || run.stdout.trim() === "") {
+    const said = (run.stderr || String(run.error ?? `exit ${run.status}`)).trim();
+    return { violations: [], unmeasured: /^\w*Error\b.*$/m.exec(said)?.[0] ?? said.split("\n").at(-1) };
+  }
   return { unmeasured: null, violations: run.stdout.trim().split("\n")
     .map((line) => `unused-import: ${line} — remove it; node scripts/unused-imports.mjs --fix removes the imports`) };
 }

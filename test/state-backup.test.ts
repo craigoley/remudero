@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { requiresPosix } from "#test/helpers/host-requirement.js";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -83,7 +84,7 @@ test("acceptance 2: restore round-trips a seeded state directory, ledger byte-id
   assert.ok(!existsSync(join(restoreDir, "status.json")));
 });
 
-test("acceptance 2b: restore preserves the service token's permission bits", { skip: process.platform === "win32" }, () => {
+test("acceptance 2b: restore preserves the service token's permission bits", { skip: requiresPosix("restored service-token permission bits require POSIX modes") }, () => {
   const stateDir = seedStateDir();
   const backupsRoot = tmpDir("rmd-state-backup-dst-");
   const restoreDir = tmpDir("rmd-state-backup-restore-");

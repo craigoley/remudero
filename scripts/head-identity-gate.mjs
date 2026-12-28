@@ -65,7 +65,7 @@
 // head ref cannot be renamed in GitHub after the fact.
 //
 // Usage: node --import tsx scripts/head-identity-gate.mjs --head-ref <ref>
-// [--worktree-path <path>] (ref falls back to $GITHUB_HEAD_REF; path defaults to cwd).
+// [--worktree-path <path>] [--base-ref <name>] (base falls back to $GITHUB_BASE_REF).
 
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
@@ -360,6 +360,7 @@ export function main(argv) {
     args: argv,
     options: {
       "head-ref": { type: "string" },
+      "base-ref": { type: "string" },
       "worktree-path": { type: "string" },
     },
   });
@@ -382,7 +383,7 @@ export function main(argv) {
   const result = evaluateHeadIdentityGate({
     headCommitMessage,
     headRef: resolvedRef.headRef,
-    changedPaths: changedPathsAtHead(worktreePath),
+    changedPaths: changedPathsAtHead(worktreePath, values["base-ref"]),
   });
   if (!result.ok) {
     console.error(`head-identity-gate: ${result.message}`);
