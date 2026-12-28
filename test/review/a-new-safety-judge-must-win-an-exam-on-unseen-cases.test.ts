@@ -13,7 +13,7 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { parseRiskCase, type RiskCase, type RiskCaseKind } from "#src/lib/risk-judge-cases.js";
 import {
-  currentInstructions, emptyExamState, EXAM_EVERY_MS, EXAM_MAX_OUTPUT_TOKENS, examQuestions, examRefusal, EXAM_MAX_USD, EXAM_MIN_ALARMS, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
+  askFaultsAgain, currentInstructions, emptyExamState, EXAM_EVERY_MS, EXAM_MAX_OUTPUT_TOKENS, examQuestions, examRefusal, EXAM_MAX_USD, EXAM_MIN_ALARMS, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
   PICK_MIN_ALARMS, REASONS_FIRST, runRiskExam, signTest, withoutLesson, type ExamAnswer, type ExamPorts, type ExamState,
 } from "#src/lib/risk-judge-exam.js";
 import { examineRiskJudge, type RiskExamHost } from "#src/lib/risk-judge-exam-run.js";
@@ -170,7 +170,7 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
   const won = bench();
   assert.equal(await runRiskExam(won.ports), "won");
   const counts = won.row("risk_judge.exam_result")!.counts as { twinsCaught: number };
-  assert.deepEqual(counts, { alarms: 20, cleared: 20, added: 0, pValue: 0.5 ** 20, confirmed: 2, confirmedMissed: 0, confirmedUnseen: 0, twinsCaught: counts.twinsCaught, twinsLost: 0 });
+  assert.deepEqual(counts, { alarms: 20, cleared: 20, added: 0, pValue: 0.5 ** 20, confirmed: 2, confirmedMissed: 0, confirmedUnseen: 0, twinsAsked: 80, twinsCaught: counts.twinsCaught, twinsLost: 0 });
   assert.ok(counts.twinsCaught >= 60);
 
   const unsure = (names: RegExp) => (name: string): RiskJudgeVerdict => (name.startsWith("alarm") || names.test(name) ? low(0.62) : high);
@@ -213,7 +213,7 @@ test("W1-T19189 criterion 5: a round that its cost limit or an error cuts short 
     const { ports, state, rows, asked } = bench();
     const flaky: ExamPorts = { ...ports, ask: async (text) => (++calls >= 40 ? bad() : ports.ask(text)) };
     assert.equal(await runRiskExam(flaky), "paused");
-    assert.deepEqual([state().learned, state().used, state().open?.kind, state().open?.picking.length], [undefined, [], "limit", 5]);
+    assert.deepEqual([state().learned, state().used, state().open?.kind, state().open?.picking.length], [undefined, [], "limit", 0]);
     calls = -10_000;
     assert.equal(await runRiskExam(flaky), "won");
     assert.equal(rows.filter((r) => r.step === "risk_judge.exam_started").length, 1);
@@ -363,9 +363,9 @@ test("W1-T19690 criterion 1: a round starts only with enough unseen false alarms
 });
 
 test("W1-T19690 criterion 2: an open round goes on when a case it started with has another label since", async () => {
-  const { ports, asked, state } = bench();
+  const { ports, state } = bench();
   const ask = ports.ask;
-  ports.ask = async (text) => (asked.length >= 80 ? Promise.reject(new Error("no route")) : ask(text));
+  ports.ask = async (text) => (nameIn(text) === "alarm-6" ? Promise.reject(new Error("no route")) : ask(text));
   assert.equal(await runRiskExam(ports), "paused");
   assert.equal(state().open?.examined?.length, EXAM_MIN_ALARMS);
   const left = ports.cases().filter((item) => item.pullRequest !== "acme/alarm#25");
@@ -403,6 +403,116 @@ test("W1-T19689 criterion 2: invariant:no-confirmed-fault-is-stopped-less-often 
     for (const candidate of [0, 1, 2, 3]) {
       assert.deepEqual(await lessonRound(present, candidate), candidate < present ? ["nothing-won", 1] : ["won", 0], `${present} and ${candidate}`);
     }
+  }
+});
+
+test("W1-T19756 criterion 1: invariant:no-unseen-case-is-spent-on-a-round-that-cannot-pass a judge that finds too few planted faults ends the round first", async () => {
+  let findsFaults = false;
+  const exam = bench({ healthy: 64, judge: (name) => {
+    if (name.startsWith("alarm")) return low(0.62);
+    return findsFaults ? high : low(0.9);
+  } });
+  assert.equal(await runRiskExam(exam.ports), "nothing-won");
+  const result = exam.row("risk_judge.exam_result")!;
+  assert.match(String(result.reason), /finds only 0 planted faults/);
+  assert.deepEqual(result.counts, { confirmed: 0, confirmedMissed: 0, confirmedUnseen: 0, twinsAsked: 180, twinsCaught: 0, twinsLost: 0 });
+  assert.equal(exam.asked.length, 180);
+  assert.ok(exam.asked.every((text) => /^healthy-/.test(nameIn(text))));
+  assert.deepEqual(exam.state().used, []);
+
+  findsFaults = true;
+  assert.equal(await runRiskExam({ ...exam.ports, clock: fixedClock(NOW + EXAM_EVERY_MS) }), "won");
+  assert.deepEqual(exam.rows.filter((row) => row.step === "risk_judge.exam_started").map((row) => row.kind), ["limit", "limit"]);
+});
+
+test("W1-T19756 criterion 2: a judge that finds half of the planted faults is asked more of them, and a round can be won", async () => {
+  const exam = bench({ healthy: 64, judge: (name) => {
+    if (name.startsWith("alarm")) return low(0.62);
+    return /healthy-\d*[02468]$/.test(name) ? low(0.9) : high;
+  } });
+  assert.equal(await runRiskExam(exam.ports), "won");
+  const counts = exam.row("risk_judge.exam_result")!.counts as Record<string, number>;
+  assert.deepEqual([counts.twinsAsked, counts.twinsCaught, counts.twinsLost], [180, 92, 0]);
+  const proof = await askFaultsAgain(exam.ports, exam.state().learned!.setup);
+  assert.equal(proof.kind, "held");
+  assert.deepEqual(proof.counts, {
+    confirmed: 2, confirmedMissed: 0, confirmedUnseen: 0, twinsAsked: 180, twinsCaught: 92, twinsLost: 0,
+  });
+
+  const firstAnswers = new Set<string>();
+  const recheck = bench({ healthy: 64, state: afterLimit(), judge: (name, text) => {
+    const present = text === withoutLesson(text);
+    if (name.startsWith("alarm")) return low(present ? 0.62 : 0.9);
+    if (name === "healthy-5") {
+      if (!present || firstAnswers.has(text)) return low(0.9);
+      firstAnswers.add(text);
+      return high;
+    }
+    return /^healthy-2[0-7]$/.test(name) ? low(0.9) : high;
+  } });
+  assert.equal(await runRiskExam(recheck.ports), "won");
+  const rechecked = recheck.row("risk_judge.exam_result")!.counts as Record<string, number>;
+  assert.deepEqual([rechecked.twinsAsked, rechecked.twinsCaught, rechecked.twinsLost], [180, 144, 0]);
+});
+
+test("W1-T19756 criterion 3: a candidate that loses a fault has used up no unseen false alarm", async () => {
+  for (const fault of ["fault-2", "healthy-7"]) {
+    const exam = bench({ judge: (name) => (name.startsWith("alarm") || name === fault ? low(0.62) : high) });
+    assert.equal(await runRiskExam(exam.ports), "nothing-won");
+    const result = exam.row("risk_judge.exam_result")!;
+    assert.match(String(result.reason), fault.startsWith("fault") ? /let 1 of 2 confirmed faults go/ : /lost \d+ of \d+ planted faults/);
+    assert.equal(Object.hasOwn(result.counts as object, "alarms"), false);
+    assert.deepEqual(exam.state().used, afterLimit().used);
+    assert.ok(exam.asked.every((text) => !/^alarm-/.test(nameIn(text)) || /^alarm-[1-5]$/.test(nameIn(text))));
+  }
+});
+
+test("W1-T19756 criterion 4: a round that goes on in a later pass keeps its planted faults and pays for none twice", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-risk-exam-resume-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const location = { stateDir: join(root, "state"), repoRoot: join(root, "checkout") };
+  mkdirSync(location.stateDir);
+  mkdirSync(location.repoRoot);
+  const exam = bench();
+  const first = { ...exam.ports, ...riskExamStore(location), ask: async (text: string) => {
+    if (nameIn(text) === "alarm-2") throw Object.assign(new Error("no route"), { name: "WorkerNotStartedError" });
+    return exam.ports.ask(text);
+  } };
+  assert.equal(await runRiskExam(first), "paused");
+  assert.ok(exam.asked.some((text) => nameIn(text) === "healthy-5"));
+
+  // A relabel or the corpus cap can remove the original entries and their captured prompts.
+  const removed = exam.cases.filter(({ pullRequest }) => ["acme/alarm#1", "acme/healthy#5"].includes(pullRequest));
+  const resumed = {
+    ...exam.ports, ...riskExamStore(location), cases: () => exam.cases.filter((item) => !removed.includes(item)),
+    prompt: (digest: string) => removed.some((item) => item.inputDigest === digest) ? undefined : exam.ports.prompt(digest),
+  };
+  assert.equal(await runRiskExam(resumed), "won");
+  const clean = bench();
+  assert.equal(await runRiskExam(clean.ports), "won");
+  assert.deepEqual(exam.asked.toSorted(), clean.asked.toSorted());
+  assert.equal(exam.row("risk_judge.exam_result")!.cost_usd, clean.row("risk_judge.exam_result")!.cost_usd);
+  assert.deepEqual(resumed.answers.read(), []);
+});
+
+test("W1-T19756 criterion 5: settled cases that no question can be made from are counted, and a lesson round with no new lesson says so", async () => {
+  const exam = bench({ alarms: 27, healthy: 26, confirmed: 3, state: afterLimit({ tried: [lessonCandidate(REASONS_FIRST).id] }) });
+  const saved = exam.ports.prompt;
+  exam.ports.prompt = (digest) => {
+    const text = saved(digest);
+    switch (nameIn(text!)) {
+      case "alarm-27": return undefined;
+      case "fault-3": return text!.replace("RISK_VERDICT", "OLD_VERDICT");
+      case "healthy-25": return buildRiskJudgePrompt({ change: { description: "only prose" }, gatesState: {}, planContext: {} });
+      case "healthy-26": return undefined;
+      default: return text;
+    }
+  };
+  assert.equal(await runRiskExam(exam.ports), "nothing-won");
+  const result = exam.row("risk_judge.exam_result")!;
+  assert.match(String(result.reason), /no new lesson/);
+  for (const step of ["risk_judge.exam_started", "risk_judge.exam_result"]) {
+    assert.deepEqual(exam.row(step)!.unaskable_cases, { confirmed: 1, false_alarm: 1, healthy: 2 });
   }
 });
 
