@@ -331,7 +331,7 @@ test('real isolated Python stages only digest-bound committed auditor bytes and 
   env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null'}});
  const git=(args:string[])=>fixture.git(...args);
  const bindings=([['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],['prepare-source-build.py','ASSEMBLER_SHA256'],
-  ['source-build-policy.json','SOURCE_POLICY_SHA256'],['runtime_source_recipe_1_190.py','SOURCE_RECIPE_1_190_SHA256'],
+  ['source-build-policy.json','SOURCE_POLICY_SHA256'],
   ['prepare-source-build-1.190.py','ASSEMBLER_1_190_SHA256'],['source-build-policy-1.190.json','SOURCE_POLICY_1_190_SHA256']] as const).map(([name,key])=>{
   const raw=readFileSync(new URL('../.github/semgrep/'+name,import.meta.url));
   const expected:string=flow.jobs['runtime-compatibility'].env[key];

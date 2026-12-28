@@ -52,9 +52,8 @@ bit-identity is claimed. The 256-MiB bound remains for every file but one: the a
 `semgrep-core` of the exact approved 1.190.0 wheel (256.4 MiB) up to 288 MiB, and refuses a
 file of that size anywhere else.
 
-Semgrep 1.190.0 has its own assembler, policy and recipe beside these (W1-T19573):
-`prepare-source-build-1.190.py`, `source-build-policy-1.190.json` and
-`runtime_source_recipe_1_190.py`. A wheel records the hashes of the assembler and policy that
+Semgrep 1.190.0 has its own assembler and policy beside these (W1-T19573):
+`prepare-source-build-1.190.py` and `source-build-policy-1.190.json`. A wheel records the hashes of the assembler and policy that
 made it, so an approved release keeps its files unchanged for as long as a lock names it. The
 1.190.0 policy also moves wcmatch to exactly 13.0.2.
 
@@ -187,15 +186,15 @@ and [PEP 794](https://peps.python.org/pep-0794/).
 
 ## Trusted source-recipe staging, before lock adoption
 
-The compatibility workflow stages seven regular, committed first-party files for
-every phase: the auditor, and the recipe, source assembler and policy of each approved release.
+The compatibility workflow stages six regular, committed first-party files for
+every phase: the auditor, `runtime_source_recipe.py`, and the assembler and policy of each approved release.
 Each is checked against its independent workflow SHA256 before execution; unit
 controls additionally bind their complete source inventory. A mutable checkout,
 symlink, wrong digest or unknown recipe cannot replace those committed bytes.
 
-The auditor picks the recipe by the Semgrep version in the lock. Each recipe accepts only its
-own reviewed local distribution and the pins of its policy: MCP 1.30.0, and for 1.190.0 also
-wcmatch 13.0.2. A version without a recipe is refused.
+The recipe has one row for each approved release, picked by the Semgrep version in the lock. A
+row accepts only its own reviewed local distribution and the pins of its policy: MCP 1.30.0, and for 1.190.0 also
+wcmatch 13.0.2. A version without a row is refused.
 Source assembly occurs in the isolated parent, after checking the recorded Linux
 x86_64, CPython 3.12.15 and zlib 1.3 profile. The exact whole-wheel hash must match
 before the wheel joins the original-artifact population. Raw TLS acquisition is

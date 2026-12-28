@@ -12,8 +12,7 @@ const cases=new URL('../.github/semgrep/test_runtime_compatibility_audit.py',imp
 const workflow=new URL('../.github/workflows/semgrep-runtime-compatibility.yml',import.meta.url);
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const recipeFiles=[['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],['prepare-source-build.py','ASSEMBLER_SHA256'],
- ['source-build-policy.json','SOURCE_POLICY_SHA256'],['runtime_source_recipe_1_190.py','SOURCE_RECIPE_1_190_SHA256'],
- ['prepare-source-build-1.190.py','ASSEMBLER_1_190_SHA256'],['source-build-policy-1.190.json','SOURCE_POLICY_1_190_SHA256']] as const;
+ ['source-build-policy.json','SOURCE_POLICY_SHA256'],['prepare-source-build-1.190.py','ASSEMBLER_1_190_SHA256'],['source-build-policy-1.190.json','SOURCE_POLICY_1_190_SHA256']] as const;
 
 test('Semgrep policy changes require pinned audit controls before every candidate execution phase',()=>{
  const flow=parse(readFileSync(workflow,'utf8')),job=flow.jobs['runtime-compatibility'];
@@ -137,10 +136,8 @@ test('Semgrep source recipe stages only exact committed first-party bytes within
  assert.ok(unit.run.includes('(stage / name).open("xb")'));
 });
 
-for(const [recipe,cli,engine] of [['runtime_source_recipe.py','1.181.0','0f6e09374a'],
- ['runtime_source_recipe_1_190.py','1.190.0','c8296e84e1']] as const)
-test(`Semgrep ${cli} source assembly stays in the isolated parent and cannot activate Scan or bypass original audits`,()=>{
- const source=readFileSync(new URL('../.github/semgrep/'+recipe,import.meta.url),'utf8');
+test('Semgrep source assembly stays in the isolated parent and cannot activate Scan or bypass original audits',()=>{
+ const source=readFileSync(new URL('../.github/semgrep/runtime_source_recipe.py',import.meta.url),'utf8');
  const code=readFileSync(auditor,'utf8');
  assert.ok(source.includes('assembler.prepare(inputs / SOURCE_ARCHIVE[0], inputs / DONOR_ARCHIVE[0], assembled)'));
  assert.ok(source.includes('need(sys.flags.isolated and sys.flags.no_site'));
@@ -151,15 +148,23 @@ test(`Semgrep ${cli} source assembly stays in the isolated parent and cannot act
  assert.ok(verified>=0&&exec>verified);
  assert.ok(source.includes('validate_source_wheel(wheel)'));
  assert.ok(source.includes('"schema": "rmd-semgrep-source-assembly/v1"'));
- assert.ok(source.includes('raw_release("semgrep", "'+cli+'", filename, sha256, inputs / filename)'));
+ assert.ok(source.includes('raw_release("semgrep", UPSTREAM_VERSION, filename, sha256, inputs / filename)'));
  assert.ok(source.includes('excluded.add("semgrep")'));
  assert.ok(code.includes('recipe.prepare_source_artifact(root, _raw_release, _once, _json_once)'));
  assert.ok(code.includes('result = audit_locked_artifacts(build, runtime, artifacts, api)'));
  assert.ok(code.includes('_require_original_audit(root, inventory)'));
  assert.ok(code.includes('_metadata_signature(built, api) == _metadata_signature(original, api)'));
  assert.ok(code.includes('recipe["cliVersion"]'));
- assert.ok(source.includes("m.version('semgrep')=='"+cli+"+remudero.1'"));
- assert.ok(source.includes(`semgrep-core version: ${cli} (${engine})`));
+ const installed=withAuditor(`
+seen = []
+for version in ("1.181.0+remudero.1", "1.190.0+remudero.1"):
+    p._source_recipe(version).verify_source_runtime(pathlib.Path("/unused"), lambda root, argv: seen.append(argv[-1]))
+print(json.dumps(seen))`);
+ for(const [index,cli,engine] of [[0,'1.181.0','0f6e09374a'],[1,'1.190.0','c8296e84e1']] as const){
+  assert.ok(installed[index].includes(`m.version('semgrep')=='${cli}+remudero.1' and semgrep.__VERSION__=='${cli}'`));
+  assert.ok(installed[index].includes(`semgrep-core version: ${cli} (${engine})`));
+  assert.equal(installed[index].includes("m.version('wcmatch')=='13.0.2'"),index===1);
+ }
  assert.ok(!source.includes('subprocess.run([sys.executable'));
  assert.ok(!source.includes('os.environ')&&!source.includes('sys.path'));
  assert.ok(source.includes('previous = os.umask(0o077)'));

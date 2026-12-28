@@ -23,11 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROFILE = {"python": "3.12.15", "platform": "linux", "machine": "x86_64", "zlib": "1.3"}
 AUDIT_SOURCES = {
-    "runtime-compatibility-audit.py": "5c64b248bb3fe598e9b5e61cbabf81deb63d48aafa0ff6b21021f7d62c5a2325",
-    "runtime_source_recipe.py": "6d1d2cc20e1a2fe225f913d9df815771b4e047c872bdaabbb59eceea52bcb35d",
+    "runtime-compatibility-audit.py": "34192210118efc51a0c9d573c10ba56e9fa092617d8007d3894826867a7292d2",
+    "runtime_source_recipe.py": "0649a24cfa1d6db9514e2b4ab59e07cc7b9c11e261d6fa2765e0607d9ba8fb92",
     "prepare-source-build.py": "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274",
     "source-build-policy.json": "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a",
-    "runtime_source_recipe_1_190.py": "3b3446b96f0431d36f2ab2268aaa2780bc6ed79b2a7bfc97033eecf3946f0c7d",
     "prepare-source-build-1.190.py": "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b",
     "source-build-policy-1.190.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
 }

@@ -194,17 +194,13 @@ AUDIT_TEST_SOURCES = {
     "runtime_audit_metadata_tests.py": "21944474f9a53aed122bb67e464091281548bb2c3904cbf62965da5a5576f70d",
     "runtime_audit_test_fixtures.py": "66d2d91312ab5006bef72ef6ab2daa2ea8816870e7c6f740ca296d428d58190d",
     "test_runtime_compatibility_audit.py": "250af167eb28b5d2ca61c323a4760500e5be6b22f891685d1b0407934fcfabf9",
-    "runtime_source_recipe.py": "6d1d2cc20e1a2fe225f913d9df815771b4e047c872bdaabbb59eceea52bcb35d",
+    "runtime_source_recipe.py": "0649a24cfa1d6db9514e2b4ab59e07cc7b9c11e261d6fa2765e0607d9ba8fb92",
     "prepare-source-build.py": "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274",
     "source-build-policy.json": "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a",
-    "runtime_source_recipe_1_190.py": "3b3446b96f0431d36f2ab2268aaa2780bc6ed79b2a7bfc97033eecf3946f0c7d",
     "prepare-source-build-1.190.py": "df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b",
     "source-build-policy-1.190.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
 }
 AUDIT_TEST_INVENTORY = "6686d1ed0d3849618423a10e94d1fbc69ec6af192141e792b46bf57abbdc7452"
-# Locked Semgrep version -> its fixed first-party recipe. The newest also answers for a version no recipe knows, and refuses it.
-SOURCE_RECIPES = {"1.181.0+remudero.1": "runtime_source_recipe.py", "1.190.0+remudero.1": "runtime_source_recipe_1_190.py"}
-NEWEST_RECIPE = "runtime_source_recipe_1_190.py"
 
 
 class AuditBlocked(ValueError):
@@ -223,13 +219,13 @@ def digest(data: bytes) -> str:
 
 
 def _source_recipe(version=None):
-    name = SOURCE_RECIPES.get(version, NEWEST_RECIPE)
-    path = pathlib.Path(__file__).absolute().with_name(name)
+    path = pathlib.Path(__file__).absolute().with_name("runtime_source_recipe.py")
     raw = _regular(path, 65536)
-    need(digest(raw) == AUDIT_TEST_SOURCES[name], "SOURCE_RECIPE_HASH", "fixed first-party sibling")
+    need(digest(raw) == AUDIT_TEST_SOURCES[path.name], "SOURCE_RECIPE_HASH", "fixed first-party sibling")
     module = types.ModuleType("_bound_semgrep_source_recipe")
     module.__file__ = str(path)
     exec(compile(raw, str(path), "exec", dont_inherit=True), module.__dict__)
+    module.use_release(version)
     return module
 
 
