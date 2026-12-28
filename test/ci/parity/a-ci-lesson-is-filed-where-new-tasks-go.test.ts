@@ -13,7 +13,7 @@ import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { subsystemsOf } from "#src/lib/task-linter.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { buildCiLearningCadenceRunner, ciLearningCommandWithDestination, ciLearningDestinationDeps } from "#test/helpers/run-task-test.js";
+import { buildCiLearningCadenceRunner, ciLearningCommand, ciLearningCommandWithDestination, ciLearningDestinationDeps } from "#test/helpers/run-task-test.js";
 
 const PLAN = { owner: "acme", repo: "private-plan" };
 const put = (root: string, rel: string, text: string): void => {
@@ -186,4 +186,7 @@ test("the command files its drafts in the private plan too", async (t) => {
   put(h.dir, "state/plan-destination.json", "{");
   await ciLearningCommandWithDestination([], checks, command, { opsOrigins });
   assert.ok(lines.some((l) => l.startsWith("threw no lesson can be filed")));
+  ciLearningCommand(["--force"], { root: h.dir, planOrigins: [], loadWindow: () => window(9801) as never, loadLessons: () => ({ status: "measured", lessons: [] }),
+    landShards: () => { throw new Error("the plan is unread"); } });
+  assert.ok(lines.some((l) => l.includes("NOT FILED") && l.includes("the plan is unread")), "the command says what it could not file");
 });
