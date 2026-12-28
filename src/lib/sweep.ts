@@ -873,13 +873,15 @@ export function fixLedgerTaskIdFor(pr: { taskId?: string; prNumber: number }): s
   return reviewLedgerKeyFor(pr.taskId, pr.prNumber);
 }
 
+/** The orchestrator lane id a head branch carries, or undefined for any other branch. */
+export function orchestratorLaneIdOf(headRefName: string | undefined): string | undefined {
+  const branchTaskId = taskIdFromRunBranch(headRefName);
+  return branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId) ? branchTaskId : undefined;
+}
+
 /** The fix rung uses orchestrator lane IDs for taskless lane branches it owns. */
 function fixRungTaskId(pr: { taskId?: string; prNumber: number }, headRefName?: string): string {
-  const branchTaskId = taskIdFromRunBranch(headRefName);
-  const syntheticLaneId = branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId)
-    ? branchTaskId
-    : undefined;
-  return (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? syntheticLaneId ?? fixLedgerTaskIdFor(pr);
+  return (pr.taskId === UNFILED_RUN_SENTINEL ? undefined : pr.taskId) ?? orchestratorLaneIdOf(headRefName) ?? fixLedgerTaskIdFor(pr);
 }
 
 /** W1-T5866 — the id the fix lane's branch-OWNERSHIP check uses: a run-unfiled PR's own `run-unfiled-<epochMs>` head is
@@ -19110,8 +19112,14 @@ export function operatorVerdictEvidence(
   /** W1-T15393: the PR's own key (`PR-<n>` for an unfiled PR), under which its escalation's replies, the fleet's answer and
    *  the fix lane's dispatches are written. Every row is read under either key. */
   prKey: string = taskId,
+  /** W1-T19497: the PR's head branch. A taskless lane PR's fix rounds are written under its lane id ({@link fixRungTaskId}),
+   *  which every PR of that lane shares, so such a round spends the answer only when it names this PR. */
+  headRefName?: string,
 ): NonNullable<OpenPrView["pendingAnswer"]> | undefined {
   const ours = (key: unknown): boolean => key === taskId || key === prKey;
+  const laneId = orchestratorLaneIdOf(headRefName);
+  const laneRound = (row: Record<string, unknown>): boolean => laneId !== undefined && row.task_id === laneId &&
+    prKey === `PR-${rowPrNumber(row)}`;
   const parts: string[] = [];
   const evidenceTimes: string[] = [];
   const contributions: unknown[] = [];
@@ -19150,7 +19158,7 @@ export function operatorVerdictEvidence(
   if (parts.length === 0) return undefined;
   // A fix round dispatched after the newest answer already carried it; the answer still steers later rounds as
   // their constraint, but it must not re-arm the rung on every pass forever.
-  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && ours(l.task_id));
+  const lastDispatch = lastMatching(ledgerLines, (l) => l.step === "fix.dispatch" && (ours(l.task_id) || laneRound(l)));
   const newestEvidence = evidenceTimes.reduce((a, b) => (b > a ? b : a), "");
   const spent = typeof lastDispatch?.ts === "string" && newestEvidence !== "" && lastDispatch.ts > newestEvidence;
   const fleetNewest = fleet !== undefined && typeof fleet.ts === "string" && fleet.ts === newestEvidence;
