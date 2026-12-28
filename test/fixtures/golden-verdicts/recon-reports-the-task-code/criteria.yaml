@@ -1,0 +1,4 @@
+- claim: "The recon brief asks which files the task will change, who imports them, which tests cover them, and which of these the task's own file list leaves out"
+  proof: "unit test: W1-T19589 criterion 1: the recon brief asks for the files, importers, tests and the paths the record leaves out"
+- claim: "Half of the tasks keep the earlier brief, byte for byte"
+  proof: "unit test: W1-T19589 criterion 3: half of the tasks keep today's brief and the row records which one"
