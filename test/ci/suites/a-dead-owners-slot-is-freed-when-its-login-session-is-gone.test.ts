@@ -164,13 +164,13 @@ test("W1-T19776 criterion 3: a reused process id is neither the living owner nor
 test("W1-T19776 criterion 4: invariant:unproven-work-keeps-its-slot", async t => {
   const { clock } = fixture(t);
   const held = holder(clock.now());
-  const withProcess = (entry: Entry): HostFacts => ({ table: { ...UNRELATED, 700: { start: 700, ...entry } } });
-  const denied = (cgroup: string | Error): HostFacts => withProcess({ start: 700, environ: DENIED, cgroup });
+  const withProcess = (entry: Omit<Entry, "start">): HostFacts => ({ table: { ...UNRELATED, 700: { start: 700, ...entry } } });
+  const denied = (cgroup: string | Error): HostFacts => withProcess({ environ: DENIED, cgroup });
   const cases: Record<string, { facts: HostFacts; fields?: Partial<TestSlotHolder> }> = {
     "the session still exists": { facts: { table: UNRELATED, session: "exists" } },
     "the session cannot be read": { facts: { table: UNRELATED, session: "denied" } },
     "a container's view of the cgroups": { facts: { table: UNRELATED, init: "0::/../../../init.scope\n" } },
-    "a readable process carries the marker": { facts: withProcess({ start: 700, environ: marker(held) }) },
+    "a readable process carries the marker": { facts: withProcess({ environ: marker(held) }) },
     "an unreadable systemd-run job of the user": { facts: denied("0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-x.scope") },
     "an unreadable system job scope": { facts: denied("0::/system.slice/run-x.scope") },
     "an unreadable process with an unreadable cgroup": { facts: denied(DENIED) },

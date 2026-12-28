@@ -1629,9 +1629,15 @@ function ownerLoginSessionEnded(held: TestSlotHolder, read: (path: string) => st
   try {
     if (read("/proc/1/cgroup").trim() !== "0::/init.scope") return false;
     readCgroup("/sys/fs/cgroup/init.scope/cgroup.events");
-  } catch { return false; /* no proof of the host's own view: the slot is kept */ }
+  } catch {
+    // Collapses "cannot read" into "no proof of the host's own view": the slot is kept, never freed.
+    return false;
+  }
   try { readCgroup(`/sys/fs/cgroup${scope.path}/cgroup.events`); return false; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  catch (error) {
+    // Only an absent scope ended; any other failure (EACCES, EIO) proves nothing and keeps the slot.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
 }
 
 /** W1-T19776: groups that a user may not move a session's process into: the kernel's root group, init.scope, a system
@@ -1855,7 +1861,11 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
         if (endedSession !== undefined) {
           try {
             if (unrelatedToLoginSession(read(`/proc/${pid}/cgroup`).trim())) { endedSession.unrelated += 1; continue; }
-          } catch { /* its cgroup is unreadable too: it stays unreadable, which keeps the slot */ }
+          } catch (cgroupError) {
+            // No proof that it is unrelated: the process stays unreadable, which keeps the slot.
+            unreadable.push(`${reason}; cgroup unreadable (${String(cgroupError)})`);
+            continue;
+          }
         }
         unreadable.push(reason);
       }
