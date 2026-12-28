@@ -573,7 +573,13 @@ export async function proposeStaleProofReplacement(
   if (baseHolds === "unreadable") return { outcome: "unreadable", candidates: [], commentOnly: true };
   // A code match at the merge base means the proof was stale for a real reason: it escalates like any other stale proof.
   const commentOnly = baseHolds === "code" ? undefined : headCommentOnly;
-  if (commentOnly) return proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
+  if (commentOnly) {
+    const scoped = await proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
+    if (scoped.outcome !== "no-candidate") return scoped;
+    // A marker in a test can be replaced by its title even when this build also changes source.
+    // Keep the same declared/changed-file and check-proof discrimination checks as guard tasks.
+    return await proposeTitleForComment(commentOnly, new Set(at.changedFiles ?? []), at, repoRoot, mergeBase, runProofAsync, target) ?? scoped;
+  }
   const edited = await proposeEditedTestReplacement(err, at, repoRoot, mergeBase, runProofAsync, target);
   if (edited?.outcome === "proposed") return edited;
   const byTitle = await proposeNewTitle(at, repoRoot, mergeBase, runProofAsync, target);
