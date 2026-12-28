@@ -179,5 +179,6 @@ unset RMD_TMP_DIR
 RMD_CACHE_PRELOAD="$DIR/scripts/tsx-cache-write-preload.cjs"
 [ -f "$RMD_CACHE_PRELOAD" ] || RMD_CACHE_PRELOAD=
 # The direct-entry guard compares argv[1] to the module's real path, including when src is a symlink.
-RMD_SOURCE_DIR="$(cd -P "$DIR/src" && pwd)"
+RMD_SOURCE_ENTRY="$DIR/src/run-task.ts"
+RMD_SOURCE_DIR="$(cd -P "${RMD_SOURCE_ENTRY%/*}" && pwd)"
 exec node ${RMD_CACHE_PRELOAD:+--require "$RMD_CACHE_PRELOAD"} --import "$RMD_TSX_LOADER" "$RMD_SOURCE_DIR/run-task.ts" "$@"
