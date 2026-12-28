@@ -820,6 +820,8 @@ export function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly
   return { prompt: judgePrompt(kept, records, bound), kept, leftOut: byPriority.slice(n) };
 }
 
+const START_WINDOW_INSTRUCTION = "In expected_outcome, give starts_within as a positive number of hours.";
+
 export function judgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport): string {
   const record = records.map((r) => `${r.class}: ${r.hits} hit(s), ${r.misses} miss(es), ${r.notRanking} not_ranking; posterior mean ${r.mean.toFixed(2)} against the prior ${r.priorMean.toFixed(2)}; allowance ${r.allowance}${r.shadow ? "; in shadow (no PR opens until hits earn it back)" : ""}`).join("\n");
   return [
@@ -837,7 +839,7 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     "",
     'Answer with one JSON object containing a "moves" array. Use {"moves":[]} if no move is justified.',
     "Each move needs the task's exact string id, numeric priority, nonempty one-line reason, evidence array of ref strings, numeric expected_cost_of_delay (at least 0), and an expected_outcome object.",
-    "In expected_outcome, give starts_within as a positive number of hours. For unblocks_tasks, ends_incidents, and unsticks_prs, copy only justified values from the corresponding allowed_outcomes array on the same task, preserving their JSON types. Use [] for each field with no justified values.",
+    `${START_WINDOW_INSTRUCTION} For unblocks_tasks, ends_incidents, and unsticks_prs, copy only justified values from the corresponding allowed_outcomes array on the same task, preserving their JSON types. Use [] for each field with no justified values.`,
     "",
     "QUEUED TASKS, one JSON object per line:",
     ...packs.map(packLine),
@@ -955,7 +957,7 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const backlogMeasure = measurePrs(backlogPrSamples(recent), recent, history);
   const bound = boundFrom(ownMeasure, backlogMeasure, measuredStartsPerHour(recent, now.getTime()));
 
-  // 3. One evidence pack per queued task, then one judge spawn.
+  // 3. One evidence pack per queued task, then ask the judge.
   const fanout = openDependentFanout(plan.all, openIds);
   const waitingOn = openDependents(plan.all, openIds);
   const escalations = openEscalations(recent);
@@ -992,21 +994,30 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
     throw new QueueJudgeUnavailableError("no evidence pack fits the prompt bound");
   }
   const judged = new Map(fit.kept.map((p) => [p.id, p]));
-  let answer: string;
-  try {
-    answer = await sources.judgeText(fit.prompt);
-  } catch (e) {
-    deps.log(UNAVAILABLE_STEP, { reason: `judge spawn failed: ${String((e as Error)?.message ?? e)}`, ...(e instanceof JudgeWorkerFailedError ? { worker_subtype: e.subtype } : {}) });
-    throw new QueueJudgeUnavailableError(`judge spawn failed: ${String((e as Error)?.message ?? e)}`);
+  const ask = async (prompt: string) => {
+    let answer: string;
+    try {
+      answer = await sources.judgeText(prompt);
+    } catch (e) {
+      deps.log(UNAVAILABLE_STEP, { reason: `judge spawn failed: ${String((e as Error)?.message ?? e)}`, ...(e instanceof JudgeWorkerFailedError ? { worker_subtype: e.subtype } : {}) });
+      throw new QueueJudgeUnavailableError(`judge spawn failed: ${String((e as Error)?.message ?? e)}`);
+    }
+    const reading = readQueueJudgeAnswer(answer);
+    if (reading.shape !== undefined) {
+      deps.log(UNAVAILABLE_STEP, { reason: "the judge's answer was not the strict JSON shape; nothing is written and it is asked again", shape: reading.shape, answer_chars: answer.length });
+      throw new QueueJudgeUnavailableError("malformed judge answer");
+    }
+    const malformed = reading.malformedRows.map((r) => ({ id: r.id, reason: `malformed row ${r.index}: ${r.field}` }));
+    for (const r of malformed) deps.log("queue_judge.row_refused", { ...(r.id !== undefined ? { task_id: r.id } : {}), reason: r.reason });
+    return { ...reading, malformed };
+  };
+  let reading = await ask(fit.prompt);
+  if (reading.moves.length === 0 && reading.malformedRows.length > 0 &&
+      reading.malformedRows.every((r) => r.field === "expected_outcome.starts_within")) {
+    // Replace the instruction in place to keep the same evidence and stay within the prompt bound.
+    reading = await ask(fit.prompt.replace(START_WINDOW_INSTRUCTION, 'Retry: expected_outcome.starts_within must be numeric hours > 0.'));
   }
-  const reading = readQueueJudgeAnswer(answer);
-  if (reading.shape !== undefined) {
-    deps.log(UNAVAILABLE_STEP, { reason: "the judge's answer was not the strict JSON shape; nothing is written and it is asked again", shape: reading.shape, answer_chars: answer.length });
-    throw new QueueJudgeUnavailableError("malformed judge answer");
-  }
-  const proposed = reading.moves;
-  const malformed = reading.malformedRows.map((r) => ({ id: r.id, reason: `malformed row ${r.index}: ${r.field}` }));
-  for (const r of malformed) deps.log("queue_judge.row_refused", { ...(r.id !== undefined ? { task_id: r.id } : {}), reason: r.reason });
+  const { moves: proposed, malformed } = reading;
   const checked = checkMoves(proposed, packs, judged);
   for (const r of checked.refused) deps.log("queue_judge.row_refused", { task_id: r.id, reason: r.reason });
   if (proposed.length + malformed.length > 0 && checked.accepted.length + checked.escalate.length === 0 && checked.refused.length === proposed.length) {
@@ -1283,7 +1294,9 @@ export function queueJudgeGardenSpec(
       readOps = undefined;
       // A pass that is not due asks nothing, so it does not read the ops catalog either.
       if (!opsSeam || !rankingDue(sources)) return queueJudgeInventory(sources, deps);
-      const opsRead = await opsSeam.read();
+      let opsRead = await opsSeam.read();
+      // Main can advance between the API pin and the checkout fetch. Get a fresh snapshot and pin once.
+      if (opsRead.outcome === "unavailable" && opsRead.reason === "ops-checkout-unreadable") opsRead = await opsSeam.read();
       if (opsRead.outcome === "unavailable") {
         deps.log(UNAVAILABLE_STEP, { reason: `the ops catalog could not be read (${opsRead.reason}); nothing is ranked` });
         throw new QueueJudgeUnavailableError(`the ops catalog could not be read (${opsRead.reason})`);
