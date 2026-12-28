@@ -45,6 +45,7 @@ function fixture(t: TestContext, designHandoff = false) {
     ledgerPath: ledger.path, runId: "SWEEP", now: () => now, readMainTip: () => "b".repeat(40),
     arm: () => assert.fail("a blocked pull request cannot arm"),
     close: () => assert.fail("a blocked pull request cannot close"),
+    escalate: () => {},
     dispatchFix: (head, evidence) => {
       effects.rounds.push({ head: head.headSha, evidence });
       if (evidence.mergeConflict !== undefined) {
