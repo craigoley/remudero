@@ -20545,6 +20545,7 @@ export const WORKTREE_REAP_BOOT_CONTRACT_VERSION = "v1";
 // NARROWS what a worker's prompt carries (design (v)'s "can only refuse" direction, correctly
 // aligned) — wiring Law 5 for it is a separate operator decision this task's design never asked for, not a call this diff makes on the design's behalf.
 export const WORKER_RULE_HEADLINES_CONTRACT_VERSION = "v1";
+export const ALERT_POLL_CONTRACT_VERSION = "v1";
 
 /** Rung name (as {@link GATED_RUNGS} spells it) -> its contract-version constant above — the one
  *  registry `rmd ratify <rung>` and every `ratificationPinCheck(...)` call site resolve against,
@@ -20568,6 +20569,7 @@ export const RUNG_CONTRACT_VERSIONS: Readonly<Record<string, string>> = {
   scratchReap: SCRATCH_REAP_CONTRACT_VERSION,
   worktreeReapBoot: WORKTREE_REAP_BOOT_CONTRACT_VERSION,
   workerRuleHeadlines: WORKER_RULE_HEADLINES_CONTRACT_VERSION,
+  alertPoll: ALERT_POLL_CONTRACT_VERSION,
   // W1-T3092: GATED_RUNGS is DERIVED from EXPECTED_ORIGIN_KIND, so adding `objectReap.enabled`
   // to the policy schema enrols the rung here automatically and the walk over GATED_RUNGS then
   // refuses it as unpinnable until this entry exists. That guard working is what caught it.

@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
@@ -47,9 +46,69 @@ import { DEFAULT_RETRO_MERGES_THRESHOLD, DEFAULT_RETRO_DAYS_THRESHOLD } from "..
 import type { Config } from "../src/lib/config.js";
 import type { Plan } from "../src/lib/plan.js";
 import { fakeGitHub } from "./helpers/fake-github.js";
+import { GATED_RUNGS } from "#src/lib/policy.js";
+import { ALERT_POLL_CONTRACT_VERSION, RUNG_CONTRACT_VERSIONS } from "#src/run-task.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const SHIPPED = policyPath(REPO_ROOT);
+
+test("the committed alertPoll.enabled row loads as true", () => {
+  const policy = loadPolicy(SHIPPED);
+  assert.equal(policy.values.alertPoll.enabled, true);
+  const raw = parseYaml(readFileSync(SHIPPED, "utf8"));
+  assert.equal(raw.alertPoll.enabled.value, true);
+});
+
+test("an absent alertPoll block loads with the poll enabled", () => {
+  const raw = goodRaw();
+  assert.equal(Object.hasOwn(raw, "alertPoll"), false);
+  const { dir } = lintFixture(raw);
+  try {
+    assert.deepEqual(loadPolicy(join(dir, "plan", "policy.yaml")).values.alertPoll, { enabled: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a non-boolean alertPoll.enabled is refused at load", () => {
+  for (const value of ["false", "true", 0, 1, null, [], {}]) {
+    const raw = goodRaw();
+    raw.alertPoll = { enabled: { value, origin: "lifted:src/lib/daemon.ts:5362" } };
+    const { dir } = lintFixture(raw);
+    try {
+      assert.throws(() => loadPolicy(join(dir, "plan", "policy.yaml")), /alertPoll.enabled.value.*must be a boolean/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  for (const alertPoll of [null, false, [], "false", {}, { enabled: false }]) {
+    const { dir } = lintFixture({ ...goodRaw(), alertPoll });
+    try {
+      assert.throws(() => loadPolicy(join(dir, "plan", "policy.yaml")), /alertPoll.*must be a mapping/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("alertPoll.enabled origin is registered and a relabel is refused", () => {
+  const policy = loadPolicy(SHIPPED);
+  assert.equal(policy.origin["alertPoll.enabled"].kind, "lifted");
+  const raw = goodRaw();
+  raw.alertPoll = { enabled: { value: false, origin: "net-new" } };
+  const { dir } = lintFixture(raw);
+  try {
+    assert.throws(() => loadPolicy(join(dir, "plan", "policy.yaml")), /alertPoll.enabled.*lifted/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("alertPoll is a gated rung pinned to its contract version", () => {
+  assert.ok(GATED_RUNGS.includes("alertPoll"));
+  assert.equal(ALERT_POLL_CONTRACT_VERSION, "v1");
+  assert.equal(RUNG_CONTRACT_VERSIONS.alertPoll, ALERT_POLL_CONTRACT_VERSION);
+});
 
 /** A minimal, valid `plan/tasks.yaml` body — just enough for `loadPlan` to accept it;
  *  these lint-plan integration tests are about `plan/policy.yaml`, not task shape. */
@@ -283,7 +342,7 @@ test("the SHIPPED plan/policy.yaml loads, and every row's value sits within its 
     "fixSpawnWallClockBoundMs",
     "keychainProvisionLockWaitMs",
     "sweep", "drain", "retro", "autoTriage", "boardReview", "measurementCadence", "digestCadence", "intakeCadence", "ciLearningCadence", "wipeTestCadence", "headroom", "launchd", "scratchReap", "worktreeReapBoot", "objectReap", "githubEventWake",
-    "armCalibrationBands", "workerRuleHeadlines", "freshnessRestart",
+    "armCalibrationBands", "workerRuleHeadlines", "alertPoll", "freshnessRestart",
     "fix", // W1-T12710
   ];
   assert.deepEqual(Object.keys(p.values).sort(), expectedTopLevelKeys.sort());

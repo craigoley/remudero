@@ -1831,6 +1831,11 @@ workerRuleHeadlines:
     value: true
     origin: "net-new"
 
+alertPoll:
+  enabled:
+    value: true
+    origin: "lifted:src/lib/daemon.ts:5362 (enabled: true)"
+
 # W1-T4050 — RISK LEVELS ARE RUNTIME POLICY, not a source literal. OPERATOR'S WORDS: "I don't
 # want strictness, I want risk levels and rules that can be configured in the console."
 #

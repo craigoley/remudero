@@ -2303,6 +2303,7 @@ export interface DaemonDeps {
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
   /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
   alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
+  alertPollEnabled?: boolean;
   /** The same orphan sweep `daemonBoot` runs once at boot, wired here so it also runs once per poll iteration — a stray from a run that ended between polls
    * is then found within one cycle. Best-effort. Optional (W1-T117 part ii). */
   sweepOrphans?: () => Promise<OrphanSweepReport> | OrphanSweepReport;
@@ -5351,7 +5352,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
   const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
-    if (!alertPoll || !inbox || !repository) return undefined;
+    if (deps.alertPollEnabled === false || !alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
       if (!alertPollLedgerRead) {
@@ -5359,7 +5360,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         alertPollLedgerRead = true;
       }
       const decision = decideAlertPoll({
-        enabled: true,
+        enabled: deps.alertPollEnabled ?? true,
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,
