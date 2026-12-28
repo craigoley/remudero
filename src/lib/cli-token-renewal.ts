@@ -13,13 +13,19 @@ type StartOptions = Parameters<typeof startInstallationTokenRefresh>[0];
 /** The verbs that arm their own renewal loop, so the CLI entry only mints for them once. */
 export const SELF_RENEWING_VERBS: ReadonlySet<string> = new Set(["daemon", "serve"]);
 
+/**
+ * Set by a process that starts an `rmd` child with a copy of its own GH_TOKEN. The copy can be most of an hour old, and
+ * the parent's later renewals never reach the child, so the child renews it. The copy stays in use until a mint succeeds.
+ */
+export const COPIED_GH_TOKEN_ENV = "RMD_GH_TOKEN_COPIED";
+
 /** What the CLI entry did about the GitHub token. */
 export type CliTokenRenewal = "skipped" | "armed" | "minted-once";
 
 /**
- * Give a CLI verb its GitHub token: nothing when GH_TOKEN is already set; the renewal loop (first mint awaited, later
- * renewals on an unref'd timer, so a short verb still exits at once) for any verb but `daemon` and `serve` when the
- * GH_APP_* names are set; otherwise the one-shot mint.
+ * Give a CLI verb its GitHub token: nothing when GH_TOKEN is already set and not marked {@link COPIED_GH_TOKEN_ENV}; the
+ * renewal loop (first mint awaited, later renewals on an unref'd timer, so a short verb still exits at once) for any verb
+ * but `daemon` and `serve` when the GH_APP_* names are set; otherwise the one-shot mint.
  */
 export async function armCliTokenRenewal(o: {
   cmd: string | undefined;
@@ -29,7 +35,9 @@ export async function armCliTokenRenewal(o: {
   start?: typeof startInstallationTokenRefresh;
 }): Promise<CliTokenRenewal> {
   const env = o.env ?? process.env;
-  if (env.GH_TOKEN) return "skipped";
+  const copied = env[COPIED_GH_TOKEN_ENV] !== undefined;
+  delete env[COPIED_GH_TOKEN_ENV]; // The mark is about this process's token, not about the one its own children get.
+  if (env.GH_TOKEN && !copied) return "skipped";
   const refresh = o.refresh ?? refreshInstallationToken;
   if (o.cmd === undefined || !SELF_RENEWING_VERBS.has(o.cmd)) {
     const loop = (o.start ?? startInstallationTokenRefresh)({ log: o.log, refresh, ...(o.env ? { env: o.env } : {}) });
@@ -38,6 +46,7 @@ export async function armCliTokenRenewal(o: {
       return "armed";
     }
   }
+  if (env.GH_TOKEN) return "skipped"; // A copy that no GitHub App can renew is used as it is.
   await refresh({ log: o.log, ...(o.env ? { env: o.env } : {}) });
   return "minted-once";
 }

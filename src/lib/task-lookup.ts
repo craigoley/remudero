@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, hash } from "node:crypto";
 import { join } from "node:path";
 import { types } from "node:util";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
@@ -68,12 +68,26 @@ function invalidParsedTaskField(task: Task): CompositionRecordField | undefined 
  *  on the content, never the object: an in-place change makes a new key. The public plan, the ops plan and one previous
  *  of each; the oldest entry goes first. A bound on entries, not on time. */
 const KEPT_SNAPSHOT_VERDICTS = 4;
-const snapshotVerdicts = new Map<string, boolean>();
+interface TaskVerdict { parsedId: string; snapshots: number }
+interface SnapshotVerdict { valid: boolean; records: ReadonlyMap<string, TaskVerdict> }
+const snapshotVerdicts = new Map<string, SnapshotVerdict>();
+const taskVerdicts = new Map<string, TaskVerdict>();
 let snapshotParses = 0;
+let snapshotParsedTasks = 0;
 
-/** How many canonical parses the snapshot check has run in this process: the W1-T13610 tests' counting seam. */
+/** How many snapshot misses needed a canonical parse in this process. */
 export function snapshotParseCount(): number {
   return snapshotParses;
+}
+
+/** How many task records reached the canonical parser, including refusals. */
+export function snapshotParsedTaskCount(): number {
+  return snapshotParsedTasks;
+}
+
+/** How many distinct task contents the retained snapshots can vouch for. */
+export function keptTaskVerdictCount(): number {
+  return taskVerdicts.size;
 }
 
 /** One container's keys in order, or an array's length. Equal shapes are one object, so a shape is compared by identity. */
@@ -193,6 +207,22 @@ function hasRepeatedId(count: number, idAt: (index: number) => string): boolean 
 
 const canonicalRecordId = (record: string): string => parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id;
 
+/** Only successful snapshots own record verdicts. Add their references before dropping an older snapshot's. */
+function keepSnapshotVerdict(key: string, valid: boolean, records: Map<string, TaskVerdict>): void {
+  if (!valid) records.clear();
+  for (const [taskKey, record] of records) {
+    record.snapshots++;
+    taskVerdicts.set(taskKey, record);
+  }
+  snapshotVerdicts.set(key, { valid, records });
+  if (snapshotVerdicts.size <= KEPT_SNAPSHOT_VERDICTS) return;
+  const oldest = snapshotVerdicts.keys().next().value!;
+  for (const [taskKey, record] of snapshotVerdicts.get(oldest)!.records) {
+    if (--record.snapshots === 0) taskVerdicts.delete(taskKey);
+  }
+  snapshotVerdicts.delete(oldest);
+}
+
 /** Undefined when the tasks read differently a second time: they are refused, and nothing is kept for them. */
 function hashedParseVerdict(tasks: readonly Task[]): boolean | undefined {
   const key = digestRecords(tasks);
@@ -200,31 +230,39 @@ function hashedParseVerdict(tasks: readonly Task[]): boolean | undefined {
   if (kept !== undefined) {
     snapshotVerdicts.delete(key);
     snapshotVerdicts.set(key, kept);
-    return kept;
+    return kept.valid;
   }
-  snapshotParses++;
-  let verdict = true;
-  // Set when a task's own serialization writes another id than the task's: its ids are then read from the text.
-  let rewritesIds = false;
+  let valid = true;
+  let parsed = false;
+  const records = new Map<string, TaskVerdict>();
+  const rewrittenIds = new Map<number, string>();
   const inspected = digestRecords(tasks, (record, index) => {
-    if (!verdict) return;
+    if (!valid) return;
+    const taskKey = hash("sha256", record);
+    let verdict = taskVerdicts.get(taskKey) ?? records.get(taskKey);
     try {
-      if (canonicalRecordId(record) !== tasks[index]!.id) rewritesIds = true;
+      if (verdict === undefined) {
+        if (!parsed) {
+          snapshotParses++;
+          parsed = true;
+        }
+        snapshotParsedTasks++;
+        verdict = { parsedId: canonicalRecordId(record), snapshots: 0 };
+      }
+      records.set(taskKey, verdict);
+      if (verdict.parsedId !== tasks[index]!.id) rewrittenIds.set(index, verdict.parsedId);
     } catch (error: unknown) {
       // The parser refuses this text whenever it sees it, so its refusal is the verdict.
       void error;
-      verdict = false;
+      valid = false;
     }
   });
   // The parser sees one record at a time, so its duplicate check across records is made here.
-  if (verdict) {
-    verdict = !hasRepeatedId(tasks.length, index => rewritesIds ? canonicalRecordId(JSON.stringify([tasks[index]])) : tasks[index]!.id);
-  }
+  if (valid) valid = !hasRepeatedId(tasks.length, index => rewrittenIds.get(index) ?? tasks[index]!.id);
   // A snapshot that reads differently a later time is refused, and nothing is kept under either content.
-  if (inspected !== key || (rewritesIds && digestRecords(tasks) !== key)) return undefined;
-  snapshotVerdicts.set(key, verdict);
-  if (snapshotVerdicts.size > KEPT_SNAPSHOT_VERDICTS) snapshotVerdicts.delete(snapshotVerdicts.keys().next().value!);
-  return verdict;
+  if (inspected !== key || (rewrittenIds.size > 0 && digestRecords(tasks) !== key)) return undefined;
+  keepSnapshotVerdict(key, valid, records);
+  return valid;
 }
 
 type MalformedComposition = { outcome: "malformed" } & (CompositionRecordFailure | { field?: undefined });
