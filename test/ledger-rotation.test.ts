@@ -857,11 +857,6 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
     membershipDecision: "decide whether archive coverage suffices or decision retention is required",
   },
-  "panel.escalation_replied": {
-    readers: ["src/lib/escalation-answers.ts"],
-    reason: "Escalation answer dedup reads whether the issue already received a reply.",
-    membershipDecision: "decide decision retention versus archive coverage for answer dedup",
-  },
   "panel.manual_approved": {
     readers: ["src/lib/escalate.ts"],
     reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
@@ -1177,11 +1172,6 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     reason: "Admission falls back to the cold peak until a warm run is recorded again.",
     membershipDecision: "decide decision retention versus an archive fallback for live readers",
   },
-  "verify_human.release_escalated": {
-    readers: ["src/lib/verify-human-release.ts"],
-    reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
-    membershipDecision: "decide whether archive coverage suffices or decision retention is required",
-  },
   "view.auto_promoted": {
     readers: ["src/lib/view-retirement-gate.ts"],
     reason: "View retirement gate starts a serving interval from the promotion receipt.",
@@ -1201,11 +1191,6 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     readers: ["src/lib/analytics-route.ts", "src/lib/benchmark-aa-prospective.ts", "src/lib/benchmark-aa-readiness.ts", "src/lib/benchmark-cohort.ts", "src/lib/benchmark-paid-pilot.ts", "src/lib/benchmark-run.ts", "src/lib/ci-remedy-execution.ts", "src/lib/evidence-coverage-gardener.ts", "src/lib/field-trials-cohorts.ts", "src/lib/field-trials-flow.ts", "src/lib/fix-routing-learner.ts", "src/lib/gardener-spend.ts", "src/lib/goals.ts", "src/lib/model-trial.ts", "src/lib/prevention-source-evidence.ts", "src/lib/repair-cost-evidence.ts", "src/lib/repo-dashboard-route.ts", "src/lib/spend-per-merged.ts", "src/lib/task-case-file.ts"],
     reason: "A fold handed only live rows would count an assignment as unterminated or unpriced.",
     membershipDecision: "decide decision retention versus an archive fallback for live readers",
-  },
-  "worker.state": {
-    readers: ["src/lib/quiet-worker-watchdog.ts"],
-    reason: "The bound is learned from fewer gaps.",
-    membershipDecision: "trace the reader source, then decide live retention or archive coverage",
   },
   "worktree.add": {
     readers: ["src/lib/bakeoff-trigger.ts", "src/lib/worker.ts"],
@@ -1707,7 +1692,8 @@ test("rotateLedger: every decision-relevant step survives into the live view, de
     // set is not missing anything a real consumer needs.
     let i = 0;
     for (const step of DECISION_RELEVANT_LEDGER_STEPS) {
-      const fields = step === DISPATCH_PICK_SCORED_STEP ? { ready_wait_ms: 0 } : {};
+      // Of the shadow reviewer's rows a rotation carries only a record-only judge's (W1-T19708).
+      const fields = step === DISPATCH_PICK_SCORED_STEP ? { ready_wait_ms: 0 } : step === "shadow.review.reviewer" ? { record_only: true } : {};
       appendLedger(ledgerPath, { run_id: `r${i}`, task_id: taskId, step, marker: i, ...fields } as LedgerLine, {
         ceilingBytes: Number.MAX_SAFE_INTEGER, // don't let appendLedger's own opportunistic rotation fire mid-setup
       });

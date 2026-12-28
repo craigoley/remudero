@@ -274,9 +274,10 @@ export const SLOW_TIER_WORKERS = 3;
 
 /** W1-T11206 — the largest predicted shard makespan may use this share of the job ceiling. The share decides how long a
  *  pull request waits, not only whether a shard is cancelled: at 0.6 the count was the fewest shards under 21 minutes, so
- *  the slowest one ran 24 while the next-longest job of the same run took 14 (2026-12-27, run 52115265839). 0.4 plans
- *  for those 14. The same tests run, so the load on the runners grows only by each extra job's minute of setup. */
-export const SLOW_TIER_HEADROOM = 0.4;
+ *  the slowest one ran 24 while the next-longest job of the same run took 14 (2026-12-27, run 52115265839). By 2026-12-28
+ *  the next-longest jobs took 10, so 0.3 plans for ten and a half. The same tests run, so the load on the runners grows
+ *  only by each extra job's minute of setup. */
+export const SLOW_TIER_HEADROOM = 0.3;
 
 /**
  * W1-T11206 — THE SLOW TIER'S SHARD COUNT IS DERIVED, NOT HARD-CODED. Two shards held 164 serial
@@ -301,7 +302,10 @@ export function slowTierShardPlan(manifest, {
   const singles = slow.filter(file => isolated.has(file)).length;
   let count = Math.max(2, singles + Number(singles < slow.length));
   let makespanMs = slowestAt(count);
-  while (makespanMs > budgetMs && count < Math.max(2, slow.length)) {
+  // A file longer than the budget by itself fits at no count, so no larger one is tried.
+  const medianMs = medianMeasuredDurationMs(manifest);
+  const longestMs = slow.reduce((ms, file) => Math.max(ms, weightedDurationMs(file, manifest, medianMs)), 0);
+  while (makespanMs > budgetMs && longestMs <= budgetMs && count < slow.length) {
     count += 1;
     makespanMs = slowestAt(count);
   }
@@ -526,7 +530,8 @@ export function tierFiles(testFiles, manifest) {
   return { fast, slow };
 }
 
-/** Reserve the final slow shards for individual suites, leaving the other files on the duration packer. */
+/** Reserve the final slow shards for individual suites. The other files are packed by predicted wall time, as the coverage
+ *  shards are: node runs a shard's files three at a time in name order, so shards of one summed duration ended up to 160 s apart. */
 export function balanceSlowFilesByDuration(testFiles, manifest, shardCount) {
   if (!Number.isInteger(shardCount) || shardCount < 1) throw new RangeError("shardCount must be a positive integer");
   const isolated = new Set(manifest.isolatedSlowFiles);
@@ -535,7 +540,7 @@ export function balanceSlowFilesByDuration(testFiles, manifest, shardCount) {
   for (const file of testFiles) (isolated.has(file) ? singles : rest).push(file);
   const remaining = shardCount - singles.length;
   if (remaining < Number(rest.length > 0)) throw new RangeError("not enough slow shards for the isolated suites");
-  const packed = remaining === 0 ? [] : balanceFilesByDuration(rest, manifest, remaining);
+  const packed = remaining === 0 ? [] : packFilesByMakespan(rest, manifest, remaining, SLOW_TIER_WORKERS);
   return packed.concat(singles.sort().map(file => [file]));
 }
 
