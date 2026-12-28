@@ -1,0 +1,3 @@
+- id: coverage-ratchet-refusals-repaired-by-hand
+  # knowledge gardener: retire coverage-ratchet-refusals-repaired-by-hand
+  lifecycle: superseded
