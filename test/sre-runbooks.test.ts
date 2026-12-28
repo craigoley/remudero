@@ -7,6 +7,7 @@
 //   - an escalation opens the needs-human issue assigned to the operator
 //   - a runbook the governor holds in shadow records its action without taking it
 
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,7 +40,7 @@ import {
   type SreRunbookReceipt,
 } from "../src/lib/sre-runbooks.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 const NOW = Date.parse("2026-09-25T12:00:00.000Z");
 const FP = "c".repeat(64);

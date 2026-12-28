@@ -1,3 +1,4 @@
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -347,6 +348,9 @@ test("tryEscalate: a SUCCESSFUL delivery is byte-identical to escalate() (no beh
 // failure with no shim cooperation needed, exercising exactly the "delivery fails" falsifier
 // design point (i) asks for. The happy path (the guard exempted, the issue actually opens) is
 // this test's twin in test/plan-architect.test.ts.
+
+// The grill-delivery harness below routes here; its refusal must come from the live-write guard.
+confirmPrivateRepositories("craigoley/remudero-ops");
 
 const GRILL_FAIL_GIT_ENV = {
   ...process.env,

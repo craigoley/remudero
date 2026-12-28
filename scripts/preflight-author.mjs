@@ -176,11 +176,13 @@ export function readRecentRedSuites(root, read = readFileSync) {
 
 /**
  * The narrow subset of an over-capacity selection that fits, ordered by reach: the changed tests, then the
- * narrow candidate, then the recently red suites, then (only for an import-graph floor, never a full fallback)
+ * recently red suites, then the narrow candidate, then (only for an import-graph floor, never a full fallback)
  * the rest cheapest first. W1-T17921: `recentRed` maps a suite to the branches it recently failed on; those
  * suites run most branches per second of cost first, inside {@link AUTHOR_RECENT_RED_SHARE} of the budget, and
- * one that does not fit there stays in the rest. `joining` names suites outside the selection that may run in
- * that share only, so a full fallback's partial set never grows past it.
+ * one that does not fit there keeps its place in its own tier. They go before the narrow candidate because that
+ * one alone is often over the budget: behind it, 3 of the 20 suites most often red had a turn, before it 15.
+ * `joining` names suites outside the selection that may run in that share only, so a full fallback's partial set
+ * never grows past it.
  */
 export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true, recentRed = {}, joining = [] } = {}) {
   const changedSet = new Set(changed), narrowSet = new Set(narrow);
@@ -191,7 +193,7 @@ export function fittingSubset(suites, manifest, budget, { changed = [], narrow =
   const cost = (suite) => costs.get(suite);
   const ordered = [...suites].filter((suite) => includeRest || tier(suite) < 2)
     .sort((a, b) => tier(a) - tier(b) || cost(a) - cost(b) || a.localeCompare(b));
-  const reds = [...costs.keys()].filter((suite) => tier(suite) === 2 && recentRed[suite] > 0)
+  const reds = [...costs.keys()].filter((suite) => tier(suite) > 0 && recentRed[suite] > 0)
     .sort((a, b) => recentRed[b] / cost(b) - recentRed[a] / cost(a) || a.localeCompare(b));
   const kept = new Set();
   let used = 0;
@@ -200,7 +202,7 @@ export function fittingSubset(suites, manifest, budget, { changed = [], narrow =
       if (!kept.has(suite) && used + cost(suite) <= limitMs) { kept.add(suite); used += cost(suite); }
     }
   };
-  take(ordered.filter((suite) => tier(suite) < 2), budget.budgetMs);
+  take(ordered.filter((suite) => tier(suite) === 0), budget.budgetMs);
   take(reds, Math.min(budget.budgetMs, used + budget.budgetMs * AUTHOR_RECENT_RED_SHARE));
   take(ordered, budget.budgetMs);
   const ran = [...kept];
@@ -254,7 +256,7 @@ export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, 
     ...(unavailable.length > 0 ? { unavailable } : {}) };
 }
 
-/** The part of a full fallback's partial set that fits: changed tests, set-aside readers, recently red suites, then
+/** The part of a full fallback's partial set that fits: changed tests, recently red suites, set-aside readers, then
  *  the modelled rest. Recently red suites from outside the set join it (W1-T17921), unless a run that would meet its
  *  runtime deadline without them would be refused with them. */
 export function partialFittingSubset(partial, manifest, budget, { recentRed, joining, meetsDeadline = () => true }) {
@@ -1345,8 +1347,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     const recentRed = readRecentRedSuites(root);
     receipt.recentRed = { listed: Object.keys(recentRed.suites).length, ran: 0, ...(recentRed.reason ? { reason: recentRed.reason } : {}) };
     if (recentRed.reason) console.log(`recently red suites: not used; ${recentRed.reason}`);
-    // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the partial set.
-    const joining = partial ? receipt.suites.filter((suite) => recentRed.suites[suite] > 0 && !partial.suites.includes(suite)) : [];
+    // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the selection.
+    const reached = new Set(partial ? partial.suites : receipt.suites);
+    const joining = Object.keys(recentRed.suites).filter((suite) => !reached.has(suite) && existsSync(join(root, suite)));
     if (!values['dry-run']) {
       let dependencyBefore=authorDependencyProvenance(root);
       // W1-T11468: a checkout's own seed materialization behind its lockfile is re-primed once, then re-checked.
@@ -1583,7 +1586,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               let notRun = false;
               let partialSentenceAfterRun;
               if (partial) {
-                // Changed tests, then set-aside readers, then recently red suites, then the modelled rest, within the budget.
+                // Changed tests, then recently red suites, then set-aside readers, then the modelled rest, within the budget.
                 const subset = partialFittingSubset(partial, manifest, budget, { recentRed: recentRed.suites, joining,
                   ...(runtimeProfile ? { meetsDeadline: (files) => runtimeSelectionFit(files, manifest, runtimeProfile, { workers: executionWorkers,
                     admittedWorkers: slot.concurrency, deadline, staticReserveMs: 0 }).fits } : {}) });
@@ -1606,7 +1609,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
                 }
               } else if (!verdict.fits) {
                 const subset = fittingSubset(receipt.suites, manifest, budget, { changed: receipt.changedFiles,
-                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback', recentRed: recentRed.suites });
+                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback', recentRed: recentRed.suites, joining });
                 receipt.selectedArm = receipt.selection;
                 receipt.selection = 'over-capacity';
                 const inputs = JSON.stringify(verdict.inputs);

@@ -8,8 +8,9 @@
  * WHAT MOVES A TASK (the dirty-set rules, each one closing a gap the legacy memo in board.ts has):
  * - a fact row naming it in `task_id` OR `task` (the legacy stamp keys on `task_id ?? task` only,
  *   while `buildLedgerIndex` files the row under both);
- * - a cross-task row (`daemon.boot`, a `plan_only` `pr.opened`): each task whose reads of it (`environmentChangedSince`,
- *   `isPlanOnlyFilingPr`) it moves, as recorded and persisted (W1-T9719, {@link recordingCrossReads}); no record: all.
+ * - a cross-task row (`daemon.boot`, a `plan_only` `pr.opened` or `review.posted`, `review.plan_only_reviewed`): each task
+ *   whose reads of it (`environmentChangedSince`, `isPlanOnlyFilingPr`, `hasPlanOnlyReviewForPr`) it moves, as recorded
+ *   and persisted (W1-T9719, {@link recordingCrossReads}); no record: all.
  * - its plan entry, its durable credit record, the credit overrides, the code;
  * - what it read from GitHub (W1-T6016): when the snapshot moves, each task's own GitHub reads are replayed against
  *   the new gateway, and only a task whose answers moved re-derives (see {@link githubDigest});
@@ -64,7 +65,7 @@ import {
 import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 
 /** Bumped when this module's stamp or stored shape changes: every persisted projection then re-derives. */
-export const BOARD_PROJECTION_VERSION = 3;
+export const BOARD_PROJECTION_VERSION = 4;
 export const BOARD_CLOCK_REDERIVE_MS = 30_000;
 export const BOARD_ORACLE_INTERVAL_MS = 10 * 60_000;
 export const BOARD_DERIVE_DEBOUNCE_MS = 500;
@@ -144,6 +145,8 @@ export type BoardDirt = { all: true; reason: string } | { all: false; tasks: str
 export function boardDirtForRow(row: Row, rules: Pick<BoardDirtRules, "alias" | "crossTask"> = ALL_RULES): BoardDirt {
   if (rules.crossTask && typeof row.step === "string" && BOARD_CROSS_TASK_STEPS.has(row.step)) return { all: true, reason: row.step };
   if (rules.crossTask && row.step === "pr.opened" && row.plan_only === true) return { all: true, reason: "pr.opened plan_only" };
+  if (rules.crossTask && row.step === "review.posted" && row.plan_only === true) return { all: true, reason: "review.posted plan_only" };
+  if (rules.crossTask && row.step === PLAN_ONLY_REVIEW_MARKER_STEP) return { all: true, reason: PLAN_ONLY_REVIEW_MARKER_STEP };
   const named = [row.task_id, row.task].filter((id): id is string => typeof id === "string" && id.length > 0);
   if (!rules.alias) return { all: false, tasks: named.slice(0, 1) };
   return { all: false, tasks: [...new Set(named)] };
@@ -369,11 +372,14 @@ export function githubDigest(view: GithubView, taskId: string, task: Task | unde
 const CROSS_STEP = "step:";
 const CROSS_FILING = "filing:";
 const CROSS_FILING_ANY = "filing:*";
+const CROSS_REVIEWED = "reviewed:";
+const CROSS_REVIEWED_ANY = "reviewed:*";
 
 /** W1-T9719: `index`, recording into `into()` each ask of a {@link BOARD_CROSS_TASK_STEPS} step and of the plan-only
- *  filing set; its answers and `rows` are the index's own, so `projectPlan` takes it as its ledger's index. */
+ *  filing set and reviewed heads; its answers and `rows` are the index's own, so `projectPlan` takes it as its ledger's index. */
 function recordingCrossReads(index: LedgerIndex, into: () => Set<string> | undefined): LedgerIndex {
   let filing: ReadonlySet<string> | undefined;
+  let reviewed: LedgerIndex["planOnlyReviewedHeads"] | undefined;
   return {
     rows: index.rows,
     byTask: index.byTask,
@@ -398,7 +404,16 @@ function recordingCrossReads(index: LedgerIndex, into: () => Set<string> | undef
       return filing;
     },
     get planOnlyReviewedHeads() {
-      return index.planOnlyReviewedHeads;
+      reviewed ??= new Proxy(index.planOnlyReviewedHeads, {
+        get(target, prop) {
+          if (prop === "get") return (url: string) => (into()?.add(`${CROSS_REVIEWED}${url}`), target.get(url));
+          if (prop === "has") return (url: string) => (into()?.add(`${CROSS_REVIEWED}${url}`), target.has(url));
+          into()?.add(CROSS_REVIEWED_ANY);
+          const value: unknown = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return reviewed;
     },
     latestTsMs: index.latestTsMs,
   };
@@ -913,6 +928,7 @@ interface BoardFold {
     activitySeq: number; workerSeq: number; latestTsMs: number; latestParsedTsMs?: number; readerNowMs?: number;
   };
   crossSteps: Map<string, { count: number; seq: number }>;
+  reviewedHeads: Map<string, { count: number; seq: number }>;
   filingUrls: Set<string>;
   taskCount: Map<string, number>;
   taskSeq: Map<string, number>;
@@ -1063,6 +1079,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   let crossSeq = 0;
   /** W1-T9719: per cross-task step its rows' count and newest seq; the plan-only filings' likewise, and their PRs. */
   const crossSteps = new Map<string, { count: number; seq: number }>();
+  const reviewedHeads = new Map<string, { count: number; seq: number }>();
   let filingCount = 0;
   let filingSeq = 0;
   const filingUrls = new Set<string>();
@@ -1471,7 +1488,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     const fold: BoardFold = {
       rows, rowTsMs, kept, repeats: rows.map((row) => SWEEP_REPEATS.get(row)), rules: ruleState.map(({ one, all, runs }) => ({ one, all, runs })),
       numbers: { ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs },
-      crossSteps, filingUrls, taskCount, taskSeq, lastRunStartMs, activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition,
+      crossSteps, reviewedHeads, filingUrls, taskCount, taskSeq, lastRunStartMs, activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition,
       extra: opts.resume!.save(),
     };
     try {
@@ -1510,6 +1527,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     for (const [at, { one, all, runs }] of fold.rules.entries()) Object.assign(ruleState[at]!, { one, all, runs });
     ({ ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs } = fold.numbers);
     into(crossSteps, fold.crossSteps);
+    into(reviewedHeads, fold.reviewedHeads);
     for (const url of fold.filingUrls) filingUrls.add(url);
     into(taskCount, fold.taskCount);
     into(taskSeq, fold.taskSeq);
@@ -1540,6 +1558,13 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       crossSteps.set(step, { count: (held?.count ?? 0) + 1, seq });
       return;
     }
+    if (step === "review.posted" || step === PLAN_ONLY_REVIEW_MARKER_STEP) {
+      for (const key of [CROSS_REVIEWED_ANY, ...(typeof row.pr_url === "string" ? [`${CROSS_REVIEWED}${row.pr_url}`] : [])]) {
+        const held = reviewedHeads.get(key);
+        reviewedHeads.set(key, { count: (held?.count ?? 0) + 1, seq });
+      }
+      return;
+    }
     filingCount++;
     filingSeq = seq;
     if (typeof row.pr_url === "string") filingUrls.add(row.pr_url);
@@ -1551,6 +1576,10 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       return `${held?.count ?? 0}:${held?.seq ?? 0}`;
     }
     if (key === CROSS_FILING_ANY) return `${filingCount}:${filingSeq}`;
+    if (key.startsWith(CROSS_REVIEWED)) {
+      const held = reviewedHeads.get(key);
+      return `${held?.count ?? 0}:${held?.seq ?? 0}`;
+    }
     return filingUrls.has(key.slice(CROSS_FILING.length)) ? "1" : "0";
   }
 

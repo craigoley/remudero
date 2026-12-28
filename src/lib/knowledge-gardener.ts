@@ -158,12 +158,6 @@ export function readGardenerState(path: string): GardenerState {
  *  in a PR, and judged by its outcome like every other action. */
 export const MERGE_SIMILARITY = 0.6;
 
-/** PRIMARY CONTROL: at most this many merge or retire actions land in one pass (operator ruling,
- *  2026-10-13). One pass retired 14 learnings at once (#7205); bounded edits per pass keep a wholesale
- *  rewrite from collapsing workers' context. One class acts a pass, so capping each class caps the
- *  pass. The rest are deferred, named in the scorecard row and the garden log, and judged next pass. */
-export const GARDEN_MAX_ACTIONS_PER_PASS = 3;
-
 const learningSimilarity = (a: KnowledgeItem, b: KnowledgeItem) => Math.min(textContainment(a.text, b.text), textContainment(b.text, a.text));
 
 /** Pairs [newer, older] of active learnings that mostly repeat each other, older = earlier in the
@@ -817,13 +811,15 @@ export function planGardenPass(opts: {
   measuredOutcomes?: readonly LearningOutcome[];
   currentRevisions?: Readonly<Record<string, string>>;
 }): GardenPlan {
-  return planGarden({ classes: GARDEN_ACTION_CLASSES, state: toGeneric(opts.state), rng: opts.rng, switchedOff: opts.switchedOff, candidates: () => candidateActions({ ...opts, declined: opts.state.declinedTargets }).actions });
+  return planGarden({ classes: GARDEN_ACTION_CLASSES, state: toGeneric(opts.state), rng: opts.rng, switchedOff: opts.switchedOff,
+    candidates: () => candidateActions({ ...opts, declined: opts.state.declinedTargets, classes: opts.state.classes }).actions });
 }
 
 function candidateActions(opts: {
   items: KnowledgeItem[];
   usage: LearningUsage;
   rng: () => number;
+  classes: Readonly<GardenerState["classes"]>;
   skillUsage?: SkillUsage;
   approvedSkillNames?: string[];
   approvedSkills?: InjectableSkill[];
@@ -835,7 +831,7 @@ function candidateActions(opts: {
   measuredOutcomes?: readonly LearningOutcome[];
   currentRevisions?: Readonly<Record<string, string>>;
   declined?: readonly Declined[];
-}): { actions: GardenAction[]; kept: GardenAction[]; declined: ReturnType<typeof withoutDeclined>["kept"]; deferred: GardenAction[] } {
+}) {
   const certainty = new Map<GardenAction, number>();
   const actions: GardenAction[] = duplicateLearningPairs(opts.items).map(([newer, older]) => {
     const a = { class: "merge" as const, target: bare(newer.id), into: bare(older.id), reason: "Its fact mostly repeats an older learning." };
@@ -886,16 +882,59 @@ function candidateActions(opts: {
   // The cap counts only what may act: a test-pinned or declined entry never takes a slot from the next in line.
   const unpinned = withoutTestPinned(actions, opts.testPins ?? {});
   const undeclined = withoutDeclined(unpinned.actions, opts.declined ?? []);
-  return { ...capByCertainty(undeclined.actions, certainty), kept: unpinned.kept, declined: undeclined.kept };
+  const allowances = actionAllowances(undeclined.actions, opts);
+  return { ...capByCertainty(undeclined.actions, certainty, allowances), allowances, kept: unpinned.kept, declined: undeclined.kept };
 }
 
-/** Keep each of MERGE and RETIRE to its {@link GARDEN_MAX_ACTIONS_PER_PASS} most certain actions
- *  (ties by id), in their original order; the rest come back deferred, most certain first. */
-function capByCertainty(actions: GardenAction[], certainty: Map<GardenAction, number>): { actions: GardenAction[]; deferred: GardenAction[] } {
-  const deferred: GardenAction[] = [];
+interface ActionAllowance {
+  class: "merge" | "retire";
+  allowance: number;
+  alpha: number;
+  beta: number;
+  undone: number;
+  undone_targets: string[];
+  candidates: number;
+  kept: number;
+  deferred: number;
+  reason: string;
+}
+
+function actionAllowances(actions: GardenAction[], opts: {
+  items: KnowledgeItem[];
+  classes: Readonly<GardenerState["classes"]>;
+  root?: string;
+}): ActionAllowance[] {
+  if (!actions.some((a) => a.class === "merge" || a.class === "retire")) return [];
+  const log = opts.root === undefined ? "" : readFileIfExists(join(opts.root, GARDEN_LOG)) ?? "";
+  const active = new Set(opts.items.filter((i) => i.kind === "learning" && i.lifecycle === "active").map((i) => bare(i.id)));
+  const allowances: ActionAllowance[] = [];
   for (const cls of ["merge", "retire"] as const) {
+    const candidates = actions.filter((a) => a.class === cls).length;
+    if (candidates === 0) continue;
+    const pattern = cls === "merge" ? /^- merge (\S+) into \S+:/gm : /^- retire (\S+):/gm;
+    const targets = new Set<string>();
+    for (const [, target] of log.matchAll(pattern)) {
+      if (active.has(target!)) targets.add(target!);
+    }
+    const undone_targets = [...targets].sort();
+    const undone = undone_targets.length;
+    const { alpha, beta } = opts.classes[cls];
+    const odds = Math.floor(alpha / (beta + undone));
+    const allowance = Math.max(1, odds);
+    const kept = Math.min(allowance, candidates);
+    const reason = `posterior odds of a good ${cls}: floor(${alpha} / (${beta} + ${undone})) = ${odds}` +
+      (odds < 1 ? ", raised to the minimum of 1" : "");
+    allowances.push({ class: cls, allowance, alpha, beta, undone, undone_targets, candidates, kept, deferred: candidates - kept, reason });
+  }
+  return allowances;
+}
+
+/** Keep each class's most certain actions (ties by id), in their original order. */
+function capByCertainty(actions: GardenAction[], certainty: Map<GardenAction, number>, allowances: ActionAllowance[]): { actions: GardenAction[]; deferred: GardenAction[] } {
+  const deferred: GardenAction[] = [];
+  for (const { class: cls, allowance } of allowances) {
     const ranked = actions.filter((a) => a.class === cls).sort((a, b) => certainty.get(b)! - certainty.get(a)! || (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
-    deferred.push(...ranked.slice(GARDEN_MAX_ACTIONS_PER_PASS));
+    deferred.push(...ranked.slice(allowance));
   }
   return { actions: actions.filter((a) => !deferred.includes(a)), deferred };
 }
@@ -954,6 +993,7 @@ export interface KnowledgeScorecard {
   memory?: { danglingIndexLines: number; indexLoad: string };
   /** The acting class's candidates the per-pass cap left for the next pass, e.g. `retire x`. */
   deferred?: string[];
+  actionAllowance?: string;
 }
 
 export function heaviestItems(items: KnowledgeItem[], n: number): KnowledgeScorecard["heaviest"] {
@@ -971,9 +1011,11 @@ export function buildScorecard(opts: {
   plan: GardenPlan;
   memoryDirs?: string[];
   deferred?: GardenAction[];
+  allowances?: ActionAllowance[];
 }): KnowledgeScorecard {
   const memoryReports = (opts.memoryDirs ?? []).filter((d) => existsSync(d)).map((d) => lintMemoryDir(d));
   const deferred = (opts.deferred ?? []).filter((a) => opts.plan.acting.includes(a.class)).map(actionLabel);
+  const bound = opts.allowances?.find((a) => opts.plan.acting.includes(a.class));
   return {
     usedShare: usedShare(opts.usage),
     totals: inventoryTotals(opts.items),
@@ -990,6 +1032,7 @@ export function buildScorecard(opts: {
         }
       : {}),
     ...(deferred.length > 0 ? { deferred } : {}),
+    ...(bound === undefined ? {} : { actionAllowance: `${bound.allowance} (${bound.reason})` }),
   };
 }
 
@@ -1036,7 +1079,7 @@ export function appendGardenLog(root: string, at: Date, actions: GardenAction[],
     heading,
     "",
     ...actions.map((a) => `- ${actionLabel(a)}: ${a.reason}`),
-    ...(card.deferred ?? []).map((d) => `- deferred ${d}: over this pass's cap of ${GARDEN_MAX_ACTIONS_PER_PASS}; the next pass judges it again.`),
+    ...(card.deferred ?? []).map((d) => `- deferred ${d}: over this pass's allowance${card.actionAllowance ? ` of ${card.actionAllowance}` : ""}. The next pass judges it again.`),
     "",
     `Learnings used when offered: ${share}. Dangling Why pointers: ${card.danglingPointers}.`,
     "",
@@ -1294,9 +1337,8 @@ interface KnowledgeInventory {
   currentRevisions: Record<string, string>;
 }
 
-/** The candidates the cap deferred, keyed by the pass's own inventory: `candidates` sees the cut,
- *  `scorecard` reports it, and a spec reused across passes carries nothing into the next one. */
-const deferredByPass = new WeakMap<KnowledgeInventory, GardenAction[]>();
+/** Share the allowance and its deferred targets with the scorecard for this inventory. */
+const allowancesByPass = new WeakMap<KnowledgeInventory, { allowances: ActionAllowance[]; deferred: GardenAction[] }>();
 
 /** The knowledge base as a gardener spec: its corpus, its evidence and its actions. RULE-MERGE and
  *  REPAIR-REFERENCE land a reviewed PR exactly like MERGE/RETIRE/REFRESH; SKILL-LIFECYCLE and
@@ -1347,16 +1389,17 @@ export function knowledgeGardenSpec(deps: GardenerDeps<GardenWorkspace>): Garden
     // learnings they are offered. SKILL-LIFECYCLE/GUARD-RETIREMENT never land a PR (see above), so
     // this metric is never actually read for them — `rmd approve` is their judge, not this loop.
     metric: (inv) => toOutcome(usageTotals(inv.usage)),
-    candidates: (inv, rng, declinedTargets) => {
-      const { actions, kept, declined, deferred } = candidateActions({ ...inv, rng, root: deps.repoRoot, declined: declinedTargets });
+    candidates: (inv, rng, declinedTargets, classes = initialGardenerState().classes) => {
+      const { actions, kept, declined, deferred, allowances } = candidateActions({ ...inv, rng, root: deps.repoRoot, declined: declinedTargets, classes });
       for (const k of kept) deps.log("knowledge.kept_for_test", { class: k.class, target: k.target, test: inv.testPins[k.target], reason: k.reason });
       for (const d of declined) deps.log("knowledge.kept_for_decline", { class: d.class, target: d.target, ...(d.into ? { into: d.into } : {}), pr_number: d.prNumber, reason: d.reason });
-      deferredByPass.set(inv, deferred);
+      for (const allowance of allowances) deps.log("knowledge.action_allowance", { ...allowance });
+      allowancesByPass.set(inv, { allowances, deferred });
       return actions;
     },
     // Only merge and retire are set aside on a decline, so only they are remembered.
     pendingTargets: (plan) => plan.actions.filter((a) => a.class === "merge" || a.class === "retire").map((a) => ({ class: a.class, target: a.target, ...(a.into ? { into: a.into } : {}) })),
-    scorecard: (inv, plan) => ({ ...buildScorecard({ ...inv, dangling: danglingWhyPointers(deps.repoRoot).length, plan, memoryDirs: deps.memoryDirs, deferred: deferredByPass.get(inv) }) }),
+    scorecard: (inv, plan) => ({ ...buildScorecard({ ...inv, dangling: danglingWhyPointers(deps.repoRoot).length, plan, memoryDirs: deps.memoryDirs, ...allowancesByPass.get(inv) }) }),
     apply: (ws, plan0, card) => {
       let plan = plan0;
       const learningsDir = resolveRepoLayout(ws.root).learningsDir;

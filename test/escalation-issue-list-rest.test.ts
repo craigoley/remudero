@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -11,7 +12,7 @@ import {
 import { buildBatchedGithub } from "../src/lib/status.js";
 import { ghUpdateBranchArgv } from "../src/run-task.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 /**
  * The escalation-lifecycle issue reads (the batched board gateway's `fetchAllIssues` and

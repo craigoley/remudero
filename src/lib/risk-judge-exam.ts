@@ -29,8 +29,12 @@ export const EXAM_MAX_OUTPUT_TOKENS = 8_000;
 /** Room for what the worker program adds to a prompt without tools. */
 const PROGRAM_TOKENS = 30_000;
 export const EXAM_EVERY_MS = 7 * 24 * 60 * 60_000;
-/** The fewest unseen false alarms an exam can be won on: 5 cleared and none added is the first result under 5 percent. */
-export const EXAM_MIN_ALARMS = 5;
+/** The fewest false alarms that pick a candidate. */
+export const PICK_MIN_ALARMS = 5;
+/** PRIMARY CONTROL: the fewest unseen false alarms that start an exam. Five cleared and none added is the first result under
+ *  5 percent, so with 20 a candidate that clears a quarter of them wins 59 times in 100. With 5 it won 1 time in 1,000, and
+ *  each exam uses up its unseen cases. */
+export const EXAM_MIN_ALARMS = 20;
 /** PRIMARY CONTROL: how likely luck alone may be to give a result this good. */
 export const EXAM_MAX_P = 0.05;
 /** With 60 planted faults found and none lost, the true loss is under 5 percent (95 percent confidence). */
@@ -133,7 +137,10 @@ export interface ExamCounts {
   added: number;
   pValue: number;
   confirmed: number;
+  /** Confirmed faults that the candidate stops less often than the present judge does. */
   confirmedMissed: number;
+  /** Confirmed faults that the present judge stops in no answer. They can't tell the two judges apart. */
+  confirmedUnseen: number;
   twinsCaught: number;
   twinsLost: number;
 }
@@ -329,22 +336,26 @@ async function compare(ask: Asker, prompt: string, present: JudgeSetup, candidat
 const cleared = (pairs: readonly Pair[]): number => pairs.filter((p) => p.present && !p.candidate).length;
 const added = (pairs: readonly Pair[]): number => pairs.filter((p) => !p.present && p.candidate).length;
 
-type FaultCounts = Pick<ExamCounts, "confirmed" | "confirmedMissed" | "twinsCaught" | "twinsLost">;
+type FaultCounts = Pick<ExamCounts, "confirmed" | "confirmedMissed" | "confirmedUnseen" | "twinsCaught" | "twinsLost">;
 
-/** The faults the candidate lets go: a confirmed one when any of three answers lets it go, whatever the present judge says
- *  about it today, and a planted one that the present judge finds. */
+/** The faults the candidate lets go: a confirmed one that it stops in fewer of three answers than the present judge does, and
+ *  a planted one that the present judge finds. A stop can be confirmed though the model never objected: a fixed rule made it, or
+ *  the check against main found another fault. No candidate can stop such a case, so by itself it says nothing about one. */
 async function lostFaults(ask: Asker, confirmed: readonly string[], twins: readonly string[], present: JudgeSetup, candidate: JudgeSetup): Promise<FaultCounts> {
-  const repeated = await each(confirmed, (prompt) => Promise.all(Array.from({ length: ASKS }, (_, sample) => stops(ask, prompt, candidate, sample))));
+  const often = async (prompt: string, setup: JudgeSetup): Promise<number> =>
+    (await Promise.all(Array.from({ length: ASKS }, (_, sample) => stops(ask, prompt, setup, sample)))).filter(Boolean).length;
+  const repeated = await each(confirmed, async (prompt) => ({ present: await often(prompt, present), candidate: await often(prompt, candidate) }));
   const planted = await each(twins, (prompt) => compare(ask, prompt, present, candidate));
   return {
-    confirmed: repeated.length, confirmedMissed: repeated.filter((stopped) => stopped.includes(false)).length,
+    confirmed: repeated.length, confirmedMissed: repeated.filter((stopped) => stopped.candidate < stopped.present).length,
+    confirmedUnseen: repeated.filter((stopped) => stopped.present === 0).length,
     twinsCaught: planted.filter((pair) => pair.present).length, twinsLost: cleared(planted),
   };
 }
 
 /** Why these counts show a lost fault or show nothing, or undefined when all is well. */
 function faultRefusal(counts: FaultCounts): string | undefined {
-  if (counts.confirmedMissed > 0) return `it let ${counts.confirmedMissed} of ${counts.confirmed} confirmed faults go`;
+  if (counts.confirmedMissed > 0) return `it let ${counts.confirmedMissed} of ${counts.confirmed} confirmed faults go that the present judge stops`;
   if (counts.twinsLost > 0) return `it lost ${counts.twinsLost} of ${counts.twinsCaught} planted faults that the present judge finds`;
   if (counts.twinsCaught < EXAM_MIN_TWINS_CAUGHT) return `the present judge finds only ${counts.twinsCaught} planted faults, and ${EXAM_MIN_TWINS_CAUGHT} are needed`;
   return undefined;
@@ -419,13 +430,14 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
   const seen = oldestFirst.filter((item) => state.used.includes(item.pullRequest));
   const unseen = oldestFirst.filter((item) => !state.used.includes(item.pullRequest));
   // The first round has no used cases, so its oldest unseen ones pick, and they are never examined.
-  const forPicking = [...seen, ...unseen.splice(0, Math.max(0, EXAM_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms);
+  const forPicking = [...seen, ...unseen.splice(0, Math.max(0, PICK_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms);
   // A case that settles while the exam runs does not join it.
   const examined = state.open?.examined;
   const examAlarms = examined === undefined ? unseen.slice(0, SIZES.examAlarms) : unseen.filter((item) => examined.includes(item.pullRequest));
   const examTwins = twinsOf(usable, false, SIZES.examTwins);
   const ready = { unseen_false_alarms: examAlarms.length, planted_faults: examTwins.length };
-  if (examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
+  // An open round goes on with the cases it started with, also when one of them has changed its label since.
+  if (state.open === undefined && examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
   if (examTwins.length < EXAM_MIN_TWINS_CAUGHT) return wait(`the exam needs ${EXAM_MIN_TWINS_CAUGHT} planted faults and has ${examTwins.length}`, ready);
   const refusal = await ports.refusal();
   if (refusal !== undefined) return wait(refusal, ready);

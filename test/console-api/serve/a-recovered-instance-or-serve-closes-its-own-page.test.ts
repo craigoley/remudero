@@ -3,6 +3,7 @@
  * of the 94 open ops issues were such pages: an instance that sweeps again, a serve that matches its policy again, and on
  * 2026-12-23 ops 6184, a read model whose last six consistency runs agreed. Each now closes its own page.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,7 +22,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { realServePolicyDeps, runServePolicyCycle } from "#src/lib/serve-policy-convergence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero-console";
+escalateIntoPrivate("craigoley/remudero-console");
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-12-23T05:20:00.000Z");

@@ -1,5 +1,6 @@
 // @source-text-subject: src/**/*.ts — criterion 5 is a property of every tracked source file: no read of the ops
 // checkout's working tree for catalog content outside the read-at-main module.
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -22,6 +23,7 @@ import { gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.j
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const OPS_NAME = "zz-ops-plan", OPS = `zz-private-owner/${OPS_NAME}`, ID = "W1-T900617";
+confirmPrivateRepositories(OPS);
 const SHARD = `plan/tasks.d/${ID}-fixture.yaml`;
 const rel = (id: string) => `plan/feedback/${id}.yaml`;
 const entry = (id: string, status: string, raw = `text of ${id}`) =>

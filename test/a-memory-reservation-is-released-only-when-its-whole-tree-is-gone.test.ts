@@ -7,10 +7,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 
 import {
   defaultInstance,
@@ -134,7 +135,7 @@ test("reservation timestamps and foreign-entry ages follow the injected Clock", 
   assert.equal(reservationCount(w), 1);
 });
 
-test("the real process walk uses the injected Clock for its deadline", { skip: !existsSync("/proc/self/stat") }, () => {
+test("the real process walk uses the injected Clock for its deadline", { skip: requiresLinux("the real process walk reads /proc") }, () => {
   let reads = 0;
   const clock = { ...fixedClock(0), now: () => reads++ * 1_001 };
   assert.deepEqual(defaultListProcesses({ maxEntries: 100_000, maxMs: 1_000 }, clock), {
@@ -148,7 +149,7 @@ test("the real process walk uses the injected Clock for its deadline", { skip: !
   assert.equal(firstReservation(w).walk.reason, "time bound 1000ms");
 });
 
-test("the process walk treats only ENOENT and ESRCH as a process-exit race; other stat read errors make it incomplete", { skip: !existsSync("/proc/self/stat") }, () => {
+test("the process walk treats only ENOENT and ESRCH as a process-exit race; other stat read errors make it incomplete", { skip: requiresLinux("the process-exit race uses real /proc stat reads") }, () => {
   const limits = { maxEntries: 100_000, maxMs: 60_000 };
   const ownStat = `/proc/${process.pid}/stat`;
   const unreadable = defaultListProcesses(limits, undefined, (path) => {
@@ -393,7 +394,7 @@ test("a throwing ledger write leaves the worker start unchanged", async () => {
   assert.equal(failure, "worker boom");
 });
 
-test("the real /proc seams bind a live child and release only after it exits", { skip: !existsSync("/proc/self/stat") }, async () => {
+test("the real /proc seams bind a live child and release only after it exits", { skip: requiresLinux("the default process identity and tree walk read /proc") }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-host-memory-"));
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   const exited = new Promise((resolve) => child.once("exit", resolve));
