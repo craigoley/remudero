@@ -54,7 +54,8 @@ function launcherFixture(): Fixture {
   mkdirSync(join(dir, "pkg", "src"));
   writeFileSync(join(dir, "pkg", "src", "run-task.ts"), [
     `import { writeFileSync } from "node:fs";`,
-    `const report: { entry: string; node_options: string | null } = { entry: "tsx", node_options: process.env.NODE_OPTIONS ?? null };`,
+    `const report: { entry: string; node_options: string | null; exec_argv: string[] } = {`,
+    `  entry: "tsx", node_options: process.env.NODE_OPTIONS ?? null, exec_argv: process.execArgv };`,
     `writeFileSync(process.env.FIXTURE_OUT as string, JSON.stringify(report));`,
   ].join("\n"));
   const home = join(dir, "home");
@@ -67,7 +68,9 @@ function launcherFixture(): Fixture {
 }
 
 /** Run the copied bin/rmd with `verb` under `nodeOptions`; what the started entry saw. */
-function launch(f: Fixture, verb: string, nodeOptions: string): { entry: string; node_options: string | null; heap_size_limit?: number } {
+function launch(f: Fixture, verb: string, nodeOptions: string): {
+  entry: string; node_options: string | null; heap_size_limit?: number; exec_argv?: string[];
+} {
   rmSync(f.out, { force: true });
   const r = spawnSync("bash", [join(f.dir, "pkg", "bin", "rmd"), verb], {
     encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: f.home, NODE_OPTIONS: nodeOptions, FIXTURE_OUT: f.out },
@@ -153,6 +156,28 @@ test("W1-T9106: the launcher applies the learned ceiling to the daemon verb only
   } finally {
     rmSync(f.dir, { recursive: true, force: true });
   }
+});
+
+test("W1-T18848 criterion 1: the status launch names its tsx loader import in execArgv", (t) => {
+  const f = launcherFixture();
+  t.after(() => rmSync(f.dir, { recursive: true, force: true }));
+  const { exec_argv } = launch(f, "status", INHERITED);
+  assert.ok(exec_argv?.some((arg, index) => arg === "--import" && exec_argv[index + 1]?.includes("/node_modules/tsx/")),
+    "status starts with a node --import of the installed tsx loader");
+  assert.equal(exec_argv.some((arg) => arg.includes("node_modules/.bin/tsx")), false);
+  // The tsx CLI also passes --import to its child, along with its own preflight.
+  assert.equal(exec_argv.some((arg) => arg.includes("/node_modules/tsx/") && arg.endsWith("/preflight.cjs")), false);
+});
+
+test("W1-T18848 criterion 3: a non-daemon verb keeps the inherited NODE_OPTIONS through the loader launch", (t) => {
+  const f = launcherFixture();
+  t.after(() => rmSync(f.dir, { recursive: true, force: true }));
+  const { shadow } = learnedShadow(f.stateDir, { lives: [400, 380, 420, 400], startMs: Date.now() - 10 * 60_000 });
+  assert.equal(shadow.propose().learned_ceiling_mode, "applied");
+
+  const status = launch(f, "status", INHERITED);
+  assert.ok(status.exec_argv?.includes("--import"), "the loader launch reports its import");
+  assert.equal(status.node_options, INHERITED);
 });
 
 test("W1-T9106: a heap-limit exit raises the next ceiling", () => {
