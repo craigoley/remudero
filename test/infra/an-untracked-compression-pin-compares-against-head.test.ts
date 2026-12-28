@@ -16,7 +16,7 @@ import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 const MODULE = "src/lib/module.ts";
 const PIN = "test/compress-src-lib-module-ts.test.ts";
 const UNCOMPRESSED = "// one\n// two\n// three\n// four\nexport const value = 1;\n";
-const COMPRESSED = "// one, two, three and four\nexport const value = 1;\n";
+const COMPRESSED = "// one to four\nexport const value = 1;\n";
 
 const commentLines = (source: string) => source.split("\n").filter((line) => line.startsWith("//")).length;
 
