@@ -1011,6 +1011,9 @@ test("a resolvable task record renders byte-identically to the pointer line it r
 const HOLDOUT_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE +
   ['    - claim: "private holdout claim"', '      proof: "grep: PRIVATE_HOLDOUT in src/lib/daemon.ts"', "      holdout: true", ""].join("\n");
 
+const UNIT_TEST_HOLDOUT_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE +
+  ['    - claim: "private recon criterion"', '      proof: "unit test: private recon proof"', "      holdout: true", ""].join("\n");
+
 const FIXTURE_POINTER_WITH_CRITERIA = FIXTURE_POINTER +
   "\n    Acceptance criteria, verbatim from that record:" +
   "\n    (a) the widget is load-bearing\n        proof: unit test: the widget bears load" +
@@ -1038,6 +1041,17 @@ test("a holdout criterion on a resolvable record never reaches the worker prompt
     assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), `the visible criteria still travel on the ${path} path`);
     assert.doesNotMatch(prompt, /private holdout claim|PRIVATE_HOLDOUT/, `no holdout text on the ${path} path`);
   }
+});
+
+test("W1-T17474 criterion 1: degraded recon excludes holdout claims and proofs", async (t) => {
+  const prompt = await promptWithoutRecon(t, UNIT_TEST_HOLDOUT_PLAN, "degraded");
+  assert.doesNotMatch(prompt, /private recon criterion|private recon proof/);
+});
+
+test("W1-T17474 criterion 2: degraded recon retains visible acceptance criteria", async (t) => {
+  const prompt = await promptWithoutRecon(t, UNIT_TEST_HOLDOUT_PLAN, "degraded");
+  assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), "the record includes both visible claims and proofs");
+  assert.match(prompt, /^- the widget bears load \[src: plan#T-RECON-DEGRADE\]$/m);
 });
 
 test("a resolvable record without holdout criteria renders byte-identically on the degraded path", async (t) => {

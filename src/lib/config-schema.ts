@@ -615,6 +615,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_GH_PACE_ROOT", "Overrides the directory holding the per-login GitHub pacer state shared across Mac accounts.", ["src/lib/gh-read-broker.ts"]),
   envEntry("RMD_GH_READ_BURST", "Overrides the GitHub read burst this process grants inside the shared cadence floor.", ["src/lib/github-transport.ts"]),
   envEntry("RMD_GH_SHARED_READ_GAP_MS", "Overrides the short cross-process gap between shared GitHub reads; not a second cadence budget window.", ["src/lib/github-transport.ts"]),
+  envEntry("RMD_GH_TOKEN_COPIED", "Set on an rmd child whose GH_TOKEN is a copy of its parent's: the child renews the copy, keeps it if it cannot, and drops this mark.", ["src/lib/cli-token-renewal.ts"]),
   envEntry("RMD_GH_TRANSPORT_FLOOR", "Selects advisory pacing, enforced refusal, or waiting for the GitHub transport cadence floor.", ["src/lib/github-transport.ts"]),
   envEntry("RMD_GITHUB_WEBHOOK_SECRET_FILE", "Names the file holding the GitHub webhook secret.", ["src/lib/github-event-wake.ts", "src/lib/serve.ts"]),
   envEntry("RMD_HARNESS_HOOKS_DIR", "Replaces the harness's own hooks/ dir whose pre-push the host push leaf runs; daemon environment, never worker input.", ["src/lib/worktree-git.ts"]),

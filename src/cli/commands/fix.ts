@@ -443,7 +443,7 @@ const preflightRepairLines = ({ reason, detail }: FixPreflightRefusal): string[]
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
 async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
-  headGuard: { branch: string; startHead: string; unread: (reason: string) => void },
+  headGuard: { branch: string; startHead: string; unread: (reason: string) => void; retry: (attempt: number, reason: string) => void },
   budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {},
 ): Promise<FixPreflightResult> {
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
@@ -484,7 +484,21 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const cleanHeads = new Set<string>();
   const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
     try {
-      const tip = (await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`])).split(/\s/)[0];
+      let answer: string;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          answer = await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`]);
+          break;
+        } catch (error) {
+          const reason = String((error as { stderr?: string })?.stderr || (error as Error)?.message || error).slice(0, 500);
+          const transportFailure = /(?:returned error:|HTTP(?:\/[\d.]+)?[ :]+)\s*5\d\d\b|SSL|TLS|connection|failed to connect|could not resolve host|couldn't resolve host|timed? ?out|timeout/i.test(reason);
+          if (attempt >= 3 || !transportFailure) throw error;
+          const waitMs = Math.min(attempt * 2000, remaining());
+          headGuard.retry(attempt + 1, reason);
+          await delay(waitMs, undefined, { signal });
+        }
+      }
+      const tip = answer.split(/\s/)[0];
       if (!tip) throw new Error("the remote branch has no readable head");
       const startHead = headGuard.startHead;
       if (tip === startHead || tip === head || cleanHeads.has(tip)) return undefined;
@@ -680,6 +694,10 @@ export interface GeneratorFixResult {
   carriedOverlap?: string[];
   /** The pre-commit scope judgment refused the staged output. */
   scopeRefusal?: string;
+  /** W1-T19543: the refused output's paths, put back so the ordinary round starts from the tree it was given. */
+  discardedPaths?: string[];
+  /** Why the refused output could not be put back. */
+  discardError?: string;
   /**
    * Set only when a generator ran clean but its own `--check` still failed: a real failure. Nothing is committed, and the
    * caller falls through to the ordinary fix rung rather than retry this short-circuit forever.
@@ -975,6 +993,21 @@ async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
     }
   }
   return out;
+}
+
+/**
+ * W1-T19543: put back every path the generator changed after its commit was refused, and leave the paths that were dirty before it ran.
+ * Left in place, that output reads as a foreign edit at the first worker turn, so each round stood down and the sweep dispatched it again.
+ */
+async function discardGeneratorOutput(cwd: string, carried: ReadonlyMap<string, string>): Promise<string[]> {
+  const paths = [...(await dirtyPathDigests(cwd)).keys()].filter((path) => !carried.has(path));
+  if (paths.length === 0) return [];
+  const git = (...args: string[]) => hostWorktreeGitAsync(cwd, ["--literal-pathspecs", ...args]);
+  const tracked = (await git("ls-files", "-z", "--", ...paths)).split("\0").filter(Boolean);
+  if (tracked.length > 0) await git("restore", "--worktree", "--", ...tracked);
+  const known = new Set(tracked), created = paths.filter((path) => !known.has(path));
+  if (created.length > 0) await git("clean", "-fq", "--", ...created);
+  return paths;
 }
 
 export function fixCommandHelpers(host: FixCommandHost) {
@@ -1339,7 +1372,14 @@ async function runGeneratorFixForCiFailures(opts: {
     });
   } catch (error) {
     if (error instanceof GeneratorScopeRefusedError) {
-      return { applied: false, generators, scopeRefusal: error.message };
+      const refused = { applied: false, generators, scopeRefusal: error.message };
+      if (carried === undefined) return refused;
+      try {
+        return { ...refused, discardedPaths: await discardGeneratorOutput(opts.worktreePath, carried) };
+      } catch (discardError) {
+        // The refusal row names this failure, and the next gate still stands down on what is left in the tree.
+        return { ...refused, discardError: String(discardError) };
+      }
     }
     // W1-T15825: the commit found the generator's output on a path the worker left dirty — it cannot say whose bytes those are, so nothing is published.
     const paths = (error as { paths?: unknown } | null)?.paths;
@@ -5600,10 +5640,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         },
       });
       if (generatorResult.scopeRefusal !== undefined) {
-        // Preserve the refused output for inspection and let the next iteration take the ordinary rung.
+        // The refused output is put back, so the next iteration takes the ordinary rung from the tree this round was given.
         generatorScopeRefused = true;
+        lastGateSnapshot = undefined; // No worker turn followed this gate, so an unchanged tree isn't a strike that changed nothing.
         generatorPush = "refused";
-        deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: gateRoundStartSha, reason: generatorResult.scopeRefusal });
+        deps.log("fix.commit_refused", { site: "rung.generator_fix", head_sha: gateRoundStartSha, reason: generatorResult.scopeRefusal,
+          ...(generatorResult.discardedPaths ? { discarded_paths: generatorResult.discardedPaths } : {}),
+          ...(generatorResult.discardError ? { discard_error: generatorResult.discardError } : {}) });
         deps.log("fix.done", { site: "rung.generator_fix", head_sha: gateRoundStartSha, subtype: "commit_refused" });
       }
       if (generatorPush === "refused") continue;
@@ -6461,7 +6504,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (candidate) {
             const checked = await checkFixRoundPreflight(worktree, priorHeadSha, candidate, () => {},
               { branch: opts.branch, startHead: priorHeadSha,
-                unread: reason => deps.log("fix.gate_read_error", { site, reason }) },
+                unread: reason => deps.log("fix.gate_read_error", { site, reason }),
+                retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site, read: "remote_head_reapply", attempt, reason }) },
               opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck);
             if (checked.outcome === "passed" && await onOriginalHead()) {
               await git(["merge", "--ff-only", "--no-edit", candidate]);
@@ -7731,7 +7775,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const preflight = (sha: string) => checkFixRoundPreflight(opts.worktreePath, start, sha,
         suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: sha, start_head_sha: start }),
         { branch: opts.branch, startHead: preflightStartHead,
-          unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }) },
+          unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }),
+          retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, attempt, reason }) },
         opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck);
       let result = await preflight(head);

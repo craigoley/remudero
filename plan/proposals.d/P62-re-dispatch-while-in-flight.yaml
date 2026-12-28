@@ -10,6 +10,8 @@
 # R155: five tasks shipped from a later run while an earlier run's trailer is refused against that PR: W1-T19309 (#24874),
 # W1-T18319 (#24872), W1-T19458 (#24908), W1-T16833 (#24894) and W1-T18343 (#24897). The blocked_inflight run is again
 # unnamed and mapped to MAST 'inter-agent'. The falsifier does not match.
+# R156: the blocked_inflight run is again unnamed and mapped to MAST 'inter-agent'. W1-T18231's earlier run (-1798409154036)
+# is refused against #24921, which its later run (-1798417139269) merged and is credited for. The falsifier does not match.
 id: P62
 title: 'The same task is dispatched again while its own run is in flight, and the duplicate''s merge is called foreign'
 status: open

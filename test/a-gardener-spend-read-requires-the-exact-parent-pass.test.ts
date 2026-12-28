@@ -8,6 +8,7 @@ import { deriveAnalyticsSnapshot } from "#src/lib/analytics-route.js";
 import { analyticsSourceBodies } from "#src/lib/analytics-view.js";
 import { createReadModelTicker, createReadModelWorker, runReadModelWorker, readModelSwitchesPath, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { createService } from "#src/lib/service.js";
+import { flushReadModelTransactions } from "#src/lib/read-model-db.js";
 import { buildReadModelViewRoutes } from "#src/lib/views.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { SPEC, violations } from "#test/helpers/openapi-strict.js";
@@ -410,7 +411,11 @@ test("W1-T8667: genuine compact overflow preserves independent Analytics", async
       assert.ok(spends.some(s => s.reason === "over_budget"), "the fleet byte budget must remain load-bearing");
       assert.ok(spends.reduce((bytes, s) => bytes + Buffer.byteLength(JSON.stringify(s)), 0) <= 65536);
     } finally { many.release(); }
-  } finally { rmSync(stateDir, { recursive: true, force: true }); }
+  } finally {
+    // W1-T14467: drain the publisher before removing the state directory.
+    await flushReadModelTransactions();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
 test("W1-T8667: real worker materializes many gardener receipts before cached reads", async t => {

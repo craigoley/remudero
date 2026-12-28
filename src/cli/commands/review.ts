@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
-import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading } from "../../lib/review.js";
+import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading, type ProofExecOutcome } from "../../lib/review.js";
 // @ts-expect-error executable gate module has no declaration file.
 import { canonicalScopeRefusal as gateCanonicalScopeRefusal, isPlanOnlyDiff, readOpsScopeAtMergeBase } from "../../../scripts/acceptance-author-gate.mjs";
 import { changedFilesInDiff } from "../../lib/dep-review.js";
@@ -81,7 +81,7 @@ import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -115,6 +115,9 @@ import { UNTASKED_REVIEW_BUDGET_USD, isPlanOnlyFilingPr, resolveReviewTaskId, re
 import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSubject } from "../../lib/task-dispatch-hold.js";
 import { execWhitelistedProofAsync, memoizeAsyncProofExecutor, type WhitelistedProof } from "../../lib/review.js";
 import { admittedOutsideScope } from "../../lib/review-scope-admission.js";
+import { isReusableOutcome, proofReuseAuditShare } from "../../lib/proof-reuse-audit.js";
+import { ledgerColdReach } from "../../lib/ledger-cold-index.js";
+import { readGoldenReplayLedger } from "../../lib/replay-harness.js";
 
 export interface ReviewCommandHost {
   readonly GIT_UNTRACKED_FILES_ALL: string;
@@ -1477,7 +1480,7 @@ type ProofReuseComparison = { eligible: false; reason: string; hosted_run_id?: n
 
 export async function proofReuseShadowRow(read: ProofDiscriminationRecordRead, input: ProofReuseShadowInput): Promise<Record<string, unknown>> {
   try {
-    return proofReuseLogRow(await compareProofReuse(read, input), input);
+    return await proofReuseLogRow(await compareProofReuse(read, input), input);
   } catch (error) {
     return proofReuseLogRow({ eligible: false, reason: proofReuseComparisonError(error) }, input);
   }
@@ -1532,7 +1535,28 @@ interface ProofAuditActivity {
   unavailable?: string;
 }
 
-function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofReuseShadowInput, activity?: ProofAuditActivity): Record<string, unknown> {
+/** The prior eligible rows' `agree` flags, oldest first; empty, so every proof is audited, when any of the history is out of reach.
+ *  The shared by-step reader is already declared `full-history` in the cold-archive registry, which covers this read. */
+async function proofReuseAgreementHistory(ledgerPath: string): Promise<{ agree: boolean }[]> {
+  const stateDir = dirname(ledgerPath);
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await readGoldenReplayLedger(stateDir, [PROOF_REUSE_SHADOW_STEP]);
+  } catch (error) {
+    return []; // The reader throws on an unread ledger file, and that file may hold a disagreement.
+  }
+  // Checked after the read, so an archive moved to cold storage during it counts too.
+  if (ledgerColdReach(listedLedgerFiles(stateDir, { readdirSync }).cold, undefined) !== undefined) return [];
+  // Compaction can put older rows in a newer rotation. Equal timestamps retain their ledger order.
+  return rows.filter(row => row.eligible === true)
+    .sort((a, b) => String(a.ts ?? "").localeCompare(String(b.ts ?? "")))
+    .flatMap(row => Array.isArray(row.proofs)
+      ? (row.proofs as ({ agree?: unknown } | null)[]).flatMap(proof => typeof proof?.agree === "boolean" ? [{ agree: proof.agree }] : [])
+      : []);
+}
+
+async function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofReuseShadowInput, activity?: ProofAuditActivity,
+  ledgerPath?: string): Promise<Record<string, unknown>> {
   const row = { pr_url: input.prUrl, head_sha: input.headSha, host_proof_ms: input.hostProofMs,
     reused_proofs: [...(activity?.reused ?? [])], audited_proofs: [...(activity?.audited ?? [])], saved_ms: activity?.savedMs ?? 0 };
   if (!comparison.eligible) return { ...row, ...comparison, would_save_ms: 0 };
@@ -1544,8 +1568,12 @@ function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofReuseSha
     return { ...identity, host, agree: proofConcludedNothing(host as ProofExecOutcome) ? undefined : HOSTED_VERDICT_AS_HOST[outcome.verdict] === host };
   });
   const agreed = proofs.filter(proof => proof.agree).length;
+  const history = ledgerPath === undefined ? [] : await proofReuseAgreementHistory(ledgerPath);
   return { ...row, ...hosted, criteria_source: record.criteria_source,
     ...(activity?.reused.size ? {} : { would_save_ms: input.hostProofMs }), audit_share: activity?.share,
+    recorded_audit_share: proofReuseAuditShare(history),
+    // The flags use the same order as proofs, including repeated proof text.
+    proof_reusability: proofs.map(proof => isReusableOutcome(proof.hosted, proof.agree)),
     ...(activity?.unavailable ? { audit_unavailable: activity.unavailable } : {}),
     agreed, disagreed: proofs.filter(proof => proof.agree === false).length,
     no_result: proofs.filter(proof => "host" in proof && proof.agree === undefined).length, proofs };
@@ -3371,8 +3399,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (computed === undefined) return laneAbortedResult("proofs")!;
   phases.judge = systemClock.now();
   if (comparison !== undefined && recorded === undefined) {
-    log(PROOF_REUSE_SHADOW_STEP, { ...proofReuseLogRow(comparison, { ...proofReuseInput!, hostCriteria: computed.criteria,
-      hostProofMs: preliminaryProofMs + phases.judge - phases.lint }, hostedProofs?.activity()),
+    log(PROOF_REUSE_SHADOW_STEP, { ...await proofReuseLogRow(comparison, { ...proofReuseInput!, hostCriteria: computed.criteria,
+      hostProofMs: preliminaryProofMs + phases.judge - phases.lint }, hostedProofs?.activity(), args.ledgerPath),
       ...(proofAuditUnavailable ? { audit_unavailable: proofAuditUnavailable } : {}) });
   }
 

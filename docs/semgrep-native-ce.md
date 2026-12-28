@@ -15,8 +15,9 @@ unit controls and a source PR's required-CI success are not evidence that the sc
 installed or that a whole-repository scan completed.
 
 The operator-approved replacement is the distinctly versioned source distribution
-`1.181.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.181.0` and
-MCP `1.30.0`. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
+`1.190.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.190.0` and
+MCP `1.30.0`. It replaced the same distribution of 1.181.0 (W1-T19446), whose exact pins held
+OpenTelemetry, protobuf and wcmatch below their patched versions. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
 remains mandatory in addition to the separately staged original and built audits.
 
 ## Scoped downstream source preparation
@@ -48,7 +49,14 @@ The output includes a wheel, explicit source patch, patched pyproject, payload-o
 manifest, original licenses and a `SOURCE_ASSEMBLED_NOT_RUNTIME_QUALIFIED` receipt.
 DEFLATE level, ordering, timestamps and modes are fixed. Reproduce twice on the
 same recorded Python/zlib profile and compare full wheel hashes; no cross-profile
-bit-identity is claimed. The existing 256-MiB artifact bound remains intact.
+bit-identity is claimed. The 256-MiB bound remains for every file but one: the auditor reads
+`semgrep-core` of the exact approved 1.190.0 wheel (256.4 MiB) up to 288 MiB, and refuses a
+file of that size anywhere else.
+
+Semgrep 1.190.0 has its own assembler and policy beside these (W1-T19573):
+`prepare-source-build-1.190.py` and `source-build-policy-1.190.json`. A wheel records the hashes of the assembler and policy that
+made it, so an approved release keeps its files unchanged for as long as a lock names it. The
+1.190.0 policy also moves wcmatch to exactly 13.0.2.
 
 Preparation itself changes no runtime or findings/merge policy. Scan's separate
 `source-runtime-qualification.py --install-root` composition first runs all seven
@@ -95,7 +103,7 @@ the reviewed member. No general startup-hook, foreign-metadata, namespace, tool,
 stdlib, collision, dependency or RECORD guard is disabled.
 
 The initial 117-case layout inventory retained the original 107 controls and added
-ten exact layout controls. The complete inventory now contains 168 literal controls,
+ten exact layout controls. The complete inventory now contains 169 literal controls,
 including metadata declaration and trusted source-recipe controls. Synthetic tuple
 controls are not original-artifact proof; real
 approved-archive positives and wrong-owner/version/hash/path/body/destination
@@ -179,13 +187,15 @@ and [PEP 794](https://peps.python.org/pep-0794/).
 
 ## Trusted source-recipe staging, before lock adoption
 
-The compatibility workflow stages four regular, committed first-party files for
-every phase: the auditor, `runtime_source_recipe.py`, source assembler and policy.
+The compatibility workflow stages six regular, committed first-party files for
+every phase: the auditor, `runtime_source_recipe.py`, and the assembler and policy of each approved release.
 Each is checked against its independent workflow SHA256 before execution; unit
 controls additionally bind their complete source inventory. A mutable checkout,
 symlink, wrong digest or unknown recipe cannot replace those committed bytes.
 
-The added recipe accepts only the reviewed local distribution and MCP 1.30.0 pins.
+The recipe has one row for each approved release, picked by the Semgrep version in the lock. A
+row accepts only its own reviewed local distribution and the pins of its policy: MCP 1.30.0, and for 1.190.0 also
+wcmatch 13.0.2. A version without a row is refused.
 Source assembly occurs in the isolated parent, after checking the recorded Linux
 x86_64, CPython 3.12.15 and zlib 1.3 profile. The exact whole-wheel hash must match
 before the wheel joins the original-artifact population. Raw TLS acquisition is
@@ -194,7 +204,10 @@ directory entries; existing entries and their permissions are never repaired or 
 
 The trusted staging was merged before the separate lock/Scan adoption change. Its
 workflow, auditor, recipe, assembler and policy remain unchanged by adoption; a new
-need to change them requires another governed staging change before use. Original and built
+need to change them requires another governed staging change before use. A Semgrep upgrade is
+therefore three changes: stage the new release beside the old one, move the lock and Scan's
+version check, then remove the old release. With one release only, every Scan between the first
+two changes would fail. Original and built
 metadata audits, offline hash installation, standard `pip check` and installed
 version/engine checks remain mandatory. Source controls, relocated private Python
 checks and inert artifact audits do not qualify the production runner, MCP startup,

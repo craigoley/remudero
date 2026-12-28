@@ -812,6 +812,12 @@
       "grepHint": "What drives the fix class's learned peak estimate (W1-T13842)"
     },
     {
+      "path": "docs/forensics/flake-screen-classification.md",
+      "title": "Flake-screen failure classification",
+      "summary": "Eleven verified flake-screen failures across eight pull requests were races, accounting for 22.1 PR-minutes of observed job time.",
+      "grepHint": "Flake-screen failure classification"
+    },
+    {
       "path": "docs/forensics/fleet-github-identity.md",
       "title": "Fleet GitHub identity",
       "summary": "Recon for W1-T13224. The operator ruled on 2026-11-16 that `cao825` and `craigoley` are the owner and",

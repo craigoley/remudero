@@ -4767,9 +4767,14 @@ export function draftRefusalReason(row: Record<string, unknown>, again: boolean)
   return drafts ? reason.slice(0, 4000) : undefined;
 }
 
-/** Did approve stop before reading the draft (main moved, or a plan repository was silent)? Not a refusal of it. */
+/** Git's own words when GitHub refuses its sign-in. Each starts a line, so a draft that quotes one inside a sentence is not read as one. */
+const GIT_SIGN_IN_REFUSED = /^(?:remote: Invalid username or token|fatal: (?:Authentication failed|could not read Username) for )/m;
+
+/** Did approve stop for a cause outside the draft (main moved, a plan repository was silent, or GitHub refused git's sign-in)?
+ *  Not a refusal of it. */
 export function approveStoppedBeforeDraft(row: Record<string, unknown>): boolean {
-  return row.step === "approve.error" && /— the base is stale —|^plan destination is unreadable at /.test(String(row.error ?? ""));
+  const error = String(row.error ?? "");
+  return row.step === "approve.error" && (/— the base is stale —|^plan destination is unreadable at /.test(error) || GIT_SIGN_IN_REFUSED.test(error));
 }
 
 /** Injectable filesystem for {@link writeRatificationShards}, testable without a worktree. */

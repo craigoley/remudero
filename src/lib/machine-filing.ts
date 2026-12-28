@@ -16,7 +16,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadPlanFromYaml, machineFilingAdmissionViolations, parseTasksFromYaml, type NewPathApprovalFacts, type Plan, type Task, type TaskRisk } from "./plan.js";
+import { loadPlanFromYaml, machineFilingAdmissionViolations, parseTasksFromYaml, type LedgerEvidenceSpec, type NewPathApprovalFacts, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics, taskRulingPin, withoutOwnCauseKey, type LintOpts, type LintViolation } from "./task-linter.js";
 
 /** Paths whose change is dangerous whoever makes it: secrets and credentials, auth and permissions,
@@ -189,6 +189,18 @@ export interface MachineShardSpec {
   costPopulation?: readonly number[];
   /** The evidence the worker builds from, one line each, rendered as a `rationale: |` block. */
   rationale?: readonly string[];
+  /** The ledger rows behind the finding, staged into the builder's checkout: a builder cannot read the state directory. */
+  ledgerEvidence?: Partial<LedgerEvidenceSpec> & Pick<LedgerEvidenceSpec, "window_days">;
+}
+
+/** One line, which is the only form the redesign gardener can widen later (applyRedesignEdit). */
+function ledgerEvidenceLine(spec: NonNullable<MachineShardSpec["ledgerEvidence"]>): string {
+  const list = (names: readonly string[]): string => `[${names.map((name) => JSON.stringify(name)).join(", ")}]`;
+  return `  ledger_evidence: {${[
+    ...(spec.steps === undefined ? [] : [`steps: ${list(spec.steps)}`]),
+    ...(spec.run_ids === undefined ? [] : [`run_ids: ${list(spec.run_ids)}`]),
+    `window_days: ${spec.window_days}`,
+  ].join(", ")}}`;
 }
 
 /**
@@ -206,6 +218,7 @@ export function renderMachineShard(spec: MachineShardSpec): { text: string; refu
     "  repo: remudero",
     "  depends_on: []",
     "  type: implement",
+    ...(spec.ledgerEvidence === undefined ? [] : [ledgerEvidenceLine(spec.ledgerEvidence)]),
     ...machineShardHeaderLines(spec.files, spec.cost, spec.costPopulation),
     `  origin: ${q(spec.origin)}`,
     "  files:",

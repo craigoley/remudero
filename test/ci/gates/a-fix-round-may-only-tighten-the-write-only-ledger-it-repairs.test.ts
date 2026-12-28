@@ -50,7 +50,7 @@ test("the table names the ratchet's own ledger and gate", () => {
 
 test("removing debt and rows, and recording a step this PR adds, is admitted", () => {
   const after = ledger(["b.kept"], { "d.new_step": "an audit row nothing reads" });
-  assert.deepEqual(judgeWriteOnlyBaselineEdit({ before, after, presence: presence({ "d.new_step": fresh }) }), {
+  assert.deepEqual(judgeWriteOnlyBaselineEdit({ before, after, presence: presence({ "d.new_step": fresh }), staleDebt: new Set(["a.gone"]) }), {
     kind: "admitted", removedDebt: ["a.gone"], removedRecordOnly: ["c.main_row"], recordedSteps: ["d.new_step"],
   });
   assert.deepEqual(judgeWriteOnlyBaselineEdit({ before, after: before, presence: new Map() }), { kind: "unchanged" });
@@ -98,9 +98,14 @@ test("the fix prompt states the rule beside the offered ledger, and a plan-only 
   assert.doesNotMatch(prompt(["plan/tasks.d/W1-T1-t.yaml"]), /SELF-SERVE BASELINE/);
 });
 
-/** A repository whose main emits `c.main_row`, with a PR branch that adds `d.new_step`. */
+/** Main emits the baseline steps. The PR gives `a.gone` a reader and adds `d.new_step`. */
 const twoCommitPr = (t: TestContext) => prBranchRepo(t, { kind: "self-serve-ledger", branch: "run-W1-T1-1",
-  main: { [BASELINE_PATH]: before, "src/lib/main.ts": 'log("c.main_row", {});\n' }, pr: { "src/lib/new.ts": 'log("d.new_step", {});\n' } });
+  main: { [BASELINE_PATH]: before, "src/lib/main.ts": 'log("a.gone", {});\nlog("b.kept", {});\nlog("c.main_row", {});\n' },
+  pr: {
+    "src/lib/new.ts": 'log("d.new_step", {});\n',
+    "src/lib/reader.ts": 'export const reads = row => row.step === "a.gone";\n',
+  },
+});
 
 const gitIn = (dir: string) => async (args: string[], input?: string) =>
   execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", input, maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"] });

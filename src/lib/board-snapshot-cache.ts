@@ -540,6 +540,9 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   // W1-T8912: the content identity of the data file this instance last read or wrote, and that file's own clock.
   let dataIdentity: SnapshotIdentity | undefined;
   let headerObservedAt: string | undefined;
+  const fileVersion = (st: ReturnType<BoardSnapshotIo["stat"]>): string | undefined =>
+    st.ino === undefined || st.mtimeMs === undefined ? undefined : `${st.ino}:${st.mtimeMs}:${st.size}`;
+  let heldFileVersion: string | undefined;
 
   const log = (
     event: string,
@@ -583,6 +586,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     let size = 0;
     try {
       const st = io.stat(path);
+      heldFileVersion = fileVersion(st);
       size = st.size;
       if (!st.isFile) throw new SnapshotRefusal("not_file");
       if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) throw new SnapshotRefusal("oversized");
@@ -809,12 +813,23 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     let fd: number | undefined;
     try {
       if (body.length > OBSERVATION_MAX_BYTES) throw new SnapshotRefusal("oversized");
+      // Another collector can replace this file while this cache keeps its old rows. Do not publish an old certificate
+      // over that collector's current one. The default IO supplies inode and mtime on every load and publication.
+      if (heldFileVersion !== undefined && fileVersion(io.stat(path)) !== heldFileVersion) {
+        state = { ...state, closedObservedAt: observedAt };
+        return;
+      }
       io.mkdir(dirname(observationPath), 0o700);
       fd = io.openWrite(stage, 0o600);
       writeFully(io, fd, body);
       io.fsync(fd);
       io.close(fd);
       fd = undefined;
+      if (heldFileVersion !== undefined && fileVersion(io.stat(path)) !== heldFileVersion) {
+        safeUnlink(io, stage);
+        state = { ...state, closedObservedAt: observedAt };
+        return;
+      }
       io.rename(stage, observationPath);
       state = { ...state, closedObservedAt: observedAt };
     } catch (error) {
@@ -859,6 +874,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         for (const buffer of next.lines) { digest.update(buffer); bytes += buffer.length; }
         try {
           await writeBehind!(stage, path, next.lines);
+          heldFileVersion = fileVersion(io.stat(path));
         } catch (writeError) {
           // Carried, not erased: the refusal row below records it, and the next commit retries the write.
           void writeError;
@@ -1032,7 +1048,9 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       io.fsync(fd);
       io.close(fd);
       fd = undefined;
+      const publishedVersion = fileVersion(io.stat(stage));
       io.rename(stage, path);
+      heldFileVersion = publishedVersion;
       state = nextState;
       rowLines.closed = nextLines.closed;
       rowLines.issues = nextLines.issues;

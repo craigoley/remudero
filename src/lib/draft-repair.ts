@@ -4,7 +4,7 @@ import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from
 import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
 import { grepProofTargetNamesNoFile, parseWhitelistedProof, type GrepProofTargetReader } from "./review.js";
-import { designCreatedPaths, filesCoverPath, proofScopeViolations, rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
+import { designCreatedPaths, filesCoverPath, proofScopeViolations, rule15FilingViolation, rulingVerifyViolation, workflowPaths } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
  *  blocking violation spends a redraft as it did before the repair existed. */
@@ -219,11 +219,6 @@ function raisesRecordCheck(target: Record<string, unknown>, id: string, files: r
     || (checks.has("rule15-filing") && rule15FilingViolation(task) !== undefined);
 }
 
-/** A task the fleet App cannot push, so the draft lint lets it stay `verify: human` (inbox.ts `declaresWorkflowPath`). */
-function declaresWorkflowPath(files: readonly string[]): boolean {
-  return files.some((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 function stringsOf(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
@@ -247,7 +242,7 @@ function declarableProofPaths(target: Record<string, unknown>, facts: Pick<Draft
     const task = { files: [...files, ...paths], verify: target["verify"], acceptance: [{ claim: "", proof, satisfied_by }] } as unknown as Task;
     const path = /^criterion 1 \(""\) proof names "(.+?)", which is OUTSIDE /.exec(proofScopeViolations(task)[0]?.message ?? "")?.[1];
     if (path === undefined || path.includes("..") || path.includes("\\") || isAbsolute(path) || posix.normalize(path) !== path
-      || path.endsWith("/") || OUTSIDE_THE_TREE.test(path) || declaresWorkflowPath([path])) continue;
+      || path.endsWith("/") || OUTSIDE_THE_TREE.test(path) || workflowPaths({ files: [path] } as unknown as Task).length > 0) continue;
     if (facts.pathExists(path) && facts.pathIsDirectory?.(path) !== true) paths.push(path);
   }
   return paths;
@@ -397,7 +392,7 @@ export function repairDraftedFragment(
     const verifyNode = node.get("verify", true);
     const verify = target["verify"];
     if (isScalar(verifyNode) && verifyNode.range) {
-      const workflow = declaresWorkflowPath(files);
+      const workflow = workflowPaths({ files } as unknown as Task).length > 0;
       let next: string | undefined;
       if (checks.has("shard-shape") && verify !== "auto" && verify !== "human") next = workflow ? "human" : "auto";
       else if (workflow && verify !== "human" && raisesRecordCheck(target, id, files, checks)) next = "human";

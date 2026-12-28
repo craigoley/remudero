@@ -71,7 +71,7 @@ jobs:
           assert result['runtimeQualified'] is False and result['wholeCorpusQualified'] is False
           PY
           VENV="$ROOT/runtime-env"
-          test "$("$VENV/bin/semgrep" --version)" = "1.181.0"
+          test "$("$VENV/bin/semgrep" --version)" = "1.190.0"
           ENGINE="$("$VENV/bin/python" -I -B -c 'from semgrep.semgrep_core import SemgrepCore; print(SemgrepCore.executable_path())')"
           case "$ENGINE" in "$VENV"/*) ;; *) echo "CE engine escaped locked environment" >&2; exit 1 ;; esac
           printf 'SEMGREP_QUALIFICATION_ENGINE=%s\n' "$ENGINE" >> "$GITHUB_ENV"

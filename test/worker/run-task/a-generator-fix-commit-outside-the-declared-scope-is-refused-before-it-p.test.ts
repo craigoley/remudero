@@ -110,6 +110,7 @@ test("the generator rung does not push a commit the scope judge refused", async 
   assert.equal(fellThrough, true);
 
   // Recreate the former commit in the fixture and observe what the next invocation would inherit.
+  put(repo, OUTSIDE, '{"generated":true}\n');
   const legacy = commitGeneratorOutputViaGit({ cwd: repo.dir, message: "unguarded regeneration" });
   const inherited = changedPaths(repo, legacy.sha);
   assert.deepEqual(inherited, [OUTSIDE]);
