@@ -1828,7 +1828,7 @@
     {
       "path": "docs/recon/daemon-memory-census-loop-stall.md",
       "title": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)",
-      "summary": "This report measures the census's share of profiled stall time and how often census writes overlap a stall.",
+      "summary": "This report measures the census's share of profiled stall time, its run frequency, and its estimated overlap with stalls.",
       "grepHint": "How much loop stall the daemon memory census causes, and how often it runs (W1-T14533)"
     },
     {
