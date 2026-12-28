@@ -17,6 +17,7 @@ export const THREAD_NAMES = {
   codexProbe: "rmd-codex-probe",
   configMeasure: "rmd-config-meas",
   consoleProjection: "rmd-console-prj",
+  fileDigests: "rmd-file-digest",
   heavyReadyDeadline: "rmd-heavy-ready",
   hookListener: "rmd-hook-listen",
   inboxBuild: "rmd-inbox-build",
