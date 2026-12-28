@@ -2716,6 +2716,16 @@ function draftMissingPathViolations(task: import("./plan.js").Task, facts: Draft
     out.push({ check: "draft-test-unplaced", severity: "block",
       message: `${task.id}: new test ${JSON.stringify(path)} does not match its computed placement; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
   }
+  for (const criterion of task.acceptance ?? []) {
+    const grep = /^\s*grep:\s*(.*)$/i.exec(String(criterion.proof ?? ""));
+    const split = grep && /^(.*?)\s+in\s+(\S*[./*]\S*)$/i.exec(grep[1]!.trim());
+    const path = split?.[2];
+    if (!path || !/^test\/[\w./-]+\.test\.ts$/.test(path)) continue;
+    if (task.files?.includes(path) || facts.pathExistsAtBase?.(path) === true) continue;
+    if (dirname(path) === dirname(expected)) continue;
+    out.push({ check: "draft-test-unplaced", severity: "block",
+      message: `${task.id}: grep proof names new test ${JSON.stringify(path)} outside its computed placement; a new test goes in ${JSON.stringify(dirname(expected) + "/")}, the folder placeTest computes` });
+  }
   return out;
 }
 

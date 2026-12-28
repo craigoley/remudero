@@ -50,6 +50,12 @@ export function isWorkflowAlertDelivery(env) {
   return env.GITHUB_ACTIONS === 'true' || Boolean(env.RMD_WORKFLOW_ALERT_FILE);
 }
 
+function requireDeliveryRepo(repo, env) {
+  if (!repo && !isWorkflowAlertDelivery(env)) {
+    throw new Error('--repo is required outside GitHub Actions');
+  }
+}
+
 // Pure. Given the open issues already carrying the label, decide whether this run appends to an
 // existing thread or starts one. Marker match wins over title match (see the header).
 export function decideDelivery(openIssues, marker) {
@@ -200,9 +206,10 @@ function readOpenIssues({ repo, label }, exec) {
 }
 
 export function deliver(
-  { source, title, body, label = 'needs-human', repo, anyLabel = false },
+  { source, title, body, label = 'needs-human', repo, anyLabel = false, env = process.env },
   exec = runGh,
 ) {
+  requireDeliveryRepo(repo, env);
   const marker = markerFor(source);
   const repoArgs = repo ? ['--repo', repo] : [];
 
@@ -226,9 +233,10 @@ export function deliver(
 }
 
 export function resolveIssueFamily(
-  { source, repo, body, shouldClose = () => true },
+  { source, repo, body, shouldClose = () => true, env = process.env },
   exec = runGh,
 ) {
+  requireDeliveryRepo(repo, env);
   const repoArgs = repo ? ['--repo', repo] : [];
   const open = readOpenIssues({ repo }, exec);
   // Validate the entire list before posting the first comment.
@@ -254,14 +262,15 @@ export function resolveIssueFamily(
 //
 // A failed read closes nothing. It is returned as `readError`, so main() exits non-zero on it.
 export function resolve(
-  { source, label = 'needs-human', repo, body },
+  { source, label = 'needs-human', repo, body, env = process.env },
   exec = runGh,
 ) {
+  requireDeliveryRepo(repo, env);
   const marker = markerFor(source);
   const repoArgs = repo ? ['--repo', repo] : [];
 
   if (source === 'clock-sweep') {
-    const numbers = resolveIssueFamily({ source, repo, body }, exec);
+    const numbers = resolveIssueFamily({ source, repo, body, env }, exec);
     return numbers.length ? { action: 'close', number: numbers[0], numbers, marker } : { action: 'none', marker };
   }
 
@@ -308,6 +317,12 @@ export function main({
     },
   });
   const workflow = isWorkflowAlertDelivery(env);
+  try {
+    requireDeliveryRepo(values.repo, env);
+  } catch (err) {
+    error(`needs-human-issue: ${err.message}`);
+    return 1;
+  }
 
   // The resolver needs only identity, so it is gated BEFORE the raise path's own arg check --
   // requiring --title to close an issue would make every green run pass a title it never uses.
@@ -321,6 +336,7 @@ export function main({
         source: values.source,
         label: values.label,
         repo: values.repo,
+        env,
         body: buildRecoveryBody({
           source: values.source,
           marker: markerFor(values.source),
@@ -368,6 +384,7 @@ export function main({
       body,
       label: values.label,
       repo: values.repo,
+      env,
     };
     const result = workflow
       ? stageWorkflowAlert({ ...alert, action: 'raise' }, env)

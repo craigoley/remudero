@@ -54,6 +54,49 @@ const exists = (path: string): boolean => path === "src/lib/plan.ts" || path ===
 const lint = (files: string[], extra = "") =>
   lintDraftedFragment(draftFragment(files, extra), "p-1", undefined, new Set(["remudero"]), exists, () => undefined, () => false, () => false);
 
+function lintGrepTest(path: string, files = ["src/lib/plan.ts"], extra = "", atBase = false, inCheckout = false) {
+  const yaml = draftFragment(files, extra).replace("unit test: the placement is checked", `grep: the placement in a draft in ${path}`);
+  return lintDraftedFragment(yaml, "p-1", undefined, new Set(["remudero"]),
+    (candidate) => exists(candidate) || (inCheckout && candidate === path), () => undefined,
+    () => false, (candidate) => atBase && candidate === path);
+}
+
+const proofTestFolder = () => placeTest({ imports: placementImports(["src/lib/plan.ts"]),
+  name: "check-the-placement-of-a-new-test", kind: "unit" }, placementSubsystemMap()).folder;
+
+test("W1-T18905 criterion 1: a grep proof naming a flat new test is refused draft-test-unplaced", () => {
+  for (const path of ["test/proof-only.test.ts", "test/not-a-folder/proof-only.test.ts"]) {
+    for (const inCheckout of [false, true]) {
+      const violations = lintGrepTest(path, undefined, "", false, inCheckout);
+      const unplaced = violations.filter((v) => v.check === "draft-test-unplaced");
+      assert.equal(unplaced.length, 1, JSON.stringify(violations));
+      assert.equal(unplaced[0]!.severity, "block");
+      assert.ok(unplaced[0]!.message.includes(`test/${proofTestFolder()}/`), unplaced[0]!.message);
+    }
+  }
+});
+
+test("W1-T18905 criterion 2: a flat new test declared in files is still refused draft-test-unplaced", () => {
+  const path = "test/proof-only.test.ts";
+  for (const extra of ["", `\n    CREATES: ${path}`]) {
+    const violations = lintGrepTest(path, ["src/lib/plan.ts", path], extra);
+    assert.equal(violations.filter((v) => v.check === "draft-test-unplaced" && v.severity === "block").length, 1,
+      JSON.stringify(violations));
+  }
+});
+
+test("W1-T18905 criterion 3: a grep proof naming an existing test is not refused", () => {
+  for (const inCheckout of [false, true]) {
+    const violations = lintGrepTest("test/existing.test.ts", undefined, "", true, inCheckout);
+    assert.ok(!violations.some((v) => v.check === "draft-test-unplaced"), JSON.stringify(violations));
+  }
+});
+
+test("W1-T18905 criterion 4: a grep proof naming the computed folder's new test is not refused", () => {
+  const violations = lintGrepTest(`test/${proofTestFolder()}/a-different-basename.test.ts`);
+  assert.ok(!violations.some((v) => v.check === "draft-test-unplaced"), JSON.stringify(violations));
+});
+
 test("W1-T9875: the drafting lint accepts a new test in its computed folder", () => {
   const slug = "check-the-placement-of-a-new-test";
   const folder = placeTest({ imports: placementImports(["src/lib/plan.ts"]), name: slug, kind: "unit" }, placementSubsystemMap()).folder;

@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `review`, field `cost`.
 
-  Coverage: 2185/4516 joined worker calls (48.4%) in the trailing 7-day window;
+  Coverage: 2305/4678 joined worker calls (49.3%) in the trailing 7-day window;
   trailing baseline 90.2% — below it by more than 10.0%.
 
   First seen: 2026-09-28T05:55:37.084Z.
@@ -54,6 +54,10 @@ raw: >-
   Evidence coverage reopened 2026-12-27T17:01:30.846Z: 47.9% (2030/4237); window
   2026-12-20T17:01:30.846Z through 2026-12-27T17:01:30.846Z; overrides rejected
   closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-28T05:48:51.977Z: 49.3% (2305/4678); window
+  2026-12-21T05:48:51.977Z through 2026-12-28T05:48:51.977Z; overrides rejected
+  closed by https://github.com/craigoley/remudero/pull/11574.
 attachments: []
 origin: cli
 status: rejected
@@ -79,25 +83,26 @@ expansion: null
 submission_key: null
 thread_id: null
 answered_by: null
-evidence_coverage_last_reopened: "47.9"
+evidence_coverage_last_reopened: "49.3"
 evidence_coverage_revision:
   version: 2
-  mainSha: 0c4216748f9d6c191339fea034677e970347d636
-  expectedRecordSha256: ebfa34939d2471dd67d2849504be1734967022fc9a9a8f5c1c48c1144293be7e
+  mainSha: d56e5121f89df78d334822c4255ad9859fcb5269
+  expectedRecordSha256: 13cfa6e91e8e21e1edc30958e7de0c0112fe7db72851cdad03d7bb35d188a5f9
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
     plan/tasks.d: 4945c2ce957585a0fff609e6ec2e00af3cc73b60
   measurement:
     lane: review
     field: cost
-    observed: 2185
-    denominator: 4516
+    observed: 2305
+    denominator: 4678
     floor: 0.9
     baseline: 0.9015247776365947
-    at: 2026-12-27T23:36:19.686Z
-    since: 2026-12-20T23:36:19.686Z
-    line: "Coverage: 2185/4516 joined worker calls (48.4%) in the trailing 7-day
+    at: 2026-12-28T05:48:51.977Z
+    since: 2026-12-21T05:48:51.977Z
+    line: "Coverage: 2305/4678 joined worker calls (49.3%) in the trailing 7-day
       window; trailing baseline 90.2% — below it by more than 10.0%."
   closure:
-    eligible: false
-    reason: record is open
+    eligible: true
+    reason: rejected with a measured gap
+    pr: https://github.com/craigoley/remudero/pull/11574
