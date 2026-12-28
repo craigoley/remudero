@@ -29,7 +29,7 @@ const later: PostedLiveReview = {
   criteria: [{ claim: C1, met: true }, { claim: C2, met: true }],
 };
 const history = (outcomes: Array<"reverted" | "followup_fixed" | "clean"> = []) => ({
-  outcomes: outcomes.map((outcome) => ({ task_id: "W1-T1", head_sha: HEAD, merge_sha: "m".repeat(40), outcome })),
+  outcomes: outcomes.map((outcome) => ({ task_id: "W1-T1", head_sha: HEAD, merge_sha: "m".repeat(40), outcome, ...(outcome === "followup_fixed" ? { fix_cites_task: true } : {}) })),
   laterReviews: [later],
 });
 
@@ -50,6 +50,7 @@ test("W1-T16299 criterion 2: a pair where both reviews failed C2 is decided FAIL
 test("W1-T16299 criterion 3: pairScores counts no run from a later-head-fixed row whose claim one side met, and counts the rest as before", () => {
   const scoredRow = (head: string, right: "PASS" | "FAIL", basis: string, claim?: string): Row => ({
     step: REVIEW_SHADOW_PAIR_SCORED_STEP, at: "2026-12-01T08:00:00.000Z", pr_url: PR_URL, head_sha: head, right, basis,
+    ...(basis === "followup_fixed" ? { fix_cites_task: true } : {}),
     ...(claim === undefined ? {} : { claim }),
     live: { provider: "codex", model: "gpt-6.2-sol", verdict: "FAIL" }, shadow: { provider: "claude", model: "claude-sonnet-5-5", verdict: "PASS" },
   });

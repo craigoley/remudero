@@ -71,7 +71,8 @@ const VERDICT_ROWS: VerdictRow[] = [
 ];
 
 const outcomeRow = (taskId: string, head: string, merge: string, outcome: VerdictOutcomeRow["outcome"]): VerdictOutcomeRow & Row =>
-  ({ step: VERDICT_OUTCOME_STEP, task_id: taskId, head_sha: head, merge_sha: merge, outcome, window_days: ATTRIBUTION_POLICY.windowDays });
+  ({ step: VERDICT_OUTCOME_STEP, task_id: taskId, head_sha: head, merge_sha: merge, outcome, window_days: ATTRIBUTION_POLICY.windowDays,
+    ...(outcome === "followup_fixed" ? { fix_cites_task: false } : {}) });
 
 test("W1-T12425 criterion 1: each measurable verdict row gives one outcome row: reverted, followup_fixed, or clean once the window has passed", () => {
   const rows = verdictOutcomeRows(VERDICT_ROWS, DUMP, { now: NOW, recorded: new Set() });
