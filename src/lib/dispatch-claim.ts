@@ -376,7 +376,13 @@ export function gitDispatchClaimReserver(deps: ClaimGitDeps): DispatchClaimReser
       const minted = deps.run(["commit-tree", tree, "-p", expect, "-m", message]);
       if (minted.status !== 0) return renewalUnreachable(minted);
       assertClaimRefPushAllowed(deps.run, ref);
-      return renewalOutcome(deps.run(renewalPushArgs(ref, expect, minted.stdout.trim())), minted.stdout.trim());
+      const sha = minted.stdout.trim();
+      const pushed = deps.run(renewalPushArgs(ref, expect, sha));
+      // A transport error can lose the response after origin accepted the commit.
+      if (pushed.status !== 0 && holderFromLsRemote(deps.run(["ls-remote", "origin", ref])) === sha) {
+        return { outcome: "renewed", sha };
+      }
+      return renewalOutcome(pushed, sha);
     },
   };
 }
@@ -591,7 +597,12 @@ export function gitDispatchClaimReserverAsync(deps: ClaimGitDepsAsync): Dispatch
       const minted = await deps.run(["commit-tree", tree, "-p", expect, "-m", message]);
       if (minted.status !== 0) return renewalUnreachable(minted);
       await assertClaimRefPushAllowedAsync(deps.run, ref);
-      return renewalOutcome(await deps.run(renewalPushArgs(ref, expect, minted.stdout.trim())), minted.stdout.trim());
+      const sha = minted.stdout.trim();
+      const pushed = await deps.run(renewalPushArgs(ref, expect, sha));
+      if (pushed.status !== 0 && holderFromLsRemote(await deps.run(["ls-remote", "origin", ref])) === sha) {
+        return { outcome: "renewed", sha };
+      }
+      return renewalOutcome(pushed, sha);
     },
   };
 }
