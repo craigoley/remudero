@@ -2042,6 +2042,14 @@ export interface components {
       detail?: string;
       incompleteContextIds?: (string)[];
     };
+    /** What an operator-agent write answers -- `ok`, with the id and the new state of what it wrote. */
+    OperatorAgentWriteResult: {
+      ok: unknown;
+    };
+    /** A GET /v1/analytics body this contract names but does not describe field by field -- the full snapshot, or any `projectionVersion` other than benchmark-quality-v1 and routing-pool-v1. */
+    OtherAnalyticsProjection: {
+      version?: "ability-map-v1" | "console-signals-v1" | "console-v1" | "eval-card-v1" | "goals-v1" | "judge-calibration-v1" | "routing-daily-v1" | "usage-v1" | "usage-v2" | "work-integrity-v1";
+    };
     OperatorAgentProposalRegistration: {
       proposal: OperatorAgentProposal;
     };
@@ -7683,7 +7691,7 @@ export interface paths {
   "/v1/analytics": {
     get: {
       responses: {
-          "200": (BenchmarkQualityProjection) | (RoutingPoolProjection);
+          "200": (BenchmarkQualityProjection) | (RoutingPoolProjection) | (OtherAnalyticsProjection);
           "401": Error;
           "403": Error;
         };
@@ -8004,8 +8012,8 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
-          "201": undefined;
+          "200": OperatorAgentWriteResult;
+          "201": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8207,8 +8215,8 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
-          "201": undefined;
+          "200": OperatorAgentWriteResult;
+          "201": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8219,7 +8227,7 @@ export interface paths {
   "/v1/operator-agent/proposals/decision": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8231,7 +8239,7 @@ export interface paths {
   "/v1/operator-agent/proposals/outcome": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8250,7 +8258,7 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentSettingsResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8386,7 +8394,7 @@ export interface paths {
   "/v1/operator-agent/experiments/rollback": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;

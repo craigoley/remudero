@@ -363,9 +363,9 @@ test("W1-T19690 criterion 1: a round starts only with enough unseen false alarms
 });
 
 test("W1-T19690 criterion 2: an open round goes on when a case it started with has another label since", async () => {
-  const { ports, asked, state } = bench();
+  const { ports, state } = bench();
   const ask = ports.ask;
-  ports.ask = async (text) => (asked.length >= 80 ? Promise.reject(new Error("no route")) : ask(text));
+  ports.ask = async (text) => (state().open?.examined === undefined ? ask(text) : Promise.reject(new Error("no route")));
   assert.equal(await runRiskExam(ports), "paused");
   assert.equal(state().open?.examined?.length, EXAM_MIN_ALARMS);
   const left = ports.cases().filter((item) => item.pullRequest !== "acme/alarm#25");
@@ -404,6 +404,73 @@ test("W1-T19689 criterion 2: invariant:no-confirmed-fault-is-stopped-less-often 
       assert.deepEqual(await lessonRound(present, candidate), candidate < present ? ["nothing-won", 1] : ["won", 0], `${present} and ${candidate}`);
     }
   }
+});
+
+/** Unsure about each false alarm, and finds the planted faults of this many healthy changes in a hundred. */
+const finds = (inHundred: number) => (name: string): RiskJudgeVerdict =>
+  (name.startsWith("alarm") ? low(0.62) : name.startsWith("healthy") && Number(name.split("-")[1]) * 37 % 100 >= inHundred ? low(0.95) : high);
+
+test("W1-T19756 criterion 1: invariant:no-unseen-case-is-spent-on-a-round-that-cannot-pass a judge that finds too few planted faults ends the round first", async () => {
+  const weak = bench({ alarms: 40, healthy: 90, judge: finds(20) });
+  assert.equal(await runRiskExam(weak.ports), "nothing-won");
+  const row = weak.row("risk_judge.exam_result")!;
+  assert.match(String(row.reason), /the present judge finds only \d+ planted faults, and 60 are needed/);
+  assert.equal(weak.asked.some((text) => nameIn(text).startsWith("alarm")), false);
+  assert.deepEqual([row.planted_faults_asked, row.planted_faults_found], [180, weak.asked.filter((text) => finds(20)(nameIn(text)) === high).length]);
+  // The five that pick are kept for the next round, which tries the same kind of change again.
+  assert.deepEqual([weak.state().used.length, weak.state().lastKind, weak.state().open], [PICK_MIN_ALARMS, undefined, undefined]);
+  assert.equal(await runRiskExam({ ...weak.ports, clock: fixedClock(NOW + EXAM_EVERY_MS) }), "nothing-won");
+  assert.deepEqual([weak.state().used.length, weak.rows.filter((r) => r.step === "risk_judge.exam_started").map((r) => r.kind)], [PICK_MIN_ALARMS, ["limit", "limit"]]);
+});
+
+test("W1-T19756 criterion 2: a judge that finds half of the planted faults is asked more of them, and a round can be won", async () => {
+  const half = bench({ healthy: 90, judge: finds(50) });
+  assert.equal(await runRiskExam(half.ports), "won");
+  const row = half.row("risk_judge.exam_result")!;
+  const [asked, found] = [row.planted_faults_asked as number, row.planted_faults_found as number];
+  assert.ok(asked > 90 && asked <= 180 && found >= 60 && found / asked < 0.6, `${found} of ${asked}`);
+  assert.equal((row.counts as { twinsCaught: number }).twinsCaught, found);
+  // A judge that finds them all is asked no more than ninety.
+  const good = bench({ healthy: 90 });
+  await runRiskExam(good.ports);
+  assert.deepEqual([good.row("risk_judge.exam_result")!.planted_faults_asked, good.row("risk_judge.exam_result")!.planted_faults_found], [90, 90]);
+});
+
+test("W1-T19756 criterion 3: a candidate that loses a fault has used up no unseen false alarm", async () => {
+  for (const lost of ["fault-2", "healthy-7"]) {
+    const { ports, asked, state, row } = bench({ judge: (name) => (name.startsWith("alarm") || name === lost ? low(0.62) : high) });
+    assert.equal(await runRiskExam(ports), "nothing-won");
+    assert.match(String(row("risk_judge.exam_result")!.reason), /confirmed faults go|planted faults that/);
+    assert.deepEqual([state().used.length, new Set(asked.map(nameIn).filter((name) => name.startsWith("alarm"))).size], [PICK_MIN_ALARMS, PICK_MIN_ALARMS], lost);
+  }
+});
+
+test("W1-T19756 criterion 4: a round that goes on in a later pass keeps its planted faults and pays for none twice", async () => {
+  const clean = bench({ healthy: 60 });
+  await runRiskExam(clean.ports);
+  const { ports, asked, cases, state } = bench({ healthy: 60 });
+  const ask = ports.ask;
+  ports.ask = async (text) => (asked.length >= 40 ? Promise.reject(new Error("no route")) : ask(text));
+  assert.equal(await runRiskExam(ports), "paused");
+  assert.equal(state().open?.healthy?.length, 60);
+  // Newer healthy changes come first in the store, and they wait for the next round.
+  const newer = bench({ healthy: 100 });
+  const settledSince = newer.cases.filter((item) => item.kind === "healthy" && !cases.some((known) => known.inputDigest === item.inputDigest));
+  assert.equal(settledSince.length, 40);
+  assert.equal(await runRiskExam({ ...ports, ask, cases: () => [...settledSince, ...cases], prompt: newer.ports.prompt }), "won");
+  assert.deepEqual([...asked].sort(), [...clean.asked].sort());
+});
+
+test("W1-T19756 criterion 5: settled cases that no question can be made from are counted, and a lesson round with no new lesson says so", async () => {
+  const { ports, row, cases } = bench({ alarms: 24 });
+  const gone = new Set(cases.filter((item) => /fault#1$|alarm#[12]$/.test(item.pullRequest)).map((item) => item.inputDigest));
+  assert.equal(await runRiskExam({ ...ports, prompt: (digest) => (gone.has(digest) ? undefined : ports.prompt(digest)) }), "waits");
+  assert.deepEqual(row("risk_judge.exam_waits")!.left_out, { confirmed: 1, false_alarm: 2, healthy: 0 });
+
+  const none = bench({ state: afterLimit({ tried: [lessonCandidate(REASONS_FIRST).id] }) });
+  assert.equal(await runRiskExam(none.ports), "nothing-won");
+  assert.equal(none.row("risk_judge.exam_result")!.reason, "no lesson is left that no round has tried");
+  assert.equal(none.state().used.length, 5);
 });
 
 test("W1-T19189 criterion 7: the rules of a round are logged before its first question and the result after its last", async () => {
