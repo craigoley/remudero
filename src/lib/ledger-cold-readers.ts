@@ -233,6 +233,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   }),
   ...declare("full-history", READ_PORT, {
     "scripts/private-routing-daily-review.mjs": "dailyRoutingReview",
+    "scripts/codex-home-read-attribution.mjs": "readAttempts",
     "src/lib/backlog-gardener.ts": "readBacklogLedgerRecords backlogGardenSpec",
     "src/lib/ci-friction-gardener.ts": "readCiFrictionLedgerRecords",
     "src/lib/config-gardener.ts": "readConfigGardenLedgerRows buildConfigInventory",
