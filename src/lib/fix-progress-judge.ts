@@ -993,7 +993,13 @@ const newestRoundIndex = (ledger: readonly Record<string, unknown>[], taskId: st
 /** The ruling of the task's newest fix.done at this head, whatever it is; the sweep reads live inputs only for a ruling
  *  that waits on them, before it asks {@link priorRoundHold} whether one changed. */
 export function priorRoundRuling(ledger: readonly Record<string, unknown>[], taskId: string | undefined, headSha: string): string | undefined {
-  return stringValue(ledger[newestRoundIndex(ledger, taskId, headSha)]?.fix_outcome);
+  return roundRuling(ledger[newestRoundIndex(ledger, taskId, headSha)]);
+}
+/** W1-T19603: what a finished round waits for. A scope request that the harness reran as a flake (W1-T9561) keeps
+ *  `fix_outcome: NEEDS_SCOPE` on its row, but no amendment was asked for, so none can answer it: it waits as the flake it
+ *  was treated as. */
+function roundRuling(done: Record<string, unknown> | undefined): string | undefined {
+  return done?.flake_claim_source === "scope-rerouted" ? "FLAKE" : stringValue(done?.fix_outcome);
 }
 /** W1-T15900: true when the NEEDS_SCOPE round ending at `doneIndex` found every path it asked for already in the task's
  *  files: fix.ts's own `already-declared` answer, or the amendment writer refusing the ask as `already-declared`. Any
@@ -1022,7 +1028,7 @@ export function priorRoundHold(ledger: readonly Record<string, unknown>[], facts
   if (facts.taskId === undefined) return undefined;
   const doneIndex = newestRoundIndex(ledger, facts.taskId, facts.headSha);
   const done = ledger[doneIndex];
-  const outcome = done?.fix_outcome;
+  const outcome = roundRuling(done);
   if ((outcome !== "NEEDS_SCOPE" && outcome !== "FLAKE") || typeof done?.ts !== "string") return undefined;
   const since = done.ts, sinceMs = Date.parse(since);
   if (!Number.isFinite(sinceMs)) return undefined;
