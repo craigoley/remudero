@@ -51,6 +51,8 @@ export interface DaemonMemoryFields {
   external_bytes: number;
   array_buffers_bytes: number;
   heap_size_limit_bytes: number;
+  /** The MALLOC_ARENA_MAX override for this process, or "default" when unset. */
+  mem_malloc_arena_max: string;
   /** /proc/self/status VmSwap: THIS process's pages in swap. */
   vm_swap_bytes?: number;
   /** Present only when /proc/self/status could not be read or carried no VmSwap line. */
@@ -217,6 +219,7 @@ export function sampleDaemonMemory(sources: DaemonMemorySources): DaemonMemoryFi
     external_bytes: usage.external,
     array_buffers_bytes: usage.arrayBuffers,
     heap_size_limit_bytes: sources.heapStatistics().heap_size_limit,
+    mem_malloc_arena_max: process.env.MALLOC_ARENA_MAX ?? "default",
     ...sampleProcSwap(read, sources.procStatusPath ?? "/proc/self/status"),
     ...sampleCgroupMemory(read, sources.cgroupRoot ?? "/sys/fs/cgroup"),
     active_workers: workload.active_workers,

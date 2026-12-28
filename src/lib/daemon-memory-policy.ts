@@ -1293,6 +1293,8 @@ export function reclaimLedgerFields(record: SlackReclaimRecord | undefined): Rec
     reclaim_pool: record.pool,
     reclaim_rss_before_bytes: record.rss_before_bytes,
     reclaim_rss_after_bytes: record.rss_after_bytes,
+    ...(record.swap_before_bytes !== undefined ? { reclaim_swap_before_bytes: record.swap_before_bytes } : {}),
+    ...(record.swap_after_bytes !== undefined ? { reclaim_swap_after_bytes: record.swap_after_bytes } : {}),
     reclaim_container_before_mib: record.container_before_mib,
     reclaim_container_after_mib: record.container_after_mib,
     reclaim_host_before_mib: record.host_before_mib,
