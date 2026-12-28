@@ -335,8 +335,18 @@ test("W1-T16910 criterion 4: a record-backed guard is never refused, and a recor
   // The verdicts origin/main returns for these inputs (measured there): the body's own block is judged, as before.
   const expected = {
     ok: false, defect: "grep-proof-target-missing",
-    message: `criterion 1's grep proof names \`${T13418_TEST}\`, which does not exist at this head. The path is absent, not the ` +
+    defects: T13418_ACCEPTANCE.slice(0, 3).map((criterion, index) => ({
+      criterion: index + 1,
+      proof: criterion.proof,
+      defect: "grep-proof-target-missing",
+      why: `criterion ${index + 1}'s grep proof names \`${T13418_TEST}\`, which does not exist at this head. ` +
+        "The path is absent, not the criterion failed — it is likely stale (renamed or removed since this body was written). " +
+        "Point the proof at the file's current path.",
+    })),
+    message: T13418_ACCEPTANCE.slice(0, 3).map((_, index) =>
+      `criterion ${index + 1}'s grep proof names \`${T13418_TEST}\`, which does not exist at this head. The path is absent, not the ` +
       "criterion failed — it is likely stale (renamed or removed since this body was written). Point the proof at the file's current path.",
+    ).join(" "),
   };
   const unread = gateOn(actions, opsBody, `run-${T13418}-1797200000000`, false);
   assert.deepEqual(unread, expected);

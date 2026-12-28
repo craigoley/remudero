@@ -1094,6 +1094,12 @@
       "grepHint": "panel-graph.ts comment forensics"
     },
     {
+      "path": "docs/forensics/parked-pr-close-and-rebuild-cross-pass-guard.md",
+      "title": "forensics/parked-pr-close-and-rebuild-cross-pass-guard",
+      "summary": "",
+      "grepHint": "forensics/parked-pr-close-and-rebuild-cross-pass-guard"
+    },
+    {
       "path": "docs/forensics/pending-review-owner-unknown.md",
       "title": "Classify stuck pending review holds by owner identity before choosing a remedy",
       "summary": "The sweep gives the same wait reason for an incomplete owner record and an owner on another host.",

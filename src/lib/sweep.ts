@@ -12394,7 +12394,7 @@ export function ciShardRedNamingNoOwnedFile(
   changedFiles: readonly string[] | undefined,
 ): { check: string; path: string } | undefined {
   if (changedFiles === undefined || changedFiles.length === 0) return undefined;
-  const normalize = (path: string) => path.replace(/^(?:\.\/)+/, "");
+  const normalize = (path: string) => path.replace(/^(?:##\[error\])?(?:\.\/)*/, "");
   const owned = new Set(changedFiles.map(normalize));
   const aggregators = new Set([CI_GATE_CHECK_NAME, ...CI_MATRIX_AGGREGATORS.map((a) => a.aggregator)]);
   const shards = failures.filter((f) => !aggregators.has(f.name));
@@ -33511,15 +33511,16 @@ async function runSweepPinned(
         !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr) ?? ""}@${pr.headSha}`) &&
         !dispatchCauseHolds.get(pr.prNumber)) {
       let contractRevision: string | undefined;
-      let readable = true;
       // A run-unfiled PR's task is synthetic (`PR-<n>`): its body, not a plan record, is the contract it read.
       try {
         contractRevision = pr.taskId === undefined || /^PR-\d+$/.test(fixLedgerTaskIdFor(pr)) ? undefined
           : deps.readTaskContractRevision?.(pr.taskId);
       }
-      catch (error) { readable = false; deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) }); }
-      const held = readable ? fixSeedRead(ledgerLines, pr, deps.runId,
-        { headSha: pr.headSha, contractRevision, bodySha256: standDownBodySha, checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] }) : undefined;
+      catch (error) {
+        deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
+      }
+      const held = fixSeedRead(ledgerLines, pr, deps.runId,
+        { headSha: pr.headSha, contractRevision, bodySha256: standDownBodySha, checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] });
       const conflictHold = held?.hold?.site === "rung.strike" && held.hold.reason === CONFLICT_REPAIR_HANDOFF_REASON;
       const conflictHandoff = disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && conflictHold;
       const heldUnderMain = conflictHold && held?.hold?.at !== undefined ? ledgerLines.find(row => row.step === "sweep.disposed" &&
@@ -35674,7 +35675,8 @@ async function runSweepPinned(
               }
               // W1-T15123: a ci-shard tsc red naming only files this PR did not change is not the PR's own red — a fix round cannot touch the
               // named file, so it would spend a strike on nothing. One row per head names the check and the unowned path; no round opens.
-              const unownedShardRed = isBlockedCi(pr) ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
+              // While main is green its types check, so this PR broke that file: its own red, which a fix round can repair.
+              const unownedShardRed = isBlockedCi(pr) && mainLatestRun?.state !== "green" ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
               if (unownedShardRed !== undefined) {
                 if (!ledgerLines.some((line) => line.step === CI_SHARD_UNOWNED_RED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
                     line.check_name === unownedShardRed.check)) {
