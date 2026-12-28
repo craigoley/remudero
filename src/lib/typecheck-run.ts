@@ -29,7 +29,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writ
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { compilerBudget, compilerEnvironment } from "./compiler-budget.js";
+import { compilerBudget, compilerEnvironment, compilerReservationBytes } from "./compiler-budget.js";
 import { systemClock, type Clock } from "./clock.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle, type InflightLockInfo } from "./inflight-lock.js";
 import { appendProducerLedger } from "./ledger.js";
@@ -367,6 +367,9 @@ function runHeldTypecheck(
 ): number {
   const cold = !prepared.warm, inParts = prepared.passes.length > 1;
   const peak = typecheckAdmissionPeak(root, !cold);
+  const parentRss = process.memoryUsage().rss;
+  const scratchBytes = inParts ? TYPECHECK_OUTPUT_BYTES : 1024 ** 2;
+  const reservation = prepared.where === "plain" ? peak : compilerReservationBytes(peak, parentRss, scratchBytes);
   held?.beat();
   // W1-T15169: a holder waiting for its admission keeps beating, so no waiter reads it as gone.
   const testSlot = held === undefined ? opts.testSlot : { ...opts.testSlot, sleep: beatingSleep(held.beat, opts.testSlot?.sleep ?? sleepSync) };
@@ -374,13 +377,13 @@ function runHeldTypecheck(
   try {
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, never on a slot count.
     slot = opts.acquireSlot ? opts.acquireSlot(NPM_TYPECHECK_SLOT_LABEL)
-      : cold ? acquireTestSlot(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: peak, ...testSlot })
-      : staticLease(admitStaticWork(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: peak, ...testSlot }));
+      : cold ? acquireTestSlot(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: reservation, ...testSlot })
+      : staticLease(admitStaticWork(NPM_TYPECHECK_SLOT_LABEL, { memoryBytes: reservation, ...testSlot }));
     if (!testSlotExecutionAllowed(slot)) {
       log(JSON.stringify({ step: "typecheck.not_run", note: slot.note }));
       return 75;
     }
-    const budget = prepared.where === "plain" ? undefined : compilerBudget(testSlot?.memoryBytes ?? peak);
+    const budget = prepared.where === "plain" ? undefined : compilerBudget(testSlot?.memoryBytes ?? reservation, parentRss, scratchBytes);
     if (prepared.where !== "plain" && budget === undefined) {
       log("typecheck: reservation cannot hold parent, scratch and compiler; check not run");
       return 75;
