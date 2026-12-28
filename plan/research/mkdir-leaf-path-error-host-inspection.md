@@ -27,6 +27,22 @@ The following read-only observations describe this worker namespace only:
 Absence in this namespace cannot identify the historical rejecting ancestor.
 No mkdir, chmod, unit edit or host repair was attempted.
 
+Reinspection on 2026-12-28 at checkout HEAD
+`30871341c72ece7a5079e51c60cca1b4d60810cb` confirms the same namespace limit.
+`stat` was also run against each remaining component (`.cache`, `remudero`,
+`gh-broker`, and `cache`); each returned ENOENT under the missing account path.
+The successful `/` and `/home` observations above provide the positive control
+for those reads. They do not prove an affected-host refusal at
+`/home/craigoleyagent`.
+
+The supplied extract was re-read in full: 416 parsed rows, all tagged
+`dee2ff541e38`, newest timestamp as above. Literal searches across all parsed
+rows found no `namei -l` or `owner=` output. The positive evidence is the
+`report.followups` row naming the investigation and embedded reports naming
+the leaf; neither supplies component metadata. The extract covers a later
+November–December window, not the October failure itself. There is no basis
+here to select a rejecting component or assign it an owner, mode, type or mount.
+
 ## Service environment
 
 The failing service's HOME, uid and installed Environment lines are **not
@@ -39,6 +55,16 @@ groups=1000(node)`; this is the worker identity, not the failing service identit
 installer. Its unit template contains no Environment assignments; that source
 template is not evidence of the installed unit, manager environment or drop-ins.
 No actual service Environment output is available to quote.
+
+The reinspection again returned `systemctl: command not found` for the
+read-only service query above; `launchctl print
+gui/1000/remudero-gh-read-broker` also returned `launchctl: command not found`.
+The latter uses this worker's uid solely to check the local service view;
+it does not identify a service domain on the affected host. Literal searches
+of the same 416 parsed evidence rows found no `uid=` or `Environment=` output.
+An absent Environment result is not an empty installed Environment setting.
+The failing service's HOME and uid therefore remain unobserved, and no
+installed unit Environment lines can be transcribed from this evidence.
 
 The production cache producer is `ghReadCacheRoot` in
 `src/lib/gh-read-broker-client.ts:58-59`: nonempty RMD_GH_CACHE_HOME, then
