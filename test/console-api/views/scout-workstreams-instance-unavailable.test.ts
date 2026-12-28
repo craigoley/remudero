@@ -22,12 +22,12 @@ function fleet(t: TestContext) {
   const clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
   const ledgerPath = join(core.ledgerDir, "ledger.ndjson");
   const log = (step: string, extra: Record<string, unknown> = {}) =>
-    appendLedger(ledgerPath, { ts: clock.iso(), run_id: "serve", step, ...extra });
+    appendLedger(ledgerPath, { ts: clock.iso(), run_id: "serve", task_id: "SERVE", step, ...extra });
   const install = (instance: typeof core, dependsOn: string[] = []) => {
     mkdirSync(instance.ledgerDir, { recursive: true });
     mkdirSync(dirname(instance.planPath), { recursive: true });
     writeFileSync(instance.planPath, `- id: ${instance.name.toUpperCase()}-T1\n  title: a task\n  repo: ${instance.repo}\n  type: implement\n  depends_on: ${JSON.stringify(dependsOn)}\n  status: queued\n`);
-    appendLedger(join(instance.ledgerDir, "ledger.ndjson"), { ts: clock.iso(), run_id: "daemon", step: "daemon.tick" });
+    appendLedger(join(instance.ledgerDir, "ledger.ndjson"), { ts: clock.iso(), run_id: "daemon", task_id: "DAEMON", step: "daemon.tick" });
   };
   install(core);
   switchViewsOn(core.ledgerDir, [WORKSTREAMS_VIEW_NAME]);
