@@ -25796,7 +25796,8 @@ export interface CiLearningCadenceRunnerResult extends CiLearningCadenceRunResul
 export function ciLearningDestinationDeps(stateRoot: string, checkoutRoot: string, runId: string): CiLearningDestinationFiling {
   const log = (step: string, fields: Record<string, unknown> = {}) => appendLedger(join(stateRoot, "state", LEDGER_FILENAME), { run_id: runId, task_id: "DAEMON", step, ...fields });
   const minter = ciLearningTaskIdMinter(checkoutRoot, log);
-  return { stateRoot, repoRoot: checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason) };
+  return { stateRoot, repoRoot: checkoutRoot, log, mintTaskId: minter.async, releaseTaskId: async (taskId, reason) => minter.releaseAsync?.(taskId, reason),
+    renderShard: ciLearningShardYaml, recordVerdict: ciLearningRecordVerdict };
 }
 
 /** THE SCHEDULED CI-LEARNING RUNG (W1-T3324) — extracted so the daemon's arm and a test drive the SAME body, and so the four defects below are pinned by a

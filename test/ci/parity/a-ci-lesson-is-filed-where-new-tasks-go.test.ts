@@ -53,6 +53,7 @@ function filing(dir: string, land = landing()) {
     stateRoot: dir, repoRoot: dir, log: () => {}, land,
     mintTaskId: async (branch: string) => `W1-T${96000 + minted.push(branch)}`,
     releaseTaskId: async (id: string) => released.push(id),
+    renderShard: ciLearningShardYaml, recordVerdict: ciLearningRecordVerdict,
   } };
 }
 
