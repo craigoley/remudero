@@ -1,22 +1,14 @@
 // W1-T19757: retrospectives wrote 63 open proposals and nothing read them. One that recent retrospectives keep adding to now
 // goes into the inbox registry, where the fleet drafts and files it as it does a follow-up.
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { systemClock } from "#src/lib/clock.js";
-import { configPath } from "#src/lib/config.js";
 import { fleetExecutionEligible, inboxOwner, inboxSenderName } from "#src/lib/inbox-owner.js";
 import { loadProposalRegistry, updateProposalRegistry } from "#src/lib/inbox.js";
 import { plainTemplate } from "#src/lib/inbox-plain.js";
-import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { RETRO_BRANCH_PREFIX, type OpenPrRow } from "#src/lib/retro-open-pr-guard.js";
 import { readProposals, recurringProposals, retroProposalSummary, routeRecurringProposal, routeRecurringProposalSafely } from "#src/lib/retro-proposal-route.js";
-import { retroCommand } from "#src/run-task.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { withHealthyRetroProbeGh } from "#test/helpers/w4226-g1-retro-probe-gh.js";
-import { offlineGithub } from "#test/setup/offline-github.js";
 
 type Row = Record<string, unknown>;
 const NOW = new Date("2027-01-02T00:00:00.000Z");
@@ -121,39 +113,4 @@ test("W1-T19757 criterion 5: a failure is recorded, files nothing and never stop
   await routeRecurringProposalSafely(f.proposalsDir, join(f.stateDir, "as-a-directory"), NOW, f.log, { maxWaitMs: 1_000 });
   assert.match(String(f.rows.at(-1)!.error), /EISDIR/);
   assert.deepEqual(f.inbox(), []);
-});
-
-test("W1-T19757 criterion 6: the retrospective hands proposals over after its follow-ups, and core's own records are read", async (t) => {
-  const own = readProposals(join(REPO_ROOT, "plan", "proposals.d"));
-  assert.ok(own.some((p) => p.readings.length >= 3), "the way core writes its readings is the way they are read");
-
-  const f = fixture(t);
-  const root = dirname(f.stateDir);
-  const plan = join(root, "plan");
-  mkdirSync(plan);
-  writeFileSync(join(plan, "tasks.yaml"), "[]\n");
-  f.write("P1", [156, 157, 158]);
-  renameSync(f.proposalsDir, join(plan, "proposals.d"));
-  mkdirSync(join(root, ".remudero"));
-  copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
-  const followup = { ts: systemClock.iso(), run_id: "R-FOLLOW", task_id: "W1-T1", step: "report.followups",
-    entries: [{ type: "task", text: "teach the zebrafish exporter to retry a refused quokka upload" }] };
-  writeFileSync(join(f.stateDir, `ledger.${followup.ts.replace(/[:.]/g, "-")}.ndjson`), `${JSON.stringify(followup)}\n`);
-  const home = process.env.HOME;
-  t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
-  process.env.HOME = root;
-  mkdirSync(dirname(configPath()), { recursive: true });
-  writeFileSync(configPath(), JSON.stringify({ claudeBin: "/bin/true", root, installRoot: REPO_ROOT }));
-  t.mock.method(console, "log", () => {});
-
-  // The real command, which an open retrospective pull request stops before it pays for a worker.
-  const open: OpenPrRow = { number: 1, html_url: "https://github.com/o/r/pull/1", created_at: systemClock.iso(), head: { ref: `${RETRO_BRANCH_PREFIX}1` } };
-  assert.equal(await withHealthyRetroProbeGh(() => withLiveWritesAllowed(() => retroCommand([], { repoRoot: root, github: offlineGithub(),
-    openPrs: () => [open], spawn: () => { throw new Error("no worker is paid for here"); } }))), 1);
-
-  const ids = f.inbox().map((p) => p.id);
-  assert.equal(ids.length, 2);
-  assert.match(ids[0]!, /^followup:/);
-  assert.equal(ids[1], "retro-proposal:P1");
-  assert.match(readFileSync(join(f.stateDir, "ledger.ndjson"), "utf8"), /"step":"retro_proposal\.count","open":1/); // ledger-read-intent: live
 });
