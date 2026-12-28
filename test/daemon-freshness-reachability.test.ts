@@ -59,10 +59,6 @@ test("REACHABILITY: daemonCommand WIRES checkFreshness into the deps it hands ru
     // And it is CALLABLE and returns the loop's own contract — not merely present.
     const verdict = await captured.checkFreshness!();
     assert.equal(verdict.stale, false, "under the CI guard it fails safe rather than bouncing the daemon");
-
-    // runInstall stays deliberately unwired — serviceFreshnessGate already runs ensureInstallFresh
-    // on every boot, which is the path a restart is guaranteed to take.
-    assert.equal(captured.runInstall, undefined, "runInstall is intentionally NOT wired");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;

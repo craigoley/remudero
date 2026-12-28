@@ -142,8 +142,7 @@ import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, fresh
   type DerivedDrainWait, type DrainWaitLane, type FreshnessRebuildHandoff, type FreshnessRebuildState, type PendingFreshnessRebuild } from "./deployer.js";
 import { predictRecycleWaitRuns, recycleWaitAdmits, soonestRecycleWaitRun, type RecycleWaitInput } from "./recycle-wait-admission.js";
 import { recycleLetsBuildsStay } from "./recycle-yield.js";
-import { evaluatePauseTier, isRecyclePauseDetail, type PauseTier, type PauseTierInput } from "./fleet-control.js";
-import { createFleetAccountEpisode, redactedAccountLabel, type FleetAccountDivergence, type FleetAccountPair } from "./account-usage.js";
+import { isRecyclePauseDetail } from "./fleet-control.js";
 import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT, UnreadableUsageEpisode } from "./headroom.js";
 import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372). This module never shells GitHub itself.
@@ -1229,10 +1228,10 @@ export type DaemonFreshnessNotStale =
   | { arm: "up_to_date" }
   | { arm: "immaterial"; oldSha: string; newSha: string; basis?: "closure" | "prefix"; outsideClosure?: number; closureUnreadable?: string };
 
-/** Boot sha versus origin/main (W1-T126); `stale` carries both. `installNeeded` installs changed manifest/lockfile before restart (W1-T151). */
+/** Boot sha versus origin/main (W1-T126); `stale` carries both. Every boot installs, so a restart needs no install here. */
 export type DaemonFreshness =
   | { stale: false; notStale?: DaemonFreshnessNotStale }
-  | { stale: true; oldSha: string; newSha: string; installNeeded?: boolean; changes?: readonly DeployWorthChange[];
+  | { stale: true; oldSha: string; newSha: string; changes?: readonly DeployWorthChange[];
       /** The tree was behind before this reading could say so (a live edit held it, live-edit-ladder.ts). */
       staleSinceMs?: number;
       /** W1-T11327: a requested restart in place, whose sha pair is this process's own boot sha twice. */
@@ -1858,9 +1857,7 @@ export interface DaemonDeps {
   planTaskMover?: PlanTaskMover;
   /** W1-T14865: ops catalog repo, GET-only API and escalation ports for stalled red required checks. Absent, nothing is watched. */
   opsPullRequestWatch?: OpsPullRequestWatch;
-  /** W1-T11600: optional parsed shadow catalog, never a dispatch source. Absent preserves the single-plan path. */
-  secondaryPlanForShadow?: Plan | null;
-  /** W1-T11769: once-per-tick, completed-state-only shadow source; replaces {@link secondaryPlanForShadow}, never awaited. */
+  /** W1-T11769: once-per-tick, completed-state-only shadow source, never awaited. */
   secondaryCatalogShadowSource?: () => OpsCatalogShadowInput | undefined;
   /** W1-T11769: the origin/main commit of the primary plan, read once per tick. `undefined` means the commit is unknown. */
   primaryPlanCommit?: () => string | undefined;
@@ -1968,8 +1965,6 @@ export interface DaemonDeps {
   readOrphanRunBranchEvidence?: () => OrphanRunBranchEvidence | undefined;
   /** DrainDeps.readClosedRunBranchPrs raw `<head-ref>\t<unmerged>` rows, lazy for held refs (W1-T9482). Await before selection; absent/failing keeps refs blocking (W1-T14233). */
   readClosedRunBranchPrs?: () => string | Promise<string>;
-  /** W1-T2286: DrainDeps' {@link ObservedScopeByTask} shared by packing and partitioning; absent, both use the empty union. */
-  observedByTask?: ObservedScopeByTask;
   /** Open-PR scope (lib/observed-overlap.ts) read once per selection; absent/undefined (unreadable) changes nothing and writes no `dispatch.overlap_shadow`. */
   observedOpenPrScope?: () => ObservedOpenPrScope | undefined;
   /** `sweep.observedOverlap.mode`: `enforce` holds what the shadow names. Absent or throwing reads `shadow`. */
@@ -1980,8 +1975,6 @@ export interface DaemonDeps {
   onCircuitBreak?: (task: Task) => void;
   /** W1-T4025: repeated attributable lifetime work is a pressure signal, not a terminal cap. Selection consults it; it never refuses a task. */
   isLifetimeCapExceeded?: (taskId: string) => boolean;
-  /** Legacy observation hook for callers that still record the pressure sensor. */
-  onLifetimeCapExceeded?: (task: Task) => void;
   /** Async adaptive judge/follow-up route, flushed after the current selection/dispatch settles. */
   onLifetimePressure?: (tasks: readonly Task[]) => Promise<void>;
   /** Cost governor: defined means idle deferral. Re-read before each dispatch for unledgered lane spend; never gate sweeps (W1-T317, W1-T342). */
@@ -2018,8 +2011,6 @@ export interface DaemonDeps {
   beginSelectionPass?: NextRunnableOpts["beginSelectionPass"];
   /** W1-T3959: bounded durable terminal-refusal records, read once per selection pass. Missing/unreadable state is an empty map (fails open). */
   readTerminalPreDispatchRefusalRevisions?: () => ReadonlyMap<string, string>;
-  /** Called once per task excluded because its own read is indeterminate. */
-  onIndeterminate?: (task: Task) => void;
   adoptRunChildren?: () => AdoptedRunChild[];
   /** W1-T9114: detached review/fix placement; default is sweep.ts's installed detached-work host mode, else off. */
   detachedWorkMode?: () => DetachedWorkMode;
@@ -2058,11 +2049,6 @@ export interface DaemonDeps {
     limitPct: number;
     resetsAt: string;
   }) => void | Promise<void>;
-  /** W1-T10381: identities of the fleet credential store and host login. Present, `daemon.headroom` names the store account as a redacted `account`, and a
-   * store at reserve beside a different host account with headroom is one divergence episode. Nothing is copied; a throw is ledgered. */
-  readFleetAccounts?: () => FleetAccountPair | undefined;
-  /** Called at most once per (store uuid, host uuid) episode, besides the `daemon.fleet_account_diverged` row. A pure notification. */
-  onFleetAccountDivergence?: (info: FleetAccountDivergence) => void | Promise<void>;
   /** Called once per park, on the tick the ceiling forces a blind dispatch, never per tick. Re-armed when the park ends. */
   onHeadroomParkCeiling?: (info: {
     consecutiveUnreadable: number;
@@ -2111,9 +2097,6 @@ export interface DaemonDeps {
   /** W1-T14600: a managed-target job deferred for capacity past {@link TARGET_JOB_STALL_BOUND_MS}. Fires once per deferral
    *  episode in this process (the catalogue entry dedups across boots); a throw costs one row, never the loop. Optional. */
   onTargetJobStalled?: (info: TargetJobStallInfo) => void | Promise<void>;
-  /** W1-T3691 design v: notify once per stuck sha when a requested restart returns unchanged. This indicates a pinned target, never requests another restart.
-   * Production escalates like onStarvation; absent hook leaves only review.stale_reviewer_needs_human, never throws. */
-  onStaleReviewerNeedsHuman?: (info: { codeSha: string; originMainSha: string; reason: string }) => void | Promise<void>;
   /** Fleet control: a defined return means a hard STOP is in effect, and the string is the ledger and summary detail. Checked first, every tick, so it takes
    * precedence over PAUSE and wins the race if both flags are set (W1-T11, MASTER-PLAN §4A/§4B). */
   checkStop?: () => string | undefined;
@@ -2127,11 +2110,7 @@ export interface DaemonDeps {
   checkPause?: () => string | undefined;
   /** W1-T14707: `checkPause` answered from a shared read begun after the call, awaited once a cycle top's ops wait ends; absent, `checkPause` itself is read. */
   checkPauseFresh?: () => Promise<string | undefined>;
-  /** W1-T4429: the hold behind `checkPause`; absent, no governor. It calls `clearPauseHold` once at `lapsed`, `onPauseNeedsHuman` at `needs_human`. */
-  checkPauseHold?: () => PauseHoldGovernorInput | undefined;
   pauseInFlight?: () => ReadonlyArray<PauseInFlightUnit>; // W1-T12939: garden children + judge calls; absent = partial census, never drained
-  clearPauseHold?: () => void | Promise<void>;
-  onPauseNeedsHuman?: (info: { holdId: string; owner: PauseHoldOwner; expiresAt: string | null }) => void | Promise<void>;
   workerAdmissionHold?: () => WorkerAdmissionHold | undefined;
   /** W1-T17943: the workers running now, how many of them are reviews, the reviews running with or without a worker, and the tasks whose worker runs in this
    * process. A new build is held while it would take a worker a waiting review wants ({@link reviewRoomHold}). Absent, no room is kept. */
@@ -2150,9 +2129,6 @@ export interface DaemonDeps {
   taskEndsIncidents?: (taskId: string) => readonly string[] | undefined;
   /** W1-T9631: the sha the boot checkout could not reach; defaults to the entrypoint's RMD_BOOT_CHECKOUT_BLOCKED. */
   bootCheckoutBlocked?: string;
-  /** Consulted only when freshness reports an install is needed. Runs before the loop stops for restart, never after, so the relaunched process inherits a
-   * dependency tree matching `newSha`. This module stays pure; the real command wires the install (W1-T151). */
-  runInstall?: () => void;
   /** Peek pending "run this queued task now" kick markers, oldest first. Each is gated through {@link assertRunnable} and the merged projection and cleared
    * on dispatch or refusal, so an unserviced runnable kick survives (fb-1784988460437-9daa9b). */
   pendingKicks?: () => Array<DaemonKick>;
@@ -2346,9 +2322,6 @@ export interface DaemonDeps {
   /** Called exactly once, when a block classifies as a genuine blocker — one or more tasks transitively depend on the blocked task. The real command
    * escalates naming the dependents. Optional: omitted, a genuine blocker still halts the loop, it just opens no issue (W1-T46). */
   escalateBlock?: (info: { task: Task; result: RunResult; dependents: string[] }) => void | Promise<void>;
-  /** Called for a fixable genuine blocker (dependents exist, verdict names actionable evidence) before any halt; wired to the reconciler's fix rung. Omitted
-   * or out of strikes, the block falls through to the halt (W1-T174). */
-  dispatchFix?: (info: { task: Task; result: RunResult; dependents: string[] }) => void | Promise<void>;
   /** Called at most once per distinct reason per run when a dispatch throws a spawn-infrastructure error, detected by a duck-typed class tag to stay
    * decoupled from worker.ts. Content-keyed against an already-open issue (W1-T113 part iii). */
   onSpawnInfraBlocked?: (info: { task: Task; reason: string }) => void | Promise<void>;
@@ -3503,61 +3476,9 @@ export function startInterphaseReviewClock(
   };
 }
 
-export interface PauseHoldOwner {
-  pid: string;
-  host: string;
-  sessionId?: string;
-  reason?: string;
-}
-
 export interface PauseInFlightUnit { kind: string; name: string; age_ms?: number; count?: number }
 
 const PAUSE_IN_FLIGHT_UNITS_CAP = 50;
-
-export interface PauseHoldGovernorInput extends PauseTierInput {
-  /** The anchor sha, or `"local"`: a NEW hold never inherits an old hold's tier. */
-  holdId: string;
-  owner: PauseHoldOwner;
-}
-
-/** The last tier seen for ONE hold (keyed by `holdId`, process-lifetime), so a transition ledgers once. */
-export interface PauseHoldGovernorState {
-  lastTier?: PauseTier;
-}
-
-/** W1-T4429 design (ii): on a TRANSITION only, ledger `pause.<tier>`. `orphaned` leaves the hold alone; `needs_human` pages via `onPauseNeedsHuman` (a throw
- * ledgers `pause.needs_human_failed`); `lapsed` calls `clearPauseHold`. `held` ledgers nothing. Returns the tier. */
-export async function stepPauseHoldGovernor(
-  input: PauseHoldGovernorInput,
-  state: PauseHoldGovernorState,
-  deps: Pick<DaemonDeps, "clearPauseHold" | "onPauseNeedsHuman">,
-  log: (step: string, extra?: Record<string, unknown>) => void,
-): Promise<PauseTier> {
-  const tier = evaluatePauseTier(input);
-  if (tier === state.lastTier) return tier;
-  state.lastTier = tier;
-  const base = {
-    hold_id: input.holdId,
-    owner_pid: input.owner.pid,
-    owner_host: input.owner.host,
-    owner_session: input.owner.sessionId ?? null,
-    reason: input.owner.reason ?? null,
-  };
-  if (tier === "orphaned") {
-    log("pause.orphaned", base);
-  } else if (tier === "needs_human") {
-    log("pause.needs_human", { ...base, expires_at: input.expiresAt });
-    try {
-      await deps.onPauseNeedsHuman?.({ holdId: input.holdId, owner: input.owner, expiresAt: input.expiresAt });
-    } catch (e) {
-      log("pause.needs_human_failed", { ...base, error: String((e as Error)?.message ?? e) });
-    }
-  } else if (tier === "lapsed") {
-    log("pause.lapsed", { ...base, expires_at: input.expiresAt });
-    await deps.clearPauseHold?.();
-  }
-  return tier;
-}
 
 
 // ── W1-T4390: the SRE governor's SECOND enforcer ──────────────────────────────────────────────
@@ -5710,12 +5631,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // session id; it records no actor yet (W1-T7839 adds verified actor evidence), so none is invented here.
   const pauseHoldRecord = (fields: Record<string, unknown> | undefined): IdleLaneHold => {
     const detail = fields?.detail ?? fields?.reason;
-    const owner = deps.checkPauseHold?.()?.owner;
-    return {
-      ...(typeof detail === "string" ? { reason: detail } : owner?.reason !== undefined ? { reason: owner.reason } : {}),
-      ...(owner ? { pid: owner.pid } : {}),
-      ...(owner?.sessionId !== undefined ? { session_id: owner.sessionId } : {}),
-    };
+    return typeof detail === "string" ? { reason: detail } : {};
   };
   const resetIdleLaneTick = (): void => {
     idleLaneTickCause = undefined;
@@ -5948,14 +5864,12 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const releasedFilteredNamed = new Set<string>();
   // W1-T13159: the drain's own routing row, kept for this process: a held task is named once per contract, not per tick.
   const operatorBuildRouted = operatorBuildRoutedLogger(new Set(), log, preDispatchContractRevision);
-  const pauseHoldGovernorStates = new Map<string, PauseHoldGovernorState>();
   // W1-T4685: keep repeated-observation state per runDaemon, never globally across runs. Preserve per-tick `daemon.pause` for fleet-liveness.ts's
   // `HEARTBEAT_STEPS` and pause duration; the additional row's `count` answers identical-tick counts (design iii).
   const gateObservations = createGateObservationState();
   const GATE_OBSERVATION_HEARTBEAT_MS = 5 * 60_000;
   // W1-T4025: lifetime pressure is a sensor. One task per tick for the async judge; its failure never changes eligibility or holds a lane.
   const lifetimePressureTasks = new Map<string, Task>();
-  const lifetimePressureObserved = new Set<string>();
   /** W1-T14788: the tasks a decided restart leaves unjudged, recorded separately at exit. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
   /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
@@ -5984,7 +5898,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // Headroom reserve escalation dedup — the same per-episode bound as the breaker above. A sustained breach is read fresh every tick, so without this the hook
   // would fire on every idle poll. Cleared the moment a read reports the window back under the reserve (P34 (c), W1-T249).
   let headroomReserveEscalated = false;
-  const fleetAccountEpisode = createFleetAccountEpisode();
   // Share one mutable disk-headroom latch across all three phase tickers. Redeclaring it or closing over a fresh boolean would re-escalate an unresolved breach
   // at every phase transition (W1-T1082).
   const diskHeadroomLatch: { escalated: boolean } = { escalated: false };
@@ -6030,7 +5943,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       const wait = readySince === undefined ? NaN : nowMs - readySince;
       const readyWaitMs = isDispatchPickWait(wait) ? wait : undefined;
       log(DISPATCH_PICK_SCORED_STEP, dispatchPickPayload(task, site, eligible, context, picked, occupied,
-        deps.observedByTask ?? NO_OBSERVED_SCOPE, readyWaitMs));
+        NO_OBSERVED_SCOPE, readyWaitMs));
       if (readyWaitMs !== undefined) pickWaits.push(readyWaitMs);
     }
     if (pickWaits.length > SWEEP_BOUND_WINDOW) pickWaits.splice(0, pickWaits.length - SWEEP_BOUND_WINDOW);
@@ -6832,8 +6745,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   };
   let pauseEpisode: { id: string; key: string; drained: boolean } | undefined;
   let pauseEpisodeSeq = 0;
-  const logPause = (detail: string, row: Record<string, unknown>, hold: PauseHoldGovernorInput | undefined): void => {
-    const key = hold?.holdId ?? detail;
+  const logPause = (detail: string, row: Record<string, unknown>): void => {
+    const key = detail;
     const census = pauseInFlightCensus();
     if (pauseEpisode?.key !== key) pauseEpisode = { id: `${daemonClock.now()}-${++pauseEpisodeSeq}`, key, drained: false };
     const episode = pauseEpisode;
@@ -7960,10 +7873,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     if (plannedExitDrain && handoffStart) {
       measuredStandbyReady ??= handoffStart.then((attempt) => attempt?.ready() ?? false);
     }
-    // Install BEFORE the loop stops, so the relaunched process inherits deps matching the new sha (W1-T151).
-    if (freshness.installNeeded) {
-      deps.runInstall?.();
-    }
     // A pass completed since the dispatch latch (W1-T8170) or since the advance (W1-T9352) is not repeated.
     // W1-T12237: the exit starts no pass; a running pass is awaited and ends between pull requests.
     let preExitPass: FreshnessPass = "no_sweep_at_exit";
@@ -8402,20 +8311,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           verdict: result.verdict,
           transient_retries: disposition.state.transientRetries,
         });
-        return { kind: "continue" };
-      }
-      if (disposition.kind === "fixable_blocker" && deps.dispatchFix) {
-        if (signalStop) return { kind: "continue" };
-        // Route fixable evidence through the reconciler's fix rung before halting. Use the shared strike primitive, never an unbounded fix loop; exhaustion
-        // becomes a genuine blocker on a later tick (W1-T174, W1-T168).
-        blockRetryStates.set(task.id, disposition.state);
-        report("daemon.block.fixable_dispatch", {
-          task: task.id,
-          verdict: result.verdict,
-          dependents: disposition.dependents,
-          strikes: disposition.state.strikes,
-        });
-        await deps.dispatchFix({ task, result, dependents: disposition.dependents });
         return { kind: "continue" };
       }
 
@@ -9704,8 +9599,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     const paused = deps.checkPause?.();
     if (paused) {
       ticks++;
-      const pauseHold = deps.checkPauseHold?.();
-      logPause(paused, { tick: ticks, detail: paused, poll_interval_ms: pollIntervalMs }, pauseHold);
+      logPause(paused, { tick: ticks, detail: paused, poll_interval_ms: pollIntervalMs });
       sampleIdleLane(0, false);
       // W1-T4685: the SAME observation, tracked as one row instead of one line per tick — see `gateObservations`'s own comment above for why this sits BESIDE
       // the line above it, not in place of it.
@@ -9726,12 +9620,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           );
         }
       }
-      // W1-T4429 (ii): govern a structured hold's tier; (iii): reviews keep flowing beside the sleep.
-      if (pauseHold) {
-        const holdState = pauseHoldGovernorStates.get(pauseHold.holdId) ?? { lastTier: undefined };
-        pauseHoldGovernorStates.set(pauseHold.holdId, holdState);
-        await held("step_pause_hold_governor", stepPauseHoldGovernor(pauseHold, holdState, deps, log));
-      }
+      // W1-T4429 (iii): reviews keep flowing beside the sleep.
       const pauseReviewClock = (pauseReview.clock ??= startInterphaseReviewClock(deps, pollIntervalMs, log, "pause", undefined, recycleWait));
       let slept: Awaited<ReturnType<typeof sleepUntilSweepWake>>;
       try {
@@ -9954,16 +9843,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           origin_main_sha: staleReviewerAction.originMainSha,
           reason: staleReviewerAction.reason,
         });
-        // Same backstop discipline as `onStarvation`'s own catch: a failed notification costs one logged line, never the daemon's liveness.
-        try {
-          await held("on_stale_reviewer_needs_human", deps.onStaleReviewerNeedsHuman?.({
-            codeSha: staleReviewerAction.codeSha,
-            originMainSha: staleReviewerAction.originMainSha,
-            reason: staleReviewerAction.reason,
-          }));
-        } catch (e) {
-          log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
-        }
       }
     }
     // W1-T9124: a body edited with no push leaves the head-keyed status on a stale verdict; the sweep queues the
@@ -10171,27 +10050,9 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         // Emit headroom every tick in all enforcement postures. The former nested branch silently omitted armed-but-under-ceiling telemetry (2026-07-31).
         // Enforcement is unchanged. Forensics: docs/forensics/daemon.md.
         const reading = over ?? windows[0];
-        // W1-T10381: whose usage this row measured, and whether the host login has moved off it.
-        let fleetAccount: string | undefined;
-        let fleetDivergence: FleetAccountDivergence | undefined;
-        if (deps.readFleetAccounts) {
-          let pair: FleetAccountPair | undefined;
-          try {
-            pair = deps.readFleetAccounts();
-          } catch (e) {
-            log("daemon.fleet_account.unreadable", { error: String((e as Error)?.message ?? e) });
-          }
-          fleetAccount = redactedAccountLabel(pair?.store);
-          fleetDivergence = fleetAccountEpisode.observe(
-            pair,
-            over ? { window: over.window, percentUsed: over.percentUsed, limitPct: over.limitPct } : null,
-            daemonClock.now(),
-          );
-        }
         if (reading) {
           log("daemon.headroom", {
             ...(enforcingIdle ? { tick: ticks } : {}),
-            ...(fleetAccount !== undefined ? { account: fleetAccount } : {}),
             window: reading.window,
             percent_used: reading.percentUsed,
             limit_pct: reading.limitPct,
@@ -10203,23 +10064,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
               ? {}
               : { note: "headroom governor disabled (ruling a4153e) — telemetry only, dispatch not gated" }),
           });
-        }
-        if (fleetDivergence) {
-          const row = fleetDivergence;
-          log("daemon.fleet_account_diverged", {
-            store_account: row.storeAccount,
-            host_account: row.hostAccount,
-            window: row.window,
-            store_percent_used: row.storePercentUsed,
-            host_percent_used: row.hostPercentUsed,
-            limit_pct: row.limitPct,
-            remedy: row.remedy,
-          });
-          try {
-            await held("on_fleet_account_divergence", deps.onFleetAccountDivergence?.(fleetDivergence));
-          } catch (e) {
-            log("daemon.escalation.failed", { task: "daemon", error: String((e as Error)?.message ?? e) });
-          }
         }
         if (enforcingIdle) {
           // Notify once per episode. Dispatch is already paused by this same branch, so the hook is a pure
@@ -10748,9 +10592,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       // eligibility and before returning, so this cannot change what this tick dispatches (W1-T2397).
       openSiblingBuildFor: deps.openSiblingBuildFor,
       onOpenSiblingBuild: deps.onOpenSiblingBuild,
-      // The same map handed to the partition call below, so the pack step and the real partition can never
-      // disagree about a candidate's effective scope (W1-T2286).
-      observedByTask: deps.observedByTask,
       // The argument W1-T534 declared and nothing supplied — see `DrainDeps` for why the reader is
       // injected and the parse hoisted (W1-T916).
       ...runBranchDispatchOpts(runBranchStateThisTick, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
@@ -10779,7 +10620,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       // everything else rather than halting (W1-T119).
       onIndeterminate: (t) => {
         log("dispatch.indeterminate", { task: t.id, ...deps.breakerDetail?.(t.id) });
-        deps.onIndeterminate?.(t);
       },
       isCircuitTripped: deps.isCircuitTripped,
       // Circuit breaker: a legible ledger line every tick it is consulted, but the escalation hook fires at most once
@@ -10803,14 +10643,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       // collected separately and flushed only after this tick's selection/dispatch settles.
       onLifetimeCapExceeded: (t) => {
         log("dispatch.lifetime_pressure", { task: t.id });
-        if (!lifetimePressureObserved.has(t.id)) {
-          lifetimePressureObserved.add(t.id);
-          try {
-            deps.onLifetimeCapExceeded?.(t);
-          } catch (e) {
-            log("daemon.escalation.failed", { task: t.id, error: String((e as Error)?.message ?? e) });
-          }
-        }
       },
       onLifetimePressure: (t) => lifetimePressureTasks.set(t.id, t),
       isIndependentFailureBlocked: (taskId) => {
@@ -10944,29 +10776,14 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           lastSecondaryCatalogShadowSignature = sourceShadow.signature;
         }
       }
-      const secondaryForShadow = shadowSource === undefined ? deps.secondaryPlanForShadow : undefined;
-      if (secondaryForShadow !== undefined && budget > 0) {
-        const secondaryShadow = compareSecondaryCatalogShadow(
-          planForBatch, secondaryForShadow, candidates, tickMerged, budget, frontierOpts,
-          runBranchStateThisTick.ids,
-        );
-        if (secondaryShadow) {
-          const signature = JSON.stringify(secondaryShadow);
-          if (signature !== lastSecondaryCatalogShadowSignature) {
-            try { log("dispatch.secondary_catalog_shadow", { ...secondaryShadow }); }
-            catch { /* shadow telemetry cannot interrupt or affect ordinary dispatch */ }
-            lastSecondaryCatalogShadowSignature = signature;
-          }
-        }
-      }
       forgetPassedOver(planForBatch, candidates);
       tickEligible = selection.eligible;
       tickContext = selection.context;
       tickFiltered = idleReasons.all();
       wholePassDeclined = budget > 0 && tickExpedite === undefined ? idleReasons.all() : undefined;
-      // Passed explicitly rather than relying on the partition's own default parameter — see `DaemonDeps.observedByTask` (W1-T2286).
+      // Passed explicitly rather than relying on the partition's own default parameter; an open PR's real files are judged below (observedOpenPrScope).
       const partition = tickTiming.probe("partitionByFileOverlap", () =>
-        partitionByFileOverlap([...occupiedTasks, ...candidates], deps.observedByTask ?? NO_OBSERVED_SCOPE));
+        partitionByFileOverlap([...occupiedTasks, ...candidates], NO_OBSERVED_SCOPE));
       for (const d of partition.serialized) log("dispatch.serialized", serializedLedgerPayload(d));
       deferredPairings = partition.serialized.length;
       laneBudget = budget;
@@ -11247,7 +11064,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         detail: workerHold.detail,
         poll_interval_ms: pollIntervalMs,
         recheck: true,
-      }, deps.checkPauseHold?.());
+      });
       sampleIdleLane(0, false);
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
@@ -11287,7 +11104,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         detail: repaused,
         poll_interval_ms: pollIntervalMs,
         recheck: true,
-      }, deps.checkPauseHold?.());
+      });
       sampleIdleLane(0, false);
       await held("sleep_until_sweep_wake", sleepUntilSweepWake(pollIntervalMs));
       continue dispatchCycle;
@@ -11602,7 +11419,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         try { assertRunnable(snapshot.plan, task, (t) => snapshot.isMerged(t.id), tickReleases.ids, deps.taskInputAnswer); }
         catch { continue; /* the next tick's top refuses it by name, on releases read then */ }
         const hold = restartDecided && !runsAsChild(task) ? "stale code"
-          : partitionByFileOverlap([...inFlightTasks, ...refillProposals, task], deps.observedByTask ?? NO_OBSERVED_SCOPE).dispatch.includes(task)
+          : partitionByFileOverlap([...inFlightTasks, ...refillProposals, task], NO_OBSERVED_SCOPE).dispatch.includes(task)
             ? undefined : "file overlap with a running task";
         if (hold === undefined) {
           refillKicks.set(task.id, kick);
@@ -11788,7 +11605,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           refillEligible = selection.eligible;
           refillContext = selection.context;
           const fits = timing.probe("partitionByFileOverlap", () =>
-            partitionByFileOverlap([...inFlightTasks, ...refillProposals, ...pool], deps.observedByTask ?? NO_OBSERVED_SCOPE));
+            partitionByFileOverlap([...inFlightTasks, ...refillProposals, ...pool], NO_OBSERVED_SCOPE));
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
           for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
@@ -12108,7 +11925,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           // W1-T13695: a grow never starts past the target read at its tick.
           (refill?.grow && refill.grow.target <= inFlightTasks.size ? "lane target" : undefined) ??
           flowHold?.reason ??
-          (!partitionByFileOverlap([...inFlightTasks, task], deps.observedByTask ?? NO_OBSERVED_SCOPE).dispatch.includes(task)
+          (!partitionByFileOverlap([...inFlightTasks, task], NO_OBSERVED_SCOPE).dispatch.includes(task)
             ? "file overlap at start" : undefined);
         if (reason !== undefined) {
           // W1-T15171: a governor reading refused this expedite, and the next tick re-takes it: the lane parks through

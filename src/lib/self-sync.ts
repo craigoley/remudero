@@ -814,7 +814,7 @@ function assessFetchedService(repoDir: string, git: GitRunner): ServiceFreshness
  *
  * Unassessed and dirty trees never trigger a restart: entrypoint.sh refuses to sync dirty trees.
  * A material dirty advance still reports behind evidence, so its age counts when it becomes clean.
- * `installNeeded` stays unset: `serviceFreshnessGate` already installs on every boot.
+ * A restart needs no install of its own: `serviceFreshnessGate` installs on every boot.
  * Why: docs/forensics/self-sync.md#daemonfreshnessfromservice.
  */
 /** W1-T9092: the closure's verdict when it was read. An UNREADABLE closure falls back to the prefix list, which calls
@@ -858,8 +858,7 @@ export function daemonFreshnessFromService(svc: ServiceFreshness) {
   }
   const { oldSha, newSha, closure } = svc.behind;
   const changes = classifyAdvanceCommits(svc.behind.changes, closure);
-  const stale = { stale: true, oldSha, newSha, ...(changes ? { changes } : {}) } as const;
-  return stale as typeof stale & { installNeeded?: boolean };
+  return { stale: true, oldSha, newSha, ...(changes ? { changes } : {}) } as const;
 }
 
 export type ReviewerCodeFreshness =
