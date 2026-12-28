@@ -42988,6 +42988,9 @@ export interface EscalationReconcileSummary {
   results: EscalationReconcileResult[];
 }
 
+/** W1-T19627: why a page stayed open this pass. `reply` includes a thread that could not be read; `unread` is one this pass did not read. */
+type EscalationKeptReason = "operator" | "reply" | "unread" | "open" | "indeterminate" | "cap";
+
 export interface EscalationReconcileDeps {
   /** Close one issue, posting the citation comment. Wraps `gh issue close --comment` in prod. */
   closeIssue: (url: string, comment: string) => unknown;
@@ -43199,17 +43202,23 @@ export async function runEscalationReconcile(
 
   const results: EscalationReconcileResult[] = [];
   let closed = 0;
+  const kept: Partial<Record<EscalationKeptReason, number>> = {};
+  const keep = (c: EscalationReconcileCandidate, outcome: EscalationReconcileResult["outcome"], reason: EscalationKeptReason): void => {
+    kept[reason] = (kept[reason] ?? 0) + 1;
+    results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome });
+  };
 
   for (const c of candidates) {
     // INDETERMINATE first (W1-T119): a derivation this pass could not trust is neither a close NOR a confident "still live" — it simply waits for a readable pass.
     if (c.derived.indeterminate) {
-      results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-indeterminate" });
+      keep(c, "left-indeterminate", "indeterminate");
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
     if ((c.requiresOperator && !c.derived.merged && !c.derived.closed) ||
         (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
-      results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
+      const terminal = c.derived.merged || c.derived.closed;
+      keep(c, "left-live", c.requiresOperator && !c.derived.merged ? "operator" : c.thread?.personReplied ? "reply" : terminal ? "unread" : "open");
       continue;
     }
     // STILL LIVE: the referent is neither merged nor closed-without-merging — leave the escalation untouched (an open PR, or a task with no PR yet, is a live decision).
@@ -43217,12 +43226,12 @@ export async function runEscalationReconcile(
     const retired = cleared ? undefined : escalationTaskRetired(c);
     const fleetDefault = c.thread?.personReplied === false ? dueFleetDefault(c, nowMs) : undefined;
     if (!c.derived.merged && !c.derived.closed && !cleared && !retired && !fleetDefault) {
-      results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
+      keep(c, "left-live", "open");
       continue;
     }
     // RESOLVED (merged OR closed-without-merging). Bounded per cycle: once the cap is reached, the rest drain on the next sweep.
     if (closed >= maxCloses) {
-      results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "deferred-cap" });
+      keep(c, "deferred-cap", "cap");
       continue;
     }
     // dryRun leaves no trace but still previews (and counts toward the cap so the preview matches a live cycle's bound) — mirrors runCreditBackfill's `acted = ... && !dryRun`.
@@ -43254,7 +43263,7 @@ export async function runEscalationReconcile(
     try {
       if (fleetDefault) {
         if (!await applyFleetDefault(c, fleetDefault, deps, close)) {
-          results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
+          keep(c, "left-live", "open");
           continue;
         }
       } else {
@@ -43295,6 +43304,7 @@ export async function runEscalationReconcile(
     // `undefined` when the caller supplied no intake — the field is absent, never a misleading 0.
     ...(intake ? { issues_seen: intake.issuesSeen } : {}),
     ...(dropped ? { dropped } : {}),
+    ...(Object.keys(kept).length > 0 ? { kept } : {}),
   });
   return summary;
 }
