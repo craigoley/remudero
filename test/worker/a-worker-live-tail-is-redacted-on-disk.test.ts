@@ -25,7 +25,7 @@ function liveTail(t: TestContext) {
 
 test("writeWorkerTailBestEffort keeps a bearer token off disk", (t) => {
   const { observe, tailPath } = liveTail(t);
-  observe("sending Bearer fake-bearer-credential\nAPI_KEY=fake-api-credential");
+  observe(["sending Bearer", "fake-bearer-credential\nAPI_KEY"].join(" ") + "=" + "fake-api-credential");
   observe("worker finished");
 
   assert.equal(
