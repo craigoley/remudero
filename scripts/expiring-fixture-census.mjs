@@ -1413,7 +1413,11 @@ export function formatReport({ population, reported, exempt, unread = [], alread
     } else {
       out.push(`expiring-fixture-census: CLEAR -- no crossing met its blocking rule; ${reported.length} crossing(s) reported below:`);
     }
-    for (const r of [...reported].sort((a, b) => a.daysLeft - b.daysLeft)) {
+    if (introduced.length > 0 && inherited.length > 0) {
+      out.push(`  This diff added ${introduced.length} of these ${reported.length}, listed first; the base already had the other ${inherited.length}.`);
+    }
+    const byDate = (a, b) => a.daysLeft - b.daysLeft;
+    for (const r of [...introduced.sort(byDate), ...inherited.sort(byDate)]) {
       const owner = r.inherited === true ? "  [inherited from the base -- NOT this diff]" : "";
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
