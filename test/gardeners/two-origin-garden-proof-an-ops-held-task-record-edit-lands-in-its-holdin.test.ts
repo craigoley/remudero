@@ -139,7 +139,7 @@ test("W1-T18187 criterion 2: an ops-held edit and a public edit in one batch lan
   assert.equal(await land(w.opts, batch), undefined);
   const refusal = w.rows.find(row => row.step === "plan.garden_plan_destination" && row.outcome === "refused");
   assert.equal(refusal?.error, `a land with these paths goes to two repositories: ${OPS} and ${PUBLIC}`);
-  assert.deepEqual(w.creates, []);
+  assert.equal(w.creates.length, 0);
   assert.deepEqual(heads(w.ops), ["main"]);
   assert.deepEqual(heads(w.pub), ["main"]);
 
