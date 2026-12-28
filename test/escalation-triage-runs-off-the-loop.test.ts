@@ -3,6 +3,7 @@
 // memo), listed issues through the sync `gh` gateway, and copied that history once per open issue. These tests pin
 // that the rung's GitHub reads are awaited, that its ledger read parses only what was appended since the last pass,
 // and that the read keeps no time window.
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -19,7 +20,7 @@ import { buildEscalationTriageRuntime, sweepEscalationTriage } from "#src/run-ta
 import type { Config } from "#src/lib/config.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
-process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+escalateIntoPrivate("o/r");
 
 const DAY = 86_400_000;
 const daysAgo = (days: number): string => new Date(Date.now() - days * DAY).toISOString();

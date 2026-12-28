@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for acme/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "acme/remudero";
+escalateIntoPrivate("acme/remudero");
 
 const PR = "https://github.com/acme/remudero/pull/1";
 const FLEET_RUN = "review-PR1-fleet-semantic";

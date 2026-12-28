@@ -26,7 +26,7 @@ function runScript(t: TestContext, extra: Record<string, string>): { out: string
   const stateDir = join(base, "site", "state");
   for (const dir of [stateDir, join(base, "home")]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(stateDir, "ledger.ndjson"), "");
-  const gh = ghShim([{ when: "issue create", stdout: "https://github.com/example/ops/issues/1" }, { when: "api", stdout: "[]" }], { parent: base });
+  const gh = ghShim([{ when: "--jq .private", stdout: "true" }, { when: "issue create", stdout: "https://github.com/example/ops/issues/1" }, { when: "api", stdout: "[]" }], { parent: base });
   const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-", stateDir, join(base, "ledger.ndjson")], {
     cwd: REPO_ROOT, input: SCRIPT, encoding: "utf8",
     env: { PATH: `${gh.dir}:${process.env.PATH}`, HOME: join(base, "home"), TMPDIR: base, GH_TOKEN: "a-token", RMD_ESCALATION_REPOSITORY: "example/ops", ...extra },

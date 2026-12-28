@@ -5,6 +5,7 @@
  * suites pin the replacement: a host-side escalation with no credential is SPOOLED under the shared
  * state dir and the daemon's drain POSTS it, de-duplicated -- never dropped.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -37,7 +38,7 @@ import { runBeat } from "./helpers/fleet-heartbeat-harness.js";
 import { ghShim } from "./helpers/gh-shim.js";
 import { gitRepo } from "./helpers/git-repo.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
-process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+escalateIntoPrivate("o/r");
 
 const T0 = Date.parse("2026-10-11T00:17:00Z");
 const HOUR = 3_600_000;
