@@ -665,7 +665,9 @@ export function isDispatchPickWait(value: unknown): value is number {
 /** W1-T15362: the once-per-dispatch row saying no task record path resolved; it names the task and the resolver, never a path. */
 export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
 
-export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed"]);
+/** Steps no rotation carries any more. The last one is still written: its readers take the archives too (W1-T19708). */
+export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed",
+  "selector-shadow.observation"]);
 
 /** Deciding readers' steps: retained through rotation, bounded by MAX_RETAINED_LINES_PER_STEP. Losing them resets
  * breakers and dedup. Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* also have
@@ -730,7 +732,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "pr.identity_trailer.refused", // W1-T19149: a hold is re-recorded only when its kind changes; rotated away, it repeats.
   "pr.stuck", // W1-T5900: runSweep dedupes a stalled stage across passes and rotation.
   "pr.stuck.resolved", // Retain its resolution so rotation cannot resolve the same stage again.
-  "selector-shadow.observation", // W1-T5925: the shadow verdict folds every row; rotated away, it forgets.
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
@@ -1171,10 +1172,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
  * loosens nothing. Every other retained step stays, a new one from its first day: a dropped hold, strike or spent limit
  * reads as permission. OBSERVED 2026-12-27 12:07Z: 3,080 rows of every step went by age alone. */
 export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
-  ["selector-shadow.observation", "its reader takes the archives as well as the live file"],
   ["implement.preopen_gate", "its readers take the archives as well as the live file"],
   ["review.unwired_advisory", "an advisory line a person reads; no code decides from it"],
-  ["daemon.freshness_decision", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
+  ["daemon.freshness_decision", "restartCycleRow measures a restart from it; the host watchdog reads only the newest one, and without it waits less, never longer"],
   ["daemon.boot_phases", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
   ["inbox.draft_account", "the heartbeat counts draft cost from it; it starts and stops no draft"],
   ["inbox.draft_shortlist_recall", "the heartbeat measures a shadow shortlist from it; it changes no draft"],
@@ -2409,6 +2409,11 @@ function rotateLedgerLocked(
       capped.push(p);
       continue;
     }
+    // W1-T19708: a comparison shadow's call: reviewerDurationTail never counts it, and its other readers take the archives.
+    if (p.step === "shadow.review.reviewer" && p.json !== undefined && p.json.record_only !== true && !recordedRuns.has(String(p.json.run_id))) {
+      archivedLineCount++;
+      continue;
+    }
     const key = restartCycleQuotaKey(p, recordedRuns);
     const group = byStep.get(key) ?? [];
     group.push(p);
@@ -2500,9 +2505,7 @@ function rotateLedgerLocked(
       "utf8",
     );
     // Shed to a target below the ceiling, so the next append does not push straight back over.
-    // W1-T19707: only the listed steps and the rows of a comparison shadow, which reviewerDurationTail never counts.
-    const sheddable = keptCandidates.filter((p) => AGE_SHED_LEDGER_STEPS.has(p.step ?? "") ||
-      (p.step === "shadow.review.reviewer" && p.json !== undefined && p.json.record_only !== true && !recordedRuns.has(String(p.json.run_id))));
+    const sheddable = keptCandidates.filter((p) => AGE_SHED_LEDGER_STEPS.has(p.step ?? "")); // W1-T19707
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
