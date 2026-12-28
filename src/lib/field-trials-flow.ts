@@ -1,4 +1,5 @@
 import { deriveFixLineageInput } from "./field-trials-fix-lineage.js";
+import { readFixLineageLedger } from "./fix-lineage-replay.js";
 import type { SiteFixLineageSource } from "./field-trials-site-import.js";
 /**
  * lib/field-trials-flow.ts — W1-T4574: FIELD TRIALS FROM OUR OWN FLOW.
@@ -1915,6 +1916,16 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
 /** W1-T19424: the owner dropped the daily field note on 2026-12-27; `--daily-field-note` brings it back. */
 const DAILY_FIELD_NOTE_DROPPED = "daily-field-note-dropped";
 
+/** One site file's source. A source that throws withholds its own file and names why, so the day's other files still go out. */
+export async function siteSourceOrWithheld<S>(read: (consent: FieldTrialsConsent) => Promise<S>, consent: FieldTrialsConsent):
+Promise<S | { receipts: readonly string[]; derivation: { state: "withheld"; reason: string } }> {
+  try {
+    return await read(consent);
+  } catch (error) {
+    return { receipts: [], derivation: { state: "withheld", reason: `source-failed: ${error instanceof Error ? error.message : String(error)}` } };
+  }
+}
+
 /**
  * W1-T10832: after a good daily refresh, the day's aggregates and, with `--daily-field-note`, the field-note
  * candidate, in one open site import PR per publication lane. No
@@ -1934,12 +1945,12 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       // W1-T14985: the core ledger's cohort index, authorised only by core's own live aggregate receipt.
       verifiedOutcome: { cohortIndexPath: args.cohortIndexPath, receipts: coreVerifiedOutcomeReceipts(args.consent.repos) },
       // W1-T15907: the Decision models aggregate, from the consenting sources only.
-      ...(args.decisionModels === undefined ? {} : { decisionModels: await args.decisionModels(args.consent) }),
+      ...(args.decisionModels === undefined ? {} : { decisionModels: await siteSourceOrWithheld(args.decisionModels, args.consent) }),
       // W1-T16225: the Cross-lab review aggregate, from the consenting sources only.
-      ...(args.fixLineage === undefined ? {} : { fixLineage: await args.fixLineage(args.consent) }),
-      ...(args.crossLabReview === undefined ? {} : { crossLabReview: await args.crossLabReview(args.consent) }),
+      ...(args.fixLineage === undefined ? {} : { fixLineage: await siteSourceOrWithheld(args.fixLineage, args.consent) }),
+      ...(args.crossLabReview === undefined ? {} : { crossLabReview: await siteSourceOrWithheld(args.crossLabReview, args.consent) }),
       // W1-T17712: the registered model trials, from core's own ledger only.
-      ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
+      ...(args.modelTrials === undefined ? {} : { modelTrials: await siteSourceOrWithheld(args.modelTrials, args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
         if (!args.fieldNote) return { state: "withheld", reason: DAILY_FIELD_NOTE_DROPPED };
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
@@ -1974,15 +1985,28 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
     } }) };
 }
 
+/** The only ledger steps the Fixes file is made from. */
+const FIX_LINEAGE_SITE_STEPS = ["fix.lineage_replay", "fix.lineage_replay.case"];
+
 /**
- * Core's fix replay rows under its own live aggregate grant; without that grant nothing is read.
+ * Core's fix replay rows under its own live aggregate grant; without that grant nothing is read. Only the replay's own
+ * steps are read: the whole ledger does not fit in memory, and a crash here takes every other number of the pass with it.
  */
 export async function fixLineageSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
-  consent: FieldTrialsConsent }): Promise<SiteFixLineageSource> {
+  consent: FieldTrialsConsent; readRows?: typeof readFixLineageLedger }): Promise<SiteFixLineageSource> {
   const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
   const core = args.sources.find(source => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
-  const lines = receipts.length > 0 && core?.dir !== undefined ? await readControlledLedgerRows(core.dir) : [];
-  return { receipts, derivation: deriveFixLineageInput(lines) };
+  if (receipts.length === 0 || core?.dir === undefined) return { receipts, derivation: { state: "withheld", reason: "no-consented-core-ledger" } };
+  return { receipts, derivation: deriveFixLineageInput(await (args.readRows ?? readFixLineageLedger)(core.dir, FIX_LINEAGE_SITE_STEPS)) };
+}
+
+/**
+ * The site has never shown the Fixes figures, and the owner says when a new kind of data goes public. The site also reads
+ * other keys than this file has, so its tests would refuse the pull request that carries every other number of the day.
+ */
+export function holdFixLineage(source: SiteFixLineageSource): SiteFixLineageSource {
+  return source.derivation.state === "derived"
+    ? { receipts: source.receipts, derivation: { state: "withheld", reason: "first-publication-waits-for-the-owner" } } : source;
 }
 
 export async function crossLabReviewSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
@@ -2253,8 +2277,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
-      fixLineage: (granted) => fixLineageSource({ consent: granted,
-        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
+      fixLineage: async (granted) => holdFixLineage(await fixLineageSource({ consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) })),
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       modelTrials: (granted) => modelTrialsSource({ consent: granted,

@@ -26,7 +26,12 @@ export const PROCEDURES_MAX_DAYS = 60;
 
 /** The steps the census reads: what `gatherRuns` needs, the tool-call rows, and the fix rounds that split clean
  *  runs from repaired ones. */
-export const PROCEDURES_LEDGER_STEPS: readonly string[] = [...GATHER_RUNS_LEDGER_STEPS, "worker.activity", "fix.dispatch"];
+export const PROCEDURES_LEDGER_STEPS: readonly string[] = [
+  ...GATHER_RUNS_LEDGER_STEPS,
+  "worker.activity",
+  "fix.dispatch",
+  "dispatch.expedite_past_wip_settled",
+];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

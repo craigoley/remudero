@@ -429,6 +429,7 @@ import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOvers
 import { cliInvocationTarget } from "./lib/operator-interventions.js";
 import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, readOpsRecordsAtPin, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
+import { boundOpsShard, type OpsBoundShard } from "./lib/parked-pr-remedy.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
 import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
@@ -26691,8 +26692,8 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
     // W1-T12221: the seal is async only, as the landing of W1-T12199 is.
     ...(opts.taskFilesLanding ? { landTaskFiles: (inputs: TaskFileInput[], at?: PlanDestinationRepository) => landTaskFilesAsync(at?.checkoutDir ?? opts.repoDir, inputs, {
       ...opts.taskFilesLanding!, targetRepository: at ? { owner: at.owner, repo: at.repo } : { owner: opts.owner, repo: opts.repo }, log: opts.log, lane: opts.name,
-      // Papercut body proofs assert the new shard's contents in the destination candidate.
-      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && opts.name === "papercuts"
+      // Ops edit proofs and papercut filing proofs read the destination candidate with the public lint code.
+      planPrPreflight: opts.taskFilesLanding!.planPrPreflight ?? (at && (opts.name === "papercuts" || inputs.some(input => input.baseBlob !== undefined))
         ? (sha, pr) => planPrPreflightAtCommitAsync(at.checkoutDir, sha, {
           ...pr, codeRoot: opts.repoDir, bodyProofRoot: "plan",
         }, { log: opts.log })
@@ -26714,7 +26715,8 @@ export async function gardenCheckoutAsync(opts: GardenCheckoutOpts): Promise<Gar
   return {
     root,
     branch: reservationBranch,
-    land: (landing) => runStepsAsync(gardenLandSteps(opts, root, branch, landing, io)),
+    land: async (landing) => runStepsAsync(gardenLandSteps(opts, root, branch, landing, io,
+      await gardenShardCatalogs(opts, root, landing.paths, io.destinationGit))),
     dispose: async () => {
       if (await worktreeRemoveIfPresentAsync(opts.repoDir, root) === "already-removed") opts.log(`${opts.name}.garden_worktree_already_removed`, { path: root });
     },
@@ -26738,9 +26740,10 @@ export interface GardenCheckoutOpts {
   /** W1-T12222: every land is a task file, new or edited, through `taskFilesLanding`; `branch` is the landing
    *  branch, and a land with any other path is refused. Async checkout only. */
   taskFilesOnly?: true;
-  /** W1-T12212: `resolvePlanDestination("task")` when the checkout opened; only `destination` and `unreadable` are
-   *  passed. A land whose every path is a new task file goes to the destination; `unreadable` refuses such a land. */
+  /** W1-T12212: the kind-based destination for new task files, read when the checkout opened. */
   taskDestination?: Extract<PlanDestination, { outcome: "destination" | "unreadable" }>;
+  /** The async checkout's sources for resolving existing records before selecting a landing repository. */
+  taskCatalogs?: { stateDir: string; publicById: (root: string) => Promise<Plan["byId"]>; api?: OpsCatalogApi };
   /** W1-T17023: the one directory this checkout lands, ending in "/"; a land that names any other path is refused. */
   landsOnlyUnder?: string;
 }
@@ -26757,55 +26760,169 @@ interface GardenLandIo {
   destinationGit?: (at: PlanDestinationRepository) => (...args: string[]) => Promise<string>;
 }
 
-/** W1-T12212: where a land goes. Every path a new task file: the destination. Every path an edit, or any path that is
- *  not a task file: the checkout's own repository. New and edited task files together: refused. */
-function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo): Steps<PlanDestinationRepository | "own" | "refused"> {
-  const at = opts.taskDestination;
-  if (at === undefined || paths.length === 0) return "own";
-  const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
-  if (!paths.every((p) => p.startsWith(`${shardDir}/`) && /\.ya?ml$/.test(p))) return "own";
-  const fresh: string[] = [];
-  for (const relPath of paths) {
-    try {
-      yield* step(() => io.git("cat-file", "-e", `HEAD:${relPath}`));
-    } catch {
-      fresh.push(relPath); // main does not hold the path: a new task file
-    }
+type GardenShardCatalog = "public" | "absent" | { at: PlanDestinationRepository; bound: OpsBoundShard } | { error: string };
+
+function gardenShardDir(root: string): string {
+  return relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
+}
+
+function isGardenShard(path: string, shardDir: string): boolean {
+  return path.startsWith(`${shardDir}/`) && /\.ya?ml$/.test(path);
+}
+
+/** A duplicate cause can refuse a filing before catalog lookup if fresh ops main has no shard to edit at the requested path. */
+async function gardenDuplicateFiling(at: PlanDestinationRepository, git: (...args: string[]) => Promise<string>,
+  path: string, text: string, shardDir: string,
+): Promise<string | undefined> {
+  try {
+    if (await openFilingOf(text, shardDir, git) === undefined) return undefined;
+    const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [path] }, args => git(...args));
+    if (files.has(path)) return undefined;
+    const filed = await openFilingOf(text, shardDir, (...args) => git(...args.map(arg => arg === "origin/main" ? sha : arg)));
+    return filed && `the cause ${filed.origin} is already filed as ${filed.id}, which is open`;
+  } catch {
+    // This early refusal needs positive evidence. The ordinary catalog and filing checks still run.
+    return undefined;
   }
-  if (fresh.length === 0) return "own";
-  const refuse = (error: string): "refused" => {
-    opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths, error });
-    return "refused";
-  };
-  if (fresh.length < paths.length) return refuse("a land that adds a task file and edits another goes to two repositories; land each apart");
-  if (at.outcome === "unreadable") return refuse(`the plan destination is unreadable, so no new task file is filed: ${at.reason}`);
-  // W1-T17968: the one way into the destination for every gardener, so no filing path can leave this out.
-  for (const relPath of io.destinationGit === undefined ? [] : fresh) {
-    const filed = yield* step(() => openFilingOf(readFileSync(join(root, relPath), "utf8"), shardDir, io.destinationGit!(at)));
-    if (filed !== undefined) return refuse(`the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
+}
+
+async function gardenShardCatalogs(opts: GardenCheckoutOpts, root: string, paths: readonly string[],
+  destinationGit: GardenLandIo["destinationGit"],
+): Promise<Map<string, GardenShardCatalog> | undefined> {
+  const sources = opts.taskCatalogs;
+  if (sources === undefined) return undefined;
+  const { stateDir } = sources;
+  const shardDir = gardenShardDir(root);
+  const shards = paths.filter(path => isGardenShard(path, shardDir));
+  if (shards.length === 0) return undefined;
+  const destination = planDestinationRepository(stateDir);
+  if (opts.taskDestination === undefined && destination.outcome === "off") return undefined;
+  let byId: Plan["byId"];
+  try {
+    byId = await sources.publicById(root);
+  } catch {
+    // A public plan that could not be parsed cannot establish that a new record is absent.
+    const error = destination.outcome === "unreadable"
+      ? "the public plan catalog is unreadable and the ops catalog's plan destination is unreadable"
+      : "the public plan catalog is unreadable";
+    return new Map(shards.map(path => [path, { error }]));
+  }
+  return new Map(await Promise.all(shards.map(async (path): Promise<[string, GardenShardCatalog]> => {
+    const file = join(root, path);
+    const text = readFileIfExists(file);
+    // A removed public shard has no workspace bytes. Its committed record still identifies its catalog.
+    const id = text === undefined
+      ? [...byId.values()].find(task => task.sourcePath === `HEAD:${path}`)?.id
+      : /^[ \t]*(?:-[ \t]+)?id:[ \t]*["']?([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)["']?[ \t]*(?:#.*)?$/m.exec(text)?.[1];
+    if (id === undefined) return [path, { error: `the task id cannot be read from ${path}` }];
+    if (paths.length === 1 && !byId.has(id) && text !== undefined && destination.outcome === "named" &&
+        opts.taskDestination?.outcome === "destination" && opts.taskDestination.owner === destination.owner &&
+        opts.taskDestination.repo === destination.repo && destinationGit !== undefined) {
+      const duplicate = await gardenDuplicateFiling(destination, destinationGit(destination), path, text, shardDir);
+      if (duplicate !== undefined) return [path, { error: duplicate }];
+    }
+    const found = await findTaskInCatalogs(id, { byId, stateDir, api: sources.api, opsRead: { stateDir } });
+    if (found.catalog === "public") return [path, "public"];
+    const at = planDestinationRepository(stateDir);
+    if (at.outcome === "unreadable" || (found.outcome === "unreadable" && found.reason === "destination-unreadable")) {
+      return [path, { error: "the ops catalog cannot be resolved because the plan destination is unreadable" }];
+    }
+    if (at.outcome !== destination.outcome || (at.outcome === "named" && destination.outcome === "named" &&
+      (at.owner !== destination.owner || at.repo !== destination.repo))) {
+      return [path, { error: "the ops catalog's plan destination changed during lookup" }];
+    }
+    if (found.outcome === "absent") return [path, "absent"];
+    if (at.outcome !== "named") return [path, { error: "the ops catalog has no readable plan destination" }];
+    const catalog = `the ops catalog ${at.owner}/${at.repo}`;
+    if (found.outcome === "unreadable") return [path, { error: `${catalog} is unreadable: ${found.reason}` }];
+    const bound = boundOpsShard(found);
+    if (bound?.relPath !== path) return [path, { error: `${catalog} has no bound shard for ${path}` }];
+    return [path, { at, bound }];
+  })));
+}
+
+function gardenDestinationRefusal(opts: GardenCheckoutOpts, paths: readonly string[], error: string): "refused" {
+  opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths, error });
+  return "refused";
+}
+
+/** Resolve the entire land before staging or opening a destination worktree. */
+function* gardenLandTarget(opts: GardenCheckoutOpts, root: string, paths: readonly string[], io: GardenLandIo,
+  catalogs?: ReadonlyMap<string, GardenShardCatalog>,
+): Steps<{ at: PlanDestinationRepository; bounds: OpsBoundShard[] } | "own" | "refused"> {
+  const newTo = opts.taskDestination;
+  if (catalogs === undefined && newTo === undefined) return "own";
+  const shardDir = gardenShardDir(root);
+  const shardsOnly = paths.length > 0 && paths.every(path => isGardenShard(path, shardDir));
+  if (catalogs === undefined && !shardsOnly) return "own";
+  // Callers without catalog sources can only exercise the original new-file switch.
+  const tracked = catalogs === undefined
+    ? new Set((yield* step(() => io.git("ls-tree", "--name-only", "HEAD", "--", ...paths))).split("\n"))
+    : undefined;
+  const own = `${opts.owner}/${opts.repo}`;
+  const repositories = new Map<string, string>();
+  const fresh: string[] = [];
+  const bounds: OpsBoundShard[] = [];
+  let destination: PlanDestinationRepository | undefined;
+  for (const path of paths) {
+    const answer = catalogs?.get(path) ?? (shardsOnly && tracked?.has(path) === false ? "absent" : "public");
+    if (typeof answer === "object" && "error" in answer) {
+      return gardenDestinationRefusal(opts, paths, answer.error);
+    }
+    let at: PlanDestinationRepository | undefined;
+    if (typeof answer === "object") {
+      bounds.push(answer.bound);
+      at = answer.at;
+    } else if (answer === "absent" && shardsOnly && newTo !== undefined) {
+      if (newTo.outcome === "unreadable") {
+        return gardenDestinationRefusal(opts, paths, `the plan destination is unreadable, so no new task file is filed: ${newTo.reason}`);
+      }
+      at = newTo;
+      fresh.push(path);
+    }
+    destination ??= at;
+    const name = at === undefined ? own : `${at.owner}/${at.repo}`;
+    repositories.set(name.toLowerCase(), name);
+  }
+  if (destination === undefined) return "own";
+  if (repositories.size > 1) {
+    const detail = bounds.length === 0 ? "a land that adds a task file and edits another" : "a land with these paths";
+    return gardenDestinationRefusal(opts, paths, `${detail} goes to two repositories: ${[...repositories.values()].join(" and ")}`);
+  }
+  const at = destination;
+  // W1-T17968: only new files can repeat an open filing's cause.
+  for (const path of io.destinationGit === undefined ? [] : fresh) {
+    const filed = yield* step(() => openFilingOf(readFileSync(join(root, path), "utf8"), shardDir, io.destinationGit!(at)));
+    if (filed !== undefined) return gardenDestinationRefusal(opts, paths, `the cause ${filed.origin} is already filed as ${filed.id}, which is open`);
   }
   opts.log(`${opts.name}.garden_plan_destination`, { outcome: "destination", paths, repository: `${at.owner}/${at.repo}` });
-  return { owner: at.owner, repo: at.repo, checkoutDir: at.checkoutDir };
+  return { at, bounds };
 }
 
 /** W1-T12221: the landing inputs when every path is an edit of a task file main holds and the body's
  *  `## Acceptance` gives its criterion; otherwise nothing, and the land opens its own PR. */
-function* sealedTaskFileInputs(root: string, paths: readonly string[], body: string, git: GardenLandIo["git"], newFiles: boolean): Steps<TaskFileInput[] | undefined> {
-  const shardDir = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
+function* sealedTaskFileInputs(root: string, paths: readonly string[], body: string, git: GardenLandIo["git"], newFiles: boolean,
+  baseBlobs: ReadonlyMap<string, string>,
+): Steps<TaskFileInput[] | undefined> {
+  const shardDir = gardenShardDir(root);
   const criteria = parseAcceptanceBlock(body).filter((c) => c.proof !== "");
   const inputs: TaskFileInput[] = [];
   for (const relPath of paths) {
-    if (!relPath.startsWith(`${shardDir}/`) || !/\.ya?ml$/.test(relPath) || !existsSync(join(root, relPath))) return undefined;
+    if (!isGardenShard(relPath, shardDir) || !existsSync(join(root, relPath))) return undefined;
+    const baseBlob = baseBlobs.get(relPath);
     let newFile = false;
-    try {
-      yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
-    } catch {
-      if (!newFiles) return undefined; // not an edit: main does not hold the path, so the land opens its own PR
-      newFile = true;
+    if (baseBlob === undefined) {
+      try {
+        yield* step(() => git("cat-file", "-e", `HEAD:${relPath}`));
+      } catch {
+        if (!newFiles) return undefined; // not an edit: main does not hold the path, so the land opens its own PR
+        newFile = true;
+      }
     }
     const criterion = criteria.find((c) => c.proof.endsWith(` in ${relPath}`)) ?? (paths.length === 1 && criteria.length === 1 ? criteria[0] : undefined);
     if (criterion === undefined) return undefined;
-    inputs.push({ relPath, content: readFileSync(join(root, relPath), "utf8"), claim: criterion.claim, proof: criterion.proof, ...(newFile ? { newFile: true as const } : {}) });
+    inputs.push({ relPath, content: readFileSync(join(root, relPath), "utf8"), claim: criterion.claim, proof: criterion.proof,
+      ...(baseBlob === undefined ? {} : { baseBlob }), ...(newFile ? { newFile: true as const } : {}) });
   }
   return inputs.length > 0 ? inputs : undefined;
 }
@@ -26872,6 +26989,7 @@ function* gardenLandSteps(
   branch: string,
   landing: GardenLandOpts,
   io: GardenLandIo,
+  catalogs?: ReadonlyMap<string, GardenShardCatalog>,
 ): Steps<GardenLandResult> {
   const { paths, body } = landing;
   const under = opts.landsOnlyUnder;
@@ -26879,32 +26997,62 @@ function* gardenLandSteps(
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: `this checkout lands only files under ${under}` });
     return undefined;
   }
-  const target = yield* gardenLandTarget(opts, root, paths, io);
+  const target = yield* gardenLandTarget(opts, root, paths, io, catalogs);
   if (target === "refused") return undefined;
+  const baseBlobs = new Map<string, string>();
+  if (target !== "own" && target.bounds.length > 0) {
+    const { at, bounds } = target;
+    try {
+      const git = io.destinationGit!(at);
+      for (const pin of new Set(bounds.map(bound => bound.commit))) yield* step(() => assertOpsCheckoutAtPin(at.checkoutDir, pin));
+      for (const { commit, relPath } of bounds) {
+        baseBlobs.set(relPath, (yield* step(() => git("rev-parse", "--verify", `${commit}:${relPath}`))).trim());
+      }
+    } catch {
+      // No edit can use an unavailable ops pin as its base.
+      gardenDestinationRefusal(opts, paths, `the bound shards cannot be read in the ops catalog ${at.owner}/${at.repo}`);
+      return undefined;
+    }
+  }
   // W1-T12221: an edit of task files rides the shared landing PR, unless the caller keeps its own PR.
   const only = opts.taskFilesOnly === true && io.landTaskFiles !== undefined;
-  const sealed = !only && (landing.sealedLanding === false || io.landTaskFiles === undefined) ? undefined : yield* sealedTaskFileInputs(root, paths, body, io.git, only);
+  const sealed = !only && (landing.sealedLanding === false || io.landTaskFiles === undefined)
+    ? undefined : yield* sealedTaskFileInputs(root, paths, body, io.git, only, baseBlobs);
   if (sealed !== undefined) {
-    const at = target === "own" ? undefined : target;
+    const at = target === "own" ? undefined : target.at;
     return yield* landSealedTaskFiles(opts, paths, sealed, (inputs) => io.landTaskFiles!(inputs, at));
   }
   if (opts.name === "papercuts" || (only && target === "own")) {
     opts.log(`${opts.name}.garden_sealed_landing`, { outcome: "refused", paths, pr_url: null, error: "a checkout that files only task files lands each path under plan/tasks.d with its criterion" });
     return undefined;
   }
-  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target);
+  if (target !== "own") return yield* gardenLandInDestination(opts, root, branch, landing, io, target.at, baseBlobs);
   return yield* gardenCommitAndOpen(opts, root, branch, landing, io, { owner: opts.owner, repo: opts.repo });
 }
 
 /** W1-T12212: new task files that open their own PR: a worktree of the destination, the same commit, preflight, push
  *  and create there. The preflight reads the public code at the garden checkout. */
-function* gardenLandInDestination(opts: GardenCheckoutOpts, root: string, branch: string, landing: GardenLandOpts, io: GardenLandIo, at: PlanDestinationRepository): Steps<GardenLandResult> {
+function* gardenLandInDestination(opts: GardenCheckoutOpts, root: string, branch: string, landing: GardenLandOpts,
+  io: GardenLandIo, at: PlanDestinationRepository, baseBlobs: ReadonlyMap<string, string>,
+): Steps<GardenLandResult> {
   if (io.openDestination === undefined) {
     opts.log(`${opts.name}.garden_plan_destination`, { outcome: "refused", paths: landing.paths, error: "only the async checkout lands in the plan destination" });
     return undefined;
   }
   const dest = yield* step(() => io.openDestination!(at));
   try {
+    for (const [path, blob] of baseBlobs) {
+      let head: string | undefined;
+      try {
+        head = (yield* step(() => dest.git("rev-parse", "--verify", `HEAD:${path}`))).trim();
+      } catch {
+        // A vanished file also differs from the pinned base.
+      }
+      if (head !== blob) {
+        gardenDestinationRefusal(opts, landing.paths, `the ops catalog ${at.owner}/${at.repo} changed ${path} since its bound commit`);
+        return undefined;
+      }
+    }
     for (const relPath of landing.paths) {
       mkdirSync(dirname(join(dest.root, relPath)), { recursive: true });
       writeFileSync(join(dest.root, relPath), readFileSync(join(root, relPath)));
@@ -27008,11 +27156,16 @@ export function selectorEdgeWorkspace(ctx: Pick<GardenBuildContext, "config" | "
     landsOnlyUnder: `${SELECTOR_EDGES_DIR}/` });
 }
 
-/** W1-T12212: the host switch for a new task file, read each time a checkout opens. Off or not listed: no field, so the
- *  checkout and its calls are those of today. */
-function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string, repo: string): Pick<GardenCheckoutOpts, "taskDestination"> {
-  const at = resolvePlanDestination("task", join(stateRoot, "state"), { owner, repo, checkoutDir: repoDir });
-  return at.outcome === "destination" || at.outcome === "unreadable" ? { taskDestination: at } : {};
+/** The new-file kind switch and the catalog sources for edits from the public checkout. */
+export function gardenTaskDestination(stateRoot: string, repoDir: string, owner: string, repo: string):
+  Pick<GardenCheckoutOpts, "taskDestination"> & Required<Pick<GardenCheckoutOpts, "taskCatalogs">> {
+  const stateDir = join(stateRoot, "state");
+  const at = resolvePlanDestination("task", stateDir, { owner, repo, checkoutDir: repoDir });
+  return {
+    taskCatalogs: { stateDir, publicById: async root =>
+      (await loadPlanAtRefAsync(root, relative(root, resolveRepoLayout(root).planMonolith), "HEAD", undefined, () => true)).byId },
+    ...(at.outcome === "destination" || at.outcome === "unreadable" ? { taskDestination: at } : {}),
+  };
 }
 
 /** W1-T12222: the gardens whose every land is a new task file under plan/tasks.d, read from the code. The first four
