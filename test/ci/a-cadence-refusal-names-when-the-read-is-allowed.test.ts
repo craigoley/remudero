@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -190,14 +190,11 @@ test("W1-T7740: the refusal names eligibility and the bounded waiter reads once"
     assert.equal(noRoot.status, 2, noRoot.stderr);
     assert.match(noRoot.stderr, /no shared read stamp cache root/);
     f.seed();
-    chmodSync(dirname(f.stamp), 0o500);
-    try {
-      const unwritable = f.run(["pr", "view", "1"]);
-      assert.equal(unwritable.status, 1, unwritable.stderr);
-      assert.match(unwritable.stderr, /EACCES/);
-    } finally {
-      chmodSync(dirname(f.stamp), 0o700);
-    }
+    const blockedRoot = join(f.dir, "blocked-cache");
+    writeFileSync(blockedRoot, "not a directory\n");
+    const unavailable = f.run(["pr", "view", "1"], { RMD_GH_CACHE_HOME: blockedRoot });
+    assert.equal(unavailable.status, 1, unavailable.stderr);
+    assert.match(unavailable.stderr, /ENOTDIR/);
     const missingGh = f.run(["pr", "view", "1"], { PATH: "" });
     assert.equal(missingGh.status, 1, missingGh.stderr);
     assert.match(missingGh.stderr, /ENOENT/);
