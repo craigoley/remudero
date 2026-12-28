@@ -74,8 +74,9 @@ export const MANIFEST_NAME = "manifest.json";
 /**
  * Bump this when the bundling recipe changes: a bundle from an older recipe must stop matching. 3: the bundled flag and
  * worker bundles. 4: keepNames, so a bundled function's stack frame carries its source name, not esbuild's renaming.
+ * 6: {@link STACK_MAP} runs first in every bundle.
  */
-export const RECIPE_VERSION = 5;
+export const RECIPE_VERSION = 6;
 /** The manifest layout this file writes and the only one {@link childEntryIsCurrent} accepts (2: per-entry `sha256`). W1-T8777's
  *  `workers` list is additive: a manifest without one holds no worker bundle, and recipe 3 already retires older builds. */
 export const MANIFEST_SCHEMA = 2;
@@ -265,6 +266,9 @@ function moduleUrlPlugin(bundleDir) {
   };
 }
 
+/** What every bundle runs before its own modules: the reader that maps its stacks without keeping the whole source map. */
+const STACK_MAP = "src/lib/bundle-stack-map.ts";
+
 /** Stands for an entry's own path in the banner its whole pass shares; each bundle's text gets its own path instead. */
 const ENTRY_MARK = "@@rmd-entry@@";
 
@@ -338,8 +342,11 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
     for (const { label, source } of wanted) {
       if (!existsSync(resolve(root, source))) throw new Error(`${label}: source ${source} does not exist under ${root}`);
     }
+    const stackMap = resolve(root, STACK_MAP);
     const { outputFiles } = await esbuild.build({
       absWorkingDir: root,
+      // A fixture tree without the module builds as before.
+      inject: existsSync(stackMap) ? [stackMap] : [],
       entryPoints: wanted.map(({ source, bundle }) => ({ in: resolve(root, source), out: basename(bundle, ".mjs") })),
       outdir: layout,
       outExtension: { ".js": ".mjs" },

@@ -3998,7 +3998,9 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
   const taskRows = indexedTaskRows(ledgerLines, task.id, deps.ledgerIndex);
   const refusalSource = activeCategorizedRefusal(task.id, taskRows);
   const latch = independentFailureLatch(
-    ledgerLines, task.id, deps.ledgerIndex, now(), refusalSource?.runId, () => preDispatchContractRevision(task), task.files, task,
+    ledgerLines, task.id, deps.ledgerIndex, now(),
+    // A build that committed work keeps its latch's own releases: the refusal's hold file is what keeps it from dispatch.
+    refusalSource?.sourceVerdict === undefined ? refusalSource?.runId : undefined, () => preDispatchContractRevision(task), task.files, task,
   );
   if (latch.release) projection.independentBlockRelease = latch.release;
   if (latch.blocked) {
@@ -5394,16 +5396,10 @@ function mergedTrailerIndex<T extends { body?: string }>(list: readonly T[]): Ma
   return byTask;
 }
 
-/**
- * A GitHub gateway answering ALL of {@link GitHub}'s methods from ONE batched fetch of the repo's PRs, held in
- * memory with a short TTL, instead of one subprocess PER call: {@link ghGateway}'s trailer search runs one
- * search PER task, so `projectPlan` over 183 tasks made O(N) sequential subprocesses and took ~74s. Its trailer
- * search matches the ANCHORED line, so `W1-T1` never mis-selects a `W1-T15` PR.
- *
- * W1-T181: a THROWING fetch was the deep defect, the pre-fix catch converting "I could not read GitHub" into
- * "GitHub says there are zero PRs". The catch now wraps `fetchAll` itself, and the flags back `readFailed()`,
- * consulted BEFORE trusting an empty result. Why: ENOBUFS carries no stderr — docs/forensics/status.md
- */
+/** Answer {@link GitHub} methods from one TTL-cached PR batch; {@link ghGateway}'s per-task
+ * searches blocked projectPlan. Anchored trailers keep W1-T1 distinct from W1-T15.
+ * W1-T181: catch fetchAll itself and consult readFailed() before trusting []; ENOBUFS has no stderr.
+ * Otherwise a failed read looks like zero PRs. See docs/forensics/status.md. */
 export function buildBatchedGithub(
   owner: string,
   repo: string,
@@ -5502,22 +5498,17 @@ export function buildBatchedGithub(
   let openOutcome: FetchOutcome | undefined;
   let mergedOutcome: FetchOutcome | undefined;
   let fetchInFlight = false;
-  // W1-T2440: true from the moment `runPrewarmWorker` spawns a worker for this channel until its result is
-  // applied. The row readers check these FIRST, so a request arriving mid-warm is served the existing cache
-  // instead of racing the worker with a second, synchronous fetch on this thread.
+  // W1-T2440: serve cached rows while runPrewarmWorker owns a channel; never race it with a synchronous fetch.
   let openWarmInFlight = false;
   let mergedWarmInFlight = false;
   let issuesWarmInFlight = false;
-  /** The one background walk this gateway ever has in flight at a time (W1-T2440) — a second `warm()` while
-   *  this is set is a no-op, exactly like the existing "within TTL" no-op the synchronous path has. */
+  /** W1-T2440: at most one prewarm worker; warm() is a no-op while it runs. */
   let prewarmWorker: Worker | undefined;
   let lastWarm: WarmRefreshOutcome | undefined;
   const lastFetchFailed = (): boolean => (openOutcome?.failed ?? false) || (mergedOutcome?.failed ?? false);
   const lastFetchFailureReason = (): GhFailureReason | undefined =>
     (openOutcome?.failed ? openOutcome.reason : undefined) ?? (mergedOutcome?.failed ? mergedOutcome.reason : undefined);
-  // W1-T2219: backs `readState()` — not attempted until the index first runs, in flight for one attempt
-  // (observable only from a REENTRANT call), then mirroring the failure flag. Unlike that flag, never forced
-  // true by an accessor: only an actual query or `warm()` advances this.
+  // W1-T2219: readState() advances only on a query or warm(); reentrant reads observe in_flight.
   const fetchState = (): GhReadState => {
     if (fetchInFlight) return "in_flight";
     if (!openOutcome && !mergedOutcome) return "not_attempted";
@@ -5531,20 +5522,15 @@ export function buildBatchedGithub(
   const lastFetchTruncated = (): boolean => lastOpenTruncated || lastClosedTruncated;
   const run =
     opts.exec ??
-    // 3rd fd is `pipe` (W1-T119), not `ignore` — the stderr-capture fix, so this gateway's failure reason is real rather than always
-    // "unknown". maxBuffer is 64 MiB (W1-T181), and `timeout` bounds the call the 2026-08-13 hour-long sweep was parked on. W1-T2440: the
-    // binary comes from `opts.ghBin`, since this closure is EVERY synchronous call made OUTSIDE the warm worker — a test that sets it must
-    // get the SAME fake binary here, or a read landing between warms reaches the real one.
+    // Capture stderr (W1-T119), bound time and buffer (W1-T181). Use opts.ghBin here and in the
+    // worker (W1-T2440), or a read between warms bypasses the configured binary.
     ((args: string[]) =>
       ghExecFile(opts.ghBin ?? "gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS }));
-  // W1-T265: the cross-refresh row cache the REST delta stops against, held at gateway scope rather than inside
-  // the index builder, which deliberately replaces its cache with an EMPTY one on a failed fetch (the W1-T181
-  // pairing) — reusing that as the delta base would turn one transient failure into a permanent cold re-walk.
-  // W1-T2323: IN SPLIT MODE THIS HOLDS CLOSED ROWS ONLY, so the stop test compares like with like.
+  // W1-T265/W1-T2323: retain closed delta rows across failures; W1-T181's emptied index is no seed.
+  // Otherwise one transient failure forces repeated cold walks.
   let snapshotCache = opts.snapshotCache;
   let knownBoardPrs: Map<number, BoardPrRest> | undefined = snapshotCache?.closedSeed();
-  // W1-T2222: the issue fetch's OWN cross-refresh cache, same reasoning and same untouched-on-a-throw
-  // discipline — an independent map, the two deltas having independent row shapes and failure modes.
+  // W1-T2222: issues need their own delta seed, also retained on failure; their row shape differs.
   let knownIssues: BoardIssueRest[] | undefined = issueSeedRows(snapshotCache?.issueSeed());
   let instanceSeedDue = snapshotCache === undefined && opts.ttlMs !== 0 && opts.exec === undefined && opts.fetchAll === undefined;
   let seededFromInstance = false;
@@ -5561,31 +5547,22 @@ export function buildBatchedGithub(
   /** W1-T413: per-URL changed-file memo. `null` records a read that FAILED, so one unreachable PR is read once
    *  per gateway rather than once per task. */
   const changedFilesByUrl = new Map<string, string[] | null>();
-  /**
-   * W1-T914: per-URL memo for {@link GitHub.reviewState}, TTL-matched to the index's own clock for an OPEN row. W1-T2217 tried memoising a
-   * terminal row forever; W1-T2235 found that memo UNREACHABLE for exactly those rows, the guard consulting the cached state only on a
-   * cache HIT, so a terminal row fell through to a call keyed on a branch name GitHub deletes on merge — a 404 the catch never cached. The
-   * fix: a MERGED or CLOSED row never reaches this cache at all.
-   */
+  /** W1-T914/W1-T2217/W1-T2235: cache {@link GitHub.reviewState} for open rows on the index TTL.
+   * Terminal rows bypass it: the old cache-miss path queried deleted branches and repeated uncached 404s. */
   const reviewStateCache = new Map<string, { at: number; state: ReviewStateValue }>();
   const reviewsWarmInFlight = new Set<string>();
-  /** ONE HALF OF THE BOARD, OVER REST — W1-T2323 option C's whole mechanism. The body is byte-for-byte what the
-   *  single combined fetch always did, parameterised by WHICH half it walks. A gateway built with an injected
-   *  `opts.fetchAll` never reaches it. Why: welded together, `listOpenHeadBranches` paid a 26-request closed
-   *  walk for the 1 request it reads */
+  /** W1-T2323: fetch one REST half; injected fetchAll bypasses this. Splitting avoids a closed
+   * history walk for listOpenHeadBranches, which needs only open rows. */
   const restFetchHalf = (half: BoardFetchHalf): BatchedPr[] => {
-      // W1-T265: REST, not the CLI's all-states list verb, which is implemented over GraphQL and MEASURED at 12 GraphQL points and
-      // 2,888,862 bytes per call for this repo's 687 PRs — at a 15 s TTL, one console tab drove ~58% of the account's whole GraphQL budget,
-      // and when it ran out long-merged tasks stayed pinned at the head of UP NEXT. The three decoration fields still ride the SAME fetch.
+      // W1-T265: REST avoids the all-states CLI's GraphQL budget drain, which left UP NEXT stale.
+      // All three decoration fields still share this fetch.
       let bytes = 0;
       const fetchJson = (args: string[]): unknown => {
         const raw = runBoardApiRead(() => run(args), pacer.sleepSync);
         bytes += Buffer.byteLength(raw, "utf8");
         return JSON.parse(raw);
       };
-      // W1-T2323: THE OPEN HALF IS GIVEN NO DELTA BASE AND WRITES NONE. It re-reads the open set completely
-      // every call, so the rows it returns ARE the open set, and a PR that merged since is absent from GitHub's
-      // answer rather than resurrected from a cache. Seeding it would be the bug.
+      // W1-T2323: open rows are a complete fresh query, never a delta; seeding resurrects merged PRs.
       if (half !== "open") seedFromInstance();
       const known = half === "open" ? undefined : knownBoardPrs;
       const fetched = fetchBoardPrsRest(owner, repo, fetchJson, known, half);
@@ -5594,9 +5571,8 @@ export function buildBatchedGithub(
         const persisted = !fetched.truncated && snapshotCache?.commitClosed(fetched.rows) === true;
         snapshotCache?.recordClosedAttempt?.({ ok: true, truncated: fetched.truncated, persisted });
       }
-      // W1-T415: ledgered on every successful fetch and RETAINED so `readTruncated()` can surface it — a truncated view is a SUCCESS that
-      // still hit the page ceiling, distinct from a failure, which the catch sets only on a THROW. W1-T2323: recorded against the half that
-      // produced it. Only the two real halves reach here, so a third arm would be dead code no fixture could exercise.
+      // W1-T415/W1-T2323: retain truncation per half for readTruncated(); a page ceiling is a
+      // successful but incomplete read, distinct from a thrown failure.
       if (half === "open") lastOpenTruncated = fetched.truncated;
       else {
         lastClosedTruncated = fetched.truncated;
@@ -5606,22 +5582,17 @@ export function buildBatchedGithub(
       recordFetchBytes(bytes, fetched.calls, fetched.mode, fetched.truncated, fetched.half);
       return fetched.rows;
   };
-  /** W1-T2323: TRUE ONLY WHEN THIS GATEWAY OWNS ITS OWN FETCHES. An injected `opts.fetchAll` returns the WHOLE
-   *  board in one call and every fixture counts on it being called exactly once per refresh, so such a gateway
-   *  keeps the single combined clock it has always had. Real gateways go down the split path. */
+  /** W1-T2323: real gateways split halves; injected fetchAll keeps one call and clock per refresh. */
   const splitHalves = opts.fetchAll === undefined;
 
-  // W1-T182: an INDEPENDENT batched fetch and cache pair for escalation issues, deliberately not folded into the PR fetch — a PR-fetch
-  // outage and an issue-fetch outage are different failures with different classified reasons, and the fail-closed escalation join needs
-  // its OWN signal. Scoped to the needs-human label: MEASURED 2026-08-24, that set is 523-524 rows (~3.04 MB).
+  // W1-T182: needs-human issues have an independent fetch, cache and failure reason.
+  // The escalation join must distinguish issue outages from PR outages.
   let lastIssueFetchFailed = false;
   let lastIssueFetchFailureReason: GhFailureReason | undefined;
   const fetchAllIssues =
     opts.fetchAllIssues ??
     (() => {
-      // W1-T2222: REST, page-walked under this module's own control — never a paginating flag, which issues
-      // every page inside one exec call and cannot be interrupted mid-walk. The delta cache carries the COLD PR
-      // half's proven stop test over rather than a second mechanism.
+      // W1-T2222: walk REST pages here so calls can stop mid-walk; reuse the cold PR delta stop test.
       let bytes = 0;
       const fetchJson = (args: string[]): unknown => {
         const raw = runBoardApiRead(() => run(args), pacer.sleepSync);
@@ -5630,8 +5601,7 @@ export function buildBatchedGithub(
       };
       seedFromInstance();
       const fetched = fetchEscalationIssuesRest(owner, repo, fetchJson, knownIssues);
-      // Reassigned only on a SUCCESSFUL return, exactly like `knownBoardPrs` — a throw skips this line, so a
-      // transient failure leaves the previous complete snapshot intact and the NEXT call is still a cheap delta.
+      // Only success replaces knownIssues; failure preserves the complete delta seed.
       knownIssues = fetched.rows;
       if (!fetched.truncated) snapshotCache?.commitIssues(fetched.rows);
       log("board_gateway.issue_fetch_bytes", {
@@ -5715,30 +5685,21 @@ export function buildBatchedGithub(
   /** The two half-stamps `cache` was last composed from — a union rebuild is needed only when one moves, so a
    *  warm `index()` still costs no map construction at all. */
   let composedFrom: { open: number; merged: number } | undefined;
-  /**
-   * THE MEMO KEY, AND WHY IT IS NOT A TIMESTAMP. Keyed on millisecond readings, two refreshes completing inside
-   * ONE millisecond made the key match and the index hand back the PREVIOUS union. Reachable, not theoretical:
-   * a failed fetch empties both halves (the W1-T181 pairing), and the next SUCCESSFUL refresh often lands in
-   * the same millisecond. A monotonic counter per half cannot collide. Why: MEASURED at 8-14 failures per 60
-   */
+  /** Monotonic per-half memo keys prevent same-millisecond collisions. A failed empty refresh
+   * followed by success once reused an empty union with a healthy verdict (W1-T181). */
   let openEpoch = 0;
   let mergedEpoch = 0;
 
-  /** ONE FETCH ATTEMPT, WITH ALL OF W1-T119/W1-T181/W1-T468/W1-T2219'S HANDLING AROUND IT. Lifted VERBATIM out
-   *  of the old index builder so both halves share exactly one classification, marking, pacing and logging path
-   *  — a second copy is how a fail-closed contract rots. The flags mean "the most recent attempt", by EITHER
-   *  half, deliberately the conservative reading. */
+  /** Share classification, marking, pacing and logging across both halves
+   * (W1-T119/W1-T181/W1-T468/W1-T2219); failure flags conservatively cover either half. */
   const attemptFetch = (fetch: () => BatchedPr[], channel: "open" | "merged" | "both"): BatchedPr[] => {
-      // #2998's start stamp, moved INTO the one shared attempt: there is no longer a single `index()` guard to
-      // hang it off, and both halves must earn their own floor.
+      // #2998: each half earns its own duration floor, measured around the shared attempt.
       const fetchStartedAt = now();
       const record = (outcome: FetchOutcome): void => {
         if (channel !== "merged") openOutcome = outcome;
         if (channel !== "open") mergedOutcome = outcome;
       };
-      // W1-T181: the catch lives HERE, wrapping `fetchAll()` itself rather than only inside the default
-      // implementation, so an INJECTED `fetchAll` that throws is classified and marked exactly like a real
-      // failure instead of propagating uncaught out of every GitHub method this gateway returns.
+      // W1-T181: catch around fetchAll itself so injected throws also become classified failures.
       let all: BatchedPr[];
       // W1-T2219: flips BEFORE the attempt so a REENTRANT `readState()` from inside an injected `fetchAll`
       // observes "in_flight" rather than whatever the PREVIOUS attempt left behind.
@@ -5753,20 +5714,16 @@ export function buildBatchedGithub(
         const e = err as NodeJS.ErrnoException & { status?: number | null; stderr?: string | Buffer };
         if (channel !== "open") snapshotCache?.recordClosedAttempt?.({ ok: false });
         record({ failed: true, reason: classifyGhFailure(e?.status, e?.stderr != null ? String(e.stderr) : undefined, e?.code) });
-        // LOUD (W1-T181 design (ii)/(v)): the pre-fix catch was silent for hours, with zero error lines, ENOBUFS
-        // classifying "unknown" and nothing surfacing it. `console.error` guarantees this reaches whatever log
-        // the process is redirected into even if a caller never wires `opts.log`; the injectable log ALSO fires.
+        // W1-T181 design (ii)/(v): always log to stderr as well as opts.log; silent ENOBUFS once hid for hours.
         console.error(`board gateway: batched PR fetch failed (${lastFetchFailureReason()}): ${e?.message ?? String(err)}`);
         failedChannels.add(channel);
         log("board_gateway.fetch_failed", { reason: lastFetchFailureReason(), message: e?.message ?? String(err), channel });
-        // W1-T181 design (v): a bare [] here is what converted "I could not read GitHub" into "GitHub says there are zero PRs". The []
-        // below is now always PAIRED with the failure flags, which `readFailed()`/`readFailureReason()` surface to `derivePrPrecedence`: a
-        // caller that consults those BEFORE trusting an empty result sees a MARKED failure, never a bare absence.
+        // W1-T181 design (v): pair [] with failure flags. derivePrPrecedence must consult
+        // readFailed()/readFailureReason() first, or an outage looks like zero PRs.
         all = [];
       } finally {
         fetchInFlight = false;
-        // #2998, PER CHANNEL. Recorded on BOTH arms: a failed fetch blocked the loop just as long as a
-        // successful one, so it earns the same floor. On the COMBINED path both halves take the same value.
+        // #2998: successes and failures earn the same per-channel floor; combined halves share it.
         const elapsedMs = Math.max(0, now() - fetchStartedAt);
         if (channel !== "merged") openFetchDurationMs = elapsedMs;
         if (channel !== "open") mergedFetchDurationMs = elapsedMs;
@@ -5774,14 +5731,11 @@ export function buildBatchedGithub(
       return all;
   };
 
-  /** THE OPEN HALF, ON `ttlMs` — W1-T2323. The rows come straight from GitHub's open-state query, so this is a
-   *  COMPLETE answer, never a cache union. ON A FAILED FETCH THE HALF IS REPLACED WITH AN EMPTY ONE AND STAMPED
-   *  (the W1-T181 pairing) — never handed out unpaired. */
+  /** W1-T2323: ttlMs governs a complete open query, never a cache union.
+   * Failed reads replace and stamp an empty half paired with failure flags (W1-T181). */
   const openRows = (): BatchedPr[] => {
     if (!splitHalves) return bothHalves().open;
-    // W1-T2440: a background worker already owns this channel's refresh, and serving the possibly stale cache
-    // beats a SECOND synchronous walk racing it on THIS thread. A caller needing to tell "no PRs" from "not
-    // fetched yet" has `readState()`, which reports `"in_flight"` for the whole time this guard is taken.
+    // W1-T2440: serve the cache during a worker refresh; readState() distinguishes in_flight from empty.
     if (openWarmInFlight) return openHalf?.rows ?? [];
     if (offLoop) {
       if (!openHalf || now() - openHalf.at >= effectiveOpenTtlMs()) requestWarm();
@@ -5790,15 +5744,11 @@ export function buildBatchedGithub(
     if (!openHalf || now() - openHalf.at >= effectiveOpenTtlMs()) {
       const previouslyOpen = openHalf ? new Set(openHalf.rows.map((p) => p.number)) : undefined;
       const fetched = attemptFetch(() => restFetchHalf("open"), "open");
-      // STORED VERBATIM — these rows ARE GitHub's answer to the open-state query, and re-deciding their state
-      // here would be a second, weaker opinion about a question the query already settled.
+      // Keep GitHub's open-state answer verbatim; do not re-decide state here.
       openHalf = { at: now(), rows: fetched };
       openEpoch += 1;
-      // W1-T2323: WHAT SEPARATE CLOCKS COST, AND THE ONE LINE THAT PAYS MOST OF IT BACK. The merged half can now be older, so the merged
-      // searches can answer "not merged" about a PR that has in fact merged — and the consumer acting on that decides a task's disposition,
-      // not a display. A PR IN THIS REPO ALWAYS MERGES OUT OF THE OPEN SET, so a successful open pass returning without a number the
-      // previous one had IS the merge or close, observed, and expiring the merged clock here makes the miss window ZERO. GUARDED ON A
-      // SUCCESSFUL FETCH: a failed pass's `[]` read as "every open PR just merged" is the W1-T181 hazard again.
+      // W1-T2323: disappearance from a successful open query means merge or close; expire the
+      // merged half so disposition cannot miss a new merge. A failed [] proves neither (W1-T181).
       if (!lastFetchFailed() && previouslyOpen) {
         const stillOpen = new Set(openHalf.rows.map((p) => p.number));
         for (const number of previouslyOpen) {
@@ -5812,9 +5762,8 @@ export function buildBatchedGithub(
     return openHalf.rows;
   };
 
-  /** THE MERGED/CLOSED HALF, ON `mergedTtlMs` — W1-T2323. STILL BUILT AND STILL SHARED: all three merged lookups
-   *  read off this one index (W1-T377's design), and its walk still stops on the delta boundary with the same
-   *  ceiling. The change is WHEN it is fetched: lazily, by a consumer that actually needs a merged row. */
+  /** W1-T2323/W1-T377: lazily fetch one merged/closed index for all three merged lookups,
+   * on mergedTtlMs, retaining the delta boundary and ceiling. */
   const mergedRows = (): BatchedPr[] => {
     if (!splitHalves) return bothHalves().merged;
     // W1-T2440: same guard as `openRows` immediately above — the background worker owns this refresh.
@@ -5832,14 +5781,10 @@ export function buildBatchedGithub(
     return mergedHalf.rows;
   };
 
-  /** THE COMBINED PATH, for a gateway built with an injected `opts.fetchAll` — ONE call, ONE clock, both halves
-   *  stamped alike. The pre-split behaviour unchanged, and what every existing fixture runs, so "the split" is
-   *  a production behaviour rather than a rewrite of what the suite measures. */
+  /** Injected fetchAll keeps the pre-split contract: one call, one clock, both halves stamped alike. */
   const bothHalves = (): { open: BatchedPr[]; merged: BatchedPr[] } => {
     if (!openHalf || !mergedHalf || now() - openHalf.at >= effectiveOpenTtlMs()) {
-      // `bothHalves` is only ever reached through the two split-mode guards above, so `opts.fetchAll` is always
-      // set on every path that lands here. The assertion states that invariant rather than carrying a fallback
-      // that could never run — the dead branch coverage-ratchet flagged.
+      // Both callers guard split mode, so opts.fetchAll is set; a fallback would be unreachable.
       const all = attemptFetch(opts.fetchAll as () => BatchedPr[], "both");
       const at = now();
       openHalf = { at, rows: all.filter((p) => p.state === "OPEN") };
@@ -5850,26 +5795,20 @@ export function buildBatchedGithub(
     return { open: openHalf.rows, merged: mergedHalf.rows };
   };
 
-  /** THE UNION, for every consumer that needs a row of any state. Forces BOTH halves. Only
-   *  `listOpenHeadBranches` is routed away from here, being the one method whose answer is a function of the
-   *  open half alone — and the one the dispatch path reads. */
+  /** Union both halves for any-state consumers; listOpenHeadBranches needs only the open half. */
   const index = (): Index => {
-    // W1-T2323: ON THE COMBINED PATH THIS MUST BE ONE CALL, NOT TWO. Asking for each half in turn would enter
-    // `bothHalves()` twice, and at `ttlMs: 0` — which several fixtures use — the second entry sees an already-
-    // stale stamp and fetches AGAIN, doubling the injected fetch count, the pacer's retry budget and the rows.
+    // W1-T2323: call bothHalves() once; at ttlMs: 0, two calls double fetches, pacing and rows.
     const both = splitHalves ? undefined : bothHalves();
     const open = both ? both.open : openRows();
     const merged = both ? both.merged : mergedRows();
-    // KEYED ON THE REFRESH COUNTERS, NEVER ON THE STAMPS — see `openEpoch`'s doc for the same-millisecond
-    // collision that made this memo serve an empty union with a healthy label.
+    // Use refresh counters; openEpoch documents the same-millisecond empty-union collision.
     const openAt = openEpoch;
     const mergedAt = mergedEpoch;
     if (!cache || composedFrom?.open !== openAt || composedFrom?.merged !== mergedAt) {
       // MERGED LAST, so a row present in both halves resolves to its TERMINAL state, never the stale open one.
       const all = [...new Map([...open, ...merged].map((p) => [p.number, p])).values()];
       cache = {
-        // The union is only as fresh as its OLDER half — reported honestly rather than as the
-        // newer stamp, which would claim a currency the merged rows do not have.
+        // Currency is bounded by the older half, never the newer stamp.
         at: Math.min(openHalf?.at ?? 0, mergedHalf?.at ?? 0),
         byUrl: new Map(all.map((p) => [p.url, p])),
         byNum: new Map(all.map((p) => [String(p.number), p])),
@@ -5882,12 +5821,9 @@ export function buildBatchedGithub(
     return cache;
   };
 
-  /**
-   * R-24 — THE PER-TICK VERDICT RESET; see {@link GitHub.resetFailureFlags} for the contract. PER HALF, mirroring the outcome split
-   * (W1-T2323): a half whose last attempt SUCCEEDED keeps verdict and rows, so a reset never costs a re-fetch it did not have to pay, while
-   * a FAILED half loses both together — the verdict AND the stamped EMPTY half it is the only safe pairing for. The delta caches are
-   * DELIBERATELY UNTOUCHED: they are the reason a caller holds one gateway across ticks.
-   */
+  /** R-24/W1-T2323: per-half reset; see {@link GitHub.resetFailureFlags}.
+   * Keep successful rows and verdicts; discard failed verdicts with their paired empty halves.
+   * Preserve delta caches so a tick reset never forces a cold walk. */
   const resetFailureFlags = (): void => {
     if (openOutcome?.failed) {
       openOutcome = undefined;
@@ -6054,10 +5990,8 @@ export function buildBatchedGithub(
     for (const [url, state] of reviews ?? []) reviewStateCache.set(url, { at: now(), state });
   };
 
-  /** W1-T2440 — `warm()`'S REAL-DEFAULT PATH. See the module-scope doc above {@link BOARD_PREWARM_WORKER_KIND}
-   *  for why a `Worker` rather than an async rewrite. Computes "is a refresh due" per channel EXACTLY as the
-   *  three read paths do, less `prewarmLeadMs`, so a `warm()` faster than that is a no-op, and at most ONE worker
-   *  is ever in flight. */
+  /** W1-T2440: refresh due channels off-thread, at most one worker at a time.
+   * Use the readers' TTL checks minus prewarmLeadMs; see {@link BOARD_PREWARM_WORKER_KIND}. */
   const runPrewarmWorker = (): void => {
     if (prewarmWorker) return;
     const lead = opts.prewarmLeadMs ?? 0;
@@ -6119,9 +6053,7 @@ export function buildBatchedGithub(
     try {
       worker = startWorker(import.meta.url, { name: threadName("statusChannels"), workerData: req }, { override: opts.workerUrl });
     } catch (err) {
-      // Spawning itself failed (e.g. no worker_threads support) — fall back to the SAME channel walk synchronously on THIS thread, applied
-      // through the SAME bookkeeping a landed message uses. The ONE place this fix degrades to a blocking call on the request-serving
-      // thread, and even degraded it stays binary-aware.
+      // Spawn failure falls back to the same binary-aware walk and outcome bookkeeping, unless offLoop.
       finish();
       const elapsedMs = Math.max(0, now() - startedAt);
       if (offLoop) {
@@ -6143,9 +6075,8 @@ export function buildBatchedGithub(
       return;
     }
     prewarmWorker = worker;
-    // EVERY TERMINAL PATH MUST REACH `finish()` EXACTLY ONCE, AND `exit` IS A TERMINAL PATH. `message` and `error` are not exhaustive — an
-    // in-worker exit emits neither — and before this guard that left the handle SET, so every LATER warm became a permanent no-op. The
-    // latch is not three independent handlers, because `error` and `exit` BOTH fire for a crashed worker.
+    // Every terminal path must finish() exactly once. Exit without message/error once left warm()
+    // permanently latched; a crash emits both error and exit, so handlers share one latch.
     let settled = false;
     const settle = (apply: () => void, msg?: PrewarmWorkerResponse): void => {
       if (settled) return;
@@ -6340,10 +6271,8 @@ export function buildBatchedGithub(
       const i = lookupIssue(url);
       return i ? { state: i.state, title: i.title } : null;
     },
-    // W1-T154: forces a fetch NOW. Boot calls this once with an empty cache, and a background timer paced to `ttlMs` calls it again every
-    // tick — by construction the cache is always at or past its TTL when that fires, so no separate force branch is needed. W1-T182: warms
-    // the issue index on the same cadence. W1-T2440: an INJECTED gateway keeps calling the index builders directly and SYNCHRONOUSLY, since
-    // a `Worker` cannot receive a closure; the real, unconfigured default takes `runPrewarmWorker`.
+    // W1-T154/W1-T182: warm PRs and issues at boot and each TTL tick; no force branch is needed.
+    // W1-T2440: injected closures run synchronously; real defaults use runPrewarmWorker.
     warm() {
       if (opts.fetchAll || opts.fetchAllIssues || (opts.exec && !offLoop)) {
         index();
@@ -6352,10 +6281,8 @@ export function buildBatchedGithub(
       }
       runPrewarmWorker();
     },
-    // W1-T18811: a run child reads the board once and then waits for its agent, often for an hour, holding every closed PR's text twice
-    // (rows and snapshot lines). Those rows are past their TTL when it reads again, so all they still save is the delta's starting point,
-    // and the snapshot file has that. A missing or refused file gives no starting point: the next read is then the full walk, never an
-    // empty board. The halves go with the rows, so no emptied half can be served as "GitHub has no PRs".
+    // W1-T18811: release expired rows while a run waits for its agent; the snapshot retains the delta seed.
+    // Missing/refused snapshots force a full walk. Clear halves too, or emptied rows look like zero PRs.
     releaseHeldRows() {
       if (!seededFromInstance || offLoop || prewarmWorker) return;
       snapshotCache = undefined;
@@ -6378,10 +6305,8 @@ export function buildBatchedGithub(
       knownBoardPrs ??= cache.closedSeed();
       knownIssues ??= issueSeedRows(cache.issueSeed());
     },
-    // W1-T2219: these accessors no longer force a fetch. Pre-fix, EITHER alone did, so asking "did the read fail" PERFORMED the read and
-    // blocked the caller while reporting the PREVIOUS attempt's verdict throughout. Every real caller reaches these AFTER a query method
-    // that fetches, so the reported verdict is UNCHANGED; only a caller that asks FIRST changes, and it now gets the honest "not attempted"
-    // reading rather than a forced, blocking fetch.
+    // W1-T2219: accessors must not fetch. They once blocked while reporting the previous verdict;
+    // before any query they now report not attempted, and after queries retain the same verdict.
     readFailed() {
       return unreadable();
     },
@@ -6411,9 +6336,8 @@ export function buildBatchedGithub(
       issueIndex();
       return lastIssueFetchFailed || (offLoop && !opts.fetchAllIssues && !issueCache);
     },
-    // W1-T2219: closes rationale (2)(c) — the issue-channel failure reason was already classified and logged but had no accessor, so it was
-    // reachable only by reading the ledger, never by a caller. Non-forcing, like `readFailureReason()` above: a caller consults this only
-    // after `issueReadFailed()`, which already forces the issue index, is `true`.
+    // W1-T2219 (2)(c): expose the classified issue failure without fetching;
+    // consult after issueReadFailed(), which already forces the issue index.
     issueReadFailureReason() {
       return lastIssueFetchFailureReason ?? (offLoop && !opts.fetchAllIssues && !issueCache ? "not_yet_collected" : undefined);
     },
@@ -6437,15 +6361,13 @@ export function buildBatchedGithub(
 
 // ── W1-T2392 — A BUILD THAT MERGED WITH NO CREDIT ON ANY SURFACE ─────────────────────────────
 
-/** W1-T2392 — WHAT A MERGED, UNCREDITED BUILD LOOKS LIKE ONCE SOMEONE NOTICES. A REPORT, NEVER A CREDIT (the
- *  shard's Q2): carrying this changes no merge state, no dispatch decision and no disposition. Crediting from
- *  prose would be the over-crediting W1-T2387 ruled out — a task credited wrongly is never built at all. */
+/** W1-T2392 Q2: report an uncredited merge; never change merge state, dispatch or disposition.
+ * Prose-based credit would skip unbuilt tasks (W1-T2387). */
 export interface UncreditedBuildWarning {
   /** The merged PR that names this task in its own prose. */
   prNumber: number;
   prUrl: string;
-  /** Which prose surface carried the id. Measured at head: 5 of 19 name it in the title and 14 only in the
-   *  body, so a title-only reader would have missed the instance this exists for. */
+  /** Title or body carrying the id; title-only reads miss body-only mentions (W1-T2392). */
   namedIn: "title" | "body";
 }
 
@@ -6458,12 +6380,8 @@ function proseNamesTaskId(text: string | undefined, taskId: string): boolean {
   return new RegExp(`${taskId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^0-9]|$)`).test(text);
 }
 
-/**
- * W1-T2392 — THE SCAN IS INVERTED, AND THAT IS A COST DECISION RATHER THAN A STYLE ONE. The naive shape asks, per task, "does any merged PR
- * name me?" — roughly 2,400 merged PRs times roughly 900 plan tasks over multi-kilobyte bodies, tens of gigabytes per projection. So this
- * walks the merged set ONCE. Titles AND bodies are read because the measurement says so: of the 19 uncredited builds naming an id at head,
- * only 5 name it in the TITLE.
- */
+/** W1-T2392: index titles and bodies in one merged-PR pass; per-task body scans
+ * multiply thousands of PRs by hundreds of tasks. Title-only scans miss body-only builds. */
 export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, UncreditedBuildWarning[]> {
   const ID = /W1-T[0-9]+/g;
   const out = new Map<string, UncreditedBuildWarning[]>();
@@ -6484,14 +6402,9 @@ export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, Uncre
   return out;
 }
 
-/**
- * W1-T2392 — DOES THIS TASK HAVE A MERGED BUILD NOBODY CREDITED? THE CREDIT CHECK IS NOT RE-IMPLEMENTED HERE: this is consulted only on a
- * projection that is NOT merged, and "not merged" already means all three paths came back empty. THE PLAN-ONLY REFUSAL IS LOAD-BEARING, not
- * hygiene: the largest naming population is shard FILINGS, whose titles name their own id by convention, so without it every filed task
- * would warn about the PR that filed it. When a task declares files, the merged diff must overlap that scope; tasks without a declared
- * scope retain the historical fail-open warning because there is no safe way to infer ownership. It fails OPEN, exactly as rung (c)'s own
- * plan-only refusal does (W1-T413).
- */
+/** W1-T2392: warn only after all merge-credit paths miss; do not reimplement credit here.
+ * Require a source diff so shard filings naming themselves cannot masquerade as builds.
+ * Declared scope must overlap; without scope retain W1-T413's fail-open warning. */
 export function uncreditedBuildWarning(
   taskId: string,
   named: Map<string, UncreditedBuildWarning[]> | undefined,
@@ -6518,13 +6431,9 @@ export function uncreditedBuildWarning(
 
 // ── W1-T2397 — AN OPEN, UNMERGED BUILD OF THIS TASK, OBSERVED AND NEVER ACTED ON ─────────────
 
-/**
- * W1-T2397 — WHAT AN OPEN SIBLING BUILD LOOKS LIKE, AND WHY IT IS ONLY EVER A REPORT. THE ASYMMETRY THIS NAMES: the eligibility check
- * already sees open PRs but attributes them by {@link ownsBranch} alone — ONE surface, where the merged side now has three — so an
- * operator-briefed build on a `fix/` branch is invisible and the task is dispatched again. A WARN, AND THE MEASUREMENT IS WHY: the naive
- * predicate fired four times in 72 hours and THREE OF THOSE MERGED, and no staleness bound rescues it. IT MUST NEVER FEED THE ELIGIBILITY
- * SIGNAL. Why: the time-to-merge distribution is in docs/forensics/status.md
- */
+/** W1-T2397: report open sibling builds that {@link ownsBranch} cannot attribute, such as fix/ branches.
+ * Never feed eligibility: most naive warnings merged, so staleness cannot justify redispatch.
+ * Time-to-merge evidence: docs/forensics/status.md. */
 export interface OpenSiblingBuild {
   prNumber: number;
   prUrl: string;
@@ -6543,12 +6452,8 @@ export function siblingChangedFilesOf(github: Pick<GitHub, "changedFiles">): ((p
   };
 }
 
-/**
- * W1-T2397 — IS THERE AN OPEN PR BUILDING THIS TASK THAT IS NOT ITS OWN RUN BRANCH? FILE OVERLAP IS THE SIGNAL, NOT THE PROSE, and that is
- * what makes it quiet: of the four naive firings, two siblings were plan FILINGS and two were builds of DIFFERENT tasks mentioning the id
- * in passing, and requiring a path in the dispatched task's own declared `files:` drops both classes by construction. THE TASK'S OWN RUN
- * BRANCH IS EXCLUDED. `changedFiles` UNREADABLE ⇒ NO OBSERVATION, never a guess.
- */
+/** W1-T2397: require declared-file overlap, excluding the task's own run branch.
+ * Prose alone misidentifies filings and unrelated builds. Unreadable changedFiles means no observation. */
 export function openSiblingBuild(
   taskId: string,
   declaredFiles: readonly string[] | undefined,

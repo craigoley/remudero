@@ -22,8 +22,7 @@ sys.dont_write_bytecode = True
 
 
 # release -> (file-name suffix, dependencies replaced: name, original, patched)
-RELEASES = {"1.181.0": ("", (("mcp", "==1.29.0", "==1.30.0"),)),
-            "1.190.0": ("-1.190", (("mcp", "==1.29.0", "==1.30.0"), ("wcmatch", "~=8.3", "==13.0.2")))}
+RELEASES = {"1.190.0": ("-1.190", (("mcp", "==1.29.0", "==1.30.0"), ("wcmatch", "~=8.3", "==13.0.2")))}
 RELEASE = sys.argv[sys.argv.index("--release") + 1]
 SUFFIX, PATCHED = RELEASES[RELEASE]
 MODULE_PATH = pathlib.Path(__file__).absolute().with_name("prepare-source-build" + SUFFIX + ".py")

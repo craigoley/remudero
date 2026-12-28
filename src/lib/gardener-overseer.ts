@@ -195,6 +195,7 @@ export interface GardenerPrInfo {
   state: PrState;
   title: string;
   paths: string[];
+  createdAt?: string;
   mergedAt?: string;
 }
 
@@ -373,6 +374,7 @@ function readOverseerState(path: string): OverseerState {
       typeof p.url !== "string" || !isDate(p.openedAt) || (p.info !== undefined &&
         (!isRecord(p.info) || !["open", "merged", "closed", "unknown"].includes(String(p.info.state)) ||
           typeof p.info.title !== "string" || !Array.isArray(p.info.paths) || p.info.paths.some((v: unknown) => typeof v !== "string") ||
+          (p.info.createdAt !== undefined && !isDate(p.info.createdAt)) ||
           (p.info.mergedAt !== undefined && !isDate(p.info.mergedAt)))))
   ) throw new OverseerStateUnreadableError(path, "malformed", "required history fields are missing or invalid");
   const state = parsed as unknown as OverseerState;
@@ -1112,12 +1114,14 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
       recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
     }
     if (carryChurnMark(state, run)) continue;
-    // The debits were already in effect when this repeat merged, and it landed anyway.
-    const slowed = run.slice(1, -1).some((p) => {
+    // A debit can only deter a new proposal. The scorecard may be written after GitHub opens the PR.
+    // For cached PRs without GitHub's creation time, the scorecard and merge bound the opening time.
+    const openedBy = Math.min(Date.parse(pr.info.createdAt ?? pr.openedAt), Date.parse(pr.info.mergedAt));
+    const repeatedAfterDebit = run.slice(1, -1).some((p) => {
       const v = hasVerdict(`churn:${p.url}`);
-      return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
+      return v !== undefined && Date.parse(v.at) < openedBy;
     });
-    if (slowed && deps.escalate) {
+    if (repeatedAfterDebit && deps.escalate) {
       const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
       for (const p of run) state.churnEscalated[p.url] = clock.iso();
       recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
@@ -1332,11 +1336,12 @@ export function productionGardenerOverseerPorts(opts: {
         return undefined;
       }
       try {
-        const pr = opts.fetch(["api", `repos/${where}/pulls/${n}`]) as { merged?: boolean; state?: string; title?: string; merged_at?: string | null };
+        const pr = opts.fetch(["api", `repos/${where}/pulls/${n}`]) as { merged?: boolean; state?: string; title?: string; created_at?: string; merged_at?: string | null };
         const state: PrState = pr.merged ? "merged" : pr.state === "closed" ? "closed" : "open";
         if (state === "open") return { state, title: pr.title ?? "", paths: [] };
         const files = opts.fetch(["api", `repos/${where}/pulls/${n}/files?per_page=100`]) as Array<{ filename?: string }>;
-        return { state, title: pr.title ?? "", paths: files.map((f) => f.filename).filter((f): f is string => typeof f === "string"), ...(pr.merged_at ? { mergedAt: pr.merged_at } : {}) };
+        return { state, title: pr.title ?? "", paths: files.map((f) => f.filename).filter((f): f is string => typeof f === "string"),
+          ...(isDate(pr.created_at) ? { createdAt: pr.created_at } : {}), ...(pr.merged_at ? { mergedAt: pr.merged_at } : {}) };
       } catch (error) {
         opts.log(`${OVERSEER_NAME}.pr_unreadable`, { pr_url: url, error: String((error as Error)?.message ?? error) });
         return undefined;

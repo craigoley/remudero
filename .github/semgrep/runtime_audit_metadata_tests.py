@@ -21,12 +21,6 @@ from unittest.mock import patch
 # Every test_source_recipe_* control runs once per approved release; literals here, never read back from the recipe.
 RELEASES = (
     types.SimpleNamespace(
-        cli="1.181.0", next="1.182.0", suffix="", assembler="96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274", policy="5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a", closure=(),
-        source=("semgrep-1.181.0.tar.gz", "4c0905288ccf9ee5330e766f1c677a31642a4cc0aac5a95097e7563f3f3a92fa"),
-        donor="c142ec04a2ed144970cb0a92f6877651dd3c088505eec737bb7f4db7ae5f0ffa",
-        engine="14f4b18720d881156bc0cc507b19130aa8d8db0882a5a479fb3919aadefca857",
-        patches={"dependencyPatch": {"from": "mcp==1.29.0", "to": "mcp==1.30.0"}}),
-    types.SimpleNamespace(
         cli="1.190.0", next="1.191.0", suffix="-1.190", assembler="df564e963c4bfe22cbf682543a0762eba9aba59367c06360c9659ad2abd59b2b", policy="11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4", closure=("wcmatch",),
         source=("semgrep-1.190.0.tar.gz", "fd5ce38bb72040db2abd2c90345342120084f121de451f1a18dc91bda112a699"),
         donor="6a93bd55b979c9bbb9297bc30d6df287e38ddb77fc4102ea03247075d751cadb",
