@@ -1061,14 +1061,18 @@ export type MaintenanceChild = { ok: true; stdout: string; warned?: true } |
 /** The CPU time a process group has used so far, or undefined where `/proc` cannot say. */
 export function processGroupCpu(pgid: number, proc = "/proc"): number | undefined {
   let names: string[];
-  // No /proc (macOS): progress is unknown, so the time limit alone decides, as it always did.
-  try { names = readdirSync(proc); } catch { return undefined; }
+  try { names = readdirSync(proc); } catch {
+    // No /proc (macOS), or none we may read: progress is unknown either way, so the time limit alone decides, as it always did.
+    return undefined;
+  }
   let spent: number | undefined;
   for (const name of names) {
     if (!/^[0-9]+$/.test(name)) continue;
     let raw: string;
-    // A process that ends while it is read has already handed its time to the parent that waited for it.
-    try { raw = readFileSync(join(proc, name, "stat"), "utf8"); } catch { continue; }
+    try { raw = readFileSync(join(proc, name, "stat"), "utf8"); } catch {
+      // It ended while it was read, and its parent now holds its time. One we may not read is not ours: git runs as this user.
+      continue;
+    }
     if (Number(raw.slice(raw.lastIndexOf(") ") + 2).split(" ")[2]) !== pgid) continue;
     const cpu = parseProcStat(raw)?.cpu;
     if (cpu !== undefined) spent = (spent ?? 0) + cpu.own + cpu.waited;
