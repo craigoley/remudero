@@ -6,6 +6,8 @@
 # closure lines now follow it ("NOT a confirmed 0%").
 # R153: the retro gather's goals heading ('Goals needing another remedy or measurement repair') prints with an empty
 # body, neither a goal nor a 'none' line, one cycle after it named three goals; an empty section is a naked zero.
+# R159: W1-T10295 (#25164) reports the headroom incident formatter displays an absent memory attribution as zero; recon
+# without spec prints 'unmeasured' rather than a count.
 id: P48
 title: 'A boundary read''s empty answer must say which empty it is; no naked zero enters a decision without a positive control'
 status: open

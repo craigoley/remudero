@@ -40,12 +40,18 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
  * spend). A step some live reader still counts over ended work is left out, and says so by its absence:
  * `sweep.base_reproduction` (main's known reds), `sweep.review_admitted` and `review.pending_posted` (measured waits),
  * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
+ * W1-T19725: nor may `ratify.approved` leave, by which a proposal is known to be filed, nor `fix.scope_amendment`, by
+ * which a task's amendment is found again after its pull request merged.
  * A CLOSED pull request keeps its rows: it can be reopened on the same head.
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
   "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
+  // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
+  "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
+  "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -119,6 +125,27 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   ["automerge.direct_merge_updated", isOwnFileRefreshRow],
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
 ]);
+
+/** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time
+ *  passes, or the step's newest-N cap drops the oldest. */
+export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
+
+/** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
+const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff"]);
+
+/**
+ * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
+ * carried step whose rows need the cap is named here: rows with no other end fill the file until something else must go.
+ */
+export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([]);
+
+/** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
+export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
+  if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
+  if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
+  if (endsByAge(step)) return "age";
+  return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
+}
 
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
