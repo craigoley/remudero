@@ -25,12 +25,11 @@
 //                    When the table is absent the folder selects nothing and says so.
 //   --files <path>   a newline-separated list of test files.
 //   --write          write the rewrite in place; without it the codemod only reports (a dry run).
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
 import { posix, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSync } from "@swc/core";
-import { require as tsxRequire } from "tsx/cjs/api";
 import { repoRoot } from "./lib/repo-root.mjs";
 import { rewriteSource as rewriteRepoRoot } from "./test-repo-root-codemod.mjs";
 
@@ -318,6 +317,24 @@ function rewriteRuntimePaths(source, file) {
   return { text: rewritten.slice(0, insertion) + prefix + rewritten.slice(insertion), rewritten: edits.length + (source !== original ? 1 : 0) };
 }
 
+/** The placement step of {@link folderMembers}, run in a child `node --import tsx` so src/lib/test-placement.ts
+ *  loads as ESM. This module must stay synchronous and loadable with require() (src/lib/added-test-alias-rewrite.ts
+ *  loads it that way), so it cannot await tsImport at top level. tsx's CommonJS api is not an option either: it
+ *  compiles the src graph as CommonJS and plants <define:import.meta> sources in coverage (W1-T9565). */
+const PLACEMENT_CHILD = `
+import { randomUUID } from "node:crypto";
+import { posix } from "node:path";
+const [placementUrl, root, folders] = JSON.parse(process.argv[1]);
+const { loadPlacementData, populationFor, placeFeatures } = await import(placementUrl);
+const selected = (destination) => folders.some((name) => destination === name || destination?.startsWith(name + "/"));
+const data = loadPlacementData(root);
+const { population, features } = populationFor(root, data, randomUUID());
+const reviewed = new Map(data.folders.map((row) => [posix.basename(row.testPath), row.folder]));
+const members = [...features].filter(([file, feature]) =>
+  selected(reviewed.get(posix.basename(file)) ?? placeFeatures(feature, data.map, population).folder)).map(([file]) => file);
+process.stdout.write(JSON.stringify(members));
+`;
+
 /** The tests a placement table maps to `folder`; null when the table does not exist yet. */
 export function folderMembers(folder, root = repoRoot()) {
   const tsv = resolve(root, "scripts/test-placement/test-folders.tsv");
@@ -331,14 +348,12 @@ export function folderMembers(folder, root = repoRoot()) {
   }
   const map = resolve(root, "scripts/test-placement/subsystem-map.json");
   if (!existsSync(map)) return members.filter((file) => existsSync(resolve(root, file)));
-  const { loadPlacementData, populationFor, placeFeatures } = tsxRequire(resolve(repoRoot(), "src/lib/test-placement.ts"), import.meta.url);
-  const data = loadPlacementData(root);
-  const { population, features } = populationFor(root, data, randomUUID());
-  const reviewed = new Map(data.folders.map((row) => [posix.basename(row.testPath), row.folder]));
-  return [...features].filter(([file, feature]) => {
-    const destination = reviewed.get(posix.basename(file)) ?? placeFeatures(feature, data.map, population).folder;
-    return selected(destination);
-  }).map(([file]) => file);
+  const placementUrl = pathToFileURL(resolve(repoRoot(), "src/lib/test-placement.ts")).href;
+  const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+  const out = execFileSync(process.execPath,
+    ["--import", "tsx", "--input-type=module", "--eval", PLACEMENT_CHILD, JSON.stringify([placementUrl, root, folders])],
+    { cwd: repoRoot(), env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  return JSON.parse(out);
 }
 
 function parseArgs(argv) {
