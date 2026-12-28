@@ -22,6 +22,7 @@ import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
+import { routedStarts } from "./spawn-helper.js";
 import { SERVE_HEAP_PROFILE_FAILED_STEP, SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
 
 type Row = Record<string, unknown>;
@@ -847,7 +848,9 @@ function loopBlockersFold(): Fold {
 }
 
 interface LogRequestWindow { sinceMs: number; untilMs: number }
-export interface LogRequestRead { files: number; unread: number; coldArchives: number }
+export interface LogRequestRead { files: number; unread: number; coldArchives: number;
+  /** When the first and the last archive that could not be read were cut: which part of the window is missing (W1-T19762). */
+  unreadCuts?: readonly [first: string, last: string] }
 export interface LogRequestAnswer extends LogRequestResult { read: LogRequestRead & { rows: number; replayed: number; undated: number; newest?: string } }
 
 interface RequestFold { wants(row: Row): number | undefined; add(row: Row, ms: number, replay: boolean): void; answer(read: LogRequestRead): LogRequestAnswer }
@@ -864,15 +867,16 @@ export function logRequestFolds(requests: readonly LogRequest[]): { windows: Log
     windows: requests.map(requestWindow),
     add(row, line) {
       let replay: boolean | undefined;
-      for (const fold of folds) {
-        const ms = fold.wants(row);
+      // W1-T19727: a summary row of started programs counts as the starts it stands for.
+      for (const one of routedStarts(row)) for (const fold of folds) {
+        const ms = fold.wants(one);
         if (ms === undefined) continue;
         if (replay === undefined) {
           const print = createHash("sha256").update(line).digest().toString("latin1", 0, 12);
           replay = lines.has(print);
           if (!replay) lines.add(print);
         }
-        fold.add(row, ms, replay);
+        fold.add(one, ms, replay);
       }
     },
     answers: (readOf) => folds.map((fold, i) => fold.answer(readOf(requests[i]!))),
@@ -911,15 +915,23 @@ function requestFold(request: LogRequest): RequestFold {
 
 const cell = (text: string): string => text.replace(/[\\|]/g, "\\$&");
 
+/** The first thing a reader sees when rows are missing: how many files, and which part of the window they hold (W1-T19762). */
+function missingRows({ files, unread, unreadCuts, coldArchives }: LogRequestRead): string[] {
+  const all = files + unread + coldArchives;
+  if (unread + coldArchives === 0) return [];
+  const why = [...(unread === 0 ? [] : [`${unread} could not be read${unreadCuts === undefined ? "" : ` (cut from ${unreadCuts[0]} to ${unreadCuts[1]})`}`]),
+    ...(coldArchives === 0 ? [] : [`${coldArchives} ${coldArchives === 1 ? "is" : "are"} in cold storage`])];
+  return [`**This count is incomplete.** Of ${all} log files in its window, ${why.join(" and ")}. The true counts can be higher. Ask again under a new name.`, ""];
+}
+
 /** The answer page. The request is quoted, so a reader needs no second file. */
 export function renderLogAnswer(id: string, requestText: string, answer: LogRequestAnswer, at: string): string {
   const { read } = answer;
-  const lines = [`# Answer to ${id}`, "", `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
+  const lines = [`# Answer to ${id}`, "", ...missingRows(read), `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
     `- Ledger files read: ${read.files}`, `- Files that could not be read: ${read.unread}`,
     `- Older archives moved to cold storage and not read: ${read.coldArchives}`,
     `- Rows used: ${read.rows}`, `- Replayed copies skipped: ${read.replayed}`, `- Rows with no time, skipped: ${read.undated}`,
     `- Newest row used: ${read.newest ?? "none"}`, ...answer.facts.map((f) => `- ${f}`)];
-  if (read.unread > 0 || read.coldArchives > 0) lines.push("", "**This count is incomplete.** Some of the window could not be read.");
   if (read.rows === 0) lines.push("", "No row matched. Check the step names before you read this as zero.");
   for (const t of answer.tables) {
     lines.push("", `## ${t.title}`, "", `| ${t.columns.map(cell).join(" | ")} |`, `|${" --- |".repeat(t.columns.length)}`,

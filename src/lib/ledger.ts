@@ -36,7 +36,7 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
   prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, riskOutcomeRowTest, settledLapRow,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
@@ -1256,6 +1256,11 @@ const HEALTH_RELEVANT_LEDGER_STEP_PREFIXES: readonly string[] = ["deploy."];
 /** True for `daemon.boot` and any `deploy.*` step: W1-T244's health-window-bounded steps. */
 function isHealthOrDeployStep(step: string): boolean {
   return step === "daemon.boot" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
+}
+
+/** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
+export function retainedStepEnd(step: string): CarriedStepEnd | undefined {
+  return carriedStepEnd(step, (s) => AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
 }
 
 /** How far back a health-bounded step survives rotation: well beyond deployer.ts's 45s health window, while
@@ -2600,9 +2605,14 @@ function rotateLedgerLocked(
   const coreBytes = Buffer.from(coreContent, "utf8");
   const stepBytes = new Map<string, number>();
   for (const p of keptCandidates) stepBytes.set(p.step ?? "", (stepBytes.get(p.step ?? "") ?? 0) + Buffer.byteLength(p.raw, "utf8") + 1);
+  const endBytes: Partial<Record<CarriedStepEnd | "undeclared", number>> = {};
+  for (const [step, bytes] of stepBytes) {
+    const end = retainedStepEnd(step) ?? "undeclared";
+    endBytes[end] = (endBytes[end] ?? 0) + bytes;
+  }
   const coreShare = Number((coreBytes.length / fixedCeilingBytes).toFixed(4));
   const coreRecord = { core_bytes: coreBytes.length, ceiling_bytes: fixedCeilingBytes, core_share: coreShare, target_share: LEDGER_CORE_TARGET_SHARE,
-    heaviest_steps: [...stepBytes].sort((a, b) => b[1] - a[1]).slice(0, 5) };
+    heaviest_steps: [...stepBytes].sort((a, b) => b[1] - a[1]).slice(0, 5), bytes_by_end: endBytes };
   const recarriedCount = recarry.rows.filter((p) => keptCandidates.includes(p)).length;
   const noteContent =
     (recarriedCount > 0 || recarry.torn.length > 0
