@@ -13,9 +13,11 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { runFixRung, runReview } from "#test/helpers/run-task-test.js";
 
-const side = (withheld: boolean, prefix: string): string => Array.from({ length: 50 }, (_, i) => `${prefix}${i + 1}`)
-  .find((id) => taskArmWithheld({ taskId: id, ...CODE_MAP_ARM }) === withheld)!;
-const MAPPED = side(false, "W1-T"), UNMAPPED = side(true, "W1-T");
+const onSide = (withheld: boolean): string[] => Array.from({ length: 50 }, (_, i) => `W1-T${i + 1}`)
+  .filter((id) => taskArmWithheld({ taskId: id, ...CODE_MAP_ARM }) === withheld);
+const MAPPED = onSide(false)[0]!;
+// Four, because a side drawn from anything but the task's id would still agree with it half the time.
+const UNMAPPED = onSide(true).slice(0, 4);
 
 type Row = Record<string, unknown> & { step: string };
 interface Seen { prompt: string; map: string | null; rows: Row[] }
@@ -112,12 +114,12 @@ test("W1-T19587 criterion 1: a fix round and a review find the map of their own 
 });
 
 test("W1-T19587 criterion 2: a task without the map has none in its fix rounds and reviews", async (t) => {
-  for (const [lane, seen] of [["review", await reviewed(t, UNMAPPED)], ["fix", await fixed(t, UNMAPPED)]] as const) {
-    assert.equal(seen.map, null, lane);
-    assert.equal(seen.prompt.includes(CODE_MAP_DIR), false, lane);
+  for (const id of UNMAPPED) for (const [lane, seen] of [["review", await reviewed(t, id)], ["fix", await fixed(t, id)]] as const) {
+    assert.equal(seen.map, null, `${id} ${lane}`);
+    assert.equal(seen.prompt.includes(CODE_MAP_DIR), false, `${id} ${lane}`);
     assert.deepEqual(mapRows(seen.rows), [["code_map.staged", lane, "withheld"]]);
   }
-  const input = { task: { id: UNMAPPED, acceptance: [] }, prUrl: "u", owner: "o", repo: "r", headSha: "a" };
+  const input = { task: { id: UNMAPPED[0]!, acceptance: [] }, prUrl: "u", owner: "o", repo: "r", headSha: "a" };
   assert.equal(buildReviewPrompt({ ...input, codeMapLine: "" }), buildReviewPrompt(input), "a review without the map reads the prompt it always read");
 });
 
