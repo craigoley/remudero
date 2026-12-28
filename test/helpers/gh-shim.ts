@@ -127,6 +127,8 @@ function renderScript(routes: GhShimRoute[], callsPath: string, eventsPath: stri
     `trap 'printf "end\\t%s\\t%s\\n" "$$" "$*" >> ${JSON.stringify(eventsPath)}' EXIT`,
     'case "$*" in',
     cases,
+    // W1-T18911: a visibility read no route answers says private, as every fixture repository here is meant to be.
+    "  *\" --jq .private\") echo true; exit 0 ;;",
     "  *) exit 0 ;;",
     "esac",
     "",

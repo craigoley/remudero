@@ -5,6 +5,7 @@
 // when no list is configured. The reviewer-regression gateway (src/run-task.ts) and the fix lane's scope question
 // are pinned in test/review/a-reviewer-regression-heals-itself.test.ts and
 // test/a-baked-closure-join-is-catalogued-by-its-build-or-reaches-a-person.test.ts, which already drive them.
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +23,7 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const NOW = Date.parse("2026-11-28T12:00:00.000Z");
 const OWNER = "craigoley";
+confirmPrivateRepositories(`${OWNER}/remudero`, `${OWNER}/remudero-console`);
 /** The issue `gh issue create --repo <repository>` answers with: one in the repository it was opened in. */
 const issueIn = (repository: string) => `https://github.com/${repository}/issues/21300`;
 const ISSUE = issueIn(`${OWNER}/remudero`);

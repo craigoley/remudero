@@ -57,8 +57,8 @@ function checkout(t: TestContext, { list, changes = [CHANGED] }: { list?: string
   return root;
 }
 
-/** The author preflight over `root`: the selector's floor is every suite, or a full run once `.gitignore` changed. */
-function preflight(t: TestContext, root: string, argv: string[] = []) {
+/** The author preflight over `root`: the selector's floor is every suite unless `floor` says less, or a full run once `.gitignore` changed. */
+function preflight(t: TestContext, root: string, argv: string[] = [], floor = ALL) {
   const runs: string[][] = [], printed: string[] = [];
   const spawn = (file: string, args: string[], opts: object) => {
     if (args.includes("--test")) runs.push(args.filter((arg) => ALL.includes(arg)));
@@ -69,7 +69,7 @@ function preflight(t: TestContext, root: string, argv: string[] = []) {
     fellBack ||= changed.includes(".gitignore");
     if (changed.includes(".gitignore")) return { fullRun: true, suites: [], reasons: ["full run: .gitignore is outside what the selector models"], recentOnly: { floor: [] } };
     // What is left of a full fallback reaches only the changed test; any other selection's floor is every suite.
-    return { fullRun: false, suites: fellBack ? [CHANGED] : ALL, reasons: ["fixture affected floor"], recentOnly: { floor: ALL } };
+    return { fullRun: false, suites: fellBack ? [CHANGED] : floor, reasons: ["fixture affected floor"], recentOnly: { floor } };
   };
   const log = t.mock.method(console, "log", (...line: unknown[]) => { printed.push(line.join(" ")); });
   const status = main(argv, { root, host, spawn, select }) as number;
@@ -330,18 +330,48 @@ test("the red-suite read shells out through the default GitHub transports", asyn
   assert.deepEqual(readRecentRedRuns(stateDir).map((run) => [run.branch, run.suites]), [["run-W1-T1-1", [UNIT_SUITE]]]);
 });
 
-test("W1-T17921 criterion 5: invariant:author-budget-unchanged — changed and narrow suites still run first and the planned cost never passes the budget", () => {
+test("a recently red suite has its turn even when the suites nearest the change fill the budget alone", () => {
+  const under = (narrow: string[], recentRed: Record<string, number>): Subset =>
+    fittingSubset(ALL, { files: COSTS }, { budgetMs: 900_000 }, { changed: [CHANGED], narrow, recentRed });
+  assert.deepEqual(under(CHEAP, {}).ran, [CHANGED, ...CHEAP.slice(0, 4)].sort(), "control: the nearest suites alone are over the budget");
+  assert.deepEqual(under(CHEAP, { [RED]: 6 }).ran, [CHANGED, ...CHEAP.slice(0, 3), RED].sort());
+  // One of the nearest suites that is also recently red goes before its cheaper neighbours.
+  assert.ok(under([...CHEAP, RED], { [RED]: 6 }).ran.includes(RED));
+  assert.ok(!under([...CHEAP, RED], {}).ran.includes(RED));
+
+  // Over the real list and the real durations, with every other suite as near as the next.
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-manifest.json"), "utf8"));
+  const { suites: reds } = readRecentRedSuites(REPO_ROOT) as { suites: Record<string, number> };
+  const near = Object.keys(manifest.files), ran = (recentRed: Record<string, number>) =>
+    (fittingSubset(near, manifest, { budgetMs: 900_000 }, { narrow: near, recentRed }) as Subset).ran.filter((suite) => reds[suite]! > 0).length;
+  assert.ok(ran(reds) > ran({}), `${ran(reds)} recently red suites run, ${ran({})} without the list`);
+});
+
+test("a recently red suite that no import leads to joins an ordinary selection that is over budget", (t) => {
+  const floor = ALL.filter((suite) => suite !== RED);
+  const { runs, receipt } = preflight(t, checkout(t, { list: listText({ [RED]: 2, "test/since-deleted.test.ts": 9 }) }), [], floor);
+  assert.deepEqual(runs, [[CHANGED, ...CHEAP.slice(0, 3), RED].sort()]);
+  assert.deepEqual([receipt.selection, receipt.recentRed], ["over-capacity", { listed: 2, ran: 1 }]);
+  assert.deepEqual(receipt.tiered.skipped, CHEAP.slice(3), "only the selection's own suites are named as left to CI");
+  assert.deepEqual(preflight(t, checkout(t, { list: listText({}) }), [], floor).runs, [[CHANGED, ...CHEAP.slice(0, 4)].sort()], "control: only a listed suite joins");
+});
+
+test("invariant:author-budget-unchanged — changed suites run first, narrow ones give up at most a quarter, and the planned cost never passes the budget", () => {
   const suites = Array.from({ length: 90 }, (_, i) => `test/s${String(i).padStart(3, "0")}.test.ts`);
   const manifest = { files: Object.fromEntries(suites.map((suite, i) => [suite, 900 + (i * 7919) % 60_000])) };
   const price = (some: string[]): number => some.reduce((sum, suite) => sum + priceSelection([suite], manifest).costMs, 0);
   const changed = suites.slice(0, 4), narrow = suites.slice(20, 40);
   const recentRed = Object.fromEntries(suites.filter((_, i) => i % 3 === 0).map((suite, i) => [suite, 1 + i % 5]));
-  let reordered = 0;
+  let reordered = 0, gaveUp = 0;
   for (const budgetMs of [0, 1_000, 60_000, 400_000, 900_000, 1_600_000, 3_000_000, Number.MAX_SAFE_INTEGER]) {
     const today = fittingSubset(suites, manifest, { budgetMs }, { changed, narrow }) as Subset;
     const now = fittingSubset(suites, manifest, { budgetMs }, { changed, narrow, recentRed }) as Subset;
-    const first = (subset: Subset) => subset.ran.filter((suite) => changed.includes(suite) || narrow.includes(suite));
-    assert.deepEqual(first(now), first(today), `the changed and narrow suites that run at ${budgetMs} ms are today's`);
+    const some = (subset: Subset, of: string[]) => subset.ran.filter((suite) => of.includes(suite));
+    assert.deepEqual(some(now, changed), some(today, changed), `the changed suites that run at ${budgetMs} ms are the same`);
+    const lost = some(today, narrow).filter((suite) => !now.ran.includes(suite));
+    // Whole suites are given up, so the last one may reach past the quarter.
+    assert.ok(price(lost.slice(1)) <= budgetMs / 4, `narrow suites worth ${price(lost)} ms were given up of ${budgetMs} ms`);
+    if (lost.length > 0) gaveUp++;
     assert.equal(now.costMs, price(now.ran));
     assert.ok(now.costMs <= budgetMs, `${now.costMs} ms planned in ${budgetMs} ms`);
     assert.deepEqual([...now.ran, ...now.skipped].sort(), suites, "every suite runs here or is left to CI");
@@ -349,5 +379,5 @@ test("W1-T17921 criterion 5: invariant:author-budget-unchanged — changed and n
     assert.ok(price(ran.filter((suite) => !changed.includes(suite) && !narrow.includes(suite))) <= budgetMs / 4, "the red suites keep to a quarter");
     if (now.ran.join() !== today.ran.join()) reordered++;
   }
-  assert.ok(reordered > 0, "control: the list did change what runs at some budget");
+  assert.ok(reordered > 0 && gaveUp > 0, "control: the list did change what runs at some budget, and took from the narrow suites");
 });

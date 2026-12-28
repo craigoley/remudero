@@ -1,3 +1,4 @@
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -15,6 +16,7 @@ import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const repository = "acme/ops";
 process.env.RMD_ESCALATION_REPOSITORY = repository;
+confirmPrivateRepositories(repository);
 const url = `https://github.com/${repository}/issues/7`;
 const now = Date.parse("2026-12-21T12:00:00Z");
 const since = "2026-12-12T00:00:00Z";

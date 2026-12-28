@@ -29,7 +29,7 @@ import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
 import { utcWeekWindowMs } from "./time-window.js";
 import { DEFAULT_TASK_CLASS } from "./task-class.js";
-import { lintTask, type LintOpts, type LintViolation } from "./task-linter.js";
+import { lintTask, MINTED_TASK_ID_RE, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
@@ -1757,6 +1757,8 @@ export interface RetroGather {
   taskDefectCounts: Record<string, number>;
   /** W1-T105: unharvested follow-ups over the FULL ledger, deduped against `opts.openTitles`. */
   followups: FollowupHarvest;
+  /** Read failures in the retained window, including before publication advanced the marker. */
+  followupRecordCheckErrors?: string[];
   /** Lifetime mutation kill/survive/escape record over the FULL ledger (W1-T393/D-10). */
   mutationGateLifetime: MutationGateLifetimeReport;
   /** Golden replay pass-rate for THIS cycle ({@link replayPassRateForCycle}, W1-T165). */
@@ -1822,6 +1824,9 @@ export function buildGather(opts: {
   const proceduralCandidates = mineProceduralCandidates(merged, records);
   const failedReviewFeedback = failedReviewFeedbackForRuns(scoped, records);
   const followups = mineFollowups(followupRecords, opts.openTitles ?? []);
+  const followupRecordCheckErrors = records
+    .filter(r => r.step === "followup.record_check_unavailable")
+    .map(r => `${r.ts ?? "unknown time"}: ${String(r.error)}`);
   const planCoherence = planCoherenceRung(
     opts.planCoherence?.monolith ?? { path: "plan/tasks.yaml", text: "" },
     opts.planCoherence?.shards ?? { ok: false,
@@ -1869,6 +1874,7 @@ export function buildGather(opts: {
     // The FULL ledger, never `scoped`: a followup must survive past the marker window, and
     // W1-T1013 makes "full" the archive ∪ live union, because rotation truncates the live file.
     followups,
+    ...(followupRecordCheckErrors.length > 0 ? { followupRecordCheckErrors } : {}),
     // FULL `records`: a LIFETIME figure truncated to one cycle is not a lifetime figure (D-10).
     mutationGateLifetime: mutationGateLifetime(records),
     // `opts.sinceTs`-scoped, unlike `mutationGateLifetime`: W1-T165 asks for a per-cycle figure.
@@ -2015,6 +2021,10 @@ export function renderGather(g: RetroGather): string {
     renderSkillDrafts(g.skillDrafts),
     "",
     renderFollowupCandidates(g.followups),
+    ...(g.followupRecordCheckErrors?.length ? [
+      "", "Origin/main record checks were unavailable; the absent-record routing arm was inactive:",
+      ...g.followupRecordCheckErrors.map(error => `- ${error}`),
+    ] : []),
     // W1-T2642: ALWAYS printed — `g.planCoherence` is never undefined (see its own field doc).
     "",
     renderPlanCoherence(g.planCoherence),
@@ -3097,7 +3107,7 @@ export type FollowupRouteOutcome =
   | {
       candidate: FollowupCandidate;
       routed: false;
-      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question" | "record-lookup";
+      arm: "title-dedup" | "type-not-plan-shaped" | "self-referential" | "dispatch-only" | "settled-question" | "target-record-absent" | "record-lookup";
       reason: string;
     };
 
@@ -3142,6 +3152,8 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
 const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+const RECORD_CORRECTION_VERBS = [/\bcorrect\b/i, /\brepair\b/i, /\bre-point\b/i, /\bre-path\b/i];
+const RECORD_CORRECTION_TASK_ID_MENTION = new RegExp(`\\b${MINTED_TASK_ID_RE.source.slice(1, -1)}\\b`, "g");
 /** Reporting verbs only say where the answer goes, so they may open a clause. */
 const LOOKUP_VERBS = new Set(("locate locates located locating recover recovers recovered recovering " +
   "report record name note establish confirm").split(" "));
@@ -3282,12 +3294,14 @@ export function followupProposalId(candidate: FollowupCandidate): string {
 }
 
 /** Route follow-ups through inbox.ts's single writer, `updateProposalRegistry`. Named refusals: title-dedup
- * (harvest), type ({@link FOLLOWUP_TYPE_ROUTES}), settled-question (before drafting; W1-T2645), dispatch-only
- * (W1-T2613), record-lookup (W1-T15703), self-referential (W1-T2617). Always `evidenceAnchors: []`: prose is not
+ * (harvest), type ({@link FOLLOWUP_TYPE_ROUTES}), settled-question (before drafting; W1-T2645), target-record-absent,
+ * dispatch-only (W1-T2613), record-lookup (W1-T15703), self-referential (W1-T2617). Always `evidenceAnchors: []`: prose is not
  * grep evidence. {@link followupProposalId} makes publication idempotent. */
 export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: FollowupRegistryDeps & {
   /** Defaults to {@link SETTLED_QUESTIONS}; `[]` disables the settled-question predicates. */
   settledQuestions?: readonly SettledQuestionRow[];
+  /** Origin/main's plan records; unavailable means the target-record-absent arm is inactive. */
+  recordResolves?: (taskId: string) => boolean;
 }): FollowupRouteOutcome[] {
   const updateRegistry = deps.updateRegistry ?? updateProposalRegistry;
   const settledQuestions = deps.settledQuestions ?? SETTLED_QUESTIONS;
@@ -3322,6 +3336,22 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
         reason: `${settledQuestion.reason} (decided in: ${settledQuestion.decidedIn})`,
       });
       continue;
+    }
+    if (deps.recordResolves && RECORD_CORRECTION_VERBS.some(verb => verb.test(candidate.text)) &&
+        RECORD_NOUN.test(candidate.text)) {
+      const absentIds = [...new Set(candidate.text.match(RECORD_CORRECTION_TASK_ID_MENTION) ?? [])]
+        .filter(id => !deps.recordResolves!(id));
+      if (absentIds.length > 0) {
+        outcomes.push({
+          candidate,
+          routed: false,
+          arm: "target-record-absent",
+          reason: `no plan record for ${absentIds.join(", ")} exists on origin/main in either surface ` +
+            `(plan/tasks.yaml or plan/tasks.d/<id>-<slug>.yaml); a correction can be re-proposed once the ` +
+            `record is filed or its id is fixed by an operator`,
+        });
+        continue;
+      }
     }
     const dispatchOnlyId = dispatchOnlyReferent(candidate);
     if (dispatchOnlyId !== undefined) {

@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -15,7 +16,7 @@ import { appendThreadMessage, appendThreadReplyOnce, deriveThreadId, readThread 
 import { escalationReplySubmissionKey } from "#src/lib/escalation-correspondence.js";
 import { feedbackEntryRepoPath, type FeedbackEntry } from "#src/lib/feedback.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 // ── WHAT THIS FILE PROVES ────────────────────────────────────────────────────────────
 // `triageCommand` and `planCommand` took no deps parameter, so no offline test could get

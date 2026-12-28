@@ -1,3 +1,4 @@
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 import { setProcessEnv } from "#test/helpers/process-env.js";
 
 const REPOSITORY = "private-fixture/ops-fixture";
+confirmPrivateRepositories(REPOSITORY);
 const OTHER_REPOSITORY = "private-other/ops-other";
 const OPS_TASK = "OPS-T1";
 const OPS_PLAN = `- id: ${OPS_TASK}

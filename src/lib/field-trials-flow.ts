@@ -2000,15 +2000,6 @@ export async function fixLineageSource(args: { sources: readonly { label: string
   return { receipts, derivation: deriveFixLineageInput(await (args.readRows ?? readFixLineageLedger)(core.dir, FIX_LINEAGE_SITE_STEPS)) };
 }
 
-/**
- * The site has never shown the Fixes figures, and the owner says when a new kind of data goes public. The site also reads
- * other keys than this file has, so its tests would refuse the pull request that carries every other number of the day.
- */
-export function holdFixLineage(source: SiteFixLineageSource): SiteFixLineageSource {
-  return source.derivation.state === "derived"
-    ? { receipts: source.receipts, derivation: { state: "withheld", reason: "first-publication-waits-for-the-owner" } } : source;
-}
-
 export async function crossLabReviewSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
   consent: FieldTrialsConsent; readLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteCrossLabReviewSource> {
   const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
@@ -2277,8 +2268,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
-      fixLineage: async (granted) => holdFixLineage(await fixLineageSource({ consent: granted,
-        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) })),
+      fixLineage: (granted) => fixLineageSource({ consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       modelTrials: (granted) => modelTrialsSource({ consent: granted,
