@@ -5,7 +5,7 @@ import { operatorReleaseContractChanged, qualifyReleaseEvidence, releaseContract
  *  {@link unmetDependencies}, status is GitHub-derived, and headroom uses headroom.ts (W1-T4).
  *  INVARIANT: stop on halting verdicts so dependents cannot build on missing work. Both loops use
  *  {@link haltsDrain} and the six {@link NON_HALTING_VERDICTS}; daemon skip-and-continue is W1-T46. */
-// Why: the stop-on-block rule and the argument behind it (W1-T46) — docs/forensics/drain.md.
+
 
 import { runEndedBy } from "./run-child-contract.js";
 import type { RunResult } from "./run-result.js";
@@ -62,7 +62,7 @@ export type OpenPrCheck = (taskId: string) => number | undefined;
 /** W1-T534: parse run-task ids via status.ts's tested `taskIdFromRunBranch`.
  *  INVARIANT: one `git ls-remote --heads origin 'run-*'` sweep per pass, never per candidate.
  *  Accept sha-tab-ref, bare ref or branch; malformed lines mean "not observed". */
-// Why: the ref-sweep cost measurement and the anchoring argument (W1-T534) — docs/forensics/drain.md.
+
 export function runBranchTaskIds(lsRemoteOutput: string): ReadonlySet<string> {
   const ids = new Set<string>();
   for (const rawLine of lsRemoteOutput.split("\n")) {
@@ -186,7 +186,7 @@ export function stillBlockedByPushedRunBranch(
   orphan?: OrphanRunBranchEvidence,
 ): boolean {
   if (pushedRunBranches === undefined || !pushedRunBranches.has(taskId)) return false;
-  // A closed older PR says nothing about a newly pushed sibling of the same task.
+
   const refsForTask = pushedRunRefs.filter((r) => r.taskId === taskId &&
     (closedUnmergedRunBranches === undefined || !closedUnmergedRunBranches.has(r.ref)));
   return unmatchedRunRefsRemainBlocking(refsForTask, planOnlyReceipts, orphan);
@@ -228,7 +228,7 @@ export function logPlanOnlyRunBranchException(
  *  is named — GitHub deletes a MERGED PR's head so it never reaches {@link runBranchTaskIds}'s sweep,
  *  and an OPEN or DRAFT PR is work in flight that must keep blocking. Rows are `<head-ref>\t<unmerged>`
  *  with `unmerged` the literal `"true"`; anything else is skipped rather than thrown. */
-// Why: why a merged head self-clears and an open one must not (W1-T1207) — docs/forensics/drain.md.
+
 export function closedUnmergedRunBranchRefs(closedPrRows: string): ReadonlySet<string> {
   const refs = new Set<string>();
   for (const rawLine of closedPrRows.split("\n")) {
@@ -296,12 +296,12 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
   /** W1-T2675: failed credit reads forbid dispatch. TRAP: {@link MergedSet}'s
    *  `projection.get(id)?.merged ?? false` collapses `deriveStatus`'s indeterminate read into
    *  "not merged", admitting shipped work. Optional. */
-  // Why: the #3512 rebuild lifecycle this closes (W1-T2675) — docs/forensics/drain.md.
+
   isCreditIndeterminate?: (taskId: string) => boolean;
 
   /** W1-T2397: an open sibling outside this task's run branch, from `StatusProjection.openSiblingBuild`.
    *  INVARIANT: observation AFTER selection via {@link onOpenSiblingBuild}, never eligibility or `isOpenPr`. */
-  // Why: the naive eligibility widening W1-T2397 declined on measurement — docs/forensics/drain.md.
+
   openSiblingBuildFor?: (taskId: string) => OpenSiblingBuild | undefined;
   /** W1-T2397: called once, for the task actually being dispatched, when {@link openSiblingBuildFor}
    *  reports an open sibling. Omitted, dispatch is byte-identical to before this existed. */
@@ -338,7 +338,7 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
    *  policy-capped number of times (status.ts's `isLifetimeDispatchCapExceeded`). A second backstop
    *  beside `isCircuitTripped`, never a replacement — the streak breaker resets on every new owned
    *  PR, so it is blind to a task that re-dispatches forever while merging a no-op. Optional. */
-  // Why: the W1-T254 incident this cap exists to catch (W1-T271) — docs/forensics/drain.md.
+
   isLifetimeCapExceeded?: (taskId: string) => boolean;
   /** Called once per task excluded by the lifetime cap — mirrors `onCircuitBreak`'s contract. */
   onLifetimeCapExceeded?: (task: Task) => void;
@@ -367,7 +367,7 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
   /** Called ALONGSIDE, never instead of, `onFiltered(task, "already-merged")`. A task credited by
    *  one path is indistinguishable from one credited by both until that path disappears (GitHub
    *  deletes the head ref on merge), so this is where a caller can notice the fragile population. */
-  // Why: the discoverable-signal design and its rationale (W1-T951) — docs/forensics/drain.md.
+
   onSinglePathCredit?: (task: Task) => void;
   /** W1-T2675: resolves the {@link AlreadyMergedCredit} for a task {@link MergedSet} already
    *  refused, so it can never change eligibility. Undefined when the caller holds no such detail,
@@ -419,7 +419,7 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
    *  excluding it before `dispatch.refused_already_merged`. False/omitted keeps it admitted (W1-T177:
    *  the merge credits someone else). OPEN remains in flight; CLOSED credits nobody.
    *  FALSIFIER: test/drain.test.ts's three W1-T177 assertions must keep passing untouched. */
-  // Why: the 24-of-32 stood-down-then-refused measurement (W1-T1035) — docs/forensics/drain.md.
+
   isLiveMergeCredited?: (taskId: string, prNumber: number) => boolean;
   /** Called once per task EXCLUDED because `isLiveMergeCredited` confirmed the stale-credit case,
    *  fired ALONGSIDE `onStoodDown` so "still runnable" and "now excluded" are told apart. */
@@ -436,11 +436,11 @@ export interface NextRunnableOpts extends TaskPreconditionOptions {
 
 /** Measured stride passes first when a ready cost-of-delay context exists, else priority first (W1-T4064, W1-T9323). Without readable evidence,
  * the historic scope/id order remains deterministic; the comparator performs no reads. */
-// Why: the shard-starvation defect this replaces and what sorting by id costs — docs/forensics/drain.md.
+
 export function dispatchOrder(tasks: readonly Task[], context?: DispatchValueContext, resumable?: ReadonlySet<string>): Task[] {
   const ordered = [...tasks].sort((a, b) => compareDispatch(a, b, context));
   if (resumable === undefined || resumable.size === 0) return ordered;
-  // Resume yielded pre-PR lane owners first (W1-T9089/W1-T9757: restart cost 6.8h, 2026-10-17).
+
   return [...ordered.filter((t) => resumable.has(t.id)), ...ordered.filter((t) => !resumable.has(t.id))];
 }
 
@@ -530,7 +530,7 @@ function applyMachineShare(ordered: Task[], opts: NextRunnableOpts, closed: Read
   if (pick === undefined) return ordered;
   const lead = ordered.filter((t) => resumable.has(t.id));
   const next = [...lead, pick, ...ordered.filter((t) => t !== pick && !resumable.has(t.id))];
-  // A pass where no machine task can start is reported even when the order does not change, or the lost start is silent.
+
   if (!startable || next.some((t, i) => t !== ordered[i])) {
     const oldest = oldestMachineTask(machine, opts.dispatchValueContext);
     input.onMoved?.(pick, { share: MACHINE_DISPATCH_SHARE, machine_starts: machineStarts, starts: starts.length,
@@ -632,13 +632,13 @@ export function compareDispatch(a: Task, b: Task, context?: DispatchValueContext
   const ua = undeclaredScopeLast(a);
   const ub = undeclaredScopeLast(b);
   if (ua !== ub) return ua - ub;
-  // W1-T3412: value is a tie-break only after explicit operator priority and declared scope. A
-  // score missing on either side cannot be treated as zero or as evidence that one class is bad.
+
+
   const va = context?.costOfDelayFallback ? undefined : measuredDispatchValue(a, context);
   const vb = context?.costOfDelayFallback ? undefined : measuredDispatchValue(b, context);
   if (va !== undefined && vb !== undefined && va !== vb) return vb - va;
-  // The fanout term is meaningful only when a complete calibration produced a context. An empty
-  // context is the fail-closed fallback: it preserves the former id order byte for byte.
+
+
   if (context && !context.costOfDelayFallback) {
     const fa = context.openDependentFanoutByTaskId.get(a.id) ?? 0;
     const fb = context.openDependentFanoutByTaskId.get(b.id) ?? 0;
@@ -663,7 +663,7 @@ function compareStride(a: Task, b: Task, context: DispatchValueContext | undefin
  *  priority tier rather than by the accident of its id. `overlappingPaths`' fail-closed treatment is
  *  unchanged; this only stops one such task starving every lane from the queue head.
  *  FALSIFIER: the name is grepped by this task's own acceptance criterion. */
-// Why: the measured 1-lane-of-11 starvation (W1-T476) — docs/forensics/drain.md.
+
 function undeclaredScopeLast(t: Task): number {
   return t.files === undefined || t.files.length === 0 ? 1 : 0;
 }
@@ -671,7 +671,7 @@ function undeclaredScopeLast(t: Task): number {
 /** Workstream-aware id ordinal: `W<workstream>-T<ordinal>` parses into its two numeric parts,
  *  compared workstream first. An id that does not match sorts after every id that does, then
  *  lexicographically via {@link compareDispatch}'s final tiebreak. */
-// Why: the trailing-digit accident where W2-T1 outranked W1-T400 — docs/forensics/drain.md.
+
 function idOrdinal(id: string): { workstream: number; ordinal: number } {
   const m = /^W(\d+)-T(\d+)/.exec(id);
   if (!m) return { workstream: Number.MAX_SAFE_INTEGER, ordinal: Number.MAX_SAFE_INTEGER };
@@ -694,12 +694,12 @@ function observeOpenSibling(t: Task, opts: NextRunnableOpts): void {
 
 export function nextRunnable(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts = {}): Task | undefined {
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts, true);
-  // W1-T16030: one lane, run in sequence, so a closed record holds no lane here: the serial picks are origin/main's
-  // serial picks less the closed record (holding the only lane would stop the drain with queued work left).
+
+
   const t = ordered.find((candidate) => !closed.has(candidate.id));
   if (t === undefined) return undefined;
-  // W1-T2397: observe, then dispatch anyway. Placed AFTER eligibility said yes and BEFORE the task
-  // is returned unchanged, so it is structurally incapable of changing the answer.
+
+
   observeOpenSibling(t, opts);
   return t;
 }
@@ -719,20 +719,20 @@ export type DispatchFilterReason =
   | "retired"
   | "unmet-deps"
   | "continued-this-pass"
-  // W1-T988: the task names a repo this daemon does not target. Not multi-repo support and not
-  // routing — see `taskTargetsRepo`'s own doc.
+
+
   | "foreign-repo"
-  // W1-T2675 — distinct from "already-merged", and the distinction is the point. That reason means
-  // the credit projection SAW a merge, while this one means it could not look, which is not
-  // evidence of absence. TRAP: never write a semicolon inside this union — see the doc above.
+
+
+
   | "credit-indeterminate"
   | "held-pre-dispatch-refusal"
   | "run-branch-already-pushed"
-  // W1-T5351: the task edits a workflow file, which the fleet App cannot push. Built by an operator.
+
   | "operator-build"
-  // W1-T16030: the record's own status says done or merged, but its id has no merged credit.
+
   | "status-done-without-credit"
-  // W1-T14015: a person set dispatch_hold on the record. A choice, not a fault, so it never counts as starvation.
+
   | "held";
 
 /** How many ids each bucket names before truncating — a count tells the operator something is
@@ -762,9 +762,9 @@ export function tallyDispatchFilters(): {
     blocked: [],
     retired: [],
     "unmet-deps": [],
-    // W1-T988: present in the SNAPSHOT, never in idle-reasons-panel.ts's `IDLE_REASON_ORDER`.
-    // TRAP: that asymmetry is load-bearing. The panel returns `kind: "unknown"` the moment any listed
-    // key is missing from a row, so adding a key there makes every historical row unreadable.
+
+
+
     "foreign-repo": [],
     "continued-this-pass": [],
     "credit-indeterminate": [],
@@ -783,10 +783,10 @@ export function tallyDispatchFilters(): {
   return {
     onFiltered: (task, reason) => seen[reason].push(task.id),
     snapshot,
-    // The CHANGE key: the daemon re-emits only when this differs, so an unchanged picture does not
-    // repeat 390 times. Ids are included so a swap of equal-sized buckets still counts as a change.
+
+
     signature: () => JSON.stringify(seen),
-    // W1-T17269: every declined id, uncapped, for the daily frontier summary.
+
     all: () => Object.fromEntries(Object.entries(seen).map(([r, ids]) => [r, [...ids]])) as Record<DispatchFilterReason, string[]>,
   };
 }
@@ -837,8 +837,8 @@ export function targetPlanAbsent(path: string, stat: (p: string) => unknown = st
       stat(p);
       return false;
     } catch (err) {
-      // ENOENT is the absence this answers; any other stat error is a plan that exists but cannot be read,
-      // so it answers false and the loader then refuses the boot with its own PlanError.
+
+
       return (err as NodeJS.ErrnoException)?.code === "ENOENT";
     }
   };
@@ -858,10 +858,10 @@ export function loadTargetPlanOrEmptyWhenAbsent(path: string, targetRepo: string
 /** W1-T988: single-target safety guard, not multi-repo routing. Foreign tasks would otherwise edit
  *  the wrong checkout and open plausible PRs against the wrong repo. Absent target means no guard,
  *  never refuse-all, which would stop the fleet. */
-// Why: the measured zero `repo` reads that made this reachable (W1-T988) — docs/forensics/drain.md.
+
 export function taskTargetsRepo(taskRepo: string | undefined, targetRepo: string | undefined): boolean {
-  if (targetRepo === undefined || targetRepo.trim() === "") return true; // no target ⇒ no guard
-  if (taskRepo === undefined || taskRepo.trim() === "") return true; // nothing to compare ⇒ no guard
+  if (targetRepo === undefined || targetRepo.trim() === "") return true;                        
+  if (taskRepo === undefined || taskRepo.trim() === "") return true;                                 
   return normalizeRepoName(taskRepo) === normalizeRepoName(targetRepo);
 }
 
@@ -890,30 +890,30 @@ function quietForClosedRecord(opts: NextRunnableOpts): NextRunnableOpts {
 /** Shared, ordered eligibility chain for {@link nextRunnable} and {@link runnableCandidates}.
  *  Solo-ineligible tasks must never become concurrent candidates; guard order is load-bearing. */
 function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
-  // THE FORMERLY-SILENT DECLINES. `opts.onFiltered` is observation ONLY — every `return false`
-  // below is byte-identical to before, in the same order, so no task's dispatchability changes.
+
+
   if (isMerged(t.id)) {
-    // W1-T951: fires BEFORE `onFiltered`, like every other paired observation on this chain.
-    // It never gates, so omitting `isSinglePathCredit` is byte-identical to before it existed.
+
+
     if (opts.isSinglePathCredit?.(t.id)) opts.onSinglePathCredit?.(t);
-    // W1-T2675: NAME the credit under the same called-alongside, never-gating discipline. `t.status`
-    // is never read here — `isMerged(t.id)`, a GitHub-derived read, already decided this.
+
+
     const credit = opts.creditFor?.(t.id);
     if (credit) opts.onAlreadyMergedCredit?.(t, credit);
     opts.onFiltered?.(t, "already-merged");
     return false;
   }
-  // W1-T2675: THE CREDIT READ FAILED — refuse rather than guess. Placed immediately after the
-  // already-merged arm because it answers the same question that arm just answered false to, and
-  // ahead of every other filter because admitting a shipped task costs a full PR lifecycle to undo.
+
+
+
   if (opts.isCreditIndeterminate?.(t.id)) {
     opts.onFiltered?.(t, "credit-indeterminate");
     return false;
   }
-  // W1-T16030: a closed status with no merged credit is never evidence of merge. It is NAMED here, once, so a
-  // gardener-closed record cannot disappear under a later guard's reason; the rest of the chain still answers
-  // exactly as on origin/main (quietly), because an eligible closed record keeps its lane there and the caller
-  // withholds it from dispatch (see `closed` in dispatchEligibleCandidates).
+
+
+
+
   if (hasClosedRecordStatus(t)) {
     opts.onFiltered?.(t, "status-done-without-credit");
     return eligibleAfterCredit(plan, t, isMerged, quietForClosedRecord(opts));
@@ -924,12 +924,12 @@ function isDispatchEligible(plan: Plan, t: Task, isMerged: MergedSet, opts: Next
 /** The rest of {@link isDispatchEligible}'s chain, after the credit reads; guard order is load-bearing. */
 function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: NextRunnableOpts): boolean {
   const merged: import("./plan.js").MergedResolver = (task) => isMerged(task.id);
-  // W1-T14419: each boolean predicate below runs through `guard` so a caller can time it under its own name. Absent
-  // `opts.timeGuard` it is the direct call, and no callback runs inside the timed call.
+
+
   const guard = <T>(name: string, check: () => T): T => opts.timeGuard === undefined ? check() : opts.timeGuard(name, check);
-  // CONTINUED THIS PASS (NON_HALTING_VERDICTS): a continued task is unmerged with an open PR, so
-  // every later selection would offer it again — an unbounded re-dispatch inside one drain.
-  // `isOpenPr` usually catches it but is optional; this guard needs no reads and cannot be omitted.
+
+
+
   if (guard("guard_exclude_ids", () => opts.excludeIds?.has(t.id))) {
     opts.onFiltered?.(t, "continued-this-pass");
     return false;
@@ -946,26 +946,26 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
-  // W1-T4818: a record task (every proof greps its own shard) is never a worker's to build. It is
-  // declined under the existing "verify-not-auto" name, the judge path a `verify: human` record
-  // takes, so no new filter reason reaches the census tallies.
+
+
+
   if (guard("guard_record_task", () => t.verify === "auto" && isRecordTask(t))) {
     opts.onRecordTaskRouted?.(t);
     opts.onFiltered?.(t, "verify-not-auto");
     return false;
   }
   if (guard("guard_status_blocked", () => t.status === "blocked")) {
-    // W1-T2474: SPLIT AT THE FILTER, NOT AT THE CENSUS. A `blocked` task carrying a `retirement`
-    // ruling (plan.ts's `RETIREMENT_REASONS`, W1-T1287) will never be built, rather than being
-    // dependency-stalled. Both refuse identically; only the NAME reported to `onFiltered` differs.
-    // Ahead of the workflow guard: a closed record waits for no build, so it must not ask a person for one.
+
+
+
+
     opts.onFiltered?.(t, t.retirement !== undefined ? "retired" : "blocked");
     return false;
   }
-  // W1-T5351: a task whose `files:` touches .github/workflows/ cannot be pushed by the fleet App
-  // (no `workflows` permission, by operator decision). Not lifted by `releasedIds` — release
-  // waives `verify: human`, not the missing permission. LIMIT: detection reads `files:` only, so a
-  // task naming its workflow in prose alone (W1-T3720) is still offered until its `files:` says so.
+
+
+
+
   if (guard("guard_workflow_paths", () => workflowPaths(t).length > 0)) {
     opts.onOperatorBuildRouted?.(t);
     opts.onFiltered?.(t, "operator-build");
@@ -975,8 +975,8 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     opts.onFiltered?.(t, "blocked");
     return false;
   }
-  // W1-T988: BEFORE the dependency walk, so a task that is not this daemon's is refused without
-  // resolving deps. Exactly as inert as every other decline: it stays eligible for another daemon.
+
+
   if (guard("guard_foreign_repo", () => !taskTargetsRepo(t.repo, opts.targetRepo))) {
     opts.onFiltered?.(t, "foreign-repo");
     return false;
@@ -990,56 +990,56 @@ function eligibleAfterCredit(plan: Plan, t: Task, isMerged: MergedSet, opts: Nex
     opts.onFiltered?.(t, "held-pre-dispatch-refusal");
     return false;
   }
-  // INDETERMINATE (W1-T119) — checked BEFORE the breaker and the in-flight guard: an indeterminate
-  // read says nothing about either, and dispatching risks re-running merged work.
+
+
   if (opts.isIndeterminate?.(t.id)) {
     opts.onIndeterminate?.(t);
     return false;
   }
-  // PER-TASK DISPATCH CIRCUIT BREAKER (P29(ii)) — checked BEFORE the in-flight guard below: a
-  // tripped task halts whatever its latest PR's state happens to be.
+
+
   if (opts.isCircuitTripped?.(t.id)) {
     opts.onCircuitBreak?.(t);
     return false;
   }
-  // LIFETIME DISPATCH CAP (W1-T271) — checked alongside the streak breaker, never in its place: a
-  // task that merges a genuine no-op each time resets the streak count and trips nothing else.
+
+
   if (opts.isLifetimeCapExceeded?.(t.id)) {
     opts.onLifetimeCapExceeded?.(t);
     opts.onLifetimePressure?.(t);
-    // W1-T4025: the lifetime count is now a sensor. Repeated work is routed through the existing
-    // judge/proposal flow after selection; it is never a terminal dispatch refusal.
+
+
   }
   const openPrNumber = opts.isOpenPr?.(t.id);
   if (openPrNumber !== undefined) {
-    // W1-T177: CONFIRM the cached in-flight snapshot with a fresh read before skipping — a stale
-    // OPEN wrongly blocks a runnable task (the #388 fixture: `dispatch.skipped reason='open-pr'`
-    // more than six minutes after that PR had merged).
+
+
+
     const liveState = opts.readLiveState?.(t.id, openPrNumber);
     if (liveState !== undefined && liveState !== "OPEN") {
       opts.onStoodDown?.(t, openPrNumber, liveState);
-      // W1-T1035: THE STALE-CREDIT DISCRIMINATION. A MERGED state alone cannot say whether this merge
-      // credits `t` (exclude) or not (the W1-T177 case, stay admitted) — only
-      // `opts.isLiveMergeCredited` tells them apart. Checked only for MERGED: a CLOSED PR credits nobody.
+
+
+
       if (liveState === "MERGED" && opts.isLiveMergeCredited?.(t.id, openPrNumber)) {
         opts.onStaleCreditExcluded?.(t, openPrNumber, liveState);
-        // EXCLUDED, NOT ADMITTED: the live merge already finishes this task. Returning false also
-        // keeps it out of `eligible`, so it can never become another candidate's `blocked_by`.
+
+
         return false;
       }
     } else {
       opts.onSkip?.(t, openPrNumber);
-      return false; // IN-FLIGHT (or unreadable — fail OPEN) — never a duplicate fresh build.
+      return false;                                                                          
     }
   }
-  // W1-T534: the STALE-ABSENT window `isOpenPr` structurally cannot see. Checked LAST, so a task
-  // already confirmed in-flight is decided by the richer check first — this only ever adds refusals.
+
+
   if (opts.hasPushedRunBranch?.(t.id)) {
     opts.onSkipRunBranch?.(t);
-    // W1-T1205: ALSO the named DispatchFilterReason. `onSkipRunBranch` alone left this exclusion
-    // reachable only through a ledger row, invisible to any reader that consults the tally.
+
+
     opts.onFiltered?.(t, "run-branch-already-pushed");
-    return false; // A run branch for this id is already on origin — never a duplicate fresh build.
+    return false;                                                                                  
   }
   return true;
 }
@@ -1061,18 +1061,18 @@ export function runnableCandidates(plan: Plan, isMerged: MergedSet, limit: numbe
   const { ordered, closed } = dispatchEligibleCandidates(plan, isMerged, opts);
   const expedite = applyExpediteLane(ordered, limit, inFlight, opts, closed);
   const observedByTask = opts.observedByTask ?? NO_OBSERVED_SCOPE;
-  // W1-T16030: origin/main's pack at the same lane budget, so every queued pick is unchanged; an eligible closed
-  // record keeps the lane and the overlap it held there, through the caller's partition, and is withheld from dispatch.
+
+
   const packed = packDisjointFirst(expedite.ordered, limit, observedByTask, inFlight, opts);
   const collected = packed.filter((t) => !closed.has(t.id));
   const withheld = withholdClosedPicks(packed, closed, inFlight, observedByTask);
-  // W1-T16812 (operator ruling 2026-12-12): W1-T16030's picks stand whenever any is left. When a closed record's slot
-  // is all that left the pass empty, the order is packed again with its closed records removed.
+
+
   const picks = withheld.length === 0 && collected.length < packed.length
     ? packWithoutClosed(ordered, closed, limit, observedByTask, inFlight, opts) : withheld;
   const observed = [...collected, ...picks.filter((t) => !collected.includes(t))];
-  // W1-T2397: observe, then dispatch anyway — the same placement `nextRunnable` uses, one level over,
-  // so it cannot alter the batch. This is the DAEMON's selector: `runDaemon` calls this one.
+
+
   for (const t of observed) observeOpenSibling(t, opts);
   const lane = expedite.lane;
   if (lane !== undefined) {
@@ -1133,10 +1133,10 @@ function withholdClosedPicks(
 function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextRunnableOpts, headOnly = false):
   { ordered: Task[]; closed: ReadonlySet<string> } {
   opts.beginSelectionPass?.();
-  // W1-T10028: eligibility is walked ONCE (its callbacks write rows and tallies, and the live read is not free),
-  // in the pre-pass order; the fan-out slots are then dealt over the eligible set only and that set is re-sorted.
-  // A head-only caller stops at the first eligible task when there are no fan-out slots to redeal (the
-  // pre-existing early exit, which keeps later tasks' callbacks silent) and nobody observes the full order.
+
+
+
+
   const stopAtFirst = headOnly && stridePassInputs(opts.dispatchValueContext) === undefined && opts.onEligibleOrdered === undefined &&
     opts.machineShare === undefined;
   const eligible: Task[] = [];
@@ -1145,7 +1145,7 @@ function dispatchEligibleCandidates(plan: Plan, isMerged: MergedSet, opts: NextR
     if (opts.expeditesOnly && declaredExpediteReason(t) === "") continue;
     if (isDispatchEligible(plan, t, isMerged, opts)) {
       eligible.push(t);
-      // Eligible means no merged credit, so a closed status here is W1-T16030's uncredited closed record.
+
       if (hasClosedRecordStatus(t)) closed.add(t.id);
       else if (stopAtFirst) break;
     }
@@ -1169,7 +1169,7 @@ export function runnableCandidateIds(plan: Plan, isMerged: MergedSet, opts: Next
  *  Never collect an in-flight id. Fall back to dispatchOrder when none is disjoint.
  *  INVARIANTS: first-match determinism; with no pairwise-disjoint candidates, plain truncation
  *  is preserved byte-for-byte. Never reorder what the pack cannot improve. */
-// Why: the measured 1/1/1 admissions plain truncation produced at lanes 2/3/4 — docs/forensics/drain.md.
+
 function packDisjointFirst(
   eligible: readonly Task[], limit: number, observedByTask: ObservedScopeByTask, inFlight: readonly Task[],
   reserve: PriorityReserveOpts = {},
@@ -1180,13 +1180,13 @@ function packDisjointFirst(
   const released = new Set<string>();
   while (collected.length < limit && remaining.length > 0) {
     const occupied = [...inFlight, ...collected];
-    // W1-T8514: a candidate skipped for overlap holds its files against STRICTLY lower-priority candidates.
+
     const waiting: Task[] = [];
     let pickIndex = -1;
     for (let i = 0; i < remaining.length; i++) {
       const candidate = remaining[i];
-      // Only a candidate that could START now is deferred: one an occupied lane or collected pick already blocks
-      // cannot take the file, so it stays in the pack for the partition to serialize (W1-T8502's row).
+
+
       const startable = isDisjointFromEvery(occupied, candidate, observedByTask);
       const held = startable ? waiting.find((w) => lowerPriority(candidate, w) && overlapPaths(w, candidate, observedByTask).length > 0) : undefined;
       if (held && !released.has(`${candidate.id}|${held.id}`)) {
@@ -1202,7 +1202,7 @@ function packDisjointFirst(
             ...(verdict.durationMs !== undefined ? { expectedDurationMs: verdict.durationMs } : {}),
             ...(verdict.startMs !== undefined ? { expectedStartMs: verdict.startMs } : {}),
           });
-          // Out of `remaining` for good: neither a later slot nor the fallback below can place it.
+
           remaining.splice(i, 1);
           i--;
           continue;
@@ -1212,7 +1212,7 @@ function packDisjointFirst(
       waiting.push(candidate);
     }
     if (remaining.length === 0) break;
-    if (pickIndex === -1) pickIndex = 0; // no disjoint candidate remains — fall back to dispatchOrder position
+    if (pickIndex === -1) pickIndex = 0;                                                                       
     collected.push(remaining[pickIndex]);
     remaining.splice(pickIndex, 1);
   }
@@ -1228,7 +1228,7 @@ function packDisjointFirst(
       try {
         reserve.onPassedOver(task, { passedFor, holders });
       } catch (error) {
-        // An observer failure cannot change admission; its error is deliberately ignored (W1-T8771).
+
         void error;
       }
     }
@@ -1283,7 +1283,7 @@ function backfillVerdict(
     const longer = (xs: readonly number[]): number[] => xs.filter((x) => x > elapsed);
     const basis = longer(hOwn).length > 0 ? longer(hOwn) : longer(fleet);
     if (basis.length === 0) {
-      if (hOwn.length === 0 && fleet.length === 0) return withDuration; // nothing measured: the reservation holds
+      if (hOwn.length === 0 && fleet.length === 0) return withDuration;                                           
       return { release: "holder_outran_history", ...withDuration };
     }
     const left = mean(basis) - elapsed;
@@ -1467,7 +1467,7 @@ export function laneDeliveryFailure(err: unknown): LaneDeliveryFailure | undefin
   if (overflow) return overflow;
   if (err instanceof Error && SPAWN_NO_PID_RE.test(err.message)) return { failureClass: "spawn_no_pid", firstLine: firstLineOf(err.message) };
   const spawned = err instanceof Error && SPAWNED_COMMAND_FAILED_RE.test(err.message);
-  // `blocked_toolchain` is every lane's failure, not this task's: the daemon backs off on it and a drain stops.
+
   const runFailed = runEndedBy(err) && (err as { reasonClass?: unknown }).reasonClass !== "blocked_toolchain";
   if (!(err instanceof Error) || !(spawned || runFailed)) return undefined;
   const stderr = (err as { stderr?: unknown }).stderr;
@@ -1518,8 +1518,8 @@ function firstLineOf(message: string): string {
  *  the next projection's material merge evidence for dependents, including awaiting/handoff cases.
  *  status.ts's `isDispatchBreakerTripped` / `isLifetimeDispatchCapExceeded` bound re-dispatch;
  *  `excludeIds` prevents re-offering continued tasks within a pass. */
-// Why: the verdicts argued one by one, the reversal on `no_pr`, and the measured surrendered
-// budgets (W1-T388, W1-T392, W1-T393, W1-T24) — docs/forensics/drain.md.
+
+
 export const NON_HALTING_VERDICTS: ReadonlySet<string> = new Set([
   "awaiting_merge",
   "handed_off",
@@ -1566,11 +1566,11 @@ export function plannedSequence(plan: Plan, isMerged: MergedSet, opts: DrainOpts
   const sim: MergedSet = (id) => done.has(id) || isMerged(id);
   const seq: string[] = [];
   while (seq.length < max) {
-    if (opts.until && sim(opts.until)) break; // --until target already satisfied
+    if (opts.until && sim(opts.until)) break;                                    
     const next = nextRunnable(plan, sim);
     if (!next) break;
     seq.push(next.id);
-    done.add(next.id); // assume it merges, to expose the NEXT runnable
+    done.add(next.id);                                                 
     if (opts.until && next.id === opts.until) break;
   }
   return seq;
@@ -1601,8 +1601,8 @@ export interface DrainPreviewCard {
 export function buildDrainPreview(plan: Plan, isMerged: MergedSet, opts: DrainOpts = {}): DrainPreviewCard[] {
   const seq = plannedSequence(plan, isMerged, opts);
 
-  // Direct reverse edges (taskId -> the ids that declare it as a dependency), built once over the
-  // whole plan. Mirrors plan.ts's `transitiveDependents` reverse map but stays one hop deep.
+
+
   const reverse = new Map<string, string[]>();
   for (const t of plan.tasks) {
     for (const dep of t.depends_on) {
@@ -1614,7 +1614,7 @@ export function buildDrainPreview(plan: Plan, isMerged: MergedSet, opts: DrainOp
   const edge = (id: string): DependencyEdge => ({ id, title: plan.byId.get(id)?.title ?? id });
 
   return seq.map((id) => {
-    const t = plan.byId.get(id) as Task; // plannedSequence only ever emits ids nextRunnable found in plan.byId
+    const t = plan.byId.get(id) as Task;                                                                       
     return {
       id: t.id,
       title: t.title,
@@ -1663,22 +1663,22 @@ function curatedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
     return false;
   }
   if (!taskPreconditionHolds(t, opts)) return false;
-  // Same indeterminate-read semantics as the natural path (W1-T119): a curation-panel selection
-  // is still dispatch, and must not re-run work whose own GitHub read failed.
+
+
   if (opts.isIndeterminate?.(id)) {
     opts.onIndeterminate?.(t);
     return false;
   }
-  // Same circuit-breaker semantics as the natural path (P29(ii)): a curation-panel selection
-  // must not spin a tripped task any more than the DAG scan would.
+
+
   if (opts.isCircuitTripped?.(id)) {
     opts.onCircuitBreak?.(t);
     return false;
   }
   const openPrNumber = opts.isOpenPr?.(id);
   if (openPrNumber !== undefined) {
-    // W1-T177: curated dispatch has the same fresh terminal-state confirmation as the natural
-    // selector. Without this, a cached OPEN PR could hold a curated task after it closed.
+
+
     const liveState = opts.readLiveState?.(id, openPrNumber);
     if (liveState !== undefined && liveState !== "OPEN") {
       opts.onStoodDown?.(t, openPrNumber, liveState);
@@ -1688,11 +1688,11 @@ function curatedTaskSelectable(t: Task, opts: NextRunnableOpts): boolean {
       }
     } else {
       opts.onSkip?.(t, openPrNumber);
-      return false; // IN-FLIGHT (or unreadable) — never a duplicate fresh build.
+      return false;                                                              
     }
   }
-  // W1-T534: curated selection must also close the stale-absent window. A run branch can appear
-  // after the projection snapshot, so the branch backstop is not optional here.
+
+
   if (opts.hasPushedRunBranch?.(id)) {
     opts.onSkipRunBranch?.(t);
     opts.onFiltered?.(t, "run-branch-already-pushed");
@@ -1717,16 +1717,16 @@ export function curatedCandidates(
   opts.beginSelectionPass?.();
   const done = new Set(attempted);
   const judged = new Map<string, Task | undefined>();
-  // W1-T16030: `picked` is origin/main's curated pick list at the same budget, so a closed record origin/main would
-  // have picked keeps its slot, and its files through runDrainLanes' partition; it is withheld, never dispatched.
+
+
   const { picked, closed } = scanCurated(plan, curated, done, isMerged, limit, opts, judged, false);
   const inFlight = opts.inFlight ?? [];
   const observedByTask = opts.observedByTask ?? NO_OBSERVED_SCOPE;
   const withheld = withholdClosedPicks(picked, closed, inFlight, observedByTask);
   if (withheld.length > 0 || closed.size === 0) return withheld;
-  // W1-T16854: as runnableCandidates since W1-T16812, a pass a closed record's slot left empty picks again from the
-  // curated order without its closed records, when one of those picks could start beside the in-flight work. The
-  // second scan reuses the first's verdicts, and holds its own callbacks until it has a startable pick.
+
+
+
   const deferred = deferCallbacks(opts);
   const again = scanCurated(plan, curated, done, isMerged, limit, deferred.opts, judged, true).picked;
   const inFlightIds = new Set(inFlight.map((t) => t.id));
@@ -1767,7 +1767,7 @@ function judgeCurated(plan: Plan, id: string, isMerged: MergedSet, opts: NextRun
   if (!t) return undefined;
   const closedRecord = hasClosedRecordStatus(t);
   if (closedRecord) opts.onFiltered?.(t, "status-done-without-credit");
-  // A closed record is named once, above; origin/main's checks then answer for it quietly.
+
   const checks: NextRunnableOpts = closedRecord ? quietForClosedRecord(opts) : opts;
   if (checks.excludeIds?.has(id)) {
     checks.onFiltered?.(t, "continued-this-pass");
@@ -1821,7 +1821,7 @@ export async function prefetchLiveStates(
     if (prNumber === undefined || isMerged(t.id)) continue;
     const key = `${t.id}#${prNumber}`;
     if (states.has(key)) continue;
-    states.set(key, undefined); // unknown until proven otherwise
+    states.set(key, undefined);                                  
     pending.push(
       (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1836,7 +1836,7 @@ export async function prefetchLiveStates(
           if (outcome === "timeout") timedOut.add(t.id);
           else states.set(key, outcome);
         } catch (e) {
-          void e; // a rejected or throwing read is an UNKNOWN one, as a failed read always was
+          void e;                                                                              
         } finally {
           if (timer) clearTimeout(timer);
         }
@@ -1889,7 +1889,7 @@ export function buildRundown(summary: DrainSummary, ledgerLines: ReadonlyArray<R
       escalationByTask.set(l.task_id, { issueUrl: l.issue_url, class: String(l.class ?? "?") });
     }
   }
-  // Continued tasks carry their OWN detail: the drain's stopDetail may belong to a later task.
+
   const continuedByTask = new Map((summary.continued ?? []).map((c) => [c.taskId, c] as const));
   return summary.attempted.map((taskId): RundownLine => {
     if (merged.has(taskId)) return { taskId, outcome: "merged" };
@@ -1957,7 +1957,7 @@ export interface DrainDeps extends TaskPreconditionOptions {
   /** W1-T1207/W1-T3722: batched `pulls?state=closed` rows, refreshed with run branches and parsed by
    *  {@link closedUnmergedRunBranchRefs}. Unlike the branch reader's fail-open, throws mean "":
    *  no exclusions, all pushed refs still block. False blocks delay; false dispatch races live work. */
-  // Why: the five operator-closed exclusions that motivated it (W1-T1207) — docs/forensics/drain.md.
+
   readClosedRunBranchPrs?: () => string;
   /** W1-T4002: current sweep's bounded `planOnlyRunBranchReceipts`, consumed by
    *  {@link unmatchedRunRefsRemainBlocking}. Read once per pass with run branches, never per candidate.
@@ -2083,11 +2083,11 @@ export function resolveReleases(deps: ReleaseReaders, plan?: Plan): ReleaseResol
   let ledgerUnreadable: string | undefined;
   let durableUnreadable: string | undefined;
   try { lines = deps.readLedgerLines?.() ?? []; } catch (e) {
-    // Carry ledgerUnreadable to the caller; an unreadable store is distinct from an empty history.
+
     ledgerUnreadable = String((e as Error)?.message ?? e);
   }
   try { durable = deps.readDurableReleases?.() ?? new Map(); } catch (e) {
-    // Carry durableUnreadable to the caller and refuse machine receipts that cannot exclude a human hold.
+
     durableUnreadable = String((e as Error)?.message ?? e);
   }
   const { authors, reapproval, unknownHistory } = qualifyReleaseEvidence(lines, durable, releaseContractPins(plan?.tasks ?? []));
@@ -2147,7 +2147,7 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
 
   const max = opts.max ?? DEFAULT_MAX;
   const log = deps.log ?? (() => {});
-  // W1-T3216: ONCE, here at the pass boundary — see resolveReleasedIds' doc for why not per task.
+
   const releasedIds = resolveReleasedIds(deps, plan);
   const attempted: string[] = [];
   const merged: string[] = [];
@@ -2160,18 +2160,18 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
    *  ANSWER, never a task that is genuinely ineligible. Counted so the terminal can say why it
    *  stopped: a throttled gateway and an empty frontier both end in `no_runnable`. */
   let indeterminateDeclines = 0;
-  // W1-T290: the daemon's bounded-degraded ceiling, ported — CONSECUTIVE unreadable `/usage`
-  // reads, not any-unreadable. Reset to 0 on any successful read.
+
+
   let consecutiveUnreadable = 0;
   const headroomEnabled = opts.headroomEnabled ?? true;
   const unreadableDegradedLimit = opts.unreadableDegradedLimit ?? UNREADABLE_DEGRADED_LIMIT;
-  // P29(ii): dedup escalation callbacks per run; the predicate still excludes on every tick.
+
   const circuitEscalated = new Set<string>();
-  // W1-T4818: one `dispatch.record_task_routed` line per record task per run, not one per pass.
+
   const routedRecordTasks = new Set<string>();
-  const routedOperatorBuilds = new Set<string>(); // W1-T5351: same once-per-run discipline.
-  // W1-T4025: repeated attributable work is observed once per selection and handed to the
-  // asynchronous judge after the current task settles. It never blocks the selected task.
+  const routedOperatorBuilds = new Set<string>();                                           
+
+
   const lifetimePressureTasks = new Map<string, Task>();
   const flushLifetimePressure = async (): Promise<void> => {
     if (lifetimePressureTasks.size === 0 || deps.onLifetimePressure === undefined) return;
@@ -2185,22 +2185,22 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
   };
 
   const summary = (stopReason: StopReason, stopDetail?: string): DrainSummary => {
-    // `indeterminateDeclines` is emitted ALWAYS, including as 0. Omitting it when zero would put
-    // the ambiguity straight back — absent would mean either "nothing was indeterminate" or "this
-    // build does not count". An explicit 0 states that the frontier was READ and found empty.
+
+
+
     const s: DrainSummary = { attempted, merged, continued, stopReason, stopDetail, indeterminateDeclines, costUsd, resumeCommand: resumeCommand(opts) };
     log("drain.summary", { ...s });
     return s;
   };
 
-  // W1-T916/W1-T3722 — read once for the initial selection, then refresh after a non-merged
-  // dispatch. A run can open its PR after this snapshot and before the next selection; retaining
-  // the old set across that boundary recreates the stale-absent duplicate-build window.
+
+
+
   let pushedRunBranches: ReadonlySet<string> | undefined;
   let pushedRunRefs: readonly PushedRunRef[] = [];
   let closedUnmergedRunBranches: ReadonlySet<string> | undefined;
-  // W1-T4002: the exception's own evidence, re-read alongside the branch sweep above so a receipt
-  // never outlives the pass that proved it.
+
+
   let planOnlyReceipts: readonly PlanOnlyRunBranchReceipt[] = [];
   let orphanEvidence: OrphanRunBranchEvidence | undefined;
   const reportedRunBranchReleases = new Set<string>();
@@ -2216,9 +2216,9 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
   };
   refreshRunBranchState();
   while (attempted.length < max) {
-    // FLEET CONTROL (W1-T11): checked FIRST every tick, so a hard STOP wins any race against PAUSE.
-    // Neither check can interrupt a running task: `runOne` is awaited to completion before the loop
-    // returns here, which is the drain-and-hold guarantee.
+
+
+
     const stopped = deps.checkStop?.();
     if (stopped) {
       log("drain.stop", { detail: stopped });
@@ -2232,13 +2232,13 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
 
     const isMerged = deps.refreshMerged();
 
-    // --until satisfied ⇒ done (target task has merged).
+
     if (opts.until && isMerged(opts.until)) return summary("until_reached", opts.until);
 
-    // HEADROOM: never hammer a nearly-exhausted pool. An at/near-limit reading STOPS the drain with
-    // the reset time reported. An unreadable read is BOUNDED best-effort (W1-T290): within
-    // `unreadableDegradedLimit` CONSECUTIVE misses the drain still dispatches, beyond it stops rather
-    // than dispatching blind, and one successful read resets the count. Gated by `headroomEnabled`.
+
+
+
+
     if (deps.readUsage) {
       const snap = await deps.readUsage();
       const over = snap ? headroomExhausted(snap, opts.headroomLimitPct) : null;
@@ -2267,15 +2267,15 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
           note: "usage probe failed — bounded degraded-mode allowance, still dispatching; see usage.probe_failed for the stage",
         });
       } else {
-        // GOVERNOR DISABLED (operator ruling fb-1784894405468-a4153e): an unreadable read is ABSENT
-        // TELEMETRY, never a hold. Reset the counter so a later enable starts clean.
+
+
         consecutiveUnreadable = 0;
       }
     }
 
-    // DAILY COST CEILING (W1-T317): a global gate, checked here in the same position as headroom,
-    // before `nextRunnable` is called. STOPS the pass outright; drainage never runs through this loop.
-    // W1-T5529: a throw FAILS CLOSED, as the per-lane `unreadable` verdict does — the pass ends.
+
+
+
     const costRead = readPassGovernor("cost", () => deps.checkCostGovernor?.(), log);
     if (costRead.kind === "unreadable") return summary(costRead.stopReason, costRead.stopDetail);
     const costGoverned = costRead.result;
@@ -2290,8 +2290,8 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       );
     }
 
-    // QUEUE GOVERNOR / WIP CEILING (W1-T321): a global gate, checked in the same position as the cost
-    // governor. STOPS the pass outright; drainage never runs through this loop. A throw fails closed.
+
+
     const queueRead = readPassGovernor("queue", () => deps.checkQueueGovernor?.(), log);
     if (queueRead.kind === "unreadable") return summary(queueRead.stopReason, queueRead.stopDetail);
     const queueGoverned = queueRead.result;
@@ -2299,9 +2299,9 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       return summary("queue_governor_deferred", queueHeldStop(queueGoverned, log));
     }
 
-    // HOST MEMORY FLOOR (W1-T5404): ordered after queue as `checkDispatchGovernors` orders it. A
-    // TRANSIENT throw FAILS OPEN, as it does there — logged, then this pass dispatches as if admitted.
-    // W1-T7720: a SUSTAINED unreadable streak (the same tracker the daemon path uses) holds the pass.
+
+
+
     const memoryRead = consultMemoryReads(deps);
     if (memoryRead.probeError !== undefined) log("drain.memory_governor.unreadable", { error: memoryRead.probeError });
     const memoryGoverned: MemoryGovernorResult | undefined = memoryRead.governed;
@@ -2340,8 +2340,8 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
     const currentPushedRunRefs = pushedRunRefs;
     const currentPlanOnlyReceipts = planOnlyReceipts;
     const currentOrphanEvidence = orphanEvidence;
-    // W1-T5719: the candidates' live PR states are read CONCURRENTLY and OFF THE LOOP, each bounded,
-    // BEFORE the synchronous selectors rank anything; a timed-out read is unknown, as a failed one is.
+
+
     const prefetchedLive = deps.readLiveState
       ? await prefetchLiveStates(plan, isMerged, deps.isOpenPr, deps.readLiveState, deps.liveStateTimeoutMs)
       : undefined;
@@ -2352,24 +2352,24 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       inputAnswer: deps.inputAnswer,
       onPreconditionUnmet: (task, unmet) => log("dispatch.precondition_unmet", { task: task.id, ...unmet }),
       dispatchValueContext: deps.buildDispatchValueContext?.(plan, isMerged),
-      // W1-T3216: the released set, resolved once per pass above — forwarded at BOTH skipOpts
-      // sites so the single-lane and multi-lane passes cannot answer the same task differently.
+
+
       releasedIds,
       isOpenPr: deps.isOpenPr,
       isCreditIndeterminate: deps.isCreditIndeterminate,
-      // W1-T2397: forwarded at BOTH `skipOpts` sites, so the single-lane and multi-lane passes
-      // observe identically — the same reason `observedByTask` is carried at both.
+
+
       openSiblingBuildFor: deps.openSiblingBuildFor,
       onOpenSiblingBuild: deps.onOpenSiblingBuild,
-      // W1-T2286: unused by this single-lane path, carried only so `NextRunnableOpts` is filled the
-      // same way at both `skipOpts` sites. See `DrainDeps.observedByTask`.
+
+
       observedByTask: deps.observedByTask,
-      // W1-T916/W1-T3722: the current selection's branch state is already read above this loop
-      // (and refreshed after non-merged work), so this closure is a set-membership test and never
-      // a per-candidate round trip. W1-T1207: a branch keeps blocking unless its PR is CLOSED AND
-      // UNMERGED. With no reader injected both are undefined and the old behavior is unchanged.
-      // W1-T4002: `stillBlockedByPushedRunBranch` folds in the plan-only exception — see its own
-      // doc for why this is the ONE decision both selection loops make.
+
+
+
+
+
+
       ...(currentPushedRunBranches
         ? {
             hasPushedRunBranch: (id: string) => {
@@ -2387,18 +2387,18 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
               }
               return stillBlocked;
             },
-            // RIDES THE EXISTING ROW (W1-T534): `dispatch.skipped` with its own reason, never a new
-            // step. The task is not marked done and burns no strike — it is offered again once the
-            // branch is gone, so this is a skip and never a terminal state.
+
+
+
             onSkipRunBranch: (t: Task) =>
               log("dispatch.skipped", { task: t.id, reason: "run-branch-already-pushed" }),
           }
         : {}),
-      // IN-FLIGHT (W1-T80): a legible skip on console and ledger, then the drain proceeds — an open
-      // PR must not halt the drain the way a block does.
+
+
       onSkip: (t, prNumber) => log("dispatch.skipped", { task: t.id, reason: "open-pr", pr_number: prNumber }),
-      // W1-T177: wrap the injected reader so a FAILED read is LEDGERED here. It still resolves to
-      // undefined, so `nextRunnable`'s fail-open contract is unchanged; the failure is just legible.
+
+
       readLiveState: prefetchedLive
         ? (taskId, prNumber) => {
             const state = prefetchedLive.read(taskId, prNumber);
@@ -2412,14 +2412,14 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
             return state;
           }
         : undefined,
-      // W1-T177: the cached in-flight snapshot was stale, so this task is NOT blocked. Ledgered
-      // distinctly, naming the observed terminal state rather than the misleading "open-pr" reason
-      // a stale read produced (the #388 fixture).
+
+
+
       onStoodDown: (t, prNumber, state) =>
         log("dispatch.stood_down", { task: t.id, pr_number: prNumber, state, reason: "cached in-flight read was stale" }),
-      // W1-T1035: the fresh MERGED read ALSO credits this task — the credit projection was simply
-      // behind. Ledgered under its own step, alongside `dispatch.stood_down`, so an operator can
-      // tell "stood down, still runnable" from "stood down, now excluded".
+
+
+
       isLiveMergeCredited: deps.isLiveMergeCredited,
       onStaleCreditExcluded: (t, prNumber, state) =>
         log("dispatch.stale_credit_excluded", {
@@ -2430,18 +2430,18 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
         }),
       isIndeterminate: deps.isIndeterminate,
       isIndependentFailureBlocked: deps.isIndependentFailureBlocked,
-      // INDETERMINATE (W1-T119): a legible ledger line every tick it is consulted, then the drain
-      // proceeds — a throttled read on one task must not stall everything else dispatchable.
+
+
       onIndeterminate: (t) => {
         log("dispatch.indeterminate", { task: t.id, ...deps.breakerDetail?.(t.id) });
-        // COUNTED, not merely logged. This ledger line has always existed; what did not exist was
-        // any way for the TERMINAL to say the frontier was unreadable rather than empty.
+
+
         indeterminateDeclines++;
         deps.onIndeterminate?.(t);
       },
       isCircuitTripped: deps.isCircuitTripped,
-      // CIRCUIT BREAKER (P29(ii)): a legible ledger line every tick it is consulted, but the caller's
-      // escalation hook fires AT MOST ONCE per task id per drain run. The drain proceeds, never halts.
+
+
       onCircuitBreak: (t) => {
         log("dispatch.circuit_broken", { task: t.id, ...deps.breakerDetail?.(t.id) });
         if (!circuitEscalated.has(t.id)) {
@@ -2452,8 +2452,8 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       onRecordTaskRouted: recordTaskRoutedLogger(routedRecordTasks, log),
       onOperatorBuildRouted: operatorBuildRoutedLogger(routedOperatorBuilds, log),
       isLifetimeCapExceeded: deps.isLifetimeCapExceeded,
-      // LIFETIME DISPATCH CAP (W1-T316/W1-T271): a legible ledger line every tick, with the
-      // caller's legacy observation hook fired at most once per task id per drain run.
+
+
       onLifetimeCapExceeded: (t) => {
         log("dispatch.lifetime_pressure", { task: t.id });
         if (!lifetimePressureTasks.has(t.id)) {
@@ -2462,14 +2462,14 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
         }
       },
       onLifetimePressure: (t) => lifetimePressureTasks.set(t.id, t),
-      // Never re-offer a task this pass already continued past — see the guard in
-      // isDispatchEligible for why this cannot rely on `isOpenPr` alone.
+
+
       excludeIds: continuedIds,
       expeditesOnly: queueGoverned !== undefined,
     };
-    // CURATION (W1-T140): a curated selection overrides the natural DAG scan entirely. RESET PER
-    // SELECTION, NOT ACCUMULATED: the terminal's question is about the pass that actually GAVE UP,
-    // not a gateway hiccup three passes ago that has since cleared.
+
+
+
     indeterminateDeclines = 0;
     const next = opts.curated
       ? nextCurated(plan, opts.curated, attempted, isMerged, skipOpts)
@@ -2486,7 +2486,7 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       return summary(held.stopReason, held.stopDetail);
     }
 
-    // After ALL awaited reads and both natural/curated selection paths; never a pass/tick gate.
+
     const reservation = checkNewBuildReservation(deps, next);
     if (reservation) {
       log("dispatch.new_build_held", { task: next.id, ...newBuildReservationPayload(reservation) });
@@ -2500,7 +2500,7 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
       result = await (start?.governor ? runExpeditedPastWip(deps.log!, next, start.governor, () => deps.runOne(next.id)) : deps.runOne(next.id));
     } catch (e) {
       await flushLifetimePressure();
-      // W1-T11136: the same classifier as the parallel settle, so one task's delivery failure ends its lane here too.
+
       const delivery = laneDeliveryFailure(e);
       if (delivery) {
         continued.push({ taskId: next.id, verdict: "lane_failed" });
@@ -2514,14 +2514,14 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
     costUsd += result.costUsd;
 
     if (haltsDrain(result)) {
-      // STOP-ON-BLOCK: a blocked task's dependents would build on missing work.
+
       log("drain.blocked", { task: next.id, verdict: result.verdict, pr_url: result.prUrl });
       return summary("blocked", `${next.id} → ${result.verdict}${result.prUrl ? ` (${result.prUrl})` : ""}`);
     }
     if (!result.merged) {
-      // CONTINUED, NOT CREDITED (see NON_HALTING_VERDICTS): the drain keeps its remaining budget, but
-      // the task is NOT added to `merged`, so the dependency filter still refuses its dependents.
-      // None of these verdicts advanced the task, so none may credit it.
+
+
+
       continued.push({ taskId: next.id, verdict: result.verdict, prUrl: result.prUrl });
       continuedIds.add(next.id);
       log("drain.continued", { task: next.id, verdict: result.verdict, pr_url: result.prUrl });
@@ -2534,9 +2534,9 @@ export async function runDrain(plan: Plan, deps: DrainDeps, opts: DrainOpts = {}
   return summary("max_reached", `${max} task(s)`);
 }
 
-// W1-T172 PARALLEL DISPATCH (P19, DECISIONS.md 2026-07-21): N lanes bounded by the governor's WIP limit;
-// W1-T80 dedup and W1-T149 breaker reused via `runnableCandidates`; W1-T171 `partitionByFileOverlap`
-// adds the cross-candidate check. Lanes raise the RATE at which WIP fills, never the bound.
+
+
+
 
 /** {@link laneDispatchBudget}'s input — one pass's governor consultation. */
 export interface LaneBudgetInput {
@@ -2727,7 +2727,7 @@ export async function checkExpeditedStart(
   try {
     queued = deps.checkQueueGovernor?.();
   } catch (error) {
-    // This second read follows selection. Keep the ordinary per-dispatch fail-closed verdict.
+
     return { verdict: { kind: "unreadable", source: "queue", error: error instanceof Error ? error.message : String(error) } };
   }
   const canPass = queued ? await canExpeditePastWip(queued, plan, deps) : false;
@@ -2793,7 +2793,7 @@ function allLanesHeldStop(verdict: DispatchGovernorVerdict): { stopReason: StopR
  *  cancels or races ahead of its siblings, and every result is recorded before the pass decides. On
  *  any block or lane failure the WHOLE drain stops afterward, at pass granularity. */
 async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Promise<DrainSummary> {
-  // W1-T3216: same once-per-pass release read as runDrain; never move ledger I/O into a filter.
+
   const releasedIds = resolveReleasedIds(deps, plan);
   const laneCount = Math.max(1, opts.laneCount ?? 1);
   const max = opts.max ?? DEFAULT_MAX;
@@ -2818,15 +2818,15 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
    *  ANSWER, never a task that is genuinely ineligible. Counted so the terminal can say why it
    *  stopped: a throttled gateway and an empty frontier both end in `no_runnable`. */
   let indeterminateDeclines = 0;
-  // Same escalation-dedup contract as the single-lane loop: bounds the CALLBACK to this drain's
-  // first observation of each tripped id, across every pass.
+
+
   const circuitEscalated = new Set<string>();
-  // W1-T4818: one `dispatch.record_task_routed` line per record task per run, not one per pass.
+
   const routedRecordTasks = new Set<string>();
-  const routedOperatorBuilds = new Set<string>(); // W1-T5351: same once-per-run discipline.
-  // Lifetime pressure is a sensor, not a terminal refusal. Keep one task per pass and hand the
-  // bounded set to the adaptive router after the pass so a judge/proposal failure cannot block a
-  // healthy sibling or leave a half-written escalation behind.
+  const routedOperatorBuilds = new Set<string>();                                           
+
+
+
   const lifetimePressureTasks = new Map<string, Task>();
   const flushLifetimePressure = async (): Promise<void> => {
     if (lifetimePressureTasks.size === 0 || deps.onLifetimePressure === undefined) return;
@@ -2841,39 +2841,39 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       });
     }
   };
-  // W1-T290: the same bounded-degraded ceiling as the single-lane loop. BOTH sites carry it, or the
-  // `--lanes` path stays the latent fail-open this task closes.
+
+
   let consecutiveUnreadable = 0;
   const headroomEnabled = opts.headroomEnabled ?? true;
   const unreadableDegradedLimit = opts.unreadableDegradedLimit ?? UNREADABLE_DEGRADED_LIMIT;
 
   const summary = (stopReason: StopReason, stopDetail?: string, failure?: { reason: unknown }): DrainSummary => {
-    // `indeterminateDeclines` is emitted ALWAYS, including as 0. Omitting it when zero would put
-    // the ambiguity straight back — absent would mean either "nothing was indeterminate" or "this
-    // build does not count". An explicit 0 states that the frontier was READ and found empty.
+
+
+
     const s: DrainSummary = { attempted, merged, continued, stopReason, stopDetail, indeterminateDeclines, costUsd, resumeCommand: resumeCommand(opts) };
     if (failure !== undefined) Object.defineProperty(s, "error", { value: failure.reason, enumerable: false });
-    // Exception identity is a caller-only value: never serialize arbitrary command/error
-    // properties into the durable ledger. The existing human stop detail remains its report.
+
+
     const summaryFields: Record<string, unknown> = { ...s };
     delete summaryFields.error;
     try { log("drain.summary", summaryFields); }
     catch (error) {
-      // A failed fatal reporter cannot replace the original reason with a new logger exception.
-      // Without an already-owned fatal reason, preserve the logger's legacy throw.
+
+
       if (failure === undefined) throw error;
     }
     return s;
   };
 
-  // W1-T916/W1-T3722 — read once for the initial selection, then refresh after a non-merged
-  // dispatch. A run can open its PR after this snapshot and before the next selection; retaining
-  // the old set across that boundary recreates the stale-absent duplicate-build window.
+
+
+
   let pushedRunBranches: ReadonlySet<string> | undefined;
   let pushedRunRefs: readonly PushedRunRef[] = [];
   let closedUnmergedRunBranches: ReadonlySet<string> | undefined;
-  // W1-T4002: the exception's own evidence, re-read alongside the branch sweep above so a receipt
-  // never outlives the pass that proved it.
+
+
   let planOnlyReceipts: readonly PlanOnlyRunBranchReceipt[] = [];
   let orphanEvidence: OrphanRunBranchEvidence | undefined;
   const reportedRunBranchReleases = new Set<string>();
@@ -2931,12 +2931,12 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
           note: "usage probe failed — bounded degraded-mode allowance, still dispatching; see usage.probe_failed for the stage",
         });
       } else {
-        // GOVERNOR DISABLED — see the single-lane loop's identical branch.
+
         consecutiveUnreadable = 0;
       }
     }
 
-    // DAILY COST CEILING (W1-T317) — see the single-lane loop's identical branch above.
+
     const costRead = readPassGovernor("cost", () => deps.checkCostGovernor?.(), log);
     if (costRead.kind === "unreadable") return summary(costRead.stopReason, costRead.stopDetail);
     const costGoverned = costRead.result;
@@ -2951,8 +2951,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       );
     }
 
-    // QUEUE GOVERNOR / WIP CEILING (W1-T321) — see the single-lane loop's identical branch. Distinct
-    // from `openPrCount`/`laneDispatchBudget` below, which only SIZES this pass; this stops it.
+
+
     const queueRead = readPassGovernor("queue", () => deps.checkQueueGovernor?.(), log);
     if (queueRead.kind === "unreadable") return summary(queueRead.stopReason, queueRead.stopDetail);
     const queueGoverned = queueRead.result;
@@ -2965,7 +2965,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
     const openPrBackoff = { boardOpenPrCount: deps.boardOpenPrCount?.(), policy: opts.buildBackoff };
     const backoff = laneBudgetBackoff({ laneCount, openPrBackoff });
     logBackoff(backoff, opts.buildBackoff);
-    // An expedite admitted past the WIP hold (`queueGoverned`) keeps its one lane, as it does past the WIP limit.
+
     const budget = queueGoverned ? 1 : laneDispatchBudget({ laneCount, wipLimit: opts.wipLimit, openPrCount: openCount, queueAdmission, openPrBackoff });
     const passSize = Math.min(budget, max - attempted.length);
     if (passSize <= 0 && !queueGoverned && backoff?.laneCeiling === 0) {
@@ -2989,8 +2989,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
     const currentPushedRunRefs = pushedRunRefs;
     const currentPlanOnlyReceipts = planOnlyReceipts;
     const currentOrphanEvidence = orphanEvidence;
-    // W1-T5719: the candidates' live PR states are read CONCURRENTLY and OFF THE LOOP, each bounded,
-    // BEFORE the synchronous selectors rank anything; a timed-out read is unknown, as a failed one is.
+
+
     const prefetchedLive = deps.readLiveState
       ? await prefetchLiveStates(plan, isMerged, deps.isOpenPr, deps.readLiveState, deps.liveStateTimeoutMs)
       : undefined;
@@ -3002,24 +3002,24 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       inputAnswer: deps.inputAnswer,
       onPreconditionUnmet: (task, unmet) => log("dispatch.precondition_unmet", { task: task.id, ...unmet }),
       dispatchValueContext: deps.buildDispatchValueContext?.(plan, isMerged),
-      // W1-T3216: the released set, resolved once per pass above — forwarded at BOTH skipOpts
-      // sites so the single-lane and multi-lane passes cannot answer the same task differently.
+
+
       releasedIds,
       isOpenPr: deps.isOpenPr,
       isCreditIndeterminate: deps.isCreditIndeterminate,
-      // W1-T2397: forwarded at BOTH `skipOpts` sites, so the single-lane and multi-lane passes
-      // observe identically — the same reason `observedByTask` is carried at both.
+
+
       openSiblingBuildFor: deps.openSiblingBuildFor,
       onOpenSiblingBuild: deps.onOpenSiblingBuild,
-      // W1-T2286: the SAME map handed to `partitionByFileOverlap` below — see
-      // `DrainDeps.observedByTask` for why the pack step and the real partition must not disagree.
+
+
       observedByTask: deps.observedByTask,
-      // W1-T916/W1-T3722: the current selection's branch state is already read above this loop
-      // (and refreshed after non-merged work), so this closure is a set-membership test and never
-      // a per-candidate round trip. W1-T1207: a branch keeps blocking unless its PR is CLOSED AND
-      // UNMERGED. With no reader injected both are undefined and the old behavior is unchanged.
-      // W1-T4002: `stillBlockedByPushedRunBranch` folds in the plan-only exception — see its own
-      // doc for why this is the ONE decision both selection loops make.
+
+
+
+
+
+
       ...(currentPushedRunBranches
         ? {
             hasPushedRunBranch: (id: string) => {
@@ -3037,9 +3037,9 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
               }
               return stillBlocked;
             },
-            // RIDES THE EXISTING ROW (W1-T534): `dispatch.skipped` with its own reason, never a new
-            // step. The task is not marked done and burns no strike — it is offered again once the
-            // branch is gone, so this is a skip and never a terminal state.
+
+
+
             onSkipRunBranch: (t: Task) =>
               log("dispatch.skipped", { task: t.id, reason: "run-branch-already-pushed" }),
           }
@@ -3060,9 +3060,9 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         : undefined,
       onStoodDown: (t, prNumber, state) =>
         log("dispatch.stood_down", { task: t.id, pr_number: prNumber, state, reason: "cached in-flight read was stale" }),
-      // W1-T1035: the fresh MERGED read ALSO credits this task — the credit projection was simply
-      // behind. Ledgered under its own step, alongside `dispatch.stood_down`, so an operator can
-      // tell "stood down, still runnable" from "stood down, now excluded".
+
+
+
       isLiveMergeCredited: deps.isLiveMergeCredited,
       onStaleCreditExcluded: (t, prNumber, state) =>
         log("dispatch.stale_credit_excluded", {
@@ -3075,8 +3075,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       isIndependentFailureBlocked: deps.isIndependentFailureBlocked,
       onIndeterminate: (t) => {
         log("dispatch.indeterminate", { task: t.id, ...deps.breakerDetail?.(t.id) });
-        // COUNTED, not merely logged. This ledger line has always existed; what did not exist was
-        // any way for the TERMINAL to say the frontier was unreadable rather than empty.
+
+
         indeterminateDeclines++;
         deps.onIndeterminate?.(t);
       },
@@ -3095,22 +3095,22 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         log("dispatch.lifetime_pressure", { task: t.id });
         if (!lifetimePressureTasks.has(t.id)) {
           lifetimePressureTasks.set(t.id, t);
-          // Preserve the legacy telemetry callback for callers that only observe the sensor.
+
           deps.onLifetimeCapExceeded?.(t);
         }
       },
       onLifetimePressure: (t) => lifetimePressureTasks.set(t.id, t),
-      // PARITY WITH THE SINGLE-LANE LOOP: a task this drain already continued past is never
-      // re-offered on a later pass. Wiring one loop and not the other is exactly the drift hazard.
+
+
       excludeIds: continuedIds,
       expeditesOnly: queueGoverned !== undefined,
     };
 
-    // RESET PER SELECTION, NOT ACCUMULATED. `onIndeterminate` fires only from the selection call
-    // below, and the terminal's question is about the pass that actually GAVE UP, not a gateway
-    // hiccup three passes ago that has since cleared.
+
+
+
     indeterminateDeclines = 0;
-    // W1-T12127: a curated selection overrides the natural scan on the lane path too.
+
     const candidates = opts.curated
       ? curatedCandidates(plan, opts.curated, attempted, isMerged, passSize, skipOpts)
       : runnableCandidates(plan, isMerged, passSize, skipOpts);
@@ -3122,17 +3122,17 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       return summary("no_runnable", noRunnableDetail({ indeterminate: indeterminateDeclines }));
     }
 
-    // PRE-DISPATCH OVERLAP CHECK (W1-T171), across the co-dispatched set: a deferred task is absent
-    // from THIS pass and re-considered next tick, by which point the task it collided with is merged
-    // or has an open PR the in-flight guard excludes. Self-resolving. W1-T2286: `deps.observedByTask`
-    // is passed EXPLICITLY rather than relying on `partitionByFileOverlap`'s default parameter.
+
+
+
+
     const partition = partitionByFileOverlap(candidates, deps.observedByTask ?? NO_OBSERVED_SCOPE);
     for (const d of partition.serialized) log("dispatch.serialized", serializedLedgerPayload(d));
     const dispatchSet = partition.dispatch;
 
-    // W1-T342: fresh governor read per lane in SEQUENTIAL admission. TRAP: map callbacks all read
-    // in one event-loop tick. Concurrent lanes cannot see each other's spend; this catches other
-    // writers and newly unreadable readings. INVARIANT: refusal stops admission, never admitted lanes.
+
+
+
     const admitted: Task[] = [];
     let expediteGovernor: QueueGovernorResult | undefined;
     let refusal: DispatchGovernorVerdict | undefined;
@@ -3141,7 +3141,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       const verdict = start ? start.verdict : checkDispatchGovernors(deps, undefined);
       if (verdict) {
         refusal = verdict;
-        // Distinguish partial admission from pass-level cost/queue refusal.
+
         log("dispatch.lane_governed", {
           task: t.id,
           admitted: admitted.length,
@@ -3154,7 +3154,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       expediteGovernor = start?.governor;
       admitted.push(t);
     }
-    // W1-T5482: all lanes refused means governor deferral, never no_runnable; name the actual gate.
+
     if (admitted.length === 0 && refusal) {
       await flushLifetimePressure();
       const held = allLanesHeldStop(refusal);
@@ -3168,8 +3168,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
     const rememberFault = (taskId: string | undefined, phase: string, reason: unknown): void => {
       dispatchState.fault ??= { taskId, phase, reason };
     };
-    // Once workers are owned, telemetry failures are fatal pass outcomes, not exits that skip
-    // sibling settlement/accounting. Keep the first original reason, never a synthetic run result.
+
+
     const settledLog = (step: string, extra: Record<string, unknown>, taskId?: string): void => {
       try { log(step, extra); }
       catch (reason) { /* Retain the reporting failure for the caller after sibling accounting. */ rememberFault(taskId, step, reason); }
@@ -3178,7 +3178,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
     for (const t of admitted) {
       let phase = "admit";
       try {
-        // Fresh for EACH actual start, even if an earlier runOne synchronously publishes a hold.
+
         const reservation = checkNewBuildReservation(deps, t);
         if (reservation) {
           newBuildRefusal ??= reservation;
@@ -3191,8 +3191,8 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         try { run = expediteGovernor ? runExpeditedPastWip(deps.log!, t, expediteGovernor, () => runOne.call(deps, t.id)) : runOne.call(deps, t.id); }
         catch (reason) { /* A synchronous worker throw is a rejected actual settlement, never success. */ run = Promise.reject(reason); }
         const index = work.length;
-        // Attach BOTH handlers immediately after the real invocation, before any bookkeeping or
-        // logging can throw. Retain the rejection itself for the existing lane classifiers below.
+
+
         work.push(Promise.resolve(run).then(
           (value) => { settled[index] = { status: "fulfilled", value }; },
           (reason: unknown) => { settled[index] = { status: "rejected", reason }; },
@@ -3203,7 +3203,7 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
         log("drain.iteration", { task: t.id, attempted: attempted.length, max, lane: true });
       } catch (reason) {
         rememberFault(t.id, phase, reason);
-        break; // Close NEW starts, but never abandon an actually invoked sibling.
+        break;                                                                    
       }
     }
     if (started.length === 0 && newBuildRefusal && dispatchState.fault === undefined) {
@@ -3211,9 +3211,9 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       return summary("new_build_deferred", newBuildRefusal.reason);
     }
     if (started.length > 0) settledLog("dispatch.concurrent_set", { tasks: started.map((t) => t.id), lane_count: laneCount });
-    // Settle accepted siblings before reporting either their outcome or a partial admission hold.
+
     await Promise.allSettled(work);
-    // Pair dispatch.concurrent_set BEFORE classification's early returns; allSettled never rejects.
+
     settledLog("dispatch.settled_set", settledSetPayload(started, settled, laneCount));
     try { await flushLifetimePressure(); }
     catch (reason) { /* Retain lifetime-pressure failure for the error summary. */ rememberFault(undefined, "lifetime_pressure", reason); }
@@ -3226,15 +3226,15 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
       if (outcome.status === "rejected") {
         const message = String((outcome.reason as Error)?.message ?? outcome.reason);
         if (isWorktreeNodeModulesRefusal(outcome.reason)) {
-          // W1-T4193: a DEFERRAL of this lane — the same continued/never-re-offered shape a non-halting verdict takes,
-          // riding the existing `drain.continued` row. Nothing was spent and nothing is credited.
+
+
           continued.push({ taskId: t.id, verdict: outcome.reason.reasonClass });
           continuedIds.add(t.id);
           settledLog("drain.continued", { task: t.id, verdict: outcome.reason.reasonClass, reason: message }, t.id);
           continue;
         }
-        // W1-T5344: one task's delivery failure ends THIS lane only — continued, never re-offered this
-        // drain, never the whole drain's `error` — the same arm, through the same classifier, as the daemon.
+
+
         const delivery = laneDeliveryFailure(outcome.reason);
         if (delivery) {
           continued.push({ taskId: t.id, verdict: "lane_failed" });
@@ -3243,21 +3243,21 @@ async function runDrainLanes(plan: Plan, deps: DrainDeps, opts: DrainOpts): Prom
           continue;
         }
         settledLog("drain.lane_error", { task: t.id, message }, t.id);
-        if (!failure) failure = { taskId: t.id, message, reason: outcome.reason }; // first-observed wins the summary detail
+        if (!failure) failure = { taskId: t.id, message, reason: outcome.reason };                                          
         continue;
       }
       const result = outcome.value;
       costUsd += result.costUsd;
       if (haltsDrain(result)) {
-        // STOP-ON-BLOCK, at pass granularity — LANE-LOCAL: this task took its
-        // normal blocked path; it never touched a sibling still in flight.
+
+
         settledLog("drain.blocked", { task: t.id, verdict: result.verdict, pr_url: result.prUrl }, t.id);
         if (!blocked) blocked = { taskId: t.id, result };
         continue;
       }
       if (!result.merged) {
-        // CONTINUED, NOT CREDITED — the same rule the single-lane loop applies, through the SAME
-        // predicate, so the two paths can never disagree about what halts.
+
+
         continued.push({ taskId: t.id, verdict: result.verdict, prUrl: result.prUrl });
         continuedIds.add(t.id);
         settledLog("drain.continued", { task: t.id, verdict: result.verdict, pr_url: result.prUrl }, t.id);
