@@ -53,6 +53,14 @@ const ghVersionOld = ghVersionReading.version !== "unknown" && ghVersionDifferen
   ghVersionParts[ghVersionDifference] < ghMinimumParts[ghVersionDifference];
 let ghVersionUnknownReported = false;
 
+class GhVersionRefusal extends RmdError {
+  constructor() {
+    super("github", 1,
+      `gh ${ghVersionReading.version} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
+    this.name = "GhVersionRefusal";
+  }
+}
+
 /** Unknown is recorded once and never treated as old; a known old version always refuses. */
 function requireGhVersion(): void {
   if (ghVersionReading.version === "unknown" && !ghVersionUnknownReported) {
@@ -60,8 +68,7 @@ function requireGhVersion(): void {
     process.stderr.write(`gh version unknown: ${ghVersionReading.reason}; continuing without a version refusal\n`);
   }
   if (ghVersionOld) {
-    throw new RmdError("github", 1,
-      `gh ${ghVersionReading.version} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
+    throw new GhVersionRefusal();
   }
 }
 
