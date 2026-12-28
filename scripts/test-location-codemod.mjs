@@ -331,7 +331,7 @@ export function folderMembers(folder, root = repoRoot()) {
   }
   const map = resolve(root, "scripts/test-placement/subsystem-map.json");
   if (!existsSync(map)) return members.filter((file) => existsSync(resolve(root, file)));
-  const { loadPlacementData, populationFor, placeFeatures } = tsxRequire(resolve(root, "src/lib/test-placement.ts"), import.meta.url);
+  const { loadPlacementData, populationFor, placeFeatures } = tsxRequire(resolve(repoRoot(), "src/lib/test-placement.ts"), import.meta.url);
   const data = loadPlacementData(root);
   const { population, features } = populationFor(root, data, randomUUID());
   const reviewed = new Map(data.folders.map((row) => [posix.basename(row.testPath), row.folder]));
