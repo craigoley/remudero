@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
+import { hostWorktreeGit } from "./worktree-git.js";
 
 export type CiGateWorkflowReader = (path: string) => string;
 
@@ -44,14 +45,6 @@ function readRequiredWorkflow(root: string, read: CiGateWorkflowReader): Workflo
   }
 }
 
-/**
- * A managed repository may have no ci-gate: its workflow folder is there and holds no `ci-gate.yml`. That was read as a
- * failure on every pass. OBSERVED 2026-12-27: 3,549 rows in twelve hours on three daemons, all of them this normal state.
- * A checkout with no workflow folder at all stays unreadable, because nothing there says what the repository requires.
- */
-const hasNoCiGate = (result: { missing?: true }, root: string): boolean =>
-  result.missing === true && existsSync(join(root, ".github", "workflows"));
-
 const readWorkflowFile: CiGateWorkflowReader = (path) => readFileSync(path, "utf8");
 
 export type CiGateRequiredRead =
@@ -64,8 +57,22 @@ export function readCiGateRequiredContract(
 ): CiGateRequiredRead {
   const result = readRequiredWorkflow(source.checkoutRoot, read);
   if (result.kind === "names") return result;
-  return source.isSelf || hasNoCiGate(result, source.checkoutRoot) ? { kind: "names", names: [] }
-    : { kind: "unreadable", path: result.path, reason: result.reason, repository: source.repository };
+  const root = source.checkoutRoot;
+  if (source.isSelf || (result.missing && existsSync(join(root, ".github", "workflows")))) {
+    return { kind: "names", names: [] };
+  }
+  const unreadable = { kind: "unreadable" as const, path: result.path, reason: result.reason, repository: source.repository };
+  if (result.missing && existsSync(join(root, ".git"))) {
+    // A checkout with no workflows and a damaged checkout can both lack the directory.
+    try {
+      const workflows = hostWorktreeGit(root, ["ls-tree", "--name-only", "HEAD", "--", ".github/workflows"],
+        { timeout: 1_000, killSignal: "SIGKILL", env: { GIT_NO_LAZY_FETCH: "1" } });
+      if (workflows === "") return { kind: "names", names: [] };
+    } catch (error) {
+      return { ...unreadable, reason: `${result.reason} (could not check workflows at HEAD: ${String(error)})` };
+    }
+  }
+  return unreadable;
 }
 
 export function readCiGateRequiredNames(
