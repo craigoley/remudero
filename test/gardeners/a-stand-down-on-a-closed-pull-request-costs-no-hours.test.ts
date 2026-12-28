@@ -30,6 +30,12 @@ test("a stand-down recorded after its pull request closed costs no hours, howeve
   }
 });
 
+test("a sweep pass that still held a pull request GitHub had closed does not reopen it", () => {
+  const rows = [standDown(1), sweep(1.1)];
+  assert.equal(hours(rows, prState("closed", 0.9), 24), 0, "GitHub closed it before the stand-down");
+  assert.equal(hours([closed(0), ...rows], prState("closed", 5), 24), 4, "a pull request reopened and closed again is charged up to its last close");
+});
+
 test("a pull request that closes after the stand-down is charged up to the close", () => {
   assert.equal(hours([standDown(1), closed(5)], new Map(), 240), 4);
   assert.equal(hours([standDown(1)], prState("closed", 5), 240), 4);
