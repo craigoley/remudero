@@ -5,8 +5,25 @@ import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "@babel/parser";
-import { traverseFast } from "@babel/types";
+import { traverseFast, type Node } from "@babel/types";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+function pushCallees(callee: Node): string[] {
+  // The implementation lane selects between an injected push and the production helper.
+  if (callee.type === "LogicalExpression") {
+    const right = pushCallees(callee.right);
+    return callee.operator === "&&" ? right : [...pushCallees(callee.left), ...right];
+  }
+  if (callee.type === "ConditionalExpression") {
+    return [...pushCallees(callee.consequent), ...pushCallees(callee.alternate)];
+  }
+  const name = (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && !callee.computed
+    ? callee.property : callee;
+  if (name.type === "Identifier" && (name.name === "gitPushRunBranch" || name.name === "gitPushRunBranchAsync")) {
+    return [name.name];
+  }
+  return [];
+}
 
 function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
   const violations: string[] = [];
@@ -28,17 +45,16 @@ function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
     }
     traverseFast(file, (node) => {
       if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return;
-      // The implementation lane calls the helper as the fallback for an injected push.
-      const callee = node.callee.type === "LogicalExpression" && node.callee.operator === "??" ? node.callee.right : node.callee;
-      const name = (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && !callee.computed
-        ? callee.property : callee;
-      if (name.type !== "Identifier" || (name.name !== "gitPushRunBranch" && name.name !== "gitPushRunBranchAsync")) return;
+      const names = pushCallees(node.callee);
+      if (names.length === 0) return;
       const { line } = node.loc!.start;
       const exemption = exemptions.get(line - 1);
       const declared = exemption ?? node.arguments.some((arg) => traverseFast(arg, (part) => {
         if (part.type === "Identifier" && part.name === "expectedHeadSha") return traverseFast.stop;
       }));
-      if (!declared) violations.push(`${path}:${line}: ${name.name}`);
+      if (!declared) {
+        for (const name of new Set(names)) violations.push(`${path}:${line}: ${name}`);
+      }
     });
   }
   return violations;
@@ -68,6 +84,8 @@ test("an exemption marker with no reason or an unknown reason fails the census",
     ["src/missing.ts", `${marker.replace(/:.*/, ":")}\n${call}`],
     ["src/unknown.ts", `${marker.replace(/:.*/, ": retry")}\n${call}`],
     ["src/bare.ts", "gitPushRunBranch(tree);"],
+    ["src/bare-fallback.ts", "await (deps.push ?? gitPushRunBranchAsync)(tree);"],
+    ["src/bare-alternatives.ts", "await (ready ? gitPushRunBranch : deps.push ?? gitPushRunBranchAsync)(tree);"],
     ["src/guarded-with-invalid-marker.ts", "// head-postcondition-exempt: retry\ngitPushRunBranch(tree, { expectedHeadSha });"],
     ["src/separated.ts", "// head-postcondition-exempt: filing\n\ngitPushRunBranch(tree);"],
     ["src/valid.ts", "// head-postcondition-exempt: publication\nawait (deps.push ?? gitPushRunBranchAsync)(tree);"],
@@ -77,6 +95,9 @@ test("an exemption marker with no reason or an unknown reason fails the census",
     "src/missing.ts:2: gitPushRunBranchAsync",
     "src/unknown.ts:2: gitPushRunBranchAsync",
     "src/bare.ts:1: gitPushRunBranch",
+    "src/bare-fallback.ts:1: gitPushRunBranchAsync",
+    "src/bare-alternatives.ts:1: gitPushRunBranch",
+    "src/bare-alternatives.ts:1: gitPushRunBranchAsync",
     "src/guarded-with-invalid-marker.ts:2: gitPushRunBranch",
     "src/separated.ts:3: gitPushRunBranch",
   ]);
@@ -102,6 +123,7 @@ test("a push call that passes expectedHeadSha needs no exemption marker", () => 
     "await gitPushRunBranchAsync(tree, {",
     "  expectedHeadSha,",
     "});",
+    "await (ready ? gitPushRunBranch : deps.push ?? gitPushRunBranchAsync)(tree, { expectedHeadSha });",
   ].join("\n");
   assert.deepEqual(unguardedPushes(new Map([["src/checked.ts", source]])), []);
   assert.deepEqual(unguardedPushes(new Map([
