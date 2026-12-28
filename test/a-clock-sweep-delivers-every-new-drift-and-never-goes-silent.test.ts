@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { ghShim } from "./helpers/gh-shim.js";
@@ -72,6 +72,17 @@ const aggregateMod = (await import(aggregateSpecifier)) as {
 };
 const { parseNewDrift, issueFor, deliverNewDrift, main: deliverMain } = deliverMod;
 const { deliver, markerFor } = issueMod;
+
+// Direct fake-gh cases model workflow delivery; the shipped CLI case sets this false.
+let priorGithubActions: string | undefined;
+beforeEach(() => {
+  priorGithubActions = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+});
+afterEach(() => {
+  if (priorGithubActions === undefined) delete process.env.GITHUB_ACTIONS;
+  else process.env.GITHUB_ACTIONS = priorGithubActions;
+});
 
 const WORKFLOW = readFileSync(join(REPO_ROOT, ".github", "workflows", "clock-sweep.yml"), "utf8");
 
@@ -352,12 +363,17 @@ test("W1-T5033: the CLI reads a real report and delivers through gh on PATH", ()
   try {
     const reportPath = join(dir, "sweep-report.txt");
     writeFileSync(reportPath, report([{ name: "alpha-suite", fuse: 14 }]));
-    const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "clock-sweep-deliver.mjs"), "--report", reportPath], {
+    const r = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "clock-sweep-deliver.mjs"), "--report", reportPath, "--repo", "o/r"], {
       encoding: "utf8",
       env: { ...process.env, GITHUB_ACTIONS: "false", PATH: `${shim.dir}:${process.env.PATH}`, RUN_URL: "https://github.com/o/r/actions/runs/9", RUN_WHEN: "schedule" },
     });
     assert.equal(r.status, 0, r.stderr);
-    const calls = shim.calls();
+    const sent = shim.calls();
+    // The repository is proved on every call here; the assertions below compare the rest of each command.
+    for (const verb of ["list", "create"]) {
+      assert.ok(sent.some((c) => c.startsWith(`issue ${verb} --repo o/r `)), `issue ${verb} names the repository it was given`);
+    }
+    const calls = sent.map((c) => c.replace(" --repo o/r", ""));
     const list = calls.find((c) => c.startsWith("issue list"))!;
     assert.ok(list.includes("--limit 1000") && !list.includes("--label"), "the unfiltered lookup ran");
     const create = calls.find((c) => c.startsWith("issue create"))!;
