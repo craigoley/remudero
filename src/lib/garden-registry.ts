@@ -47,7 +47,7 @@ import {
 } from "./selector-shadow-gardener.js";
 import { escalateAsync, ghIssueGatewayAsync, type AsyncIssueGateway } from "./escalate.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
+import { countMainMerges, runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
 import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
@@ -1156,6 +1156,7 @@ export function selectorShadowGardenPass(
     // W1-T18396: when they break main too often it switches every run back to the whole suite and says so once.
     try {
       await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock,
+        mainMerges: (since, until) => countMainMerges(d.repoRoot, since, until),
         escalate: (notice) => escalateAsync(notice, { issues: io.issues ?? ghIssueGatewayAsync(owner, repo),
           ledgerPath: join(d.stateDir, LEDGER_FILENAME), runId: notice.taskId }) });
     } catch (e) {
