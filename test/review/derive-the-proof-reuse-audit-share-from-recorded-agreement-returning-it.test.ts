@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { PROOF_REUSE_SHADOW_STEP, runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
+import { ledgerColdIndexPath } from "#src/lib/ledger-cold-index.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { isReusableOutcome, proofReuseAuditShare } from "#src/lib/proof-reuse-audit.js";
 import { setProofSandboxForTests } from "#src/lib/review.js";
@@ -72,7 +73,7 @@ function reviewFixture(t: TestContext, rotations?: LedgerRotationFixture[]) {
     assert.ok(row);
     return { result, row };
   };
-  return { review };
+  return { review, ledger };
 }
 
 test("an empty agreement history audits every proof", async t => {
@@ -128,6 +129,21 @@ test("an ineligible shadow row adds no agreement to the audit share", async t =>
   assert.equal(Object.hasOwn(row, "audit_share"), false);
   assert.equal(Object.hasOwn(row, "proofs"), false);
   assert.equal((await review()).row.audit_share, 1 / 3);
+});
+
+test("a cold archive makes the recorded audit share return to one", async t => {
+  const { review, ledger } = reviewFixture(t);
+  await review();
+  assert.equal((await review()).row.audit_share, 1 / 3);
+
+  const indexPath = ledgerColdIndexPath(ledger.dir);
+  mkdirSync(dirname(indexPath), { recursive: true });
+  writeFileSync(indexPath, JSON.stringify({
+    archive: "ledger.2026-01-01T00-00-00-000Z.ndjson.gz",
+    last_ts: "2026-01-01T00:00:00.000Z",
+  }) + "\n");
+
+  assert.equal((await review()).row.audit_share, 1);
 });
 
 test("the audit share changes no verdict byte and no proof execution", async t => {
