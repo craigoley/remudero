@@ -574,8 +574,11 @@ export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<strin
   // second withdrawal as "no fault", and that copy was built. After the window the rows may ask again. The plan holds no
   // withdrawal date, so the filing's ruling, which comes before it, starts the window; `retired` is the judge's own word.
   for (const task of plan.all) {
-    if (task.retirement !== "withdrawn" || task.superseded_by !== undefined || !task.origin?.startsWith("scout:")) continue;
-    if (Date.parse(task.risk_ruling?.judged_at ?? "") >= since) covered.add(task.origin.slice("scout:".length));
+    const origin = task.origin ?? "";
+    const ruledAt = Date.parse(task.risk_ruling?.judged_at ?? "");
+    if (task.retirement === "withdrawn" && task.superseded_by === undefined && origin.startsWith("scout:") && ruledAt >= since) {
+      covered.add(origin.slice("scout:".length));
+    }
   }
   return covered;
 }
