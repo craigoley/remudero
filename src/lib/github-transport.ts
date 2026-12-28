@@ -34,18 +34,23 @@ export const DEFAULT_GH_CALL_TIMEOUT_MS = 60_000;
 // gh api --slurp first shipped in https://github.com/cli/cli/releases/tag/v2.48.0.
 export const GH_MINIMUM_VERSION = { version: "2.48.0", flag: "--slurp" } as const;
 
-// Module initialization finishes before a runner can enter the transport, without blocking its loop.
-const ghVersionReading = process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN
-  ? { version: "unknown", reason: "offline test sentinel" }
-  : await new Promise<{ version: string; reason: string }>((resolve) => {
-  execFile("gh", ["--version"], {
-    encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4096,
-  }, (err, output) => {
-    const version = err ? "unknown" : /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(output)?.[1] ?? "unknown";
-    const reason = err ? `version read failed (${err.code ?? "no exit code"})` : "unreadable version string";
-    resolve({ version, reason });
-  });
-});
+// Read synchronously once so CommonJS consumers can load this module and every transport entry
+// point has the result before doing work. Async module initialization is unsupported by tsx's CJS
+// transform, and deferring this read would let a runner spend work before checking the CLI.
+const ghVersionReading = ((): { version: string; reason: string } => {
+  if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
+    return { version: "unknown", reason: "offline test sentinel" };
+  }
+  try {
+    const output = execFileSync("gh", ["--version"], {
+      encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4096,
+    });
+    return { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(output)?.[1] ?? "unknown", reason: "unreadable version string" };
+  } catch (error) {
+    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "no exit code";
+    return { version: "unknown", reason: `version read failed (${code})` };
+  }
+})();
 const ghVersionParts = ghVersionReading.version.split(".").map(Number);
 const ghMinimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
 const ghVersionDifference = ghVersionParts.findIndex((part, index) => part !== ghMinimumParts[index]);
