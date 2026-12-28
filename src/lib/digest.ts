@@ -1459,16 +1459,18 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     const lines = [...riskLines, ...trialLines()];
     return { lines, measured: lines.length > 0 };
   }
-  const buildsByRun = new Map(trials.flatMap(({ state }) => state?.builds ?? []).map((build) => [build.run, build]));
+  const tracked = trials.flatMap(({ state }) => state?.builds ?? []); // a build may be in two trials
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds,
     onTranscripts: (run, transcripts) => {
-      const build = buildsByRun.get(run);
-      if (build === undefined || build.found !== undefined) return;
+      const builds = tracked.filter((build) => build.run === run && build.found === undefined);
+      if (builds.length === 0) return;
       const spent = "reason" in transcripts ? { state: "unmeasured" as const, reason: transcripts.reason }
-        : build.sessions?.every((id) => transcripts.sessions.has(id)) !== true ? { state: "unmeasured" as const, reason: "a build session has no transcript" }
+        : builds[0]!.sessions?.every((id) => transcripts.sessions.has(id)) !== true ? { state: "unmeasured" as const, reason: "a build session has no transcript" }
         : measureOrientation(transcripts.texts);
-      if (spent.state === "measured") build.found = spent.beforeEdit;
-      else build.unread = spent.reason;
+      for (const build of builds) {
+        if (spent.state === "measured") build.found = spent.beforeEdit;
+        else build.unread = spent.reason;
+      }
     } });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
