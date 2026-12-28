@@ -293,7 +293,8 @@
   cited: "2026-09-07"
 - id: a-roster-error-needs-a-second-derivation
   subsystem: proofs
-  lifecycle: active
+  # knowledge gardener: retire a-roster-error-needs-a-second-derivation
+  lifecycle: superseded
   files: [ plan/tasks.yaml, "plan/tasks.d/**" ]
   fact: >-
     A hand-derived roster has no visible error signal unless a second

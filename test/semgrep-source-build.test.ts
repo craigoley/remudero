@@ -8,8 +8,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = new URL("../.github/semgrep/", import.meta.url);
-// Both approved Semgrep releases have their own assembler and policy; the lock picks one of the two.
-const releases = [["1.181.0", ""], ["1.190.0", "-1.190"]] as const;
+// Every approved Semgrep release has its own assembler and policy.
+const releases = [["1.190.0", "-1.190"]] as const;
 const sourceHashes = (names: readonly string[]) => Object.fromEntries(names.map(name => [name,
   createHash("sha256").update(readFileSync(new URL(name, root))).digest("hex")]));
 const pythonCandidates = ["python3", "python3.14", "python3.13", "python3.12", "python3.11"];

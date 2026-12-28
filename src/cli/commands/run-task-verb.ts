@@ -47,6 +47,7 @@ import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { markRunEnded } from "../../lib/run-child-contract.js";
 import type { RunResult } from "../../lib/run-result.js";
@@ -95,6 +96,7 @@ import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
+import { extractRefusal, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
@@ -6236,6 +6238,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         (step, fields) => log(step, fields)),
       await prepareGithubEvidenceBlock(task, { repo: `${owner}/${task.repo}` }, (step, fields) => log(step, fields)),
     ].filter((block) => block !== "").join("\n");
+    // W1-T19586: half of the tasks find a map of the repository in their checkout. Shared by recon and implement.
+    const codeMapLine = await prepareCodeMapLine(task, { stateDir: dirname(ledgerPath), worktreePath, repo: `${owner}/${task.repo}` },
+      (step, fields) => log(step, fields));
     ctx.releasePlan?.();
     // impl-BP: recon uses the mount table (§9). Undefined model/effort leave the SDK defaults intact.
     // W1-T299: share this spawn closure with the bounded retry so its arguments cannot drift.
@@ -6259,7 +6264,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         config,
         prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
-          withPrerequisiteOutcomes("", ledgerEvidenceBlock),
+          withPrerequisiteOutcomes("", ledgerEvidenceBlock) + withPrerequisiteOutcomes("", codeMapLine),
       });
 
     let recon: WorkerResult | undefined;
@@ -6485,7 +6490,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const recordDelivery = taskRecordDelivery(workerContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       implementTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery, codeMapLine,
     );
     // An output-only contract, deliberately outside `# CONTEXT`; the manifest still hashes the exact prompt sent. The companion
     // anchor append keeps compaction from deleting the only syntax the deterministic judge honours.
@@ -7756,7 +7761,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
-        log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
+        // A worker that committed what it could and refused a criterion said why. Without its words the task is rebuilt
+        // unchanged and refused again. The other refusal classes have their own amendment or hold.
+        const refusalExcerpt = err.refusalClass === "branch-gap" && !err.inconclusiveProof ? refusalExcerptFromFixReport(fullText(impl)) : undefined;
+        // A build that refused a criterion for anything but its proof is not finished, so a corrected proof must not reopen it.
+        if (extractRefusal(refusalExcerpt).every(({ refusalClass }) => refusalClass === "proof-unexecutable-at-head")) {
+          log(REFUSED_HEAD_KEPT_STEP, refusedHeadKeptRow(taskId, task, branch, headSha));
+        }
         reclaimRunWorktree(repoDir, worktreePath, "pr_open.refused", log, retireQualifiedWorktree);
         log("verdict", {
           verdict: "failed",
@@ -7767,6 +7778,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           head_sha: headSha,
           refusal_class: err.refusalClass,
           pre_dispatch_contract_revision: contractRevision,
+          ...(refusalExcerpt === undefined ? {} : { report_excerpt: refusalExcerpt }),
           // W1-T10742: the strike classifiers read this as the harness's outcome, never the worker's miss.
           ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
           ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),

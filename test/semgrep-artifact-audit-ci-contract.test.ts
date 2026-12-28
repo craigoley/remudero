@@ -11,8 +11,8 @@ const auditor=new URL('../.github/semgrep/runtime-compatibility-audit.py',import
 const cases=new URL('../.github/semgrep/test_runtime_compatibility_audit.py',import.meta.url);
 const workflow=new URL('../.github/workflows/semgrep-runtime-compatibility.yml',import.meta.url);
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
-const recipeFiles=[['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],['prepare-source-build.py','ASSEMBLER_SHA256'],
- ['source-build-policy.json','SOURCE_POLICY_SHA256'],['prepare-source-build-1.190.py','ASSEMBLER_1_190_SHA256'],['source-build-policy-1.190.json','SOURCE_POLICY_1_190_SHA256']] as const;
+const recipeFiles=[['runtime_source_recipe.py','SOURCE_RECIPE_SHA256'],['prepare-source-build-1.190.py','ASSEMBLER_SHA256'],
+ ['source-build-policy-1.190.json','SOURCE_POLICY_SHA256']] as const;
 
 test('Semgrep policy changes require pinned audit controls before every candidate execution phase',()=>{
  const flow=parse(readFileSync(workflow,'utf8')),job=flow.jobs['runtime-compatibility'];
@@ -157,14 +157,11 @@ test('Semgrep source assembly stays in the isolated parent and cannot activate S
  assert.ok(code.includes('recipe["cliVersion"]'));
  const installed=withAuditor(`
 seen = []
-for version in ("1.181.0+remudero.1", "1.190.0+remudero.1"):
-    p._source_recipe(version).verify_source_runtime(pathlib.Path("/unused"), lambda root, argv: seen.append(argv[-1]))
-print(json.dumps(seen))`);
- for(const [index,cli,engine] of [[0,'1.181.0','0f6e09374a'],[1,'1.190.0','c8296e84e1']] as const){
-  assert.ok(installed[index].includes(`m.version('semgrep')=='${cli}+remudero.1' and semgrep.__VERSION__=='${cli}'`));
-  assert.ok(installed[index].includes(`semgrep-core version: ${cli} (${engine})`));
-  assert.equal(installed[index].includes("m.version('wcmatch')=='13.0.2'"),index===1);
- }
+p._source_recipe("1.190.0+remudero.1").verify_source_runtime(pathlib.Path("/unused"), lambda root, argv: seen.append(argv[-1]))
+print(json.dumps(seen))`)[0];
+ assert.ok(installed.includes("m.version('semgrep')=='1.190.0+remudero.1' and semgrep.__VERSION__=='1.190.0'"));
+ assert.ok(installed.includes('semgrep-core version: 1.190.0 (c8296e84e1)'));
+ assert.ok(installed.includes("m.version('wcmatch')=='13.0.2'"));
  assert.ok(!source.includes('subprocess.run([sys.executable'));
  assert.ok(!source.includes('os.environ')&&!source.includes('sys.path'));
  assert.ok(source.includes('previous = os.umask(0o077)'));
@@ -235,7 +232,7 @@ const withAuditor=(body:string)=>{
  assert.equal(run.status,0,run.stderr);return JSON.parse(run.stdout);
 };
 
-test('W1-T19573 criterion 1: the checker takes the reviewed Semgrep 1.181 and 1.190 runtimes and refuses any other',()=>{
+test('W1-T19575 criterion 1: the checker refuses the retired Semgrep 1.181 runtime and still takes 1.190',()=>{
  const pin=(version:string,sha256:string)=>[version,sha256];
  const mcp=pin('1.30.0','666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0');
  const wcmatch=pin('13.0.2','e1ec0c2dd63ac766fdc8cedcc20786cb76593bdb7f6051665e756a07ef6d5cf9');
@@ -252,7 +249,7 @@ for pins in json.loads(${JSON.stringify(JSON.stringify(cases))}):
     except p.AuditBlocked as error:
         out.append(error.code)
 print(json.dumps(out))`);
- assert.deepEqual(seen,['1.181.0','1.190.0','SOURCE_RECIPE_WCMATCH','SOURCE_RECIPE_PIN','SOURCE_RECIPE_PIN',
+ assert.deepEqual(seen,['RUNTIME_RECIPE','1.190.0','SOURCE_RECIPE_WCMATCH','SOURCE_RECIPE_PIN','RUNTIME_RECIPE',
   'RUNTIME_RECIPE','RUNTIME_RECIPE','RUNTIME_RECIPE']);
 });
 
