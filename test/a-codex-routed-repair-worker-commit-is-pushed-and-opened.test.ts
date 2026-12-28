@@ -19,7 +19,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { MainRepairFixRequest } from "#src/lib/main-health-rung.js";
 import type { Mount } from "#src/lib/mounts.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
-import { alertOriginId, alertTaskId } from "#src/lib/ops.js";
+import { alertOriginId, repoAlertTaskId } from "#src/lib/ops.js";
 import { inertAcceptanceProofs } from "#src/lib/proof-grammar.js";
 import { parseAcceptanceBlock } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -334,7 +334,7 @@ test("W1-T9667: a harness-committed alert-fix round is pushed and opened by the 
     const body = pr!.body!;
     assertNoPlaceholder(body);
     assert.match(body, new RegExp(`^origin: alert#${alertOriginId(ALERT)}$`, "m"));
-    assert.equal(body.trimEnd().split("\n").at(-1), `Remudero-Task: ${alertTaskId(ALERT)}`, "the trailer is the last line");
+    assert.equal(body.trimEnd().split("\n").at(-1), `Remudero-Task: ${repoAlertTaskId(OWNER, "fixture-repo", ALERT)}`, "the trailer is the last line");
     assert.equal(parseAcceptanceBlock(body).length, 1);
     assert.deepEqual(inertAcceptanceProofs(body), [], "the bullets are checked like main-repair's");
     assert.deepEqual(h.trailers, [FIX_PR]);
@@ -374,11 +374,11 @@ test("W1-T9667: a harness-owned repair prompt names no push or PR open", async (
     assert.equal(mainRepairFixPrompt(request(testFiles), BODY, false), claude);
     assert.ok(claude.includes("`git push origin HEAD` (NOT -u); never push to main;"), "a claude-routed worker still pushes");
   }
-  const ownedAlert = alertFixPrompt(ALERT, alertTaskId(ALERT), { bodyFile: BODY });
+  const ownedAlert = alertFixPrompt(ALERT, repoAlertTaskId(OWNER, "fixture-repo", ALERT), { bodyFile: BODY });
   assert.ok(!ownedAlert.includes("git push") && !ownedAlert.includes("gh pr create"), ownedAlert);
   assert.ok(ownedAlert.includes(`THE PR BODY IS ALREADY WRITTEN, by the dispatcher, at: ${BODY}`));
   assert.ok(ownedAlert.includes(MAIN_REPAIR_ACCEPTANCE_PLACEHOLDER));
-  const claudeAlert = alertFixPrompt(ALERT, alertTaskId(ALERT));
+  const claudeAlert = alertFixPrompt(ALERT, repoAlertTaskId(OWNER, "fixture-repo", ALERT));
   assert.ok(claudeAlert.includes("`git push origin HEAD` (NOT -u);") && claudeAlert.includes("gh pr create"));
   assert.ok(!claudeAlert.includes("THE PR BODY IS ALREADY WRITTEN"));
   // The selected provider, rather than the requested mount, determines the prompt contract.
@@ -389,7 +389,7 @@ test("W1-T9667: a harness-owned repair prompt names no push or PR open", async (
     const bodyFile = /THE PR BODY IS ALREADY WRITTEN, by the dispatcher, at: (\S+)/.exec(h.prompts[0]!)![1]!;
     assert.equal(h.prompts[0], mainRepairFixPrompt(request([FAILING_TEST]), bodyFile, true));
     const alertBodyFile = /THE PR BODY IS ALREADY WRITTEN, by the dispatcher, at: (\S+)/.exec(h.prompts[1]!)![1]!;
-    assert.equal(h.prompts[1], alertFixPrompt(ALERT, alertTaskId(ALERT), { bodyFile: alertBodyFile }));
+    assert.equal(h.prompts[1], alertFixPrompt(ALERT, repoAlertTaskId(OWNER, "fixture-repo", ALERT), { bodyFile: alertBodyFile }));
   } finally {
     h.cleanup();
   }
