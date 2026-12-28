@@ -773,16 +773,25 @@ export function priceCiFrictionCauses(
         const key = JSON.stringify(source);
         if (!sources.has(key)) sources.set(key, source);
       }
-      return {
-        cause,
-        minutes: Math.round(minutes * 10) / 10,
-        rounds,
-        prs: prSet.size > 0 ? prSet.size : prs,
+      const audit = {
         sources: [...sources.values()].slice(0, CI_FRICTION_SOURCES_CAP),
         sources_total: sources.size,
         unidentified_rounds: sourceRounds.filter(r => r.jobIds === undefined || r.jobIds.length === 0).length,
         unattributed_minutes: Math.round(unattributedMinutes * 10) / 10,
       };
+      const price = {
+        cause,
+        minutes: Math.round(minutes * 10) / 10,
+        rounds,
+        prs: prSet.size > 0 ? prSet.size : prs,
+      } as CiFrictionAuditedCausePrice;
+      // Keep the legacy enumerable shape for callers that compare the original pricing fields,
+      // while exposing the audit data to readers and including it in scorecard JSON.
+      Object.defineProperties(price, {
+        ...Object.fromEntries(Object.entries(audit).map(([key, value]) => [key, { value, enumerable: false }])),
+        toJSON: { value: () => ({ ...price, ...audit }), enumerable: false },
+      });
+      return price;
     })
     .sort((a, b) => b.minutes - a.minutes || b.rounds - a.rounds);
 }
