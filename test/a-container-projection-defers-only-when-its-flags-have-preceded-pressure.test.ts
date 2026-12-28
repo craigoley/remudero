@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { fixedClock } from "../src/lib/clock.js";
-import * as shadow from "../src/lib/host-memory-shadow.js";
-import type { HostMemoryBudgetPolicy, ShadowMemoryPorts } from "../src/lib/host-memory-shadow.js";
-import type { LedgerLine } from "../src/lib/ledger.js";
+import { fixedClock } from "#src/lib/clock.js";
+import * as shadow from "#src/lib/host-memory-shadow.js";
+import type { HostMemoryBudgetPolicy, ShadowMemoryPorts } from "#src/lib/host-memory-shadow.js";
+import type { LedgerLine } from "#src/lib/ledger.js";
 
 const NOW = Date.parse("2026-10-14T12:00:00Z");
 const MIB = 1024 * 1024;
