@@ -22,6 +22,14 @@
       "recordedBy": "coverage run 52333824938"
     },
     {
+      "path": "src/lib/memory-decisions.ts",
+      "recordedBy": "coverage run 52335961641"
+    },
+    {
+      "path": "test/gardeners/the-memory-loop-files-one-task-for-the-part-that-grew-or-costs-most.test.ts",
+      "recordedBy": "coverage run 52335961641"
+    },
+    {
       "path": "test/worker/codex-home-reads-are-attributed-per-run.test.ts",
       "recordedBy": "coverage run 52333824938"
     }

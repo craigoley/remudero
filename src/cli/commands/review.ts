@@ -62,7 +62,7 @@ import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLin
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
-import { listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
+import { ledgerLineDigests, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords } from "../../lib/ledger-union.js";
 import { defaultGitRunnerAsync, visibleCriteria, type AcceptanceCriterion, DEFAULT_RISK, type TaskRisk } from "../../lib/plan.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import {
@@ -119,7 +119,6 @@ import { execWhitelistedProofAsync, memoizeAsyncProofExecutor, type WhitelistedP
 import { admittedOutsideScope } from "../../lib/review-scope-admission.js";
 import { isReusableOutcome, proofReuseAuditShare } from "../../lib/proof-reuse-audit.js";
 import { ledgerColdReach } from "../../lib/ledger-cold-index.js";
-import { readGoldenReplayLedger } from "../../lib/replay-harness.js";
 
 export interface ReviewCommandHost {
   readonly GIT_UNTRACKED_FILES_ALL: string;
@@ -1538,15 +1537,15 @@ interface ProofAuditActivity {
 }
 
 /** The prior eligible rows' `agree` flags, oldest first; empty, so every proof is audited, when any of the history is out of reach.
- *  The shared by-step reader is already declared `full-history` in the cold-archive registry, which covers this read. */
+ *  W1-T19704: each archive's rows of this step are kept once, so a review unpacks only an archive no review has read. */
 async function proofReuseAgreementHistory(ledgerPath: string): Promise<{ agree: boolean }[]> {
   const stateDir = dirname(ledgerPath);
-  let rows: Record<string, unknown>[];
-  try {
-    rows = await readGoldenReplayLedger(stateDir, [PROOF_REUSE_SHADOW_STEP]);
-  } catch (error) {
-    return []; // The reader throws on an unread ledger file, and that file may hold a disagreement.
-  }
+  const steps = [PROOF_REUSE_SHADOW_STEP];
+  let unread = false;
+  const onUnread = () => { unread = true; };
+  const rows = await readLedgerUnionRecords(stateDir, { step: steps, rotationLines: ledgerLineDigests(stateDir, { holder: "proof-reuse-agreement", version: "1", steps }),
+    onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread });
+  if (unread) return []; // The unread file may hold a disagreement.
   // Checked after the read, so an archive moved to cold storage during it counts too.
   if (ledgerColdReach(listedLedgerFiles(stateDir, { readdirSync }).cold, undefined) !== undefined) return [];
   // Compaction can put older rows in a newer rotation. Equal timestamps retain their ledger order.
