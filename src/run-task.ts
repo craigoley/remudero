@@ -10143,6 +10143,9 @@ export function writeFixCensusSnapshotAsync(root: string, log: (step: string, ex
   return runStepsAsync(writeFixCensusSnapshotSteps(root, log, runGit));
 }
 
+/** One file of a tree, as `git ls-tree -r -l` lists it. */
+interface CensusBlob { path: string; oid: string; size: number }
+
 function* writeFixCensusSnapshotSteps(
   root: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -10157,36 +10160,38 @@ function* writeFixCensusSnapshotSteps(
     const censusPath = (p: string) =>
       (CENSUS_SNAPSHOT_ROOTS.some((dir: string) => p.startsWith(`${dir}/`)) || ["package.json", ".dependency-cruiser.cjs"].includes(p)) &&
       (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|md|toml|txt)$/.test(p) || !basename(p).includes("."));
-    function* paths(args: string[]): Steps<string[]> {
-      return [...new Set((yield* step(() => runGit(root, args, { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
-        .split("\n").filter((p) => p && censusPath(p)))];
+    // The tree names each file's object and size in one read, so no later read looks a path up or asks for a size.
+    function* blobs(args: string[]): Steps<CensusBlob[]> {
+      return (yield* step(() => runGit(root, ["ls-tree", "-r", "-l", ...args], { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
+        .split("\n").flatMap((line) => {
+          const [, oid, size, path] = /^\d+ \S+ ([a-f0-9]+) +(\d+|-)\t(.+)$/.exec(line) ?? [];
+          return path !== undefined && censusPath(path) ? [{ path, oid: oid!, size: Number(size) || 0 }] : [];
+        });
     }
     // W1-T15795: one tracked-file read serves both lists. headPaths keeps the census roots; listedPaths is git's
     // unfiltered list, which the reader census answers `ls-files` from (a suite reading docs/ has no root otherwise).
     const listedPaths = [...new Set((yield* step(() => runGit(root, ["ls-files"], { maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND })))
       .split("\n").filter(Boolean))];
     const headPaths = listedPaths.filter((p) => censusPath(p));
-    const basePaths = yield* paths(["ls-tree", "-r", "--name-only", mergeBase]);
-    const mainPaths = (yield* paths(["ls-tree", "-r", "--name-only", mainSha, "--", "scripts"]))
-      .filter((p) => p.endsWith("baseline.json"));
+    const baseBlobs = yield* blobs([mergeBase]);
+    const basePaths = baseBlobs.map(({ path }) => path);
+    const mainBlobs = (yield* blobs([mainSha, "--", "scripts"])).filter(({ path }) => path.endsWith("baseline.json"));
     // The files are written as they are read: the whole tree in one read, one text per file and one JSON text of them all took
     // a fix round from 0.4 to 1.5 GB (MEASURED 2026-12-22, a 173 MB snapshot). The bytes on disk are JSON.stringify's own.
-    function* writeBlobs(fd: number, ref: string, names: string[]): Steps<void> {
+    function* writeBlobs(fd: number, files: CensusBlob[]): Steps<void> {
       writeFileSync(fd, "{");
-      const input = (part: string[]) => part.map((p) => `${ref}:${p}\n`).join("");
-      // `--batch` writes each `--batch-check` header line, then each sized object and a newline: its exact byte count.
-      const headers = names.length === 0 ? []
-        : (yield* step(() => runGit(root, ["cat-file", "--batch-check"], { input: input(names), maxBuffer: CENSUS_SNAPSHOT_LIST_BOUND }))).split("\n");
-      const bytesOf = (at: number) => Buffer.byteLength(headers[at] ?? "") + 1 + Number(/^[a-f0-9]+ \S+ (\d+)$/.exec(headers[at] ?? "")?.[1] ?? 0) + 1;
-      for (let from = 0, to = 0; from < names.length; from = to) {
+      const input = (part: CensusBlob[]) => part.map(({ oid }) => `${oid}\n`).join("");
+      // `--batch` writes a header line, the object and a newline for each: its exact byte count.
+      const bytesOf = ({ oid, size }: CensusBlob) => `${oid} blob ${size}\n`.length + size + 1;
+      for (let from = 0, to = 0; from < files.length; from = to) {
         let maxBuffer = 0;
-        do maxBuffer += bytesOf(to++); while (to < names.length && maxBuffer + bytesOf(to) <= CENSUS_SNAPSHOT_BATCH_BYTES);
+        do maxBuffer += bytesOf(files[to++]!); while (to < files.length && maxBuffer + bytesOf(files[to]!) <= CENSUS_SNAPSHOT_BATCH_BYTES);
         // latin1: the async runner then counts the bytes git wrote, which the bound above is.
-        const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input: input(names.slice(from, to)), maxBuffer, encoding: "latin1" })), "latin1");
+        const output = Buffer.from(yield* step(() => runGit(root, ["cat-file", "--batch"], { input: input(files.slice(from, to)), maxBuffer, encoding: "latin1" })), "latin1");
         const texts: string[] = [];
         let offset = 0;
         for (let at = from; at < to; at++) {
-          const path = names[at]!;
+          const { path } = files[at]!;
           const end = output.indexOf(10, offset);
           const match = /^[a-f0-9]+ blob (\d+)$/.exec(output.subarray(offset, end).toString("utf8"));
           if (end < 0 || !match) throw new Error(`census base blob unreadable: ${path}`);
@@ -10209,9 +10214,9 @@ function* writeFixCensusSnapshotSteps(
       const fd = openSync(path, "wx", 0o444);
       try {
         writeFileSync(fd, `${JSON.stringify({ version: 1, root: resolve(root), headSha, mainSha, mergeBase, headPaths, basePaths, listedPaths }).slice(0, -1)},"baseBlobs":`);
-        yield* writeBlobs(fd, mergeBase, basePaths);
+        yield* writeBlobs(fd, baseBlobs);
         writeFileSync(fd, ',"mainBlobs":');
-        yield* writeBlobs(fd, mainSha, mainPaths);
+        yield* writeBlobs(fd, mainBlobs);
         writeFileSync(fd, `,${JSON.stringify({ instrumentSurface: INSTRUMENT_SURFACE, instrumentExclusions: INSTRUMENT_SURFACE_EXCLUSIONS }).slice(1)}`);
         written = true;
       } finally { closeSync(fd); }
