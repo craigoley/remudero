@@ -33,13 +33,21 @@ for (const path of workerData.paths) {
 
 /**
  * The hex sha256 of each of `paths` that could be read. A path missing from the answer was not hashed: it could not be read,
- * `signal` aborted first, or the thread ended early. The caller must then read that file itself, and never take it as checked.
+ * `signal` aborted first, or the thread ended early or never started. The caller must then read that file itself, and never
+ * take it as checked. Never rejects.
  */
 export function fileDigestsOnThread(paths: readonly string[], signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
   const digests = new Map<string, string>();
   if (paths.length === 0 || signal?.aborted) return Promise.resolve(digests);
   return new Promise((resolve) => {
-    const worker = new Worker(FILE_DIGESTS_SOURCE, { eval: true, name: threadName("fileDigests"), execArgv: [], env: SHARE_ENV, workerData: { paths } });
+    let worker: Worker;
+    try {
+      worker = new Worker(FILE_DIGESTS_SOURCE, { eval: true, name: threadName("fileDigests"), execArgv: [], env: SHARE_ENV, workerData: { paths } });
+    } catch {
+      // deliberate: a thread that cannot start has hashed nothing, and an answer with no digest says exactly that.
+      resolve(digests);
+      return;
+    }
     const stop = (): void => void worker.terminate();
     signal?.addEventListener("abort", stop, { once: true });
     worker.on("message", ([path, digest]: [string, string]) => digests.set(path, digest));

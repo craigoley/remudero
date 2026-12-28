@@ -138,6 +138,12 @@ if (process.argv[2] === childFlag) {
     assert.ok(!child.stages.includes("child-ledger-history"));
   });
 
+  test("a digest thread that cannot start answers with no digest instead of failing its caller", async () => {
+    // A value no thread can be handed makes `new Worker` throw, as it does when the host can start no more threads.
+    const unsendable = [(() => {}) as unknown as string];
+    assert.equal((await fileDigestsOnThread(unsendable)).size, 0);
+  });
+
   test("the digest thread hashes what it can read, names nothing else, and stops when aborted", async (t) => {
     const { dir } = ownedFixtureDir(t, "file-digests");
     const large = join(dir, "large");
