@@ -171,6 +171,7 @@ import { armedBodyNeedsGuard, rememberCleanArmedBody, type ClosingReferenceGuard
 import { observeAdmissionDisposition } from "./action-executor.js";
 import { runIsolatedLocalMergeRoute, localMergeRouteForCheck, type IsolatedMergeRouteResult } from "./ci-parity.js";
 import { acquireInflightLock, InflightLockError, inflightLockPath, parseInflightLockInfo, readInflightLock, type InflightLockHandle, type InflightLockInfo } from "./inflight-lock.js";
+import { fixClaimIdentityExtra } from "./stale-fix-dispatch-recovery-apply.js";
 import { sameHost } from "./host-identity.js";
 import { fileDigestsOnThread } from "./file-digests.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
@@ -4075,7 +4076,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     let worktreePath = "";
     try {
       try {
-        branchClaim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, branch), { run_id: runId });
+        branchClaim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, branch), { run_id: runId, extra: fixClaimIdentityExtra() });
       } catch (error) {
         if (error instanceof InflightLockError) return decline("inflight_lock_owner", { branch, holder_run_id: error.holder.run_id });
         throw error;
@@ -4836,7 +4837,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         // Strict mode never inspects, reaps or steals a foreign inode, even a malformed one.
-        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, pr.headRefName), { run_id: runId, reclaim: false });
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, pr.headRefName), { run_id: runId, reclaim: false, extra: fixClaimIdentityExtra() });
         const main = await readJsonImpl(["api", `repos/${owner}/${repo}/commits/main`], { fresh: true }) as { sha?: unknown } | undefined;
         const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as {
           state?: unknown; merged?: unknown; draft?: unknown; head?: { sha?: unknown; ref?: unknown }; base?: { ref?: unknown; sha?: unknown };
@@ -4871,7 +4872,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       let observedHeadSha: string | undefined;
       try {
-        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, pr.headRefName), { run_id: runId, reclaim: false });
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, pr.headRefName), { run_id: runId, reclaim: false, extra: fixClaimIdentityExtra() });
         const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
           { state?: unknown; merged?: unknown; head?: { sha?: unknown; ref?: unknown } } | undefined;
         if (typeof live?.head?.sha === "string") observedHeadSha = live.head.sha;
@@ -5559,7 +5560,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const resolved = fixRungTaskForForBuild(plan, { prNumber: pr.prNumber,
           ...(filedCandidate ? { taskId: pr.taskId } : {}) }, live.body, live.head.ref, paths);
         let task = { ...resolved.task, id: escalationTaskIdFor(pr), files: resolved.task.files.filter(isInPlanScope) };
-        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, live.head.ref), { run_id: runId });
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, live.head.ref), { run_id: runId, extra: fixClaimIdentityExtra() });
         const materialized = await materializePlanRoundWorktree(config, repoDir, pr.prNumber, pr.headSha);
         if (!materialized.worktreePath) return { outcome: "refused", reason: materialized.failure?.message ?? "the plan head could not be materialized" };
         worktreePath = materialized.worktreePath;
@@ -5652,7 +5653,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           return declined("the filing head or author changed");
         }
         const paths = await fetchPrDiffFilesViaGh(pr.prUrl);
-        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, live.head.ref), { run_id: runId });
+        claim = acquireInflightLock(inflightDir, fixBranchClaimKey(owner, repo, live.head.ref), { run_id: runId, extra: fixClaimIdentityExtra() });
         const materialized = await materializePlanRoundWorktree(config, repoDir, pr.prNumber, pr.headSha);
         if (!materialized.worktreePath) return declined(materialized.failure?.message ?? "the plan head could not be materialized");
         const root = materialized.worktreePath;
@@ -18948,7 +18949,7 @@ export function acquireFixRoundClaim(
       return endedRunId !== undefined;
     },
   });
-  const handle = acquireInflightLock(inflightDir, claimKey, { run_id: claimRunId });
+  const handle = acquireInflightLock(inflightDir, claimKey, { run_id: claimRunId, extra: fixClaimIdentityExtra() });
   return cleared.outcome === "reclaimed" ? { handle, endedRunId } : { handle };
 }
 
