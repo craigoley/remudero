@@ -44,6 +44,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parse, type AnyNode, type CallExpression, type Expression, type Super } from "acorn";
 import { loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
+import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
@@ -6657,6 +6658,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath, nowMs: systemClock.now() }, deps.log);
     githubEvidenceBlock ??= await prepareGithubEvidenceBlock(opts.task,
       { repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}` }, deps.log);
+    // W1-T19587: staged for each round, because the round before it moved the head. Only the files it changed are read.
+    const codeMapLine = await prepareCodeMapLine({ id: opts.taskId }, { stateDir: dirname(deps.ledgerPath), worktreePath: opts.worktreePath,
+      repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, lane: "fix" }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
@@ -6688,6 +6692,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : []),
       ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
       ...(githubEvidenceBlock ? ["", "# GITHUB EVIDENCE", githubEvidenceBlock] : []),
+      ...(codeMapLine ? ["", "# CODE MAP", codeMapLine] : []),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),

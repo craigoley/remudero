@@ -148,6 +148,60 @@ test("W1-T11152 criterion 2: a fresh-tree review runs the stored bundle and ledg
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
+/** Rewrite the tree's own build script to the recipe after this one: a daemon that started before the bump judges it. */
+function bumpRecipe(tree: string): number {
+  const script = join(tree, "scripts/build-child-entries.mjs");
+  const next = build.RECIPE_VERSION + 1;
+  const before = readFileSync(script, "utf8");
+  const after = before.replace(`export const RECIPE_VERSION = ${build.RECIPE_VERSION};`, `export const RECIPE_VERSION = ${next};`);
+  assert.notEqual(after, before, "positive control: the fixture names another recipe");
+  writeFileSync(script, after);
+  return next;
+}
+
+test("a review of a tree with a newer build recipe starts from that tree's own build", async () => {
+  const f = reviewerFixture();
+  try {
+    const recipe = bumpRecipe(f.tree);
+    const rows: Row[] = [];
+    const starts: { kind: string; reason: string }[] = [];
+    const fill = { log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); } };
+    for (let i = 0; i < 2; i++) {
+      assert.equal(await spawnRmdReviewForFreshTree(f.tree, ["7"], undefined, { ...process.env, NODE_V8_COVERAGE: "" },
+        (entry) => { starts.push(entry); }, { storeRoot: f.store, fill }), 0);
+      assert.equal(JSON.parse(readFileSync(join(f.tree, "observed.json"), "utf8")).bundled, true);
+      // The next review at this source cuts its own tree: it finds the stored build.
+      if (i === 0) rmSync(join(f.tree, "dist"), { recursive: true });
+    }
+    assert.deepEqual(starts, Array.from({ length: 2 }, () => ({ kind: "bundle", reason: "source-hash-match; store-hit" })));
+    assert.equal(rows.some((row) => row.step === "child_entry.store_build_failed"), false);
+    assert.equal(rows.filter((row) => row.step === "child_entry.store_build_requested").length, 1, "one build serves both");
+    assert.equal((build.readChildEntryManifest(f.tree) as { recipe: number }).recipe, recipe);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("a build of another recipe or with a changed byte is still refused for a tree with a newer recipe", async () => {
+  const f = reviewerFixture();
+  try {
+    const old = build.sourceHash(f.tree);
+    await build.buildChildEntries({ root: f.tree, outDir: join(f.store, old), layoutDir: build.OUT_DIR });
+    bumpRecipe(f.tree);
+    const now = build.sourceHash(f.tree);
+    assert.notEqual(now, old);
+    assert.deepEqual(materializeMainEntryFromStore(f.tree, f.store).lookup, { outcome: "miss", reason: "no-stored-build", hash: now });
+    const judged = build.childEntryIsCurrent(f.tree, "run-task", { outDir: join(f.store, old) });
+    assert.deepEqual([judged.current, judged.reason], [false, "source-changed"]);
+    execFileSync(process.execPath, [join(f.tree, "scripts/build-child-entries.mjs"), "--root", f.tree, "--out", join(f.store, now)], { cwd: f.tree });
+    writeFileSync(join(f.store, now, "run-task.mjs"), "throw new Error('changed payload');");
+    const refused = materializeMainEntryFromStore(f.tree, f.store).lookup;
+    assert.equal(refused.outcome, "miss");
+    assert.match((refused as { reason: string }).reason, /^stored-bundle-/);
+    const manifestPath = join(f.store, now, build.MANIFEST_NAME);
+    writeFileSync(manifestPath, JSON.stringify({ ...JSON.parse(readFileSync(manifestPath, "utf8")), recipe: build.RECIPE_VERSION + 2 }));
+    assert.deepEqual(materializeMainEntryFromStore(f.tree, f.store).lookup, { outcome: "miss", reason: "stored-manifest-unsupported", hash: now });
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("W1-T11152 criterion 2: a carried source hash is reused only while its source signature still matches", async () => {
   const f = reviewerFixture();
   const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
