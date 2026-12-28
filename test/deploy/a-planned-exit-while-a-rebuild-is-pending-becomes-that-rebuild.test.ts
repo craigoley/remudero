@@ -8,6 +8,7 @@ import * as daemonRuntime from "#src/lib/daemon.js";
 import * as deployer from "#src/lib/deployer.js";
 import type { DeployDeps, FreshnessRebuildState, RestartBackend } from "#src/lib/deployer.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
+import { HEALTH_STEP_RETENTION_WINDOW_MS, rotateLedger } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
@@ -212,6 +213,48 @@ test("cadence ignores intra-tick rows and torn appends; missing history never ho
   assert.throws(() => state.pending(), /invalid DEPLOY_FIT_DEFERRAL/);
   writeFileSync(join(root, "state", "FRESHNESS_REBUILD_HANDOFF"), JSON.stringify({ ...pending, requested_at_ms: now, deadline_ms: now }));
   assert.throws(() => state.handoff(), /invalid freshness rebuild handoff/);
+});
+
+test("cadence rejects malformed row shapes without discarding valid tick observations", async t => {
+  const root = scratch(t);
+  const now = Date.now();
+  const cadence = 137;
+  const observations = [now - cadence, now].map(at =>
+    JSON.stringify({ step: "deploy.skip", ts: new Date(at).toISOString() }));
+  const malformed = [null, false, 17, "deploy.skip", [], { step: "deploy.skip", ts: [] },
+    { step: "deploy.skip", ts: [new Date(now - 1).toISOString()] },
+    { step: "deploy.pulled", ts: { toString: "unreadable timestamp" } }].map(row => JSON.stringify(row));
+  for (const line of malformed) {
+    assert.equal(deployTickCadenceMs([line], now), undefined);
+    assert.equal(deployTickCadenceMs([observations[0]!, line, observations[1]!], now), cadence);
+  }
+  writeFileSync(join(root, "state", "ledger.ndjson"), [...malformed, ...observations].join("\n"));
+  const state = freshnessRebuildState(join(root, "state"));
+  state.setPending(pending);
+  const rows: Row[] = [];
+  const time = { now };
+  await daemon({ root, state, time, rows });
+  assert.equal(rows.find(row => row.step === "daemon.freshness_rebuild_handoff")?.cadence_ms, cadence);
+  assert.equal(rows.some(row => row.action === "state_error"), false);
+});
+
+test("rotation preserves recent deploy cadence and still expires old deploy observations", t => {
+  const root = scratch(t);
+  const now = Date.now();
+  const cadence = 301;
+  const path = join(root, "state", "ledger.ndjson");
+  const state = freshnessRebuildState(join(root, "state"));
+  for (const step of ["deploy.pulled", "deploy.skip", "deploy.abort_dirty_tree", "deploy.not_idle"]) {
+    const rows = [now - HEALTH_STEP_RETENTION_WINDOW_MS - cadence, now - cadence, now].map(at =>
+      JSON.stringify({ step, phase: "pre-pull", ts: new Date(at).toISOString() }));
+    writeFileSync(path, [...rows, JSON.stringify({ step: "ci.polling", detail: "x".repeat(4096) })].join("\n") + "\n");
+    assert.equal(state.cadenceMs(now), cadence);
+    assert.equal(rotateLedger(path, { ceilingBytes: 1024, smoothingWindowMs: 0, now: () => new Date(now) }).rotated, true);
+    assert.equal(state.cadenceMs(now), cadence, `${step} keeps the observed lapse bound through rotation`);
+    const retained = readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Row);
+    assert.deepEqual(retained.filter(row => row.step === step).map(row => row.ts),
+      rows.slice(1).map(line => (JSON.parse(line) as Row).ts), `${step} keeps only its health window`);
+  }
 });
 
 test("unreadable state and an interrupted wait retain the fallback and report the failed operation", async t => {

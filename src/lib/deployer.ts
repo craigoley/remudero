@@ -1816,10 +1816,13 @@ export function deployTickCadenceMs(lines: readonly string[], nowMs: number): nu
   const times = new Set<number>();
   for (const line of lines) {
     try {
-      const row = JSON.parse(line) as { step?: string; phase?: string; ts?: string };
+      const value: unknown = JSON.parse(line);
+      if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+      const row = value as { step?: unknown; phase?: unknown; ts?: unknown };
       if (row.step !== "deploy.pulled" && row.step !== "deploy.skip" && row.step !== "deploy.abort_dirty_tree" &&
           !(row.step === "deploy.not_idle" && row.phase === "pre-pull")) continue;
-      const at = Date.parse(row.ts ?? "");
+      if (typeof row.ts !== "string") continue;
+      const at = Date.parse(row.ts);
       if (Number.isFinite(at) && at <= nowMs) times.add(at);
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
