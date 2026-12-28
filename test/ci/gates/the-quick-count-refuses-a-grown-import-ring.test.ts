@@ -18,8 +18,10 @@ type Verdict = { violations: string[]; unmeasured: string | null };
 
 const BASELINE = "scripts/affected-reach-baseline.json";
 const NEW = "src/lib/new.ts";
+// The import rule reads this file as text, so the fixtures' relative paths are put together here.
+const HERE = "./", UP = "../";
 const record = (largestScc: number) => JSON.stringify({ importerCount: 9, largestScc, medianReachPercent: 100, importers: [] });
-const wired = 'export { a } from "./lib/a.js";\nexport { made } from "./lib/new.js";\n';
+const wired = `export { a } from "${HERE}lib/a.js";\nexport { made } from "${HERE}lib/new.js";\n`;
 
 /** A main whose top and `a` import each other, at its recorded ceiling of two; `leaf` is outside the ring. */
 const MAIN: Tree = {
@@ -27,8 +29,8 @@ const MAIN: Tree = {
   "src/lib/rule-suites.ts": "export const CENSUS_POPULATION = [];\nexport const RETAINED_RULE_SUITES = [];\n" +
     'export const RULE_SUITE_NAME_RE = /census|ratchet|baseline/;\nexport const RULE_SUITE_DIR = "test/rules/";\n',
   "src/lib/leaf.ts": "export const leaf = 1;\n",
-  "src/lib/a.ts": 'import type { Top } from "../top.js";\nexport const a = (top: Top) => top;\n',
-  "src/top.ts": 'export { a } from "./lib/a.js";\nexport type Top = string;\n',
+  "src/lib/a.ts": `import type { Top } from "${UP}top.js";\nexport const a = (top: Top) => top;\n`,
+  "src/top.ts": `export { a } from "${HERE}lib/a.js";\nexport type Top = string;\n`,
   "test/leaf.test.ts": 'import { leaf } from "#src/lib/leaf.js";\nvoid leaf;\n',
   [BASELINE]: record(2),
 };
@@ -73,7 +75,7 @@ function ratchet(repo: ReturnType<typeof gitRepo>): number {
 }
 
 test("the quick count refuses a source file that joins the import ring, and names the file and the imports that did it", (t) => {
-  const change: Tree = { [NEW]: 'import type { Top } from "../top.js";\nexport const made: Top = "";\n', "src/top.ts": `${wired}export type Top = string;\n` };
+  const change: Tree = { [NEW]: `import type { Top } from "${UP}top.js";\nexport const made: Top = "";\n`, "src/top.ts": `${wired}export type Top = string;\n` };
   const repo = branch(t, change);
   const joined = counts(t, repo.dir);
   assert.equal(joined.status, 1, joined.said);
@@ -96,11 +98,11 @@ test("the quick count refuses a grown ring exactly when the reach ratchet's own 
   const top = `${wired}export type Top = string;\n`;
   const forms: Record<string, [Tree, "over" | "within"]> = {
     "an alias": [{ [NEW]: 'import type { Top } from "#src/top.js";\nexport const made: Top = "";\n', "src/top.ts": top }, "over"],
-    "a late import": [{ [NEW]: 'export const made = () => import("../top.js");\n', "src/top.ts": top }, "over"],
-    "an old file that joins": [{ "src/lib/leaf.ts": 'export type { Top } from "../top.js";\nexport const leaf = 1;\n', "src/top.ts": `export { leaf } from "./lib/leaf.js";\n${MAIN["src/top.ts"]}` }, "over"],
-    "a ceiling the branch raised": [{ [NEW]: 'import type { Top } from "../top.js";\nexport const made: Top = "";\n', "src/top.ts": top, [BASELINE]: record(3) }, "over"],
-    "a second, smaller ring": [{ [NEW]: 'export * from "./newer.js";\n', "src/lib/newer.ts": 'export * from "./new.js";\n' }, "within"],
-    "one joins as another leaves": [{ [NEW]: 'import type { Top } from "../top.js";\nexport const made: Top = "";\n', "src/lib/a.ts": "export const a = 1;\n", "src/top.ts": top }, "within"],
+    "a late import": [{ [NEW]: `export const made = () => import("${UP}top.js");\n`, "src/top.ts": top }, "over"],
+    "an old file that joins": [{ "src/lib/leaf.ts": `export type { Top } from "${UP}top.js";\nexport const leaf = 1;\n`, "src/top.ts": `export { leaf } from "${HERE}lib/leaf.js";\n${MAIN["src/top.ts"]}` }, "over"],
+    "a ceiling the branch raised": [{ [NEW]: `import type { Top } from "${UP}top.js";\nexport const made: Top = "";\n`, "src/top.ts": top, [BASELINE]: record(3) }, "over"],
+    "a second, smaller ring": [{ [NEW]: `export * from "${HERE}newer.js";\n`, "src/lib/newer.ts": `export * from "${HERE}new.js";\n` }, "within"],
+    "one joins as another leaves": [{ [NEW]: `import type { Top } from "${UP}top.js";\nexport const made: Top = "";\n`, "src/lib/a.ts": "export const a = 1;\n", "src/top.ts": top }, "within"],
     "an import of a package": [{ "src/lib/leaf.ts": 'import "node:fs";\nexport const leaf = 1;\n' }, "within"],
   };
   for (const [what, [change, expected]] of Object.entries(forms)) {
@@ -111,7 +113,7 @@ test("the quick count refuses a grown ring exactly when the reach ratchet's own 
     assert.equal(/largestScc \d+ > ceiling 2/.test(read.said), expected === "over", `${what}: ${read.said}`);
   }
   // A main with room under its ceiling takes the new member.
-  const files = new Map([["src/x.ts", 'export * from "./y.js";\n'], ["src/y.ts", 'export * from "./x.js";\nexport * from "./z.js";\n'], ["src/z.ts", ""]]);
+  const files = new Map([["src/x.ts", `export * from "${HERE}y.js";\n`], ["src/y.ts", `export * from "${HERE}x.js";\nexport * from "${HERE}z.js";\n`], ["src/z.ts", ""]]);
   assert.deepEqual(importRing(files, {}), { "src/x.ts": ["src/y.ts"], "src/y.ts": ["src/x.ts"] });
 });
 
@@ -128,7 +130,7 @@ function growth(t: TestContext, head: Tree, answers: unknown[], extra: Record<st
   return { verdict, asked };
 }
 const ring = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`src/m${i}.ts`, []]));
-const JOINS: Tree = { [NEW]: 'export type { Top as made } from "../top.js";\n' };
+const JOINS: Tree = { [NEW]: `export type { Top as made } from "${UP}top.js";\n` };
 
 test("the quick count reads no tree without a new import, and the whole tree only once the ring has grown", (t) => {
   const quietly: Tree[] = [{ "src/lib/leaf.ts": "export const leaf = 2;\n" }, { "src/lib/a.ts": `${MAIN["src/lib/a.ts"]}// edited\n` },
