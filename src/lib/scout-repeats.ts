@@ -178,8 +178,14 @@ export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
       fault.days.push({ instance: String(d.instance), day: String(d.day), ends: Number((d.ends as Row | undefined)?.[fault.step] ?? 0),
         rows: e?.rows ?? 0, most: e?.most ?? 0, subject: e?.subject ?? "" });
     }
-    const held = [...new Set(reached.map((d) => String(d.instance)))].map((instance) => heldOn(rows, instance, fault.cause, fault.step));
-    if (!held.includes(undefined)) fault.held = held.includes("no-newer-ends") ? "no-newer-ends" : "stopped";
+    const daemons = [...new Set(reached.map((d) => String(d.instance)))].map((instance) => ({ held: heldOn(rows, instance, fault.cause, fault.step),
+      until: Math.max(...days.filter((d) => String(d.instance) === instance).map(coveredUntil)) }));
+    // A parked daemon answers nothing newer, so what it last saw stays its last word. OBSERVED 2026-12-28: an error that a
+    // merged fix had ended was filed again, because one daemon last answered an hour before the fix reached it. For an error
+    // step, a daemon that still sees it counts only while no other daemon that had it answered for later hours without it.
+    const later = isAttemptEnd(fault.step) ? -Infinity : Math.max(-Infinity, ...daemons.filter((d) => d.held !== undefined).map((d) => d.until));
+    const held = daemons.map((d) => d.held);
+    if (!daemons.some((d) => d.held === undefined && d.until >= later)) fault.held = held.includes("stopped") && !held.includes("no-newer-ends") ? "stopped" : "no-newer-ends";
     fault.days.sort((a, b) => b.most - a.most || b.rows - a.rows || b.ends - a.ends || a.instance.localeCompare(b.instance));
   }
   return [...faults.values()];
