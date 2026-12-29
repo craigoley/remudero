@@ -234,7 +234,6 @@
   "benchmark-cohort": "models-routing",
   "benchmark-evidence": "models-routing",
   "benchmark-paid-pilot": "models-routing",
-  "benchmark-readiness-intake": "models-routing",
   "benchmark-run": "models-routing",
   "benchmark-verified-outcome": "models-routing",
   "block-reason": "plan",
