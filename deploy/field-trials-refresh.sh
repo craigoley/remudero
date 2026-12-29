@@ -201,6 +201,7 @@ if (( CREDENTIAL_EXIT != 0 )); then
     ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_EXEC_ARG[@]+"${CONSENT_EXEC_ARG[@]}"} "${REFRESH_ARG[@]}"
   return $?
 fi
+OPENWEIGHT_API_KEY="$(docker exec remudero-daemon printenv RMD_OPENWEIGHT_API_KEY)" || OPENWEIGHT_API_KEY=""
 # The weekly site pass's container paths (checkout root, site and console ledgers) go into the private
 # output directory, which the container sees as its --out-dir; the container's own arguments are unchanged.
 rm -f "$PRIVATE_OUT/weekly-site-input"
@@ -212,6 +213,7 @@ docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${C
   ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \
   --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
   --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
+  --env "RMD_OPENWEIGHT_API_KEY=$OPENWEIGHT_API_KEY" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
   -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
   --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
