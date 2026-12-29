@@ -1,3 +1,4 @@
+import { ledgerRowsFor } from "./ledger-union.js";
 import { threadName } from "./thread-names.js";
 import { leftBehindReason } from "./left-behind-work.js";
 import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
@@ -317,6 +318,7 @@ export interface ProviderCapacityWindow {
 }
 
 export interface ProviderCapacity {
+  refusedUntilMs?: number;
   provider: WorkerProviderId;
   readable: boolean;
   windows: ProviderCapacityWindow[];
@@ -648,7 +650,7 @@ export function usableHeadroomPercent(capacity: ProviderCapacity, tightestRemain
 /** One subscription as the auction saw it: whether it could take work, why not, and its headroom. */
 export interface ProviderEligibility {
   eligible: boolean;
-  reason?: "unreadable" | "below-reserve";
+  reason?: "unreadable" | "below-reserve" | "refused-until-reset";
   /** W1-T10382: admitted past the reserve on prepaid Codex credits, not on subscription headroom. */
   lane?: ProviderLane;
   /** Tightest remaining window percentage; `null` when nothing readable was reported. */
@@ -676,6 +678,9 @@ export function windowReserveCeiling(window: Pick<ProviderCapacityWindow, "reset
 /** The auction's own admission test, exported so a decision record states it rather than re-deriving it. */
 export function providerEligibility(capacity: ProviderCapacity, reservePercent: number,
   timing?: ProviderHeadroomTiming): ProviderEligibility {
+  if (capacity.provider === "claude" && (capacity.refusedUntilMs ?? 0) > (timing?.nowMs ?? systemClock.now())) {
+    return { eligible: false, reason: "refused-until-reset", headroomPercent: null };
+  }
   // W1-T10383: an exhausted capacity ANSWERED (every candidate sat below the reserve), so it is
   // `below-reserve` with the tightest window it still carries, not `unreadable`.
   if (capacity.exhausted === true) {
@@ -8285,4 +8290,16 @@ export function renderRepairLadderReport(state: RepairLadderState, rungs: readon
     lines.push(`    ${rung.stillBlockedBy === undefined ? "the switch alone would arm it" : `still blocked with the switch on: ${rung.stillBlockedBy}`}`);
   }
   return lines;
+}
+
+/** Overlay live refusal evidence without caching the hold with the usage probe. */
+export async function applyClaudeRefusalHold(value: ProviderCapacity, stateDir: string, nowMs: number): Promise<ProviderCapacity> {
+  const read = await ledgerRowsFor(stateDir, { steps: ["provider.refusal_hold"] }, { refuseIncomplete: true });
+  if (!read.ok && read.unread.some((path) => existsSync(path))) {
+    return { ...value, readable: false, windows: [], detail: "Claude refusal history unreadable" };
+  }
+  const rows = read.rows;
+  const hold = rows.filter((row) => row.step === "provider.refusal_hold" && row.provider === "claude"
+    && typeof row.reset_at_ms === "number" && row.reset_at_ms > nowMs).at(-1);
+  return hold ? { ...value, refusedUntilMs: hold.reset_at_ms as number } : value;
 }
