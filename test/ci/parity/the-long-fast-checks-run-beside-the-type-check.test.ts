@@ -8,6 +8,7 @@ import {
 } from "#src/lib/ci-parity.js";
 import type { PreflightSpawn } from "#src/lib/commit-message.js";
 import { defaultProbe } from "#src/lib/host-memory-ledger.js";
+import { LEDGER_STEP_FACTS_ENV, ownLedgerStepFacts } from "#src/lib/ledger-step-facts.js";
 import { aheadCommands, startAheadChecks } from "#src/lib/preflight-ahead.js";
 import { preflightCommand } from "#test/helpers/run-task-test.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -65,7 +66,8 @@ test("the checks started ahead are the gate's own, except those whose cost it co
     assert.ok(compared.length > 0 && ahead.length > 5, "both kinds are there");
     assert.deepEqual(ahead.map(({ file, args }) => line(file, args)), asked.filter((command) => !compared.includes(command)), light ? "the light gate" : "the full gate");
     assert.equal(ahead.some(({ args }) => args.includes("scripts/list-rule-suites.mjs")), !light, "the full gate's rule suites too");
-    if (light) assert.deepEqual(ahead[0]!.set, { [CENSUS_COUNTS_LOG_ENV]: log.path }, "the census counts go to the gate's step log");
+    if (light) assert.deepEqual(ahead[0]!.set, { [CENSUS_COUNTS_LOG_ENV]: log.path, [LEDGER_STEP_FACTS_ENV]: ownLedgerStepFacts() ?? "" },
+      "the census counts go to the gate's step log, and its step count gets the harness's own file");
   }
   assert.equal(existsSync(log.path), false, "asking records none of them as run");
 });
