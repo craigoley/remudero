@@ -3091,6 +3091,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     throw new ProviderCapacityBlockedError([capacity]);
   }
   const claudeOnlyWithoutAuction = providers.length === 1 && providers[0] === "claude" && !subscriptionRetry;
+  if (claudeOnlyWithoutAuction) {
+    const nowMs = (args.providerRouting?.now ?? Date.now)();
+    const capacity = await applyClaudeRefusalHold(
+      { provider: "claude", readable: true, windows: [] }, join(config.root, "state"), nowMs,
+    );
+    if (capacity.refusedUntilMs !== undefined) throw new ProviderCapacityBlockedError([capacity]);
+  }
   if (
     claudeOnlyWithoutAuction &&
     (args.model !== undefined || routingPolicy.provenance === "overridden" || routingPolicy.fallback)

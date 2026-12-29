@@ -2296,6 +2296,22 @@ test("W1-T11791 criterion 2: a launched refusal excludes Claude even with cached
   }
 });
 
+test("W1-T11791 criterion 2: Claude-only spawn observes the preceding run's refusal", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hold-spawn-`));
+  try {
+    let launches = 0;
+    const queryFn = (() => (async function* () {
+      launches += 1;
+      yield { type: "result", subtype: "error_during_execution", is_error: true, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 };
+      throw new Error("You've hit your session limit · resets 11:50am (UTC)");
+    })()) as Parameters<typeof spawnWorker>[0]["queryFn"];
+    const args = { ...e2eSpawnWorkerArgs(root), runId: "refusal-spawn", queryFn };
+    await spawnWorker(args);
+    await assert.rejects(() => spawnWorker(args), { name: "ProviderCapacityBlockedError" });
+    assert.equal(launches, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("W1-T11791 criterion 3: reset expires and unknown reset has bounded fallback", async () => {
   const { applyClaudeRefusalHold, providerEligibility } = await import("#src/lib/worker-provider.js");
   const capacity = { provider: "claude" as const, readable: true, windows: [{ name: "session", usedPercent: 0 }] };
