@@ -604,7 +604,7 @@ export function runSuiteShifted(repoRoot: string, file: string, shiftDays: numbe
     throw new Error(`shifted suite ${file}: incomplete TAP verdict (exit ${status}, tests ${tests}, pass ${pass}, fail ${fail}, cancelled ${cancelled})`);
   }
   const wrapper = `# Subtest: ${relative(repoRoot, resolve(repoRoot, file))}`;
-  if (!output.split("\n").some((line) => line.startsWith("# Subtest: ") && line !== wrapper)) {
+  if (!output.split("\n").some((line) => line.trimStart().startsWith("# Subtest: ") && line !== wrapper)) {
     throw new Error(`shifted suite ${file}: no named tests in TAP verdict`);
   }
   agree();
