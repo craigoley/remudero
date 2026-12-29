@@ -20623,6 +20623,8 @@ export type FreshTaskContractRevision =
   | { outcome: "absent" }
   | { outcome: "unreadable"; code: string };
 
+type ReviewHoldClass = "capacity" | "build-memory" | "overtaken" | "restart" | "other";
+
 export interface SweepDeps {
   conflictGardenRepository?: {
     prPrefix: string;
@@ -20782,7 +20784,7 @@ export interface SweepDeps {
   /** Notify the owner once a reviewed head is waiting only for their merge. Omitted: no notification. */
   ownerMergeWait?: (pr: OpenPrView) => void | Promise<void>;
   /** Recheck an initial light-pass selection immediately before its review starts. */
-  beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
   reviewOutsideAdmissionBound?: true;
   /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
@@ -21078,7 +21080,7 @@ export interface SweepDeps {
    *  bare, so every disposition it gates recorded one generic sentence — not legible for a
    *  `post-review` that was eligible and merely lost this pass's admission. Consulted ONLY after a
    *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs. */
-  standDownReasonFor?: (d: Disposition) => string | undefined;
+  standDownReasonFor?: (d: Disposition, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T9569: set only by a review-only light pass; every `sweep.disposed` row it writes carries it. */
   lightPassScope?: LightPassScopeName;
   /** W1-T11502: told each PR's derived disposition and exact head just before the light pass acts on it, so an
@@ -27326,7 +27328,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
 /** Bridge the interval before a hosted review registers, and count in-process reviews across sweep processes.
  *  After a hosted launch returns, the host reservation already accounts for the child. */
 function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
-  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string } {
+  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string; holdClass?: ReviewHoldClass } {
   if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
   try {
     const { location, instance, claimOwner } = sweepFlowIdentity(deps);
@@ -27338,7 +27340,7 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
         return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
       }
       if (current !== undefined && current.pendingReviews + current.runningReviews >= current.review) {
-        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
+        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued`, holdClass: "capacity" as const };
       }
       // An ordinary admission still needs a marker so an allocation published during its wait sees it.
       const claim = publishPendingSweepFlowWorker(location, instance, "review", { owner: claimOwner, hasPlan });
@@ -34362,7 +34364,9 @@ async function runSweepPinned(
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence every gated disposition has always recorded, unchanged.
         standDownReason =
-          deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
+          deps.standDownReasonFor?.(disposition, (holdClass) => {
+            extraDisposedFields = { ...extraDisposedFields, hold_class: holdClass };
+          }) ?? "deferred to full sweep (light pass)";
       } else {
         try {
           // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
@@ -37160,7 +37164,7 @@ async function runSweepPinned(
   };
 
   const finishUnadmittedReview = (job: (typeof orderedReviews)[number], disposition: Disposition, hold: string,
-    requeueReason?: string): Promise<void> => {
+    requeueReason: string | undefined, holdClass: ReviewHoldClass): Promise<void> => {
     const requeue = job.postRequeuePending !== undefined;
     if (requeue) {
       byDisposition["post-review"]--;
@@ -37168,7 +37172,7 @@ async function runSweepPinned(
     }
     return finalizeDisposition(job.index, job.pr, requeue ? "wait" : disposition,
       requeue ? requeueReason ?? reviewerCodeRequeueWait(job.reason, hold) : job.reason, job.question,
-      false, false, undefined, hold, undefined, undefined, undefined);
+      false, false, undefined, hold, undefined, undefined, undefined, undefined, { hold_class: holdClass });
   };
 
   const runReview = async (job: (typeof orderedReviews)[number], registration: ReviewRegistration, onPhase?: (phase: string) => void,
@@ -37206,19 +37210,20 @@ async function runSweepPinned(
       : fixRoundReviewHold(deps, job.pr, () => readLedger(deps.ledgerPath));
     if (roundHold !== undefined) {
       claim.release();
-      await finishUnadmittedReview(job, jobDisposition, roundHold);
+      await finishUnadmittedReview(job, jobDisposition, roundHold, undefined, "other");
       return;
     }
     // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
     const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
     const flowSlot = slotless ? {} :
       claimSweepFlowReview(deps, policy);
+    let startHoldClass: ReviewHoldClass = flowSlot.holdClass ?? "other";
     const startHold = flowSlot.reason ?? (slotless ? undefined :
-      beforeStart?.(job.pr, flowSlot.governed === true));
+      beforeStart?.(job.pr, flowSlot.governed === true, (holdClass) => { startHoldClass = holdClass; }));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
       claim.release();
-      await finishUnadmittedReview(job, jobDisposition, startHold);
+      await finishUnadmittedReview(job, jobDisposition, startHold, undefined, startHoldClass);
       return;
     }
     const slot = flowSlot.claim;
@@ -37400,7 +37405,7 @@ async function runSweepPinned(
       }
       if (admitRequeue !== undefined && !admitted && standDownReason !== undefined) {
         await finishUnadmittedReview(job, jobDisposition, standDownReason,
-          slot === undefined || requeueAdmission !== undefined ? reason : undefined);
+          slot === undefined || requeueAdmission !== undefined ? reason : undefined, "other");
       } else if (!deps.detachReviewWait || !admitted) await finalizeDisposition(
         job.index,
         job.pr,
@@ -37561,7 +37566,7 @@ async function runSweepPinned(
           fullReviews.settled++;
           releaseReviewSlot();
         };
-        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot) => {
+        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot, recordHoldClass) => {
           const pending = pendingFullReviewStarts;
           finishPendingStart();
           if (sharedSlot) return undefined;
@@ -37569,7 +37574,9 @@ async function runSweepPinned(
           const ordinaryWidth = ordinaryReviewWidth ?? measurePassReviewWidth(fullReviewQueueDepth ?? codeLane.jobs.length,
             deps.now?.() ?? systemClock.now()) ?? 0;
           const { bound, inFlight } = reviewAdmissionBound(Math.max(0, ordinaryWidth - fullReviews.overtaken), undefined, pending);
-          return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+          if (bound > 0) return undefined;
+          recordHoldClass?.("capacity");
+          return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
         } : undefined;
         // W1-T11149: an in-process review's judge and posting phases leave the CPU bound for the provider bound.
         const phases = trackInProcessReviewPhase();
@@ -37599,17 +37606,20 @@ async function runSweepPinned(
   // pass may own it for a real active review. Ledger `acted:false` with no outcome key.
   for (const job of overtakenJobs) {
     await finishUnadmittedReview(job, "post-review",
-      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass");
+      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass", undefined, "overtaken");
   }
   // W1-T14903: a held re-review is never pulled, so it is disposed here like the unstarted tail, or the pass leaves a hole.
   for (const job of heldReReviews) {
-    await finishUnadmittedReview(job, "post-review", RE_REVIEW_HELD_FOR_BUILD_REASON);
+    await finishUnadmittedReview(job, "post-review", RE_REVIEW_HELD_FOR_BUILD_REASON, undefined, "build-memory");
   }
   for (const [lane, job] of [codeLane, planLane].flatMap((lane) => lane.jobs.slice(lane.next).map((job) => [lane, job] as const))) {
+    const capacityStop = lane.stop ?? (lane === codeLane ? widthStopReason : planWidthStopReason);
+    const holdClass = admissionStopReason !== undefined ? "restart"
+      : capacityStop !== undefined ? "capacity" : overtakenJobs.length > 0 ? "overtaken" : "other";
     await finishUnadmittedReview(job, "post-review",
-      admissionStopReason ?? lane.stop ?? (lane === codeLane ? widthStopReason : planWidthStopReason) ?? (overtakenJobs.length > 0
+      admissionStopReason ?? capacityStop ?? (overtakenJobs.length > 0
         ? "review lanes taken by repairs queued before their reviews — re-derived next pass"
-        : "review admissions stopped — re-derived next pass"));
+        : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
 
   const summary: SweepSummary = {
@@ -40155,7 +40165,7 @@ async function runSweepLightPassCore(
     return recycleWait === undefined || recycleWait(reviewsInPlanLane(pr) ? "plan-review" : "review", releases.has(pr.prNumber) ? undefined : "light")
       ? undefined : `not admitted this pass: ${recycleWait.heldBy ?? "recycle pause"}`;
   };
-  const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
+  const beforeLightReviewStart: NonNullable<SweepDeps["beforeLightReviewStart"]> = (pr, sharedSlot, recordHoldClass) => {
     const recycleHeld = recycleWaitRefusal(pr);
     if (recycleHeld !== undefined) {
       pickEnds.get(pr.prNumber)?.("refused");
@@ -40176,6 +40186,7 @@ async function runSweepLightPassCore(
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
       const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
       recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      recordHoldClass?.("capacity");
       return refusal;
     }
     passReviewPickTrace(pickTraces.get(pr.prNumber));
@@ -40319,31 +40330,34 @@ async function runSweepLightPassCore(
               actionable: (d, current) => (isReviewLaneDisposition(d) ? false : baseActionable(d, current)),
               // W1-T2426: name the mechanism, not just the fact. A `post-review` refused HERE was
               // eligible and lost this pass's bounded admission — a different event from a lane the light pass never runs, and both used to write the same sentence.
-              standDownReasonFor: (d) =>
-                isReviewLaneDisposition(d)
-                  ? (latchHeld.has(pr.prNumber)
-                      ? latchHoldReason()
-                      : heldElsewhere.has(lightPassHeadKey(pr))
-                      // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
-                      ? "review already in flight for this head (admitted by an overlapping light pass)"
-                      : (taskHoldWait(pr) ?? eligibilityRefreshWait(pr)) !== undefined
-                      ? (taskHoldWait(pr) ?? eligibilityRefreshWait(pr))!
-                      : (pr as SweepPrView).requeueHoldUnread !== undefined
-                      ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
-                      : planLaneEvidencePending(pr)
-                      ? PLAN_LANE_EVIDENCE_WAIT
-                      : mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)
-                      ? latchHoldReason()
-                      : reviewsInPlanLane(pr)
-                      ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
-                      // W1-T17054: held for a waiting build, not by the bound, which may still have had room.
-                      : heldForBuild.has(pr.prNumber)
-                      ? RE_REVIEW_HELD_FOR_BUILD_REASON
-                      : `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
-                        inFlightNote(reviewsInFlight) +
-                        (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
-                        needsPersonNote(pr, selectionLedgerLines))
-                  : baseStandDownReasonFor?.(d),
+              standDownReasonFor: (d, recordHoldClass) => {
+                if (!isReviewLaneDisposition(d)) return baseStandDownReasonFor?.(d);
+                const hold = (holdClass: ReviewHoldClass, reason: string): string => {
+                  recordHoldClass?.(holdClass);
+                  return reason;
+                };
+                if (latchHeld.has(pr.prNumber)) return hold("restart", latchHoldReason());
+                // W1-T7955: the review is running, admitted by an overlapping light pass.
+                if (heldElsewhere.has(lightPassHeadKey(pr))) {
+                  return hold("other", "review already in flight for this head (admitted by an overlapping light pass)");
+                }
+                const wait = taskHoldWait(pr) ?? eligibilityRefreshWait(pr);
+                if (wait !== undefined) return hold("other", wait);
+                if ((pr as SweepPrView).requeueHoldUnread !== undefined) {
+                  return hold("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
+                }
+                if (planLaneEvidencePending(pr)) return hold("other", PLAN_LANE_EVIDENCE_WAIT);
+                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return hold("restart", latchHoldReason());
+                if (reviewsInPlanLane(pr)) {
+                  return hold("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
+                }
+                // W1-T17054: the admission bound may still have room when a build holds a re-review.
+                if (heldForBuild.has(pr.prNumber)) return hold("build-memory", RE_REVIEW_HELD_FOR_BUILD_REASON);
+                return hold("capacity", `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
+                  inFlightNote(reviewsInFlight) +
+                  (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
+                  needsPersonNote(pr, selectionLedgerLines));
+              },
             };
       if (carryOverNumbers.has(pr.prNumber)) {
         // W1-T16861: only the carry-over this head was admitted for may act in its review lane: should the walk derive
@@ -40370,8 +40384,8 @@ async function runSweepLightPassCore(
           ? turnStopReason() === undefined
           : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
-          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
+          ? turnStopReason() ?? laneReason?.(d, recordHoldClass) : laneReason?.(d, recordHoldClass);
 
         const arm = scopedDeps.arm;
         const append = scopedDeps.appendLine ?? appendLedger;
@@ -40408,9 +40422,9 @@ async function runSweepLightPassCore(
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
           ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
-          : laneReason?.(d);
+          : laneReason?.(d, recordHoldClass);
       }
       if (pr.isPlanFiling === true) {
         const arm = scopedDeps.arm;
@@ -40830,7 +40844,7 @@ async function runSweepLightPassCore(
       const ordinaryWidth = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
       return reviewAdmissionBound(ordinaryWidth, undefined, 1);
     };
-    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot) => {
+    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot, recordHoldClass) => {
       if (!sharedSlot) {
         const room = ordinaryRoomAtStart();
         const heldForEarlier = room.bound === 0 ? undefined
@@ -40841,6 +40855,7 @@ async function runSweepLightPassCore(
           refillTail.splice(index, 0, next);
           const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
           recordReviewStartRefused(deps, next, pickTrace, refusal);
+          recordHoldClass?.("capacity");
           return refusal;
         }
       }
