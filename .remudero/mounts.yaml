@@ -164,10 +164,6 @@ capabilities:
   # is silently demoted by a balanced-row edit. Cash rows remain independently measured by their
   # own per-task price and context evidence below.
   #
-  # W1-T2842 lists Spark first for economy/low and /high. A listed candidate is not an actual route
-  # unless the authenticated account exposes it in `model/list`. The selector skips an unavailable
-  # Spark even if its rate-limit bucket shows headroom, and can select Luna when Luna is eligible.
-  #
   # HISTORICAL 2026-09-22 MODEL CHANGE (operator direction): GPT-6 Luna replaces GPT-5.6 Luna, Terra is being
   # phased out, and Sol 6 is used "only if absolutely necessary". MEASURED the same day against this
   # account's `model/list` from the daemon container: gpt-6-luna, gpt-6-sol and gpt-6-astra (the
@@ -201,6 +197,9 @@ capabilities:
   # New concrete-model experiment epochs keep Field Trials history separate (DECISIONS.md).
   # W1-T4081 follow-up: the retired GPT-5.6 Luna and Terra are absent from the active rows.
   codex:
+    # W1-T2842 puts Spark first for low and high effort. A listed candidate is not an actual route
+    # unless the authenticated account exposes it in `model/list`. The selector skips Spark when
+    # it is missing from that list, even when its quota bucket shows headroom, and can pick eligible Luna.
     economy:
       low:    [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.4-mini]
       medium: [gpt-6-luna, gpt-5.3-codex-spark, gpt-5.4-mini]

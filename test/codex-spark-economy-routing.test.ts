@@ -70,10 +70,12 @@ test("an account-visible Spark with independent headroom serves an economy/low r
 });
 
 test("W1-T19833 criterion 2: an account-invisible Spark is skipped and eligible Luna remains selectable", () => {
+  assert.equal(CAPABILITIES.codex.economy.low[0], SPARK.id);
   // The account can report Spark headroom even when its model list only exposes Luna.
   const selected = select([LUNA], limits(10, 35));
   assert.equal(selected.readable, true);
   assert.equal(selected.model, LUNA.id);
+  assert.deepEqual(selected.modelDecision?.options.filter((option) => option.eligible).map((option) => option.id), [LUNA.id]);
 });
 
 test("an unsupported or below-reserve Spark is bypassed for eligible Luna", () => {
