@@ -196,17 +196,25 @@ test("W1-T13974 criterion 1: a reviewer's proof tree with no configured seed roo
     assert.equal(installs(w).length, 1, "the store's first generation is one npm install");
     assert.equal(ensureDeps(second, recordingExec(calls), pinnedVitestCli(second), PROOF), true, "the second tree gets its runner");
     assert.ok(isSeedPrime(calls[1]!, w.store), "the second tree goes to the same store");
-    assert.equal(installs(w).length, 1, "the second tree on the same lockfile runs no npm install");
+    assert.equal(installs(w).length, 1, "a base proof tree reuses an install keyed by its lockfile instead of npm ci");
     // Round 2: the seed identity's npm version is memoised in the store, keyed by the npm binary, so the second prime
     // (a fresh child process) launches no npm at all.
     assert.deepEqual(npmCalls(w).filter((call) => call.cwd === second), [], "the second tree runs no npm: no install, no version read");
     assert.deepEqual(npmCalls(w).filter((call) => call.argv[0] === "--version").length, 1, "two primes, one npm version read");
     assert.deepEqual(npmCalls(w).filter((call) => call.argv[0] !== "--version" && call.argv[0] !== "ci"), [],
       "npm's only other call is the seed identity's version read");
-    assert.equal(seeds(w).length, 1, "one lockfile, one seed generation");
+    const generations = seeds(w);
+    assert.equal(generations.length, 1, "one lockfile, one seed generation");
+    const manifest = "node_modules/vitest/package.json";
+    const seedManifest = lstatSync(join(w.store, generations[0]!, manifest));
     for (const dir of [first, second]) {
       assert.equal(lstatSync(join(dir, "node_modules")).isSymbolicLink(), false, "a proof tree gets a real install of its own");
       assert.equal(installedVitest(dir), "5.0.5");
+      if (process.platform === "linux") {
+        const installedManifest = lstatSync(join(dir, manifest));
+        assert.ok(installedManifest.isFile(), "the hardlinked manifest is a regular file");
+        assert.equal(installedManifest.ino, seedManifest.ino, "the proof install hardlinks the seed's manifest");
+      }
     }
     assert.ok(!calls.some((call) => call[0] === "npm"), "npm ci never ran");
   });
