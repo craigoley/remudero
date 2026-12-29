@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { systemClock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
-import { ledgerRotationEntries, ledgerRowsForSync, type readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { ledgerRowsForSync, type readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { loadReviewerHealthState, reviewerHealthStatePath } from "./reviewer-health.js";
 import { classifyReviewOutcome, reviewReplayInputDigest, type ReviewOutcomeClass,
   type ReviewOutcomeDecision, type ReviewReplayInput } from "./review-outcome-class.js";
@@ -229,8 +229,6 @@ function reviewerRegressionExclusions(stateDir: string): string[] {
   return [...shas];
 }
 
-/** The keyed read counts torn lines corpus-wide and takes no rotation hook, so an archive it opens is answered
- *  from its durable digest as plain NDJSON: the kept rows, then the torn lines. */
 function readReviewReplayLedger(stateDir: string, readLedger?: typeof readLedgerUnionRecordsSync,
   observe?: (stats: GardenLedgerReadStats) => void): Record<string, unknown>[] {
   const strict = { requireArchives: true, refuseIncomplete: true };
@@ -241,14 +239,8 @@ function readReviewReplayLedger(stateDir: string, readLedger?: typeof readLedger
     const digests = gardenLedgerDigests(stateDir, {
       steps: REVIEW_REPLAY_READ_STEPS, holder: "review-replay", reducerVersion: "1",
     });
-    const readFileSync = (path: string): Buffer => {
-      const [entry] = ledgerRotationEntries([basename(path)], stateDir);
-      if (entry?.path !== path) return digests.fs.readFileSync(path);
-      const read = digests.rotationRecords(entry, () => { throw new Error("a rotation digest reads its own archive"); });
-      return Buffer.from([...read.rows.map(row => JSON.stringify(row)), ...read.tornLines].join("\n"));
-    };
-    const plainArchives = { ...digests.fs, readFileSync, gunzipSync: (plain: Buffer) => plain };
-    ledger = ledgerRowsForSync(stateDir, { steps: REVIEW_REPLAY_READ_STEPS }, strict, plainArchives);
+    ledger = ledgerRowsForSync(stateDir, { steps: REVIEW_REPLAY_READ_STEPS },
+      { ...strict, rotationRecords: digests.rotationRecords }, digests.fs);
     observe?.(digests.done());
   }
   if (!ledger.ok || ledger.torn > 0) throw new Error("review replay refuses an incomplete ledger union");

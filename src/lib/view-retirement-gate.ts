@@ -43,6 +43,23 @@ export interface ViewRetirementReport {
   missing: MissingCondition[];
 }
 
+/** What the newest report of one task says; the same file as the report's evidence, because the ledger's live file drops rows within minutes. */
+export type LatestViewRetirementReport = Pick<ViewRetirementReport, "answer" | "asOf" | "windowStart">;
+
+/** `undefined`: serve has kept no report of this task, or its file cannot be read. */
+export async function latestViewRetirementReport(stateDir: string, task: string): Promise<LatestViewRetirementReport | undefined> {
+  let rows: EvidenceRow[];
+  try {
+    rows = parseEvidence(await readFile(join(stateDir, VIEW_RETIREMENT_EVIDENCE_FILE), "utf8")).rows;
+  } catch {
+    return undefined; // the hold stays, and the daemon ledgers the condition as unreadable
+  }
+  const row = rows.filter((entry) => entry.step === VIEW_RETIREMENT_GATE_STEP && entry.retirement_task === task && Number.isFinite(stamp(entry.asOf)))
+    .sort((a, b) => stamp(a.asOf) - stamp(b.asOf)).at(-1);
+  if (row === undefined || !["met", "not_met", "unknown"].includes(String(row.answer)) || typeof row.windowStart !== "string") return undefined;
+  return { answer: row.answer as ViewRetirementReport["answer"], asOf: String(row.asOf), windowStart: row.windowStart };
+}
+
 interface RetirementReads {
   since: string | null;
   routes: { path: string; console?: { lastAt: string | null } }[];
@@ -97,7 +114,7 @@ const isMode = (row: EvidenceRow): boolean => MODE_STEPS.includes(String(row.ste
 
 /** The fields the report reads, so that a row read twice is one row. */
 function trimmed(row: EvidenceRow): EvidenceRow {
-  const keep = row.step === VIEW_RETIREMENT_GATE_STEP ? ["ts", "step", "retirement_task", "answer", "asOf", "missing"]
+  const keep = row.step === VIEW_RETIREMENT_GATE_STEP ? ["ts", "step", "retirement_task", "answer", "asOf", "windowStart", "missing"]
     : ["ts", "step", "view", "target", "mode", "window_start", "window_end"];
   return Object.fromEntries(keep.filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
 }
@@ -246,6 +263,7 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
     if (stopped) return;
     const modes = [...rows.filter(isMode), ...(evidence?.starts ?? []).map((ts) => ({ ts, step: SERVE_START }))]
       .sort((a, b) => stamp(a.ts) - stamp(b.ts));
+    const written: EvidenceRow[] = [];
     for (const retirement of VIEW_RETIREMENTS) {
       const missing = [...sourceMissing];
       let unknown = sourceMissing.length > 0;
@@ -277,6 +295,13 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
       if (opts.write) opts.write(next);
       else appendLedger(opts.ledgerPath, { ts: asOf, run_id: "serve", task_id: "SERVE", step: VIEW_RETIREMENT_GATE_STEP, ...next });
       previous.set(retirement.task, { day, key });
+      written.push(trimmed({ ts: asOf, step: VIEW_RETIREMENT_GATE_STEP, ...next }));
+    }
+    if (evidence && written.length > 0) {
+      // The daemon reads the newest answer here, so it is kept at once and not after the next read of the ledger.
+      const answered = new Set(written.map((row) => row.retirement_task));
+      evidence = { ...evidence, rows: [...evidence.rows.filter((row) => row.step !== VIEW_RETIREMENT_GATE_STEP || !answered.has(row.retirement_task)), ...written] };
+      writeAtomic(evidenceFile, `${JSON.stringify(evidence)}\n`);
     }
   };
   const tick = (): Promise<void> => {

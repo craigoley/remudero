@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { measuredRemedies, type MeasuredRemedy } from "./after-check.js";
+import { measuredRemedies, mostlyLeftOut, outsideCauses, spansLeftOut, type MeasuredRemedy, type OutsideCause } from "./after-check.js";
 import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, ciFrictionRemedyEffect, isDocOnlyRemedy, isPreopenCause, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { compareWithUntouched, type UntouchedComparison } from "./remedy-effect.js";
@@ -1249,6 +1249,7 @@ export function ciFrictionEffectReading(
   rounds: () => readonly RemedyRound[],
   nowMs: number,
   remedies: () => readonly CiFrictionRemedyTask[] = () => [],
+  outside: () => readonly OutsideCause[] = () => [],
 ): EffectReading | undefined {
   if (pr.gardener !== "ci-friction") return undefined;
   const filing = rows.find((r) => r.step === "ci-friction.scorecard" && r.pr_url === pr.url);
@@ -1261,9 +1262,14 @@ export function ciFrictionEffectReading(
   if (isDocOnlyRemedy(remedy)) {
     return { before: 0, after: 0, se: 0, verdict: "debit", taskId: remedy.id, reason: `${remedy.id} was built as a docs-only record, which changes no code path` };
   }
-  const effect = ciFrictionRemedyEffect(rounds(), parsed.key, mergedAtMs, nowMs);
+  // W1-T19792: rounds in hours with a known outside cause are left out for every cause alike.
+  const spans = spansLeftOut(outside(), (affects) => parseCiFrictionOrigin(affects)?.key === parsed.key, remedy.id);
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  if (mostlyLeftOut(spans, mergedAtMs - span, mergedAtMs) || mostlyLeftOut(spans, nowMs - span, nowMs)) return undefined;
+  const counted = spans.length === 0 ? rounds() : rounds().filter((r) => !spans.some((s) => Date.parse(r.at ?? "") >= s.fromMs && Date.parse(r.at ?? "") < s.toMs));
+  const effect = ciFrictionRemedyEffect(counted, parsed.key, mergedAtMs, nowMs);
   if (effect.verdict !== "credit" && effect.verdict !== "debit") return undefined;
-  const untouched = effect.verdict === "credit" ? untouchedRounds(rounds(), parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
+  const untouched = effect.verdict === "credit" ? untouchedRounds(counted, parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
   const matched = untouched?.verdict === "debit";
   const share = (w: { k: number; n: number }) => (w.n > 0 ? w.k / w.n : 0);
   return { before: share(effect.before), after: share(effect.after), se: 0, verdict: matched ? "debit" : effect.verdict, taskId: remedy.id,
@@ -1410,7 +1416,7 @@ export function productionGardenerOverseerPorts(opts: {
         return undefined;
       }
     },
-    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce),
+    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce, () => outsideCauses(opts.stateDir)),
     measuredRemedies: () => measuredRemedies(opts.stateDir, fixedClock(clock.now() - REMEDY_VERDICT_DAYS * DAY_MS).iso().slice(0, 10))
       .flatMap((remedy) => (remedy.origin.startsWith("scout:") ? [{ ...remedy, gardener: "scout", actionClass: SCOUT_FILING }] : [])),
     closeIssue: opts.closeIssue ?? ((url, comment) => {
