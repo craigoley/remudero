@@ -35,6 +35,7 @@ const spent = (pr: number): Row[] => [
   row(pr, "fix.progress_judged", { verdict: "continue", round_count: 2, reason: "r", input_key: "k" }),
   row(pr, "fix.progress_reused", { verdict: "continue", input_key: "k" }),
   row(pr, "fix.learnings_shadow", { round_id: "one", selection: "observed", matches: [] }),
+  row(pr, "fix.remedy_path_execution", { repair_pr_url: url(pr), prevention_execution: { state: "observed" } }),
   { ...row(pr, "review.finding", { pr_url: url(pr), finding_id: "f", lineage_key: "l" }), pr_number: undefined },
   row(pr, "risk_judge.decision", { action: "escalate", reason: "touches the gate", availability: "available" }),
   row(pr, "risk_judge.escalated", { pr_url: url(pr) }), // not a spent step: the hold the decision's reason explains
@@ -58,6 +59,7 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
   row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
   row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
+  row(pr, "review.post_failed", { pr_url: url(pr), attempted_state: "pending" }),
   row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
   row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
 ];

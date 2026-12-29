@@ -42,14 +42,14 @@ exit 1
 function payload(path: string, hours = 7) {
   mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, "disposable cache\n"); age(path, hours); return path;
 }
-function run(fx: Fixture, script = janitor, apply = true, extra: Record<string, string> = {}) {
+function run(fx: Fixture, script = janitor, apply = true, extra: Record<string, string> = {}, expectedStatus = 0) {
   const result = spawnSync("bash", [script, apply ? "--apply" : "--dry-run"], { encoding: "utf8", timeout: 60_000, env: {
     ...process.env, HOME: fx.home, PATH: `${join(fx.root, "bin")}:${process.env.PATH}`, TMPDIR: fx.scratch,
     REMUDERO_JANITOR_ACCOUNT_HOME: fx.home, REMUDERO_JANITOR_SCAN_ROOTS: fx.scratch,
     REMUDERO_JANITOR_DIRECTORY_ROOTS: fx.scratch, REMUDERO_JANITOR_LOG: join(fx.root, "janitor.log"),
     RMD_RECLAIM_ROOT: fx.scratch, RMD_RECLAIM_REPORT: join(fx.root, "retained.txt"), ...extra,
   } });
-  assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout;
+  assert.equal(result.status, expectedStatus, result.stderr + result.stdout); return result.stdout;
 }
 function receipts(fx: Fixture) { return readFileSync(join(fx.home, ".local/state/remudero/janitor-decisions.tsv"), "utf8"); }
 
@@ -88,7 +88,65 @@ test("W1-T10256: the Mac janitor reclaims the residual #13134 left and keeps wha
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
-test("W1-T10256: a broken alternates entry is repaired when its store exists", () => {
+test("W1-T19842 criterion 1: the repair decision is durable before the alternates rewrite", () => {
+  for (const failure of ["crash-after-write", "journal-fsync"] as const) {
+    const fx = setup();
+    try {
+      const lender = join(fx.home, "Remudero/repos/lender"); mkdirSync(lender, { recursive: true });
+      git(lender, "init", "-b", "main"); payload(join(lender, "source"));
+      git(lender, "add", "."); git(lender, "commit", "-m", "fixture");
+      const borrower = join(fx.home, "rmd-work/borrower"); git(fx.root, "clone", "--shared", lender, borrower);
+      const file = join(borrower, ".git/objects/info/alternates");
+      const store = join(lender, ".git/objects");
+      const original = relative(dirname(dirname(file)), store) + "\n";
+      writeFileSync(file, original); age(borrower);
+      const journal = join(fx.home, ".local/state/remudero/janitor-decisions.tsv");
+      const trace = join(fx.root, "fsync.json"), observed = join(fx.root, "rewrite.json");
+      const wrapper = join(fx.root, "python-probe.py");
+      writeFileSync(wrapper, `import json, os, pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ['-I', '-']: args = args[1:]
+if not args or args[0] != '-': os.execv(${JSON.stringify(native("python3"))}, [${JSON.stringify(native("python3"))}] + args)
+sys.argv = args
+source = sys.stdin.read()
+fsync, write_bytes = os.fsync, pathlib.Path.write_bytes
+journal, trace, observed, alternate = map(pathlib.Path, [${JSON.stringify(journal)}, ${JSON.stringify(trace)}, ${JSON.stringify(observed)}, ${JSON.stringify(file)}])
+def sync(fd):
+    st = os.fstat(fd)
+    targets = [str(p) for p in [journal, journal.parent] if p.exists() and (p.stat().st_dev, p.stat().st_ino) == (st.st_dev, st.st_ino)]
+    if targets and ${JSON.stringify(failure)} == 'journal-fsync': raise OSError('injected journal fsync failure')
+    fsync(fd)
+    if targets:
+        previous = json.loads(trace.read_text()) if trace.exists() else []
+        trace.write_text(json.dumps(previous + targets))
+def write(path, data):
+    if path != alternate: return write_bytes(path, data)
+    observed.write_text(json.dumps({'receipt': journal.read_text(), 'synced': json.loads(trace.read_text()) if trace.exists() else []}))
+    result = write_bytes(path, data)
+    os._exit(91)  # crash immediately after the real alternates write
+os.fsync, pathlib.Path.write_bytes = sync, write
+exec(compile(source, '<janitor-python>', 'exec'))
+`);
+      writeFileSync(join(fx.root, "bin/python3"), `#!/bin/bash\nexec '${native("python3")}' '${wrapper}' "$@"\n`, { mode: 0o755 });
+      run(fx, janitor, true, {}, failure === "journal-fsync" ? 2 : 0);
+      if (failure === "journal-fsync") {
+        assert.equal(readFileSync(file, "utf8"), original);
+        assert.equal(existsSync(file + ".pre-repair"), false);
+        assert.equal(existsSync(observed), false);
+      } else {
+        const atWrite = JSON.parse(readFileSync(observed, "utf8"));
+        assert.ok(atWrite.receipt.includes(`\tdecided\tremoval_decided\tDECIDED repair alternates: ${borrower}\t`));
+        assert.ok(atWrite.synced.includes(journal));
+        assert.ok(atWrite.synced.includes(dirname(journal)));
+        assert.equal(readFileSync(file, "utf8"), store + "\n");
+        assert.equal(readFileSync(file + ".pre-repair", "utf8"), original);
+        assert.doesNotMatch(receipts(fx), /\trepaired\t/);
+      }
+    } finally { rmSync(fx.root, { recursive: true, force: true }); }
+  }
+});
+
+test("W1-T19842 criterion 2: backup and failed re-probe restoration remain intact", () => {
   for (const kind of ["relative", "dangling", "bare-lender", "wrong", "missing", "dry-run"] as const) {
     const fx = setup();
     try {
@@ -111,7 +169,10 @@ test("W1-T10256: a broken alternates entry is repaired when its store exists", (
       const output = run(fx, janitor, kind !== "dry-run");
       const repaired = kind === "relative" || kind === "dangling" || kind === "bare-lender";
       assert.equal(readFileSync(file, "utf8"), repaired ? store + "\n" : original, output);
-      if (repaired || kind === "wrong") assert.equal(readFileSync(file + ".pre-repair", "utf8"), original);
+      if (repaired || kind === "wrong") {
+        assert.equal(readFileSync(file + ".pre-repair", "utf8"), original);
+        assert.ok(receipts(fx).includes(`\tdecided\tremoval_decided\tDECIDED repair alternates: ${borrower}\t`));
+      }
       if (repaired) { assert.ok(git(borrower, "rev-parse", "HEAD").trim()); assert.match(receipts(fx), /\trepaired\t/); }
       if (kind === "wrong") assert.match(receipts(fx), /\trepair-reverted\t/);
       if (kind === "missing" || kind === "dry-run") assert.equal(existsSync(file + ".pre-repair"), false);
