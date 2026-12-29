@@ -217,7 +217,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/status.ts": "readMergeCreditedTaskIds load readLedgerUnionBounded",
     "src/lib/stranded-task-detector.ts": "evaluateStrandedTaskDetectors",
     "src/lib/stuck-state-gardener.ts": "readStuckStateRows",
-    "src/lib/sweep.ts": "readConflictGardenLedger conflictGardenEscalatedAtHead readStickyReviewerHistory " +
+    "src/lib/sweep.ts": "readConflictGardenLedger conflictGardenEscalatedAtHead readStickyReviewerHistory cappedPassHoldForMissingStatus " +
       "productPlanReviewRuns selection redispatchSecurityProducerOnce readFixRoundArchiveRows " +
       "readOpenEscalationHistory contradictoryPrior expeditePastWipHistoryReader terminalKeysInArchives",
     "src/lib/test-gardener.ts": "readTestGardenFlakeRows",

@@ -188,7 +188,7 @@ import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from 
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
-  ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
+  ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
   resolveLedgerUnion, rotationStatKey, withinRotationWindow,
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
@@ -21831,12 +21831,9 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-const CAPPED_HOLD_POST_FAILURE_STEPS = ["review.post_refused", "review.post_failed"] as const;
-
 /** The run's exact-input status receipt supplies the digest omitted by the capped hold. */
-function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>,
-  deps?: Pick<SweepDeps, "ledgerPath" | "readLedger">): Record<string, unknown> | undefined {
-  const missingStatus = pr.reviewState === "none" && pr.rollupUnreadable !== true && deps !== undefined;
+function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, allowMissingStatus = false): Record<string, unknown> | undefined {
+  const missingStatus = pr.reviewState === "none" && pr.rollupUnreadable !== true && allowMissingStatus;
   const awaitingChecks = pr.reviewState === "none" && pr.checksState === "pending";
   if (pr.reviewInputDigest === undefined || !(pr.reviewState === "pending" || missingStatus || awaitingChecks)) return undefined;
   const key = reviewOutcomeTaskIdFor(pr);
@@ -21853,18 +21850,27 @@ function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<stri
     if (typeof hold.ts !== "string") return undefined;
     const matchesAttempt = (row: Record<string, unknown>) => row.run_id === post.run_id && namesHead(row) &&
       row.attempted_state === "pending" && (row.review_input_digest === undefined || row.review_input_digest === pr.reviewInputDigest);
-    const afterHold = lines.slice(holdIndex + 1);
-    if (afterHold.some(row => CAPPED_HOLD_POST_FAILURE_STEPS.some(step => row.step === step) && matchesAttempt(row))) continue;
-    if (deps.readLedger !== undefined) return hold;
-    // A publisher failure can disprove delivery even after it rotates out of the live ledger.
-    const failures = readLedgerUnionRecordsSync(dirname(deps.ledgerPath), {
-      since: hold.ts, step: CAPPED_HOLD_POST_FAILURE_STEPS, where: matchesAttempt,
-      readLiveRecords: () => [], order: "newest-first", refuseIncomplete: true, satisfied: steps => steps.size > 0,
-    });
-    if (!failures.ok || failures.coldExcluded !== undefined) return undefined;
-    if (failures.rows.length === 0) return hold;
+    if (lines.slice(holdIndex + 1).some(row => (row.step === "review.post_refused" || row.step === "review.post_failed") && matchesAttempt(row))) continue;
+    return hold;
   }
   return undefined;
+}
+
+/** Archived post failures can disprove delivery; read them asynchronously because this path runs in the daemon loop. */
+async function cappedPassHoldForMissingStatus(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>,
+  deps: Pick<SweepDeps, "ledgerPath" | "readLedger">): Promise<Record<string, unknown> | undefined> {
+  const hold = cappedPassHoldForInput(pr, lines, true);
+  if (hold === undefined || deps.readLedger !== undefined || typeof hold.ts !== "string") return hold;
+  const key = reviewOutcomeTaskIdFor(pr);
+  const namesHead = (row: Record<string, unknown>) => row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl);
+  const matchesAttempt = (row: Record<string, unknown>) => row.run_id === hold.run_id && namesHead(row) && row.attempted_state === "pending" &&
+    (row.review_input_digest === undefined || row.review_input_digest === pr.reviewInputDigest);
+  let unread = false;
+  const failures = await readLedgerUnionRecords(dirname(deps.ledgerPath), {
+    since: String(hold.ts), step: ["review.post_refused", "review.post_failed"], where: matchesAttempt, order: "newest-first",
+    includeLive: false, onUnreadArchive: () => { unread = true; }, onUnreadDirectory: () => { unread = true; },
+  });
+  return unread || failures.length > 0 ? undefined : hold;
 }
 
 function completedRefusalRetryView(pr: SweepPrView, prior: PriorActions): SweepPrView {
@@ -32246,7 +32252,8 @@ async function runSweepPinned(
       log("sweep.plan_resequence_close.held", { pr_number: pr.prNumber, task_id: pr.taskId, reason: pr.planResequenceHeld });
     }
     // Settle a stale review reading before deriving its disposition.
-    const cappedHold = pr.reviewState === "none" && pr.rollupUnreadable !== true ? cappedPassHoldForInput(pr, ledgerLines, deps) : undefined;
+    const cappedHold = pr.reviewState === "none" && pr.rollupUnreadable !== true
+      ? await cappedPassHoldForMissingStatus(pr, ledgerLines, deps) : undefined;
     const settledView = typeof cappedHold?.ts === "string"
       ? { view: { ...pr, reviewState: "pending" as const }, basis: "capped-hold-without-status", deliveredAt: cappedHold.ts }
       : reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
