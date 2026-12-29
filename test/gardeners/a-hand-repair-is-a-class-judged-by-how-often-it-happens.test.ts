@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import { FIX_LANE_LADDER, FIXLANE_REPORT_FILE, fixLaneGardenSpec, fixLaneInventoryOf, OPERATOR_INTERVENTION_HOURS, readOperatorInterventions,
-  withHandChanges, type FixLaneSources, type InterventionRead, type ListedPullRequest, type OperatorIntervention } from "#src/lib/fix-lane-gardener.js";
+  withHandChanges, type FixLaneInventory, type FixLaneSources, type InterventionRead, type ListedPullRequest, type OperatorIntervention } from "#src/lib/fix-lane-gardener.js";
 import { draftShard, type FlowAction, type Inventory, type LadderResult } from "#src/lib/flow-remedy-gardener.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { countHandRepairs, HAND_REPAIR_BOOK_FILE, handChangeOf, handRepairKey, handRepairResults, handRepairRules, judgeHandRepairRemedy, laneBefore,
@@ -146,17 +146,41 @@ test("W1-T19795: when GitHub does not answer, the pushes stay unnamed, the day c
   const sources = { owner: "acme", repo: "remudero", changeFiles: async () => { asked += 1; throw new Error("HTTP 502"); }, commitFiles: async () => [] };
   const answer = await withHandChanges(sources, read, kept, [], NOW - 14 * DAY, NOW, (step, extra) => logs.push([step, extra]));
   assert.equal(asked, 4, "two pull requests, each asked twice");
-  assert.deepEqual(answer, { read, book: kept });
+  assert.deepEqual(answer, { read, book: kept, unanswered: "HTTP 502" });
   assert.equal(answer.book, kept, "an unchanged book is not written again");
   assert.deepEqual(logs, [["fix-lane.hand_repairs_unread", { prs: [1, 2, 3, 4], reason: "HTTP 502" }]]);
   const unknown: InterventionRead = { ok: false, reason: "no answer" };
   assert.deepEqual(await withHandChanges(sources, unknown, kept, [], 0, NOW), { read: unknown, book: kept });
 });
 
+test("W1-T19795: once GitHub stopped answering, the reader of the commit files asks for nothing either", async (t) => {
+  let asked = 0;
+  const read = readOf([1, 2, 3, 4].map(n => push(n, -5, SHA(String(n)))), [[1, -1]]);
+  const { spec } = garden(t, { interventions: () => read, changeFiles: async () => { throw new Error("HTTP 502"); }, commitFiles: async () => { asked += 1; return []; } });
+  const inv = await spec.inventoryAsync!() as FixLaneInventory;
+  assert.equal(asked, 0);
+  assert.deepEqual(inv.interventions.fresh.map(row => row.evidence?.files_unread), Array(4).fill("HTTP 502"));
+});
+
+test("W1-T19795: a pull request merged by a merge commit is compared with the base it kept", async (t) => {
+  const named = async (base: string) => {
+    let answer!: Awaited<ReturnType<typeof withHandChanges>>;
+    const logs: string[] = [];
+    await withGh(t, [{ when: "compare/main", stdout: JSON.stringify({ files: [] }) }, { when: "pulls/10", stdout: base },
+      { when: `compare/${SHA("b")}`, stdout: JSON.stringify({ files: [{ filename: PATHS.own }] }) },
+      { when: "commits/", stdout: JSON.stringify({ files: [{ filename: PATHS.own, status: "modified" }] }) }], async () => {
+      answer = await withHandChanges({ owner: "acme", repo: "remudero" }, readOf([push(10, -5, SHA("a"))]), EMPTY, [], 0, NOW, (_step, extra) => logs.push(String(extra?.reason)));
+    });
+    return { change: answer.book.commits[SHA("a")]?.change, logs };
+  };
+  assert.deepEqual(await named(JSON.stringify({ base: { sha: SHA("b") } })), { change: "code of its own", logs: [] });
+  assert.deepEqual(await named("{}"), { change: undefined, logs: ["pull request 10 answered no base commit"] });
+});
+
 test("W1-T19795: an answer without a file list names no class", async (t) => {
   for (const [bad, said] of [["compare/", /comparison of f+ with main answered no file list/], ["commits/", /commit a+ answered no file list/]] as const) {
     const logs: string[] = [];
-    await withGh(t, [{ when: bad, stdout: "{}" }, { when: "compare/", stdout: JSON.stringify({ files: [] }) }], () =>
+    await withGh(t, [{ when: bad, stdout: "{}" }, { when: "compare/", stdout: JSON.stringify({ files: [{ filename: PATHS.own }] }) }], () =>
       withHandChanges({ owner: "acme", repo: "remudero" }, readOf([push(10, -5, SHA("a"))]), EMPTY, [], 0, NOW, (_step, extra) => logs.push(String(extra?.reason))));
     assert.match(logs.join(), said);
   }

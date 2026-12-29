@@ -129,7 +129,7 @@ export interface FixLaneSources extends FixLaneEvidence {
   /** W1-T12836 seam: one hand commit's changed files. Absent, the commit's REST read through the GitHub transport. */
   commitFiles?: (oid: string) => Promise<ReadonlyArray<HandFile & { additions?: number; deletions?: number }>>;
   /** W1-T19795 seam: the files a pull request's change held at `head`. Absent, GitHub's comparison with main. */
-  changeFiles?: (head: string) => Promise<readonly string[]>;
+  changeFiles?: (head: string, pr: number) => Promise<readonly string[]>;
   ownerSearch?: OwnerSearch;
   draftShard?: (action: FlowAction, taskId: string) => string;
   escalate?: (escalation: Escalation) => string | null;
@@ -907,10 +907,11 @@ export function handBuildsFromPullRequests(listed: readonly ListedPullRequest[],
 
 /**
  * W1-T12836: fills each NEW hand push's changed files from its own commit, awaited off the daemon loop. A push the
- * ledger already holds is never re-read. An unreadable commit keeps its row and says why in `files_unread`.
+ * ledger already holds is never re-read. An unreadable commit keeps its row and says why in `files_unread`; so does each
+ * new one, without a request, when GitHub already stopped answering this pass (`unanswered`).
  */
 export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles">, read: InterventionRead,
-  records: readonly LedgerRecord[]): Promise<InterventionRead> {
+  records: readonly LedgerRecord[], unanswered?: string): Promise<InterventionRead> {
   if (!read.ok) return read;
   const recorded = new Set(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [interventionKey(row)] : []; }));
   const filesOf = sources.commitFiles ?? (async (oid: string) => {
@@ -924,6 +925,7 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
     const known = recorded.has(interventionKey({ surface: "pr", action: i.kind, target: prInterventionTarget(i), at: i.at }));
     if (i.kind !== "push" || commit === undefined || i.evidence?.files !== undefined || known) { out.push(i); continue; }
     try {
+      if (unanswered !== undefined) throw new Error(unanswered);
       const { files, files_total } = fileEvidence(await filesOf(commit));
       out.push({ ...i, evidence: { ...i.evidence, files, files_total } });
     } catch (error) {
@@ -938,10 +940,11 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
  * W1-T19795: names what each hand push changed, against the files the pull request's change held before its first one, and
  * counts the merged pull requests of each day that needed one. A commit is asked for once: the book keeps the answer. A
  * push GitHub did not answer for stays unnamed, is asked again by the next pass, and until then the day counts stand.
+ * `unanswered` says why this pass stopped asking.
  */
 export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles" | "changeFiles">, read: InterventionRead,
   book: HandRepairBook, records: readonly LedgerRecord[], sinceMs: number, now: number,
-  log?: (step: string, extra?: Record<string, unknown>) => void, save: (book: HandRepairBook) => void = () => {}): Promise<{ read: InterventionRead; book: HandRepairBook }> {
+  log?: (step: string, extra?: Record<string, unknown>) => void, save: (book: HandRepairBook) => void = () => {}): Promise<{ read: InterventionRead; book: HandRepairBook; unanswered?: string }> {
   if (!read.ok) return { read, book };
   const repo = `repos/${sources.owner}/${sources.repo}`;
   const filesOf = sources.commitFiles ?? (async (oid: string) => {
@@ -949,10 +952,18 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
     if (!Array.isArray(body.files)) throw new Error(`commit ${oid} answered no file list`);
     return body.files.map(({ filename, ...rest }) => ({ path: filename, ...rest }));
   });
-  const ownOf = sources.changeFiles ?? (async (head: string) => {
-    const body = await ghJsonAsync(["api", `${repo}/compare/main...${head}`]) as { files?: Array<{ filename: string }> };
-    if (!Array.isArray(body.files)) throw new Error(`the comparison of ${head} with main answered no file list`);
+  const comparedWith = async (base: string, head: string) => {
+    const body = await ghJsonAsync(["api", `${repo}/compare/${base}...${head}`]) as { files?: Array<{ filename: string }> };
+    if (!Array.isArray(body.files)) throw new Error(`the comparison of ${head} with ${base} answered no file list`);
     return body.files.map(f => f.filename);
+  };
+  // After a merge commit main holds the head, and the comparison is empty. The base the pull request kept does not hold it.
+  const ownOf = sources.changeFiles ?? (async (head: string, pr: number) => {
+    const files = await comparedWith("main", head);
+    if (files.length > 0) return files;
+    const base = (await ghJsonAsync(["api", `${repo}/pulls/${pr}`]) as { base?: { sha?: string } }).base?.sha;
+    if (!base) throw new Error(`pull request ${pr} answered no base commit`);
+    return comparedWith(base, head);
   });
   const commits = { ...book.commits }, named = new Map<OperatorIntervention, OperatorIntervention>();
   const pushes = groupByPr(read.interventions.filter(i => i.kind === "push" && i.evidence?.commit !== undefined && i.evidence.prior_head !== undefined), i => i.pr);
@@ -967,7 +978,7 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
         if (commits[oid] === undefined && unansweredInARow >= 2) throw new Error(unread.at(-1)!.reason);
         if (commits[oid] === undefined) {
           try {
-            before ??= new Set(await askTwice(() => ownOf(own[0]!.evidence!.prior_head!)));
+            before ??= new Set(await askTwice(() => ownOf(own[0]!.evidence!.prior_head!, pr)));
             const files = await askTwice(() => filesOf(oid));
             commits[oid] = { at: i.at, change: handChangeOf(files, before) ?? null, files: fileEvidence(files).files! };
           } catch (error) {
@@ -988,7 +999,8 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
   const out: InterventionRead = { ...read, interventions: read.interventions.map(i => named.get(i) ?? i) };
   if (unread.length > 0) log?.("fix-lane.hand_repairs_unread", { prs: unread.map(u => u.pr), reason: unread[0]!.reason });
   const asked = Object.keys(commits).length > Object.keys(book.commits).length;
-  if (unread.length > 0 || read.mergedFleet === undefined) return { read: out, book: asked ? { ...book, commits } : book };
+  const unanswered = unansweredInARow >= 2 ? { unanswered: unread.at(-1)!.reason } : {};
+  if (unread.length > 0 || read.mergedFleet === undefined) return { read: out, book: asked ? { ...book, commits } : book, ...unanswered };
   const laneOf = laneRowsOf(records);
   const keysOf = (pr: number) => (pushes.get(pr) ?? []).flatMap(i => {
     const change = named.get(i)?.change;
@@ -1303,9 +1315,9 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
       const reads = await readsOf(now, records, evidence);
       const kept = readHandRepairBook(deps.stateDir);
-      const { read, book } = await withHandChanges(sources, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
+      const { read, book, unanswered } = await withHandChanges(sources, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
       if (book !== kept) writeHandRepairBook(deps.stateDir, book);
-      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records) }, readTranscripts, book);
+      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records, unanswered) }, readTranscripts, book);
     },
     onScorecard: (inv, scorecard) => {
       const full = inv as FixLaneInventory;
