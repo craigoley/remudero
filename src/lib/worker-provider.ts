@@ -7123,6 +7123,16 @@ function openWeightReceiptUsd(usage: OpenWeightReceiptUsage | undefined, deploym
     (usage.cached_tokens as number | undefined) ?? 0, (usage.cache_creation_tokens as number | undefined) ?? 0);
 }
 
+function boundCashToolResult(content: string): string {
+  const limit = 64 * 1024;
+  if (Buffer.byteLength(content, "utf8") <= limit) return content;
+  const marker = "\n[tool result truncated at 64 KiB]";
+  const bytes = Buffer.from(content, "utf8");
+  let end = limit - Buffer.byteLength(marker, "utf8");
+  while ((bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString("utf8") + marker;
+}
+
 export async function spawnFoundryClaudeWorker(
   args: OpenWeightSpawnArgs,
   config: Config,
@@ -7298,11 +7308,11 @@ export async function spawnFoundryClaudeWorker(
           // W1-T19824: a failed read goes back marked as an error, never as success, so the model can read elsewhere.
           // A failed write or check ends the run: work that builds on it would be made up.
           if (!OPENWEIGHT_READING_TOOLS.has(call.name)) throw new Error(`cash ${label} tool ${call.name} failed: ${reason}`);
-          results.push({ type: "tool_result", tool_use_id: call.id, is_error: true, content: JSON.stringify({ error: reason }) });
+          results.push({ type: "tool_result", tool_use_id: call.id, is_error: true, content: boundCashToolResult(JSON.stringify({ error: reason })) });
           continue;
         }
         observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: false });
-        results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
+        results.push({ type: "tool_result", tool_use_id: call.id, content: boundCashToolResult(JSON.stringify(result)) });
       }
       messages.push({ role: "user", content: results });
       const lineTokens = openWeightPriceFor(selection.model).longContext?.thresholdInputTokens;
@@ -7641,6 +7651,7 @@ export async function spawnOpenWeightWorker(
           content = JSON.stringify({ error: error instanceof Error ? error.message : String(error) });
         }
         if (!toolFailed) observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: id, is_error: false });
+        content = boundCashToolResult(content);
         responses?.toolOutput(id, content);
         messages.push({ role: "tool", tool_call_id: id, content });
       }

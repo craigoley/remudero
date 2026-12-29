@@ -104,3 +104,64 @@ test("controls: far under the line, or a worker that can write, sends every read
   assert.match(await threeReads(["Read", "Write", "Edit"], 95_000), /A\.md y/, "a writer keeps what it read");
   assert.match(await threeReads(["Read", "Edit"], 95_000), /A\.md y/, "an Edit-only worker, like retro, keeps what it read");
 });
+
+async function sentRead(model: string, text: string): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "rmd-result-bound-"));
+  try {
+    writeFileSync(join(root, "input.txt"), text);
+    let turns = 0;
+    let sent = "";
+    const foundry = model === MODEL;
+    const responses = model === "gpt-6.1-sol";
+    const outcome = await spawnOpenWeightWorker({ cwd: root, workerHome: join(root, "home"), prompt: "read input.txt",
+      tools: ["Read", "Write"], maxTurns: 2, env: { ...env, RMD_OPENWEIGHT_API_KEY: "test-only-key" },
+      clock: fixedClock(Date.parse("2026-12-29T12:00:00Z")),
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const first = ++turns === 1;
+        if (!first) {
+          const row = responses ? body.input.find((item: { type: string }) => item.type === "function_call_output")
+            : foundry ? body.messages.at(-1).content[0] : body.messages.at(-1);
+          assert.equal(responses ? row.call_id : foundry ? row.tool_use_id : row.tool_call_id, "read-id");
+          sent = responses ? row.output : row.content;
+        }
+        const call = { id: "read-id", type: "function", function: { name: "read_file", arguments: '{"path":"input.txt"}' } };
+        const payload = foundry ? { model, stop_reason: first ? "tool_use" : "end_turn", content: first
+          ? [{ type: "tool_use", id: "read-id", name: "read_file", input: { path: "input.txt" } }]
+          : [{ type: "text", text: "done" }] }
+          : responses ? { model, status: "completed", output: first
+            ? [{ type: "function_call", call_id: "read-id", name: "read_file", arguments: call.function.arguments }]
+            : [{ type: "message", content: [{ type: "output_text", text: "done" }] }] }
+          : { model, choices: [{ message: first ? { tool_calls: [call] } : { content: "done" } }] };
+        return new Response(JSON.stringify(payload), { status: 200 });
+      },
+    }, { root, dailyCapUsd: 25, claudeBin: "/unused", workerProviders: {
+      enabled: ["openweight"], openweightEndpoint: "https://example.test/",
+    } } as Config, { model, effort: "low" });
+    assert.equal(outcome.isError, false, outcome.stderr);
+    assert.equal(turns, 2);
+    return sent;
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test("W1-T19826 criterion 1: an oversized cash tool result is byte bounded and marked", async () => {
+  for (const model of [MODEL, "gpt-oss-120b", "gpt-6.1-sol"]) {
+    for (const text of ["x".repeat(90_000), "ab€😀".repeat(10_000)]) {
+      const serialized = JSON.stringify({ content: text });
+      assert.ok(Buffer.byteLength(serialized, "utf8") > 64 * 1024);
+      const sent = await sentRead(model, text);
+      assert.ok(Buffer.byteLength(sent, "utf8") <= 64 * 1024, model);
+      assert.match(sent, /\[tool result truncated at 64 KiB\]$/);
+      assert.ok(serialized.startsWith(sent.slice(0, sent.indexOf("\n[tool result"))));
+      assert.ok(!sent.includes("\ufffd"), "UTF-8 characters stay whole");
+    }
+  }
+});
+
+test("W1-T19826 criterion 2: a tool result under the byte limit is sent unchanged", async () => {
+  for (const model of [MODEL, "gpt-oss-120b", "gpt-6.1-sol"]) {
+    for (const text of ["small €😀\n", "x".repeat(64 * 1024 - Buffer.byteLength(JSON.stringify({ content: "" })))]) {
+      assert.equal(await sentRead(model, text), JSON.stringify({ content: text }), model);
+    }
+  }
+});
