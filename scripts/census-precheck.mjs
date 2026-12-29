@@ -2333,6 +2333,15 @@ export function censusFullPassDecision({ changed, countsOk, instrumentInScope = 
 }
 
 export const PRECHECK_PARITY_BASELINE = "scripts/census-precheck-parity-baseline.json";
+export const PRECHECK_AUTO_RULE_DIR = "test/rules/";
+
+/** Unregistered rules run conservatively on every diff, each in its own bounded child. */
+export function discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir = PRECHECK_AUTO_RULE_DIR }) {
+  return population.filter((path) => autoRuleDir && path.startsWith(autoRuleDir) &&
+    !Object.hasOwn(parity, path) && !baseline.includes(path)).map((testFile) => ({
+    testFile, walks: [""], structural: true, automatic: true,
+  }));
+}
 
 /** Explicit pre-push proof runs that are rostered but are not admitted census populations. */
 export const PRECHECK_ADDITIONAL_RUNS = [
@@ -2452,16 +2461,18 @@ export function listCiRuleSuites(root) {
 }
 
 /**
- * The parity verdict. `unasked`: a population member neither on `parity` nor baselined. `stale`: a
+ * The parity verdict. `unasked`: a member neither registered, baselined nor automatically run. `stale`: a
  * baseline row `parity` now asks or the population no longer holds, which must leave the baseline.
  * `grown`: a row `baseBaseline` (the merge base's rows, null when it had no baseline) did not carry.
  */
-export function precheckParityVerdict({ population, baseline, baseBaseline = null, parity = PRECHECK_PARITY }) {
+export function precheckParityVerdict({ population, baseline, baseBaseline = null, parity = PRECHECK_PARITY,
+  autoRuleDir = parity === PRECHECK_PARITY ? PRECHECK_AUTO_RULE_DIR : null }) {
   const members = new Set(population);
   const baselined = new Set(baseline);
   const carried = new Set(baseBaseline ?? baseline);
+  const automatic = new Set(discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir }).map((m) => m.testFile));
   return {
-    unasked: population.filter((p) => !Object.hasOwn(parity, p) && !baselined.has(p)).sort(),
+    unasked: population.filter((p) => !Object.hasOwn(parity, p) && !baselined.has(p) && !automatic.has(p)).sort(),
     stale: baseline.filter((p) => Object.hasOwn(parity, p) || !members.has(p)).sort(),
     grown: baseline.filter((p) => !carried.has(p)).sort(),
   };
@@ -2540,7 +2551,8 @@ function workerCensusDeclarations(text) {
     }
     extras[property.key.value] = property.value.value;
   }
-  return { parity, extras };
+  const autoRuleDir = declarations.get("PRECHECK_AUTO_RULE_DIR");
+  return { parity, extras, autoRuleDir: autoRuleDir === undefined ? null : literal(autoRuleDir) };
 }
 
 /** W1-T10798: test/every-ci-census-is-asked-before-the-push.test.ts, asked before the push. A diff that moves a test,
@@ -2563,8 +2575,8 @@ export function censusParityViolations({ changed, readHead, readBase = () => nul
   if (baseBaseline !== null && !Array.isArray(baseBaseline)) throw new Error("base CI census baseline is not an array");
   const worker = readHead("scripts/census-precheck.mjs");
   if (worker === null) throw new Error("worker PRECHECK_PARITY source is unavailable");
-  const { parity, extras } = workerCensusDeclarations(worker);
-  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population, baseline, baseBaseline, parity });
+  const { parity, extras, autoRuleDir } = workerCensusDeclarations(worker);
+  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population, baseline, baseBaseline, parity, autoRuleDir });
   return [
     ...verdict.unasked.map((p) => `census-parity: ${p} is a CI census nothing asks before the push — model it in PRECHECK_PARITY (scripts/census-precheck.mjs); ${PRECHECK_PARITY_BASELINE} may only shrink`),
     ...verdict.stale.map((p) => `census-parity: ${p} is baselined but precheck now asks it or CI no longer runs it — delete the row from ${PRECHECK_PARITY_BASELINE}`),
@@ -2736,9 +2748,12 @@ function gitOut(root, args, options = {}) {
   return res.stdout;
 }
 
-function runCausedCensusSuites({ root, files, mergeBase, runSuites, ...optionsForSuites }) {
+function runCausedCensusSuites({ root, files, mergeBase, runSuites, newFiles = [], ...optionsForSuites }) {
   const failing = [...new Set(runSuites({ root, files, ...optionsForSuites }))];
   if (failing.length === 0) return [];
+  // A newly discovered rule absent at the base cannot carry an inherited failure.
+  const carried = failing.filter((file) => !newFiles.includes(file));
+  if (carried.length === 0) return failing;
   const temporary = mkdtempSync(join(tmpdir(), "rmd-census-base-"));
   const baseRoot = join(temporary, "tree");
   // Hook GIT_* variables must not redirect the private checkout into the pushing checkout.
@@ -2758,10 +2773,10 @@ function runCausedCensusSuites({ root, files, mergeBase, runSuites, ...optionsFo
     if (!existsSync(join(baseRoot, "node_modules"))) {
       symlinkSync(join(existsSync(join(root, "node_modules")) ? root : SCRIPT_REPO, "node_modules"), join(baseRoot, "node_modules"), "dir");
     }
-    for (const file of failing) {
+    for (const file of carried) {
       if (!existsSync(join(baseRoot, file))) throw new Error(`merge-base suite ${file} is absent`);
     }
-    const baseFailing = new Set(runSuites({ root: baseRoot, files: failing, ...optionsForSuites }));
+    const baseFailing = new Set(runSuites({ root: baseRoot, files: carried, ...optionsForSuites }));
     return failing.filter((file) => !baseFailing.has(file));
   } catch (e) {
     throw new Error(`merge-base census run could not be measured: ${String(e?.message ?? e)}`);
@@ -3354,8 +3369,20 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     }
     if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base, reach.unmeasured);
     let listedMembers;
-    const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(
-      snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root)));
+    const loadMembers = () => {
+      if (listedMembers) return listedMembers;
+      const declared = withoutTriggerJoinedSuites(
+        snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root));
+      const source = readers.readHead("scripts/census-precheck.mjs");
+      const baselineText = readers.readHead(PRECHECK_PARITY_BASELINE);
+      if (source === null || baselineText === null) return (listedMembers = declared);
+      const { parity, extras, autoRuleDir } = workerCensusDeclarations(source);
+      const baseline = JSON.parse(baselineText).ciOnly;
+      const population = snapshot ? censusSnapshotListedPaths(snapshot).filter((p) => p.endsWith(".test.ts"))
+        : ciCensusPopulation(listCiRuleSuites(root), extras);
+      const automatic = discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir });
+      return (listedMembers = [...declared, ...automatic.filter((m) => !declared.some((d) => d.testFile === m.testFile))]);
+    };
     if (values["skip-when-unread"]) {
       const decision = decideCensusFullPass({ root, changed, snapshot, readers, loadMembers, countsOk: violations.length === 0 });
       if (decision.skip) {
@@ -3400,6 +3427,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
             // W1-T13146: the policy is the one the admission table hands its readers (ci-parity's floor and multiple).
             const policy = loadMembers().find((m) => m.readerRuntimePolicy !== undefined)?.readerRuntimePolicy;
             return runCausedCensusSuites({ root, files, mergeBase, runSuites, ...options,
+              newFiles: files.filter((file) => loadMembers().some((m) => m.testFile === file && m.automatic) && readers.readBase(file) === null),
               ...(options.readerRuntimePolicy === undefined ? {} : { platform }),
               ...(policy === undefined ? {} : { suiteHistory: { path: suiteHistoryPath, policy } }) });
           } catch (e) {
