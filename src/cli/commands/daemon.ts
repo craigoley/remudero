@@ -426,10 +426,8 @@ async function readCashProbeReply<Payload, ProbeError>(
   return { status, error: payload === null ? undefined : readError(payload), badRequestBody };
 }
 
-class CashProbeReplyError extends Error {
-  constructor(message: string, readonly badRequestBody?: string) {
-    super(message);
-  }
+function cashProbeReplyError(message: string, badRequestBody?: string): Error {
+  return new Error(message, { cause: { badRequestBody } });
 }
 
 function cashProbeFailureReason(error: unknown, key: string): string {
@@ -437,8 +435,9 @@ function cashProbeFailureReason(error: unknown, key: string): string {
   const quotedKey = JSON.stringify(headerKey).slice(1, -1);
   const redactKey = (text: string) => text.replaceAll(quotedKey, "<redacted>").replaceAll(headerKey, "<redacted>");
   const reason = redactKey(String(error));
-  const body = error instanceof CashProbeReplyError ? error.badRequestBody : undefined;
-  return body === undefined ? reason : `${reason} | body: ${redactAttemptStderr(redactKey(body)).slice(0, 300)}`;
+  const cause: unknown = error instanceof Error ? error.cause : undefined;
+  const body = cause && typeof cause === "object" && "badRequestBody" in cause ? cause.badRequestBody : undefined;
+  return typeof body !== "string" ? reason : `${reason} | body: ${redactAttemptStderr(redactKey(body)).slice(0, 300)}`;
 }
 
 /** W1-T14016 PRIMARY CONTROL: the start in a row at which a known deployment that answers HTTP 429 pages as lost. */
@@ -492,7 +491,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
       let control = controls.get(account);
       if (!control) {
         control = probe(target.endpoint, target.key, `rmd-absent-${randomUUID()}`).then((reply) => {
-          if (reply.status === 400) throw new CashProbeReplyError(ambiguousAccount, reply.badRequestBody);
+          if (reply.status === 400) throw cashProbeReplyError(ambiguousAccount, reply.badRequestBody);
           return reply.status === 429 ? "limited" : reply.status === 404 && reply.error?.code === "DeploymentNotFound" ? "distinguishes" : "cannot-distinguish";
         });
         controls.set(account, control);
@@ -505,7 +504,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         return;
       }
       if (!reply || controlled === "limited") {
-        throw new CashProbeReplyError(ambiguousAccount, reply?.badRequestBody);
+        throw cashProbeReplyError(ambiguousAccount, reply?.badRequestBody);
       }
       if (reply.status === 404 && reply.error?.code === "DeploymentNotFound") {
         confirmedAbsentDeployments.add(name);
@@ -515,7 +514,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         deployments.push(name);
         return;
       }
-      throw new CashProbeReplyError(`deployment check returned HTTP ${reply.status} (${reply.error?.code ?? "unknown error"})`,
+      throw cashProbeReplyError(`deployment check returned HTTP ${reply.status} (${reply.error?.code ?? "unknown error"})`,
         reply.badRequestBody);
     } catch (error) {
       const reason = cashProbeFailureReason(error, target.key);
@@ -561,7 +560,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
               continue;
             }
             if (!reply || !controlConfirmsAbsence) {
-              throw new CashProbeReplyError("Foundry account cannot distinguish an absent deployment from request validation",
+              throw cashProbeReplyError("Foundry account cannot distinguish an absent deployment from request validation",
                 reply?.badRequestBody ?? control.badRequestBody);
             }
             if (reply.status === 404 && (reply.error?.code === "DeploymentNotFound" || reply.error?.type === "not_found_error")) {
@@ -572,7 +571,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
               deployments.push(name);
               continue;
             }
-            throw new CashProbeReplyError(`Foundry deployment check returned HTTP ${reply.status} (${reply.error?.code ?? reply.error?.type ?? "unknown error"})`,
+            throw cashProbeReplyError(`Foundry deployment check returned HTTP ${reply.status} (${reply.error?.code ?? reply.error?.type ?? "unknown error"})`,
               reply.badRequestBody);
           } catch (error) {
             const reason = cashProbeFailureReason(error, foundryKey);
