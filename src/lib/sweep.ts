@@ -184,8 +184,8 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunMode, riskJudgmentAtHead } from "./risk-judgment-gate.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type OutsideRunMode, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -4520,7 +4520,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     // W1-T54 (#533/#534): read rmd dep-review's dep-review.decided row for terminal-vs-hold dedup. The exit code combines hold and escalation.
     // Read the PR's own row when the list omitted its author.
-    outsideRunMode: (pr) => pr.authorLogin === undefined ? readOutsideRunModeAsync(pr.prUrl, (args) => readJsonImpl(args)) : outsideRunMode(pr.prUrl, pr.authorLogin),
+    outsideRunMode: (pr) => pr.authorLogin === undefined ? readOutsideRunModeAsync(pr.prUrl, (args) => readJsonImpl(args)) : rulingRule(pr),
     depReview: async (pr, refresh, ownRed) => {
       await observePr(pr, "review");
       await depReviewCommand(String(pr.prNumber), ["--repo", repo, ...dependabotReviewArgs(refresh, ownRed),
@@ -20702,7 +20702,7 @@ export interface SweepDeps {
   settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
    *  the judge about. Omitted, only the PRs a run handed off are asked about. */
-  outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin">) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+  outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin" | "headRefName">) => RulingRule | undefined | Promise<RulingRule | undefined>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** Bind a hosted fix to its task record, or name the branch that left the task unbound. */
   fixTaskContextFor?: (pr: OpenPrView) => { digest: string | undefined } | { unbound: string };
@@ -22254,7 +22254,7 @@ export function handedOffHeadAwaitingJudgment(
 
 /** W1-T19157 — {@link handedOffHeadAwaitingJudgment}, or that nothing but the merge gate's own rule for a pull request no run
  *  handed off holds this head: every head the gate holds as not judged is one the sweep asks the judge about. */
-async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin">,
+async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin" | "headRefName">,
   lines: ReadonlyArray<Record<string, unknown>>, outsideRuns: SweepDeps["outsideRunMode"]): Promise<string | undefined> {
   if (outsideRuns === undefined || riskJudgmentAtHead(lines, pr).state !== "not-covered") return handedOffHeadAwaitingJudgment(pr, lines);
   const mode = await outsideRuns(pr);
