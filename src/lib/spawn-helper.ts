@@ -1,5 +1,6 @@
-import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { ChildProcess, execFile, fork, spawn, type ForkOptions, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
+import { deserialize, serialize } from "node:v8";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { clockFromMillisFn, type Clock } from "./clock.js";
@@ -89,11 +90,20 @@ export function gitCommandName(args: readonly string[]): string {
   return /^[a-z][a-z-]*$/.test(args[at] ?? "") ? `git ${args[at]}` : "git";
 }
 
+export interface HelperFork {
+  child: ChildProcess;
+  via: SpawnVia;
+  reason?: string;
+  spawnSyncMs: number;
+}
+
 export interface SpawnHelper {
   readonly pid: number | undefined;
   /** Undefined while the helper can take a request; otherwise why it cannot. */
   unhealthy(): string | undefined;
   run(request: SpawnRequest): Promise<SpawnResult>;
+  /** An IPC child relayed through this process; optional for command-only helper implementations. */
+  fork?(module: string, args: readonly string[], options: ForkOptions): HelperFork;
   /** Writes the `spawn.routed` row of a spawn the caller ran directly without asking the helper, naming why. */
   noteDirect(file: string, syncMs: number, reason: string, args?: readonly string[]): void;
   stop(): void;
@@ -132,8 +142,10 @@ export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
+const v8 = require("node:v8");
 const rl = require("node:readline").createInterface({ input: process.stdin });
 const running = new Map();
+const packet = (id, event, extra = {}) => process.stdout.write(JSON.stringify({ id, event, ...extra }) + "\n");
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
 const onFiles = (req, answer) => {
   const fds = [];
@@ -153,7 +165,27 @@ rl.on("line", (line) => {
   try { req = JSON.parse(line); } catch (error) {
     return; /* Reason: the parent writes only JSON lines; a line with no id has no request to answer. */
   }
-  if (req.stop) return void running.get(req.id)?.kill("SIGTERM");
+  if (req.stop) return void running.get(req.id)?.kill(req.signal || "SIGTERM");
+  if (req.event === "send") {
+    const target = running.get(req.id);
+    if (target?.connected) target.send(v8.deserialize(Buffer.from(req.message, "base64")), (error) => {
+      if (error) packet(req.id, "error", { error: error.message });
+    });
+    return;
+  }
+  if (req.event === "fork") {
+    try {
+      const worker = cp.fork(req.module, req.args, { ...req.options, serialization: "advanced", stdio: ["ignore", "pipe", "pipe", "ipc"] });
+      running.set(req.id, worker);
+      worker.on("spawn", () => packet(req.id, "spawn", { pid: worker.pid }));
+      worker.on("message", (message) => packet(req.id, "message", { message: v8.serialize(message).toString("base64") }));
+      worker.stdout.on("data", (chunk) => packet(req.id, "stdout", { data: b64(chunk) }));
+      worker.stderr.on("data", (chunk) => packet(req.id, "stderr", { data: b64(chunk) }));
+      worker.on("error", (error) => packet(req.id, "error", { error: error.message }));
+      worker.on("close", (code, signal) => { running.delete(req.id); packet(req.id, "exit", { code, signal }); });
+    } catch (error) { /* Reason: the caller retries a refused fork directly and records this error. */ packet(req.id, "error", { error: error.message }); }
+    return;
+  }
   let child;
   let timer;
   let timedOut = false;
@@ -186,7 +218,7 @@ rl.on("line", (line) => {
   child.stdin?.on("error", () => {});
   child.stdin?.end(req.input === undefined ? undefined : Buffer.from(req.input, "base64"));
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => { for (const child of running.values()) child.kill(); process.exit(0); });
 `;
 
 const decode = (text: unknown): string => Buffer.from(String(text ?? ""), "base64").toString("utf8");
@@ -265,6 +297,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   const clock = options.clock ?? monotonicClock();
   const now = clock.now;
   const pending = new Map<number, Pending>();
+  const forks = new Map<number, (event: string, answer: Record<string, unknown>) => void>();
   let nextId = 1;
   let dead: string | undefined;
   let stopped = false;
@@ -273,14 +306,15 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   const child = atLoopPriority(() => spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
     options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] }));
   const refs = (): void => {
-    const ref = pending.size > 0 ? "ref" : "unref";
+    const ref = pending.size + forks.size > 0 ? "ref" : "unref";
     child[ref]();
     (child.stdout as unknown as { [k: string]: (() => void) | undefined } | null)?.[ref]?.();
     (child.stdin as unknown as { [k: string]: (() => void) | undefined } | null)?.[ref]?.();
   };
   const die = (why: string): void => {
     dead ??= why;
-    inFlight += pending.size;
+    inFlight += pending.size + forks.size;
+    for (const receive of [...forks.values()]) receive("lost", { error: dead });
     for (const [id, waiting] of pending) {
       pending.delete(id);
       waiting.resolve({ exitCode: null, signal: null, stdout: "", stderr: "", error: "helper_died_in_flight",
@@ -303,11 +337,15 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   child.stdin?.on("error", (error) => die(`helper_stdin_closed: ${String(error?.message ?? error).slice(0, 120)}`));
   if (child.stdout) {
     createInterface({ input: child.stdout }).on("line", (line) => {
-      let answer: { id?: number; code?: unknown; signal?: unknown; timedOut?: unknown; stdout?: string; stderr?: string };
+      let answer: { event?: string; id?: number; code?: unknown; signal?: unknown; timedOut?: unknown; stdout?: string; stderr?: string };
       try { answer = JSON.parse(line); } catch (error) {
         // Reason: an unreadable answer means the protocol is lost; every waiting request is failed and named.
         die(`helper_garbled: ${String((error as Error)?.message ?? error).slice(0, 80)}`);
         child.kill(); // Nothing reads its answers any more.
+        return;
+      }
+      if (answer.event) {
+        forks.get(Number(answer.id))?.(answer.event, answer as Record<string, unknown>);
         return;
       }
       const waiting = pending.get(Number(answer.id));
@@ -364,6 +402,92 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
       }), request, by);
+    },
+    fork(module, args, options) {
+      const began = performance.now();
+      const proxy = new ChildProcess();
+      Object.assign(proxy, { spawnfile: process.execPath, spawnargs: [process.execPath, ...(options.execArgv ?? []), module, ...args] });
+      const result: HelperFork = { child: proxy, via: "helper", spawnSyncMs: 0 };
+      const id = nextId++;
+      let actual: ChildProcess | undefined;
+      let acknowledged = false;
+      let ended = false;
+      let cancelled: NodeJS.Signals | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const queued: unknown[] = [];
+      const write = (value: Record<string, unknown>): void => { child.stdin?.write(`${JSON.stringify({ id, ...value })}\n`); };
+      const release = (): void => { clearTimeout(timer); forks.delete(id); refs(); };
+      const fallback = (reason: string): void => {
+        release();
+        if (cancelled) { ended = true; queueMicrotask(() => proxy.emit("exit", null, cancelled)); return; }
+        result.via = "direct";
+        result.reason = reason;
+        const before = performance.now();
+        try {
+          actual = fork(module, [...args], options);
+          for (const event of ["spawn", "message", "error", "exit"] as const) {
+            actual.on(event, (...values: unknown[]) => { Object.assign(proxy, { pid: actual?.pid }); proxy.emit(event, ...values); });
+          }
+          Object.assign(proxy, { pid: actual.pid });
+          for (const message of queued) actual.send(message as Parameters<ChildProcess["send"]>[0]);
+        } catch (error) {
+          // Reason: a refused direct fork has no exit event; the oracle settles its slice from this error.
+          queueMicrotask(() => proxy.emit("error", error));
+        }
+        result.spawnSyncMs += performance.now() - before;
+      };
+      proxy.send = ((message: unknown) => {
+        if (actual) return actual.send(message as Parameters<ChildProcess["send"]>[0]);
+        if (ended || cancelled) return false;
+        if (acknowledged) write({ event: "send", message: serialize(message).toString("base64") });
+        else queued.push(message);
+        return true;
+      }) as ChildProcess["send"];
+      proxy.kill = ((signal: NodeJS.Signals = "SIGTERM") => {
+        cancelled = signal;
+        if (actual) return actual.kill(signal);
+        write({ stop: true, signal });
+        return true;
+      }) as ChildProcess["kill"];
+      forks.set(id, (event, answer) => {
+        if (ended) return;
+        if (event === "spawn") {
+          acknowledged = true;
+          clearTimeout(timer);
+          Object.assign(proxy, { pid: Number(answer.pid) });
+          proxy.emit("spawn");
+          if (cancelled) proxy.kill(cancelled);
+          else for (const message of queued) proxy.send(message as Parameters<ChildProcess["send"]>[0]);
+          queued.length = 0;
+        } else if (event === "message") proxy.emit("message", deserialize(Buffer.from(String(answer.message), "base64")));
+        else if (event === "stdout" || event === "stderr") process[event].write(Buffer.from(String(answer.data), "base64"));
+        else if (event === "exit") {
+          ended = true;
+          release();
+          proxy.emit("exit", answer.code, answer.signal);
+        } else if (event === "error" || event === "lost") {
+          const reason = `helper_fork_failed: ${String(answer.error)}`;
+          if (!acknowledged) { fallback(reason); return; }
+          ended = true;
+          release();
+          // The helper's channel is gone; end the read-only slice, never leave it waiting for a message.
+          if (event === "lost" && proxy.pid) {
+            try { process.kill(proxy.pid); } catch (error) { /* Reason: the helper is lost; retain the failed cleanup beside its cause. */ result.reason = `${reason}; child_kill: ${String(error)}`; }
+          }
+          proxy.emit("error", new Error(reason));
+          proxy.emit("exit", null, null);
+        }
+      });
+      const why = unhealthy();
+      if (why) queueMicrotask(() => fallback(why));
+      else {
+        refs();
+        // Bound an alive but unresponsive helper too. A late fork is cancelled before falling back.
+        timer = setTimeout(() => { write({ stop: true }); fallback("helper_fork_ack_timeout"); }, 5_000);
+        write({ event: "fork", module, args, options: { execArgv: options.execArgv, cwd: options.cwd, env: options.env ?? process.env } });
+      }
+      result.spawnSyncMs += performance.now() - began;
+      return result;
     },
     noteDirect: (file, syncMs, reason, args) => row(file, { via: "direct", sync_ms: syncMs, reason }, args, options.caller?.()),
     stop() {
