@@ -383,6 +383,7 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
     const claim = await postReviewPending({
       owner, repo, sha: headSha, taskId, runId, ledgerPath, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
       fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), standDownOnMovedHead: true,
+      fetchStatus: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }),
     });
     claimed = claim.posted;
     // W1-T12053: a kept verdict was posted or is still held, so nothing is left to re-check.
@@ -5468,7 +5469,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }));
       // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
       const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
         : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined

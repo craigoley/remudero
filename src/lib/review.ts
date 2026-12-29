@@ -15584,7 +15584,7 @@ export interface PostReviewPendingOpts {
   standDownOnMovedHead?: boolean;
   /** W1-T17997/W1-T18278: a pass posted by another reviewer since `sinceMs` stays if `trusted` accepts it; asked only for a newer success. */
   keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
-  /** Combined commit-status reader; the default observes claims from every host. */
+  /** Combined commit-status reader. A second call rechecks publication under the status lock. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
   post?: PostReviewStatusGuardedOpts["post"];
@@ -15724,16 +15724,15 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   };
   // One read of the head's statuses serves both questions below; a read that failed is made again by the second.
   let combinedStatus: Array<{ context?: string; state?: string; description?: string; created_at?: string }> | undefined;
-  const readFreshStatuses = async (): Promise<NonNullable<typeof combinedStatus>> => {
-    const args = combinedStatusRestArgs(opts.owner, opts.repo, opts.sha);
-    const raw = await (opts.fetchStatus === undefined ? ghJsonAsync(args, undefined, undefined, { fresh: true })
-      : opts.fetchStatus(args)) as { statuses?: NonNullable<typeof combinedStatus> } | null;
+  const readStatuses = async (fetchStatus: GhApiFetcher): Promise<NonNullable<typeof combinedStatus>> => {
+    const raw = await fetchStatus(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as
+      { statuses?: NonNullable<typeof combinedStatus> } | null;
     if (!raw || !Array.isArray(raw.statuses) || raw.statuses.some(status => !status || typeof status.context !== "string")) {
       throw new Error("combined commit status has no readable statuses array");
     }
     return raw.statuses;
   };
-  const readCombinedStatus = async () => combinedStatus ??= await readFreshStatuses();
+  const readCombinedStatus = async () => combinedStatus ??= await readStatuses(opts.fetchStatus ?? ghJson);
   /** W1-T18025: the run the live status says has ended. An unread status is no proof of an end, so the claim then holds and says so. */
   let liveStatusUnread: string | undefined;
   const liveEndedRun = async (): Promise<string | undefined> => {
@@ -15892,7 +15891,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       const rivalRuns = liveReviewHeadHolders(opts.ledgerPath, opts.sha, { prUrl: opts.prUrl })
         .map((hold) => hold.run_id).filter((runId) => runId !== opts.runId);
       if (rivalRuns.length === 0) return undefined;
-      const current = (await readFreshStatuses()).find((status) => status.context === REVIEW_CONTEXT);
+      const fetchFresh: GhApiFetcher = opts.fetchStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }));
+      const current = (await readStatuses(fetchFresh)).find((status) => status.context === REVIEW_CONTEXT);
       if (current?.state !== "pending" || current.description === liveStatus.description) return undefined;
       const writer = reviewLiveStatusWriterRun(current.description);
       if (writer !== undefined && reviewStatusEndedRun(current.description) !== writer && rivalRuns.includes(writer)) {
