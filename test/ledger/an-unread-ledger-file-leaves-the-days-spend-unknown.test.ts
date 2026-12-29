@@ -66,5 +66,5 @@ test("W1-T19745: archives merged into one during the read are found in their mer
     return answer;
   });
   assert.deepEqual(day.rows.map((r) => r.run_id), ["R1", "R2", "R3"]);
-  assert.deepEqual(seen, [sources, []]);
+  assert.deepEqual(seen, [[]], "W1-T19763: the first read finds the merged file itself");
 });
