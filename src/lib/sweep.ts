@@ -25462,6 +25462,7 @@ class LaneChildPids extends Set<number> {
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
+  onAbandon?: () => void;
   latePlanClassification?: true;
   // W1-T16971: the mutex key this attempt claimed. A later view can name another one, since a body edit changes the key.
   reviewKey?: string;
@@ -25699,9 +25700,11 @@ export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: num
 
 /** W1-T11340: forget an aborted review that never settled, so a restart drain and the review count stop waiting on it. */
 export function abandonInProcessReview(settled: Promise<void>): void {
+  const review = inFlightReviewRuns.get(settled);
   releaseLaneDecisionLocks(inFlightReviewStops.get(settled)?.signal); // W1-T16241: one it took after its abort
   if (inFlightReviewRuns.has(settled)) reviewLaneTransition(() => inFlightReviewRuns.delete(settled));
   inFlightReviewStops.delete(settled);
+  review?.onAbandon?.();
 }
 
 /** W1-T18594: each review of this process, with every head it holds and when it was admitted. */
@@ -37477,7 +37480,7 @@ async function runSweepPinned(
   const workerCount = Math.min(Math.max(poolWidth, codeLane.jobs.some(carriesOver) ? 1 : 0), codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
-    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
+    beforeStart?: SweepDeps["beforeLightReviewStart"], onAbandon?: () => void): Promise<void> => {
     const { pr } = job;
     const phase = (value: string): void => {
       if (!value.startsWith("plan-only:")) {
@@ -37500,6 +37503,7 @@ async function runSweepPinned(
         () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+      onAbandon,
     });
   };
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
@@ -37611,7 +37615,10 @@ async function runSweepPinned(
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
-        }, recheckOrdinaryRoom).finally(phases.done);
+        }, recheckOrdinaryRoom, countReviewSlots ? () => {
+          phases.done();
+          release();
+        } : undefined).finally(phases.done);
         const work = countReviewSlots ? tracked.finally(release) : tracked;
         if (written) {
           await handOffReview(job.index, written, work);
