@@ -614,7 +614,7 @@ test("W1-T952: removing the diagnostics call fails the refusal test", () => {
   const shadowRoot = mkdtempSync(join(repoRoot, "test", "mutants-"));
   let childResult: ReturnType<typeof spawnSync> | undefined;
   try {
-    const tracked = execFileSync("git", ["-C", repoRoot, "ls-files"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })
+    const tracked = execFileSync("git", ["-C", repoRoot, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 })
       .split("\n")
       .filter((rel) => rel.length > 0);
     for (const rel of tracked) {

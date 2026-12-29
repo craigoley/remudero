@@ -49,7 +49,7 @@ test("W1-T2680 (acceptance 1): the verb lists census suites for a changed-file s
   for (const p of listed) assert.match(p, /^test\/.+\.test\.ts$/, "repo-relative test paths, POSIX separators");
   assert.deepEqual([...listed].sort(), listed, "sorted, so a caller diffing two runs sees real change");
   // CONTROL against the vacuous direction: it must not simply be every suite in the directory.
-  const everySuite = execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8" })
+  const everySuite = execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n").filter(Boolean).length;
   assert.ok(everySuite > 900, `control: the repo really does have a large test dir (${everySuite})`);
   assert.ok(listed.length < everySuite / 3, `handing back ${listed.length} of ${everySuite} would be the whole directory, which is the same as no answer`);

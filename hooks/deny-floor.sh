@@ -156,7 +156,8 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
         if (S && c == "`") { if (nf && fk[nf] == "B") leave(); else enter("B", 0); continue }
         if (S && c == ")" && nf && fk[nf] == "P") { if (fd[nf] == 0) { leave(); continue } fd[nf]-- }
         if (S && c == "(" && nf && fk[nf] == "P") fd[nf]++
-        if (c == "|") { if (substr(L, i + 1, 1) == "|") { flush("-"); i++ } else flush("|"); continue }
+        if (c == "|") { if (substr(L, i + 1, 1) == "|") { flush("-"); i++ } else { flush("|"); if (R && substr(L, i + 1, 1) == "&") i++ } continue }
+        if (R && c == "(" && sep == "|" && !segn && !have) continue
         if (c == ";" || c == "&" || c == "(" || c == ")" || c == "`") { if (c == "&" && substr(L, i + 1, 1) == "&") i++; flush("-"); continue }
         tok = tok c; have = 1
       }
@@ -1375,12 +1376,24 @@ hr_env_check() {  # inspect env argv, expanding split-string options as literal 
   return 0
 }
 hr_check() {  # $1 = shell text, $2 = local|host, $3 = depth
-  local hr_line hr_prev="" token_mode=0
+  local hr_line hr_prev="" token_mode=0 hr_piped="" hr_bodies="" hr_rest_line
   if [ "$2" = local ]; then token_mode=R; fi
   [ "$3" -le 4 ] || return 0
   while IFS= read -r hr_line; do
+    case "$hr_line" in
+      '|'*) case "$hr_prev" in $'-\037}'*) hr_piped="$hr_bodies" ;; esac ;;
+      *) hr_piped="" ;;
+    esac
     hr_segment "$hr_line" "$hr_prev" "$2" "$3"
     hr_prev="$hr_line"
+    # A heredoc belongs to its own command; every shell further down the same pipeline may run its text.
+    # A { } group writes the text of any command in it, so what follows its } gets every heredoc so far.
+    hr_rest_line="$hr_line"
+    while [ "$hr_rest_line" != "${hr_rest_line#*$'\037\036'}" ]; do
+      hr_rest_line="${hr_rest_line#*$'\037\036'}"
+      hr_bodies="$hr_bodies"$'\037'"${hr_rest_line%%$'\037'*}"
+      hr_piped="$hr_piped"$'\037'"${hr_rest_line%%$'\037'*}"
+    done
   done < <(printf '%s\n' "$1" | hr_tokens "$token_mode")
   return 0
 }
@@ -1734,6 +1747,12 @@ hr_segment() {  # $1 = one hr_tokens line, $2 = the previous line, $3 = local|ho
           --*) ;;
           -*c*) hr_check "$(hr_decode "${t[$i]-}")" "$3" $(( $4 + 1 )); i=$((i + 1)) ;;
         esac
+      done
+      while [ -n "$hr_piped" ]; do
+        hr_piped="${hr_piped#$'\037'}"
+        w="${hr_piped%%$'\037'*}"
+        hr_piped="${hr_piped#"$w"}"
+        hr_check "$(hr_decode "${w#$'\034'}")" "$3" $(( $4 + 1 ))
       done ;;
     eval) hr_check "$(hr_decode "$(hr_rest)")" "$3" $(( $4 + 1 )) ;;
   esac

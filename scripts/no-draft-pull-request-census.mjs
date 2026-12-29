@@ -47,7 +47,7 @@ export function findDraftPullRequestCreators(root, files, read = (p) => readFile
 }
 
 export function trackedFiles(root) {
-  return execFileSync("git", ["-C", root, "ls-files", "--", ...SCANNED_ROOTS], { encoding: "utf8" })
+  return execFileSync("git", ["-C", root, "ls-files", "--", ...SCANNED_ROOTS], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((p) => p.length > 0);
 }

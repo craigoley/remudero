@@ -47,7 +47,7 @@ const EXCLUDED_MODULES = new Set(["src/lib/authority.ts", "src/lib/live-write-gu
 const SRC_TS_RE = /^src\/.*\.ts$/;
 
 function trackedSrcFiles(): string[] {
-  return execFileSync("git", ["-C", REPO_ROOT, "ls-files"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })
+  return execFileSync("git", ["-C", REPO_ROOT, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter(Boolean)
     .filter((p) => SRC_TS_RE.test(p) && !EXCLUDED_MODULES.has(p));
@@ -195,7 +195,7 @@ function undeclaredChildCallers(rows: readonly CallerRowShape[], files: readonly
 }
 
 function trackedAllSrcFiles(): string[] {
-  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", "src/"], { encoding: "utf8" })
+  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", "src/"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\0")
     .filter(Boolean);
 }
