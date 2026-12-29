@@ -2008,11 +2008,11 @@ export function cappedReason(
     .join(",");
 }
 
-/** Exactly delimiter-wrapped `grep:` pattern (W1-T2544): without `-F` the delimiters become required text. Only a simple matching pair. Traps: #3356, #3413. */
+/** Detect a simple matching pair of delimiters around a `grep:` pattern, with an optional trailing comma. */
 export function wrappedGrepPattern(proof: string): { delimiter: string; bare: string } | undefined {
   const m = /^\s*grep:\s*(.+?)\s+in\s+\S+\s*$/.exec(proof ?? "");
   if (!m) return undefined;
-  const pattern = m[1].trim();
+  const pattern = m[1].trim().replace(/,$/, "");
   for (const d of ["`", '"', "'"]) {
     if (pattern.length > 2 && pattern.startsWith(d) && pattern.endsWith(d)) {
       const bare = pattern.slice(1, -1);
