@@ -7,6 +7,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView } from "#src/lib/sweep.js";
 import { reviewStateFromRollup } from "#src/lib/tick-read-worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { ghJsonAsync } from "#src/lib/github-transport.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const RUN = "review-PR19928-1798557911467";
@@ -21,6 +22,7 @@ type Scenario = {
   historyUnreadable?: boolean;
   postFails?: boolean;
   takenOver?: boolean;
+  fetchPublisher?: boolean;
 };
 
 async function refuse(t: TestContext, scenario: Scenario = {}) {
@@ -43,6 +45,10 @@ async function refuse(t: TestContext, scenario: Scenario = {}) {
     claimLost: async () => scenario.takenOver ? "new-review" : undefined,
     fetchLifecycle: () => ({ merged: false, closed: false }),
     retireOnSubjectChange: {},
+    ...(scenario.fetchPublisher ? { fetchPublisher: (args: string[], onRateLimit?: unknown) => {
+      assert.equal(onRateLimit, undefined, "release options must not become a rate-limit callback");
+      return ghJsonAsync(args, undefined, undefined, { fresh: true });
+    } } : {}),
     post: () => assert.fail("a stale terminal verdict must stay unpublished"),
   });
   const posts = shim.calls().filter(call => call.includes(`statuses/${HEAD}`));
@@ -75,6 +81,11 @@ test("W1-T19928: fix-lane-blocked-past-slo-review-failed-reviewer-code-sha-is-ma
     reviewerCodeRecovery: { loadedCodeSha: MAIN, isLoadedCodeAtOrAfter: () => true },
   }, DEFAULT_SWEEP_POLICY));
   assert.deepEqual(reviews, [HEAD], "the fresh fleet retries the released head automatically");
+  await t.test("the publisher fetcher receives its own argument contract", async st => {
+    const injected = await refuse(st, { fetchPublisher: true });
+    assert.equal(injected.refusal?.claim_released, true);
+    assert.equal(injected.posts.length, 1);
+  });
 });
 
 test("W1-T19928: fix-lane-blocked-past-slo-review-failed-reviewer-code-sha-is-materially-behind-origin-mai leaves other blockers held", async (t) => {

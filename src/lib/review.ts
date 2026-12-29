@@ -14734,7 +14734,8 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
       owner: opts.owner, repo: opts.repo, sha: opts.sha, taskId: opts.taskId, runId: opts.runId,
       ledgerPath: opts.ledgerPath, withheld: freshnessRefusal,
       claimLost: opts.claimLost ?? (async () => undefined), renewToken: opts.renewToken, lockOpts: opts.lockOpts,
-      io: { read: opts.fetchPublisher, post: opts.retireOnSubjectChange?.post },
+      io: { read: opts.fetchPublisher ? (args) => opts.fetchPublisher!(args) : undefined,
+        post: opts.retireOnSubjectChange?.post },
     }) : undefined;
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
