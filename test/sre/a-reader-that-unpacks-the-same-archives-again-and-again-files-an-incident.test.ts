@@ -49,6 +49,11 @@ test("W1-T19706: a first read after a start and a reader that has stopped file n
   assert.deepEqual(found(rows(14, 4, { "daemon.ts#boot": 5 * LINE })), [], "a full read that is over in minutes");
   assert.deepEqual(found(rows(174, 24, { "run-task.mjs#readGolden": 7 * LINE })), [], "nothing in the last 15 minutes");
   assert.deepEqual(found(rows(174, 4, { "digest:kept": 0.9 * LINE, "digest:other": 0.9 * LINE })), [], "two readers are not added up");
+  // The one that was busy has stopped and the one that is busy has just started: neither held the line for three hours.
+  const stopped = rows(174, 24, { "run-task.mjs#readGolden": 7 * LINE });
+  assert.deepEqual(found([...stopped, ...rows(14, 4, { "daemon.ts#boot": 2 * LINE })]), [], "a stopped reader beside a first read");
+  const holding = found([...stopped, ...rows(174, 4, { "run-task.mjs#report": 1.2 * LINE })]);
+  assert.match(holding[0]!.message, /by reader: run-task\.mjs#report=3\.6; line/, "only the reader that still reads is named");
   assert.deepEqual(found([{ ts: new Date(NOW - MINUTE).toISOString(), step: LEDGER_ROTATION_READS_STEP, sites: [null, { site: 1 }] }]), []);
 });
 

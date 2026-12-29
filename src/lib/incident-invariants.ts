@@ -41,6 +41,8 @@ export type IncidentInvariantRow = Record<string, unknown>;
 interface RuleVerdict {
   bad: boolean;
   message: string;
+  /** Which ones of many are over the line, for a rule that names them. */
+  subjects?: ReadonlySet<string>;
 }
 
 /** A firing rule, ready to become an `incident.event` ledger row (design: "name is the rule id,
@@ -59,8 +61,9 @@ interface InvariantRule {
   /** W1-T8233: the ledger steps `bad` reads. A census asserts each has a writer outside this module, so a
    *  rule can never again watch a step nothing writes. */
   inputs: readonly string[];
-  /** `windowMs` is the width of the window it is given, for a rule that bounds a rate. */
-  bad: (window: readonly IncidentInvariantRow[], windowMs: number) => RuleVerdict;
+  /** `windowMs` is the width of the window it is given, for a rule that bounds a rate. `among` is what the short window's
+   *  verdict named (`subjects`), given with the long window: a rule about one of many finds the same one in both. */
+  bad: (window: readonly IncidentInvariantRow[], windowMs: number, among?: ReadonlySet<string>) => RuleVerdict;
 }
 
 function numberField(row: IncidentInvariantRow, key: string): number {
@@ -150,7 +153,8 @@ const LEDGER_ROTATION_READS_STEP = "ledger.rotation_reads";
 /**
  * PRIMARY CONTROL (W1-T19706): the packed archive bytes one reader may unpack in an hour, held for three hours. REPLAYED on the
  * 3,014 rows of 2026-12-21 06:30Z to 12-28 23:13Z: ten readers pass it, and none from 12-24 04:20Z to 12-27 23:10Z. The worst (26 GiB
- * in one hour) would have been named on 12-28 at 05:20Z, twelve hours before its fix.
+ * in one hour) would have been named on 12-28 at 05:20Z, twelve hours before its fix. One full read was 2 to 5 GiB in those rows,
+ * so the first one after a start stays under the 9 GiB of three hours.
  */
 export const LEDGER_REREAD_BYTES_PER_HOUR = 3 * 2 ** 30;
 /** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
@@ -445,7 +449,7 @@ const RULES: readonly InvariantRule[] = [
     // miss a minute; the monitor asks every minute.
     longMs: 3 * 60 * 60_000,
     inputs: [LEDGER_ROTATION_READS_STEP],
-    bad: (window, windowMs) => {
+    bad: (window, windowMs, among) => {
       const packed = new Map<string, number>();
       for (const row of window) {
         for (const read of Array.isArray(row.sites) ? (row.sites as Array<Record<string, unknown> | null>) : []) {
@@ -454,10 +458,11 @@ const RULES: readonly InvariantRule[] = [
         }
       }
       const hours = windowMs / (60 * 60_000);
-      const over = [...packed].filter(([, bytes]) => bytes >= LEDGER_REREAD_BYTES_PER_HOUR * hours).sort((a, b) => b[1] - a[1]);
+      const over = [...packed].filter(([site, bytes]) => bytes >= LEDGER_REREAD_BYTES_PER_HOUR * hours && among?.has(site) !== false).sort((a, b) => b[1] - a[1]);
       const named = over.slice(0, 3).map(([site, bytes]) => `${site}=${(bytes / 2 ** 30 / hours).toFixed(1)}`).join(", ");
       return {
         bad: over.length > 0,
+        subjects: new Set(over.map(([site]) => site)),
         message: `log archives are unpacked again and again; packed GiB an hour by reader: ${named}; line: ${LEDGER_REREAD_BYTES_PER_HOUR / 2 ** 30}`,
       };
     },
@@ -599,8 +604,8 @@ export function evaluateIncidentInvariants(
     const shortMs = rule.longMs / 12;
     // W1-T13828: a rule reads only its declared inputs, so each window scans those rows, not the whole tail.
     const inputs = rows.filter((row) => stepMatches(row.step, rule.inputs));
-    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs);
     const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs), shortMs);
+    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs, short.subjects);
     if (long.bad && short.bad) {
       findings.push({ ruleId: rule.id, message: long.message, longMs: rule.longMs, shortMs });
     }
