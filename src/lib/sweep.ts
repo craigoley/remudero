@@ -21083,7 +21083,7 @@ export interface SweepDeps {
    *  bare, so every disposition it gates recorded one generic sentence — not legible for a
    *  `post-review` that was eligible and merely lost this pass's admission. Consulted ONLY after a
    *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs.
-   *  W1-T19655: a review the pass did not admit also names its hold class through `recordHoldClass`. */
+   *  W1-T19655: a review held from admission names its hold class through `recordHoldClass`. */
   standDownReasonFor?: (d: Disposition, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T9569: set only by a review-only light pass; every `sweep.disposed` row it writes carries it. */
   lightPassScope?: LightPassScopeName;
@@ -40369,33 +40369,32 @@ async function runSweepLightPassCore(
               // eligible and lost this pass's bounded admission — a different event from a lane the light pass never runs, and both used to write the same sentence.
               standDownReasonFor: (d, recordHoldClass) => {
                 if (!isReviewLaneDisposition(d)) return baseStandDownReasonFor?.(d, recordHoldClass);
-                // W1-T19655: each review arm names its hold class beside the unchanged reason text.
-                const held = (holdClass: ReviewHoldClass, reason: string): string => {
+                // W1-T19655: the class follows the branch that writes the hold; the sentence below is unchanged.
+                const hold = (holdClass: ReviewHoldClass, text: string): string => {
                   recordHoldClass?.(holdClass);
-                  return reason;
+                  return text;
                 };
-                if (latchHeld.has(pr.prNumber)) return held("restart", latchHoldReason());
+                if (latchHeld.has(pr.prNumber)) return hold("other", latchHoldReason());
                 // W1-T7955: the review is running, admitted by an overlapping light pass.
                 if (heldElsewhere.has(lightPassHeadKey(pr))) {
-                  return held("other", "review already in flight for this head (admitted by an overlapping light pass)");
+                  return hold("other", "review already in flight for this head (admitted by an overlapping light pass)");
                 }
                 const wait = taskHoldWait(pr) ?? eligibilityRefreshWait(pr);
-                if (wait !== undefined) return held("other", wait);
+                if (wait !== undefined) return hold("other", wait);
                 if ((pr as SweepPrView).requeueHoldUnread !== undefined) {
-                  return held("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
+                  return hold("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
                 }
-                if (planLaneEvidencePending(pr)) return held("other", PLAN_LANE_EVIDENCE_WAIT);
-                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return held("restart", latchHoldReason());
+                if (planLaneEvidencePending(pr)) return hold("other", PLAN_LANE_EVIDENCE_WAIT);
+                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return hold("other", latchHoldReason());
                 if (reviewsInPlanLane(pr)) {
-                  return held("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
+                  return hold("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
                 }
                 // W1-T17054: the admission bound may still have room when a build holds a re-review.
-                if (heldForBuild.has(pr.prNumber)) return held("build-memory", RE_REVIEW_HELD_FOR_BUILD_REASON);
-                recordHoldClass?.("capacity");
-                return `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
+                if (heldForBuild.has(pr.prNumber)) return hold("build-memory", RE_REVIEW_HELD_FOR_BUILD_REASON);
+                return hold("capacity", `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
                   inFlightNote(reviewsInFlight) +
                   (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
-                  needsPersonNote(pr, selectionLedgerLines);
+                  needsPersonNote(pr, selectionLedgerLines));
               },
             };
       if (carryOverNumbers.has(pr.prNumber)) {
