@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { classifyGateRepair, gateGardenSpec, gateRepairCandidates, loadGateProbes, loadGateRepairObservations,
+  type GateRepairClass, type GateRepairPair, type GateRepairRule } from "#src/lib/gate-gardener.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const file = "src/lib/repair.ts";
+const owned = "src/lib/gate.ts";
+const rule: GateRepairRule = { gate: "census", recognizer: owned, symbol: "census", ownFiles: [owned], gateRegex: /oldName/g };
+const pair: GateRepairPair = { pr: 42, gate: rule.gate, state: "repaired", redSha: "red", greenSha: "green", repairFiles: [file] };
+const renamed = "@@ -1 +1 @@\n-oldName();\n+newName();";
+const diff = `diff --git a/${file} b/${file}\n${renamed}`;
+const retained = "newName();\nfunction otherScope(oldName: () => void) { oldName(); }\n";
+const removed = 'newName();\nconst alias = oldName;\nconst text = "oldName"; // oldName()\n';
+
+test("W1-T19463 criterion 1: a rename whose old name still appears in the repaired file is genuine, not a rename-dodge", () => {
+  const repairSources = new Map([[file, retained]]);
+  assert.equal(classifyGateRepair(pair, diff, rule.ownFiles, rule.gateRegex, repairSources), "genuine");
+  const events: string[] = [];
+  assert.deepEqual(gateRepairCandidates([{ pair, repairDiff: diff, repairSources }], [rule], [], step => events.push(step)), []);
+  assert.deepEqual(events, []);
+});
+
+test("W1-T19463 criterion 2: a rename whose old name is gone from the repaired file is still a rename-dodge", async () => {
+  const loader = repairLoader([{ filename: file, patch: renamed }], () => contents(removed));
+  const [observation] = await loader.read();
+  assert.ok(observation);
+  assert.equal(observation.repairSources?.get(file), removed);
+  assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "rename-dodge");
+});
+
+test("W1-T19463 criterion 3: a diff-only rename with no repaired-tree sources is still a rename-dodge", () => {
+  assert.equal(classifyGateRepair(pair, diff, rule.ownFiles, rule.gateRegex), "rename-dodge");
+  assert.equal(classifyGateRepair(pair, diff, rule.ownFiles, rule.gateRegex, new Map([[owned, retained]])), "rename-dodge");
+  assert.equal(classifyGateRepair(pair, diff, rule.ownFiles, rule.gateRegex, new Map([[file, retained]])), "genuine");
+});
+
+test("token-dodge, baseline-only, off-subject and genuine classifications are preserved", () => {
+  const token = '-const name = "oldName";\n+const name = ["old", "Name"].join("");';
+  const tokenHunk = `@@ -5 +5 @@\n${token}`;
+  const repairs: Array<[GateRepairPair, string, GateRepairClass]> = [
+    [pair, token, "token-dodge"],
+    [pair, `${diff}\n${tokenHunk}`, "token-dodge"],
+    [{ ...pair, repairFiles: [owned] }, diff, "baseline-only"],
+    [{ ...pair, triggered: false }, diff, "off-subject"],
+    [pair, `${diff}\n@@ -5 +5 @@\n-fn(oldName);\n+unrelated();`, "genuine"],
+  ];
+  for (const [repair, patch, expected] of repairs) {
+    assert.equal(classifyGateRepair(repair, patch, rule.ownFiles, rule.gateRegex), expected);
+    assert.equal(classifyGateRepair(repair, patch, rule.ownFiles, rule.gateRegex, new Map([[file, retained]])), expected);
+  }
+});
+
+function contents(source: string) {
+  return { encoding: "base64", content: Buffer.from(source).toString("base64") };
+}
+
+function repairLoader(files: readonly { filename: string; patch: string }[], readContents: () => unknown) {
+  const contentReads: string[] = [], events: string[] = [];
+  const ghJson = async (args: string[]): Promise<unknown> => {
+    const path = args[1] ?? "";
+    if (args[0] === "repo") return { nameWithOwner: "o/r" };
+    if (path.includes("/pulls?")) return [{ number: pair.pr, base: { sha: "base" } }];
+    if (path.includes(`/pulls/${pair.pr}/commits?`)) return [{ sha: pair.redSha }, { sha: pair.greenSha }];
+    if (path.endsWith("/check-runs?per_page=100")) return { check_runs: [{ id: 7, name: rule.gate, status: "completed",
+      conclusion: path.includes(`/commits/${pair.redSha}/`) ? "failure" : "success" }] };
+    if (path.endsWith("/status")) return { statuses: [] };
+    if (path.endsWith(`/compare/${pair.redSha}...${pair.greenSha}`)) return { files };
+    if (path.endsWith(`/compare/base...${pair.redSha}`)) return { merge_base_commit: { sha: "base" }, files: [] };
+    if (path.includes("/contents/")) {
+      contentReads.push(path);
+      return readContents();
+    }
+    assert.fail(`unexpected GitHub read: ${args.join(" ")}`);
+  };
+  const ghText = async (args: string[]) => assert.fail(`unexpected GitHub text read: ${args.join(" ")}`);
+  return { contentReads, events, read: () => loadGateRepairObservations([rule], { ghJson, ghText }, step => events.push(step)) };
+}
+
+test("W1-T19463 criterion 5: the loader reads the green-sha contents of a non-owned file with a gated removed line", async t => {
+  const repairedFile = "src/lib/repair example.ts";
+  const loader = repairLoader([
+    { filename: owned, patch: renamed },
+    { filename: "src/lib/unrelated.ts", patch: "@@ -1 +1 @@\n-other();\n+oldName();" },
+    { filename: repairedFile, patch: `${renamed}\n@@ -5 +5 @@\n-oldName(1);\n+newName(1);` },
+  ], () => contents(retained));
+  const observations = await loader.read();
+  assert.deepEqual(loader.contentReads, [`repos/o/r/contents/src/lib/repair%20example.ts?ref=${pair.greenSha}`]);
+  assert.deepEqual(observations.map(observation => observation.repairSources), [new Map([[repairedFile, retained]])]);
+
+  const { dir } = ownedFixtureDir(t, "gate-rename-dodge");
+  for (const folder of [".github/workflows", "scripts", "learnings"]) mkdirSync(join(dir, folder), { recursive: true });
+  for (const path of ["scripts/source-size-baseline.json", "scripts/learnings-budget-baseline.json"]) writeFileSync(join(dir, path), "{}\n");
+  writeFileSync(join(dir, ".github/workflows/ci-gate.yml"), "jobs:\n  ci-gate:\n    env:\n      REQUIRED: '[]'\n      ADVISORY: '[]'\n");
+  for (const kind of ["defuse", "compress"]) writeFileSync(join(dir, `GATE_OFF-${kind}`), "");
+  const spec = gateGardenSpec({ repoRoot: dir, stateDir: dir, log: step => loader.events.push(step),
+    openWorkspace: () => assert.fail("inventory must not open a workspace") }, await loadGateProbes(REPO_ROOT), {
+    repairRules: [rule], repairObservations: () => observations, openOrigins: () => [],
+  });
+  const inventory = spec.inventory();
+  assert.deepEqual(spec.metric?.(inventory, "false-positive"), { trials: 1, successes: 1 });
+  assert.deepEqual(inventory.candidates, []);
+  assert.deepEqual(loader.events, []);
+});
+
+test("W1-T19463 criterion 6: a pair whose only repaired file is the gate's own reads no repaired-tree contents", async () => {
+  const loader = repairLoader([{ filename: owned, patch: renamed }], () => assert.fail("owned file read"));
+  const [observation] = await loader.read();
+  assert.ok(observation);
+  assert.deepEqual(loader.contentReads, []);
+  assert.deepEqual(observation.repairSources, new Map());
+  assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "baseline-only");
+});
+
+test("W1-T19463 criterion 7: an unreadable repaired-tree file rejects the pass instead of classifying the pair", async () => {
+  const failure = new Error("gh: upstream object Not Found (HTTP 502)");
+  const loader = repairLoader([{ filename: file, patch: renamed }], () => { throw failure; });
+  await assert.rejects(loader.read(), error => error === failure);
+  assert.deepEqual(loader.events, []);
+});
+
+test("a green-tree 404 is recorded as an absent file", async () => {
+  const loader = repairLoader([{ filename: file, patch: "@@ -1 +0,0 @@\n-oldName();" }], () => {
+    throw new Error("gh: Not Found (HTTP 404)");
+  });
+  const [observation] = await loader.read();
+  assert.ok(observation);
+  assert.deepEqual(observation.repairSources, new Map([[file, null]]));
+  assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "genuine");
+});

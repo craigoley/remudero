@@ -543,6 +543,11 @@ function usesInCode(path: string, source: string, old: string, local: boolean): 
   });
 }
 
+/** The gardener has no scope evidence for the old name, so same-spelled uses in any scope count. */
+export function nameStillUsed(path: string, source: string, old: string): boolean {
+  return usesInCode(path, source, old, true);
+}
+
 /** Project full-file tokens onto the changed Git lines. Portions of a multiline literal stay opaque. */
 function namesOnLines(path: string, source: string, changed: ReadonlySet<number>, locals?: ReadonlySet<number>): Map<number, NameToken[]> {
   const { tokens, values } = producerTokens(path, source);
