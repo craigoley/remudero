@@ -538,6 +538,11 @@ export function interventionShareLine(rows: readonly ShareRow[] | undefined, now
     `7-day median ${prior.count} actions, ${percent(prior.share)}`;
 }
 
+/** The share of the newest day published. */
+export function latestInterventionShareRow(rows: readonly ShareRow[] | undefined): ShareRow | undefined {
+  return rows?.filter(row => row.step === INTERVENTION_SHARE_STEP).sort((a, b) => String(a.day).localeCompare(String(b.day))).at(-1);
+}
+
 function createShareHistory() {
   const holder = "operator-interventions.share";
   let shareLoaded = new Map<string, string>();
@@ -569,12 +574,13 @@ const readInterventionShareHistory = createShareHistory();
 /** Called by the SRE pass after intervention routing; completed-day identity survives ledger rotation and restart. */
 export async function publishInterventionShare(stateDir: string, nowMs: number): Promise<void> {
   const read = await readInterventionShareHistory(stateDir);
-  if (!read || !shareRowsReadable(read)) return;
+  // A ledger that holds no action, merge or earlier share is no evidence of a day without interventions.
+  if (!read || !shareRowsReadable(read) || read.rows.length === 0) return;
   const end = Date.parse(fixedClock(nowMs).iso().slice(0, 10));
   const start = end - SHARE_DAY_MS;
   const day = fixedClock(start).iso().slice(0, 10);
   if (read.rows.some(row => row.step === INTERVENTION_SHARE_STEP && row.day === day)) return;
-  appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `INTERVENTION-SHARE-${day}`, task_id: "METRIC",
+  appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `INTERVENTION-SHARE-${day}`, task_id: "measurement-cadence",
     step: INTERVENTION_SHARE_STEP, day, ...measureInterventionShare(read.rows, start, end),
     median7d: priorInterventionMedian(read.rows, start) });
 }

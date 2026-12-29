@@ -88,6 +88,13 @@ describe("test/the-board-leads-with-operator-intervention-share.test.ts", () => 
     assert.equal(readFileSync(restarted.path, "utf8"), "", "an archived publication suppresses a repeat after restart");
   });
 
+  test("intervention share publishes nothing from a ledger with no action, merge or earlier share", async (t) => {
+    const ledger = writeLedger([{ ts: at, step: "daemon.pause" }], { scope: t });
+    const before = readFileSync(ledger.path, "utf8");
+    await publishInterventionShare(ledger.dir, end);
+    assert.equal(readFileSync(ledger.path, "utf8"), before);
+  });
+
   test("intervention share withholds publication when cold archives are excluded", async (t) => {
     const ledger = writeLedger(rows, { scope: t });
     mkdirSync(join(ledger.dir, "ledger-cold"));

@@ -1,4 +1,4 @@
-import { INTERVENTION_SHARE_STEP, interventionShareLine, readInterventionShareRows } from "./operator-interventions.js";
+import { interventionShareLine, latestInterventionShareRow, readInterventionShareRows } from "./operator-interventions.js";
 /**
  * `rmd status` read model (W1-T279/W1-T280; MASTER-PLAN §7/§5D).
  * Text, JSON and the console's Now tab share {@link StatusBoardModel} from {@link buildStatusBoard}.
@@ -2146,7 +2146,6 @@ const BOARD_STEP_PREFIXES = ["deploy.", "repository_maintenance."] as const;
 /** W1-T19269: every step a section reads by name. Rows naming a plan task are kept whatever their step. A section that
  *  starts to read another step adds it here, or it reads none of its rows. */
 const BOARD_STEPS: ReadonlySet<string> = new Set([
-  INTERVENTION_SHARE_STEP,
   ...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP, SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP, ...PROJECTION_STEP_READS,
   ...ESCALATION_SIGNAL_STEPS, ...PROPOSAL_VERDICT_STEPS, "daemon.headroom", "daemon.headroom.degraded", "dispatch.indeterminate",
   "sweep.disposed", "lane.idle_summary", "learnings.injected", "automerge.hold_engaged", "automerge.hold_released",
@@ -2803,8 +2802,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   });
   const interventionRows = readInterventionShareRows(dirname(ledgerPath));
   const interventionShare = interventionShareLine(interventionRows, nowMs);
-  const interventionShareDaily = interventionRows?.filter(row => row.step === INTERVENTION_SHARE_STEP)
-    .sort((a, b) => String(a.day).localeCompare(String(b.day))).at(-1);
+  const interventionShareDaily = latestInterventionShareRow(interventionRows);
   const spendPerMerged = latestSpendPerMergedRow(history);
   const restartCost = deriveRestartCost(history, nowMs);
   const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: wholeWindow ? lines : undefined });
