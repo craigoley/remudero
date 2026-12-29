@@ -3,6 +3,7 @@
 import { fixDispatchCountsAttributed } from "./workflow-mining.js";
 import { filingDatesFromPlanHistory } from "./dispatch-value.js";
 import { quietOpenState } from "./plan-gardener.js";
+import { DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS, installPolicyPath, loadPolicy } from "./policy.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
@@ -2181,9 +2182,6 @@ export type QuietOpenCensus =
   | { kind: "counted"; count: number; oldestAgeDays: number | null; undated: number }
   | { kind: "unreadable"; reason: string };
 
-/** A queued draft must be older than this many days before it can be quiet-open. */
-export const PLAN_HEALTH_QUIET_AGE_DAYS = 30;
-
 /** What quietOpenState needs beyond merge credit, which the sweep's own `isMerged` decides. */
 export type QuietFacts = Omit<Parameters<typeof quietOpenState>[1], "merged">;
 
@@ -2263,13 +2261,15 @@ export function readQuietFactsFromPlanHistory(tasks: readonly Task[], nowMs: num
 
 /** Re-lint open tasks into Architect proposals (Standing rule 20). `isMerged` decides shipped state,
  * yamlMergedFallback is test-only; unresolved reads stay advisory, retired tasks are excluded (W1-T3076(a)).
- * A quiet-open draft is counted instead of linted; only `readQuietFacts` does I/O. */
+ * A quiet-open draft is counted instead of linted. */
 export function planHealthSweep(
   tasks: Task[],
   optsFor: (task: Task) => LintOpts = () => ({}),
   isMerged: (task: Task) => boolean = yamlMergedFallback,
   readQuietFacts: (candidates: readonly Task[]) => QuietFactsRead = readQuietFactsFromPlanHistory,
+  policyFile: string = installPolicyPath(),
 ): PlanHealthReport {
+  const { planHealthQuietAgeDays: quietAgeDays = DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS } = loadPolicy(policyFile).values.retro;
   const flags: PlanHealthFlag[] = [];
   const correctiveTasks: CorrectiveTaskProposal[] = [];
   const open = tasks.filter(
@@ -2278,14 +2278,14 @@ export function planHealthSweep(
   // The classifier, granted every fact it could want: history is read only for a task that could be quiet.
   const candidates = open.filter(
     (task) =>
-      quietOpenState(task, { ageDays: Infinity, merged: false, rescoped: false, findingRecorded: false }, PLAN_HEALTH_QUIET_AGE_DAYS) ===
+      quietOpenState(task, { ageDays: Infinity, merged: false, rescoped: false, findingRecorded: false }, quietAgeDays) ===
       "quiet-open",
   );
   const read = readQuietFacts(candidates);
   const quietAges: number[] = [];
   for (const task of open) {
     const facts = read.kind === "read" ? read.facts.get(task.id) : undefined;
-    if (facts && quietOpenState(task, { ...facts, merged: false }, PLAN_HEALTH_QUIET_AGE_DAYS) === "quiet-open") {
+    if (facts && quietOpenState(task, { ...facts, merged: false }, quietAgeDays) === "quiet-open") {
       quietAges.push(facts.ageDays);
       continue;
     }
