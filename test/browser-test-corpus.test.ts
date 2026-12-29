@@ -26,7 +26,7 @@ function fixture(t: TestContext): GitRepo {
   return repo;
 }
 
-const realList = (root: string) => execFileSync("git", ["ls-files", "-z", "--", "test"], { cwd: root, encoding: "utf8" });
+const realList = (root: string) => execFileSync("git", ["ls-files", "-z", "--", "test"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const GUARD_TITLE = "every browser-launching test file awaits the launch PROMISE";

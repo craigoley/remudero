@@ -10251,6 +10251,7 @@ function* fixCensusSnapshotSteps(
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !/^(?:GIT_|NODE_TEST_CONTEXT$|RMD_SELF_SYNC_DONE$)/.test(key)));
   env[CENSUS_SNAPSHOT_ENV] = path;
+  env[LEDGER_STEP_FACTS_ENV] = repairLedgerStepFacts() ?? "";
   const scriptsRoot = repoRoot;
   // Pinned to scripts/census-precheck.mjs's CENSUS_SUITE_CHILD_TIME_BOUND_MS: a budget reporting any other value refuses.
   const childTimeBoundMs = 120_000;
@@ -42765,6 +42766,7 @@ import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT
 import { stagedInstall, type StagedInstallFailure } from "./lib/staged-install.js";
 import { hashInstallInputs, installHashMarkerPath } from "./lib/install-hash.js";
 import { isTaskShardName } from "./lib/task-shard-name.js";
+import { LEDGER_STEP_FACTS_ENV, repairLedgerStepFacts } from "./lib/ledger-step-facts.js";
 import { awaitMainEntryFromStore, materializeMainEntryFromStore, runningTreeBuild, type OwnTreeFillOptions, type StoreLog } from "./lib/child-entry-store.js";
 // W1-T9738: moved to the engine module, so a suite that drives it never imports this file; re-exported for callers here.
 import { buildEngineAfterStore } from "./lib/engine-tree.js";

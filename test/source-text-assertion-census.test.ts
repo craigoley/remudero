@@ -94,7 +94,7 @@ export function countSourceTextReads(content: string): number {
 /** Per-file counts over the TRACKED test suites, enumerated from the tree at run time — never a
  *  frozen list, so a suite added in the same commit is counted by the run that adds it. */
 export function censusSourceTextReads(root = REPO_ROOT): Record<string, number> {
-  const files = execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: root, encoding: "utf8" })
+  const files = execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter(Boolean);
   const out: Record<string, number> = {};
@@ -183,7 +183,7 @@ test("W1-T2905: the census is enumerated from the TREE, so a suite added in the 
   // The control that makes that a measurement rather than a claim: every counted file is really a
   // tracked test file, and re-running the enumeration agrees with git's own list.
   const tracked = new Set(
-    execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\n").filter(Boolean),
+    execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean),
   );
   for (const f of Object.keys(actual)) assert.ok(tracked.has(f), `${f} was counted but is not a tracked test file`);
   assert.ok(tracked.size > Object.keys(actual).length, "and not every test file reads source text — the census discriminates");

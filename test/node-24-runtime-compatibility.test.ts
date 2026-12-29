@@ -22,7 +22,7 @@ import { keepProcessEnv, setProcessEnv } from "#test/helpers/process-env.js";
 const REPO_ROOT = process.cwd();
 
 function trackedSources(): string[] {
-  return execFileSync("git", ["ls-files", "src", "scripts", "bin"], { cwd: REPO_ROOT, encoding: "utf8" })
+  return execFileSync("git", ["ls-files", "src", "scripts", "bin"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((f) => /\.(ts|mjs|cjs|js)$/.test(f));
 }
@@ -73,7 +73,7 @@ test("W1-T5882: no worker thread is handed process.execArgv", () => {
   // Under Node 24's test runner process.execArgv carries per-process flags (--stack-trace-limit,
   // --tls-cipher-list, ...) that a Worker refuses with ERR_WORKER_INVALID_EXEC_ARGV. A worker that
   // inherits its execArgv (the default) gets the same loader and none of the refusal.
-  const tests = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\n").filter((f) => /\.(ts|mjs)$/.test(f));
+  const tests = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter((f) => /\.(ts|mjs)$/.test(f));
   assert.ok(tests.length > 500, "the census must read the real test tree, not an empty list");
   // Only a Worker's options count: a probe that records `execArgv: process.execArgv` as data is not one.
   const offenders = [...trackedSources(), ...tests].filter((file) =>
@@ -155,7 +155,7 @@ test("W1-T16486 criterion 1: an in-place env change reaches a child process and 
 
 test("W1-T16486 criterion 2: no test or test helper reassigns process.env", () => {
   const self = "test/node-24-runtime-compatibility.test.ts";
-  const files = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8" })
+  const files = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n").filter((f) => /\.(ts|mts|mjs|js)$/.test(f) && f !== self);
   assert.ok(files.length > 1000, `the census must read the real test tree, saw ${files.length} files`);
   const offenders = files.filter((f) => reassignsProcessEnv(readFileSync(join(REPO_ROOT, f), "utf8")));
