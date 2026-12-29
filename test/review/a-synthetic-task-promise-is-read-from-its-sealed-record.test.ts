@@ -164,12 +164,15 @@ test("a plan task review digest is unchanged when no synthetic record is supplie
 test("a synthetic task with no sealed record is observed unknown, never complete", async () => {
   const { repo, mine } = mergedFixture(SHARD);
   const { id, mainSha } = mine().kept[0]!;
-  const { verdict } = await reviewAtEntry(repo.dir, { task: { id } }, mainSha);
+  const { input, prepared, verdict } = await reviewAtEntry(repo.dir, { task: { id } }, mainSha);
+  const reason = `no readable sealed synthetic record for ${id}`;
+  assert.equal(prepared.decisionDigest, reviewDecisionDigest({ ...input,
+    promisedFollowUpObservation: { state: "unknown", reason } }));
   assert.equal(verdict.state, "pending");
   assert.equal(verdict.cannotEvaluate, true);
   const harvest = verdict.criteria.find(c => c.claim === HARVEST_CLAIM);
   assert.equal(harvest?.proof_exec, "cannot_evaluate");
-  assert.ok(harvest.reason.includes(id), harvest.reason);
+  assert.equal(harvest.reason, reason);
 });
 
 test("a supplied sealed record is the promise source of preparePromisedReviewDecision", async t => {
@@ -193,13 +196,24 @@ test("a supplied sealed record is the promise source of preparePromisedReviewDec
     ledgerPath: ledger.path, runId: "synthetic-promise-review", runtimeImageSha: null,
     log: () => {}, say: () => {}, account: worker => worker, onPhase: () => {}, readReviewReuseFacts: () => undefined,
   });
-  const found = (await review()).criteria.find(c => c.claim === HARVEST_CLAIM);
+  const reviewed = await review();
+  const found = reviewed.criteria.find(c => c.claim === HARVEST_CLAIM);
   assert.equal(found?.proof_exec, "not_executable");
   assert.match(found.reason, /unreported promised follow-ups.*pinned promise/);
 
-  writeFileSync(join(ledger.dir, "synthetic-records.json"), "[torn");
+  const store = join(ledger.dir, "synthetic-records.json");
+  writeFileSync(store, "[]");
+  const absent = await review();
+  assert.equal(absent.state, "pending");
+  assert.ok(absent.reviewDecisionDigest);
+  assert.notEqual(absent.reviewDecisionDigest, reviewed.reviewDecisionDigest);
+  assert.equal(absent.criteria.find(c => c.claim === HARVEST_CLAIM)?.reason,
+    `no readable sealed synthetic record for ${record.id}`);
+
+  writeFileSync(store, "[torn");
   const unreadable = await review();
   assert.equal(unreadable.state, "pending");
+  assert.equal(unreadable.reviewDecisionDigest, absent.reviewDecisionDigest);
   const unknown = unreadable.criteria.find(c => c.claim === HARVEST_CLAIM);
   assert.equal(unknown?.proof_exec, "cannot_evaluate");
   assert.ok(unknown.reason.includes(record.id), unknown.reason);

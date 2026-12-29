@@ -6598,7 +6598,7 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
-  /** W1-T16575: a synthetic task's sealed record, forwarded unchanged to {@link observePromisedFollowUps}. */
+  /** The sealed promise source for a synthetic task. Plan tasks use their usual sources even if this is supplied. */
   synthetic?: Parameters<typeof observePromisedFollowUps>[0]["synthetic"];
   /** W1-T18395: this review's run, which its proofs' rows carry. */
   runId?: string;

@@ -2657,7 +2657,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
-    synthetic: syntheticRecord?.state === "found" ? syntheticRecord.record : undefined,
+    ...(syntheticRecord?.state === "found" ? { synthetic: syntheticRecord.record } : {}),
     runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
