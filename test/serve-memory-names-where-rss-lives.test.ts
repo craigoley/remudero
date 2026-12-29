@@ -235,6 +235,53 @@ test("W1-T5355: sustained low headroom with nothing to relieve fires the serve-m
   stop();
 });
 
+function attributionFindings(sample: object, headrooms = Array<number | null>(20).fill(0.2)) {
+  const rows = headrooms.map((headroom, i) => ({
+    ...sample, headroom, step: SERVE_MEMORY_STEP,
+    ts: new Date(T0 + (i + 1) * SERVE_MEMORY_SAMPLE_MS).toISOString(),
+  }));
+  return evaluateIncidentInvariants(rows, T0 + headrooms.length * SERVE_MEMORY_SAMPLE_MS);
+}
+
+test("W1-T19743 criterion 1: an omitted attribution is named with its reason, not rendered as zero", () => {
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => "" });
+  assert.equal(sample.unattributed_bytes, undefined);
+  assert.ok(sample.unattributed_omitted);
+  const findings = attributionFindings(sample);
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(` unattributed=omitted (${sample.unattributed_omitted})`));
+});
+
+test("W1-T19743 criterion 2: an omitted attribution with no recorded reason reads no reason recorded", () => {
+  const findings = attributionFindings({ rss_bytes: USAGE.rss });
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(" unattributed=omitted (no reason recorded)"));
+});
+
+test("W1-T19743 criterion 3: a measured attribution still renders its integer after unattributed=", () => {
+  const sample = sampleServeMemory([], zeroSwapOptions);
+  const findings = attributionFindings(sample);
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(` unattributed=${sample.unattributed_bytes}`));
+  assert.ok(attributionFindings({ ...sample, unattributed_bytes: 0 })[0].message.endsWith(" unattributed=0"));
+});
+
+test("W1-T19743 criterion 4: the headroom rule fires on an omitted attribution exactly as on a measured one", () => {
+  const measured = sampleServeMemory([], zeroSwapOptions);
+  const omitted = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => "" });
+  for (const headrooms of [
+    Array<number | null>(20).fill(0.2),
+    [...Array<number>(10).fill(0.2), 0.5, ...Array<number>(9).fill(0.2)],
+    Array<number | null>(20).fill(null),
+    Array<number>(20).fill(LEGACY_RELIEF_HEADROOM),
+  ]) {
+    const verdicts = (sample: object) => attributionFindings(sample, headrooms)
+      .map(({ message, ...finding }) => finding);
+    assert.deepEqual(verdicts(omitted), verdicts(measured));
+    assert.equal(verdicts(omitted).length, headrooms.every((value) => value === 0.2) ? 1 : 0);
+  }
+});
+
 test("W1-T5355: a dip, a null headroom and a healthy series never fire the headroom invariant", () => {
   const series = (headrooms: (number | null)[]): Row[] =>
     headrooms.map((headroom, i) => ({ ts: new Date(T0 + (i + 1) * SERVE_MEMORY_SAMPLE_MS).toISOString(), step: SERVE_MEMORY_STEP, headroom }));

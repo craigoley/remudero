@@ -2340,6 +2340,7 @@ test/one-gateway-serves-every-instance.test.ts	console-api/serve	integration	med
 test/one-invocation-is-one-burst.test.ts	github	unit	high
 test/one-lane-s-github-failure-does-not-end-the-pass.test.ts	daemon	unit	medium
 test/one-manifest-predicate-reads-the-declared-workspaces.test.ts	review	unit	high
+test/one-opportunity-intake-promotes-standing-debt.test.ts	triage	unit	medium
 test/one-parsed-plan-per-thread.test.ts	console-api	unit	low
 test/one-plan-change-is-one-git-read-for-every-thread.test.ts	plan	integration	medium
 test/one-procedure-is-one-skill-proposal.test.ts	learning	unit	high

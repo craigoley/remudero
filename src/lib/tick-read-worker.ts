@@ -41,9 +41,9 @@ import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } f
 import { createSizedMemo } from "./ledger-union.js";
 import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { type BoardItem } from "./board-review.js";
-import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type MergedResolver, type Plan, type Task } from "./plan.js";
+import { loadPlan, unmetDependencies, DEFAULT_RISK, readBlobsAtRefAsync, type MergedResolver, type Plan, type Task } from "./plan.js";
 import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
-import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
+import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIdsAsync, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
 import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, operatorVerdictEvidence, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
@@ -2349,6 +2349,8 @@ export function* openPrViewSteps(
     /** W1-T3585: the daemon's own freshly-derived merged set, so {@link currentPlanIneligibilityReason} resolves unmet
      *  deps as `isDispatchEligible` would. Omitted: `planResequenceIneligible` stays `undefined` (fail closed). */
     isMerged?: MergedResolver;
+    readCredited?: (path: string, opts: { candidates: ReadonlySet<string> }) =>
+      { credited: ReadonlySet<string> } | Promise<{ credited: ReadonlySet<string> }>;
     stageReuse?: OpenPrStageReuse;
     /** W1-T12530: each stage's wall time is added here, for `sweep_light.pre_review_timing`. */
     stagesMs?: Record<string, number>;
@@ -2723,6 +2725,18 @@ export function* openPrViewSteps(
     });
   }
   lap("review_metadata_recovery");
+  const { isMerged, readCredited } = deps;
+  const candidates = new Set<string>();
+  if (mainPlan && isMerged && readCredited) {
+    for (const { taskId } of reviewSubjects) {
+      const task = taskId ? mainPlan.byId.get(taskId) : undefined;
+      if (!task || task.status === "blocked") continue;
+      for (const id of unmetDependencies(mainPlan, task, isMerged)) candidates.add(id);
+    }
+  }
+  const credit = readCredited && candidates.size > 0
+    ? (yield* step(() => readCredited(ledgerPath, { candidates }))).credited
+    : new Set<string>();
   const views: ClassifiedOpenPrView[] = reviewSubjects.map((subject) => {
     const { pr, planFiling, taskId, reviewLedgerKey, inputDigest, refusal } = subject;
     const taskRecord = taskId ? mainPlan?.byId.get(taskId) : undefined;
@@ -2732,7 +2746,7 @@ export function* openPrViewSteps(
     const resequence =
       mainPlan && taskRecord && deps.isMerged
         ? corroboratedIneligibility(mainPlan, taskRecord, deps.isMerged, (ids) =>
-            ids.length === 0 ? new Set<string>() : readMergeCreditedTaskIds(ledgerPath, { candidates: ids }).credited,
+            new Set(ids.filter((id) => credit.has(id))),
           )
         : undefined;
     const planResequenceIneligible = resequence?.reason;
@@ -3161,7 +3175,7 @@ export function buildOpenPrViewsAsync(
   // W1-T12530: every per-PR read goes through the pacer, because a stage's reads now start together.
   const paced: GhApiFetcher = (args, onRateLimit) => paceGhEntryAsync(deps.pacer, isGhRateLimitError, async () => transport(args, onRateLimit));
   const ciFailures = deps.fetchCiFailureEvidence ?? deps.fetchCiFailureEvidenceAsync ?? fetchCiFailuresAsync;
-  return runStepsAsync(openPrViewSteps(owner, repo, ledgerPath, deps, {
+  return runStepsAsync(openPrViewSteps(owner, repo, ledgerPath, { ...deps, readCredited: deps.readCredited ?? readMergeCreditedTaskIdsAsync }, {
     read: paced,
     concurrent: true,
     dependencyIdentityRead: paced,
