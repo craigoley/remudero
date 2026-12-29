@@ -252,6 +252,16 @@ jobs:
             BROWSER="$(node scripts/ci-shard-admission.mjs --changed-files admission-files.txt --left-out "$LEFT_OUT" --shard 2)" || BROWSER="true"
             case "$BROWSER" in false) ;; *) BROWSER="true" ;; esac
           fi
+          # W1-T19930: a pull request that adds a date still to come runs the fast tests once more, just past it.
+          DATE_AHEAD=""
+          if [ -s admission-files.txt ]; then
+            DATE_AHEAD="$(node scripts/date-ahead.mjs --base "origin/${GITHUB_BASE_REF}")" || echo "::warning::The dates this change adds could not be read; the fast tests run at today's time only."
+          fi
+          if [ -n "$DATE_AHEAD" ]; then
+            SETUP="true"
+            BROWSER="true"
+            echo "date_ahead=${DATE_AHEAD}" >> "$GITHUB_OUTPUT"
+          fi
           echo "setup=${SETUP}" >> "$GITHUB_OUTPUT"
           echo "browser=${BROWSER}" >> "$GITHUB_OUTPUT"
           echo "left_out=${LEFT_OUT}" >> "$GITHUB_OUTPUT"
@@ -722,6 +732,39 @@ jobs:
           mkdir -p "$FLAKE_RETRY_DIR"
           grep -E '^FLAKE-RETRY:' test-shard-output.log > "$FLAKE_RETRY_DIR/shard-${{ matrix.shard }}.log" || : > "$FLAKE_RETRY_DIR/shard-${{ matrix.shard }}.log"
           exit "$CODE"
+      - name: Run the fast tests again, just past a date this pull request adds (W1-T19930)
+        # A test that holds only until a date comes in turns main red at that minute, with no merge to blame (2026-12-29
+        # 00:00Z). What main's own tree fails at the same shifted time is reported as main's, as in the Test step above.
+        if: ${{ steps.admission.outputs.date_ahead != '' }}
+        env:
+          DATE_AHEAD: ${{ steps.admission.outputs.date_ahead }}
+          RMD_JOB_STARTED_MS: ${{ steps.admission.outputs.started_ms }}
+          RMD_JOB_TIMEOUT_MINUTES: 35
+          RMD_POOL_LEAK_HANDOFF: ${{ runner.temp }}/past-a-date/pool-leak.json
+        run: |
+          FK_SHIFT_DAYS="$(node scripts/date-ahead.mjs --shift-past "$DATE_AHEAD")"
+          export FK_SHIFT_DAYS
+          echo "The clock of this run is ${FK_SHIFT_DAYS} days ahead, just past ${DATE_AHEAD}."
+          set +e
+          node scripts/test-with-retry.mjs \
+            node scripts/test-tier-manifest.mjs --run fast --shard ${{ matrix.shard }}/8 --base "origin/${GITHUB_BASE_REF}" \
+            2>&1 | tee past-a-date-output.log
+          CODE="${PIPESTATUS[0]}"
+          MAINS=1
+          if [ "$CODE" -ne 0 ]; then
+            MAINS=0
+            node scripts/main-owns-red.mjs --output past-a-date-output.log > past-a-date-main.log 2>&1 || MAINS=$?
+            cat past-a-date-main.log
+          fi
+          set -e
+          if [ "$CODE" -eq 0 ]; then
+            echo "- W1-T19930: the fast tests also pass just past ${DATE_AHEAD}, a date this pull request adds." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$MAINS" -eq 0 ]; then
+            echo "::warning::ci-shard ${{ matrix.shard }}/8, just past ${DATE_AHEAD}: $(tail -n 1 past-a-date-main.log)"
+          else
+            echo "::error::These tests pass today and fail just past ${DATE_AHEAD}, a date this pull request adds under src/. Merged as it is, it would turn main red at that time. Run one here with: FK_SHIFT_DAYS=${FK_SHIFT_DAYS} node --test --import tsx --import ./test/setup/tmp-hygiene.ts --import ./scripts/clock-shift.mjs <file>"
+            exit "$CODE"
+          fi
       - name: Upload this shard's flake-retry evidence (best-effort input to ci-required's per-test aggregator, W1-T2904)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
