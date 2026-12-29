@@ -58,6 +58,7 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
   row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
   row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
+  row(pr, "review.post_failed", { pr_url: url(pr), attempted_state: "pending" }),
   row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
   row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
 ];
