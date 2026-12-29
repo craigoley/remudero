@@ -24694,6 +24694,10 @@ export function metadataOnlyRed(pr: OpenPrView): string[] | undefined {
   }
   // W1-T13994: a scope refusal is cured by a commit or an amendment, so it leaves the metadata route like a missing suite.
   if (gateRefusalClass(pr) === SCOPE_EXCEEDED_GATE_REFUSAL) return undefined;
+  // W1-T19770: a check whose job was cancelled judged no title and no body. A red of such checks alone goes to the one re-run
+  // every cancelled check gets; beside one that did fail, the title or body is still at fault.
+  const cutOff = new Set((pr.cancelledRequiredChecks ?? []).flatMap((check) => [check.name, ...(check.explainedFailures ?? []).map((post) => post.name)]));
+  if (checks.length > 0 && checks.every((name) => cutOff.has(name))) return undefined;
   return checks.length > 0 && checks.every((name) => METADATA_RED_CHECKS.has(name)) ? checks : undefined;
 }
 
@@ -35686,7 +35690,8 @@ async function runSweepPinned(
                     outcomes.push(result.note ?? `re-queued "${check.name}"`);
                   } else {
                     // W1-T8040: a second cancellation whose log still names the failure says so.
-                    const reason = timeoutSignature === undefined ? decision.reason : `${decision.reason} — its log names: ${timeoutSignature}`;
+                    const read = METADATA_RED_CHECKS.has(check.name) ? `the check never ran to a verdict on this title and body: ${decision.reason}` : decision.reason;
+                    const reason = timeoutSignature === undefined ? read : `${read} — its log names: ${timeoutSignature}`;
                     outcomes.push((await alarmSecondCancellation(pr, check, reason)).note);
                   }
                 }
