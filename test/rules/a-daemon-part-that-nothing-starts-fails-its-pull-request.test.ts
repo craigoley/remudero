@@ -7,6 +7,7 @@
  * the list below, with a reason. The check is by name, so a port that shares its name with another key of that file can
  * still hide here; it catches a removed or forgotten wire, not every one.
  */
+// @source-text-subject: daemon port declarations and their production assignments.
 // @census-reads: src/lib/daemon.ts src/cli/commands/daemon.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -48,9 +49,6 @@ const HAS_ITS_OWN_DEFAULT: Readonly<Record<string, string>> = {
 
 /** Ports whose code never runs in production today, and the task that connects or removes each. Never add one to pass. */
 const NOT_STARTED: Readonly<Record<string, string>> = {
-  knowledgeGardener: "W1-T19766",
-  opportunityIntake: "W1-T19766",
-  opportunityOutcomes: "W1-T19766",
   checkPauseHold: "W1-T19775",
   clearPauseHold: "W1-T19775",
   dispatchFix: "W1-T19775",
@@ -114,4 +112,8 @@ test("W1-T19769 criterion 4: a comment, a string, a type member or a read does n
   assert.deepEqual(optionalPorts(daemon), ["a", "b", "c", "d"]);
   assert.deepEqual(unset(daemon, 'run({ // a: 1,\n x: "b: 2,", y: deps.c, z: deps.d });'), ["a", "b", "c", "d"]);
   assert.deepEqual(unset(daemon, "run({ a, b() {}, c: 1, ...{ d } });"), []);
+});
+
+test("W1-T19766 criterion 1: the daemon has no opportunity ranking and no old knowledge gardener port", () => {
+  assert.doesNotMatch(codeOnly(read(DAEMON)), /\b(?:opportunityIntake|opportunityOutcomes|knowledgeGardener|runOpportunityIntake|openOpportunityOutcomePorts)\b/);
 });

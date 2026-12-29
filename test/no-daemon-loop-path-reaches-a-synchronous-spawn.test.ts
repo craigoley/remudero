@@ -168,7 +168,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   mergedTriageSubjects: 1,
   openPrFileScopes: 1,
   openPrMintTexts: 1,
-  opportunityIntakePortsOver: 1,
   originUrlAtCut: 1,
   pinnedConfigValue: 1,
   planPrPreflightAtCommit: 1,
@@ -323,7 +322,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   productionIssueRevalidationPorts: 1,
   productionMachineFilingJudgePorts: 2,
   productionMechanicalPort: 2,
-  productionOpportunityOutcomePorts: 1,
   projectPlan: 1,
   readBacklogLedgerRecords: 1,
   readCiFrictionLedgerRecords: 1,
@@ -458,10 +456,8 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   measurementCadenceDigestUnion: 1,
   mirrorReviewReasons: 1,
   observeAdmissionFlow: 1,
-  openOpportunityOutcomePorts: 1,
   pairLiveReview: 1,
   primaryShadowOperatorChannel: 1,
-  productionOpportunityOutcomePorts: 2,
   randomisedRecommendationSource: 1,
   readActionRows: 1,
   readDelegationProfiles: 1,
@@ -484,7 +480,6 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readTestGardenFlakeRows: 1,
   recentRows: 1,
   reclaimSilentDispatchClaim: 1,
-  reconcileManagedImprovementEffects: 1,
   recordWorkerProvidersAtStart: 1,
   resolveLedgerUnion: 1,
   retroTriggerCheck: 1,
@@ -1430,7 +1425,10 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   // W1-T18962: the queue governor takes the sweep's incremental rows and scans no whole ledger either.
   // W1-T18978: the open pull request views and the arm step take those rows too, and so does one read of buildSweepEffects.
   // An escalation's class tier comes from kept rows as well: one repair spent 8 min 41 s on that scan (2026-12-28).
-  const scansNow: Readonly<Record<string, number>> = { buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0 };
+  const scansNow: Readonly<Record<string, number>> = {
+    buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, productionOpportunityOutcomePorts: 0,
+    queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0,
+  };
   const awaited = Object.keys(scansNow);
   assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes fewer synchronous scans now");
   const measured = population(fns, syncScanCalls);
