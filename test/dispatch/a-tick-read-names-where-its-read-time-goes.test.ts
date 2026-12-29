@@ -135,7 +135,7 @@ test("W1-T14883 criterion 2: tick_read.stale_refused carries the read's stage ti
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const log = (step: string, extra?: Record<string, unknown>) => { rows.push({ step, extra }); };
   const published: ReadGeneration<{ readStageMs: Record<string, number> }> = {
-    generation: 4, source: "worker", publishedAtMs: 1_000, settledAtMs: 1_500, facts: { readStageMs: stagesMs },
+    generation: 4, source: "worker", readStartedAtMs: 1_000, settledAtMs: 1_500, facts: { readStageMs: stagesMs },
   };
   const served = freshReadGeneration(published, { consumer: "full_sweep", clock: { now: () => 1_000_000 } as never, log });
   assert.equal(served, undefined, "the old generation is refused");
@@ -143,7 +143,7 @@ test("W1-T14883 criterion 2: tick_read.stale_refused carries the read's stage ti
   assert.equal(rows[0]!.step, "tick_read.stale_refused");
   assert.equal(rows[0]!.extra!.read_ms, 500);
   assert.deepEqual(rows[0]!.extra!.tick_read_stages_ms, stagesMs);
-  const bare: ReadGeneration<object> = { generation: 5, source: "worker", publishedAtMs: 1_000, settledAtMs: 1_500, facts: {} };
+  const bare: ReadGeneration<object> = { generation: 5, source: "worker", readStartedAtMs: 1_000, settledAtMs: 1_500, facts: {} };
   const bareRows: typeof rows = [];
   freshReadGeneration(bare, { consumer: "full_sweep", clock: { now: () => 1_000_000 } as never,
     log: (step, extra) => { bareRows.push({ step, extra }); } });

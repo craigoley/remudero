@@ -166,10 +166,12 @@ export function headWriteInFlight(opts: {
   inflightDir: string; owner: string; repo: string; headRefName: string;
   claimKey?: (owner: string, repo: string, branch: string) => string;
   isPidAlive?: (pid: number) => boolean;
+  /** The process whose fix round asked for this review and waits for it. Its own claim is no write in flight. */
+  askedByFixPid?: number;
 }): string | undefined {
   const key = opts.claimKey?.(opts.owner, opts.repo, opts.headRefName);
   const claim = key === undefined ? null : readInflightLock(opts.inflightDir, key);
-  if (claim !== null && !isHolderStale(claim, { isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) {
+  if (claim !== null && claim.pid !== opts.askedByFixPid && !isHolderStale(claim, { isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) {
     return `fix round ${claim.run_id} (pid ${claim.pid}) holds ${opts.headRefName}`;
   }
   return undefined;
@@ -274,8 +276,10 @@ export function reviewPromptTemplate(): string {
 
 /** W1-T18278 — how a fresh-tree review is told {@link ReviewCommandDeps.noPassWhenChosen}. */
 const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
+/** How a fresh-tree review is told {@link ReviewCommandDeps.askedByFixPid}. */
+const ASKED_BY_FIX_PID_FLAG = "--asked-by-fix-pid";
 
-export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   const attemptId = host.acceptedReviewAttemptId(opts.reviewAttemptId);
   return [
     ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
@@ -283,14 +287,16 @@ export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewComm
     ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
     ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
     ...(opts.noPassWhenChosen === true ? [NO_PASS_WHEN_CHOSEN_FLAG] : []),
+    ...(opts.askedByFixPid === undefined ? [] : [ASKED_BY_FIX_PID_FLAG, String(opts.askedByFixPid)]),
   ];
 }
 
-export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead"> {
+export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
   const { JUDGE_AT_OWN_START_FLAG, acceptedReviewAttemptId } = host;
   const mode = flagValue(rest, "--execution-mode");
   const reviewAttemptId = acceptedReviewAttemptId(flagValue(rest, "--review-attempt-id"));
   const planLintRetryHead = flagValue(rest, PLAN_LINT_RETRY_FLAG);
+  const askedByFixPid = flagValue(rest, ASKED_BY_FIX_PID_FLAG);
   const excludeProviders = [...new Set([
     ...repeatedFlagValues(rest, "--exclude-provider"),
     ...(flagValue(rest, "--exclude-providers") ?? "").split(","),
@@ -303,6 +309,7 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
     ...(planLintRetryHead !== undefined && /^[a-f0-9]{40}$/i.test(planLintRetryHead) ? { planLintRetryHead } : {}),
     ...(excludeProviders.length ? { excludeProviders } : {}),
     ...(rest.includes(NO_PASS_WHEN_CHOSEN_FLAG) ? { noPassWhenChosen: true } : {}),
+    ...(askedByFixPid !== undefined && /^[1-9]\d*$/.test(askedByFixPid) ? { askedByFixPid: Number(askedByFixPid) } : {}),
   };
 }
 
@@ -4330,6 +4337,9 @@ export interface ReviewCommandDeps {
   /** W1-T18278: the sweep's reading showed no pass on this head when it chose this review (#23387: that reading was three
    *  minutes old at the start), so any pass found now is newer than the choice and only its trust decides. */
   noPassWhenChosen?: boolean;
+  /** Set when a fix round asked for this review and waits for it: the round's process, whose own branch claim must not
+   *  stand the review down. A claim that any other process holds still does. */
+  askedByFixPid?: number;
   /** The pull request's own commits' `Co-authored-by` values, for the cross-lab reviewer; default {@link readPrCoAuthors}. */
   readCoAuthors?: (repoDir: string, headSha: string) => Promise<string[]>;
   /** W1-T3115: the sweep already proved this from GitHub's complete material file list. Carry
@@ -5416,10 +5426,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
-    const readHeadWrite = () => headWriteInFlight({
-      inflightDir: join(config.root, "state", "inflight"), owner, repo, headRefName: view.headRefName,
+    // Asked without a pid, by the branch refresh below, it also names the claim of the fix round that asked for this review.
+    const readHeadWrite = (askedByFixPid?: number) => headWriteInFlight({
+      inflightDir: join(config.root, "state", "inflight"), owner, repo, headRefName: view.headRefName, askedByFixPid,
       claimKey: "fixBranchClaimKey" in host ? host.fixBranchClaimKey?.bind(host) : undefined });
-    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : readHeadWrite();
+    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : readHeadWrite(deps.askedByFixPid);
     if (headWrite !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
         detail: headWrite });

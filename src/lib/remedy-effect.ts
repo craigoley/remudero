@@ -125,6 +125,34 @@ export function measureRemedy(task: { id: string; origin: string }, metric: Caus
   return { verdict: effect.verdict, effect: widened ? { ...effect, reason: `${effect.reason} (before-window widened)` } : effect, afterFull, widened, escalate: false };
 }
 
+// ── Against causes that nobody fixed ────────────────────────────────────────────────────────
+
+/** A cause's cost before and after a merge, in one unit over two equal windows. */
+export interface CauseCosts { before: number; after: number }
+
+/** Causes from a quarter to four times as large are compared, as the after-check compares ledger steps. */
+const UNTOUCHED_SIZE_FACTOR = 4;
+/** With fewer causes to compare, chance decides the rank, so the remedy is not judged. */
+export const UNTOUCHED_MIN_COMPARED = 5;
+
+/** How many of the compared causes, which no remedy aimed at, fell as far as the remedy's own. */
+export interface UntouchedComparison extends CauseCosts { compared: number; fellAsFar: number; verdict?: "credit" | "debit" }
+
+/**
+ * W1-T19791: gardeners file the causes that peak, and a peak falls by itself. So a remedy is a credit only when fewer than
+ * half of the causes of a similar size that nobody fixed fell as far over the same hours, as W1-T19758 judges the scout.
+ * A cause with no cost before the merge, or too few causes to compare, gives no verdict.
+ */
+export function compareWithUntouched(own: CauseCosts, untouched: Iterable<CauseCosts>): UntouchedComparison {
+  let compared = 0, fellAsFar = 0;
+  if (own.before > 0) for (const { before, after } of untouched) {
+    if (before <= 0 || before * UNTOUCHED_SIZE_FACTOR < own.before || before > own.before * UNTOUCHED_SIZE_FACTOR) continue;
+    compared++;
+    if (after * own.before <= own.after * before) fellAsFar++;
+  }
+  return { ...own, compared, fellAsFar, ...(compared < UNTOUCHED_MIN_COMPARED ? {} : { verdict: fellAsFar * 2 < compared ? "credit" as const : "debit" as const }) };
+}
+
 // ── Metrics ────────────────────────────────────────────────────────────────────────────────
 
 const inWindow = (atMs: number, from: number, to: number): boolean => Number.isFinite(atMs) && atMs >= from && atMs < to;

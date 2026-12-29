@@ -18158,12 +18158,12 @@ export interface RepeatDispositionRun {
   disposition: string;
   /** Consecutive `sweep.disposed` rows ending at (and including) the last one read. */
   streak: number;
-  /** Whether the repeat escalation already fired somewhere inside THIS run, as the SURVIVING rows
-   *  report it. W1-T2382: "this run" is bounded by rotation as well as by the head. */
+  /** Whether the surviving rows record an escalation during this run. */
   escalated: boolean;
+  checkpointPending?: true;
 }
 
-/** Fold trailing `sweep.disposed` rows by PR and `(disposition, head_sha)`. Rows count regardless of `acted`.
+/** Fold trailing disposition rows and escalation receipts by PR, disposition and head. Rows count regardless of `acted`.
  * `escalated` lasts only as long as its rows (W1-T2382). W1-T3359: prefer the recorded `repeat_streak` because
  * retention caps rows across PRs. Recount older rows only. See test/a-disposition-is-logged-on-change-not-on-every-poll.test.ts. */
 
@@ -18174,26 +18174,29 @@ export interface RepeatDispositionRun {
 export function repeatDispositionStreaksFromLedger(lines: ReadonlyArray<Record<string, unknown>>): Map<number, RepeatDispositionRun> {
   const runs = new Map<number, RepeatDispositionRun>();
   for (const line of lines) {
-    if (line.step !== "sweep.disposed") continue;
+    // The trip is logged before its disposed marker, so an interrupted pass can leave only the receipt.
+    const receipt = line.step === "sweep.repeat_escalated";
+    if (!receipt && line.step !== "sweep.disposed") continue;
     const prNumber = typeof line.pr_number === "number" ? line.pr_number : undefined;
     const headSha = typeof line.head_sha === "string" ? line.head_sha : undefined;
     const disposition = typeof line.disposition === "string" ? line.disposition : undefined;
     if (prNumber === undefined || headSha === undefined || disposition === undefined) continue;
     const prev = runs.get(prNumber);
-    const continuesRun = prev !== undefined && prev.headSha === headSha && prev.disposition === disposition;
-    // The recorded streak is authoritative when present: the pass that wrote it held the same fold
-    // plus its own position in the run, so it can only be better informed than a recount over
-    // whatever rows happen to have survived. A non-positive or non-integer value is not a reading.
-    const recorded =
-      typeof line.repeat_streak === "number" && Number.isInteger(line.repeat_streak) && line.repeat_streak > 0
-        ? line.repeat_streak
-        : undefined;
-    const counted = continuesRun && prev ? prev.streak + 1 : 1;
+    const previousRun = prev?.headSha === headSha && prev.disposition === disposition ? prev : undefined;
+    // The recorded streak survives rotation more accurately than a recount.
+    const storedStreak = receipt ? line.streak : line.repeat_streak;
+    const recorded = typeof storedStreak === "number" && Number.isInteger(storedStreak) && storedStreak > 0
+      ? storedStreak : undefined;
+    if (receipt && recorded === undefined) continue;
+    const alreadyEscalated = previousRun?.escalated === true;
+    const checkpointPending = line.repeat_escalated !== true &&
+      (previousRun?.checkpointPending === true || (receipt && !alreadyEscalated));
     runs.set(prNumber, {
       headSha,
       disposition,
-      streak: recorded ?? counted,
-      escalated: (continuesRun && prev ? prev.escalated : false) || line.repeat_escalated === true,
+      streak: recorded ?? ((previousRun?.streak ?? 0) + 1),
+      escalated: receipt || alreadyEscalated || line.repeat_escalated === true,
+      ...(checkpointPending ? { checkpointPending: true } : {}),
     });
   }
   return runs;
@@ -21025,8 +21028,8 @@ export interface SweepDeps {
    *  `undefined` means the PR is no longer open. A THROW is a failed read: the guard stands down naming
    *  the error, and never falls back to the stale snapshot. Omitted, the guard stands down as before. */
   rereadPrAtAct?: (pr: OpenPrView) => OpenPrView | undefined | Promise<OpenPrView | undefined>;
-  /** W1-T7734 — when the read generation this pass acts on was PUBLISHED (the read plane's
-   *  `publishedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
+  /** W1-T7734 — when the read for the generation this pass acts on started (the read plane's
+   *  `readStartedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
    *  acted on. Omitted, the age is measured from the pass's own start. */
   snapshotPublishedAtMs?: number;
   /** W1-T15341 — when the read of the open-PR list this pass decides from STARTED. `sweep.disposed` rows
@@ -31277,7 +31280,6 @@ async function runSweepPinned(
     }
     // Release this pass's claim (its capacity too), then let the registry hold the same key at once: no await between the two.
     claim.release();
-    detachedFixes.push(hosted.settled);
     void adoptChildWork({
       runId: hosted.runId, taskId: escalationTaskIdFor(pr),
       work: { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: pr.headSha, fixKey: claim.fixKey,
@@ -31900,7 +31902,7 @@ async function runSweepPinned(
         ...(deliveredStandDownLogged ? { stand_down_unchanged: true } : {}),
         // W1-T2345: `repeat_streak` rides every row — always in hand by this point — so the next
         // pass's fold never has to guess it back out of row order. `repeat_escalated` is present
-        // ONLY on the pass that actually fired the one-time escalation, which is the field the "stays quiet until the head moves" guarantee is built on.
+        // on the trip or when a later pass restores its missing checkpoint for rotation.
         ...(repeat !== undefined ? { repeat_streak: repeat.streak } : {}),
         ...(repeat?.escalated ? { repeat_escalated: true } : {}),
         // W1-T1061: the FIELD sibling to `stand_down_reason`'s prose — present whenever `deps.arm` returned a concrete outcome this pass, armed or not, and absent when no arm was
@@ -33680,7 +33682,8 @@ async function runSweepPinned(
         log("sweep.repeat_escalate_failed", { pr_number: pr.prNumber, error: String((e as Error)?.message ?? e) });
       }
     }
-    repeatMeta.set(prIndex, { streak: repeatStreak, escalated: repeatEscalatedNow });
+    repeatMeta.set(prIndex, { streak: repeatStreak,
+      escalated: repeatEscalatedNow || (repeatRunContinues && priorRepeatRun.checkpointPending === true) });
 
     // W1-T196: a blocked-ambiguous PR with no task id is a KNOWN, non-emergency state ONLY when it
     // is POSITIVELY a plan-filing PR — one carries no trailer BY DESIGN, so there is no task to ask
@@ -36902,7 +36905,8 @@ async function runSweepPinned(
     }
   }
   if (walkEndedAt === undefined && endsForRestart("walk", 0)) walkEndedAt = walkOrder.length;
-  // W1-T12237: finish this pass's begun fixes before its early settlement, including detached CI waits.
+  // W1-T12237: finish the fixes this pass runs in the daemon before its early settlement, including detached CI waits.
+  // A fix in its own process is not among them: it outlives the restart, and the next daemon adopts it (W1-T9114).
   if (walkEndedAt !== undefined) await Promise.allSettled(detachedFixes);
   await refreshAdmission.run((row) => appendLine(deps.ledgerPath, row), deps.runId);
   for (const finalize of admissionFinalizations) await finalize();
@@ -39844,9 +39848,13 @@ async function runSweepLightPassCore(
   for (const prNumber of heldForBuild) memoryPass.heldPrs.add(prNumber);
   const planBound = planLaneBoundForPass(deps, policy, selectReviewAdmissions(unreserved, policy, now, outcomes, 0, unreserved.length,
     undefined, queuedAt, yieldsToBuild, selectionLedgerLines).planFilings.length, "light");
-  const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
+  // The daemon's mergeOnlyAdmission closes both review lanes for the whole pass. A live recycle wait can still admit a review.
+  const mergeOnlyRecycle = passScope === "pause" && deps.restartAdmission?.recycleWait === true &&
+    deps.restartAdmission.heldBy === "recycle pause, and no review would end before the first run the wait waits for";
+  const selectable = mergeOnlyRecycle ? [] : unreserved;
+  const selected = selectReviewAdmissions(selectable, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
     queuedAt, yieldsToBuild, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
-  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
+  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(selectable, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
   const latchHoldReason = (): string => reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
@@ -39884,7 +39892,7 @@ async function runSweepLightPassCore(
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
   // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
-  const refillTail = selectReviewAdmissions(
+  const refillTail = mergeOnlyRecycle ? [] : selectReviewAdmissions(
     openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr)) &&
       eligibilityRefreshWait(pr) === undefined),
     policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldsToBuild, selectionLedgerLines,
@@ -40196,6 +40204,8 @@ async function runSweepLightPassCore(
                       ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
                       : planLaneEvidencePending(pr)
                       ? PLAN_LANE_EVIDENCE_WAIT
+                      : mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)
+                      ? latchHoldReason()
                       : reviewsInPlanLane(pr)
                       ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
                       // W1-T17054: held for a waiting build, not by the bound, which may still have had room.

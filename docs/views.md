@@ -152,6 +152,7 @@ reads no file and no SQLite.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
+  - Each such view gets a wake of its own, one after the other, with its own three minutes: a slow view takes no time from the next (W1-T19830).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
