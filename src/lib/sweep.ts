@@ -26472,10 +26472,12 @@ export interface FixAdmissionWaiter { prNumber: number; sinceMs: number } // W1-
 
 /** W1-T9498: the rss+swap (MiB) of each live, started worker tree of a class in this container; undefined when the
  *  residency cannot be read, and then every reservation is charged its whole estimate.
- *  W1-T13879: `pendingFix` counts the live fix trees with no residency reading yet (absent reads 0), and
+ *  W1-T13879: `pendingFix` counts the fix trees without sufficient residency evidence (absent reads 0), and
  *  `readFixMemoryCalm` is the lazy host memory calm reader the typical-beside-live rung asks (absent: not calm). */
 export type FixAdmissionResidents = ({ readonly [K in FixAdmissionClass]: readonly number[] } & {
   readonly pendingFix?: number;
+  /** Pending fixes whose admission charge has yet to be released. */
+  readonly pendingFixGrowth?: number;
   readonly readFixMemoryCalm?: () => boolean;
   /** W1-T15115: every live fix and review entry of this container, the readable and the unread. Absent (an injected
    *  reading): no live child is charged, and each reservation is charged as before this field existed. */
@@ -26679,8 +26681,8 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
 
 /** W1-T9498: this container's live fix and review worker trees, measured as the shadow budget does (rss+swap, once per process). Only own unreleased reservations count
  * ({@link ownContainerWorkLive}); an unreadable tree is left out, charging its reservation whole; an unreadable store is undefined.
- * W1-T13879: `pendingFix` counts fix entries still charged for growth whose trees are unreadable or below the class typical before most reach peak (survival above
- * 1 - typicalQuantile, or unmeasured). The reading also carries the host calm reader; both ride non-enumerable.
+ * W1-T13879: `pendingFix` counts fix entries whose trees are unreadable or below the class typical before most reach peak (survival above
+ * 1 - typicalQuantile, or unmeasured). `pendingFixGrowth` excludes entries whose growth charge was released. These and the host calm reader are non-enumerable.
  * W1-T15115: `live` (non-enumerable) lists every live entry, fixes marked `chargeReleased` when a lock under `<root>/state/fix-admission` says charge_released. An
  * entry naming this process (`selfPid`) is left out of `live`, and a run child's own fix entry is read apart as `ownFix`. */
 export function productionFixAdmissionResidents(
@@ -26702,6 +26704,7 @@ export function productionFixAdmissionResidents(
   const residents = residentsOf(readFile, live.map((entry) => entry.path), undefined, { includeRss: true });
   const out: { fix: number[]; review: number[] } = { fix: [], review: [] };
   let pendingFix = 0;
+  let pendingFixGrowth = 0;
   let typicalMib: number | undefined;
   let released: ReadonlySet<number> | undefined;
   const children = live.flatMap((entry, i): LiveHostedChild[] => {
@@ -26716,12 +26719,14 @@ export function productionFixAdmissionResidents(
         const pids = released ??= readChargeReleasedPids();
         chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
       }
-      if (!chargeReleased) {
-        if ("unread" in resident) pendingFix++;
-        else if (resident.mib < (typicalMib ??= readTypical("fix").estimateMib)) {
-          const survival = readSurvival("fix", entry.ageMs);
-          if ("unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile) pendingFix++;
-        }
+      let pending = "unread" in resident;
+      if (!("unread" in resident) && resident.mib < (typicalMib ??= readTypical("fix").estimateMib)) {
+        const survival = readSurvival("fix", entry.ageMs);
+        pending = "unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile;
+      }
+      if (pending) {
+        pendingFix++;
+        if (!chargeReleased) pendingFixGrowth++;
       }
     }
     if (isSelf) return [];
@@ -26735,7 +26740,8 @@ export function productionFixAdmissionResidents(
   const ownFix = ownResident === undefined ? undefined : "unread" in ownResident ? {} :
     { residentMib: ownResident.mib, rssMib: ownResident.rssMib };
   Object.defineProperties(out, {
-    pendingFix: { value: pendingFix }, readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
+    pendingFix: { value: pendingFix }, pendingFixGrowth: { value: pendingFixGrowth },
+    readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
     ownFix: { value: ownFix },
     childEntryOf: { value: existsSync(join(root, "state"))
       ? (ownerRunId: string) => fixChildEntryId(join(root, "state"), ownerRunId) : undefined },
@@ -27462,7 +27468,7 @@ export function createSweepFixAdmissionController(input: {
     // W1-T19471 — FITS MEASURED GROWTH. One fix at its whole estimate beside what the live children still grow by together, only while nothing is reserved here and
     // no live fix is short of its typical peak at an age before most reach it, so starts never pile up on a reading that does not hold them yet. The fits rung keeps
     // each child's whole estimate, 5.8 GiB p50 on 2026-12-26 and 27, when free memory fell 2.5 GiB p50 in the next 10 min.
-    if (live && liveChildren !== undefined && input.readTypical && input.readSurvival && (live.pendingFix ?? 0) === 0) {
+    if (live && liveChildren !== undefined && input.readTypical && input.readSurvival && (live.pendingFixGrowth ?? live.pendingFix ?? 0) === 0) {
       const growthMib = liveHostedGrowthMib(liveChildren, estimates, input.readTypical, input.readSurvival);
       if (growthMib !== undefined && left + unclaimedOwnMib - growthMib >= fix.estimateMib) {
         charge.admissionRung = "fits-measured-growth";

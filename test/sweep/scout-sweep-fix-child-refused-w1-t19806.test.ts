@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -10,7 +8,7 @@ import { RUN_CHILD_SCHEMA } from "#src/lib/run-child-contract.js";
 import { withRunChildReservation } from "#src/lib/run-child-reservation.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import {
-  buildFixDispatchEnvelope, createSweepFixAdmissionController, fixAdmissionLockPath,
+  buildFixDispatchEnvelope, createSweepFixAdmissionController,
   productionFixAdmissionResidents, runFixDispatchChild, type OpenPrView,
 } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -21,10 +19,9 @@ const pr = {
   lastActivityAt: new Date().toISOString(),
 } satisfies OpenPrView;
 
-function runChild(t: TestContext, headroomMib: number, chargeReleased: boolean) {
+function runChild(t: TestContext, headroomMib: number, chargeReleased: boolean, calm = false) {
   const { dir: root } = ownedFixtureDir(t, "fix-child-growth");
   const admissionDir = join(root, "state", "fix-admission");
-  mkdirSync(admissionDir, { recursive: true });
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const spec = {
     schema: RUN_CHILD_SCHEMA, taskId: "W1-T19806", runId: "work-fix-dispatch-W1-T19806",
@@ -46,29 +43,30 @@ function runChild(t: TestContext, headroomMib: number, chargeReleased: boolean) 
     return { id, path, owner: "test", workerClass, status: "owned", ageMs, estimateMib: readEstimate(workerClass).estimateMib,
       estimateSource: { kind: "measured", samples: 50 }, sinceVerifiedMs: 0, walkComplete: true };
   };
-  const siblingPid = 5_000_002;
+  // Both dispatches run in-process in the test. The lock writer uses this process's PID,
+  // and the second dispatch reads the reservation data from a different PID's perspective.
+  const childPid = 5_000_001;
   const entries = [
-    entry(spec.reservationId, "fix", process.pid, 150, 0, 15_000),
-    entry("sibling-fix", "fix", siblingPid, 140, 40, 30_000),
+    entry(spec.reservationId, "fix", childPid, 150, 0, 15_000),
+    entry("sibling-fix", "fix", process.pid, 140, 40, 30_000),
     entry("grown-review", "review", 5_000_003, 500, 0, 300_000),
   ];
   const reading: HostMemoryReading = {
     state: "present", scope: "local", dir: root, entries, reservedMib: entries.reduce((sum, entry) => sum + entry.estimateMib, 0),
     counts: { live: entries.length, uncertain: 0, incompleteWalk: 0, localScope: entries.length, unreadable: 0 },
   };
-  const sibling = { ...pr, prNumber: 19807, prUrl: "https://github.com/acme/widget/pull/19807" };
-  writeFileSync(fixAdmissionLockPath(admissionDir, sibling), JSON.stringify({
-    run_id: "sibling-fix", pid: siblingPid, host: hostname(), startedAt: new Date().toISOString(),
-    ...(chargeReleased ? { charge_released: true } : {}),
-  }));
+  const sibling = { ...pr, prNumber: 19807, prUrl: "https://github.com/acme/widget/pull/19807", headSha: "b".repeat(40) };
   const envelope = buildFixDispatchEnvelope(pr, { unmetCriteria: [] }, { fixKey: pr.headSha, decidedAtMs: 1 });
   const log = (step: string, fields?: Record<string, unknown>) =>
     appendLedger(ledgerPath, { run_id: spec.runId, task_id: spec.taskId, step, ...fields });
   const dispatched: string[] = [];
-  const run = withRunChildReservation(spec, () => runFixDispatchChild({ envelope }, {
-    readLivePr: async () => ({ state: "OPEN", headSha: pr.headSha }),
-    readTask: () => ({ found: false }),
+  const recheck = {
+    readLivePr: async (url: string) => ({ state: "OPEN", headSha: url === sibling.prUrl ? sibling.headSha : pr.headSha }),
+    readTask: () => ({ found: false as const }),
     hold: () => undefined,
+  };
+  const dispatchChild = () => withRunChildReservation(spec, () => runFixDispatchChild({ envelope }, {
+    ...recheck,
     claimFixAdmission: (view) => createSweepFixAdmissionController({
       surface: "full", queueDepth: 1, hostWorkerBudget: 8, activeWorkers: 2, reviewReservations: 0, log,
       readPressure: () => ({ availableMib: 3072 + headroomMib, floorMib: 3072 }),
@@ -77,11 +75,24 @@ function runChild(t: TestContext, headroomMib: number, chargeReleased: boolean) 
         const value = files.get(path);
         assert.ok(value, `unexpected residency read ${path}`);
         return value;
-      }, readTypical, readSurvival, () => false),
+      }, readTypical, readSurvival, () => calm, undefined, childPid),
     }).claim(view),
     dispatcher: () => ({ dispatchFix: async (view) => { dispatched.push(view.headSha); } }),
     log,
   }));
+  const siblingEnvelope = buildFixDispatchEnvelope(sibling, { unmetCriteria: [] },
+    { fixKey: sibling.headSha, decidedAtMs: 1, fixAdmissionLockDir: admissionDir });
+  const run = runFixDispatchChild({ envelope: siblingEnvelope }, {
+    ...recheck,
+    log: () => {},
+    claimFixAdmission: () => ({ admitted: true }),
+    dispatcher: () => ({
+      dispatchFix: async (_view, _evidence, onPhase) => {
+        if (chargeReleased) onPhase?.("ci-wait");
+        await dispatchChild();
+      },
+    }),
+  });
   return { run, dispatched, rows: () => readLedgerLines(ledgerPath) };
 }
 
@@ -97,9 +108,9 @@ test("W1-T19806: sweep.fix.child_refused no longer recurs", async (t) => {
 });
 
 test("W1-T19806: the symptom is still recorded when its failure occurs", async (t) => {
-  // The same headroom fails while the sibling is growing. At 1760 MiB, the released sibling's swap also prevents a fit.
-  for (const [headroom, released] of [[1800, false], [1760, true]] as const) {
-    const child = runChild(t, headroom, released);
+  // At 1760 MiB the released sibling's swap prevents a measured fit, even if PSI would allow the typical fallback.
+  for (const [headroom, released, calm] of [[1800, false, false], [1760, true, false], [1760, true, true]] as const) {
+    const child = runChild(t, headroom, released, calm);
     await assert.rejects(child.run, (error: Error) => {
       assert.match(error.message, /^fix dispatch refused: worker admission refused \(live host capacity exhausted/);
       const refusals = child.rows().filter((row) => row.step === "sweep.fix.child_refused");
@@ -111,4 +122,7 @@ test("W1-T19806: the symptom is still recorded when its failure occurs", async (
     });
     assert.deepEqual(child.dispatched, []);
   }
+  const fitsAfterRelease = runChild(t, 1800, true);
+  await fitsAfterRelease.run;
+  assert.deepEqual(fitsAfterRelease.dispatched, [pr.headSha]);
 });
