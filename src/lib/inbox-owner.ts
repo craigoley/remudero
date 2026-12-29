@@ -21,6 +21,7 @@ const FLEET_KINDS: ReadonlySet<string> = new Set([
   "codeql-quality",
   "rule-efficacy",
   "verify-human-automate",
+  "retro-proposal",
 ]);
 
 /** A proposal id's kind: the text before its first `:`. Feedback-docket ids (`FD-<date>-<slug>`)
@@ -131,6 +132,7 @@ const SENDER_NAMES: Readonly<Record<string, string>> = {
   "verify-human-automate": "Verify-human judge (automation)",
   "guard-retirement": "Guard review",
   retro: "Retro",
+  "retro-proposal": "Retrospective",
   "board-review": "Board review",
   adoption: "Adoption audit",
   followup: "Follow-up harvest",

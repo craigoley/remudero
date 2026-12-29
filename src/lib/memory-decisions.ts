@@ -7,7 +7,7 @@
  */
 export interface MemoryDecision {
   task: string;
-  /** `daemon`, `build`, or the kind of detached work, as `memory_waste.day` names it. */
+  /** `daemon`, `serve`, `read-model`, `build`, or the kind of detached work, as `memory_waste.day` names it. */
   kind: string;
   /** The part, as the finding named it. */
   part: string;

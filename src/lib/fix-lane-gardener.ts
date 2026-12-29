@@ -663,12 +663,16 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
 }
 
 /** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. An event recorded
- *  after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event. */
+ *  after its PR ended blocked nothing. GitHub's word that a PR ended is the last one. With only the ledger's, a PR the sweep
+ *  read again after the event was reopened. OBSERVED 2026-12-28: a sweep pass still held a PR six minutes after its close, and
+ *  the row it wrote then charged a stand-down on the closed PR up to the time of reading. */
 function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
-  const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
-  const reopened = outcomes.get(e.pr)?.state === "open" || (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at);
+  const outcome = outcomes.get(e.pr), outcomeAt = Date.parse(outcome?.at ?? "");
+  const endedOnGitHub = outcome !== undefined && outcome.state !== "open" && Number.isFinite(outcomeAt) ? outcomeAt : undefined;
+  const ended = endedOnGitHub ?? terminal.get(e.pr);
+  const reopened = outcome?.state === "open" || (endedOnGitHub === undefined && (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at));
   if (ended !== undefined && ended < e.at && !reopened) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
