@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
+import { maskLiterals, stripComments } from "./test-impact-map.js";
 
 /**
  * WHICH TRACKED FILES A TEST SUITE READS AS TEXT — the population a source-text census walks, derived
@@ -107,10 +108,6 @@ function walksFromArgs(args: string, roots: ReadonlySet<string>): string[] {
     const walk = toWalk(segments.join("/"), roots);
     if (walk) out.push(walk);
   }
-  // A bare tracked name is a walk when it is the whole path argument, not a join segment or option.
-  const barePath = /^\s*(['"`])([^/'"`\\]+)\1\s*(?:,|$)/.exec(args)?.[2];
-  const bareWalk = barePath === undefined ? undefined : toWalk(barePath, roots);
-  if (bareWalk) out.push(bareWalk);
   // Standalone paths with a slash include URL arguments and template paths rooted at the checkout.
   for (const lit of literals(args)) {
     const walk = lit.includes("/") ? toWalk(lit, roots) : undefined;
@@ -308,10 +305,20 @@ export function sourceTextReaderOf(
   closure: (seed: string) => readonly string[] = () => [],
 ): SourceTextReader {
   const walks = new Set<string>();
-  const readCall = new RegExp(`\\b${FILESYSTEM_READER}\\s*\\(`, "g");
-  for (let m = readCall.exec(text); m; m = readCall.exec(text)) {
+  // Preserve the existing file-read walks. New walks require a call in code, outside fixture strings.
+  for (const m of text.matchAll(/\breadFile(?:Sync)?\s*\(/g)) {
     const args = withConstantsInlined(callArgs(text, m.index + m[0].length - 1), text);
-    for (const walk of walksFromArgs(args, roots)) {
+    for (const walk of walksFromArgs(args, roots)) walks.add(walk);
+  }
+  const code = stripComments(text, { keepLines: true });
+  const readCall = new RegExp(`\\b${FILESYSTEM_READER}\\s*\\(`, "g");
+  for (const m of maskLiterals(code).matchAll(readCall)) {
+    const args = withConstantsInlined(callArgs(code, m.index + m[0].length - 1), code);
+    const barePath = /^\s*(['"`])([^/'"`\\]+)\1\s*(?:,|$)/.exec(args)?.[2];
+    const bareWalk = barePath === undefined ? undefined : toWalk(barePath, roots);
+    const derived = m[1] === "readdir" || m[1] === "statSync" ? walksFromArgs(args, roots) : [];
+    if (bareWalk) derived.push(bareWalk);
+    for (const walk of derived) {
       walks.add(m[1] === "readdir" && !walk.endsWith("/") ? `${walk}/` : walk);
     }
   }

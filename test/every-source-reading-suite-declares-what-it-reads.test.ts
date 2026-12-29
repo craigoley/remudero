@@ -62,6 +62,7 @@ function discoverWalks(text: string): readonly string[] | undefined {
 test("W1-T19934 criterion 1: readFile places a tracked source path", () => {
   assert.deepEqual(discoverWalks('await readFile(resolve(REPO_ROOT, "src", "lib", "sweep.ts"), "utf8")'), ["src/lib/sweep.ts"]);
   assert.deepEqual(discoverWalks('await readFile("README.md", "utf8")'), ["README.md"]);
+  assert.equal(discoverWalks("const fixture = `readFileSync(\"README.md\", \"utf8\")`;"), undefined);
 });
 
 test("W1-T19934 criterion 2: readdir places a tracked directory walk", () => {
@@ -70,12 +71,14 @@ test("W1-T19934 criterion 2: readdir places a tracked directory walk", () => {
   assert.equal(readerJoins({ walks: walks! }, "src/lib/sweep.ts"), true);
   assert.equal(readerJoins({ walks: walks! }, "src/library.ts"), false);
   assert.deepEqual(discoverWalks('await readdir("src")'), ["src/"]);
+  assert.equal(discoverWalks("// readdir('src/lib')"), undefined);
   assert.equal(discoverWalks('await readdir(join(tmp, "fixtures"))'), undefined);
 });
 
 test("W1-T19934 criterion 3: statSync places a tracked source path", () => {
   const text = 'const target = join(REPO_ROOT, "src", "lib", "sweep.ts");\nfs.statSync(target);';
   assert.deepEqual(discoverWalks(text), ["src/lib/sweep.ts"]);
+  assert.equal(discoverWalks("const fixture = 'fs.statSync(\"src/lib/sweep.ts\")';"), undefined);
 });
 
 test("W1-T19934 criterion 4: readFileSync still places a tracked source path", () => {
