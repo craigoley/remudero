@@ -256,7 +256,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
-import { importClosureAt } from "./lib/import-closure.js";
+import { IMPORT_GRAPH_WAIT_MS, importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -2772,13 +2772,13 @@ export function buildBaseReproductionProbe(
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
-export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void): ImportClosureRead {
-  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26 });
+export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void, waitMs?: number): ImportClosureRead {
+  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26, timeout: IMPORT_GRAPH_WAIT_MS });
   return async (pr, testFiles, mainSha) => {
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles, waitMs);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;

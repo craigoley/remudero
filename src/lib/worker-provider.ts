@@ -1,4 +1,5 @@
 import { threadName } from "./thread-names.js";
+import { leftBehindReason } from "./left-behind-work.js";
 import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
@@ -4312,7 +4313,7 @@ export function currentWorkerSpawnScope(): WorkerSpawnScope | undefined {
   return workerSpawnScope.getStore();
 }
 export function workerSpawnRetiredBy(): string | undefined {
-  return workerSpawnScope.getStore()?.retiredBy;
+  return workerSpawnScope.getStore()?.retiredBy ?? leftBehindReason(); // W1-T19778: work left behind starts no worker
 }
 
 export class WorkerSpawnRetiredError extends RmdError {
