@@ -279,7 +279,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
+import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
@@ -435,7 +435,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -773,8 +773,7 @@ import { mainCeilingLogReducer, mainRepairRecordsFromLedger, mainRepairMergesBri
 import { emailChannel, imessageChannel, notify, renderEscalationPing, type NotifyChannel } from "./lib/notify.js";
 import {
   alertOriginId,
-  alertLaneHistory,
-  alertTaskId,
+  repoAlertTaskId,
   buildAlertEscalation,
   ghAlertGateway,
   pollAlerts,
@@ -2725,11 +2724,12 @@ export function buildBaseReproductionProbe(
               });
             };
             const first = await run();
-            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
-            // gives no answer leaves the first one standing and says why.
+            // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
+            // run that gives no answer leaves the first one standing and says why. W1-T19730: a trial merge carries the pull
+            // request's own diff, so its first failure stands; a pass on a retry would send a red it caused to a refresh.
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
-            if (first === "fail") {
+            if (first === "fail" && !deps.merge) {
               try { second = await run(); }
               catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
@@ -24118,7 +24118,8 @@ export function costGovernorGateFor(
     // would put the same ledger snapshot in a different UTC day window.
     const consultationNow = now();
     // W1-T14632: every rotation cut today and the live file, read incrementally (ledger-read-intent: union).
-    const { rows } = readLedgerDayRows(dirname(ledgerPath), consultationNow);
+    // W1-T19745: a day with an unread file throws, which both dispatch paths read as "defer new dispatch".
+    const { rows } = readWholeLedgerDayRows(dirname(ledgerPath), consultationNow);
     const dayCostUsd = deriveDayCostUsd(rows, consultationNow);
     const unpricedRows = deriveDayUnpricedRows(rows, consultationNow);
     const policy = dailyCostCeilingUsd === undefined ? DEFAULT_SWEEP_POLICY : { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd };
@@ -27264,6 +27265,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
           return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
         },
+        originCheck: scoutAfterCheck,
         credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
         mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
         handoff: ({ id, raw, origin }) => {
@@ -39593,7 +39595,7 @@ export async function dispatchAlertFixRun(
   deps: AlertFixDispatchDeps = REAL_ALERT_FIX_DISPATCH_DEPS,
 ): Promise<void> {
   const originId = alertOriginId(alert);
-  const taskId = alertTaskId(alert);
+  const taskId = repoAlertTaskId(owner, repo, alert);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "alert-fix", ...extra });
 
@@ -40404,8 +40406,9 @@ export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps 
     return 0;
   }
 
-  const history = alertLaneHistory(await readLiveLedgerRowsOffLoop(ledgerPath), open, owner, repo);
+  const history = await readLiveLedgerRowsOffLoop(ledgerPath);
   const result = await runAlertLane(open, policy, {
+    repository: { owner, repo },
     ledgerPath,
     runId,
     readLedger: () => history,

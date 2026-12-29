@@ -9,8 +9,12 @@ import { parse } from 'yaml';
 
 const root = process.cwd();
 const script = join(root, 'scripts/ci-shard-admission.mjs');
-const { requiresSetup } = (existsSync(script) ? await import(pathToFileURL(script).href) : {}) as {
-  requiresSetup: (files: unknown, opts: { event: string; shard: string }) => boolean;
+type Run = (command: string, args: string[]) => { status: number | null; stdout: string };
+const { requiresSetup, runsLeftOutTests, readShortRunsOff, main } = (existsSync(script) ? await import(pathToFileURL(script).href) : {}) as {
+  requiresSetup: (files: unknown, opts: { event: string; shard: string; leftOut?: boolean }) => boolean;
+  runsLeftOutTests: (files: unknown, opts: { event: string; shortRunsOff?: boolean }) => boolean;
+  readShortRunsOff: (run?: Run) => boolean;
+  main: (argv: string[], env: Record<string, string>, run?: Run) => number;
 };
 type Step = { name?: string; id?: string; uses?: string; if?: string; run?: string };
 const ci = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8')).jobs.ci as { if?: string; needs?: string | string[]; steps: Step[] };
@@ -32,6 +36,46 @@ test('CI admission skips setup only on the seven idle source PR shards and fails
   }
   for (const event of ['push', 'merge_group', 'workflow_dispatch', '']) assert.equal(requiresSetup(['src/a.ts'], { ...opts, event }), true);
   for (const shard of ['1', '', '0', '9', 'unknown']) assert.equal(requiresSetup(['src/a.ts'], { ...opts, shard }), true);
+});
+
+test('W1-T19753: every ci shard runs the fast tests exactly while the coverage lane leaves some out', () => {
+  const pr = { event: 'pull_request' };
+  assert.equal(runsLeftOutTests(['src/lib/leaf.ts'], pr), true);
+  assert.equal(runsLeftOutTests(['src/lib/leaf.ts', 'test/leaf.test.ts', 'docs/x.md'], pr), true);
+  for (const files of [undefined, [], ['']]) assert.equal(runsLeftOutTests(files, pr), true, 'an unreadable diff is a doubt, and a doubt runs them');
+  // The coverage lane runs every test itself for these, so a second run would only repeat it.
+  for (const path of ['.github/workflows/ci.yml', 'package.json', 'test/helpers/x.ts', 'scripts/test-tier-manifest.mjs']) {
+    assert.equal(runsLeftOutTests(['src/lib/leaf.ts', path], pr), false, path);
+  }
+  assert.equal(runsLeftOutTests(['src/lib/leaf.ts'], { ...pr, shortRunsOff: true }), false);
+  // These diffs have their own lanes in the Test step.
+  for (const files of [['test/a.test.ts'], ['plan/tasks.yaml'], ['docs/x.md']]) assert.equal(runsLeftOutTests(files, pr), false);
+  for (const event of ['push', 'merge_group', '']) assert.equal(runsLeftOutTests(['src/lib/leaf.ts'], { event }), false);
+  for (let shard = 1; shard <= 8; shard++) assert.equal(requiresSetup(['src/lib/leaf.ts'], { ...pr, shard: String(shard), leftOut: true }), true);
+});
+
+test('W1-T19753: only a switch that was read and is on stops the fast tests', () => {
+  const ref = 'refs/rmd-switch/affected-tests-off';
+  const answer = (status: number | null, stdout: string): Run => () => ({ status, stdout });
+  assert.equal(readShortRunsOff(answer(0, `${'a'.repeat(40)}\t${ref}\n`)), true);
+  assert.equal(readShortRunsOff(answer(0, '')), false);
+  assert.equal(readShortRunsOff(answer(0, `${'a'.repeat(40)}\t${ref}-old\n`)), false);
+  assert.equal(readShortRunsOff(answer(128, `${'a'.repeat(40)}\t${ref}\n`)), false);
+
+  const dir = mkdtempSync(join(tmpdir(), 'rmd-ci-left-out-'));
+  writeFileSync(join(dir, 'changed'), 'src/leaf.ts\n');
+  const decide = (stdout: string, event = 'pull_request') => {
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (line: string) => void lines.push(line);
+    try {
+      assert.equal(main(['--decide-left-out', '--changed-files', join(dir, 'changed')], { GITHUB_EVENT_NAME: event }, answer(0, stdout)), 0);
+    } finally { console.log = log; }
+    return lines.join('\n');
+  };
+  assert.equal(decide(''), 'true');
+  assert.equal(decide(`${'a'.repeat(40)}\t${ref}\n`), 'false');
+  assert.equal(decide('', 'push'), 'false');
 });
 
 function runStep(step: Step, setup: string) {

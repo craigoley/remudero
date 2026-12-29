@@ -59,6 +59,8 @@ function headroomAt(fraction: number): () => CgroupHeadroom {
   return () => ({ limitBytes: 8 * GIB, freeBytes: Math.round(fraction * 8 * GIB), fraction });
 }
 
+const zeroSwapOptions = { usage: () => USAGE, headroom: headroomAt(0.5), readStatus: () => "VmSwap:\t0 kB\n" };
+
 /** A fake interval that hands its callback back to the test instead of arming a real timer. */
 function manualTimer(): { tick: () => void; setInterval: typeof setInterval; clearInterval: typeof clearInterval } {
   let run: () => void = () => {};
@@ -155,11 +157,23 @@ test("W1-T5355: worker heaps group by spawn site, and a thread that cannot be re
 
 test("W1-T5355: the unattributed remainder is rss less the main heap, its external memory and every sized worker heap", () => {
   const workerHeaps: HolderReading[] = [{ name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB }];
-  const sample = sampleServeMemory([], { usage: () => USAGE, headroom: headroomAt(0.5), workerHeaps });
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, workerHeaps });
   assert.equal(sample.heap_total_bytes, USAGE.heapTotal);
   assert.deepEqual(sample.holders, workerHeaps);
   assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB);
-  assert.equal(sampleServeMemory([], { usage: () => USAGE, headroom: headroomAt(0.5) }).unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external);
+});
+
+test("W1-T19740 criterion 3: a pinned zero swap reading leaves the remainder at rss less heap and external", () => {
+  const sample = sampleServeMemory([], zeroSwapOptions);
+  assert.equal(sample.swap_bytes, 0);
+  assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external);
+});
+
+test("W1-T19740 criterion 4: a pinned swap reading adds exactly its bytes to the remainder", () => {
+  const swapKiB = 123;
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => `VmSwap:\t${swapKiB} kB\n` });
+  assert.equal(sample.swap_bytes, swapKiB * 1024);
+  assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external + swapKiB * 1024);
 });
 
 test("W1-T5355: an async sample is ledgered when it resolves and recorded when it rejects", async () => {
