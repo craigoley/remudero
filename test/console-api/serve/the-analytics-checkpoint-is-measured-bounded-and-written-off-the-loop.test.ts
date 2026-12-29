@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   createAnalyticsSnapshotCache,
+  deriveAnalyticsSnapshotFromLedger,
   deriveAnalyticsSnapshotFromCheckpointedLedger,
   endAnalyticsWorkers,
   readAnalyticsCheckpoint,
@@ -15,7 +16,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { ledgerRowsForSync } from "#src/lib/ledger-union.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
-const clock = fixedClock(Date.parse("2026-12-29T12:00:00.000Z"));
+const clock = fixedClock(Date.now());
 const CHECKPOINT = ".analytics-console-v1.checkpoint.json";
 const old = new Date(clock.now() - 90 * 86_400_000).toISOString();
 const row = (id: string, step: string, fields: Record<string, unknown> = {}) => ({
@@ -36,8 +37,12 @@ const receipts = (dir: string): Receipt[] => {
   assert.equal(read.ok, true, "the union includes every readable rotation and the live ledger");
   return read.rows as Receipt[];
 };
-const published = (snapshot: AnalyticsSnapshot) => Object.fromEntries(Object.getOwnPropertyNames(snapshot)
-  .map((key) => [key, (snapshot as unknown as Record<string, unknown>)[key]]));
+const published = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(published);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.getOwnPropertyNames(value)
+    .map((key) => [key, published((value as Record<string, unknown>)[key])]));
+};
 
 test("W1-T11977 criterion 1: each successful checkpoint records its byte size, elapsed milliseconds and collection counts", async (t) => {
   const ledger = writeLedger([start("one"), assignment("one"), terminal("one"), start("pending")], { scope: t });
@@ -103,25 +108,107 @@ test("W1-T11977 criterion 2: a measured, synced checkpoint stays off serve's mai
   t.diagnostic(`checkpoint bytes=${saved[0]!.bytes}, write_ms=${saved[0]!.duration_ms}, main_thread_cpu_ms=${cpuMs}`);
 });
 
-test("W1-T11977 criterion 3: old terminal run identities are still required by the all-time snapshot", async (t) => {
-  const ledger = writeLedger([start("old", old), assignment("old", old), terminal("old", old)], { scope: t });
+test("W1-T11977 criterion 3: old terminal joins are folded into days and totals while recent and unfinished joins survive", async (t) => {
+  const rows = Array.from({ length: 100 }, (_, index) => {
+    const id = `old-${index}`;
+    return [start(id, old), assignment(id, old), terminal(id, old)];
+  }).flat();
+  const ledger = writeLedger([
+    ...rows, start("pending", old), assignment("pending", old),
+    row("pending", "worker.attempt", { ts: old, selection_assignment_id: "pending", success: true }),
+    start("recent"), assignment("recent"), terminal("recent"),
+    start("early", old), row("early", "verdict", { ts: old, verdict: "blocked_toolchain", success: false, worker_assigned: false }),
+    assignment("call", old), row("call", "worker.attempt", {
+      ts: old, selection_assignment_id: "call", success: true, model: "opus", served_model: "opus",
+      billing_mode: "api", total_cost_usd: 0.21, tokens: { input: 5, output: 1 }, worker_duration_ms: 5,
+    }),
+  ], { scope: t });
   const { checkpoint, snapshot } = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock);
-  assert.deepEqual(snapshot.taskDurationsMs, [{ runId: "old", taskId: "W1-T1", durationMs: 0 }]);
-  assert.ok(checkpoint.state.startsByRun.some(([id]) => id === "old"));
-  assert.ok(checkpoint.state.verdictsByRun.some(([id]) => id === "old"));
+  const state = checkpoint.state;
+  assert.deepEqual(state.startsByRun.map(([id]) => id), ["pending", "recent"]);
+  assert.deepEqual(state.verdictsByRun.map(([id]) => id), ["recent"]);
+  assert.deepEqual(state.history.starts.map(([id]) => id), ["pending", "recent"]);
+  assert.deepEqual(state.history.assigned, ["pending", "recent"]);
+  assert.deepEqual(state.breakdowns.starts, ["pending", "recent"]);
+  assert.deepEqual(state.breakdowns.terminals.map(([id]) => id), ["recent"]);
+  for (const entries of [state.routingTelemetry.taskTypesByRun, state.routingTelemetry.assignmentsById]) {
+    assert.deepEqual(entries.map(([id]) => id), ["pending", "recent"]);
+  }
+  assert.deepEqual(state.routingTelemetry.terminalsByAssignmentId.map(([id]) => id), ["recent"]);
+  assert.deepEqual(state.routingTelemetry.attemptsByAssignmentId?.map(([id]) => id), ["pending"]);
+  assert.equal(state.routingTelemetry.folded?.assignments, 101);
+  assert.equal(state.routingTelemetry.folded?.ability.length, 2, "identical observations fold to one tally per role");
+  assert.equal(state.history.days.length, 2, "day buckets stay intact");
+  assert.equal(state.history.days.flatMap(([, bucket]) => bucket.completedTasks ?? []).length, 100);
+  assert.equal(snapshot.taskDurationsMs.length, 101, "all-time published durations survive folding");
+  assert.equal(snapshot.endedBeforeWorkerAssignmentCount, 1);
+  assert.deepEqual(published(snapshot), published(await deriveAnalyticsSnapshotFromLedger(ledger.dir, clock)));
 });
 
-test("W1-T11977 criterion 4: checkpoint serialization and resume preserve every published snapshot field", async (t) => {
-  const ledger = writeLedger([start("old", old), assignment("old", old), terminal("old", old), start("pending", old), assignment("pending", old)], { scope: t });
+test("W1-T11977 criterion 4: a bounded checkpoint resumes to every field of an independent full ledger rescan", async (t) => {
+  const ledger = writeLedger([
+    start("pending", old), assignment("pending", old),
+    start("old", old), assignment("old", old), terminal("old", old),
+    start("early", old), row("early", "verdict", { ts: old, verdict: "blocked_toolchain", success: false, worker_assigned: false }),
+    start("attempted", old), assignment("attempted", old),
+    row("attempted", "worker.attempt", { ts: old, selection_assignment_id: "attempted", success: false, model: "opus" }),
+    row("attempted", "verdict", { ts: old, verdict: "failed", success: false }),
+    start("recent"), assignment("recent"), terminal("recent"),
+  ], { scope: t });
   const { checkpoint } = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock);
+  assert.deepEqual(checkpoint.state.startsByRun.map(([id]) => id), ["pending", "recent"]);
+  assert.deepEqual(checkpoint.state.routingTelemetry.assignmentsById.map(([id]) => id), ["pending", "recent"]);
   writeAnalyticsCheckpoint(ledger.dir, checkpoint);
   const saved = readAnalyticsCheckpoint(ledger.dir);
   assert.ok(saved);
-  ledger.append([terminal("pending"), start("recent"), assignment("recent"), terminal("recent")]);
+  assert.equal(saved.state.history.days.flatMap(([, bucket]) => bucket.completedTasks ?? []).length, 2);
+  ledger.append([terminal("pending"), start("next"), assignment("next"), terminal("next")]);
   const resumed = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock, undefined, saved);
-  const full = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock);
+  const full = await deriveAnalyticsSnapshotFromLedger(ledger.dir, clock);
   assert.equal(resumed.scan?.mode, "resume");
-  assert.equal(full.scan?.mode, "full");
-  assert.deepEqual(published(resumed.snapshot), published(full.snapshot));
-  assert.equal(resumed.snapshot.taskDurationsMs.length, 3);
+  assert.deepEqual(published(resumed.snapshot), published(full));
+  assert.deepEqual(resumed.snapshot.taskDurationsMs.map((entry) => entry.runId), ["pending", "old", "attempted", "recent", "next"]);
+  const later = fixedClock(clock.now() + 60 * 86_400_000);
+  const boundedAgain = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, later, undefined, resumed.checkpoint);
+  assert.equal(boundedAgain.checkpoint.state.startsByRun.length, 0);
+  assert.equal(boundedAgain.checkpoint.state.routingTelemetry.assignmentsById.length, 0);
+  assert.deepEqual(published(boundedAgain.snapshot), published(await deriveAnalyticsSnapshotFromLedger(ledger.dir, later)));
+  const legacy = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, fixedClock(Date.parse(old)));
+  delete legacy.checkpoint.state.runSequence;
+  delete legacy.checkpoint.state.routingTelemetry.folded;
+  for (const [, assignment] of legacy.checkpoint.state.routingTelemetry.assignmentsById) delete assignment.runId;
+  const migrated = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock, undefined, legacy.checkpoint);
+  assert.equal(migrated.scan?.mode, "full", "old checkpoints cannot identify attempts belonging to unfinished runs");
+  assert.equal(migrated.scan?.reason, "checkpoint-predates-bounds");
+  assert.deepEqual(published(migrated.snapshot), published(full));
+});
+
+test("a bounded checkpoint preserves the resumed outcome denominator for runs ended before worker assignment", async (t) => {
+  const ledger = writeLedger([
+    start("early", old),
+    row("early", "verdict", { ts: old, verdict: "failed", success: false, worker_assigned: false }),
+    row("terminal-only", "verdict", { ts: old, verdict: "failed", success: false, worker_assigned: false }),
+    start("assigned"), assignment("assigned"),
+  ], { scope: t });
+  const { checkpoint } = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock);
+  assert.equal(checkpoint.state.breakdowns.foldedOutcomes?.["ended-before-worker"], 2);
+  assert.deepEqual(checkpoint.state.breakdowns.terminals, []);
+  writeAnalyticsCheckpoint(ledger.dir, checkpoint);
+  const saved = readAnalyticsCheckpoint(ledger.dir);
+  assert.ok(saved);
+  ledger.append([row("assigned", "verdict", { verdict: "failed", success: false })]);
+  const resumed = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock, undefined, saved);
+  assert.equal(resumed.scan?.mode, "resume");
+  const outcome = resumed.snapshot.dimensions.find(({ key }) => key === "outcome");
+  assert.ok(outcome);
+  assert.equal(outcome.denominator, 3);
+  assert.deepEqual(outcome.buckets.map(({ key, count, denominator }) => ({ key, count, denominator })), [
+    { key: "failure", count: 1, denominator: 3 },
+    { key: "ended-before-worker", count: 2, denominator: 3 },
+  ]);
+  assert.deepEqual(resumed.snapshot.drilldowns.filter(({ dimension }) => dimension === "outcome"),
+    outcome.buckets.map((bucket) => ({ ...bucket, dimension: "outcome" })));
+  const full = await deriveAnalyticsSnapshotFromLedger(ledger.dir, clock);
+  assert.equal(full.dimensions.find(({ key }) => key === "outcome")?.denominator, 1,
+    "the existing full-rescan denominator differs from the preserved resume denominator");
 });

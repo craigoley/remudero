@@ -652,7 +652,9 @@ interface AnalyticsAccumulator {
   workersByKey: Map<string, WorkerLaneModelBucket>;
   producedSpendUsd: number;
   unpricedSpendRows?: number;
-  startsByRun: Map<string, { ts: number; taskId: string }>;
+  startsByRun: Map<string, { ts: number; taskId: string; order: number }>;
+  runSequence: number;
+  foldedEndedBeforeWorker: number;
   verdictsByRun: Map<string, { ts: number; endedBeforeWorker: boolean }>;
   workerDurationsByLane: Map<string, { count: number; totalMs: number }>;
   workerDurationsMeasured: boolean;
@@ -677,6 +679,7 @@ interface AnalyticsAccumulator {
 type OperatorAgentFolds = { proof: OperatorAgentProofFold; decisions: OperatorDecisionFold; capacity: OperatorAgentCapacityFold };
 
 type CheckpointHistoryBucket = {
+  completedTasks?: Array<TaskDurationEntry & { order: number }>;
   observed: boolean;
   completedRuns: number;
   /** W1-T12154: runs that ended before a worker was assigned, counted apart from completed runs and durations.
@@ -712,6 +715,7 @@ type CheckpointHistoryState = {
 type CheckpointTerminal = { verdict?: string; success?: boolean; endedBeforeWorker: boolean };
 
 type CheckpointBreakdownState = {
+  foldedOutcomes: Record<string, number>;
   starts: Set<string>;
   terminals: Map<string, CheckpointTerminal>;
   startsWithoutRunId: number;
@@ -758,13 +762,16 @@ type AnalyticsCheckpointState = {
   workersByLaneModel: WorkerLaneModelBucket[];
   producedSpendUsd: number;
   unpricedSpendRows?: number;
-  startsByRun: Array<[string, { ts: number; taskId: string }]>;
+  startsByRun: Array<[string, { ts: number; taskId: string; order?: number }]>;
+  runSequence?: number;
+  foldedEndedBeforeWorker?: number;
   /** A bare number is a legacy entry (or an unflagged verdict): it reads as not ended before a worker. */
   verdictsByRun: Array<[string, number | { ts: number; endedBeforeWorker: boolean }]>;
   workerDurationsByLane: Array<[string, { count: number; totalMs: number }]>;
   workerDurationsMeasured: boolean;
   tokensTotal: CacheHitTokens & { output: number };
   routingTelemetry: {
+    folded?: FoldedRouting;
     benchmarkVersion?: typeof BENCHMARK_QUALITY_VERSION;
     pricingVersion?: 1;
     benchmarkCounters?: {
@@ -817,6 +824,7 @@ type AnalyticsCheckpointState = {
   };
   usage?: UsageTelemetryState;
   breakdowns: {
+    foldedOutcomes?: Record<string, number>;
     starts: string[];
     terminals: Array<[string, Partial<CheckpointTerminal>]>;
     startsWithoutRunId: number;
@@ -857,6 +865,7 @@ export interface AnalyticsScanReport {
 }
 
 type RoutingAssignment = {
+  runId?: string;
   id: string;
   provider: string;
   model: string;
@@ -893,7 +902,106 @@ type RoutingTelemetryBucketState = Omit<RoutingTelemetryBucket, "fallbackReasons
   fallbackReasons: Map<string, number>;
 };
 
+type FoldedRouting = {
+  assignments: number;
+  terminals: number;
+  benchmark?: BenchmarkEvidenceSnapshot;
+  ability: Array<[AbilityObservation, number]>;
+  withoutTask: number;
+  withoutOutcome: number;
+};
+
+function addBenchmarkTotals(target: BenchmarkEvidenceSnapshot, source: BenchmarkEvidenceSnapshot): void {
+  for (const key of ["assignments", "joinedTerminalOutcomes", "assignmentsWithoutTerminal"] as const) target[key] += source[key];
+  const add = (left: object, right: object): void => {
+    for (const [key, value] of Object.entries(right)) {
+      if (typeof value === "number") {
+        const out = left as Record<string, number>;
+        out[key] = out[key]! + value;
+        if (key.endsWith("Usd")) out[key] = Math.round(out[key]! * 1e6) / 1e6;
+      } else if (value !== null && typeof value === "object") add((left as Record<string, object>)[key]!, value);
+    }
+  };
+  for (const key of ["outcomes", "modelEvidence", "coverage", "accounting"] as const) add(target[key], source[key]);
+}
+
+/** Day buckets retain published durations; totals retain outcomes. Only live joins need their input records. */
+function boundCheckpointState(acc: AnalyticsAccumulator, nowIso: string): void {
+  const now = Date.parse(nowIso);
+  const cutoff = Date.parse(utcDayFromTimestamp(now)) - (CHECKPOINT_HISTORY_BUCKETS - 1) * CHECKPOINT_DAY_MS;
+  for (const [id, verdict] of acc.verdictsByRun) {
+    const start = acc.startsByRun.get(id);
+    if (verdict.ts >= cutoff || (start && start.ts >= cutoff)) continue;
+    if (start) {
+      if (verdict.endedBeforeWorker) acc.foldedEndedBeforeWorker += 1;
+      else {
+        const bucket = checkpointHistoryBucket(acc.checkpointHistory, utcDayFromTimestamp(verdict.ts));
+        (bucket.completedTasks ??= []).push({ runId: id, taskId: start.taskId, durationMs: Math.max(0, verdict.ts - start.ts), order: start.order });
+      }
+    }
+    const terminal = acc.checkpointBreakdowns.terminals.get(id);
+    if (terminal) {
+      const outcome = terminal.endedBeforeWorker ? "ended-before-worker" : terminal.verdict
+        ? CHECKPOINT_SUCCESS_VERDICTS.has(terminal.verdict) && terminal.success !== false ? "success" : "failure" : "unknown";
+      const totals = acc.checkpointBreakdowns.foldedOutcomes;
+      totals[outcome] = (totals[outcome] ?? 0) + 1;
+    }
+    acc.startsByRun.delete(id);
+    acc.verdictsByRun.delete(id);
+    acc.checkpointHistory.starts.delete(id);
+    acc.checkpointHistory.assigned.delete(id);
+    acc.checkpointBreakdowns.starts.delete(id);
+    acc.checkpointBreakdowns.terminals.delete(id);
+    acc.routingTelemetry.taskTypesByRun.delete(id);
+    acc.routingTelemetry.taskClassesByRun.delete(id);
+    acc.routingTelemetry.risksByRun.delete(id);
+  }
+  const routing = acc.routingTelemetry;
+  const removed = routingTelemetryAccumulator();
+  const completedCalls = new Set<string>();
+  const ability = new Map(routing.folded.ability.map(([observation, count]) => [JSON.stringify(observation), { observation, count }]));
+  for (const [id, assignment] of routing.assignmentsById) {
+    if (assignment.runId && acc.checkpointHistory.starts.has(assignment.runId)) continue;
+    const terminal = routing.terminalsByAssignmentId.get(id);
+    const attempt = routing.attemptsByAssignmentId.get(id);
+    // Unfinished runs were kept above; non-dispatch calls end at worker.attempt without a run verdict.
+    const day = terminal?.day ?? attempt?.day;
+    if (!day || Date.parse(day) >= cutoff) continue;
+    removed.assignmentsById.set(id, assignment);
+    if (assignment.runId) completedCalls.add(assignment.runId);
+    if (terminal) removed.terminalsByAssignmentId.set(id, terminal);
+    if (attempt) removed.attemptsByAssignmentId.set(id, attempt);
+    const success = (terminal ?? attempt)?.success;
+    if (!assignment.taskId) routing.folded.withoutTask += 1;
+    else if (typeof success !== "boolean") routing.folded.withoutOutcome += 1;
+    else {
+      const observation = abilityObservation({ model: assignment.model, role: assignment.role ?? "unknown", task: assignment.taskId, recordedSuccess: success });
+      const key = JSON.stringify(observation);
+      const cell = ability.get(key) ?? { observation, count: 0 };
+      cell.count += 1;
+      ability.set(key, cell);
+    }
+    routing.assignmentsById.delete(id);
+    routing.terminalsByAssignmentId.delete(id);
+    routing.attemptsByAssignmentId.delete(id);
+  }
+  for (const assignment of routing.assignmentsById.values()) {
+    if (assignment.runId) completedCalls.delete(assignment.runId);
+  }
+  for (const id of completedCalls) acc.checkpointHistory.assigned.delete(id);
+  if (removed.assignmentsById.size > 0) {
+    removed.benchmarkCounters.assignmentRowsSeen = removed.assignmentsById.size;
+    const benchmark = snapshotBenchmarkEvidence(removed, nowIso);
+    if (routing.folded.benchmark) addBenchmarkTotals(routing.folded.benchmark, benchmark);
+    else routing.folded.benchmark = benchmark;
+    routing.folded.assignments += removed.assignmentsById.size;
+    routing.folded.terminals += removed.terminalsByAssignmentId.size;
+    routing.folded.ability = [...ability.values()].map(({ observation, count }) => [observation, count]);
+  }
+}
+
 interface RoutingTelemetryAccumulator {
+  folded: FoldedRouting;
   taskTypesByRun: Map<string, string>;
   taskClassesByRun: Map<string, string>;
   risksByRun: Map<string, string>;
@@ -932,6 +1040,7 @@ interface RoutingTelemetryAccumulator {
 
 function routingTelemetryAccumulator(): RoutingTelemetryAccumulator {
   return {
+    folded: { assignments: 0, terminals: 0, ability: [], withoutTask: 0, withoutOutcome: 0 },
     taskTypesByRun: new Map(),
     taskClassesByRun: new Map(),
     risksByRun: new Map(),
@@ -966,6 +1075,8 @@ function analyticsAccumulator(): AnalyticsAccumulator {
     producedSpendUsd: 0,
     unpricedSpendRows: 0,
     startsByRun: new Map(),
+    runSequence: 0,
+    foldedEndedBeforeWorker: 0,
     verdictsByRun: new Map(),
     workerDurationsByLane: new Map(),
     workerDurationsMeasured: false,
@@ -977,7 +1088,7 @@ function analyticsAccumulator(): AnalyticsAccumulator {
     historicalSeries: createHistoricalSeriesAccumulator(),
     breakdowns: createAnalyticsBreakdownAccumulator(),
     checkpointHistory: { days: new Map(), starts: new Map(), assigned: new Set(), assignedFromStart: true },
-    checkpointBreakdowns: { starts: new Set(), terminals: new Map(), startsWithoutRunId: 0, terminalsWithoutRunId: 0, workCategories: new Map() },
+    checkpointBreakdowns: { foldedOutcomes: {}, starts: new Set(), terminals: new Map(), startsWithoutRunId: 0, terminalsWithoutRunId: 0, workCategories: new Map() },
     checkpointHydrated: false,
     workIntegrity: emptyWorkIntegrityFold(),
     judgeCalibration: emptyJudgeVerdictFold(),
@@ -1152,7 +1263,7 @@ function checkpointBreakdowns(
   state: CheckpointBreakdownState,
   outcomes: OperatorAgentTaskOutcomeSignal | undefined,
 ): { dimensions: AnalyticsBreakdownDimension[]; drilldowns: AnalyticsDrilldownRow[] } {
-  const counts = new Map<string, number>();
+  const counts = new Map<string, number>(Object.entries(state.foldedOutcomes));
   const add = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
   for (const runId of state.starts) {
     if (!state.terminals.has(runId)) add("missing-terminal-receipt");
@@ -1333,7 +1444,10 @@ function abilityIdentity(line: Record<string, unknown>, runType: string | undefi
 
 function snapshotAbilityMap(acc: RoutingTelemetryAccumulator): AbilityMap {
   const observations: AbilityObservation[] = [];
-  const excluded = { withoutTask: 0, withoutOutcome: 0 };
+  for (const [observation, count] of acc.folded.ability) {
+    for (let index = 0; index < count; index += 1) observations.push(observation);
+  }
+  const excluded = { withoutTask: acc.folded.withoutTask, withoutOutcome: acc.folded.withoutOutcome };
   for (const [id, assignment] of acc.assignmentsById) {
     const success = (acc.terminalsByAssignmentId.get(id) ?? acc.attemptsByAssignmentId.get(id))?.success;
     if (!assignment.taskId) excluded.withoutTask += 1;
@@ -1375,6 +1489,7 @@ function routingAssignmentFromLine(acc: RoutingTelemetryAccumulator, line: Recor
       : undefined;
   return {
     id,
+    ...(runId ? { runId } : {}),
     provider,
     model,
     selectedModel: model,
@@ -1591,11 +1706,11 @@ function snapshotRoutingTelemetry(acc: RoutingTelemetryAccumulator): RoutingTele
   const stepUps = [...acc.stepUpsByKey.values()];
   return {
     version: "routing-v1",
-    evidenceState: acc.assignmentsById.size > 0 ? "observed" : "not-collected-in-retained-ledger",
-    assignmentsObserved: acc.assignmentsById.size,
-    terminalResultsObserved: acc.terminalsByAssignmentId.size,
+    evidenceState: acc.assignmentsById.size + acc.folded.assignments > 0 ? "observed" : "not-collected-in-retained-ledger",
+    assignmentsObserved: acc.assignmentsById.size + acc.folded.assignments,
+    terminalResultsObserved: acc.terminalsByAssignmentId.size + acc.folded.terminals,
     terminalResultsWithoutAssignment: acc.pendingTerminalsByAssignmentId.size,
-    assignmentsWithoutTerminalResult: acc.assignmentsById.size - acc.terminalsByAssignmentId.size,
+    assignmentsWithoutTerminalResult: acc.assignmentsById.size + acc.folded.assignments - acc.terminalsByAssignmentId.size - acc.folded.terminals,
     buckets: [...acc.bucketsByKey.values()]
       .map((bucket) => ({
         ...bucket,
@@ -1637,7 +1752,7 @@ function snapshotBenchmarkEvidence(acc: RoutingTelemetryAccumulator, asOf: strin
   const sourceQuality: BenchmarkSourceQuality | undefined = malformedRows > 0 || acc.liveTornTailRows > 0
     ? { malformedRows, malformedSources: acc.malformedSources.size, byForm, liveTornTailRows: acc.liveTornTailRows }
     : undefined;
-  return deriveBenchmarkEvidence({
+  const result = deriveBenchmarkEvidence({
     assignments,
     joinedTerminals,
     unmatchedTerminals,
@@ -1647,6 +1762,8 @@ function snapshotBenchmarkEvidence(acc: RoutingTelemetryAccumulator, asOf: strin
     ...(acc.sourceUnavailableReason ? { sourceUnavailableReason: acc.sourceUnavailableReason } : {}),
     ...(sourceQuality ? { sourceQuality } : {}),
   });
+  if (result.state === "observed" && acc.folded.benchmark) addBenchmarkTotals(result, acc.folded.benchmark);
+  return result;
 }
 
 function recordBenchmarkSourceFinding(acc: RoutingTelemetryAccumulator, finding: LedgerMalformedRowFinding): void {
@@ -1746,7 +1863,7 @@ function accumulateAnalyticsLine(acc: AnalyticsAccumulator, line: Record<string,
     if (runId !== undefined && Number.isFinite(ts)) {
       if (line.step === "run.start") {
         const existing = acc.startsByRun.get(runId);
-        if (!existing || ts < existing.ts) acc.startsByRun.set(runId, { ts, taskId: str(line.task_id) ?? "" });
+        if (!existing || ts < existing.ts) acc.startsByRun.set(runId, { ts, taskId: str(line.task_id) ?? "", order: existing?.order ?? acc.runSequence++ });
       } else {
         const existing = acc.verdictsByRun.get(runId);
         if (existing === undefined || ts > existing.ts) {
@@ -1785,9 +1902,9 @@ function snapshotFromAccumulator(
   nowIso: string,
   options: AnalyticsDeriveOptions = {},
 ): AnalyticsSnapshot {
-  const taskDurationsMs: TaskDurationEntry[] = [];
+  const completed = [...acc.checkpointHistory.days.values()].flatMap((bucket) => bucket.completedTasks ?? []);
   let noTerminalTaskCount = 0;
-  let endedBeforeWorkerAssignmentCount = 0;
+  let endedBeforeWorkerAssignmentCount = acc.foldedEndedBeforeWorker;
   for (const [runId, start] of acc.startsByRun) {
     const verdict = acc.verdictsByRun.get(runId);
     if (verdict === undefined) {
@@ -1798,8 +1915,9 @@ function snapshotFromAccumulator(
       endedBeforeWorkerAssignmentCount += 1;
       continue;
     }
-    taskDurationsMs.push({ runId, taskId: start.taskId, durationMs: Math.max(0, verdict.ts - start.ts) });
+    completed.push({ runId, taskId: start.taskId, durationMs: Math.max(0, verdict.ts - start.ts), order: start.order });
   }
+  const taskDurationsMs = completed.sort((a, b) => a.order - b.order).map(({ order: _order, ...entry }) => entry);
 
   const workersByLaneModel = [...acc.workersByKey.values()];
   const costModeledUsd = acc.producedSpendUsd;
@@ -2154,6 +2272,7 @@ function resumeRefusal(prior: AnalyticsResumePoint | undefined, current: Analyti
   if (!(state.goalAccountingVersion === 1 && state.usage?.costAccountingVersion === 1 && state.usage?.cashAccountingVersion === 1 &&
     state.usage?.trialAccountingVersion === 1 && state.routingTelemetry?.benchmarkVersion === BENCHMARK_QUALITY_VERSION &&
     state.routingTelemetry.pricingVersion === 1)) return "checkpoint-version";
+  if (state.runSequence === undefined || state.routingTelemetry.folded === undefined) return "checkpoint-predates-bounds";
   if (state.routingTelemetry.benchmarkCounters === undefined || !Array.isArray(state.routingTelemetry.malformedSources) ||
     (state.workIntegrityFold === undefined && !Array.isArray(state.workIntegrityRows)) ||
     (state.judgeCalibrationFold === undefined && !Array.isArray(state.judgeCalibrationRows)) ||
@@ -2180,6 +2299,8 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
     producedSpendUsd: acc.producedSpendUsd,
     unpricedSpendRows: acc.unpricedSpendRows,
     startsByRun: [...acc.startsByRun.entries()].map(([key, value]) => [key, { ...value }]),
+    runSequence: acc.runSequence,
+    foldedEndedBeforeWorker: acc.foldedEndedBeforeWorker,
     // An unflagged verdict stays a bare timestamp, exactly the legacy shape.
     verdictsByRun: [...acc.verdictsByRun.entries()].map(([key, value]): [string, number | { ts: number; endedBeforeWorker: boolean }] =>
       [key, value.endedBeforeWorker ? { ...value } : value.ts]),
@@ -2187,6 +2308,7 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
     workerDurationsMeasured: acc.workerDurationsMeasured,
     tokensTotal: { ...acc.tokensTotal },
     routingTelemetry: {
+      folded: structuredClone(acc.routingTelemetry.folded),
       benchmarkVersion: BENCHMARK_QUALITY_VERSION,
       pricingVersion: 1,
       benchmarkCounters: { ...acc.routingTelemetry.benchmarkCounters },
@@ -2209,13 +2331,15 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
     operatorAgentRows: { memory: acc.operatorAgentRows.memory.map((row) => ({ ...row })) },
     operatorAgentFolds: JSON.parse(JSON.stringify(acc.operatorAgentFolds)) as OperatorAgentFolds,
     history: {
-      days: [...acc.checkpointHistory.days.entries()].map(([day, bucket]) => [day, { ...bucket, durationsMs: [...bucket.durationsMs] }]),
+      days: [...acc.checkpointHistory.days.entries()].map(([day, bucket]) => [day, { ...bucket, durationsMs: [...bucket.durationsMs],
+        ...(bucket.completedTasks ? { completedTasks: bucket.completedTasks.map((entry) => ({ ...entry })) } : {}) }]),
       starts: [...acc.checkpointHistory.starts.entries()],
       assigned: [...acc.checkpointHistory.assigned],
       ...(acc.checkpointHistory.assignedFromStart ? {} : { assignedIncomplete: true as const }),
     },
     usage: JSON.parse(JSON.stringify(acc.usage)) as UsageTelemetryState,
     breakdowns: {
+      foldedOutcomes: { ...acc.checkpointBreakdowns.foldedOutcomes },
       starts: [...acc.checkpointBreakdowns.starts],
       terminals: [...acc.checkpointBreakdowns.terminals.entries()].map(([key, value]) => [key, { ...value }]),
       startsWithoutRunId: acc.checkpointBreakdowns.startsWithoutRunId,
@@ -2235,7 +2359,9 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.goalObservations = state.goalObservations;
   acc.producedSpendUsd = state.producedSpendUsd;
   acc.unpricedSpendRows = state.unpricedSpendRows;
-  for (const [key, value] of state.startsByRun) acc.startsByRun.set(key, { ...value });
+  for (const [key, value] of state.startsByRun) acc.startsByRun.set(key, { ...value, order: value.order ?? acc.runSequence++ });
+  acc.runSequence = state.runSequence ?? acc.runSequence;
+  acc.foldedEndedBeforeWorker = state.foldedEndedBeforeWorker ?? 0;
   for (const [key, value] of state.verdictsByRun) {
     acc.verdictsByRun.set(key, typeof value === "number" ? { ts: value, endedBeforeWorker: false } : { ts: value.ts, endedBeforeWorker: value.endedBeforeWorker });
   }
@@ -2243,6 +2369,7 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.workerDurationsMeasured = state.workerDurationsMeasured;
   acc.tokensTotal = { ...state.tokensTotal };
   acc.routingTelemetry.taskTypesByRun = new Map(state.routingTelemetry.taskTypesByRun);
+  if (state.routingTelemetry.folded) acc.routingTelemetry.folded = structuredClone(state.routingTelemetry.folded);
   acc.routingTelemetry.taskClassesByRun = new Map(state.routingTelemetry.taskClassesByRun ?? []);
   acc.routingTelemetry.risksByRun = new Map(state.routingTelemetry.risksByRun ?? []);
   acc.routingTelemetry.benchmarkCounters = { ...acc.routingTelemetry.benchmarkCounters, ...state.routingTelemetry.benchmarkCounters };
@@ -2278,12 +2405,14 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
     for (const row of state.operatorAgentRows.decisions ?? []) foldOperatorDecisionRow(acc.operatorAgentFolds.decisions, row);
     for (const row of state.operatorAgentRows.capacity ?? []) foldOperatorAgentCapacityRow(acc.operatorAgentFolds.capacity, row);
   }
-  acc.checkpointHistory.days = new Map(state.history.days.map(([day, bucket]) => [day, { ...bucket, durationsMs: [...bucket.durationsMs] }]));
+  acc.checkpointHistory.days = new Map(state.history.days.map(([day, bucket]) => [day, { ...bucket, durationsMs: [...bucket.durationsMs],
+    ...(bucket.completedTasks ? { completedTasks: bucket.completedTasks.map((entry) => ({ ...entry })) } : {}) }]));
   acc.checkpointHistory.starts = new Map(state.history.starts);
   acc.checkpointHistory.assigned = new Set(state.history.assigned ?? []);
   acc.checkpointHistory.assignedFromStart = state.history.assigned !== undefined && state.history.assignedIncomplete !== true;
   acc.usage = JSON.parse(JSON.stringify(state.usage ?? usageTelemetryState())) as UsageTelemetryState;
   acc.checkpointBreakdowns.starts = new Set(state.breakdowns.starts);
+  acc.checkpointBreakdowns.foldedOutcomes = { ...state.breakdowns.foldedOutcomes };
   acc.checkpointBreakdowns.terminals = new Map(state.breakdowns.terminals.map(([key, value]) => [
     key, { ...value, endedBeforeWorker: value.endedBeforeWorker! },
   ]));
@@ -2658,6 +2787,7 @@ export async function scanAnalyticsLedger(
     };
   }
   finishBenchmarkSourceQuality(acc.routingTelemetry, unreadArchives, unreadLive);
+  boundCheckpointState(acc, clock.iso());
   const snapshot = snapshotFromAccumulator(acc, clock.iso(), withJudgeLabels(stateDir, options));
   // The rotations listed BEFORE the read and the live bytes it consumed: anything landing later is unread.
   const source: AnalyticsCheckpointSource = currentSource === undefined
