@@ -9,7 +9,7 @@ import { CI_FRICTION_LEDGER_STEPS } from "./ci-friction-gardener.js";
 import { slug } from "./feedback-docket.js";
 import { loadPlan, loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenPlan, type GardenSpec, type Outcome } from "./gardener.js";
-import { readMainHistory } from "./hot-file-gardener.js";
+import { readMainHistory } from "./main-history.js";
 import { ghTextAsync } from "./github-transport.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import {
