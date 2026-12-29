@@ -2030,8 +2030,11 @@ export function detachedWorkModeNow(
       return createRunChildModeTracker(runChildModeWindow(union.rows), undefined, union.unread).evidence();
     })();
     const decision = runChildModeFor("auto", evidence);
-    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss.
-    if (decision.decision && (decision.decision.evidence.lost > 0 || decision.decision.evidence.misidentified > 0)) return "shadow";
+    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss, until
+    // a later child or probe round-trips the contract. 2026-12-29: one lost review child at 17:40Z kept every repair inside the
+    // daemon for the rest of that boot and the whole next one, and a restart waited to its limit for two of them.
+    const seen = decision.decision?.evidence;
+    if (seen && ((seen.lost > 0 && evidence.lossUnanswered !== false) || seen.misidentified > 0)) return "shadow";
     return decision.mode;
   } catch (error) {
     void error; // An evidence read that throws decides nothing: the work stays in process, as under mode off.

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -139,7 +140,9 @@ interface Options {
  *  itself is counted where it would spawn its reviewer. */
 async function review(t: TestContext, options: Options = {}): Promise<Run> {
   const { root, ledgerPath, rows } = holdInstance(t);
-  const exitPath = join(root, "exit-cause");
+  const exitDir = mkdtempSync(join(tmpdir(), "rmd-review-exit-"));
+  t.after(() => rmSync(exitDir, { recursive: true, force: true }));
+  const exitPath = join(exitDir, "cause");
   for (const row of options.seed ?? []) appendFileSync(ledgerPath, `${JSON.stringify({ ts: "2026-12-15T12:00:00.000Z", ...row })}\n`);
   options.before?.(ledgerPath);
   const oldCache = process.env.RMD_GH_CACHE_HOME;

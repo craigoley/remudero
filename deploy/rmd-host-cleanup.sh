@@ -99,7 +99,7 @@
 #   RMD_CLEANUP_CLAUDE_FLEET_STORE  the fleet's shared Claude store (default ~/.claude/fleet-auth/claude)
 #   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
 #                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297).
-#                               The same window removes leftover .claude.json.tmp.<pid>.<hex> files directly
+#                               The same window removes leftover .claude.json.tmp.* files directly
 #                               under the store root (W1-T16391).
 #   RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT  W1-T15017: when set, the fleet's Claude transcripts are ARCHIVED
 #                               there instead of deleted (unset = the deletion above). Refused, with nothing moved,
@@ -4054,13 +4054,12 @@ sweep_claude_fleet_transcripts() {
 }
 
 # W1-T16391: the Claude CLI writes .claude.json through .claude.json.tmp.<pid>.<hex> (or <milliseconds>) and
-# renames it; an interrupted write leaves the temp in the store root for good. Only that shape, directly under
-# the root, is removed. The window and the open, mount and fail-closed rules are the transcript sweep's.
+# renames it; an interrupted write leaves the temp in the store root for good. Every .claude.json.tmp.* file
+# directly under the root is eligible. The window and the open, mount and fail-closed rules are the transcript sweep's.
 CLAUDE_FLEET_CONTAINER_STORE=/home/node/.claude/fleet-auth/claude
 sweep_claude_fleet_store_temps() {
   local summary_class=claude-fleet-store-temps summary_path=""
   local store="${CLAUDE_FLEET_STORE%/}" real f name identity idle bytes window temps=()
-  local shape='^\.claude\.json\.tmp\.[0-9]+\.[0-9a-f]{12,}$'
   [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
   [ -d "$store" ] && [ ! -L "$store" ] || return 0
   while IFS= read -r -d '' f; do temps+=("$f"); done \
@@ -4075,7 +4074,6 @@ sweep_claude_fleet_store_temps() {
   window=$(( CLAUDE_FLEET_TRANSCRIPT_DAYS * 1440 ))
   for f in "${temps[@]}"; do
     summary_path="$f"; name="${f##*/}"
-    [[ "$name" =~ $shape ]] || { log "KEEP $f: not the CLI's temp name shape"; continue; }
     identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
     case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
     if is_open "$f" || is_open "$real/$name" || is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; then

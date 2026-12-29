@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
+import { readProviderRoutingStatus, writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "#src/lib/review-sticky-provider.js";
 import { refusedReviewerModels } from "#src/lib/reviewer-model-incidents.js";
@@ -294,4 +295,68 @@ test("W1-T16314 criterion 5: with no open incident or an unreadable state file, 
   rmSync(ledgerPath, { force: true });
   mkdirSync(ledgerPath);
   assert.equal((await refusedReviewerModels(stateDir)).length, 1);
+});
+
+async function incidentCapacity(t: TestContext, preferred = DIVERGED) {
+  const { root, stateDir } = fixture(t);
+  openIncidents(stateDir);
+  const capacity = await readCodexCapacity({ claudeBin: "/unused", root, workerProviders: { enabled: ["codex"],
+    codexBin: process.execPath, codexHome: join(root, "codex") } } as Config, {
+    requestedModel: "sonnet", requestedEffort: "high", forceRefresh: true,
+    preferredModel: { capability: "balanced", effort: "high", model: preferred },
+    spawn: () => appServer() as never, refusedModels: await refusedReviewerModels(stateDir),
+  });
+  const decision = capacity.modelDecision!;
+  assert.ok(decision);
+  const option = decision.options.find((o) => o.id === DIVERGED)!;
+  assert.ok(option);
+  return { root, capacity, decision, option };
+}
+
+test("W1-T19913 criterion 1: a refused ladder model reads divergence-incident on its option, not unmapped", async (t) => {
+  const { option } = await incidentCapacity(t);
+  assert.equal(option.reason, "divergence-incident");
+});
+
+test("W1-T19913 criterion 2: a preference for a refused model bypasses as divergence-incident, not unmapped", async (t) => {
+  const { decision } = await incidentCapacity(t);
+  assert.equal(decision.preferredModel, DIVERGED);
+  assert.equal(decision.preferenceBypass, "divergence-incident");
+});
+
+test("W1-T19913 criterion 3: a refused model's status row reads back divergence-incident", async (t) => {
+  const { root, capacity } = await incidentCapacity(t);
+  writeProviderRoutingStatus(root, { state: "blocked", enabledProviders: ["codex"], reservePercent: 5,
+    observedAtMs: NOW, cacheValidMs: 60_000, capacities: [capacity] });
+  const status = readProviderRoutingStatus(root, { now: () => NOW + 1000 });
+  const decision = status.providers?.find((p) => p.provider === "codex")?.modelDecision;
+  assert.equal(decision?.options.find((o) => o.id === DIVERGED)?.reason, "divergence-incident");
+  assert.equal(decision?.preferenceBypass, "divergence-incident");
+});
+
+test("W1-T19913 criterion 4: a model the ladder never maps still reads unmapped on its option and as a bypass", async (t) => {
+  const { decision } = await incidentCapacity(t, "gpt-5.5");
+  const option = decision.options.find((o) => o.id === "gpt-5.5");
+  assert.ok(option);
+  assert.equal(option.reason, "unmapped");
+  assert.equal(option.mapped, false);
+  assert.equal(option.refusal, undefined);
+  assert.equal(decision.preferenceBypass, "unmapped");
+});
+
+test("W1-T19913 criterion 5: a refused model stays off the candidates and is never selected", async (t) => {
+  const { capacity, decision, option } = await incidentCapacity(t);
+  assert.ok(!decision.mappedCandidates.includes(DIVERGED));
+  assert.equal(option.mapped, false);
+  assert.equal(option.eligible, false);
+  assert.equal(option.selected, false);
+  assert.equal(capacity.model, "gpt-6.1-sol");
+  assert.equal(decision.selectedModel, "gpt-6.1-sol");
+});
+
+test("W1-T19913 criterion 6: the refusal still names its incident id on the option and the decision", async (t) => {
+  const { decision, option } = await incidentCapacity(t);
+  assert.deepEqual(option.refusal, { reason: "divergence-incident", incidentId: incidentId(DIVERGED) });
+  assert.deepEqual(decision.refusedModels,
+    [{ model: DIVERGED, reason: "divergence-incident", incidentId: incidentId(DIVERGED) }]);
 });

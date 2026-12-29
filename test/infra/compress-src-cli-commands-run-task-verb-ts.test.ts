@@ -121,3 +121,22 @@ test("W1-T19692: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentLines < base.commentLines, "comment lines decrease");
   assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease");
 });
+
+test("W1-T19936: the compressed file keeps its executable tokens", () => {
+  const pair = compressionSnapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.base.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.syntaxDigest, pair.base.syntaxDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T19936: comment compression preserves executable code", (t) => {
+  const pair = compressionSnapshots();
+  if (pair === undefined) return;
+  const { base, actual } = pair;
+  t.diagnostic(`comments: ${base.commentLines} -> ${actual.commentLines} lines; ` +
+    `${base.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, base.tokens, "all executable tokens survive compression");
+  assert.equal(actual.syntaxDigest, base.syntaxDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines < base.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease");
+});
