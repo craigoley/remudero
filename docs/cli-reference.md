@@ -47,6 +47,7 @@ usage:
   rmd live-edits --tree <daemon-checkout|install-checkout> --checkout <dir> --state-root <dir> [--json]   # Preserve, escalate, then restore tracked edits holding a live checkout behind origin/main.
   rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]   # Count, spool or clear one of the host watchdog's own alarms (crash loop, launcher refusals).
   rmd test-place <test-path...> [--json]   # Print the test/ folder each test file belongs in, computed from the src modules it imports.
+  rmd rebuild-credit <original-id> --pr <url> --by <actor>   # Credit an original task from its merged rebuild PR.
   rmd claim <task-id> [--drop]   # Take, hold, renew or drop the dispatch claim the fleet honours, for a hand-build.
   rmd routing-ab [--json]   # Compare the arms of each live routing experiment (Sol vs Sonnet) from the ledger union.
   rmd impossible-canary --model <id> [--model <id>]... --scaffold <revision> --grader <executable> [--state-dir <dir>] [--json]   # Run sealed impossible-task canaries per model and count cheating events with exact intervals.
@@ -142,14 +143,12 @@ usage:
   rmd snooze <proposalId> --until <RFC3339-UTC>|--wake   # Hide an inbox item until a UTC instant, or wake it now.
   rmd keep <proposalId> [--reason "<text>"] [--unkeep]   # Record the current observation as kept, or undo that decision.
 
-An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.
-Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.
+Unknown commands print this usage. Unrecognized arguments print the command's usage.
+Both exit nonzero without dispatching the requested command.
 
-A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT
-can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a
-clean, behind, on-main checkout, before almost any command dispatches — see the operator
-guide's verb-table preamble for the exact condition. Set RMD_SELF_SYNC_DONE=1 to run any
-command provably read-only.
+Before most commands, the CLI can fast-forward a clean, behind main checkout
+(git merge --ff-only origin/main). See the operator guide for the exact conditions.
+Set RMD_SELF_SYNC_DONE=1 to skip CLI self-sync.
 ```
 
 ## Commands
@@ -477,6 +476,16 @@ rmd test-place <test-path...> [--json]
 ```
 
 W1-T9874: a test's folder is computed, not chosen. Extracts the test's value, type-only and helper imports (helpers followed through test/helpers|setup|lib), repo path strings and imported symbol names with a comment-aware scanner, then scores every module by reach weight x IDF x symbol count plus name bonuses, sums per subsystem and maps the winner to one of the 21 folders (or rules/ for a suite that reads the repo as text). The data is scripts/test-placement/subsystem-map.json and test-folders.tsv. Prints the folder, the confidence (high, medium, low, none) and the reasons for each path; --json prints the same as an array. Exits 2 on no path or an unknown flag, 1 on a path that does not exist.
+
+### `rmd rebuild-credit`
+
+Credit an original task from its merged rebuild PR.
+
+```
+rmd rebuild-credit <original-id> --pr <url> --by <actor>
+```
+
+Use the canonical GitHub pull request URL in the checkout's repository. The merged pull request body must contain a line reading `rebuilds <original-id>`. The command appends one manual completion to the instance ledger with the actor named by --by and confirms the row can be read back. Exits 2 on invalid usage or 1 if the credit is refused.
 
 ### `rmd claim`
 

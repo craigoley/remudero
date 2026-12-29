@@ -669,6 +669,7 @@ import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
+import { REBUILD_CREDIT_SYNTAX, rebuildCreditOutcome } from "./lib/rebuild-credit.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
 import { selectedRegistryShadowMain } from "./selected-registry-shadow-main.js";
 import { recordEscalationIntakeOutcome } from "./lib/escalation-correspondence.js";
@@ -6880,6 +6881,21 @@ export function testPlaceCommand(rest: string[], root: string = repoRoot): numbe
   const done = testPlaceOutcome(rest, root, () => hostWorktreeGit(root, ["rev-parse", "HEAD^{tree}"]).trim());
   if (done.out !== "") console.log(done.out);
   if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${usageOf("test-place")}` : done.error);
+  return done.code;
+}
+
+async function rebuildCreditCommand(rest: string[]): Promise<number> {
+  await armCliTokenRenewal({
+    cmd: "rebuild-credit", refresh: refreshInstallationToken,
+    log: (step, extra) => console.error(`rmd: ${step} ${extra ? JSON.stringify(extra) : ""}`.trim()),
+  });
+  const done = rebuildCreditOutcome(rest, {
+    repository: resolveOwnerRepo,
+    github: ghGateway,
+    get ledgerPath() { return ledgerPathFor(loadConfig()); },
+  });
+  if (done.out !== "") console.log(done.out);
+  if (done.error !== "") console.error(done.error);
   return done.code;
 }
 
@@ -42243,6 +42259,12 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "W1-T9874: a test's folder is computed, not chosen. Extracts the test's value, type-only and helper imports (helpers followed through test/helpers|setup|lib), repo path strings and imported symbol names with a comment-aware scanner, then scores every module by reach weight x IDF x symbol count plus name bonuses, sums per subsystem and maps the winner to one of the 21 folders (or rules/ for a suite that reads the repo as text). The data is scripts/test-placement/subsystem-map.json and test-folders.tsv. Prints the folder, the confidence (high, medium, low, none) and the reasons for each path; --json prints the same as an array. Exits 2 on no path or an unknown flag, 1 on a path that does not exist.",
   },
   {
+    name: "rebuild-credit",
+    syntax: REBUILD_CREDIT_SYNTAX,
+    summary: "Credit an original task from its merged rebuild PR.",
+    detail: "Use the canonical GitHub pull request URL in the checkout's repository. The merged pull request body must contain a line reading `rebuilds <original-id>`. The command appends one manual completion to the instance ledger with the actor named by --by and confirms the row can be read back. Exits 2 on invalid usage or 1 if the credit is refused.",
+  },
+  {
     name: "claim",
     syntax: "rmd claim <task-id> [--drop]",
     summary: "Take, hold, renew or drop the dispatch claim the fleet honours, for a hand-build.",
@@ -42805,14 +42827,11 @@ const COMMANDS: readonly CommandSpec[] = [
 // dirty paths. The footer below reaches both `rmd --help` and docs/cli-reference.md.
 // See the verb table preamble in docs/operator-guide.md for the full conditions.
 const USAGE_FOOTER =
-  "An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.\n" +
-  "Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.\n" +
-  "\n" +
-  "A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT\n" +
-  "can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a\n" +
-  "clean, behind, on-main checkout, before almost any command dispatches — see the operator\n" +
-  "guide's verb-table preamble for the exact condition. Set RMD_SELF_SYNC_DONE=1 to run any\n" +
-  "command provably read-only.";
+  "Unknown commands print this usage. Unrecognized arguments print the command's usage.\n" +
+  "Both exit nonzero without dispatching the requested command.\n\n" +
+  "Before most commands, the CLI can fast-forward a clean, behind main checkout\n" +
+  "(git merge --ff-only origin/main). See the operator guide for the exact conditions.\n" +
+  "Set RMD_SELF_SYNC_DONE=1 to skip CLI self-sync.";
 
 /** Full `rmd --help` text — every command's syntax plus its short summary (never `detail`, W1-T2480: the top level is a skimmable list, not the 63-command
  * wall of prose it used to print), generated from COMMANDS. */
@@ -43472,6 +43491,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["live-edits", async (rest) => await liveEditsCommand(rest)],
   ["host-alert", async (rest) => hostAlertCommand(rest)],
   ["test-place", (rest) => testPlaceCommand(rest)],
+  ["rebuild-credit", (rest) => rebuildCreditCommand(rest)],
   ["claim", (rest) => rest.includes("--hold") ? claimHoldCommand(rest) : claimCommandWithCatalogs(rest)],
   ["impossible-canary", async (rest) => await impossibleCanaryCommand(rest, (input) => runImpossibleCanary(input))],
   ["benchmark-aa", async (rest) => rest[0] === "balanced" ? await codexBalancedTrialCommand(rest.slice(1), (request, stateDir) =>
@@ -43701,7 +43721,9 @@ async function main(
     }
     return await flushThenExit(await dispatchCommand(previewArgv[0], previewArgv.slice(1), REGISTRY, USAGE));
   }
-  installGithubCredentialMissingSink((row) => appendLedger(ledgerPathFor(loadConfig()), row));
+  if (previewArgv[0] !== "rebuild-credit") {
+    installGithubCredentialMissingSink((row) => appendLedger(ledgerPathFor(loadConfig()), row));
+  }
   const inspectionArgv = stripRepoRootFlag(process.argv.slice(2));
   if (inspectionArgv[0] === "inspect" && inspectionArgv[1] === "selected-registry-shadow") {
     return await flushThenExit(await dispatchCommand(inspectionArgv[0], inspectionArgv.slice(1), REGISTRY, USAGE));
@@ -43733,6 +43755,14 @@ async function main(
   if (inspectionArgv[0] !== "stop" && inspectionArgv[0] !== "pause"
     && selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
     return withInstanceRegistryRuntime(() => main(atEntry, deps));
+  }
+  // The completion row is this verb's only ledger write, including on refusal.
+  if (inspectionArgv[0] === "rebuild-credit") {
+    if (inspectionArgv.includes("--help") || inspectionArgv.includes("-h")) {
+      console.log(commandHelp(commandSpec("rebuild-credit")));
+      return await flushThenExit(0);
+    }
+    return await flushThenExit(await dispatchCommand("rebuild-credit", inspectionArgv.slice(1), REGISTRY, USAGE));
   }
   // FIRST, before argv is even read: a rejection escaping any line below (the freshness gate's
   // own spawns included) must reach a ledger row and a named exit code, not Node's default crash.
