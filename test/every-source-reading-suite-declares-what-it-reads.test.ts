@@ -1,14 +1,14 @@
 // @source-text-subject: test/ — this census's subject is what every suite reads as text; its fixtures are read-call strings.
 // @census-reads: test/ — the declaration replaces what the fixture strings below appear to read.
 import assert from "node:assert/strict";
-import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   discoverSourceTextReaders,
   isUnplacedSourceReader,
   missingPopulationControls,
   readerJoins,
+  snapshotReaderGit,
   sourceTextReaderOf,
   type SourceTextReader,
 } from "#src/lib/source-text-readers.js";
@@ -23,7 +23,6 @@ import {
  * `readFileSync`; neither was even listed as unmodelled.
  */
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ROOTS = new Set(["src", "test", "scripts", "deploy", "README.md", ".github"]);
 
 export function assertSourceReaderCensus(readers: readonly SourceTextReader[]): void {
@@ -53,7 +52,34 @@ test("the meta-census names a marked suite whose read cannot be derived", () => 
   assert.deepEqual(none.walks, []);
 });
 
-test("a read is placed by the path it names, in every spelling", () => {
+function discoverWalks(text: string): readonly string[] | undefined {
+  const suite = "test/x.test.ts";
+  const readFile = (path: string) => path === suite ? text : "";
+  const git = snapshotReaderGit([suite, "src/lib/sweep.ts", "README.md"], readFile);
+  return discoverSourceTextReaders(REPO_ROOT, git, readFile).find((reader) => reader.testFile === suite)?.walks;
+}
+
+test("W1-T19934 criterion 1: readFile places a tracked source path", () => {
+  assert.deepEqual(discoverWalks('await readFile(resolve(REPO_ROOT, "src", "lib", "sweep.ts"), "utf8")'), ["src/lib/sweep.ts"]);
+  assert.deepEqual(discoverWalks('await readFile("README.md", "utf8")'), ["README.md"]);
+});
+
+test("W1-T19934 criterion 2: readdir places a tracked directory walk", () => {
+  const walks = discoverWalks('await readdir(join(REPO_ROOT, "src", "lib"))');
+  assert.deepEqual(walks, ["src/lib/"]);
+  assert.equal(readerJoins({ walks: walks! }, "src/lib/sweep.ts"), true);
+  assert.equal(readerJoins({ walks: walks! }, "src/library.ts"), false);
+  assert.deepEqual(discoverWalks('await readdir("src")'), ["src/"]);
+  assert.equal(discoverWalks('await readdir(join(tmp, "fixtures"))'), undefined);
+});
+
+test("W1-T19934 criterion 3: statSync places a tracked source path", () => {
+  const text = 'const target = join(REPO_ROOT, "src", "lib", "sweep.ts");\nfs.statSync(target);';
+  assert.deepEqual(discoverWalks(text), ["src/lib/sweep.ts"]);
+});
+
+test("W1-T19934 criterion 4: readFileSync still places a tracked source path", () => {
+  assert.deepEqual(discoverWalks('readFileSync(join(REPO_ROOT, "src", "lib", "sweep.ts"), "utf8")'), ["src/lib/sweep.ts"]);
   const walksOf = (text: string) => sourceTextReaderOf("test/x.test.ts", text, ROOTS).walks;
   assert.deepEqual(walksOf('readFileSync(new URL("../src/run-task.ts", import.meta.url), "utf8")'), ["src/run-task.ts"]);
   assert.deepEqual(walksOf('readFileSync(join(REPO_ROOT, "src", "lib", "sweep.ts"), "utf8")'), ["src/lib/sweep.ts"]);
