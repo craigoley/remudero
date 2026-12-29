@@ -218,6 +218,15 @@ test("W1-T19164 criterion 2: a dropped recorded fixture file is still refused by
   assert.deepEqual(refusePopulationDrop(measured.populationByFile, { "test/deleted.test.ts": 1 }), [
     { file: "test/deleted.test.ts", current: 0, recorded: 1, missing: 1 },
   ]);
+  const recordedEntry = Object.entries(RECORDED_POPULATION_BY_FILE).find(([, count]) => count > 0);
+  assert.ok(recordedEntry, "positive control: the real ledger records a nonempty fixture file");
+  const [file, recorded] = recordedEntry;
+  const current = { ...RECORDED_POPULATION_BY_FILE };
+  assert.deepEqual(refusePopulationDrop(current), [], "the recorded population clears its own ratchet");
+  delete current[file];
+  assert.deepEqual(refusePopulationDrop(current), [
+    { file, current: 0, recorded, missing: recorded },
+  ], "dropping a real recorded file is refused by the default ledger");
 });
 
 test("Code health scope clocks are registered without weakening the fixture census", () => {
