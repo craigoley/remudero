@@ -9,6 +9,7 @@ import { parse as parseYaml } from "yaml";
 import { readAffectedSuitesInput, selectAffectedSuites, type AffectedSuitesInput } from "./affected-suites.js";
 import { flagValue } from "./cli-args.js";
 import { defaultPreflightSpawn, spawnFailureDetail, typecheckStep, type PreflightSpawn } from "./commit-message.js";
+import { LEDGER_STEP_FACTS_ENV, ownLedgerStepFacts } from "./ledger-step-facts.js";
 import { CENSUS_POPULATION, isRuleSuitePath, type CensusPopulationMember } from "./rule-suites.js";
 import { resolveTestPath } from "./test-path-resolver.js";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
@@ -3943,7 +3944,9 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
   const label = `node scripts/census-precheck.mjs --base origin/main${countsOnly ? " --counts-only" : ""}`;
   const args = ["scripts/census-precheck.mjs", "--base", "origin/main", ...(countsOnly ? ["--counts-only"] : [])];
   const res = withoutNodeTestContext(() =>
-    spawn(process.execPath, args, { cwd: repoRoot, ...(stepLog ? { env: { [CENSUS_COUNTS_LOG_ENV]: stepLog.path } } : {}) }));
+    // Always set, so that no value from outside reaches the child: the file is this harness's own, or none (W1-T19878).
+    spawn(process.execPath, args, { cwd: repoRoot,
+      env: { [LEDGER_STEP_FACTS_ENV]: ownLedgerStepFacts() ?? "", ...(stepLog ? { [CENSUS_COUNTS_LOG_ENV]: stepLog.path } : {}) } }));
   const spawnFailed = spawnFailureDetail(label, res);
   if (spawnFailed) return { ok: false, detail: spawnFailed };
   if (res.status === 2) {
