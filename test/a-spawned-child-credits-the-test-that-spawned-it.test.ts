@@ -299,3 +299,59 @@ test("W1-T13375 criterion 2: every report is kept, and a folder that keeps refil
   assert.ok(kept.length >= 2, "reports from earlier passes were moved, not dropped");
   assert.equal(kept.length + left.length, written, "every report written is either in the suite's folder or still on disk, none deleted");
 });
+
+test("W1-T19927: a thread its suite never ends is credited to that suite, though its report comes after the handoff", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rmd-t19927-late-thread-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of ["src", "test", "raw"]) mkdirSync(join(dir, name));
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}\n');
+  writeFileSync(join(dir, "src/thread.mjs"), [
+    'import { parentPort } from "node:worker_threads";', // 1
+    "function threadOnly(n) {", //                          2
+    "  return n + 1;", //                                   3
+    "}", //                                                 4
+    "parentPort.postMessage(threadOnly(1));", //            5
+    "setInterval(() => {}, 1000);", //                      6
+    "",
+  ].join("\n"));
+  const suite = "test/leaves-a-thread.test.ts";
+  writeFileSync(join(dir, suite), [
+    'import { once } from "node:events";',
+    'import { Worker } from "node:worker_threads";',
+    'const thread = new Worker(new URL("../src/thread.mjs", import.meta.url));',
+    'await once(thread, "message");',
+    "thread.unref();",
+    "",
+  ].join("\n"));
+  const run = spawnSync(process.execPath, ["--import", TSX, "--import", SETUP, suite],
+    { cwd: dir, encoding: "utf8", env: { ...process.env, NODE_V8_COVERAGE: join(dir, "raw"), NODE_TEST_CONTEXT: undefined } });
+  assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+
+  const raw = join(dir, "raw");
+  const report = readdirSync(raw).find((name) => name.startsWith("coverage-") && readFileSync(join(raw, name), "utf8").includes('"threadOnly"'));
+  assert.ok(report, "the thread wrote its report");
+  assert.equal(ratchet.childSuitesIn(raw).has(join(raw, report)), false, "no record names it, so only its process can");
+  const cwd = process.cwd();
+  process.chdir(dir);
+  try {
+    await ratchet.writeImpactMap([raw], "map.json", { sha: "s", sourceRoot: dir });
+  } finally {
+    process.chdir(cwd);
+  }
+  const map = JSON.parse(readFileSync(join(dir, "map.json"), "utf8")) as ImpactMap;
+  assert.deepEqual(map.suites, [suite]);
+  assert.equal(map.orphanReports, 0);
+  assert.deepEqual(map.files["src/thread.mjs"]?.functions.find((row) => row[0] === 2 && row[1] === 4)?.slice(2), [0], "threadOnly() is the suite's");
+});
+
+test("W1-T19927: a thread's report asks the main report of its own process, the nearest in time, and a main report asks none", (t) => {
+  const out = mkdtempSync(join(tmpdir(), "rmd-t19927-main-reports-"));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const names = ["coverage-7-1000000000000-0.json", "coverage-7-1000000900000-0.json", "coverage-77-1000000500001-0.json", "coverage-7-1000000500000-1.json"];
+  for (const name of names) writeFileSync(join(out, name), "{}");
+  const mainReportOf = ratchet.mainReportsIn(out);
+  assert.equal(mainReportOf(join(out, "coverage-7-1000000000100-2.json")), join(out, names[0]!));
+  assert.equal(mainReportOf(join(out, "coverage-7-1000000899000-2.json")), join(out, names[1]!), "the pid was used again later");
+  assert.equal(mainReportOf(join(out, names[0]!)), undefined, "a main report that names no suite stays without one");
+  assert.equal(mainReportOf(join(out, "coverage-8-1000000000000-1.json")), undefined, "its process left no main report");
+});
