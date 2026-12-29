@@ -79,7 +79,7 @@ function passesByGardener(rows: readonly Row[], isPassRow: (step: string) => boo
 export interface QuietFailureReading {
   /** The series that are long and old enough to report, one entry per gardener and step. */
   findings: QuietFailure[];
-  /** Whether a gardener's newest complete pass went through without that step's row. */
+  /** Whether a gardener went through a complete pass without that step's row since the row was last written. */
   recovered: (gardener: string, step: string) => boolean;
 }
 
@@ -88,6 +88,8 @@ export function readQuietFailures(rows: readonly Row[], isPassRow: (step: string
   const passes = passesByGardener(rows, isPassRow, owned);
   const findings: QuietFailure[] = [];
   for (const [gardener, list] of passes) {
+    // A gardener that never says it finished gives no sign of a recovery, so its rows make no series.
+    if (!list.some((pass) => pass.complete)) continue;
     const running = new Map<string, Map<string, Series>>();
     for (const pass of list) {
       if (pass.complete) for (const [step, series] of running) {
@@ -108,7 +110,7 @@ export function readQuietFailures(rows: readonly Row[], isPassRow: (step: string
     }
   }
   findings.sort((a, b) => `${a.gardener} ${a.step}`.localeCompare(`${b.gardener} ${b.step}`));
-  return { findings, recovered: (gardener, step) => passes.get(gardener)?.findLast((pass) => pass.complete)?.said.has(step) === false };
+  return { findings, recovered: (gardener, step) => passes.get(gardener)?.findLast((pass) => pass.complete || pass.said.has(step))?.said.has(step) === false };
 }
 
 export function quietFailureEscalation(failure: QuietFailure): Escalation {

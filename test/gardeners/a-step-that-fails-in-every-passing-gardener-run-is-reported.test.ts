@@ -75,6 +75,18 @@ test("W1-T19801: other work each time, a short outage and one good pass in betwe
   assert.deepEqual(found(every(hourly(4, 12), "gate", () => [oom()])), [], "four passes");
   assert.deepEqual(found(every(hourly(30), "gate", (i) => (i === 20 ? [] : [oom()]))), [], "the series starts again after a pass that read it");
   assert.equal(found(every(hourly(30), "gate", (i) => (i === 20 ? [] : [oom()]), (i) => i !== 20)).length, 1, "a pass that stopped early ends no series");
+  assert.deepEqual(found(every(hourly(30), "machine-judge", () => [oom()], () => false)), [], "a gardener that never says it finished can't show a recovery");
+});
+
+test("W1-T19801: a finding stays open while the step keeps failing, also when no pass finishes any more", (t) => {
+  const { world, run } = overseer(t);
+  world.rows = [...pass("gate", 0, []), ...every(hourly(30).map((h) => h + 1), "gate", () => [oom()], () => false)];
+  for (const hours of [31, 33, 35]) {
+    run(hours);
+    world.rows.push(...pass("gate", hours + 1, [oom()], false));
+  }
+  assert.equal(world.raised.length, 1);
+  assert.deepEqual(world.closed, [], "the good pass before the series is no recovery");
 });
 
 test("W1-T19801: two different texts of one step are one finding, and a step another check judges is none", () => {
@@ -95,7 +107,7 @@ test("W1-T19801: the log reader the daemon uses finds the rows in a real log, an
     escalate: () => "", fetch: () => assert.fail("reading the log asks GitHub nothing") });
   const read = ports.readRows();
   assert.equal(read.some((row) => row.step === "review.head_unreadable"), false);
-  assert.deepEqual(readQuietFailures(read, (step) => step.endsWith(".scorecard"), () => false).findings.map((f) => [f.gardener, f.step, f.passes]),
+  assert.deepEqual(readQuietFailures(read, (step) => /\.(scorecard|pass)$/.test(step), () => false).findings.map((f) => [f.gardener, f.step, f.passes]),
     [["config", STEP, 26], ["overseer", "improvement_effects.repository_unavailable", 26]]);
   assert.equal(read.filter((row) => row.step === "improvement_effects.pass").length, 26, "a pass without a scorecard is known by its `.pass` row");
 });
