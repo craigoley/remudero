@@ -9,6 +9,10 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { mountInstanceInboxRoutes } from "#src/lib/instance-inbox-contract.js";
+import { inboxThreadId } from "#src/lib/inbox-thread.js";
+import { sendJson } from "#src/lib/panel-actions.js";
+import { createService, type Route } from "#src/lib/service.js";
 import { buildServeRoutes, buildServeServer, type ServeDeps } from "#src/lib/serve.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { allowGhRefusals } from "#test/setup/tmp-hygiene.js";
@@ -100,4 +104,47 @@ test("each analytics version the contract names is served, and any other is refu
     assert.deepEqual(violations(body, declaredBody("/v1/analytics", "get", 200)), [], name);
   }
   assert.equal((await get("/v1/analytics?projectionVersion=never-v9")).status, 409);
+});
+
+/** The fields at the top of a declared body, through its `allOf` parts. */
+function fields(node: Schema): { all: Set<string>; required: string[] } {
+  const schema = resolve(node);
+  const parts = ((schema.allOf ?? []) as Schema[]).map(fields);
+  return {
+    all: new Set([...Object.keys(schema.properties ?? {}), ...parts.flatMap((part) => [...part.all])]),
+    required: [...((schema.required ?? []) as string[]), ...parts.flatMap((part) => part.required)],
+  };
+}
+
+test("the thread calls of an instance take and answer the fields the contract names", async (t) => {
+  const { dir } = ownedFixtureDir(t, "contract-inbox");
+  writeFileSync(join(dir, "inbox-proposals.json"), "[]\n");
+  const threadId = inboxThreadId("W1-T1");
+  const calls = [["get", "inbox/thread"], ["post", "inbox/thread/reply"], ["post", "inbox/thread/read"]] as const;
+  // Each source answers the fields its own core route declares; the instance's envelope around them is the production one.
+  const routes: Route[] = calls.map(([method, name]) => ({
+    method: method === "get" ? "GET" : "POST", path: `/v1/${name}`, scope: method === "get" ? "read" : "write", ...(method === "post" ? { tier: "low" as const } : {}),
+    handler: (_req, res) => sendJson(res, 200, { ...Object.fromEntries(fields(declaredBody(`/v1/${name}`, method, 200)).required.map((key) => [key, true])), threadId }),
+  }));
+  const server = createService({ tokens: { read: "read", write: "write" }, routes: mountInstanceInboxRoutes({ instance: "site", repository: "craigoley/remudero-site", stateDir: dir, routes }) });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/i/site/`;
+  const sample: Record<string, unknown> = { repository: "craigoley/remudero-site", instance: "site", threadId, text: "yes", seq: 0 };
+  for (const [method, name] of calls) {
+    const path = `/v1/i/{instance}/${name}`;
+    const send = (body?: Record<string, unknown>) => fetch(`${base}${name}?id=${encodeURIComponent(threadId)}`, {
+      method: method.toUpperCase(), headers: { authorization: `Bearer ${method === "get" ? "read" : "write"}` }, ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    const request = (SPEC.paths[path]![method]! as unknown as { requestBody?: Schema }).requestBody;
+    const takes = request ? fields((resolve(request).content as Record<string, { schema: Schema }>)["application/json"]!.schema) : undefined;
+    const full = takes && Object.fromEntries(takes.required.map((key) => [key, key === "intentId" ? `intent-${name.replaceAll("/", "-")}` : sample[key]]));
+    for (const key of takes?.required ?? []) assert.ok((await send({ ...full, [key]: undefined })).status >= 400, `${name} is refused without ${key}`);
+    const answer = await send(full);
+    const body = await answer.json() as Record<string, unknown>;
+    assert.equal(answer.status, 200, `${name}: ${JSON.stringify(body)}`);
+    const declared = fields(declaredBody(path, method, 200));
+    assert.deepEqual(Object.keys(body).filter((key) => key !== "threadId" && !declared.all.has(key)), [], `${name} answers only declared fields`);
+    assert.deepEqual(declared.required.filter((key) => !(key in body)), [], `${name} answers every required field`);
+  }
 });

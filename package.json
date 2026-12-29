@@ -56,7 +56,7 @@
     "docs-index:check": "node scripts/generate-docs-index.mjs --check",
     "docs-index:check-paths": "node scripts/generate-docs-index.mjs --check-paths",
     "api-client:generate": "node scripts/generate-api-client.mjs",
-    "api-client:check": "node scripts/generate-api-client.mjs --check",
+    "api-client:check": "node scripts/generate-api-client.mjs --check && node scripts/contract-compat-check.mjs",
     "no-hand-rolled-fetch:check": "node scripts/no-hand-rolled-fetch-check.mjs",
     "unwired-gate:check": "node scripts/unwired-gate-check.mjs",
     "head-identity-gate:check": "node --import tsx scripts/head-identity-gate.mjs",
