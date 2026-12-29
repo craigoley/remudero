@@ -2589,14 +2589,15 @@ function earlierBootEvidence(held: TestSlotHolder, currentBoot: string | undefin
 }
 
 /**
- * W1-T12295: a same-host, same-uid marker holder on darwin, where no boot id, pid namespace or tree probe exists.
+ * W1-T12295: a same-host marker holder on darwin, where no boot id, pid namespace or tree probe exists. W1-T19781: the
+ * waiter may be another account of this Mac, which sees every pid and its start. The record's file must be its owner's.
  * Undefined keeps today's rules. A gone or reused owner pid ends it only once its beat is past the lease.
  */
 function darwinMarkerOwnerEvidence(held: TestSlotHolder, fileUid: number | undefined, pidStale: boolean, now: number,
   waiter: { platform: NodeJS.Platform; hostname: string; bootId: string | undefined; pidNs: string | undefined }): ReservedTreeEvidence | undefined {
   if (waiter.platform !== "darwin" || held.bootId !== undefined || waiter.bootId !== undefined || held.pidNs !== undefined ||
       waiter.pidNs !== undefined || !sameHost(held.host, waiter.hostname) || held.ownerUid === undefined || held.ownerUid !== fileUid ||
-      held.ownerUid !== process.getuid?.() || !held.processStart || held.ownershipProtocol !== undefined) return undefined;
+      !held.processStart || held.ownershipProtocol !== undefined) return undefined;
   const kept = (reason: string): ReservedTreeEvidence => ({ state: "unknown", coverage: "darwin-owner-pid", reason });
   if (!pidStale || testSlotProcessFacts(held.pid)?.start === held.processStart) return kept(`owner pid ${held.pid} is alive with its recorded start`);
   if (!(now - Date.parse(held.heartbeatAt) > TEST_SLOT_LEASE_MS)) return kept(`owner pid ${held.pid} gone; last beat inside the lease, covered work may still run`);

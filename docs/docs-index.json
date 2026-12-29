@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/adoption-listshardfiles-finding.md",
+      "title": "Why the adoption scan reports `listShardFiles` as caller-less",
+      "summary": "The scanner erases a reachable call when it reads regex quotes as string delimiters.",
+      "grepHint": "Why the adoption scan reports `listShardFiles` as caller-less"
+    },
+    {
       "path": "docs/audits/adoption-symbol-no-caller-DEFAULT_SHINGLE_K-recon.md",
       "title": "Recon: why the adoption scan reports `DEFAULT_SHINGLE_K` as `symbol-no-caller`",
       "summary": "Task W1-T19245. Read-only trace. No `src` file, detector or constant was changed.",

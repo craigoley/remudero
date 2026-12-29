@@ -53,6 +53,12 @@ inside that same window, and no Console reads of any old path. Fleet reads do no
 answer. The evidence comes from mode-change ledger rows and the route rollup's per-consumer
 `lastAt`, including the active hour and each view answered within a batch request.
 
+A restart of Serve keeps the evidence. A view that is promoted again within 15 minutes of the start keeps the
+time it was first served; a later promotion starts the seven days again. A clean stop hands its partial hour to
+the next Serve, also when it had no read, so the hourly coverage has no gap. A Serve that crashed leaves one.
+`state/view-retirement-evidence.json` holds the evidence, so only the first report reads the whole ledger; each
+later one reads from the last complete read on, with one hour of overlap.
+
 `not_met` names every missing condition with its view or path, reason and `lastSeenAt` (`null`
 when never observed). `unknown` means evidence could not be read or cannot establish the full
 seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
@@ -146,6 +152,7 @@ reads no file and no SQLite.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
+  - Each such view gets a wake of its own, one after the other, with its own three minutes: a slow view takes no time from the next (W1-T19830).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
