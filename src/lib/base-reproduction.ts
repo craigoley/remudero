@@ -175,6 +175,17 @@ export function mainFailingTestFiles(lines: readonly Row[]): Set<string> {
 const PROBE_TIMED_OUT = /^LoopBoundedChildTimeout\b/;
 const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" && typeof probe.reason === "string" && PROBE_TIMED_OUT.test(probe.reason);
 
+/** This head's newest probe row that covers every file, narrowed to those files; none when its setup failed. */
+function newestProbeOf(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[] } | undefined {
+  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
+  const newest = lines.findLast(covers);
+  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
+  return { main_sha: newest.main_sha, files: (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file)) };
+}
+
 /** The probe row that already answered this head's red: its newest one that covers every file, when each of them passed on
  *  main or ran into the probe's time limit. A main that moved since cannot have caused a red the head already had, so the
  *  answer holds until the head changes. A timeout lets the fix round go at the main it ran on, and running the file again at
@@ -183,11 +194,9 @@ const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" &
 export function standingClearProbe(
   lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
 ): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" | "unrunnable" } | undefined {
-  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
-    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
-  const newest = lines.findLast(covers);
-  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
-  const probes = (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file));
+  const newest = newestProbeOf(lines, pr, files);
+  if (newest === undefined) return undefined;
+  const probes = newest.files;
   const verdict = decideBaseReproduction(files, probes);
   if (verdict !== "clear" && verdict !== "unrunnable") return undefined;
   const unanswered = probes.filter((probe) => probe.outcome === "unrunnable");
@@ -196,6 +205,21 @@ export function standingClearProbe(
   if (!unanswered.every((probe) => probeTimedOut(probe) && !failedForHead(probe.file))) return undefined;
   const failing = mainFailingTestFiles(lines);
   return files.some((file) => failing.has(file)) ? undefined : { main_sha: newest.main_sha, files: probes, verdict };
+}
+
+/** The answer that stands for this head although main has moved: a clear one (`standingClearProbe`), or else this head's newest
+ *  probe when it is partial and a file of it passed on main that main is not known to fail now. That file's red is the
+ *  pull request's own, whatever main does with the others, so the fix round starts as it does while main stands still. */
+export function standingProbe(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" | "unrunnable" | "partial" } | undefined {
+  const clear = standingClearProbe(lines, pr, files);
+  if (clear !== undefined) return clear;
+  const newest = newestProbeOf(lines, pr, files);
+  if (newest === undefined) return undefined;
+  const failing = mainFailingTestFiles(lines);
+  if (decideBaseReproduction(files, newest.files) !== "partial") return undefined;
+  return newest.files.some((probe) => probe.outcome === "passes" && !failing.has(probe.file)) ? { ...newest, verdict: "partial" } : undefined;
 }
 
 /** Test files a probe found failing at a main sha whose own CI main health then judged green: the probe's

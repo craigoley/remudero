@@ -32,7 +32,7 @@ import { declaredTestTitles } from "../src/lib/fix-reproduction-check.js";
 import { loadPlanAtRef } from "../src/lib/plan.js";
 import { certainHeadRefusals, extractTaskTrailerId, parseWhitelistedProof, planOnlyDiff } from "../src/lib/review.js";
 import { CHECK_PROOF_EXIT, checkProofChildArgv } from "../src/lib/check-proof.js";
-import { certainStaleProofs, certainStaleUnitTestProofs, lsTreeArgv, lsTreeRows, LS_TREE_OPTIONS } from "../src/lib/proof-base-stale.js";
+import { certainStaleProofs, certainStaleUnitTestProofs, grepGrowsAtHead, lsTreeArgv, lsTreeRows, LS_TREE_OPTIONS } from "../src/lib/proof-base-stale.js";
 import { taskIdFromRunBranch } from "../src/lib/status.js";
 import { findTaskInCatalogs } from "../src/lib/task-lookup.js";
 import { linkWorktreeNodeModules, worktreeRemove } from "../src/lib/worker.js";
@@ -43,11 +43,8 @@ import { git, gitOrThrow } from "./lib/git.mjs";
 
 const PLAN = "plan/tasks.yaml";
 
-/**
- * W1-T15763: asks the gate's own child, `rmd check-proof <proof> --base <rev>`, for one `unit test:` proof and returns its
- * exit (null on a signal); a broken spawn throws. Pinned to this head and base, so no self-sync replaces the question.
- */
-export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+/** Ask the gate's own check-proof child, pinned to this head and base; a broken spawn throws. */
+function runCheckProofChild(proof, cwd, baseRev, spawn) {
   const run = spawn(process.execPath, checkProofChildArgv(proof, baseRev), {
     cwd,
     env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
@@ -55,7 +52,22 @@ export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
     maxBuffer: 16 * 1024 * 1024,
   });
   if (run.error) throw run.error;
-  return run.status;
+  return run;
+}
+
+/** W1-T15763: the unit-test arm reads the child's exit (null on a signal). */
+export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+  return runCheckProofChild(proof, cwd, baseRev, spawn).status;
+}
+
+/** Count the gate's own head/base grep hits; an incomplete run cannot clear a stale row. */
+export function runCheckProofCountsAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+  const run = runCheckProofChild(proof, cwd, baseRev, spawn);
+  const stdout = run.status === null ? "" : (run.stdout ?? "");
+  return {
+    head: /^hits:\s*(\d+)\s*$/m.exec(stdout)?.[1] ?? "not reported",
+    base: /^base hits:\s*(\d+)\s*$/m.exec(stdout)?.[1] ?? "not reported",
+  };
 }
 export const CHECK_PROOF_STALE = CHECK_PROOF_EXIT.executedStale;
 
@@ -63,8 +75,19 @@ export const CHECK_PROOF_STALE = CHECK_PROOF_EXIT.executedStale;
 export function staleProofsAt(criteria, repoRoot, mergeBase, {
   grep = certainStaleProofs,
   unit = (c, root, rev) => certainStaleUnitTestProofs(c, root, rev, runCheckProofAtBase),
+  count,
 } = {}) {
-  return [...grep(criteria, repoRoot, mergeBase), ...unit(criteria, repoRoot, mergeBase)];
+  const greps = grep(criteria, repoRoot, mergeBase).filter((row) => {
+    if (!count) return true;
+    try {
+      const { head, base } = count(row.proof, repoRoot, mergeBase);
+      return !grepGrowsAtHead(head, base);
+    } catch (error) {
+      console.error(`proof-resolve-precheck: could not read counts for ${row.proof} (${error.message}); keeping stale finding`);
+      return true;
+    }
+  });
+  return [...greps, ...unit(criteria, repoRoot, mergeBase)];
 }
 
 /**
@@ -289,8 +312,7 @@ async function withHeadTree(repoRoot, headSha, judge) {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+export async function main(argv = process.argv.slice(2)) {
   const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   const base = flag("--base") ?? "origin/main";
   let verdict;
@@ -311,7 +333,7 @@ async function main() {
       const criteria = await criteriaAtHead(taskId, repoRoot, headSha);
       const judge = (tree) => proofVerdict(taskId, criteria, {
         refusalsFor: (c) => withClosestTitle(certainHeadRefusals(c, tree), tree),
-        staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev])),
+        staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev]), { count: runCheckProofCountsAtBase }),
       });
       return pushedHead ? withHeadTree(repoRoot, headSha, judge) : judge(repoRoot);
     });
