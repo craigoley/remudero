@@ -1879,6 +1879,21 @@ export async function loadPlanAtRefAsync(
   keepsUnseenDependency?: KeepsUnseenDependency,
   parseCache: PlanBlobCache = planAtRefParseCache(planRelPath),
 ): Promise<Plan> {
+  return mergePlanBlobsReusingParses(await planBlobsAtRefAsync(repoRoot, planRelPath, ref, runGit), parseCache, keepsUnseenDependency, repoRoot);
+}
+
+/** {@link loadPlanAtRefAsync} for a commit that merged under older plan rules: a record today's rules refuse is left out,
+ *  with the tasks that depend on it, and every other task still reads. Never for a commit that can still merge. */
+export async function loadPlanAtRefQuarantiningAsync(
+  repoRoot: string, planRelPath: string, ref: string, runGit: AsyncGitBlobRunner, keepsUnseenDependency?: KeepsUnseenDependency,
+): Promise<Plan> {
+  return mergePlanBlobsQuarantiningDuplicates(await planBlobsAtRefAsync(repoRoot, planRelPath, ref, runGit), undefined, keepsUnseenDependency).plan;
+}
+
+/** The plan file and its shards at `ref`, every git call awaited. */
+async function planBlobsAtRefAsync(
+  repoRoot: string, planRelPath: string, ref: string, runGit: AsyncGitBlobRunner,
+): Promise<Array<{ label: string; text: string }>> {
   let monolithBlob: string;
   try {
     monolithBlob = await runGit(["show", `${ref}:${planRelPath}`]);
@@ -1900,7 +1915,7 @@ export async function loadPlanAtRefAsync(
   } catch (err) {
     throw new PlanError(`cannot read plan shard at ${ref} in ${repoRoot}: ${String(err)}`);
   }
-  return mergePlanBlobsReusingParses(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs), parseCache, keepsUnseenDependency, repoRoot);
+  return withShardBlobs(blobs, ref, shardRelPaths, shardBlobs);
 }
 
 const planAtRefParseCaches = new Map<string, PlanBlobCache>();
