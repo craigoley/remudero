@@ -1584,31 +1584,6 @@ launchd:
     min: 10
     max: 3600
 
-# The boot-time abandoned-review-clone reap (impl-EK, 2026-08-01). Reviewing a PR
-# materialises a standalone clone of this repo into a scratch root and never removes it;
-# 36 survived across os.tmpdir(), /private/tmp and the SDK scratchpad root, totalling
-# 5866 MiB, on a host where macOS's periodic tmp cleaner is absent so nothing ever has.
-scratchReap:
-  # SHIPPED OFF, deliberately: this rung DELETES, so it began survey-only — while false the
-  # boot pass SURVEYS and writes `daemon.clone_reap` with what it would reclaim, removing
-  # nothing, so the operator could read that line before arming it. FLIPPED ON by PR #1250
-  # (2026-08-03, "after a third hand-clear tonight") and live since: the boot pass now REMOVES
-  # qualifying clones. Same shipped-off posture as `autoTriage.enabled` above (itself flipped
-  # on by PR #1093), which began off because it spends; this began off because it destroys.
-  enabled:
-    value: true
-    origin: "net-new"
-  # The age ceiling below which an idle clone is kept, in hours. Conservative end of the
-  # range the two existing sweeps already set (both 24h). ~15x the 92.3-min longest observed
-  # task wall-time, so no clone of a RUNNING review can reach it even if the liveness probe
-  # were to fail open. Floor 4h matches worker-scratch.ts's teardown ceiling; a lower value
-  # would risk a live review's clone.
-  maxAgeHours:
-    value: 24
-    origin: "lifted:src/lib/worker-scratch.ts (DEFAULT_SCRATCH_SWEEP_MAX_AGE_MS = 24h)"
-    min: 4
-    max: 168
-
 # W1-T406: the worktree cadence reaper's (reapStaleWorktrees) BOOT RUNG for a one-shot
 # `rmd run-task` container dispatch. Neither existing call site — the daemon's per-poll
 # sweep hook, or `rmd sweep` (sweepCommand, which anyway guards the reap behind
@@ -1618,8 +1593,7 @@ scratchReap:
 # `sweep-*` orphans, widowed `.lock` files) that only reapStaleWorktrees closes. One state
 # directory accumulated 3.0 GB across a day of one-shot dispatches on Azure (2026-08-08).
 worktreeReapBoot:
-  # SHIPPED OFF, same posture as `scratchReap.enabled` above and for the same reason: this
-  # rung DELETES, so it begins survey-only — while false the boot pass SURVEYS and ledgers
+  # Ships in survey mode. While disabled, the boot pass surveys and ledgers
   # `worktree.reap_boot` with what it would reclaim, removing nothing, so an operator can
   # read several boots' worth of dispositions before arming it. No `maxAgeHours` field of
   # its own: this rung introduces no new age arithmetic — it calls reapStaleWorktrees

@@ -94,11 +94,6 @@
     "dateNow": 2,
     "newDate": 10
   },
-  "src/lib/clone-reaper.ts": {
-    "legacy": 1,
-    "dateNow": 1,
-    "newDate": 0
-  },
   "src/lib/consequence-policy.ts": {
     "legacy": 0,
     "dateNow": 1,

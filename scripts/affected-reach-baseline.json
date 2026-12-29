@@ -390,7 +390,6 @@
     "test/cli-reference.test.ts",
     "test/cli-registry-dispatches.test.ts",
     "test/cli-verbs-mint-the-app-token.test.ts",
-    "test/clone-reap-wiring.test.ts",
     "test/codex-reviewer-materialized-checkout.test.ts",
     "test/codex-reviewer-production-wiring.test.ts",
     "test/commit-message.test.ts",

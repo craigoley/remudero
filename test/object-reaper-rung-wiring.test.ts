@@ -16,7 +16,6 @@ import { loadPolicy } from "../src/lib/policy.js";
 const cfg = () => ({ root: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}rung-`)) }) as never;
 const noSweeps = {
   sweepTempDirs: () => ({ removed: [] }) as never,
-  reapClonesSurvey: () => ({ reaped: [], bytesReclaimed: 0 }) as never,
   sweepWorkerHomes: () => ({ removed: [] }) as never,
   workerHomeRoot: () => "/nowhere",
   objectRepoDir: () => "/repo",
@@ -72,7 +71,7 @@ test("W1-T3092: a surveying pass spawns NOTHING and leaves gc.log alone", () => 
   assert.equal(r.wouldPrune, 7);
 });
 
-test("W1-T3092: a throwing object sweep does not break the rung or its three siblings", async () => {
+test("W1-T3092: a throwing object sweep does not break the rung or its siblings", async () => {
   const out = await logDiskReclaimRung(cfg(), () => {}, {
     ...noSweeps,
     sweepTempDirs: () => ({ removed: ["a"] }) as never,

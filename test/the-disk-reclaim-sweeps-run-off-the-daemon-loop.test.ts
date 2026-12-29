@@ -1,25 +1,19 @@
 /**
- * After #9710 took the object reaper's git calls off the daemon loop, `logDiskReclaimRung`'s other
- * three sweeps still ran synchronously on it: the temp-dir sweep, the clone survey (a recursive size
- * walk of each review clone's ~463 MiB node_modules, plus a git and an `lsof +D` spawn per clone) and
- * the worker-home sweep (a whole-ledger read per candidate). Each now has an awaited twin. These
- * tests pin that the rung defaults to the twins, that a timer keeps firing while one is pending,
- * and that each twin decides EXACTLY as its sync sweep on the same real fixture.
+ * The disk step uses awaited temp-directory and worker-home sweeps. Compare each with its
+ * synchronous counterpart and verify that pending sweeps leave the event loop responsive.
  */
 import assert from "node:assert/strict";
-import fs, { mkdirSync, mkdtempSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 // Namespace imports: this file must LOAD on a base without the awaited symbols, so each proof
 // fails there on its own assertion rather than on a missing export.
-import * as cloneLib from "../src/lib/clone-reaper.js";
 import * as tmpLib from "../src/lib/tmp.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import * as homeLib from "../src/lib/worker-home.js";
 import * as runTaskMod from "../src/run-task.js";
-import { gitRepo } from "./helpers/git-repo.js";
 
 const scratch = (label: string) => realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}${label}-`)));
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -50,7 +44,6 @@ test("the disk-reclaim rung defaults every sweep to its awaited twin", () => {
     { ...runTaskMod.DISK_RECLAIM_DEFAULT_SWEEPS },
     {
       sweepTempDirs: tmpLib.sweepStaleTempDirsAsync,
-      reapClonesSurvey: runTaskMod.logCloneReapSurveyAsync,
       sweepWorkerHomes: homeLib.sweepStaleWorkerHomesAsync,
     },
   );
@@ -59,17 +52,14 @@ test("the disk-reclaim rung defaults every sweep to its awaited twin", () => {
 test("the disk-reclaim rung keeps a timer firing while its sweeps are pending, and reports what they found", async () => {
   const { value, ticks } = await ticksWhile(() =>
     runTaskMod.logDiskReclaimRung({ root: scratch("rung-tick-root") } as never, () => {}, {
-      sweepTempDirs: () => later(200, async () => ({ removed: ["rmd-a"], kept: [], oldestKeptAgeMs: null })),
-      reapClonesSurvey: () => later(200, async () => ({ candidates: [], reaped: ["/x"], bytesReclaimed: 7, dryRun: false })),
-      sweepWorkerHomes: () => later(200, async () => ({ removed: ["worker-home-1"], kept: [] })),
+      sweepTempDirs: () => later(300, async () => ({ removed: ["rmd-a"], kept: [], oldestKeptAgeMs: null })),
+      sweepWorkerHomes: () => later(300, async () => ({ removed: ["worker-home-1"], kept: [] })),
       workerHomeRoot: () => "/nowhere",
       reapObjects: (() => ({ pruned: 0, looseBefore: 9000 })) as never,
     }),
   );
   assert.ok(ticks >= 15, `the loop must keep servicing timers while the sweeps run (ticked ${ticks})`);
   assert.equal(value.tempDirsRemoved, 1);
-  assert.equal(value.clonesReaped, 1);
-  assert.equal(value.cloneBytesReclaimed, 7);
   assert.equal(value.workerHomesRemoved, 1);
 });
 
@@ -209,127 +199,4 @@ test("the awaited worker-home sweep keeps every failure arm the sync sweep keeps
   const awaitedNoLocks = await homeLib.sweepStaleWorkerHomesAsync(h.root, { stateRoot: h.stateRoot, ...noLocks });
   assert.deepEqual(awaitedNoLocks, syncNoLocks);
   assert.ok(awaitedNoLocks.removed.includes("worker-home-live-1"));
-});
-
-// ── review clones ───────────────────────────────────────────────────────────────────────────
-
-const FLEET_ORIGIN = "https://github.com/craigoley/remudero.git";
-
-/** A scratch root holding every disposition the clone survey can reach on a real tree. */
-function cloneSurveyFixture(): string {
-  const root = scratch("sweep-clones");
-  const place = (origin: string, dest: string) => {
-    const store = gitRepo({ kind: "sweep-clone-src" });
-    store.addRemote("origin", origin);
-    renameSync(store.dir, dest);
-  };
-  place(FLEET_ORIGIN, join(root, "review-old"));
-  symlinkSync(join(root, "plain"), join(root, "review-old", "escape"));
-  mkdirSync(join(root, "review-nested"));
-  place(FLEET_ORIGIN, join(root, "review-nested", "repo"));
-  place(FLEET_ORIGIN, join(root, "review-fresh"));
-  place("https://example.invalid/other.git", join(root, "foreign"));
-  mkdirSync(join(root, "plain"));
-  mkdirSync(join(root, "linked"));
-  writeFileSync(join(root, "linked", ".git"), "gitdir: /nowhere\n");
-  writeFileSync(join(root, "afile"), "a file, never a candidate\n");
-  symlinkSync(join(root, "plain"), join(root, "link"));
-  for (const name of ["review-old", "review-nested", "foreign", "plain", "linked"]) utimesSync(join(root, name), longAgo, longAgo);
-  utimesSync(join(root, "review-fresh"), recently, recently);
-  return root;
-}
-
-const byPath = (cs: readonly cloneLib.CloneCandidate[], root: string) =>
-  [...cs].map((c) => ({ ...c, path: c.path.slice(root.length) })).sort((x, y) => x.path.localeCompare(y.path));
-
-test("the awaited clone survey decides exactly as the sync survey on the same real tree", async () => {
-  const root = cloneSurveyFixture();
-  const sync = cloneLib.reapStaleClones([root], { dryRun: true, now: () => NOW });
-  const awaited = await cloneLib.reapStaleClonesAsync([root], { dryRun: true, now: () => NOW });
-  assert.deepEqual(awaited, sync, "same dispositions, bytes and ages, byte for byte");
-  assert.deepEqual(
-    byPath(sync.candidates, root).map((c) => `${c.path}:${c.disposition}`),
-    ["/foreign:not-a-fleet-clone", "/link:symlink", "/linked:not-a-fleet-clone", "/plain:not-a-fleet-clone", "/review-fresh:too-recent", "/review-nested:would-reap", "/review-old:would-reap"],
-  );
-  assert.ok(sync.candidates.every((c) => c.disposition !== "would-reap" || c.bytes > 0), "the size walk reads real bytes");
-
-  const armedRoot = cloneSurveyFixture();
-  const syncArmed = cloneLib.reapStaleClones([root], { now: () => NOW });
-  const awaitedArmed = await cloneLib.reapStaleClonesAsync([armedRoot], { now: () => NOW });
-  assert.deepEqual(
-    byPath(awaitedArmed.candidates, armedRoot).map((c) => `${c.path}:${c.disposition}`),
-    byPath(syncArmed.candidates, root).map((c) => `${c.path}:${c.disposition}`),
-  );
-  assert.equal(awaitedArmed.reaped.length, 2);
-  assert.deepEqual(fs.readdirSync(armedRoot).sort(), fs.readdirSync(root).sort(), "the same entries survive both reaps");
-});
-
-test("the awaited clone survey keeps a timer firing while its probes are pending", async () => {
-  const root = cloneSurveyFixture();
-  const { value, ticks } = await ticksWhile(() =>
-    cloneLib.reapStaleClonesAsync([root], {
-      dryRun: true,
-      now: () => NOW,
-      openFileCountAsync: (dir) => later(100, () => cloneLib.defaultOpenFileCountAsync(dir)),
-    }),
-  );
-  assert.equal(value.candidates.filter((c) => c.disposition === "would-reap").length, 2);
-  assert.ok(ticks >= 10, `the loop must keep servicing timers while the survey runs (ticked ${ticks})`);
-});
-
-test("the awaited clone survey names a probe killed at its bound, and keeps every other arm", async () => {
-  const root = cloneSurveyFixture();
-  const dispositions = async (deps: cloneLib.CloneReapDeps) =>
-    byPath((await cloneLib.reapStaleClonesAsync([root], { now: () => NOW, dryRun: true, ...deps })).candidates, root)
-      .filter((c) => c.path.startsWith("/review-"))
-      .map((c) => c.disposition);
-  assert.deepEqual(await dispositions({ originOfAsync: async () => cloneLib.PROBE_TIMED_OUT }), [
-    "probe-timed-out",
-    "probe-timed-out",
-    "probe-timed-out",
-  ]);
-  assert.deepEqual(await dispositions({ openFileCountAsync: async () => ({ timedOutAfterMs: 5 }) }), [
-    "probe-timed-out",
-    "probe-timed-out",
-    "probe-timed-out",
-  ]);
-  assert.deepEqual(await dispositions({ openFileCountAsync: async () => ({ count: 2 }) }), ["in-use", "in-use", "in-use"]);
-  // An injected SYNC probe still answers the awaited survey.
-  assert.deepEqual(await dispositions({ originOf: () => FLEET_ORIGIN, openFileCount: () => 0 }), ["too-recent", "would-reap", "would-reap"]);
-
-  const outside = await cloneLib.reapStaleClonesAsync([root], { fsAsync: { ...fsp, readdir: (async () => [".."]) as never } });
-  assert.deepEqual(outside.candidates.map((c) => c.disposition), ["outside-root"]);
-  const vanished = await cloneLib.reapStaleClonesAsync([root], { fsAsync: { ...fsp, lstat: refuse as never } });
-  assert.deepEqual(vanished.candidates, [], "an entry that vanished between readdir and lstat is skipped");
-  const rmRefused = await cloneLib.reapStaleClonesAsync([root], { now: () => NOW, fsAsync: { ...fsp, rm: refuse as never } });
-  assert.deepEqual(rmRefused.reaped, []);
-  assert.equal(rmRefused.candidates.filter((c) => c.disposition === "remove-failed").length, 2);
-  assert.deepEqual((await cloneLib.reapStaleClonesAsync([join(root, "absent")])).candidates, []);
-});
-
-test("the awaited size walk counts what the sync walk counts and skips what it skips", async () => {
-  const root = cloneSurveyFixture();
-  const dir = join(root, "review-old");
-  assert.equal(await cloneLib.dirSizeBytesAsync(dir), cloneLib.dirSizeBytes(dir));
-  assert.equal(await cloneLib.dirSizeBytesAsync(join(root, "absent")), 0);
-  const lstatRefused = await cloneLib.dirSizeBytesAsync(dir, { ...fsp, lstat: refuse as never });
-  assert.equal(lstatRefused, 0, "an unstattable entry contributes nothing");
-});
-
-test("the awaited clone survey writes the same daemon.clone_reap line as the sync survey", async () => {
-  const root = cloneSurveyFixture();
-  const policy = () => ({ enabled: false, maxAgeHours: 24 });
-  const syncRows: Array<[string, Record<string, unknown>]> = [];
-  const awaitedRows: Array<[string, Record<string, unknown>]> = [];
-  const cfg = { root: scratch("sweep-clones-cfg") } as never;
-  runTaskMod.logCloneReapSurvey(cfg, (s, f) => syncRows.push([s, f]), { roots: () => [root], policy, ratifications: new Map() });
-  await runTaskMod.logCloneReapSurveyAsync(cfg, (s, f) => awaitedRows.push([s, f]), { roots: () => [root], policy, ratifications: new Map() });
-  assert.deepEqual(awaitedRows, syncRows);
-  assert.ok(syncRows.some(([s]) => s === "daemon.clone_reap"));
-  const failed = await runTaskMod.logCloneReapSurveyAsync(cfg, () => {}, {
-    policy: () => {
-      throw new Error("policy.yaml unreadable");
-    },
-  });
-  assert.equal(failed, null, "a survey that throws is best-effort null, as the sync survey answers");
 });

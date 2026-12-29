@@ -141,7 +141,7 @@ A caretaker is a part of the fleet that looks after the fleet itself. Each kind 
 | gardener | Improves something the fleet owns, then measures whether it helped. Each has a name, such as the flow gardener. | garden, optimizer | `src/lib/gardener.ts` |
 | overseer | The gardener that watches the other gardeners. | supervisor | `src/lib/gardener-overseer.ts` |
 | janitor | Removes what is finished: old workspaces and temporary files. | cleaner, sweeper | `deploy/mac/JANITOR.md` |
-| reaper | Removes what was abandoned: branches, clones and processes with no owner. | janitor (for this meaning), killer | `src/lib/clone-reaper.ts` |
+| reaper | Removes abandoned resources such as branches and worktrees. | janitor (for this meaning), killer | `src/lib/worker.ts` |
 | tuner | Adjusts one setting from a measurement, such as a memory limit. | optimizer | `deploy/memory-high-tuner.sh` |
 | watchdog | Restarts or reports something that stopped making progress. | monitor, guardian | `src/lib/progress-watchdog.ts` |
 
