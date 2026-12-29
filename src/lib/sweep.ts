@@ -264,7 +264,7 @@ import {
   prOwningTaskIds,
   TASK_ID_TRAILER_RE,
 } from "./status.js";
-import { resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { resolveReviewTaskId, reviewTaskTrailerId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import type { CreditBackfillReceipt, CreditStore } from "./status.js";
 import { liveLedgerRowsNow, readLiveLedgerRows } from "./live-ledger-tail.js";
 export { readLiveLedgerRows };
@@ -291,7 +291,6 @@ import {
   describeHoldSetter,
   cappedOverrideFromLedger,
   decideAutoMergeArm,
-  extractTaskTrailerId,
   acceptanceAuthorTimeCheck,
   isCriterionRefusal,
   judgeReview,
@@ -14243,7 +14242,7 @@ export function filedTaskPlanRepairCandidate(pr: OpenPrView): boolean {
 // Only their own stale body proofs belong to this round; task contracts retain their exact grant.
 function planProofRoundCandidate(pr: OpenPrView): boolean {
   return pr.isPlanFiling === true && isPlanFilingHead(pr.headRefName) &&
-    extractTaskTrailerId(pr.body ?? "") === undefined &&
+    reviewTaskTrailerId(pr.body ?? "", pr.prNumber) === undefined &&
     pr.reviewState !== "failure" && (pr.cancelledRequiredChecks?.length ?? 0) === 0 &&
     (pr.redRequiredChecks ?? []).every(name => name === "proof-discrimination" || name === "ci-gate") &&
     proofDiscriminationEvidenceFromCheckLog(withoutDownstreamGateFailure(pr.ciFailures ?? [])) !== undefined;
@@ -19181,11 +19180,11 @@ export function proofDiscriminationEvidenceFromCheckLog(
 
 /** W1-T9278: does this PR name a plan task the way the proof-discrimination gate reads one? The body trailer first, then a
  *  run-<taskId>-<epochMs> head ref. A plan-only head, and a lane id with no plan record, recover nothing. */
-export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling">): boolean {
+export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling"> & Partial<Pick<OpenPrView, "prNumber">>): boolean {
   if (pr.taskId === undefined) return false;
-  if (pr.body === undefined || extractTaskTrailerId(pr.body) !== undefined) return true;
+  if (pr.body === undefined || reviewTaskTrailerId(pr.body, pr.prNumber) !== undefined) return true;
   const head = pr.headRefName ?? "";
-  const recovered = resolveReviewTaskId(pr.body, head, pr.isPlanFiling === true);
+  const recovered = resolveReviewTaskId(pr.body, head, pr.isPlanFiling === true, pr.prNumber);
   return recovered === pr.taskId && !usesUntaskedReviewMetadata(recovered, head);
 }
 
@@ -42773,7 +42772,7 @@ export function closedPrFacts(
   for (const row of rows) {
     if ((row.state !== "MERGED" && row.state !== "CLOSED") || open.has(row.number)) continue;
     const time = at.get(row.number);
-    const taskId = extractTaskTrailerId(row.body ?? "") ?? taskIdFromRunBranch(row.headRefName);
+    const taskId = resolveReviewTaskId(row.body ?? "", row.headRefName ?? "", false, row.number);
     facts.push({ prUrl: row.url, prNumber: row.number, state: row.state === "MERGED" ? "merged" : "closed", ...(time ? { at: time } : {}),
       ...(row.headRefOid ? { headSha: row.headRefOid } : {}), ...(row.authorLogin ? { authorLogin: row.authorLogin } : {}), ...(taskId ? { taskId } : {}) });
   }
