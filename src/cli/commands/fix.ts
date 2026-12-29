@@ -4191,16 +4191,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const verdict = probed.reason === undefined && probed.setup_error === undefined ? decideBaseReproduction(testFiles, probed) : "unrunnable";
     // "clear" also grades an absent file; only suites that ran and passed show that main fixes the red.
     const fixed = verdict === "clear" && probed.every((probe) => probe.outcome === "passes");
-    if (!fixed && verdict !== "reproduced") {
+    // A trial merge stops at its first failing file, so "partial" is as much a refusal as every file failing.
+    const failing = probed.filter((probe) => probe.outcome === "fails").map((probe) => probe.file);
+    if (!fixed && verdict !== "reproduced" && verdict !== "partial") {
       deps.log("fix.main_fix_unproven", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, verdict,
         test_files: testFiles, files: [...probed], error: probed.setup_error ?? probed.reason });
       return undefined;
     }
-    const proven = fixed ? "pass" : "still fail";
+    const proven = fixed ? "the failing test files pass" : `${failing.join(", ")} still ${failing.length === 1 ? "fails" : "fail"}`;
     deps.log(REFRESH_CLEARANCE_STEP, refreshClearanceFields(
       { arm: "fix-rung", pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles },
-      { refresh: fixed, evidence: "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
-        reason: `the failing test files ${proven} on a trial merge with main` }));
+      { refresh: fixed, evidence: verdict === "partial" ? "partial" : "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
+        reason: `${proven} on a trial merge with main` }));
     if (!fixed) return undefined;
     deps.log(REFRESH_DECIDED_STEP, forcedRefreshFields({ prNumber, headSha, forcedBy: "fix-base-refresh", nowMs: systemClock.now() }));
     const updated = await deps.updateBranch(prNumber);
@@ -6096,8 +6098,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         verifiedScopePaths = paths;
         currentContractRevision = taskContractRevision(opts.task);
       };
-      let mergeSha: string | undefined;
+      let scopeMergeSha: string | undefined;
       let mergeAttempted = false;
+      let opsMergeUnavailable: string | undefined;
+      const mergeMainForScope = async () => {
+        if ((await git(["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL])).trim()) {
+          throw new Error("local scope merge requires a clean worktree");
+        }
+        scopeMergeStartSha = (await git(["rev-parse", "HEAD"])).trim();
+        await git(["fetch", "--no-tags", "origin", "main"]);
+        mergeAttempted = true;
+        await git(["merge", "--no-edit", "--no-ff", "refs/remotes/origin/main"]);
+        return scopeMergeSha = (await git(["rev-parse", "HEAD"])).trim();
+      };
       if (opsScope) {
         const found = await readScopeCatalog();
         const contract = found.outcome === "found" && found.catalog === "ops" ? catalogTaskContract(found) : undefined;
@@ -6110,15 +6123,27 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           return { outcome: "stood_down", review, strikes, retriggers, reason: "ops_catalog_pending" };
         }
         adoptAmendedContract(declaredFiles, contract, contract.taskReplacesPinned);
-      } else try {
-        if ((await git(["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL])).trim()) {
-          throw new Error("local scope merge requires a clean worktree");
+        // W1-T19765: review reads an ops record at the merge base, so this round takes main in with its repair, as a public
+        // one does. A merge that cannot start or conflicts leaves the round on the head it had.
+        try {
+          await mergeMainForScope();
+        } catch (error) {
+          const reason = String(error);
+          if (mergeAttempted) {
+            try {
+              await git(["merge", "--abort"]);
+            } catch (abortError) {
+              const failed = `${reason}; merge abort: ${String(abortError)}`;
+              deps.log("fix.scope_amendment", { outcome: "ops_main_merge_unclean", catalog: "ops", reason: failed, task_id: opts.taskId,
+                paths, head_sha: priorHeadSha, pr_number: prNumber, amendment_number: resumed.amendmentNumber });
+              return { outcome: "stood_down", review, strikes, retriggers, reason: "ops scope merge left the worktree unclean" };
+            }
+          }
+          scopeMergeStartSha = undefined;
+          opsMergeUnavailable = reason;
         }
-        scopeMergeStartSha = (await git(["rev-parse", "HEAD"])).trim();
-        await git(["fetch", "--no-tags", "origin", "main"]);
-        mergeAttempted = true;
-        await git(["merge", "--no-edit", "--no-ff", "refs/remotes/origin/main"]);
-        mergeSha = (await git(["rev-parse", "HEAD"])).trim();
+      } else try {
+        const mergeSha = await mergeMainForScope();
         const contract = await resolvePlanCriteriaAtHeadAsync(`Remudero-Task: ${opts.taskId}`,
           opts.worktreePath, "plan/tasks.yaml", mergeSha, git);
         const declaredFiles = contract.taskDeclaredFiles;
@@ -6132,7 +6157,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // W1-T10787: the conflict is read while the merge is still pending; an unreadable one is a named gap, never evidence.
         let conflict: MergeConflictEvidence | undefined;
         let abortFailed = false;
-        if (mergeAttempted && mergeSha === undefined) {
+        if (mergeAttempted && scopeMergeSha === undefined) {
           try {
             conflict = await capturedScopeMergeConflict(git);
           } catch (captureError) {
@@ -6207,11 +6232,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           scopeRecoveryEvidence = `Scope amendment #${resumed.amendmentNumber} admitted ${paths.join(", ")}. Saved work unavailable: ${reason}. Repair these admitted paths against the red below.`;
         }
       }
-      if (restored !== undefined && scopeMergeStartSha !== undefined && mergeSha !== undefined) {
-        scopeMergeRecovery = { before: scopeMergeStartSha, after: mergeSha, restoredPaths: restored };
+      if (restored !== undefined && scopeMergeStartSha !== undefined && scopeMergeSha !== undefined) {
+        scopeMergeRecovery = { before: scopeMergeStartSha, after: scopeMergeSha, restoredPaths: restored };
       }
       deps.log("fix.scope_amendment", conflictRepairMainSha === undefined
-        ? { outcome: "amendment_merged", merged_locally: !opsScope, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : { merge_sha: mergeSha }),
+        ? { outcome: "amendment_merged", merged_locally: scopeMergeSha !== undefined, ...(opsScope ? { catalog: "ops", task_id: opts.taskId } : {}),
+          ...(scopeMergeSha === undefined ? { main_merge_unavailable: opsMergeUnavailable } : { merge_sha: scopeMergeSha }),
           amendment_number: resumed.amendmentNumber, paths, head_sha: priorHeadSha, pr_number: prNumber, ...recovery }
         : { outcome: "conflict_repair_resumed", merged_locally: false, main_sha: conflictRepairMainSha,
           conflicted_files: conflictedFilePaths(currentMergeConflict), amendment_number: resumed.amendmentNumber,

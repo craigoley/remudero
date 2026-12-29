@@ -274,13 +274,14 @@ export function fixChildPrecedenceHold(prNumber: number, nowMs: number, cadenceM
   return `review precedence: ${waitingText(precedence.waiting, reading.widthReason)} — the fix round stays queued and will be re-derived next pass`;
 }
 
-/** Forgets every sweep reading, the pace between them and the held spells, as a fresh process has none. For tests. */
+/** Forgets every sweep reading, the pace between them, the held spells and the daemon's cadence, as a fresh process has none. For tests. */
 export function resetPrecedenceReadings(): void {
   latestReading = undefined;
   reviewMemoryHold = undefined;
   childAdmissionReading = undefined;
   readingGapsMs = [];
   heldSpells.clear();
+  daemonCadenceMs = undefined;
 }
 
 /** W1-T15455: the review width decision the pass itself made. Its `reason` is undefined when the pass's width selector

@@ -36,6 +36,8 @@ export interface FieldTrialsRefresh {
   siteImport?: SiteImportOutcome;
   siteAggregates?: SiteAggregateOutcome;
   siteAggregatesCompletedWeek?: string;
+  /** The weekly files the completed week still misses, by name. The next pass tries only these again. */
+  siteAggregatesMissed?: readonly string[];
   /** Absent when no snapshot was taken, so nothing is known of its sources. */
   incompleteSources?: readonly IncompleteSource[];
 }
@@ -114,10 +116,10 @@ function readWeeklySitePaths(outDir: string): WeeklySitePaths | undefined {
 
 // Keep the recorder synchronous for its existing callers. The child owns the long-running site
 // pass and returns its outcome before this process records the single refresh row.
-function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: string; coreLedger: string }): SiteAggregateOutcome {
+function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: string; coreLedger: string; only?: readonly string[] }): SiteAggregateOutcome {
   const entry = fileURLToPath(new URL("./field-trials-site-aggregates.ts", import.meta.url));
   const run = spawnSync(process.execPath,
-    ["--import", "tsx", entry, input.nowIso, input.checkoutRoot, input.coreLedger, input.siteLedger, input.consoleLedger],
+    ["--import", "tsx", entry, input.nowIso, input.checkoutRoot, input.coreLedger, input.siteLedger, input.consoleLedger, ...(input.only ?? [])],
     { encoding: "utf8", timeout: 45 * 60_000 });
   if (run.status !== 0) throw new Error(run.error?.message ?? (run.stderr.trim() || `weekly site refresh exited ${run.status}`));
   const outcome = JSON.parse(run.stdout) as SiteAggregateOutcome;
@@ -137,17 +139,24 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
   if (input.incompleteSources) result.incompleteSources = input.incompleteSources;
   const completedWeek = prior.siteAggregatesCompletedWeek;
   if (completedWeek) result.siteAggregatesCompletedWeek = completedWeek;
-  const plan = planSiteAggregateRefresh({ nowIso: input.asOf, completedWeek,
+  if (prior.siteAggregatesMissed) result.siteAggregatesMissed = prior.siteAggregatesMissed;
+  const plan = planSiteAggregateRefresh({ nowIso: input.asOf, completedWeek, missed: prior.siteAggregatesMissed,
     snapshotOk: input.snapshotAsOf !== null && input.steps.some(step => step.name === "snapshot" && step.state === "ok") });
   if (plan) {
     try {
       const paths = weekly.paths ?? readWeeklySitePaths(input.outDir);
       if (paths) {
         result.siteAggregates = (weekly.run ?? runWeeklySiteRefresh)({
-          ...paths, week: plan.week, nowIso: input.asOf, coreLedger: dirname(input.ledgerPath),
+          ...paths, week: plan.week, nowIso: input.asOf, coreLedger: dirname(input.ledgerPath), ...(plan.only ? { only: plan.only } : {}),
         });
         if (result.siteAggregates.state === "staged" || result.siteAggregates.state === "unchanged") {
           result.siteAggregatesCompletedWeek = plan.week;
+          if (result.siteAggregates.state === "staged" || result.siteAggregates.reason !== "earlier-pr-open") {
+            // A refusal opens with the name of its file.
+            const missed = result.siteAggregates.state === "staged" ? result.siteAggregates.notRefreshed?.map(reason => reason.split(":")[0]!) : undefined;
+            if (missed) result.siteAggregatesMissed = missed;
+            else delete result.siteAggregatesMissed;
+          }
         }
       }
     } catch (error) {

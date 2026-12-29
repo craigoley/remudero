@@ -64,8 +64,9 @@ import { buildEscalationConversationRoute, createEscalationConversationReader } 
 import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 import { taskTargetsRepo } from "./drain.js";
 import { loadPlan, loadPlanKeepingUnseenDependencies, type Plan } from "./plan.js";
-import { planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
+import { readBoardCatalogs, planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
 import { buildProductNoteRoutes } from "./product-notes.js";
+import type { OpsCatalogApi } from "./ops-catalog-source.js";
 import { buildRepoDashboardRoutes } from "./repo-dashboard-route.js";
 import { buildGardenersRoute } from "./gardeners-route.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -104,6 +105,7 @@ export interface InstanceGatewayOptions {
   assistantBootSha?: string;
   readText?: (path: string) => string;
   loadPlan?: (planPath: string) => Plan;
+  opsCatalogApi?: OpsCatalogApi;
   /** The GitHub gateway for one instance's `owner/name`; serve.ts defaults it to a batched gateway. */
   github?: (repo: string) => GitHub;
   probe?: (root: InstanceStateRoot) => Promise<InstanceAvailability>;
@@ -236,7 +238,9 @@ export function instanceRouteSet(
     buildGardenersRoute({ stateDir: join(root.root, "state"), repository }),
     ...buildRepoDashboardRoutes({
       root: root.root, ledgerPath: root.ledgerPath, planPath: root.planPath, instanceRepository: { owner, repo: name },
-      controlRoot: root.root, incidentsDir: join(root.root, "state"),
+      controlRoot: root.root, incidentsDir: join(root.root, "state"), clock: opts.clock,
+      readPlanSnapshot: () => board.plan,
+      readCatalog: () => readBoardCatalogs(() => board.plan, dirname(root.ledgerPath), opts.opsCatalogApi, opts.clock),
     }),
   ];
   const assistantControl = opts.assistantClaimRoot

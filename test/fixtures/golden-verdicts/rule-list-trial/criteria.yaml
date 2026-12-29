@@ -1,0 +1,4 @@
+- claim: "Some tasks are built with one line and the rules that no check enforces in place of the rule list, on Claude and on Codex"
+  proof: "unit test: W1-T19748 criterion 1: some builds get one line and the rules that no check enforces in place of the list, whichever provider runs them"
+- claim: "The list is removed only when builds are shown to do without it"
+  proof: "unit test: W1-T19748 criterion 4: the list goes only when builds are shown to do without it"
