@@ -79,7 +79,8 @@ import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "..
 import { ghUnauthorizedError, holdReviewRunLive, keepReviewClaimRenewed, renewReviewClaimOnGitHub, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
-import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
+import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv, SYNTHETIC_TASK_ID_PREFIX } from "../../lib/review.js";
+import { readSyntheticRecord } from "../../lib/synthetic-tasks.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -2647,6 +2648,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     .catch((error: unknown): ProofDiscriminationRecordRead =>
       ({ kind: "ineligible", reason: `record unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` }));
   markDecisionStep("prepare-decision");
+  const syntheticRecord = task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? readSyntheticRecord(dirname(args.ledgerPath), task.id) : undefined;
   const preparedDecision = await preparePromisedReviewDecision({
     input: { headSha, diff, report, implementationReport: args.implementationReport, body: inputBody, acceptance: criteria, declaredFiles: task.files, ownership, moverRemoval: args.moverRemoval,
       sharedReviewHistory: initialStatusHistory.kind === "readable" ? {
@@ -2655,6 +2657,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
+    ...(syntheticRecord?.state === "found" ? { synthetic: syntheticRecord.record } : {}),
     runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
