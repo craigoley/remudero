@@ -105,7 +105,7 @@ export interface GitRepo {
 }
 
 function runGit(dir: string, args: string[]): string {
-  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: GIT_ENV }).trim();
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: GIT_ENV, maxBuffer: 1 << 28 }).trim();
 }
 
 function wrap(dir: string): GitRepo {

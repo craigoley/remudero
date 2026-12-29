@@ -824,6 +824,12 @@
       "grepHint": "What drives the fix class's learned peak estimate (W1-T13842)"
     },
     {
+      "path": "docs/forensics/fixoutcome-typecheck-followup.md",
+      "title": "Check the reported fixOutcome typecheck break on origin/main",
+      "summary": "The reported `fixOutcome` typecheck failure reproduced at `8c465818d`. The checked `origin/main` tip passed with the repair in place.",
+      "grepHint": "Check the reported fixOutcome typecheck break on origin/main"
+    },
+    {
       "path": "docs/forensics/flake-screen-classification.md",
       "title": "Flake-screen failure classification",
       "summary": "Eleven verified flake-screen failures across eight pull requests were races, accounting for 22.1 PR-minutes of observed job time.",
