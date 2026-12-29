@@ -124,8 +124,8 @@ import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixRepo
 import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import type { OpsMergeBaseScope } from "./review.js";
+import { reviewTaskTrailerId } from "../../lib/untasked-review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
-import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
 import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 /** W1-T14234: adapters without PR context use this optional stand-down check just before pushing. */
@@ -9331,7 +9331,7 @@ export async function fixCommand(
   const ledger = readLedgerLines(ledgerPath);
   // W1-T12702: the sweep's resolver. Only a PR whose run branch alone names its task needs the changed-path read.
   const body = raw.body ?? "";
-  const branchOnly = reviewTaskIdFromBody(body) === undefined && resolveReviewTaskId(body, raw.headRefName, false) !== undefined;
+  const branchOnly = reviewTaskTrailerId(body, raw.number) === undefined && resolveReviewTaskId(body, raw.headRefName, false, raw.number) !== undefined;
   const emitterFiling = isPlanOnlyFilingPr(ledger, raw.url);
   const changedPaths = branchOnly && !emitterFiling
     ? (await runStepsAsync(hydratePlanFilingFilesSteps(owner, repo, [{ number: raw.number, headRefOid: raw.headRefOid }],
@@ -9339,7 +9339,7 @@ export async function fixCommand(
       .get(raw.number)
     : undefined;
   const planOnlyFiling = branchOnly && classifyPlanFiling(emitterFiling, changedPaths).isPlanFiling;
-  const taskId = resolveReviewTaskId(body, raw.headRefName, planOnlyFiling);
+  const taskId = resolveReviewTaskId(body, raw.headRefName, planOnlyFiling, raw.number);
   const reviewState = reviewStateFromRollup(raw.statusCheckRollup);
   // W1-T2299: same producer as buildOpenPrViews above — see OpenPrView.reviewVerdictPostedAt's doc.
   const reviewVerdictPostedAt = reviewVerdictPostedAtFromRollup(raw.statusCheckRollup);
