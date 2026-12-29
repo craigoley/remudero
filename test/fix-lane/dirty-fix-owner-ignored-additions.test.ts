@@ -142,7 +142,7 @@ test("an empty owner index cannot turn preservation into staging ignored untrack
   try {
     const upstream = seedUpstream(root, t), repoDir = join(root, "repo"), ownerPath = join(root, "owner");
     cloneOf(upstream, repoDir);
-    const git = (path: string, args: string[]) => execFileSync("git", ["-C", path, ...args], { encoding: "utf8" });
+    const git = (path: string, args: string[]) => execFileSync("git", ["-C", path, ...args], { encoding: "utf8", maxBuffer: 1 << 28 });
     const branch = "run-W1-T3822-1789876999002";
     git(repoDir, ["branch", branch]);
     git(repoDir, ["worktree", "add", "--quiet", ownerPath, branch]);
