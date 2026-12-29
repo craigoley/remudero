@@ -172,13 +172,13 @@ test("test/worker-tool-lineage-wiring.test.ts cash adapters retain actual IDs an
           return new Response(JSON.stringify(payload), { status: 200 });
         },
       }, { root, claudeBin: "/unused", dailyCapUsd: 25, workerProviders: { enabled: ["cash"], openweightEndpoint: "https://example.test/" } }, { model, effort: "low" });
-      assert.equal(result.isError, failedTool && (foundry || responses), result.stderr);
-      assert.equal(requests, failedTool && (foundry || responses) ? 1 : 2);
+      assert.equal(result.isError, failedTool && responses, result.stderr);
+      assert.equal(requests, failedTool && responses ? 1 : 2);
       if (failedSink) continue;
       const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
       const { rows, summary } = partitionLineage(text.trim().split("\n").map(line => JSON.parse(line)),
         foundry ? "cash-claude" : responses ? "cash-responses" : "cash-chat", "r",
-        failedTool && (foundry || responses) ? "interrupted" : "stream-ended");
+        failedTool && responses ? "interrupted" : "stream-ended");
       assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "joined"]);
       assert.equal(rows[1].tool_lineage.result, failedTool ? "error" : "success");
       assert.equal(rows[0].tool_lineage.callId, rows[1].tool_lineage.callId);

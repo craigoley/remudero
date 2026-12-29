@@ -73,6 +73,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  fixtureCopySignaturesThatMayRise,
   isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
@@ -80,6 +81,8 @@ import {
 export const FIXTURE_COPY_BASELINE = "scripts/fixture-copy-baseline.json";
 const FIXTURE_BUILDER_FORMS_SUITE = "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts";
 export const CENSUS_SNAPSHOT_ENV = "RMD_CENSUS_SNAPSHOT";
+/** W1-T19878: the facts file the harness hands over ({@link readFacts}). Harness code sets it on every start, empty where it has none. */
+export const LEDGER_STEP_FACTS_ENV = "RMD_LEDGER_STEP_FACTS";
 export const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 
 export function readCensusSnapshot(path = process.env[CENSUS_SNAPSHOT_ENV]) {
@@ -189,6 +192,12 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
   if (scoped.length === 0 && !changed.includes(FIXTURE_COPY_BASELINE)) return [];
   const headBaseline = parseOr(readHead(FIXTURE_COPY_BASELINE), JSON.parse, {});
   const baseBaseline = parseOr(readBase(FIXTURE_COPY_BASELINE), JSON.parse, {});
+  // A text both trees hold is read once. Under unchanged ceilings only a count that rose can be refused, so a branch
+  // whose changed files add nothing to any count is answered from those files alone (the full count took 5 s of CPU).
+  const known = new Map();
+  const texts = (read) => scoped.map(read).filter((text) => text !== null);
+  if (FIXTURE_COPY_SIGNATURES.every((sig) => (headBaseline[sig] ?? 0) === (baseBaseline[sig] ?? 0)) &&
+      fixtureCopySignaturesThatMayRise(texts(readBase), texts(readHead), known).length === 0) return [];
   const headTexts = new Map();
   for (const name of testFiles) {
     const text = readHead(`test/${name}`);
@@ -203,8 +212,8 @@ function fixtureCopyViolations({ changed, readHead, readBase, testFiles }) {
     if (text === null) baseTexts.delete(name);
     else baseTexts.set(name, text);
   }
-  const head = countFixtureCopiesInTexts(headTexts);
-  const base = countFixtureCopiesInTexts(baseTexts);
+  const head = countFixtureCopiesInTexts(headTexts, known);
+  const base = countFixtureCopiesInTexts(baseTexts, known);
   return FIXTURE_COPY_SIGNATURES.filter((sig) =>
     caused(head[sig], headBaseline[sig] ?? 0, base[sig], baseBaseline[sig] ?? 0),
   ).map(
@@ -406,7 +415,11 @@ export function unusedImportViolations({ root, changed, mergeBase, spawn = spawn
   if (!existsSync(UNUSED_IMPORTS_CHILD) || !changed.some((p) => /^(?:src|scripts|packages)\/.+\.(?:ts|mjs)$/.test(p))) return { violations: [], unmeasured: null };
   const run = spawn(process.execPath, [UNUSED_IMPORTS_CHILD, "--root", root, "--base", mergeBase], { encoding: "utf8" });
   if (run.status === 0) return { violations: [], unmeasured: null };
-  if (run.status !== 1) return { violations: [], unmeasured: (run.stderr || String(run.error ?? `exit ${run.status}`)).trim().split("\n").at(-1) };
+  // Node also exits with 1 when the child crashes, as it does on a Node too old for the child's syntax. A crash names no import.
+  if (run.status !== 1 || run.stdout.trim() === "") {
+    const said = (run.stderr || String(run.error ?? `exit ${run.status}`)).trim();
+    return { violations: [], unmeasured: /^\w*Error\b.*$/m.exec(said)?.[0] ?? said.split("\n").at(-1) };
+  }
   return { unmeasured: null, violations: run.stdout.trim().split("\n")
     .map((line) => `unused-import: ${line} — remove it; node scripts/unused-imports.mjs --fix removes the imports`) };
 }
@@ -1598,6 +1611,34 @@ function stepTrigger(input) {
     addsLiteral(input, STEP_LITERAL_RE, 2);
 }
 
+/** W1-T19926: what test/every-live-ledger-decision-step-survives-rotation.test.ts reads of one source: each ledger step
+ *  read, and each reader that opens the archives, with its top-level declaration. A quoted `row.step === "x"` is stepTrigger's. */
+const STEP_CENSUS = "test/every-live-ledger-decision-step-survives-rotation.test.ts";
+const TOP_LEVEL_RE = /^(?:export\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([\w$]+)/gm;
+const STEP_READ_RE = new RegExp([
+  /(?<![\w$.]|typeof\s)step\s*[!=]==\s*["'][^"']+["']/, /\bstep\s*[!=]==\s*(?:[\w$]+\.)?[A-Z][A-Z0-9_]{2,}\b/,
+  /\bcase\s+(?:"[^"]+"|[A-Z][A-Z0-9_]{2,})\s*:/,
+  /\b(?:\w*LedgerUnion\w*|ledgerRowsFor(?:Sync)?|createFixRoundUnionReader|createEscalationTriageHistoryReader|ledgerRotationEntries)(?=\s*[(),;])/,
+].map((re) => re.source).join("|"), "g");
+
+function stepReads(text) {
+  const source = String(text ?? "").replace(/^import [\s\S]*?;$|^\s*(?:\*|\/\*|\/\/).*$/gm, "");
+  const owners = [...source.matchAll(TOP_LEVEL_RE)];
+  const switches = /switch\s*\([^)\n]*\bstep\s*\)/.test(source);
+  return new Set([...source.matchAll(STEP_READ_RE)].filter(([read]) => switches || !read.startsWith("case"))
+    .map((m) => `${owners.findLast((d) => d.index <= m.index)?.[1]}: ${m[0]}`));
+}
+
+/** Both sides matter: a read that goes, or moves to a new name, leaves an entry of the suite that is no longer true. */
+function stepReadTrigger({ changed, readHead, readBase }) {
+  if (typeof readHead !== "function" || typeof readBase !== "function") return false;
+  return changed.some((path) => {
+    if (path === STEP_CENSUS || path === "src/lib/ledger.ts") return true;
+    if (!/^src\/.+\.ts$/.test(path)) return false;
+    return stepReads(readHead(path)).symmetricDifference(stepReads(readBase(path))).size > 0;
+  }) && readHead(STEP_CENSUS) != null; // A fixture tree that never had the suite starts no child.
+}
+
 /** W1-T5882: a changed src/, scripts/ or bin/ file that adds a nested `node --test` argv or hands a Worker
  *  process.execArgv — the two Node 24 behaviours test/node-24-runtime-compatibility.test.ts guards. */
 const NODE24_RUNTIME_RE = /(["'])--test\1|execArgv:\s*process\.execArgv/g;
@@ -1847,6 +1888,10 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T19926: three pull requests in one week read a ledger step that rotation does not retain, and heard it from CI.
+  { testFile: "test/every-live-ledger-decision-step-survives-rotation.test.ts", trigger: stepReadTrigger,
+    remedy: "name the step in DECISION_RELEVANT_LEDGER_STEPS (src/lib/ledger.ts) when a decision reads it from the live file, " +
+      "else give its reader an EXEMPTIONS entry with its class and reason; remove an entry whose read is gone" },
   { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
     trigger: ({ changed, readHead, readBase }) => {
       // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
@@ -1867,6 +1912,12 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
       && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
     remedy: "move the await above the file's first test" },
+  // W1-T19901: a changed file that reads git's file list can read it without an output limit.
+  { testFile: "test/rules/a-wide-file-list-names-its-output-limit.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => /^(?:src|scripts|test)\/.*\.(?:ts|mts|mjs)$/.test(p) && /["']ls-(?:files|tree)["']/.test(readHead?.(p) ?? ""))
+      && readHead?.("test/rules/a-wide-file-list-names-its-output-limit.test.ts") != null,
+    remedy: "add `maxBuffer: 1 << 28` to the read it names" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -1876,6 +1927,13 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
     remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
+  // W1-T19769: the suite compares the daemon's optional ports with the command that sets them.
+  { testFile: "test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts", gitFree: true,
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/daemon.ts", "src/cli/commands/daemon.ts", "test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts",
+    ].includes(p)) && readHead?.("test/rules/a-daemon-part-that-nothing-starts-fails-its-pull-request.test.ts") != null,
+    remedy: "set the port in src/cli/commands/daemon.ts or remove it; an entry goes when its port is set or gone" },
   // W1-T19438: the suite walks every tracked Python file, so any branch that changes one can turn it red.
   { testFile: "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2315,6 +2373,15 @@ export function censusFullPassDecision({ changed, countsOk, instrumentInScope = 
 }
 
 export const PRECHECK_PARITY_BASELINE = "scripts/census-precheck-parity-baseline.json";
+export const PRECHECK_AUTO_RULE_DIR = "test/rules/";
+
+/** Unregistered rules run conservatively on every diff, each in its own bounded child. */
+export function discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir = PRECHECK_AUTO_RULE_DIR }) {
+  return population.filter((path) => autoRuleDir && path.startsWith(autoRuleDir) &&
+    !Object.hasOwn(parity, path) && !baseline.includes(path)).map((testFile) => ({
+    testFile, walks: [""], structural: true, automatic: true,
+  }));
+}
 
 /** Explicit pre-push proof runs that are rostered but are not admitted census populations. */
 export const PRECHECK_ADDITIONAL_RUNS = [
@@ -2434,16 +2501,18 @@ export function listCiRuleSuites(root) {
 }
 
 /**
- * The parity verdict. `unasked`: a population member neither on `parity` nor baselined. `stale`: a
+ * The parity verdict. `unasked`: a member neither registered, baselined nor automatically run. `stale`: a
  * baseline row `parity` now asks or the population no longer holds, which must leave the baseline.
  * `grown`: a row `baseBaseline` (the merge base's rows, null when it had no baseline) did not carry.
  */
-export function precheckParityVerdict({ population, baseline, baseBaseline = null, parity = PRECHECK_PARITY }) {
+export function precheckParityVerdict({ population, baseline, baseBaseline = null, parity = PRECHECK_PARITY,
+  autoRuleDir = parity === PRECHECK_PARITY ? PRECHECK_AUTO_RULE_DIR : null }) {
   const members = new Set(population);
   const baselined = new Set(baseline);
   const carried = new Set(baseBaseline ?? baseline);
+  const automatic = new Set(discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir }).map((m) => m.testFile));
   return {
-    unasked: population.filter((p) => !Object.hasOwn(parity, p) && !baselined.has(p)).sort(),
+    unasked: population.filter((p) => !Object.hasOwn(parity, p) && !baselined.has(p) && !automatic.has(p)).sort(),
     stale: baseline.filter((p) => Object.hasOwn(parity, p) || !members.has(p)).sort(),
     grown: baseline.filter((p) => !carried.has(p)).sort(),
   };
@@ -2522,13 +2591,14 @@ function workerCensusDeclarations(text) {
     }
     extras[property.key.value] = property.value.value;
   }
-  return { parity, extras };
+  const autoRuleDir = declarations.get("PRECHECK_AUTO_RULE_DIR");
+  return { parity, extras, autoRuleDir: autoRuleDir === undefined ? null : literal(autoRuleDir) };
 }
 
 /** W1-T10798: test/every-ci-census-is-asked-before-the-push.test.ts, asked before the push. A diff that moves a test,
  *  PRECHECK_PARITY or the shrink-only baseline must leave no CI census unasked and no stale or grown baseline row. `population`
  *  is CI's census population on this tree; absent (snapshot mode) the check is not measured and returns []. */
-export function censusParityViolations({ changed, readHead, readBase = () => null, population }) {
+export function censusParityViolations({ changed, readHead, readBase = () => null, population, countsOnly = false }) {
   if (!population) return [];
   if (!changed.some((p) => p === PRECHECK_PARITY_BASELINE || p === "scripts/census-precheck.mjs" || p === "src/lib/rule-suites.ts" || p.startsWith("test/"))) return [];
   const text = readHead(PRECHECK_PARITY_BASELINE);
@@ -2545,8 +2615,10 @@ export function censusParityViolations({ changed, readHead, readBase = () => nul
   if (baseBaseline !== null && !Array.isArray(baseBaseline)) throw new Error("base CI census baseline is not an array");
   const worker = readHead("scripts/census-precheck.mjs");
   if (worker === null) throw new Error("worker PRECHECK_PARITY source is unavailable");
-  const { parity, extras } = workerCensusDeclarations(worker);
-  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population, baseline, baseBaseline, parity });
+  const { parity, extras, autoRuleDir } = workerCensusDeclarations(worker);
+  // Counts-only starts no suite child, so automatic execution cannot answer its parity check.
+  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population,
+    baseline, baseBaseline, parity, autoRuleDir: countsOnly ? null : autoRuleDir });
   return [
     ...verdict.unasked.map((p) => `census-parity: ${p} is a CI census nothing asks before the push — model it in PRECHECK_PARITY (scripts/census-precheck.mjs); ${PRECHECK_PARITY_BASELINE} may only shrink`),
     ...verdict.stale.map((p) => `census-parity: ${p} is baselined but precheck now asks it or CI no longer runs it — delete the row from ${PRECHECK_PARITY_BASELINE}`),
@@ -2618,18 +2690,19 @@ export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet })
 }
 
 /** The real child: the ratchet's own CLI over `root` against `mergeBase`, bounded by the backstop above. */
-export function runWriteOnlyLedgerStepChild({ root, mergeBase, run = spawnSync }) {
-  const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase],
+export function runWriteOnlyLedgerStepChild({ root, mergeBase, facts, run = spawnSync }) {
+  const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase, ...(facts ? ["--facts", facts] : [])],
     { encoding: "utf8", timeout: WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS });
   return { status: res.status, stdout: `${res.stdout ?? ""}${res.error ? `\n${res.error.message}` : ""}` };
 }
 
 // Loaded on use: the ratchet brings two parsers, which only a snapshot that can move it needs.
-function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }) {
-  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps } =
+function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }, facts) {
+  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, readFacts, scanLedgerSteps } =
     require("./write-only-ledger-step-ratchet.mjs");
+  const known = facts ? readFacts(facts) : null;
   const scanSources = (paths, read) => scanLedgerSteps(paths.filter((path) => WRITE_ONLY_LEDGER_SOURCE.test(path))
-    .map((path) => ({ path, text: read(path) })));
+    .map((path) => ({ path, text: read(path) })), known);
   const scan = scanSources(headPaths, readHead);
   if (scan.emitted.size === 0) throw new Error(`${GATE}: the snapshot scan found no emitted ledger step in src/`);
   const baseline = parseBaseline(readHead(WRITE_ONLY_LEDGER_STEP_BASELINE), WRITE_ONLY_LEDGER_STEP_BASELINE);
@@ -2668,15 +2741,62 @@ export function scriptRatchetParityVerdict({ population, baseline, baseBaseline 
   });
 }
 
+/**
+ * Reads a path's text at the merge base, or null where it had none. The checkout's copy answers only when its bytes hash to
+ * the very blob the merge base records, so no flag, link, filter or uncommitted edit can pass for it; git is asked for every
+ * other path, once each. MEASURED 2026-12-28: a branch that added one import started 3,340 `git show` programs here, because
+ * four suites are joined by a walk over some 1,000 modules at the merge base.
+ *
+ * @param {{ root: string, mergeBase: string, run?: typeof git }} input
+ * @returns {(path: string) => string | null}
+ */
+export function mergeBaseReader({ root, mergeBase, run = git }) {
+  const texts = new Map();
+  let blobs;
+  const fromGit = (path) => {
+    const res = run(["show", `${mergeBase}:${path}`], { cwd: root });
+    return res.status === 0 ? res.stdout : null;
+  };
+  const textOf = (path) => {
+    blobs ??= new Map(gitOut(root, ["ls-tree", "-r", "-z", mergeBase]).split("\0")
+      .flatMap((row) => { const entry = /^\d+ blob ([0-9a-f]+)\t([^]+)$/.exec(row); return entry ? [[entry[2], entry[1]]] : []; }));
+    const blob = blobs.get(path);
+    if (blob === undefined) return fromGit(path);
+    // One descriptor for the look and the read: a path swapped between the two cannot pass, and a pipe cannot hold the open.
+    let fd;
+    try {
+      fd = openSync(join(root, path), constants.O_RDONLY | constants.O_NONBLOCK);
+    } catch {
+      return fromGit(path);
+    }
+    let bytes;
+    try {
+      bytes = fstatSync(fd).isFile() ? readFileSync(fd) : null;
+    } finally {
+      closeSync(fd);
+    }
+    if (bytes === null) return fromGit(path);
+    const id = createHash(blob.length === 64 ? "sha256" : "sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    return id === blob ? bytes.toString("utf8") : fromGit(path);
+  };
+  return (path) => {
+    if (!texts.has(path)) texts.set(path, textOf(path));
+    return texts.get(path);
+  };
+}
+
 function gitOut(root, args, options = {}) {
   const res = git(args, { cwd: root, ...options });
   if (res.status !== 0) throw new Error(`git ${args[0]}: ${(res.stderr || "no diagnostic").trim()}`);
   return res.stdout;
 }
 
-function runCausedCensusSuites({ root, files, mergeBase, runSuites, ...optionsForSuites }) {
+function runCausedCensusSuites({ root, files, mergeBase, runSuites, newFiles = [], ...optionsForSuites }) {
   const failing = [...new Set(runSuites({ root, files, ...optionsForSuites }))];
   if (failing.length === 0) return [];
+  // A newly discovered rule absent at the base cannot carry an inherited failure.
+  const carried = failing.filter((file) => !newFiles.includes(file));
+  if (carried.length === 0) return failing;
   const temporary = mkdtempSync(join(tmpdir(), "rmd-census-base-"));
   const baseRoot = join(temporary, "tree");
   // Hook GIT_* variables must not redirect the private checkout into the pushing checkout.
@@ -2696,10 +2816,10 @@ function runCausedCensusSuites({ root, files, mergeBase, runSuites, ...optionsFo
     if (!existsSync(join(baseRoot, "node_modules"))) {
       symlinkSync(join(existsSync(join(root, "node_modules")) ? root : SCRIPT_REPO, "node_modules"), join(baseRoot, "node_modules"), "dir");
     }
-    for (const file of failing) {
+    for (const file of carried) {
       if (!existsSync(join(baseRoot, file))) throw new Error(`merge-base suite ${file} is absent`);
     }
-    const baseFailing = new Set(runSuites({ root: baseRoot, files: failing, ...optionsForSuites }));
+    const baseFailing = new Set(runSuites({ root: baseRoot, files: carried, ...optionsForSuites }));
     return failing.filter((file) => !baseFailing.has(file));
   } catch (e) {
     throw new Error(`merge-base census run could not be measured: ${String(e?.message ?? e)}`);
@@ -3258,11 +3378,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       : gitOut(root, ["diff", "--name-only", "--no-renames", mergeBase]).split("\n").filter(Boolean);
     const readers = {
       readHead: (p) => (existsSync(join(root, p)) ? readFileSync(join(root, p), "utf8") : null),
-      readBase: (p) => {
-        if (snapshot) return snapshot.baseBlobs[p] ?? null;
-        const res = git(["show", `${mergeBase}:${p}`], { cwd: root });
-        return res.status === 0 ? res.stdout : null;
-      },
+      readBase: snapshot ? (p) => snapshot.baseBlobs[p] ?? null : mergeBaseReader({ root, mergeBase }),
     };
     violations = evaluateCensusPrecheck({
       changed,
@@ -3274,11 +3390,11 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         : gitOut(root, ["ls-files", "-z", "--", "src", "test"]).split("\0").filter(Boolean),
       testFiles: listFixtureCopyFiles(root),
       srcFiles: listHouseLayoutSrcFiles(root),
-      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers)
-        : () => runWriteOnlyLedgerStepChild({ root, mergeBase }),
+      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers, process.env[LEDGER_STEP_FACTS_ENV])
+        : () => runWriteOnlyLedgerStepChild({ root, mergeBase, facts: process.env[LEDGER_STEP_FACTS_ENV] }),
     });
     if (!snapshot) {
-      violations = [...violations, ...censusParityViolations({ changed, ...readers,
+      violations = [...violations, ...censusParityViolations({ changed, ...readers, countsOnly: values["counts-only"],
         population: (extras) => ciCensusPopulation(listCiRuleSuites(root), extras) })];
     }
     // The full pass runs the reach ratchet itself, so only the counts-only pass, which starts no suite, counts it here.
@@ -3296,8 +3412,20 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     }
     if (values["counts-only"]) return reportCensusCounts(violations, changed, values.base, reach.unmeasured);
     let listedMembers;
-    const loadMembers = () => (listedMembers ??= withoutTriggerJoinedSuites(
-      snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root)));
+    const loadMembers = () => {
+      if (listedMembers) return listedMembers;
+      const declared = withoutTriggerJoinedSuites(
+        snapshot ? admitted(root, undefined, { snapshotPaths: censusSnapshotListedPaths(snapshot) }) : admitted(root));
+      const source = readers.readHead("scripts/census-precheck.mjs");
+      const baselineText = readers.readHead(PRECHECK_PARITY_BASELINE);
+      if (source === null || baselineText === null) return (listedMembers = declared);
+      const { parity, extras, autoRuleDir } = workerCensusDeclarations(source);
+      const baseline = JSON.parse(baselineText).ciOnly;
+      const population = snapshot ? censusSnapshotListedPaths(snapshot).filter((p) => p.endsWith(".test.ts"))
+        : ciCensusPopulation(listCiRuleSuites(root), extras);
+      const automatic = discoveredRuleCensusMembers({ population, baseline, parity, autoRuleDir });
+      return (listedMembers = [...declared, ...automatic.filter((m) => !declared.some((d) => d.testFile === m.testFile))]);
+    };
     if (values["skip-when-unread"]) {
       const decision = decideCensusFullPass({ root, changed, snapshot, readers, loadMembers, countsOk: violations.length === 0 });
       if (decision.skip) {
@@ -3342,6 +3470,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
             // W1-T13146: the policy is the one the admission table hands its readers (ci-parity's floor and multiple).
             const policy = loadMembers().find((m) => m.readerRuntimePolicy !== undefined)?.readerRuntimePolicy;
             return runCausedCensusSuites({ root, files, mergeBase, runSuites, ...options,
+              newFiles: files.filter((file) => loadMembers().some((m) => m.testFile === file && m.automatic) && readers.readBase(file) === null),
               ...(options.readerRuntimePolicy === undefined ? {} : { platform }),
               ...(policy === undefined ? {} : { suiteHistory: { path: suiteHistoryPath, policy } }) });
           } catch (e) {

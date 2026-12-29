@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `ci-judge`, field `cost`.
 
-  Coverage: 352/399 joined worker calls (88.2%) in the trailing 7-day window;
+  Coverage: 703/808 joined worker calls (87.0%) in the trailing 7-day window;
   below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-10-08T16:51:25.889Z.
@@ -46,21 +46,21 @@ thread_id: null
 answered_by: null
 evidence_coverage_revision:
   version: 2
-  mainSha: bda6cd5430ac02005b3f3c5115aa3ed930e88e68
-  expectedRecordSha256: 0aba60ba2a3dcf966fd86a0f9d4e215254517bacaf0b7263fafa4134012072d3
+  mainSha: 30781a71adacab0e4fadd223c0765189d16b03f4
+  expectedRecordSha256: 1c1570ec6b840c438caf218a6a1c5f64214d8d6f7de0fcc0687406ab60ce85d8
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
-    plan/tasks.d: 11cb72345556164154ebfd665f15b9b159a57092
+    plan/tasks.d: 1925e62ed32b58b32b91d693d6d2783204536b77
   measurement:
     lane: ci-judge
     field: cost
-    observed: 352
-    denominator: 399
+    observed: 703
+    denominator: 808
     floor: 0.9
-    baseline: 0.9114754098360656
-    at: 2026-12-25T02:30:00.981Z
-    since: 2026-12-18T02:30:00.981Z
-    line: "Coverage: 352/399 joined worker calls (88.2%) in the trailing 7-day
+    baseline: 0.9036939313984169
+    at: 2026-12-29T13:55:25.434Z
+    since: 2026-12-22T13:55:25.434Z
+    line: "Coverage: 703/808 joined worker calls (87.0%) in the trailing 7-day
       window; below the field's 90.0% floor — a chronic gap no baseline
       excuses."
   closure:

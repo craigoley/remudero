@@ -13,7 +13,7 @@ import {
   type GardenAction, type GardenCheckout, type GardenEffect, type GardenerDeps, type GardenSpec,
 } from "./gardener.js";
 import { gardenLedgerDigests, medianMs, type GardenLedgerReadStats } from "./gardener-runtime.js";
-import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
+import { readMainHistory, type MainCommit } from "./main-history.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
 import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
 import type { CapabilityLadder, Mount } from "./mounts.js";

@@ -21,6 +21,13 @@
 # (test/github/no-route-copies-the-routing-table.test.ts, twice) and W1-T15859 (plan/verdict-row-census.yaml); P95 owns the twice.
 # R157: W1-T13993 (#25007) and W1-T13983 (#25009) each need src/lib/ledger.ts for a retention registration their files:
 # omit, across a run and a fix round each; W1-T19578 (#25008) names status.ts outside its files; W1-T18911 (#25021) names test fakes.
+# R158: W1-T19089 (#25055) needs three installer/tuner test files outside its scope that still expect the old 6 GiB cap;
+# W1-T18957 (#25046) needs test/an-inbox-item-carries-a-recommended-decision.test.ts; W1-T13993 (#25007) needs one census EXEMPT entry.
+# R159: W1-T7740 (#25118), W1-T10735 (#25161), W1-T16939 (six fixture migrations), W1-T10508 (#25169), W1-T19331
+# (src/lib/read-model-worker.ts) and W1-T10878 (#25182, scripts/json-fixture-iso-classification.json) each ask for a file
+# outside the task's declared files.
+# R160: W1-T11820 (#25225), W1-T16939 (#25242) and W1-T19307 each ask the harness to admit test or helper files outside
+# their declared files so a verified change can be committed.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open

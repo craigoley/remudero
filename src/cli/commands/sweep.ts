@@ -16,7 +16,7 @@ import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
-import { ghJsonAsync } from "../../lib/github-transport.js";
+import { requireGhVersion, ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
 import { liveInflightRuns } from "../../lib/report-commands.js";
 import { worktreeRemove, worktreeRemoveAsync, releaseReviewWorktree, runWorktreeReapRung, type WorktreeReapSummary } from "../../lib/worker.js";
@@ -964,6 +964,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     console.error(badArg + "\n" + USAGE);
     return 2;
   }
+  await requireGhVersion();
   const dryRun = rest.includes("--dry-run");
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
@@ -1034,10 +1035,11 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   const staleGateWorkflowsByPr = buildStaleGateWorkflowsByPr(owner, repo, prsForFixRung);
   const updatedForWorkflow = updatedForWorkflowFromLedger(ledgerPath);
   const baseChangedFilesByPr = new Map<number, BaseChangedFiles>();
-  const behindMainByPr = buildBehindMainByPr(owner, repo, prsForFixRung, undefined, undefined, baseChangedFilesByPr);
+  const pinnedMainSha = await effects.readMainTip?.();
+  const behindMainByPr = buildBehindMainByPr(owner, repo, prsForFixRung, undefined, undefined, baseChangedFilesByPr, pinnedMainSha);
   // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
   await completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log);
-  applyMergeProbeEvidence(prsForFixRung, await probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { dryRun, behindMainByPr }));
+  applyMergeProbeEvidence(prsForFixRung, await probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { dryRun, behindMainByPr, pinnedMainSha }));
   // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
   // composition change, not a new read: the credit rung already built exactly this set, just
   // AFTER `runSweep` had already disposed every open PR. That ordering is what left #3877 open
@@ -1463,8 +1465,15 @@ export function buildSweepHook(
       // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
       await prelude.time("base_delta_local", () =>
         completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log));
+      const pinnedMainSha = await effects.readMainTip?.();
       applyMergeProbeEvidence(prsForFixRung, await prelude.time("merge_probes", () =>
-        probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { behindMainByPr })));
+        probeOpenPrMerges(prsForFixRung, ledgerPath, (step, extra) => {
+          log(step, extra);
+          if (step === "sweep.merge_probe.main_pinned" || step === "sweep.merge_probe.main_pin_absent") {
+            prelude.note({ merge_probe_main_pin: step, merge_probe_pinned_main_sha: extra?.pinned_main_sha,
+              merge_probe_fetched_main_sha: extra?.fetched_main_sha });
+          }
+        }, join(config.root, "repos", repo), { behindMainByPr, pinnedMainSha })));
       // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
       // composition change, not a new read: the credit rung already built exactly this set, just
       // AFTER `runSweep` had already disposed every open PR. That ordering is what left #3877 open

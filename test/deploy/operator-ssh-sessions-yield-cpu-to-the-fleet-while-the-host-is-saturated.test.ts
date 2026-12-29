@@ -65,6 +65,7 @@ esac
     RMD_SERVE_MEMORY_LIMIT_MIB: "",
     RMD_SITE_MEMORY_LIMIT_MIB: "",
     RMD_MEMORY_HIGH_TUNED_DIR: join(root, "untuned"),
+    RMD_MEMORY_WEIGHTS: "remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2",
   };
   const bash = (args: string[], extra: Record<string, string> = {}) =>
     spawnSync("bash", args, { cwd: REPO_ROOT, env: { ...env, ...extra }, encoding: "utf8" });

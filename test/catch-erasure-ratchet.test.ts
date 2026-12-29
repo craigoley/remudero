@@ -57,7 +57,7 @@ const GIT_ENV = {
 const SRC_TS_RE = /^src\/.*\.ts$/;
 
 function trackedSrcFiles(root: string): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 });
   return listing
     .split("\n")
     .filter(Boolean)
@@ -382,7 +382,6 @@ const BASELINE_BARE_CATCH_COUNTS: Record<string, number> = {
   "src/lib/autonomy.ts": 1,
   "src/lib/board.ts": 3,
   "src/lib/ci-parity.ts": 3,
-  "src/lib/clone-reaper.ts": 5,
   "src/lib/containment.ts": 2,
   "src/lib/coverage-improvement.ts": 1,
   "src/lib/daemon-health.ts": 3,

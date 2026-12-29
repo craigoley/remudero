@@ -214,6 +214,11 @@ function invariant(rule: string, literal: string, placeholders: readonly string[
   };
 }
 
+/** One of the Console's report kinds; its instrumentation.ts and app/api/console/errors/route.ts send these ids. */
+function consoleReport(id: string, kinds: readonly string[], literal: string): IncidentTemplate {
+  return { id, literal, placeholders: ["name", "route", "sha"], kinds, sources: ["console"], classification: id, quotedFrom: "src/lib/incident-templates.ts" };
+}
+
 /** W1-T14647: one pr-stage-stall stage's entry; sweep.ts writes `pr=<n> <stage>: <diagnosis>` under kind flow. */
 function prStageStall(id: string): IncidentTemplate {
   return {
@@ -249,6 +254,14 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
     classification: "board.snapshot-unavailable",
     quotedFrom: "src/lib/board.ts",
   },
+  // The Console's own error reports. It is another repository, so each literal is composed here from the fields its report
+  // carries, and says where those fields can be read: the ledger holds them, and a published body never prints them.
+  consoleReport("console.server-error", ["exception", "http_5xx"],
+    "the Console's server failed to answer: error={name} route={route} build={sha} — read these on the incident.event rows of this fingerprint"),
+  consoleReport("console.browser-error", ["exception", "http_5xx"],
+    "a Console page failed in the browser: error={name} route={route} build={sha} — read these on the incident.event rows of this fingerprint"),
+  consoleReport("console.browser-latency", ["latency"],
+    "a Console page was slow in the browser: measure={name} route={route} build={sha} — read these on the incident.event rows of this fingerprint"),
   // ── W1-T14647: the fleet's own in-process producers, one entry per producer and rule ──
   // Each literal is quoted from its emitter with every interpolation (a conditional suffix included) a placeholder.
   invariant("dispatch-stall", "dispatch hold rows={held}, implement run starts={implement_starts}, fulfilled dispatches={fulfilled}",
@@ -272,6 +285,17 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("serve-handoff-memory-dip",
     "serve's container was down to {free_bytes} free bytes, limit {limit_bytes}, while two servers ran; ended with {step} for {sha}",
     ["free_bytes", "limit_bytes", "step", "sha"]),
+  invariant("ledger-rotation-full",
+    "the live ledger holds {protected_bytes} bytes no rotation may drop, over its limit of {limit_bytes}; largest steps: {steps}",
+    ["protected_bytes", "limit_bytes", "steps"]),
+  invariant("ledger-archives-reread",
+    "log archives are unpacked again and again; packed GiB an hour by reader: {readers}; line: {line}", ["readers", "line"]),
+  invariant("light-pass-left-work",
+    "core went on without {pieces} piece(s) of light pass work that never settled; last: waited {minutes} min on {waits}",
+    ["pieces", "minutes", "waits"]),
+  invariant("error-reports-refused",
+    "core refused {refused} error report(s); first: source={source} kind={kind} reason={reason}. A refused report is lost: its sender must name a template of incident-templates.ts",
+    ["refused", "source", "kind", "reason"]),
   invariant("model-trial-fault", "model trial {trial} cannot decide: {fault}", ["trial", "fault"], "src/lib/model-trial-health.ts"),
   {
     id: "ci.test-failure", literal: "{title}", placeholders: ["title"], kinds: ["test_failure"], sources: ["ci"],

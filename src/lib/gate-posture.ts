@@ -19,6 +19,8 @@ export interface GatePostureFinding {
   evidence?: readonly string[];
   recoverability: GatePostureRecoverability;
   currentConsequence: GatePostureOutcome;
+  /** Evidence may inform the judgment without releasing this deterministic refusal. */
+  binding?: true;
 }
 
 export interface GatePostureInput {
@@ -64,6 +66,7 @@ export function buildGatePostureRiskJudgeInput(input: Required<Pick<GatePostureI
         ...(finding.evidence === undefined ? {} : { evidence: [...finding.evidence] }),
         recoverability: finding.recoverability,
         current_consequence: finding.currentConsequence,
+        ...(finding.binding ? { binding: true } : {}),
       },
     },
     planContext: input.planContext ?? {},
@@ -200,6 +203,13 @@ export async function decideGatePosture(input: GatePostureInput, deps: GatePostu
   const consequence = judgment.verdict.gateConsequence;
   if (consequence === undefined) {
     return logDecision(deps, finding, fallbackDecision(finding, "no parseable gate consequence — restoring current gate behaviour", judgment));
+  }
+
+  if (finding.binding) {
+    return logDecision(deps, finding, {
+      ...fallbackDecision(finding, `binding deterministic refusal retained; ${judgment.action.reason}`, judgment),
+      fallback: consequence !== finding.currentConsequence,
+    });
   }
 
   const effectiveConsequence =
@@ -493,6 +503,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "script:scripts/baseline-monotonic-check.mjs": repair(true, "baseline regressions are computable ledger edits"),
   "script:scripts/claims-check.mjs": repair(true, "claim failures name the claim or proof to repair"),
   "script:scripts/gate-monotonic-check.mjs": repair(true, "an unreviewed gate demotion names its own remedy: a GATE_RATIONALE line"),
+  "script:scripts/contract-compat-check.mjs": repair(true, "a contract that takes something from a caller keeps the old call, or names it under x-retired with a reason"),
   "script:scripts/coverage-session-blanking-check.mjs": repair(true, "workflow blanking has a mechanical workflow repair"),
   "script:scripts/learnings-assert-check.mjs": repair(true, "learning assertion drift is a computable source/data repair"),
   "script:scripts/mkdtemp-callsite-check.mjs": repair(true, "mkdtemp callsites either move to the helper or declare an allowance"),
@@ -514,7 +525,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "script:scripts/workflow-guard-mutation-ratchet.mjs": repair(true, "workflow-guard mutation drift is repaired by a workflow test or baseline"),
   "script:scripts/write-only-ledger-step-ratchet.mjs": repair(true, "an unread ledger step names its reader or a stated record-only reason"),
 
-  "ci:api-client-drift": repair(true, "generated client drift is repaired by regenerating the client"),
+  "ci:api-client-drift": repair(true, "generated client drift is repaired by regenerating the client; a contract that takes something from a caller keeps the old call working"),
   "ci:assertion-discrimination": repair(true, "assertion failures name the behavioral assertion to repair"),
   "ci:baseline-monotonic": repair(true, "upward baselines must be justified or lowered"),
   "ci:bash32-cache-seed": repair(true, "a cache-seed failure names the bash 3.2 download, checksum or build step to repair"),

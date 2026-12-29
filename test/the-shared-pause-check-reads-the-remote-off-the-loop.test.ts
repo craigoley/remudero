@@ -119,7 +119,8 @@ test("async shared pause refresh coalesces, retains completed reads and observes
     const held = ask();
     assert.match(held!, /42@other-host/);
     assert.match(held!, /maintenance/);
-    assert.match(held!, /INDEFINITE/);
+    assert.match(held!, /run `rmd resume --fleet` to clear/);
+    assert.doesNotMatch(held!, /INDEFINITE|expires|until/, "a pause names no end: only a person ends it");
     assert.equal(anchorReads, 1);
     t.mock.timers.tick(SHARED_PAUSE_REFRESH_MS - 1);
     assert.equal(ask(), held);

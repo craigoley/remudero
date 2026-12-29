@@ -1,8 +1,11 @@
+import { QUIET_FAILURE_LINE, quietFailureEscalation, quietFailureText, readQuietFailures } from "./gardener-quiet-failures.js";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { measuredRemedies, mostlyLeftOut, outsideCauses, spansLeftOut, type MeasuredRemedy, type OutsideCause } from "./after-check.js";
 import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
-import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
+import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, ciFrictionRemedyEffect, isDocOnlyRemedy, isPreopenCause, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
+import { compareWithUntouched, type UntouchedComparison } from "./remedy-effect.js";
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { execFileSync } from "node:child_process";
@@ -17,6 +20,7 @@ import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.
 import { measurementRunEscalation, measurementRunFault, readMeasurementRunHistory, type MeasurementRunReading } from "./measurement-run-health.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { loadPolicy, policyPath } from "./policy.js";
+import type { ScoutClass } from "./scout-gardener.js";
 import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
@@ -54,6 +58,9 @@ const MIN_GAPS = 3;
 /** Two merges of near-identical changes are churn while they land within this many cadences. */
 const CHURN_CADENCES = 2;
 const KEEP_MS = 30 * DAY_MS;
+/** Shorter than {@link KEEP_MS}, so a verdict is no longer offered when its receipt is dropped, and none counts twice. */
+const REMEDY_VERDICT_DAYS = 14;
+const SCOUT_FILING: ScoutClass = "file-uncovered-symptom";
 /** How far back the production reader looks: the weekly scorecard plus a cadence's worth of history. */
 export const OVERSEER_LEDGER_WINDOW_MS = 14 * DAY_MS;
 export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
@@ -61,12 +68,13 @@ export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
  *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
 export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+const OVERSEER_LINE_PATTERN = new RegExp(`${OVERSEER_STEP_PATTERN.source}|${QUIET_FAILURE_LINE}`);
 
 /** W1-T18785: every field a pass reads of a row, beside the two price lists. The rows of 14 days were 367 MB of text on
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
 const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
   "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
-  "gardener_origin", "lane", "exit_class", "untracked", "executionMs"] as const;
+  "gardener_origin", "lane", "exit_class", "untracked", "executionMs", "results"] as const;
 const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
 /** A cause is its name, or an object that names its kind too. */
 const CAUSE_FIELDS = ["kind", "name"] as const;
@@ -105,6 +113,8 @@ export function overseerRowCut(): (row: Row) => Row {
     const kept = cut(row, OVERSEER_ROW_FIELDS);
     const said = passErrorLine(row.stderr);
     if (said !== undefined) kept.stderr = said;
+    const quiet = isRecord(row.gardener_origin) ? quietFailureText(row) : undefined;
+    if (quiet !== undefined) kept.quiet = { same: once(quiet.same), shown: once(quiet.shown) };
     for (const list of ["ladder", "priced"]) {
       if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
       else if (row[list] !== undefined) kept[list] = row[list];
@@ -253,6 +263,8 @@ export interface GardenerOverseerPorts {
   prInfo?: (prUrl: string) => GardenerPrInfo | undefined;
   /** What a merged PR did to the cost it targeted; `undefined` when it cannot yet be measured. */
   effectReading?: (pr: TrackedGardenerPr & { mergedAt: string }, rows: readonly Row[]) => EffectReading | undefined;
+  /** W1-T19758: a gardener's merged filings that the after-check measured, each with the gardener and class that filed it. */
+  measuredRemedies?: () => readonly (MeasuredRemedy & { gardener: string; actionClass: string })[];
   /** W1-T17949: the retro's saved attempt record; `undefined` when none is readable. */
   retroAttempt?: () => Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined;
   /** W1-T19132: how the measurement runs ended; `undefined` when their state file is absent or unreadable. */
@@ -286,6 +298,12 @@ interface IssuedVerdict {
   sequence?: number;
 }
 
+interface QuietFailureEpisode {
+  since: string;
+  foundAt: string;
+  issueUrl: string | null;
+}
+
 interface FilingClassEpisode {
   since: string;
   blockedAt: string;
@@ -304,6 +322,8 @@ export interface OverseerState {
   filingClasses?: Record<string, FilingClassEpisode>;
   /** W1-T19132: the one open finding about measurement runs that do not finish, and the lost runs it last told. */
   measurementRun?: { since: string; runs: number; issueUrl: string | null };
+  /** W1-T19801: each step that fails in every pass of a passing gardener, by gardener and step, until a pass goes without it. */
+  quietFailures?: Record<string, Record<string, QuietFailureEpisode>>;
   lastScorecardAt?: string;
   nextVerdictSequence?: number;
   pendingTelemetry?: Array<{ step: string; extra: Record<string, unknown> }>;
@@ -369,6 +389,8 @@ function readOverseerState(path: string): OverseerState {
       (c.issueUrl !== null && typeof c.issueUrl !== "string")))) ||
     (parsed.measurementRun !== undefined && (!isRecord(parsed.measurementRun) || !isDate(parsed.measurementRun.since) ||
       !isCount(parsed.measurementRun.runs) || (parsed.measurementRun.issueUrl !== null && typeof parsed.measurementRun.issueUrl !== "string"))) ||
+    (parsed.quietFailures !== undefined && (!isRecord(parsed.quietFailures) || Object.values(parsed.quietFailures).some((steps) => !isRecord(steps) ||
+      Object.values(steps).some((c) => !isRecord(c) || !isDate(c.since) || !isDate(c.foundAt) || (c.issueUrl !== null && typeof c.issueUrl !== "string"))))) ||
     (parsed.pendingTelemetry !== undefined && (!Array.isArray(parsed.pendingTelemetry) || parsed.pendingTelemetry.some((t: unknown) => !isRecord(t) || typeof t.step !== "string" || !isRecord(t.extra)))) ||
     Object.values(parsed.prs).some((p) => !isRecord(p) || typeof p.gardener !== "string" || typeof p.actionClass !== "string" ||
       typeof p.url !== "string" || !isDate(p.openedAt) || (p.info !== undefined &&
@@ -483,6 +505,10 @@ function failedPassCount(failures: readonly GardenerEvent[]): number {
   return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
 }
 
+function plannedWaitMs(row: Row): number {
+  return row.step === "garden.pass" && typeof row.wait_ms === "number" && row.wait_ms > 0 ? row.wait_ms : 0;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -502,7 +528,8 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
     return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
-    const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
+    // W1-T19794: a garden that keeps its own pace said on its last pass how long it waits; the silence starts after that.
+    const lastActivity = events.reduce((m, e) => Math.max(m, e.at + plannedWaitMs(e.row)), mtimeMs ?? Number.NEGATIVE_INFINITY);
     const silenceMs = nowMs - lastActivity;
     if (silenceMs > SILENCE_CADENCES * cadence) return { cadence, health: { kind: "silence", failures: 0, owned: false, silenceMs } };
   }
@@ -697,7 +724,7 @@ interface LadderReading {
 function ladderReading(row: Row): LadderReading | undefined {
   if (!Array.isArray(row.ladder)) return undefined;
   const ladder = row.ladder.filter(isRecord);
-  const settledStates = new Set(["resolved", "retired", "delegated", "in_progress", "measuring", "escalated", "below_cost"]);
+  const settledStates = new Set(["resolved", "retired", "reported", "in_progress", "measuring", "escalated", "below_cost"]);
   const settled = ladder.filter(line => settledStates.has(String(line.state))).map(line => String(line.cause));
   const above: string[] = [];
   const prices = Array.isArray(row.priced) ? row.priced.filter(isRecord) : ladder;
@@ -954,6 +981,38 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     recordTelemetry(`${OVERSEER_NAME}.filing_class_blocked`, { check, gardens, refusals: c.refusals, first_refusal_at: since, issue_url: issueUrl });
   }
 
+  // W1-T19801: a step that fails in every pass of a gardener whose passes succeed is one finding per gardener and step. It is
+  // told once, and the first complete pass that goes without the row closes it.
+  state.quietFailures ??= {};
+  const quiet = readQuietFailures(rows, (step) => step.endsWith(".pass") || classifyGardenerStep(step)?.kind === "pass",
+    (step) => classifyGardenerStep(step) !== undefined);
+  for (const [gardener, steps] of Object.entries(state.quietFailures)) {
+    for (const [step, episode] of Object.entries(steps)) {
+      if (!quiet.recovered(gardener, step)) continue;
+      if (episode.issueUrl !== null && deps.closeIssue) {
+        if (closedThisPass) continue;
+        closedThisPass = true;
+        try {
+          deps.closeIssue(episode.issueUrl, `The ${gardener} gardener finished a pass without \`${step}\`. Closing automatically; a relapse opens its own issue.`);
+        } catch (error) {
+          deps.log(`${OVERSEER_NAME}.clear_failed`, { gardener, step_name: step, issue_url: episode.issueUrl, error: String((error as Error)?.message ?? error) });
+          continue;
+        }
+      }
+      delete steps[step];
+      recordTelemetry(`${OVERSEER_NAME}.quiet_failure_cleared`, { gardener, step_name: step, since: episode.since, issue_url: episode.issueUrl });
+    }
+    if (Object.keys(steps).length === 0) delete state.quietFailures[gardener];
+  }
+  for (const failure of quiet.findings) {
+    const steps = (state.quietFailures[failure.gardener] ??= {});
+    if (steps[failure.step] !== undefined) continue;
+    const issueUrl = deps.escalate?.(quietFailureEscalation(failure)) ?? null;
+    const since = fixedClock(failure.since).iso();
+    steps[failure.step] = { since, foundAt: clock.iso(), issueUrl };
+    recordTelemetry(`${OVERSEER_NAME}.quiet_failure`, { gardener: failure.gardener, step_name: failure.step, passes: failure.passes, since, said: failure.texts.slice(0, 5), issue_url: issueUrl });
+  }
+
   // W1-T19132: the measurement run is no garden, so nothing here can heal it: one finding, told again when another run is
   // lost (the escalation's own dedup keeps that on the open issue), closed by the first run that finishes.
   const measured = deps.measurementRuns?.();
@@ -1103,6 +1162,24 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, ...(reading.taskId ? { task_id: reading.taskId } : {}), verdict, before: reading.before, after: reading.after, se: reading.se, ...(reading.reason ? { reason: reading.reason } : {}), ...(reading.opportunityMeasurement ? { opportunity_measurement: reading.opportunityMeasurement } : {}) });
   }
 
+  // W1-T19758: a filing the after-check measured against untouched steps. One landing PR can hold many, so each task has its own verdict.
+  for (const { taskId, gardener, actionClass, verdict, before, after, compared, fellAsFar } of deps.measuredRemedies?.() ?? []) {
+    const id = `effect:v3:${taskId}`;
+    if (hasVerdict(id)) continue;
+    issue({ id, gardener, actionClass, verdict, kind: "effect" });
+    recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener, class: actionClass, task_id: taskId, verdict, before, after,
+      reason: `${fellAsFar} of ${compared} steps of a similar size that nobody fixed fell as far` });
+  }
+
+  // W1-T19791: the remedies the flow and fix-lane gardeners measured against causes that nobody fixed, as their scorecards say.
+  for (const gardener of ["flow-remedy", "fix-lane"]) for (const { taskId, verdict, before, after, compared, fellAsFar } of ladderVerdicts(events.get(gardener) ?? [])) {
+    const id = `effect:v3:${taskId}`;
+    if (hasVerdict(id)) continue;
+    issue({ id, gardener, actionClass: "draft", verdict, kind: "effect" });
+    recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener, class: "draft", task_id: taskId, verdict, before, after,
+      reason: `${fellAsFar} of ${compared} causes of a similar size that nobody fixed fell as far` });
+  }
+
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
   for (const run of churnRuns(state, cadences)) {
@@ -1178,11 +1255,38 @@ export function startGardenerOverseer(deps: GardenerOverseerPorts, intervalMs: n
   return { stop: () => clearInterval(timer) };
 }
 
+/** The verdicts a PR-hour ladder's scorecards carry. A result with no verdict had too little to compare, and is left out. */
+function ladderVerdicts(cards: readonly GardenerEvent[]): Array<Omit<MeasuredRemedy, "origin">> {
+  return cards.flatMap(({ row }) => (Array.isArray(row.results) ? row.results : []).flatMap((r: unknown) =>
+    isRecord(r) && typeof r.task_id === "string" && (r.verdict === "credit" || r.verdict === "debit")
+      ? [{ taskId: r.task_id, verdict: r.verdict, before: Number(r.before), after: Number(r.after), compared: Number(r.compared), fellAsFar: Number(r.fellAsFar) }] : []));
+}
+
+/** W1-T19791: the rounds of a remedy's cause beside those of every cause no remedy aimed at, over the windows its share was judged on. */
+function untouchedRounds(rounds: readonly RemedyRound[], key: string, mergedAtMs: number, nowMs: number, remedies: readonly CiFrictionRemedyTask[]): UntouchedComparison {
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  const aimedAt = new Set(remedies.flatMap((r) => {
+    const at = Date.parse(r.mergedAt ?? "");
+    return at > mergedAtMs - span && at <= nowMs ? [parseCiFrictionOrigin(r.origin)?.key] : [];
+  }));
+  const costs = new Map<string, { before: number; after: number }>();
+  for (const r of rounds) {
+    const at = Date.parse(r.at ?? "");
+    const side = at >= nowMs - span && at <= nowMs ? "after" : at < mergedAtMs && at >= mergedAtMs - span ? "before" : undefined;
+    if (side === undefined || isPreopenCause(r.causeKey) !== isPreopenCause(key)) continue;
+    const held = costs.get(r.causeKey) ?? { before: 0, after: 0 };
+    held[side]++;
+    costs.set(r.causeKey, held);
+  }
+  return compareWithUntouched(costs.get(key) ?? { before: 0, after: 0 }, [...costs].filter(([k]) => k !== key && !aimedAt.has(k)).map(([, c]) => c));
+}
+
 /**
  * What a merged ci-friction `draft` did to its cause, judged on the REMEDY's build — not the filing PR's
  * merge, which only adds a plan record. Undecided until the filed task's build has merged and its
  * equal before/after windows hold enough evidence (`ciFrictionRemedyEffect`). A docs-only record is a
  * debit as soon as it merges: it changes no code path, so the filing bought nothing.
+ * W1-T19791: a fall that half of the untouched causes of a similar size matched is no credit but a debit.
  */
 export function ciFrictionEffectReading(
   pr: { gardener: string; url: string; mergedAt: string },
@@ -1190,6 +1294,8 @@ export function ciFrictionEffectReading(
   remedyFor: (origin: string) => CiFrictionRemedyTask | undefined,
   rounds: () => readonly RemedyRound[],
   nowMs: number,
+  remedies: () => readonly CiFrictionRemedyTask[] = () => [],
+  outside: () => readonly OutsideCause[] = () => [],
 ): EffectReading | undefined {
   if (pr.gardener !== "ci-friction") return undefined;
   const filing = rows.find((r) => r.step === "ci-friction.scorecard" && r.pr_url === pr.url);
@@ -1202,10 +1308,18 @@ export function ciFrictionEffectReading(
   if (isDocOnlyRemedy(remedy)) {
     return { before: 0, after: 0, se: 0, verdict: "debit", taskId: remedy.id, reason: `${remedy.id} was built as a docs-only record, which changes no code path` };
   }
-  const effect = ciFrictionRemedyEffect(rounds(), parsed.key, mergedAtMs, nowMs);
+  // W1-T19792: rounds in hours with a known outside cause are left out for every cause alike.
+  const spans = spansLeftOut(outside(), (affects) => parseCiFrictionOrigin(affects)?.key === parsed.key, remedy.id);
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  if (mostlyLeftOut(spans, mergedAtMs - span, mergedAtMs) || mostlyLeftOut(spans, nowMs - span, nowMs)) return undefined;
+  const counted = spans.length === 0 ? rounds() : rounds().filter((r) => !spans.some((s) => Date.parse(r.at ?? "") >= s.fromMs && Date.parse(r.at ?? "") < s.toMs));
+  const effect = ciFrictionRemedyEffect(counted, parsed.key, mergedAtMs, nowMs);
   if (effect.verdict !== "credit" && effect.verdict !== "debit") return undefined;
+  const untouched = effect.verdict === "credit" ? untouchedRounds(counted, parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
+  const matched = untouched?.verdict === "debit";
   const share = (w: { k: number; n: number }) => (w.n > 0 ? w.k / w.n : 0);
-  return { before: share(effect.before), after: share(effect.after), se: 0, verdict: effect.verdict, taskId: remedy.id, reason: `${remedy.id}: ${effect.reason}` };
+  return { before: share(effect.before), after: share(effect.after), se: 0, verdict: matched ? "debit" : effect.verdict, taskId: remedy.id,
+    reason: `${remedy.id}: ${effect.reason}${untouched ? `; ${untouched.fellAsFar} of ${untouched.compared} causes of a similar size that nobody fixed fell as far` : ""}` };
 }
 
 /** A gardener's PR URL: its owner, repository and number. */
@@ -1265,7 +1379,7 @@ export function productionGardenerOverseerPorts(opts: {
     });
   };
   // An unreadable plan or ledger leaves the effect UNMEASURED, under a row naming why — never a verdict.
-  const remedyFor = (origin: string): CiFrictionRemedyTask | undefined => {
+  const remediesOnce = (): CiFrictionRemedyTask[] => {
     if (!remedies) {
       let publicRemedies: CiFrictionRemedyTask[] = [];
       try {
@@ -1275,8 +1389,9 @@ export function productionGardenerOverseerPorts(opts: {
       }
       remedies = [...publicRemedies, ...destinationRemedies(publicRemedies)];
     }
-    return remedies.find((t) => t.origin === origin);
+    return remedies;
   };
+  const remedyFor = (origin: string): CiFrictionRemedyTask | undefined => remediesOnce().find((t) => t.origin === origin);
   const roundsOnce = (): RemedyRound[] => {
     if (!rounds) {
       try {
@@ -1312,7 +1427,7 @@ export function productionGardenerOverseerPorts(opts: {
     readRows: () => {
       const since = fixedClock(clock.now() - OVERSEER_LEDGER_WINDOW_MS).iso();
       const held = cutLedgerRows(overseerRowCut());
-      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_STEP_PATTERN,
+      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_LINE_PATTERN,
         rotationWindowMs: OVERSEER_LEDGER_WINDOW_MS, minRotations: 2, refuseIncomplete: true });
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
       return held.rows;
@@ -1347,7 +1462,9 @@ export function productionGardenerOverseerPorts(opts: {
         return undefined;
       }
     },
-    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now()),
+    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce, () => outsideCauses(opts.stateDir)),
+    measuredRemedies: () => measuredRemedies(opts.stateDir, fixedClock(clock.now() - REMEDY_VERDICT_DAYS * DAY_MS).iso().slice(0, 10))
+      .flatMap((remedy) => (remedy.origin.startsWith("scout:") ? [{ ...remedy, gardener: "scout", actionClass: SCOUT_FILING }] : [])),
     closeIssue: opts.closeIssue ?? ((url, comment) => {
       const gateway = ghIssueGateway(opts.owner, opts.repo);
       if (!gateway.closeWithComment) throw new Error("issue gateway cannot close issues");

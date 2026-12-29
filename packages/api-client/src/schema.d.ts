@@ -1731,6 +1731,15 @@ export interface components {
       attachments?: (string)[];
       /** The `grilling` feedback id this submission answers, if any. */
       replyTo?: string;
+      /** A repeat with the same key returns the entry it already made and files nothing new. */
+      submissionKey?: string;
+      /** The four sections that POST /v1/feedback/preview answered. */
+      expansion?: {
+        claim: string;
+        evidence: string;
+        recon: (string)[];
+        falsifying_check: string;
+      } | null;
     };
     SubmitFeedbackResult: {
       ok: boolean;
@@ -2041,6 +2050,14 @@ export interface components {
       reason?: "absent" | "incomplete_coverage" | "bounded_exceeded";
       detail?: string;
       incompleteContextIds?: (string)[];
+    };
+    /** What an operator-agent write answers -- `ok`, with the id and the new state of what it wrote. */
+    OperatorAgentWriteResult: {
+      ok: unknown;
+    };
+    /** A GET /v1/analytics body this contract names but does not describe field by field -- the full snapshot, or any `projectionVersion` other than benchmark-quality-v1 and routing-pool-v1. */
+    OtherAnalyticsProjection: {
+      version?: "ability-map-v1" | "console-signals-v1" | "console-v1" | "eval-card-v1" | "goals-v1" | "judge-calibration-v1" | "routing-daily-v1" | "usage-v1" | "usage-v2" | "work-integrity-v1";
     };
     OperatorAgentProposalRegistration: {
       proposal: OperatorAgentProposal;
@@ -6518,6 +6535,14 @@ export interface components {
       countSemantics: "observed_snapshot_not_verified";
       /** Deterministic SHA-256 of the source-qualified response before this field. */
       snapshotKey: string;
+      /** When the census that a slow lane keeps was made and read; absent when the census was made for this request. */
+      source?: {
+        state: "fresh";
+        classifiedAt: string;
+        builtAt: string;
+        verifiedAt: string;
+        ageMs: number;
+      };
       sources: {
         plan: InboxAttentionCensusSourceState;
         registry: InboxAttentionCensusSourceState;
@@ -6615,9 +6640,47 @@ export interface components {
       /** A proposal id from the active registry; must be non-blank. */
       proposalId: string;
     };
+    InstanceInboxThreadDetail: (InboxThreadDetail) & ({
+      repository: string;
+      instance: string;
+      contract: "read-write" | "read-only";
+    });
+    InstanceInboxThreadReplyRequest: (InboxThreadReplyRequest) & ({
+      repository: string;
+      instance: string;
+      /** Names this one write; a repeat never writes twice. */
+      intentId: string;
+    });
+    InstanceInboxThreadReplyResult: (InboxThreadReplyResult) & ({
+      repository: string;
+      instance: string;
+      receipt: InstanceInboxReceipt;
+      replayed: boolean;
+    });
+    InstanceInboxThreadReadRequest: (InboxThreadReadRequest) & ({
+      repository: string;
+      instance: string;
+      /** Names this one write; a repeat never writes twice. */
+      intentId: string;
+    });
+    InstanceInboxThreadReadResult: (InboxOkResult) & ({
+      repository: string;
+      instance: string;
+      receipt: InstanceInboxReceipt;
+      replayed: boolean;
+    });
+    /** The durable record of one inbox write of an instance (src/lib/instance-inbox-contract.ts's `receiptView`). */
+    InstanceInboxReceipt: {
+      intentId: string;
+      key: string;
+      status: "pending" | "settled" | "unknown";
+      action: string;
+      threadId: string;
+    };
     InstanceInboxProposal: {
       repository: string;
       instance: string;
+      contract: "read-write" | "read-only";
       proposalId: string;
       summary: string;
       /** Identity of this active proposal. Reframe must echo it; a changed proposal is refused. */
@@ -7683,7 +7746,7 @@ export interface paths {
   "/v1/analytics": {
     get: {
       responses: {
-          "200": (BenchmarkQualityProjection) | (RoutingPoolProjection);
+          "200": (BenchmarkQualityProjection) | (RoutingPoolProjection) | (OtherAnalyticsProjection);
           "401": Error;
           "403": Error;
         };
@@ -8004,8 +8067,8 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
-          "201": undefined;
+          "200": OperatorAgentWriteResult;
+          "201": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8207,8 +8270,8 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
-          "201": undefined;
+          "200": OperatorAgentWriteResult;
+          "201": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8219,7 +8282,7 @@ export interface paths {
   "/v1/operator-agent/proposals/decision": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8231,7 +8294,7 @@ export interface paths {
   "/v1/operator-agent/proposals/outcome": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8250,7 +8313,7 @@ export interface paths {
     };
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentSettingsResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -8386,7 +8449,7 @@ export interface paths {
   "/v1/operator-agent/experiments/rollback": {
     post: {
       responses: {
-          "200": undefined;
+          "200": OperatorAgentWriteResult;
           "400": Error;
           "401": Error;
           "403": Error;
@@ -9449,10 +9512,20 @@ export interface paths {
   "/v1/i/{instance}/inbox": {
     get: {
       responses: {
-          "200": (InboxResult) & ({
+          "200": ((InboxResult) & ({
             repository: string;
             instance: string;
-          });
+            contract: "read-write" | "read-only";
+          })) | ((InboxSectionResult) & ({
+            repository: string;
+            instance: string;
+            contract: "read-write" | "read-only";
+          }));
+          "400": undefined;
+          "401": Error;
+          "403": Error;
+          "409": undefined;
+          "502": undefined;
           "503": undefined;
         };
     };
@@ -9472,6 +9545,43 @@ export interface paths {
         };
     };
   };
+  "/v1/i/{instance}/inbox/thread": {
+    get: {
+      responses: {
+          "200": InstanceInboxThreadDetail;
+          "401": Error;
+          "403": Error;
+          "404": undefined;
+          "409": undefined;
+          "502": undefined;
+          "503": undefined;
+        };
+    };
+  };
+  "/v1/i/{instance}/inbox/thread/reply": {
+    post: {
+      responses: {
+          "200": InstanceInboxThreadReplyResult;
+          "400": Error;
+          "401": Error;
+          "403": Error;
+          "409": undefined;
+          "503": undefined;
+        };
+    };
+  };
+  "/v1/i/{instance}/inbox/thread/read": {
+    post: {
+      responses: {
+          "200": InstanceInboxThreadReadResult;
+          "400": Error;
+          "401": Error;
+          "403": Error;
+          "409": undefined;
+          "503": undefined;
+        };
+    };
+  };
   "/v1/i/{instance}/inbox/attention-census": {
     get: {
       responses: {
@@ -9480,6 +9590,7 @@ export interface paths {
             instance: string;
             contract: "read-write" | "read-only";
           });
+          "409": undefined;
           "503": undefined;
         };
     };

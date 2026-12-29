@@ -61,6 +61,50 @@ x-contract-manifests:
     fixtures: contracts/automation-flow-v1-fixtures.json
     validator: scripts/validate-contract-manifest.mjs
 
+# Losses that scripts/contract-compat-check.mjs lets through, each with why no caller in another repository needs what went,
+# as `"GET /v1/example: removed": "the reason"`. An entry may leave once it is on main.
+x-retired: {}
+
+# The calls core serves for every registered instance at /v1/i/{instance}/..., as `METHOD /v1/...`. Core itself also answers
+# every other path of this file under /v1/i/core/. Any other call to an instance's prefix answers 404 `not_found`, so a
+# client asks core for it. test/console-api/serve/the-contract-names-what-callers-need.test.ts compares this list with the mounted routes.
+x-instance-calls:
+  - POST /v1/control/assistant-action
+  - GET /v1/control/assistant-action/discovery
+  - GET /v1/control/assistant-action/receipt
+  - GET /v1/control/assistant-action/status
+  - POST /v1/control/pause
+  - POST /v1/control/resume
+  - GET /v1/control/status
+  - POST /v1/control/stop
+  - POST /v1/escalation/mark-handled
+  - POST /v1/escalation/reply
+  - GET /v1/escalation/thread
+  - GET /v1/escalation/threads
+  - GET /v1/gardeners
+  - POST /v1/go-live
+  - GET /v1/inbox
+  - GET /v1/inbox/attention-census
+  - GET /v1/inbox/proposal
+  - POST /v1/inbox/reframe
+  - POST /v1/inbox/retirement-restore
+  - GET /v1/inbox/thread
+  - POST /v1/inbox/thread/read
+  - POST /v1/inbox/thread/reply
+  - GET /v1/inbox/threads
+  - POST /v1/inbox/why-me-correction
+  - POST /v1/manual/approve
+  - POST /v1/operator-agent/ask
+  - GET /v1/product-notes
+  - POST /v1/product-notes
+  - POST /v1/questions/answer
+  - GET /v1/recent
+  - GET /v1/repos
+  - GET /v1/repos/summary
+  - GET /v1/shadow-evidence
+  - GET /v1/status
+  - GET /v1/task
+
 components:
   securitySchemes:
     bearerRead:
@@ -3943,6 +3987,20 @@ components:
         replyTo:
           type: string
           description: The `grilling` feedback id this submission answers, if any.
+        submissionKey:
+          type: string
+          description: A repeat with the same key returns the entry it already made and files nothing new.
+        expansion:
+          type:
+            - object
+            - "null"
+          description: The four sections that POST /v1/feedback/preview answered.
+          required: [claim, evidence, recon, falsifying_check]
+          properties:
+            claim: {type: string}
+            evidence: {type: string}
+            recon: {type: array, items: {type: string}}
+            falsifying_check: {type: string}
 
     SubmitFeedbackResult:
       type: object
@@ -4880,6 +4938,26 @@ components:
           items:
             type: string
             maxLength: 160
+
+    OperatorAgentWriteResult:
+      type: object
+      description: What an operator-agent write answers -- `ok`, with the id and the new state of what it wrote.
+      required: [ok]
+      properties:
+        ok:
+          const: true
+      additionalProperties: true
+
+    OtherAnalyticsProjection:
+      type: object
+      description: >
+        A GET /v1/analytics body this contract names but does not describe field by field -- the full snapshot,
+        or any `projectionVersion` other than benchmark-quality-v1 and routing-pool-v1.
+      properties:
+        version:
+          type: string
+          enum: [ability-map-v1, console-signals-v1, console-v1, eval-card-v1, goals-v1, judge-calibration-v1, routing-daily-v1, usage-v1, usage-v2, work-integrity-v1]
+      additionalProperties: true
 
     OperatorAgentProposalRegistration:
       type: object
@@ -15114,6 +15192,16 @@ components:
         snapshotKey:
           type: string
           description: Deterministic SHA-256 of the source-qualified response before this field.
+        source:
+          type: object
+          description: When the census that a slow lane keeps was made and read; absent when the census was made for this request.
+          required: [state, classifiedAt, builtAt, verifiedAt, ageMs]
+          properties:
+            state: {type: string, enum: [fresh]}
+            classifiedAt: {type: string, format: date-time}
+            builtAt: {type: string, format: date-time}
+            verifiedAt: {type: string, format: date-time}
+            ageMs: {type: number, minimum: 0}
         sources:
           type: object
           required: [plan, registry, liveLedger, archiveLedger, githubProjection]
@@ -15375,12 +15463,76 @@ components:
           type: string
           description: A proposal id from the active registry; must be non-blank.
 
+    InstanceInboxThreadDetail:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadDetail'
+        - type: object
+          required: [repository, instance, contract]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            contract: {type: string, enum: [read-write, read-only]}
+
+    InstanceInboxThreadReplyRequest:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReplyRequest'
+        - type: object
+          required: [repository, instance, intentId]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            intentId: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$', description: Names this one write; a repeat never writes twice.}
+
+    InstanceInboxThreadReplyResult:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReplyResult'
+        - type: object
+          required: [repository, instance, receipt, replayed]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            receipt: {$ref: '#/components/schemas/InstanceInboxReceipt'}
+            replayed: {type: boolean}
+
+    InstanceInboxThreadReadRequest:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReadRequest'
+        - type: object
+          required: [repository, instance, intentId]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            intentId: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$', description: Names this one write; a repeat never writes twice.}
+
+    InstanceInboxThreadReadResult:
+      allOf:
+        - $ref: '#/components/schemas/InboxOkResult'
+        - type: object
+          required: [repository, instance, receipt, replayed]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            receipt: {$ref: '#/components/schemas/InstanceInboxReceipt'}
+            replayed: {type: boolean}
+
+    InstanceInboxReceipt:
+      type: object
+      description: The durable record of one inbox write of an instance (src/lib/instance-inbox-contract.ts's `receiptView`).
+      required: [intentId, key, status, action, threadId]
+      properties:
+        intentId: {type: string}
+        key: {type: string}
+        status: {type: string, enum: [pending, settled, unknown]}
+        action: {type: string}
+        threadId: {type: string}
+
     InstanceInboxProposal:
       type: object
-      required: [repository, instance, proposalId, summary, snapshotKey, actions]
+      required: [repository, instance, contract, proposalId, summary, snapshotKey, actions]
       properties:
         repository: {type: string}
         instance: {type: string}
+        contract: {type: string, enum: [read-write, read-only]}
         proposalId: {type: string}
         summary: {type: string, maxLength: 4000}
         snapshotKey:
@@ -18378,8 +18530,9 @@ paths:
     get:
       summary: Read the internal benchmark evidence-quality or routing-pool projection.
       description: >
-        This operation documents the benchmark-quality-v1 and routing-pool-v1 queries only. The
-        legacy full and console analytics projections remain available on the same route.
+        Every version the route answers is listed in `projectionVersion`; without one it answers the
+        full snapshot. The bodies of benchmark-quality-v1 and routing-pool-v1 are described here; the
+        others are `OtherAnalyticsProjection`, which says only what tells them apart.
         Missing evidence is explicit; this endpoint performs no ledger scan, public upload, or
         routing change. routing-pool-v1 (W1-T3958) returns the reviewed model routing pool: each
         task class's candidates with their readiness state, corpus and probe provenance, and
@@ -18388,8 +18541,35 @@ paths:
       parameters:
         - name: projectionVersion
           in: query
-          required: true
-          schema: { type: string, enum: [benchmark-quality-v1, routing-pool-v1] }
+          required: false
+          schema:
+            type: string
+            enum:
+              - ability-map-v1
+              - benchmark-quality-v1
+              - console-signals-v1
+              - console-v1
+              - eval-card-v1
+              - goals-v1
+              - judge-calibration-v1
+              - routing-daily-v1
+              - routing-pool-v1
+              - usage-v1
+              - usage-v2
+              - work-integrity-v1
+        - name: projection
+          in: query
+          required: false
+          deprecated: true
+          description: The older name of `projectionVersion`, which wins when both are sent.
+          schema:
+            type: string
+        - name: trial
+          in: query
+          required: false
+          description: Read by eval-card-v1 only -- the trial the card is for.
+          schema:
+            type: string
       security:
         - bearerRead: []
       responses:
@@ -18401,6 +18581,7 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/BenchmarkQualityProjection"
                   - $ref: "#/components/schemas/RoutingPoolProjection"
+                  - $ref: "#/components/schemas/OtherAnalyticsProjection"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -19190,6 +19371,14 @@ paths:
         `?id=<task-id-or-feedback-id>` (v0 routing has no path params, src/lib/service.ts).
       security:
         - bearerRead: []
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: A task id or a feedback id.
+          schema:
+            type: string
+            minLength: 1
       responses:
         "200":
           description: The provenance chain.
@@ -19370,8 +19559,16 @@ paths:
       responses:
         "201":
           description: Context item registered; the response is metadata-only.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "200":
           description: Identical context item already registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -20061,8 +20258,16 @@ paths:
       responses:
         "201":
           description: Proposal registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "200":
           description: Identical proposal already registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -20090,6 +20295,10 @@ paths:
       responses:
         "200":
           description: Decision recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -20115,6 +20324,10 @@ paths:
       responses:
         "200":
           description: Outcome recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -20164,6 +20377,10 @@ paths:
       responses:
         "200":
           description: Settings persisted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentSettingsResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -20563,6 +20780,10 @@ paths:
       responses:
         "200":
           description: Rollback recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperatorAgentWriteResult"
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -23789,6 +24010,12 @@ paths:
           description: The previous page's opaque `page.nextCursor`, bound to its classification and section. Old or changed snapshots require restarting.
           schema:
             type: string
+        - name: shape
+          in: query
+          required: false
+          description: "`list` keeps only the fields a list row shows; anything else answers whole rows."
+          schema:
+            type: string
       responses:
         "200":
           description: The inbox, or one section of it, with the cache's staleness envelope.
@@ -24124,15 +24351,72 @@ paths:
       summary: Read the selected instance's maintained Inbox.
       description: Uses only that instance's plan, registry, ledger and classification. Missing or stale sources remain qualified; no core fallback.
       security: [{bearerRead: []}]
+      parameters:
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
+        - name: section
+          in: query
+          required: false
+          description: >
+            `needsYou` (the operator's four lanes, not paged), or one list lane: `ready`,
+            `drafting`, `notReady`, `declined`, `fleet`, `archived`, `snoozed` (W1-T8831: items the
+            operator set aside, listed here and in no other lane or count).
+          schema:
+            type: string
+            enum: [needsYou, ready, drafting, notReady, declined, fleet, archived, snoozed, kept]
+        - name: limit
+          in: query
+          required: false
+          description: A list section's page size, 1 to 500. Default 100.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: cursor
+          in: query
+          required: false
+          description: The previous page's opaque `page.nextCursor`, bound to its classification and section. Old or changed snapshots require restarting.
+          schema:
+            type: string
+        - name: shape
+          in: query
+          required: false
+          description: "`list` keeps only the fields a list row shows; anything else answers whole rows."
+          schema:
+            type: string
       responses:
         '200':
-          description: Instance-qualified Inbox, with the ordinary Inbox section and pagination query contract.
+          description: The whole Inbox or one section, with instance identity and contract mode.
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '#/components/schemas/InboxResult'
-                  - {type: object, required: [repository, instance], properties: {repository: {type: string}, instance: {type: string}}}
+                oneOf:
+                  - allOf:
+                      - $ref: '#/components/schemas/InboxResult'
+                      - &instanceInboxIdentity
+                        type: object
+                        required: [repository, instance, contract]
+                        properties:
+                          repository: {type: string}
+                          instance: {type: string}
+                          contract: {type: string, enum: [read-write, read-only]}
+                  - allOf:
+                      - $ref: '#/components/schemas/InboxSectionResult'
+                      - *instanceInboxIdentity
+                    not:
+                      required: [ready, drafting, notReady]
+        '400': {description: Invalid section or pagination query.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: Scope mismatch or cursor belongs to a different classification.}
+        '502': {description: The Inbox source answered with an unreadable body or a different identity.}
         '503': {description: Instance or maintained classification unavailable.}
 
   /v1/i/{instance}/inbox/threads:
@@ -24150,6 +24434,15 @@ paths:
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
         - {name: cursor, in: query, schema: {type: string, maxLength: 1024}}
         - {name: qualified, in: query, schema: {type: string, enum: ['1']}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
       responses:
         '200':
           description: Complete bare list or one explicitly continued page, with unchanged classification evidence.
@@ -24165,12 +24458,99 @@ paths:
         '502': {description: Source did not provide a keyed source-qualified page.}
         '503': {description: Classification unavailable or stale without qualified opt-in.}
 
+  /v1/i/{instance}/inbox/thread:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    get:
+      summary: One thread of the selected instance's inbox, oldest message first.
+      security: [{bearerRead: []}]
+      parameters:
+        - {name: id, in: query, required: true, description: "The thread id, `thread:<proposalId>::inbox::-::-`.", schema: {type: string}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+      responses:
+        '200':
+          description: The thread, with the repository and the instance it belongs to.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: The id names no current inbox item of this instance.}
+        '409': {description: Requested repository or instance does not match the route.}
+        '502': {description: The source answered for another scope or thread.}
+        '503': {description: Classification unavailable.}
+
+  /v1/i/{instance}/inbox/thread/reply:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Write on one thread of the selected instance's inbox, once per `intentId`.
+      x-rmd-write-tier: low
+      security: [{bearerWrite: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InstanceInboxThreadReplyRequest'}
+      responses:
+        '200':
+          description: The reply and its durable receipt. An exact repeat returns the stored answer with `replayed` true.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadReplyResult'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: "Foreign scope, a read-only instance, or an intent already used or of unknown outcome."}
+        '503': {description: The receipt could not be stored, so nothing was delivered.}
+
+  /v1/i/{instance}/inbox/thread/read:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Mark one thread of the selected instance's inbox read up to a message, once per `intentId`.
+      x-rmd-write-tier: low
+      security: [{bearerWrite: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InstanceInboxThreadReadRequest'}
+      responses:
+        '200':
+          description: The mark and its durable receipt. An exact repeat returns the stored answer with `replayed` true.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadReadResult'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: "Foreign scope, a read-only instance, or an intent already used or of unknown outcome."}
+        '503': {description: The receipt could not be stored, so nothing was recorded.}
+
   /v1/i/{instance}/inbox/attention-census:
     parameters:
       - {name: instance, in: path, required: true, schema: {type: string}}
     get:
       summary: Read only the selected instance's attention evidence.
       security: [{bearerRead: []}]
+      parameters:
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
       responses:
         '200':
           description: Source-qualified attention evidence from this instance.
@@ -24185,6 +24565,7 @@ paths:
                       repository: {type: string}
                       instance: {type: string}
                       contract: {type: string, enum: [read-write, read-only]}
+        '409': {description: Requested repository or instance does not match the route.}
         '503': {description: Instance or maintained classification unavailable.}
 
   /v1/i/{instance}/inbox/proposal:
@@ -24195,6 +24576,14 @@ paths:
       security: [{bearerRead: []}]
       parameters:
         - {name: id, in: query, required: true, schema: {type: string}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
       responses:
         '200':
           description: Identity-checked proposal snapshot with only mounted, usable actions.

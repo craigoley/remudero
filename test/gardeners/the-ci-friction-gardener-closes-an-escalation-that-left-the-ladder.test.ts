@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -23,7 +24,7 @@ import type { GardenerDeps } from "#src/lib/gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for acme/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "acme/remudero";
+escalateIntoPrivate("acme/remudero");
 
 const NOW = Date.parse("2026-11-17T12:00:00.000Z");
 const DAY = 24 * 3_600_000;

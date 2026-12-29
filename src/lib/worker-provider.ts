@@ -1,4 +1,5 @@
 import { threadName } from "./thread-names.js";
+import { leftBehindReason } from "./left-behind-work.js";
 import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
@@ -111,12 +112,9 @@ interface CodexSpawnArgs {
   /** The validated worker policy whose PreToolUse floor is translated onto the Codex CLI. */
   settingsFile: string;
   resumeSessionId?: string;
-  /** W1-T2800: `spawnWorker` establishes this redirected home before provider selection
-   * (`perRunWorkerHomeDir` + `materializeWorkerHome`, as Claude has since W1-T18).
-   * Pass it explicitly: relying on `args.env.HOME` copy order silently restores the leak on reorder. */
+  /** W1-T2800: `spawnWorker` materializes this home before selection; pass explicitly to avoid HOME copy-order leaks. */
   workerHome: string;
-  /** W1-T2800 — `workerZdotdir(config)`, the SAME value the Claude path passes, so a directly
-   *  invoked zsh cannot reach the operator's zdotdir (W1-T1C compinit contamination). */
+  /** W1-T2800: Claude's `workerZdotdir(config)` also isolates directly invoked zsh (W1-T1C). */
   zdotdir?: string;
   env?: Record<string, string>;
   effort?: string;
@@ -126,6 +124,8 @@ interface CodexSpawnArgs {
   cashTools?: readonly string[];
   /** The task's own `files:`. A commit made here never takes one of them for a file the sandbox left (W1-T18810). */
   declaredFiles?: readonly string[];
+  /** W1-T19748: the prompt says where the rules are, so Codex loads no project file and gets no prelude that sends it to read one. */
+  rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   runId?: string;
@@ -147,14 +147,12 @@ interface CodexSpawnArgs {
     kind: "working" | "tool-executing" | "message"; tsMs: number; text?: string; toolName?: string; toolInput?: unknown; cwd?: string;
   }) => void;
   clockBound?: { boundMs: number; now?: () => number; pollMs?: number };
-  /** W1-T9245 — the caller's cancel, as `SpawnWorkerArgs.signal` is for Claude: aborting it (or passing it aborted) tears the
-   * process group down through `teardownOnce`, so an `end_round` abort stops the worker instead of letting it run on. */
+  /** W1-T9245: caller cancellation, including an already-aborted signal, tears down the group through `teardownOnce`. */
   signal?: AbortSignal;
 }
 
-/** W1-T6027: how a worker's process ended. `exit` carries a code (0 included) and `signal` the signal's name, each as the
- * runner OBSERVED it. `unobserved` is for a runner that saw no process end: the cash HTTP runner, or a claude envelope with
- * no SDK throw. It is never read as exit 0. Re-exported by worker.ts beside `WorkerResult.exit`. */
+/** W1-T6027: observed code or signal; cash HTTP and Claude without an SDK throw report `unobserved`, never exit 0.
+ * Re-exported by worker.ts beside `WorkerResult.exit`. */
 export type WorkerExit = { kind: "exit"; code: number } | { kind: "signal"; signal: string } | { kind: "unobserved" };
 
 const HARNESS_CAPABILITIES = ["preToolInterception", "resume", "configuredCompaction", "servedModelIdentity",
@@ -533,9 +531,8 @@ export function providerWindowConsumption(
   if (before.provider !== after.provider) {
     return { provider: before.provider, percentConsumed: null, reason: "provider-mismatch" };
   }
-  // W1-T2828: refuse known cross-account subtraction. TRAP: name + resetsAt can match across
-  // accounts sharing a weekly reset, falsely attributing their delta to one worker.
-  // An absent label proves no mismatch; unlabeled hosts must still attribute ordinary spend.
+  // W1-T2828: reject cross-account deltas: name + resetsAt can match accounts sharing a reset.
+  // Missing labels prove no mismatch; unlabeled hosts still attribute spend.
   if (
     before.accountLabel !== undefined &&
     after.accountLabel !== undefined &&
@@ -965,8 +962,7 @@ export function claudeCapacityFromUsage(
   return {
     provider: "claude",
     readable: true,
-    // Same shape as the Codex path's own label (capacityFromBucket), so a reader comparing two
-    // rows never has to know which provider produced which format.
+    // Match capacityFromBucket's Codex label so readers can compare providers.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
       { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
@@ -1052,8 +1048,7 @@ const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
   frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
 };
 const SAFE_CODEX_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
-// Same deployment-id grammar as Codex. The Azure deployment id reaches a URL path, so accepting
-// a broader string would make a configuration typo an outbound-target bug.
+// Use Codex's deployment-id grammar: Azure embeds it in a URL, so typos could change the target.
 const SAFE_OPENWEIGHT_MODEL_ID = SAFE_CODEX_MODEL_ID;
 const SAFE_CODEX_MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9 ._()+:@-]{0,95}$/;
 const SAFE_CODEX_EFFORT = /^[a-z][a-z0-9-]{0,31}$/;
@@ -1171,9 +1166,8 @@ export function openWeightCandidatesForCapability(
   tier: CodexModelTier,
   requestedEffort: string | undefined,
 ): string[] {
-  // W1-T3607: `cash` is canonical; `openweight` is read only as a fallback for a caller that built a
-  // CapabilityLadder-shaped object directly (mounts.ts's loader already mirrors both, so this only
-  // matters for a table that bypassed it).
+  // W1-T3607: prefer canonical `cash`; `openweight` supports direct CapabilityLadder callers.
+  // mounts.ts already mirrors both fields.
   const byEffort = capabilities?.cash?.[tier] ?? capabilities?.openweight?.[tier];
   if (!byEffort) return FALLBACK_OPENWEIGHT_MODELS[tier];
   return (requestedEffort && byEffort[requestedEffort]) || byEffort.medium || FALLBACK_OPENWEIGHT_MODELS[tier];
@@ -1198,13 +1192,10 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   "claude-haiku-5-5": { totalTokens: 1_000_000, readAt: "2026-10-07" },
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
-  // A DELIBERATE FLOOR, NOT A MEASURED CEILING. Microsoft's published gpt-5.6 rates are
-  // labelled "short context" and disclose neither the window nor a long-context rate, and the
-  // account's per-request TPM ceiling refuses an oversized probe before the model can answer one.
-  // So the window is recorded LOW on purpose: a request above it refuses pre-transport rather than
-  // silently entering a tier whose price is unknown, which is the direction that keeps
-  // `dailyCapUsd` honest. Raise it only when a long-context rate has been read AND priced.
-  // Azure's 922K input limit is lower than the combined window; reserve 8K for output.
+  // Deliberately low floor: gpt-5.6's published "short context" rates disclose neither window nor
+  // long-context price; per-request TPM blocks oversized probes. Refuse above this floor before
+  // transport to protect `dailyCapUsd`; raise only after reading and pricing a long-context rate.
+  // Azure limits input to 922K; reserve 8K for output.
   "gpt-6-luna": { totalTokens: 922_000, readAt: "2026-09-24" },
   "gpt-6.1-sol": { totalTokens: 922_000, readAt: "2026-10-02" },
   // Microsoft Learn, models sold directly by Azure (updated 2026-11-24): 1,050,000 total, 922,000 input,
@@ -1528,8 +1519,7 @@ export function selectOpenWeightModel(
   });
   const model = holds[0];
   if (!model) throw new OpenWeightRequestTooLargeError({ estimatedTokens, capability, considered: safe, learnedLimit });
-  // The tail is every OTHER candidate that also holds this prompt — the fit gate has already
-  // removed the ones that cannot, so a caller walking this list can never widen the context rule.
+  // The tail contains only other fitting candidates; walking it cannot widen the context rule.
   return { model, effort: requestedEffort ?? "default", capability, estimatedTokens, alternatives: holds.slice(1),
     ...(capacityShortfalls.length > 0 ? { capacityShortfalls } : {}) };
 }
@@ -2192,10 +2182,8 @@ export async function readCodexRuntimeWithTimeoutHedge(
 ): Promise<CodexRuntimeResult> {
   const timeoutMs = deps.timeoutMs ?? 10_000;
   const hedgeDelayMs = codexCapacityHedgeDelay(timeoutMs);
-  // The primary installs its timeout while it constructs the app-server exchange. Schedule the
-  // hedge from before that setup, not after it returns: synchronous setup work (notably coverage
-  // instrumentation) must not consume the hedge's entire head start and let the primary timeout
-  // settle first.
+  // Schedule the hedge before app-server setup installs the primary timeout: synchronous work
+  // (notably coverage instrumentation) must not consume its head start and let that timeout win.
   const primaryStartedAt = deps.clock.now();
   const primaryAbort = new AbortController();
   let primaryHedgeEligible = true;
@@ -2316,8 +2304,7 @@ export function readCodexRuntimeOffThread(
   return new Promise((resolve) => {
     let probe: Worker;
     try {
-      // W1-T12516: the preload is THIS harness install's tsx, resolved from this module. A bare
-      // `tsx` resolves from the process cwd, which is the target checkout, and that may carry no tsx.
+      // W1-T12516: resolve this harness's tsx; the target checkout cwd may have none.
       const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
       probe = workerFactory(new URL("./codex-capacity-probe.mjs", import.meta.url), {
         name: threadName("codexProbe"), workerData: { bin, codexHome: codexHome(config), timeoutMs },
@@ -4125,7 +4112,7 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
-    "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
+    "-c", `project_doc_max_bytes=${args.rulesByPointer ? 0 : CODEX_PROJECT_DOC_MAX_BYTES}`, // 0 loads none (measured on 0.179.0)
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
@@ -4315,7 +4302,7 @@ export function currentWorkerSpawnScope(): WorkerSpawnScope | undefined {
   return workerSpawnScope.getStore();
 }
 export function workerSpawnRetiredBy(): string | undefined {
-  return workerSpawnScope.getStore()?.retiredBy;
+  return workerSpawnScope.getStore()?.retiredBy ?? leftBehindReason(); // W1-T19778: work left behind starts no worker
 }
 
 export class WorkerSpawnRetiredError extends RmdError {
@@ -5489,6 +5476,22 @@ export function openWeightReservationUsd(
   return (inputTokenCeiling * (rate.reservationInputUsdPerMillion ?? price.reservationInputUsdPerMillion ?? rate.inputUsdPerMillion) + outputTokenCeiling * rate.outputUsdPerMillion) / 1_000_000;
 }
 
+/** One worker's previous cash request: the body it sent and the usage the provider reported for it. */
+interface CashTurnPredecessor { body: string; inputTokens: number; outputTokens: number }
+
+/** W1-T10385: a later turn's input ceiling in tokens: what the provider measured for the previous turn, plus one token
+ *  per byte this body adds to it. Undefined, so the whole body is priced, unless this body is the previous one with
+ *  messages appended: a trimmed or rewritten history was never measured. */
+function cashLaterTurnInputTokens(body: string, previous: CashTurnPredecessor | undefined): number | undefined {
+  // A zero input count for a request that had a body measures nothing.
+  if (previous === undefined || previous.inputTokens === 0 || body.length < previous.body.length) return undefined;
+  let shared = 0;
+  while (shared < previous.body.length && body[shared] === previous.body[shared]) shared++;
+  // An append first differs where the previous message list closed (`]`) and this one goes on (`,`).
+  if (previous.body[shared] !== "]" || body[shared] !== "," || !body.endsWith(previous.body.slice(shared))) return undefined;
+  return previous.inputTokens + previous.outputTokens + Buffer.byteLength(body, "utf8") - Buffer.byteLength(previous.body, "utf8");
+}
+
 /** Raised INSTEAD of sending a paid request. It is thrown before the transport, never after, so a
  *  caller that sees it knows no money was spent on the refused REQUEST; earlier turns of the same
  *  attempt may already have been paid and settled (W1-T13672: 2026-11-18 08:03Z, gpt-6-luna settled
@@ -5819,6 +5822,9 @@ export function reserveOpenWeightBudget(
     identity?: CashRequestIdentity;
     deployment: string;
     requestBodyBytes: number;
+    /** W1-T10385: a later turn's tighter input ceiling, {@link cashLaterTurnInputTokens}. It can only lower the
+     *  whole-body bound; omitted keeps that bound. */
+    inputTokenBound?: number;
     atIso: string;
     beforeCommit?: () => void;
     /** true when this request reached cash only because no subscription had readable
@@ -5845,7 +5851,8 @@ export function reserveOpenWeightBudget(
   const invocationNonce = randomUUID();
   const caps = configuredCashCaps(config, input.squeezed);
   const utcDay = openWeightUtcDay(input.atIso);
-  const wantUsd = openWeightReservationUsd(input.deployment, input.requestBodyBytes, input.extraInputTokens ?? 0,
+  const inputBound = Math.min(input.requestBodyBytes, input.inputTokenBound ?? input.requestBodyBytes);
+  const wantUsd = openWeightReservationUsd(input.deployment, inputBound, input.extraInputTokens ?? 0,
     input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
   const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
@@ -6168,6 +6175,11 @@ export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: s
   RunCheck: { name: "run_check", description: "Run ONE permitted repository check by name (unit_test, typecheck). Fixed argv: it takes no paths or flags; unit_test runs only the suites the harness selects from your diff, and refuses a selection too broad to run here. No shell; no network.", required: ["check"] },
 };
 
+/** W1-T19824: the tools that only look at files. */
+const OPENWEIGHT_READING_TOOLS: ReadonlySet<string> = new Set([
+  OPENWEIGHT_FUNCTIONS.Read.name, OPENWEIGHT_FUNCTIONS.Grep.name, OPENWEIGHT_FUNCTIONS.Glob.name,
+]);
+
 /** The `--import` chain package.json's `test`/`test:ci` scripts load before any suite: tsx, then
  *  test/setup/tmp-hygiene.ts, which installs the temp-dir reaper and the no-live-remote guards. A
  *  `node --test` without it runs every fixture unguarded. The path is relative to the check's cwd,
@@ -6382,23 +6394,17 @@ export function openWeightIncrementalTypecheck(argv: readonly string[], cwd: str
   return [...argv, "--incremental", "--tsBuildInfoFile", buildInfo];
 }
 
-// ── W1-T6091: THE unit_test CHECK RUNS THE DIFF'S AFFECTED SUITES ────────────────────────────
-// MEASURED 2026-10-06: the whole suite is ~21 min against OPENWEIGHT_CHECK_TIMEOUT_MS's 10, so a
-// whole-tree unit_test always timed out, at ~70 core-minutes a call, and left no ledger row.
+// W1-T6091: select affected suites; the whole suite exceeded the 10-minute timeout (2026-10-06).
 
 /** A tree with this marker uses the affected-suites model; consumers use the basename rule. */
 export const OPENWEIGHT_UNIT_TEST_SELECTOR_MARKER = "scripts/diff-class.mjs";
-/** PRIMARY CONTROL: above this many selected suites the check refuses rather than run. At the
- *  cap below, forty suites is the most that plausibly finishes inside OPENWEIGHT_CHECK_TIMEOUT_MS. */
+/** PRIMARY CONTROL: refuse selections above the plausible OPENWEIGHT_CHECK_TIMEOUT_MS capacity. */
 export const OPENWEIGHT_UNIT_TEST_MAX_SUITES = 40;
-/** `--test-concurrency` for a harness-scoped run: node's default is cores-1, which on the fleet
- *  host is 7 suites at once per lane, each spawning git and tsx. W1-T6090's testRunConcurrency
- *  replaces this constant when it lands. */
+/** Scoped `--test-concurrency`; avoids node's cores-1 default. W1-T6090's testRunConcurrency supersedes it. */
 export const OPENWEIGHT_UNIT_TEST_CONCURRENCY = 2;
 /** Prefix that runs a scoped check below the daemon's own priority. */
 export const OPENWEIGHT_UNIT_TEST_NICE: readonly string[] = ["nice", "-n", "10"];
-/** BACKSTOP on computing the selection itself (git reads plus the census listings): it fires
- *  only when a listing hangs, and the overrun is a refusal naming it. */
+/** BACKSTOP: a hung git/census listing produces a named refusal. */
 export const OPENWEIGHT_UNIT_TEST_SELECTION_TIMEOUT_MS = 2 * 60_000;
 /** One row per run_check call, any check. Deliberately NOT in DECISION_RELEVANT_LEDGER_STEPS
  *  (lib/ledger.ts): nothing decides on it; it prices the check, so rotation may archive it. */
@@ -7142,6 +7148,7 @@ export async function spawnFoundryClaudeWorker(
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let pending: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   const requestPrefix = `${args.runId ?? args.taskId ?? "foundry-claude"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
@@ -7215,7 +7222,9 @@ export async function spawnFoundryClaudeWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: requestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes: Buffer.byteLength(body, "utf8"), atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes: Buffer.byteLength(body, "utf8"), inputTokenBound: cashLaterTurnInputTokens(body, previousTurn),
+            atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pending = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, "foundry-messages");
@@ -7242,6 +7251,8 @@ export async function spawnFoundryClaudeWorker(
         cacheCreationTokens += measured.cache_creation_input_tokens;
         const chargedUsd = pending!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pending!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, outputTokens: measured.output_tokens,
+          inputTokens: measured.input_tokens + measured.cache_read_input_tokens + measured.cache_creation_input_tokens };
         spentUsd += chargedUsd;
         budgetSettledUsd += chargedUsd;
       }
@@ -7283,8 +7294,12 @@ export async function spawnFoundryClaudeWorker(
             { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"), args.writeScope);
         } catch (error) {
           observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: true });
-          // A failed tool invalidates this chain; never turn its error into success.
-          throw new Error(`cash ${label} tool ${call.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+          const reason = error instanceof Error ? error.message : String(error);
+          // W1-T19824: a failed read goes back marked as an error, never as success, so the model can read elsewhere.
+          // A failed write or check ends the run: work that builds on it would be made up.
+          if (!OPENWEIGHT_READING_TOOLS.has(call.name)) throw new Error(`cash ${label} tool ${call.name} failed: ${reason}`);
+          results.push({ type: "tool_result", tool_use_id: call.id, is_error: true, content: JSON.stringify({ error: reason }) });
+          continue;
         }
         observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: false });
         results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
@@ -7388,22 +7403,18 @@ export async function spawnOpenWeightWorker(
   let budgetSettledUsd = 0;
   let budgetHeldUsd = 0;
   let pendingReservation: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   let azureOpenAi429Unbilled = false;
-  // Metered SEPARATELY from conversation turns (W1-T3558). They share the day cap — one cap is the
-  // only way it bounds total Azure spend — but are counted apart so an operator can read what web
-  // access cost, and how often it was refused, without inferring it from a conversation total.
+  // W1-T3558: web searches share the Azure day cap but report costs and refusals separately.
   let webSearchAttempted = 0;
   let webSearchAccepted = 0;
   let webSearchRefused = 0;
   let webSearchUsd = 0;
-  // Identity for this run's reservations. The run id is not sufficient on its own: the tool loop
-  // sends one paid request PER TURN, and each needs its own settleable row.
+  // Each paid turn needs a settleable request identity beyond the run id.
   const runRequestPrefix = `${args.runId ?? args.taskId ?? "openweight"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
-    // W1-T3880: verified FIRST, before `env`/the API key below are even read — a refused grant
-    // must never reach the point where a real credential is used on its behalf. `capabilityGrant`
-    // is absent for every caller that does not opt in, so this is a no-op until one does.
+    // W1-T3880: verify an optional grant before reading credentials; refused grants cannot use them.
     if (args.capabilityGrant) {
       const verification = verifyCapabilityGrant(args.capabilityGrant.store, args.capabilityGrant.request);
       if (!verification.ok) {
@@ -7411,16 +7422,12 @@ export async function spawnOpenWeightWorker(
       }
     }
     const env = args.env ?? process.env;
-    // Built once, before any model tool call.  The Azure key stays in `env` for the HTTPS request
-    // below, but never crosses this distinct process boundary into `run_check`.
+    // Build once before tool calls; the HTTPS credential must not cross into `run_check`.
     const checkEnv = openWeightCheckEnv(args.workerHome, env, args.workerEnv);
     const webSearchConsented = cashWebSearchEnabled(config);
     const tools = openWeightTools(args.tools, webSearchConsented);
-    // W1-T10837: THE ONE RESOLVER, read here for the key (and again below, beside price, for the
-    // endpoint -- see `openWeightEndpoint`). A deployment named in `cashDeploymentEndpoints` is
-    // NOT READY when its own `keyEnv` is unset: it must never borrow the default key, which bills a
-    // different account (design iii), so that case is a DISTINCT, named refusal rather than the
-    // plain "requires RMD_OPENWEIGHT_API_KEY" message an unmapped deployment gets.
+    // W1-T10837: resolve the deployment's own key (endpoint via openWeightEndpoint below).
+    // A mapped deployment missing keyEnv gets a distinct refusal; borrowing the default bills another account.
     const cashTarget = cashDeploymentTarget(config, selection.model, env);
     if (!cashTarget.ok) {
       if (cashTarget.reason === "no-endpoint") throw new Error("cash provider requires workerProviders.cashEndpoint");
@@ -7436,13 +7443,10 @@ export async function spawnOpenWeightWorker(
     const responses = usesResponses ? new CashResponsesConversation(OPENWEIGHT_OUTPUT_CONTRACT, args.prompt) : undefined;
     const maxTurns = args.maxTurns ?? 1;
     if (!Number.isInteger(maxTurns) || maxTurns <= 0) throw new Error("openweight maxTurns must be a positive integer");
-    // Both per-deployment lookups resolve once, PRICE FIRST. The ORDER is load-bearing: an unknown
-    // deployment must refuse on its missing PRICE row (W1-T3597, "refuses before transport rather than
-    // borrowing a rate"), not on its missing request-shape row. W1-T3608.
+    // W1-T3608: resolve once, price before request shape; unknown prices must refuse first (W1-T3597).
     openWeightPriceFor(selection.model);
     const temperatureField = openWeightTemperatureField(selection.model);
-    // Resolved ONCE, beside the temperature field and before the turn loop, so an unsupported
-    // request refuses before the first reservation rather than once per turn.
+    // Resolve before the loop so unsupported requests refuse before any reservation.
     const responseFormatField = openWeightResponseFormatField(selection.model, args.responseFormat);
     const endpoint = openWeightEndpoint(config, selection.model);
     const capacityEndpoint = cashDeploymentEndpoint(config, selection.model);
@@ -7497,7 +7501,8 @@ export async function spawnOpenWeightWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: runRequestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes, atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes, inputTokenBound: cashLaterTurnInputTokens(body, previousTurn), atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pendingReservation = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, usesResponses ? "responses" : "chat-completions");
@@ -7530,6 +7535,7 @@ export async function spawnOpenWeightWorker(
       if (actualUsd !== undefined) {
         budgetSettledUsd += pendingReservation!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pendingReservation!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, inputTokens: turnPromptTokens, outputTokens: turnCompletionTokens };
       } else {
         settleOpenWeightBudget(config, { requestId, identity: pendingReservation!.identity, atIso: pendingReservation!.atIso, reason: "usage unavailable" });
         budgetHeldUsd += reservation.reservedUsd;
@@ -7543,18 +7549,13 @@ export async function spawnOpenWeightWorker(
       sessionId = typeof payload.id === "string" ? payload.id : sessionId;
       const message = payload.choices?.[0]?.message;
       if (!message) throw new Error("openweight response has no assistant message");
-      // A TRUNCATED REPLY IS A NAMED FAILURE, NOT A SHORT ANSWER. Checked AFTER settlement above so
-      // the turn is still billed honestly -- the tokens were spent whether or not the answer is
-      // usable -- and before the content can be returned or appended to the conversation.
+      // Reject truncation after billing the spent tokens, before returning or appending content.
       if (openWeightReplyIsTruncated(payload.choices?.[0]?.finish_reason)) {
         throw new OpenWeightTruncatedReplyError(String(payload.choices?.[0]?.finish_reason), turnCompletionTokens);
       }
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls as OpenWeightToolCall[] : [];
       for (const call of calls) observeWorkerToolLineage(toolLineage, { type: "tool_use", turnId: requestId, id: call.id, name: call.function?.name });
-      // UNFENCED ONLY WHEN A STRUCTURED REPLY WAS ASKED FOR. A prose lane may legitimately contain a
-      // fenced code block as part of its answer, and unwrapping that would corrupt it; a lane that
-      // requested `responseFormat` asked for a document, so a fence around the whole reply is a
-      // wrapper rather than content.
+      // Unfence only structured replies; prose fences are content, not document wrappers.
       if (typeof message.content === "string") {
         text = args.responseFormat === undefined ? message.content : openWeightUnfence(message.content);
       }
@@ -7919,7 +7920,7 @@ async function spawnCodexWorkerInPrivateTemp(
   });
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
-  const prompt = CODEX_DOCTRINE_PRELUDE + codexGitPart(args) + args.prompt;
+  const prompt = (args.rulesByPointer ? "" : CODEX_DOCTRINE_PRELUDE) + codexGitPart(args) + args.prompt;
   process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();

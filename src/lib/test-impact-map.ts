@@ -1088,13 +1088,21 @@ export function readImpactArmInput(root: string, mapPath: string, base: string, 
 export const EXECUTED_SUITE_LIMIT = 200;
 
 /** Changed code the limit withheld, and how many suites ran it. */
-export type OverLimit = ({ constant: string } | { function: string }) & { suites: number };
+export type OverLimit = ({ constant: string } | { function: string } | { text: string }) & { suites: number };
+
+/** W1-T19672: how many of the suites that ran a changed function past {@link EXECUTED_SUITE_LIMIT} may name one piece of
+ *  the text a change edits before that says nothing about which of them asserts on it.
+ *  MEASURED 2026-12-28 on 280 merged pull requests: 81 changed such a function, and 40 adds none to half of them, 3 suites on
+ *  average and 53 at most. On #25070 it adds the one that turned main red.
+ *  PRIMARY CONTROL: it alone decides whether a piece of changed text adds its suites. */
+export const NAMED_TEXT_SUITE_LIMIT = 40;
 
 /** The suites that ran the changed code when the map was taken, or why there is no answer. */
 export interface ExecutedSuites {
   suites: string[];
   /** W1-T19135: each changed constant whose users more than the limit of suites ran, with that count; it added none for them.
-   *  W1-T19401: each changed function that more than the limit ran as well, by the same rule. */
+   *  W1-T19401: each changed function that more than the limit ran as well, by the same rule.
+   *  W1-T19672: and each piece of changed text that more than {@link NAMED_TEXT_SUITE_LIMIT} of those suites name. */
   overLimit?: OverLimit[];
   problem?: string;
 }
@@ -1265,11 +1273,89 @@ function constantUserSuites(
   return { suites: [...picked].map((i) => map.suites[i]!).filter((s) => SUITE.test(s)).sort(), overLimit };
 }
 
-/** The lines of `ref` in src/, scripts/ and bin/ that hold one of `names`. Exit 1 is git's "no match"; anything else is a problem. */
-function usesAt(root: string, run: Run, ref: string, failed: (problem: string) => void) {
+/** The pieces of text in the quoted strings, templates and patterns of `line` that a test can assert on: a joined word
+ *  such as `grep-absent` or `NODE_OPTIONS`, and each three words in a row. */
+function textPieces(line: string): string[] {
+  const pieces: string[] = [];
+  for (const m of line.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`((?:[^`\\]|\\.)*)`|\/((?:[^/\\]|\\.)+)\/[a-z]*/g)) {
+    const text = m[1] ?? m[2] ?? m[3] ?? m[4] ?? "";
+    for (const w of text.matchAll(/[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+/g)) if (w[0].length >= 8) pieces.push(w[0]);
+    for (const w of text.matchAll(/(?<![\w-])(?=([A-Za-z]+ [A-Za-z]+ [A-Za-z]+)(?![\w-]))/g)) if (w[1]!.length >= 12) pieces.push(w[1]!);
+  }
+  return pieces;
+}
+
+/** W1-T19672: of the suites that ran a changed function past the limit, those that name a piece of the text its change edits.
+ *  Core #25070 made a refusal quote another reason. 436 suites ran that code, so the map added none, and the one that
+ *  still expected the old words turned main red. `own` says whether the change itself edits a line, since the diff runs from
+ *  the map's sha and also holds what main merged since. `naming` finds the test lines that hold a piece; it answers only "this
+ *  suite names that text", so a change of behaviour with no changed text adds nothing here. */
+function namedTextSuites(
+  diffText: string,
+  map: ImpactMap,
+  text: { base: (path: string) => string | undefined; head: (path: string) => string | undefined },
+  own: (path: string, edited: string) => boolean,
+  naming: (pieces: readonly string[]) => Array<{ path: string; text: string }>,
+): { suites: string[]; overLimit: OverLimit[] } {
+  const ranBy = new Map<string, Set<number>>();
+  for (const f of parseDiff(diffText)) {
+    const path = f.oldPath;
+    const file = path === undefined || f.newPath !== path ? undefined : map.files[path];
+    if (!file) continue;
+    // Whether a line is the change's own is asked of its raw text, and what it says is read without its comments.
+    const linesOf = (content = "") => {
+      const raw = content.split("\n");
+      return stripComments(content, { keepLines: true }).split("\n").map((l, i) => (own(path!, raw[i] ?? "") ? l : ""));
+    };
+    const before = linesOf(text.base(path!));
+    const after = linesOf(text.head(path!));
+    const rows = sourceFunctions(file);
+    for (const h of f.hunks) {
+      const held = h.oldCount === 0 ? [innermost(rows, h.oldStart, true)]
+        : Array.from({ length: h.oldCount }, (_, i) => innermost(rows, h.oldStart + i, false));
+      const wide = rows.filter((row) => row.length - 2 > EXECUTED_SUITE_LIMIT && held.includes(`${row[0]}:${row[1]}`));
+      if (wide.length === 0) continue;
+      const edited = [...before.slice(h.oldStart - 1, h.oldStart - 1 + h.oldCount), ...after.slice(h.newStart - 1, h.newStart - 1 + h.newCount)];
+      for (const piece of edited.flatMap(textPieces)) {
+        const ran = ranBy.get(piece) ?? new Set<number>();
+        for (const row of wide) for (const id of row.slice(2)) ran.add(id);
+        ranBy.set(piece, ran);
+      }
+    }
+  }
+  const picked = new Set<string>();
+  const overLimit: OverLimit[] = [];
+  if (ranBy.size === 0) return { suites: [], overLimit };
+  const lines = naming([...ranBy.keys()]);
+  for (const [piece, ran] of ranBy) {
+    const names = new Set(lines.filter((l) => l.text.includes(piece)).map((l) => l.path));
+    const suites = [...ran].map((id) => map.suites[id]!).filter((s) => names.has(s) && SUITE.test(s));
+    if (suites.length > NAMED_TEXT_SUITE_LIMIT) overLimit.push({ text: piece, suites: suites.length });
+    else for (const s of suites) picked.add(s);
+  }
+  return { suites: [...picked].sort(), overLimit };
+}
+
+/** Whether the change under test edits a line of `path`: HEAD against its first parent, as the pull request's merge commit
+ *  is compared for the short selection. With no answer every line counts, which can only add suites. */
+function ownLines(root: string, run: Run, code: readonly string[]): (path: string, edited: string) => boolean {
+  const r = gitIn(root, run)(["diff", "-U0", "--no-renames", "HEAD^1", "HEAD", "--", ...code]);
+  if (r.status !== 0) return () => true;
+  const own = new Set<string>();
+  let path = "";
+  for (const line of r.stdout.split("\n")) {
+    const file = /^(?:---|\+\+\+) [ab]\/(.+)$/.exec(line);
+    if (file) path = file[1]!;
+    else if (/^[-+]/.test(line)) own.add(`${path}\n${line.slice(1)}`);
+  }
+  return (at, edited) => own.has(`${at}\n${edited}`);
+}
+
+/** The lines of `ref` under `dirs` that hold one of `names`. Exit 1 is git's "no match"; anything else is a problem. */
+function linesAt(root: string, run: Run, ref: string, dirs: readonly string[], how: readonly string[], what: string, failed: (problem: string) => void) {
   return (names: readonly string[]): Array<{ path: string; line: number; text: string }> => {
-    const r = gitIn(root, run)(["grep", "-n", "-I", "-w", "-F", ...names.flatMap((n) => ["-e", n]), ref, "--", "src", "scripts", "bin"]);
-    if (r.status !== 0 && r.status !== 1) failed(`git could not look for the users of ${names.length} constant(s): ${(r.stderr ?? "").trim().slice(0, 200)}`);
+    const r = gitIn(root, run)(["grep", "-n", "-I", ...how, "-F", ...names.flatMap((n) => ["-e", n]), ref, "--", ...dirs]);
+    if (r.status !== 0 && r.status !== 1) failed(`git could not look for ${what.replace("#", String(names.length))}: ${(r.stderr ?? "").trim().slice(0, 200)}`);
     return (r.status === 0 ? r.stdout : "").split("\n").flatMap((line) => {
       const m = /^[^:]+:([^:]+):(\d+):(.*)$/.exec(line);
       return m ? [{ path: m[1]!, line: Number(m[2]), text: m[3]! }] : [];
@@ -1278,7 +1364,7 @@ function usesAt(root: string, run: Run, ref: string, failed: (problem: string) =
 }
 
 /** {@link executedSuites} for a checkout: the map at `mapPath`, and each changed code file's text and diff read through
- *  git, and beside them the suites that ran a user of a changed constant. A missing map or a failed diff is a named
+ *  git, and beside them the suites that ran a user of a changed constant or name changed text. A missing map or a failed diff is a named
  *  problem with no suites, so the caller's selection stands; a failed look for users keeps the rest. */
 export function readExecutedSuites(root: string, mapPath: string, changed: readonly string[], run: Run = defaultRun): ExecutedSuites {
   const { map, problem } = readImpactMap(mapPath);
@@ -1292,10 +1378,11 @@ export function readExecutedSuites(root: string, mapPath: string, changed: reado
   const ran = executedSuites(diff.stdout, map, text, EXECUTED_SUITE_LIMIT, (skipped) => overLimit.push(skipped));
   let lost: string | undefined;
   const users = constantUserSuites(changedConstants(diff.stdout, map, text, EXECUTED_SUITE_LIMIT), map,
-    usesAt(root, run, map.sha, (why) => { lost = why; }), text.base, EXECUTED_SUITE_LIMIT);
-  overLimit.push(...users.overLimit);
+    linesAt(root, run, map.sha, ["src", "scripts", "bin"], ["-w"], "the users of # constant(s)", (why) => { lost = why; }), text.base, EXECUTED_SUITE_LIMIT);
+  const named = namedTextSuites(diff.stdout, map, text, ownLines(root, run, code), linesAt(root, run, "HEAD", ["test"], [], "the tests that name # pieces of changed text", (why) => { lost = why; }));
+  overLimit.push(...users.overLimit, ...named.overLimit);
   return {
-    suites: [...new Set([...ran, ...users.suites])].sort(),
+    suites: [...new Set([...ran, ...users.suites, ...named.suites])].sort(),
     ...(overLimit.length === 0 ? {} : { overLimit }),
     ...(lost === undefined ? {} : { problem: lost }),
   };

@@ -67,8 +67,38 @@ function ledger(t: TestContext) {
   return writeLedger([...OUTSIDE_DEFAULT_WINDOW, ...IN_DEFAULT_WINDOW, ...AFTER_THE_WINDOW], { scope: t });
 }
 
-test("PROCEDURES_LEDGER_STEPS is what gatherRuns reads plus worker.activity and fix.dispatch", () => {
-  assert.deepEqual(PROCEDURES_LEDGER_STEPS, [...GATHER_RUNS_LEDGER_STEPS, "worker.activity", "fix.dispatch"]);
+test("W1-T19095 criterion 1: PROCEDURES_LEDGER_STEPS is what gatherRuns reads plus worker.activity, fix.dispatch and the expedite settlement step", () => {
+  assert.deepEqual(PROCEDURES_LEDGER_STEPS, [
+    ...GATHER_RUNS_LEDGER_STEPS, "worker.activity", "fix.dispatch", "dispatch.expedite_past_wip_settled",
+  ]);
+});
+
+test("W1-T19095 criterion 2: the procedures union read returns the expedite settlement row of the build it names", (t) => {
+  const settlement = {
+    ts: iso(NOW - DAY),
+    step: "dispatch.expedite_past_wip_settled",
+    run_id: "DAEMON-1",
+    task_id: "W1-TA",
+    build_run_id: "A",
+    pr_url: "https://github.com/acme/remudero/pull/900",
+    merged: true,
+  };
+  const { dir } = writeLedger([...IN_DEFAULT_WINDOW, settlement], { scope: t });
+  let rows: Array<Record<string, unknown>> = [];
+  const { input, err } = capture(dir, (...args) => {
+    const read = readLedgerUnionRecordsSync(...args);
+    rows = read.rows;
+    return read;
+  });
+
+  assert.equal(proceduresCommand([], input), 0, err.join("\n"));
+  assert.ok(rows.some((row) => row.step === "run.start" && row.run_id === settlement.build_run_id));
+  assert.deepEqual(rows.filter((row) => row.step === settlement.step), [settlement]);
+});
+
+test("W1-T19095 criterion 3: the procedures step list keeps every step it read before, in order", () => {
+  const priorSteps = [...GATHER_RUNS_LEDGER_STEPS, "worker.activity", "fix.dispatch"];
+  assert.deepEqual(PROCEDURES_LEDGER_STEPS.slice(0, priorSteps.length), priorSteps);
 });
 
 test("rmd procedures defaults to a 14-day window ending at the clock's now", (t) => {
@@ -127,7 +157,7 @@ test("rmd procedures refuses a --days outside 1..60, a non-integer, or a stray a
   }
 });
 
-test("rmd procedures refuses an incomplete ledger union with exit 2 and names each unread source", (t) => {
+test("W1-T19095 criterion 5: rmd procedures refuses an incomplete ledger union with exit 2 and names each unread source", (t) => {
   const { dir } = writeLedger(IN_DEFAULT_WINDOW, { scope: t, rotations: [{ at: iso(NOW - DAY), rows: OUTSIDE_DEFAULT_WINDOW, gz: true }] });
   const archive = readdirSync(dir).find((name) => name.endsWith(".ndjson.gz"))!;
   writeFileSync(join(dir, archive), "this rotation is not gzip");
@@ -151,7 +181,7 @@ test("rmd procedures passes the window start, its step list and refuseIncomplete
   assert.deepEqual(calls[0]![1], { sinceTs: iso(NOW - 3 * DAY), step: PROCEDURES_LEDGER_STEPS, refuseIncomplete: true });
 });
 
-test("rmd procedures writes nothing: the ledger's bytes are unchanged and no file appears in the state dir", (t) => {
+test("W1-T19095 criterion 4: rmd procedures writes nothing: the ledger's bytes are unchanged and no file appears in the state dir", (t) => {
   const { dir } = writeLedger([...IN_DEFAULT_WINDOW, ...AFTER_THE_WINDOW], { scope: t,
     rotations: [{ at: iso(NOW - 14 * DAY), rows: OUTSIDE_DEFAULT_WINDOW, gz: true }] });
   const before = snapshot(dir);

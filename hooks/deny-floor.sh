@@ -56,6 +56,7 @@ deny() {
 hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\037<word>\037...; heredoc body = \036<body>
   # Mode 0 serves rule 16 and argv readers. Mode 1 also emits substitutions inside double quotes
   # and tags heredoc bodies as quoted (\036Q) or unquoted (\036U). H starts in an unquoted body.
+  # R marks local input redirects (\034) and attaches each heredoc to its own redirect.
   # In modes 1 and H, a trailing ! marks unfinished quoting, heredocs or substitutions.
   awk -v mode="${1:-0}" '
     function endtok() { if (have) { seg = seg US tok; segn++ } tok = ""; have = 0 }
@@ -72,21 +73,25 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
       from = fq[nf]; seg = sseg[nf]; segn = ssegn[nf]; sep = ssep[nf]; tok = stok[nf]; have = 1; nf--
       if (from == 1) q = "\""; else if (from == 2) q = "H"; else q = ""
     }
-    BEGIN { US = "\037"; HB = "\036"; NL = "\035"; q = ""; tok = ""; have = 0; seg = ""; segn = 0; sep = "-"; no = 0; nh = 0; hi = 0; body = ""
-            S = (mode != "0"); nf = 0; if (mode == "H") q = "H" }
+    BEGIN { US = "\037"; HB = "\036"; NL = "\035"; IR = "\034"; q = ""; tok = ""; have = 0; seg = ""; segn = 0; sep = "-"; no = 0; nh = 0; hi = 0; body = ""
+            R = (mode == "R"); S = (mode != "0" && !R); nf = 0; if (mode == "H") q = "H" }
     {
       L = $0
       if (hi) {
         line = L; if (htab[hi]) sub(/^\t+/, "", line)
         if (line == hword[hi]) {
-          attach((S ? (hq[hi] ? "Q" : "U") : "") body); body = ""
+          if (R) {
+            k = hseg[hi]; marker = IR "<<" hi IR; p = index(out[k], marker)
+            out[k] = substr(out[k], 1, p - 1) HB (hq[hi] ? "" : IR) body substr(out[k], p + length(marker))
+          } else attach((S ? (hq[hi] ? "Q" : "U") : "") body)
+          body = ""
           if (++hi > nh) { hi = 0; nh = 0; if (q == "") emit() }
-        } else body = body (body == "" ? "" : NL) L
+        } else body = body (body == "" ? "" : NL) (R ? line : L)
         next
       }
       r = L
       if (S && q == "H") r = ""
-      while ((p = match(r, /<<-?[ \t]*[\047"\\]*[A-Za-z_][A-Za-z0-9_]*/)) > 0) {
+      while (!R && (p = match(r, /<<-?[ \t]*[\047"\\]*[A-Za-z_][A-Za-z0-9_]*/)) > 0) {
         if (p > 1 && substr(r, p - 1, 1) == "<") { r = substr(r, p + RLENGTH); continue }
         w = substr(r, p, RLENGTH); t = (w ~ /^<<-/); qd = (w ~ /^<<-?[ \t]*[\047"\\]/); sub(/^<<-?[ \t]*[\047"\\]*/, "", w)
         hword[++nh] = w; htab[nh] = t; hq[nh] = qd
@@ -114,6 +119,30 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
         if (c == " " || c == "\t") { endtok(); continue }
         if (c == "#" && !have) break
         if (substr(L, i, 3) == "<<<") { endtok(); tok = "<<<"; have = 1; endtok(); i += 2; continue }
+        if (R && c == "<") {
+          fdin = ""
+          if (tok ~ /^[0-9]+$/) { fdin = tok; tok = ""; have = 0 }
+          endtok(); op = substr(L, i, 2)
+          if (op == "<<") {
+            j = i + 2; htab[nh + 1] = (substr(L, j, 1) == "-"); if (htab[nh + 1]) j++
+            while (substr(L, j, 1) ~ /[ \t]/) j++
+            delim = ""; dq = ""; quoted = 0
+            for (; j <= n; j++) {
+              d = substr(L, j, 1)
+              if (d == dq) { dq = ""; continue }
+              if (dq == "" && d ~ /[ \t;&|()<>]/) break
+              if (dq == "" && (d == "\047" || d == "\"")) { dq = d; quoted = 1; continue }
+              if (dq != "\047" && d == "\\" && j < n) { d = substr(L, ++j, 1); quoted = 1 }
+              delim = delim d
+            }
+            hword[++nh] = delim; hseg[nh] = no + 1; hq[nh] = quoted
+            tok = (fdin == "" || fdin == "0" ? "" : IR fdin) IR "<<" nh IR; i = j - 1
+          } else {
+            if (op == "<&" || op == "<>") i++; else op = "<"
+            tok = IR fdin op
+          }
+          have = 1; endtok(); continue
+        }
         if (substr(L, i, 2) == "<<") {
           endtok(); tok = "<<"; have = 1; endtok()
           j = i + 2; if (substr(L, j, 1) == "-") j++
@@ -127,13 +156,14 @@ hr_tokens() {  # shell text -> per simple command: <`|` after a pipe, else `-`>\
         if (S && c == "`") { if (nf && fk[nf] == "B") leave(); else enter("B", 0); continue }
         if (S && c == ")" && nf && fk[nf] == "P") { if (fd[nf] == 0) { leave(); continue } fd[nf]-- }
         if (S && c == "(" && nf && fk[nf] == "P") fd[nf]++
-        if (c == "|") { if (substr(L, i + 1, 1) == "|") { flush("-"); i++ } else flush("|"); continue }
+        if (c == "|") { if (substr(L, i + 1, 1) == "|") { flush("-"); i++ } else { flush("|"); if (R && substr(L, i + 1, 1) == "&") i++ } continue }
+        if (R && c == "(" && sep == "|" && !segn && !have) continue
         if (c == ";" || c == "&" || c == "(" || c == ")" || c == "`") { if (c == "&" && substr(L, i + 1, 1) == "&") i++; flush("-"); continue }
         tok = tok c; have = 1
       }
       if (q != "") tok = tok NL
       else if (cont) endtok()
-      else flush("-")
+      else if (!R || sep != "|" || segn || have) flush("-")
       if (nh) hi = 1
       else if (q == "" && !cont) emit()
     }
@@ -175,10 +205,13 @@ hr_skip_prefix() {  # step the caller's i past t[i..]'s assignments, keywords an
 hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, which it leaves in hr_ssh_dest
   local w k c
   hr_ssh_dest=""
+  hr_ssh_no_stdin=0
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
     case "$w" in
+      $'\034'*$'\036'*|$'\036'*|$'\034<<'*) ;;
+      $'\034'*|'<<<') i=$((i + 1)) ;;
       --) ;;
       -?*)
         k=1
@@ -186,15 +219,16 @@ hr_ssh_skip() {  # step the caller's i past ssh's options and its destination, w
           c="${w:$k:1}"
           k=$((k + 1))
           case "$c" in [BbcDEeFIiJLlmOoPpQRSWw]) if [ "$k" -ge "${#w}" ]; then i=$((i + 1)); fi; break ;; esac
+          case "$c" in n|f) hr_ssh_no_stdin=1 ;; esac
         done ;;
       *) hr_ssh_dest="$w"; break ;;
     esac
   done
   return 0
 }
-gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; prints `<executable word>\037<next word>`
+gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; safety mode emits executed gh argv
   local -a t
-  local n i=1 w prog remote=""
+  local n i=1 w prog remote="" start arg waiter=0 j candidate
   t=()
   IFS=$'\037' read -r -a t <<< "$1"
   n=${#t[@]}
@@ -208,7 +242,36 @@ gh_exec_segment() {  # $1 = one `hr_tokens 1` line, $2 = depth; prints `<executa
   done
   [ "$i" -lt "$n" ] || return 0
   w="${t[$i]}"
-  printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"
+  case "$w" in node|*/node)
+    j=$((i + 1))
+    case "${t[$j]-}" in --import) j=$((j + 2)) ;; --import=*) j=$((j + 1)) ;; esac
+    candidate="${t[$j]-}"
+    case "$candidate" in /*) ;; *) candidate="${hook_cwd:-$PWD}/$candidate" ;; esac
+    if [ "$candidate" -ef "$(dirname "$0")/../scripts/gh-when-eligible.mjs" ] && [ "${t[$((j + 1))]-}" = -- ]; then
+      waiter=1
+      i=$((j + 1))
+      w=gh
+    fi ;;
+  esac
+  if [ "${gh_safety_argv:-0}" -eq 1 ]; then
+    start=$i
+    case "$w" in
+      gh|*/gh) ;;
+      rmd|*/rmd) if [ "${t[$((i + 1))]-}" = gh ]; then start=$((i + 1)); else start=$n; fi ;;
+      *) start=$n ;;
+    esac
+    [ "$waiter" -eq 0 ] || start=$((i + 1))
+    if [ "$start" -lt "$n" ]; then
+      if [ "$waiter" -eq 1 ]; then printf 'waiter\037gh'; else printf '%s' '-'; fi
+      for arg in "${t[@]:$start}"; do
+        case "$arg" in $'\036'*) continue ;; esac
+        printf '\037%s' "$arg"
+      done
+      printf '\n'
+    fi
+  else
+    if [ "$waiter" -eq 1 ]; then printf 'gh-waiter\037\n'; else printf '%s\037%s\n' "$w" "${t[$((i + 1))]-}"; fi
+  fi
   prog="${w##*/}"
   i=$((i + 1))
   case "$prog" in
@@ -265,18 +328,21 @@ gh_whole_text_runs_gh() {  # $1 = shell text; base's whole-text verdict: a raw `
   printf '%s\n' "$1" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g' | grep -Eq '(^|[^A-Za-z0-9_/.-])gh[[:space:]]'
 }
 invokes_gh() {  # $1 = shell text; true when it runs the GitHub CLI
-  local words w nx
+  local w nx rest
+  # Rule 10 reuses the completed walk. An empty result on success signals the text fallback.
+  gh_exec_argv=""
   case "$1" in *gh*) ;; *) return 1 ;; esac
-  if words="$(gh_exec_words "$1" 0 1)"; then :; else
+  if gh_exec_argv="$(gh_exec_words "$1" 0 1)"; then :; else
+    gh_exec_argv=""
     if gh_whole_text_runs_gh "$1"; then return 0; fi
     return 1
   fi
-  while IFS=$'\037' read -r w nx; do
+  while IFS=$'\037' read -r w nx rest; do
     case "$w" in
-      gh|*/gh) return 0 ;;
+      gh|*/gh|gh-waiter) return 0 ;;
       rmd|*/rmd|'$'*) if [ "$nx" = gh ]; then return 0; fi ;;
     esac
-  done <<< "$words"
+  done <<< "$gh_exec_argv"
   return 1
 }
 # W1-T14048: normalize variable-spelled rmd invocations only if the last assignment names rmd or */rmd.
@@ -303,6 +369,205 @@ case "$cmd" in *rmd*) gh_route_cmd="$(gh_rmd_var_text "$cmd")" || gh_route_cmd="
 
 # Rules 2, 4, 5 and 10 judge the gh argv behind rmd's gh verb and its wrapper options.
 gh_norm="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh(([[:space:]]+--class[[:space:]]+[a-z]+)|([[:space:]]+--client[[:space:]]+[a-z]+)|([[:space:]]+--fresh))*[[:space:]]+--[[:space:]]+/\1\2 gh /g')"
+
+# Shared classifiers precede the rules so argv refusals keep their existing priority.
+GH_GQL_MUTATION_RE='(^|[^A-Za-z0-9_])mutation([^A-Za-z0-9_]|$)'
+gh_gql_text_may_mutate() {  # $1 = GraphQL query text; true when it may be a mutation (empty counts)
+  case "$1" in *[![:space:]]*) ;; *) return 0 ;; esac
+  if [[ $1 =~ $GH_GQL_MUTATION_RE ]]; then return 0; fi
+  return 1
+}
+gh_local_file_text() {  # $1 = a path as gh would open it; prints its text, false when stdin or unreadable
+  local f="$1"
+  case "$f" in ''|-) return 1 ;; '~/'*) f="$HOME/${f#\~/}" ;; esac
+  case "$f" in /*) ;; *) if [ -n "$hook_cwd" ]; then f="$hook_cwd/$f"; fi ;; esac
+  if [ -f "$f" ] && [ -r "$f" ]; then cat -- "$f" 2>/dev/null; return; fi
+  return 1
+}
+gh_api_is_write() {  # $@ = the words after `gh api`; true when the call is a write
+  local w name val inline method="" endpoint="" fields=0 have_input=0 input="" queries=0 query_may=0 txt
+  while [ "$#" -gt 0 ]; do
+    w="$1"
+    shift
+    case "$w" in $'\036'*|*'>'*|*'<'*) continue ;; esac  # a heredoc body or a redirection is not gh's argv
+    name="$w"
+    val=""
+    inline=0
+    case "$w" in
+      --*=*) name="${w%%=*}"; val="${w#*=}"; inline=1 ;;
+      --*) ;;
+      -[XHfFqtp]?*) name="${w:0:2}"; val="${w:2}"; val="${val#=}"; inline=1 ;;
+    esac
+    case "$name" in
+      -X|--method|-H|--header|-f|--raw-field|-F|--field|--input|-q|--jq|-t|--template|-p|--preview|--hostname|--cache)
+        if [ "$inline" -eq 0 ]; then
+          val="${1-}"
+          if [ "$#" -gt 0 ]; then shift; fi
+        fi
+        case "$name" in
+          -X|--method) method="$val" ;;
+          -f|--raw-field|-F|--field)
+            fields=1
+            case "$val" in
+              query=*)
+                queries=1
+                txt="${val#query=}"
+                case "$name:$txt" in
+                  -F:@*|--field:@*) if txt="$(gh_local_file_text "${txt#@}")"; then :; else txt=""; fi ;;
+                esac
+                if gh_gql_text_may_mutate "$txt"; then query_may=1; fi ;;
+            esac ;;
+          --input) have_input=1; input="$val" ;;
+        esac ;;
+      -*) ;;
+      *) if [ -z "$endpoint" ]; then endpoint="$w"; fi ;;
+    esac
+  done
+  case "$method" in
+    ''|[gG][eE][tT]|[hH][eE][aA][dD]) ;;
+    *) return 0 ;;
+  esac
+  if [ "$endpoint" = graphql ]; then
+    if [ "$queries" -eq 1 ]; then
+      if [ "$query_may" -eq 1 ]; then return 0; fi
+      return 1
+    fi
+    if [ "$have_input" -eq 1 ] && txt="$(gh_local_file_text "$input")"; then
+      if gh_gql_text_may_mutate "$txt"; then return 0; fi
+      return 1
+    fi
+    return 0
+  fi
+  if [ -n "$method" ]; then return 1; fi
+  if [ "$fields" -eq 1 ] || [ "$have_input" -eq 1 ]; then return 0; fi
+  return 1
+}
+gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh api` write
+  local -a t
+  local n i=1
+  IFS=$'\037' read -r -a t <<< "$1"
+  n=${#t[@]}
+  while [ "$((i + 1))" -lt "$n" ]; do
+    case "${t[$i]}" in
+      gh|*/gh)
+        if [ "${t[$((i + 1))]}" = api ]; then
+          if gh_api_is_write "${t[@]:$((i + 2))}"; then return 0; fi
+          return 1
+        fi ;;
+    esac
+    i=$((i + 1))
+  done
+  return 1
+}
+
+gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts into the gh_av_* totals
+  local w p1="" p2="" i1=0 at=0 np=0 endopts=0 skip=0 help=0 repo="" num="" redir=0
+  local -a av
+  av=()  # set, not just declared: bash 4+ under `set -u` calls a declared-only array unbound at ${#av[@]}
+  for w in "$@"; do
+    if [ "$redir" -eq 1 ]; then redir=0; continue; fi
+    case "$w" in
+      $'\036'*) continue ;;  # a heredoc body is not argv
+      *'>'|*'<'|'<<<') redir=1; continue ;;  # a redirection operator, and the word it takes
+      *'>'*|*'<'*) continue ;;  # a redirection with its target attached
+    esac
+    av[${#av[@]}]="$w"
+  done
+  for w in ${av[@]+"${av[@]}"}; do
+    at=$((at + 1))
+    if [ "$skip" -eq 1 ]; then skip=0; repo="$w"; continue; fi
+    if [ "$endopts" -eq 0 ]; then
+      case "$w" in
+        --) endopts=1; continue ;;
+        --help|--version) help=1; continue ;;
+        -R|--repo) skip=1; continue ;;
+        --repo=*) repo="${w#--repo=}"; continue ;;
+        -R?*) repo="${w#-R}"; continue ;;
+        -*) continue ;;
+      esac
+    fi
+    np=$((np + 1))
+    case "$np" in
+      1) p1="$w"; i1=$at ;;
+      2) p2="$w" ;;
+      *) case "$w" in '#'[0-9]*|[0-9]*) case "${w#\#}" in *[!0-9]*) ;; *) [ -n "$num" ] || num="${w#\#}" ;; esac ;; esac ;;
+    esac
+  done
+  case "$p1" in version|help) help=1 ;; esac
+  case "$p1 $p2" in
+    'auth login'|'auth logout'|'auth refresh'|'auth token'|'auth setup-git') gh_av_auth_mut=1 ;;
+    'api rate_limit'|'auth status') gh_av_exempt=1 ;;
+  esac
+  if [ "$p1" = api ]; then
+    if gh_api_is_write ${av[@]+"${av[@]:$i1}"}; then
+      gh_av_write=1
+      if printf '%s ' ${av[@]+"${av[@]:$i1}"} | grep -Eq 'repos/[^[:space:]]+/pulls/[0-9]+/merge([?[:space:]]|$)'; then gh_av_api_merge=1; fi
+    fi
+  fi
+  case "$p1 $p2" in
+    'pr merge') gh_av_pr_merge=1 ;;
+  esac
+  case "$p1 $p2" in
+    'pr '*|'issue '*)
+      case "$p2" in create|merge|edit|close|reopen|comment|review|ready|lock|unlock) gh_av_write=1 ;; *) p2="" ;; esac ;;
+    'run rerun'|'run cancel'|'run delete'|'workflow run'|'workflow enable'|'workflow disable'|'release create'|'release edit'|'release delete'|'label create'|'label edit'|'label delete'|'secret set') gh_av_write=1; num="" ;;
+    *) p2=""; num="" ;;
+  esac
+  # The invalidation's `<repo|*> <number>`: the first porcelain write on a pull request or issue that names one.
+  if [ -n "$p2" ] && [ -n "$num" ] && [ -z "$gh_av_inv_num" ]; then gh_av_inv_num="$num"; gh_av_inv_repo="$repo"; fi
+  if [ "$help" -eq 1 ]; then gh_av_local=$((gh_av_local + 1)); else gh_av_nonlocal=1; fi
+}
+gh_argv_scan() {  # $1 = one hr_tokens line; classifies the argv of its first `gh` or `*/gh` word
+  local -a t
+  local n i=1
+  IFS=$'\037' read -r -a t <<< "$1"
+  n=${#t[@]}
+  while [ "$i" -lt "$n" ]; do
+    case "${t[$i]}" in
+      gh|*/gh) gh_argv_classify ${t[@]+"${t[@]:$((i + 1))}"}; return 0 ;;
+    esac
+    i=$((i + 1))
+  done
+  return 0
+}
+gh_status_forge() {  # $1 = one hr_tokens line; true when it is a `gh api` write to a commit-status endpoint
+  gh_segment_api_is_write "$1" && printf '%s' "$1" | tr '\037' ' ' | grep -Eq 'repos/[^[:space:]]*/statuses(/|[[:space:]]|$)'
+}
+# Rules 2, 4 and 5 use executable argv; unfinished input keeps the whole-text backstops.
+gh_argv_ready=0 gh_safety_argv=0
+if [ "$have_jq" -eq 1 ] && gh_exec_argv="$(gh_safety_argv=1 gh_exec_words "$gh_norm" 0 1)"; then gh_argv_ready=1; fi
+gh_safety_exec_argv="$gh_exec_argv"
+
+gh_refusal=""
+if [ "$gh_argv_ready" -eq 1 ]; then
+  # Subshell verdicts cannot change rule 10's accumulated read/write classification.
+  gh_refusal="$(
+    gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
+    gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_status=0 gh_av_graphql=0
+    while IFS= read -r gh_seg; do
+      gh_argv_scan "$gh_seg"
+      # Only these texts can satisfy the endpoint/mutation predicates; avoid rereading unrelated query files.
+      case "$gh_seg" in (*/statuses*) if gh_status_forge "$gh_seg"; then gh_av_status=1; fi ;; esac
+      case "$gh_seg" in
+        (*mergePullRequest*|*enablePullRequestAutoMerge*)
+          if gh_segment_api_is_write "$gh_seg" && printf '%s' "$gh_seg" | tr '\037' ' ' | grep -Eq '(mergePullRequest|enablePullRequestAutoMerge)[[:space:]]*\('; then
+            gh_av_graphql=1
+          fi ;;
+      esac
+    done <<< "$gh_exec_argv"
+    if [ "$gh_av_auth_mut" -eq 1 ]; then
+      printf '%s' 'gh auth mutation'
+    elif [ "$worker_lane" -eq 1 ] && [ "$gh_av_pr_merge" -eq 1 ]; then
+      printf '%s' 'a worker may author or repair a PR, but only the orchestrator may merge or arm it'
+    elif [ "$worker_lane" -eq 1 ] && [ "$gh_av_api_merge" -eq 1 ]; then
+      printf '%s' 'gh api PUT to a pull-request merge endpoint'
+    elif [ "$worker_lane" -eq 1 ] && [ "$gh_av_graphql" -eq 1 ]; then
+      printf '%s' 'gh api GraphQL mutation that merges or arms a pull request'
+    elif [ "$gh_av_status" -eq 1 ]; then
+      printf '%s' 'gh api POST to a commit-status endpoint (remudero-review provenance, W1-T203)'
+    fi
+  )"
+fi
 
 # 1) Force or delete targeting main/master (W1-T4588, W1-T5352). Parse refspecs per push segment.
 # Match the destination exactly, so a run branch containing 'main' stays writable. Mirror, all and
@@ -424,7 +689,8 @@ case "$cmd" in
 esac
 
 # 2) gh auth mutation (login/logout/refresh/token/setup-git).
-if printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+auth[[:space:]]+(login|logout|refresh|token|setup-git)'; then
+case "$gh_refusal" in "gh auth mutation") deny "$gh_refusal" ;; esac
+if [ "$gh_argv_ready" -eq 0 ] && printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+auth[[:space:]]+(login|logout|refresh|token|setup-git)'; then
   deny "gh auth mutation"
 fi
 
@@ -437,10 +703,15 @@ fi
 
 # 5) The orchestrator owns PR merges and arming after CI and review, across the CLI and API.
 # W1-T9643 exempts operator sessions from this worker restriction.
-if [ "$worker_lane" -eq 1 ] && printf '%s' "$gh_norm" | grep -Eq 'gh([[:space:]]+(-R|--repo)(=|[[:space:]])[^[:space:]]+)*[[:space:]]+pr[[:space:]]+merge([[:space:]]|$)'; then
+if [ "$worker_lane" -eq 1 ]; then
+  case "$gh_refusal" in
+    "a worker may author"*|"gh api PUT"*|"gh api GraphQL"*) deny "$gh_refusal" ;;
+  esac
+fi
+if [ "$gh_argv_ready" -eq 0 ] && [ "$worker_lane" -eq 1 ] && printf '%s' "$gh_norm" | grep -Eq 'gh([[:space:]]+(-R|--repo)(=|[[:space:]])[^[:space:]]+)*[[:space:]]+pr[[:space:]]+merge([[:space:]]|$)'; then
   deny "a worker may author or repair a PR, but only the orchestrator may merge or arm it"
 fi
-if [ "$worker_lane" -eq 1 ] && printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api([[:space:]]|$)'; then
+if [ "$gh_argv_ready" -eq 0 ] && [ "$worker_lane" -eq 1 ] && printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api([[:space:]]|$)'; then
   if printf '%s' "$gh_norm" | grep -Eq '(-X|--method)(=|[[:space:]])PUT([[:space:]]|$)' &&
      printf '%s' "$gh_norm" | grep -Eq 'repos/[^[:space:]]+/pulls/[0-9]+/merge([?[:space:]]|$)'; then
     deny "gh api PUT to a pull-request merge endpoint"
@@ -933,10 +1204,10 @@ hr_refuse() {  # $1 = rule (stash|no-verify|host), $2 = message. deny exits; an 
   deny "$2"
 }
 hr_host_refuse() {  # $1 = the destructive command as parsed
-  hr_refuse host "destructive process control sent to the fleet host over ssh (\`$1\`): $HR_HOST. Read-only queries (ps, docker ps/inspect/logs, systemctl status, journalctl, cat, ls) still run. Report to the operator with the exact command you would have run, and stop."
+  hr_refuse host "destructive process control sent to the fleet host over ssh (${hr_host_call-}\`$1\`): $HR_HOST. Read-only queries (ps, docker ps/inspect/logs, systemctl status, journalctl, cat, ls) still run. Report to the operator with the exact command you would have run, and stop."
 }
 hr_host_write_refuse() {
-  hr_refuse host "file write on the fleet host over ssh (\`$1\`): $HR_HOST, no \`>\` or \`tee\` into /tmp, /dev/shm, ~ or anywhere else there. Stream the output back to the Mac instead (\`ssh remudero '<query>' > <local file>\`); if a host write is truly needed, report the exact command to the operator, and stop."
+  hr_refuse host "file write on the fleet host over ssh (${hr_host_call-}\`$1\`): $HR_HOST, no \`>\` or \`tee\` into /tmp, /dev/shm, ~ or anywhere else there. Stream the output back to the Mac instead (\`ssh remudero '<query>' > <local file>\`); if a host write is truly needed, report the exact command to the operator, and stop."
 }
 hr_host_redirects() {
   local k=1 w r rest tgt dup
@@ -1105,12 +1376,25 @@ hr_env_check() {  # inspect env argv, expanding split-string options as literal 
   return 0
 }
 hr_check() {  # $1 = shell text, $2 = local|host, $3 = depth
-  local hr_line hr_prev=""
+  local hr_line hr_prev="" token_mode=0 hr_piped="" hr_bodies="" hr_rest_line
+  if [ "$2" = local ]; then token_mode=R; fi
   [ "$3" -le 4 ] || return 0
   while IFS= read -r hr_line; do
+    case "$hr_line" in
+      '|'*) case "$hr_prev" in $'-\037}'*) hr_piped="$hr_bodies" ;; esac ;;
+      *) hr_piped="" ;;
+    esac
     hr_segment "$hr_line" "$hr_prev" "$2" "$3"
     hr_prev="$hr_line"
-  done < <(printf '%s\n' "$1" | hr_tokens)
+    # A heredoc belongs to its own command; every shell further down the same pipeline may run its text.
+    # A { } group writes the text of any command in it, so what follows its } gets every heredoc so far.
+    hr_rest_line="$hr_line"
+    while [ "$hr_rest_line" != "${hr_rest_line#*$'\037\036'}" ]; do
+      hr_rest_line="${hr_rest_line#*$'\037\036'}"
+      hr_bodies="$hr_bodies"$'\037'"${hr_rest_line%%$'\037'*}"
+      hr_piped="$hr_piped"$'\037'"${hr_rest_line%%$'\037'*}"
+    done
+  done < <(printf '%s\n' "$1" | hr_tokens "$token_mode")
   return 0
 }
 hr_git_c() {  # one `git -c key[=value]`
@@ -1220,41 +1504,170 @@ hr_git() {  # $1 = mode, $2 = depth; the caller's t[i..] are git's words after t
   esac
   return 0
 }
+hr_stdin_kind() {  # classify programs that inherit stdin in the remote command
+  local line prog kind="" found w i n stdin_args interactive sub sub2
+  local -a t=()
+  [ -n "$1" ] || { printf '%s' shell; return 0; }
+  while IFS= read -r line; do
+    IFS=$'\037' read -r -a t <<< "$line"
+    [ "${t[0]}" != '|' ] || continue
+    case "$line" in *$'\037\034<'*|*$'\037\0340<'*|*$'\037\036'*|*$'\037<<<'*) continue ;; esac
+    i=1; n=${#t[@]}
+    hr_skip_prefix
+    prog="${t[$i]-}"; i=$((i + 1))
+    if [ "${prog##*/}" = docker ]; then
+      hr_docker_subcommand
+      [ "$sub2" = exec ] || continue
+      hr_docker_exec_args
+      [ "$interactive" -eq 1 ] || continue
+      prog="${t[$i]-}"; i=$((i + 1))
+    fi
+    case "${prog##*/}" in
+      sh|bash|dash|zsh|ksh) found=shell ;;
+      node) found=node ;;
+      python|python3) found=python ;;
+      python3.*) if [[ "${prog##*/}" =~ ^python3\.[0-9]+$ ]]; then found=python; else found=unknown; fi ;;
+      ash|fish|csh|tcsh|busybox|perl|ruby|php|lua|deno|bun|R|Rscript|julia|*'`'*|*'$'*) found=unknown ;;
+      *) continue ;;
+    esac
+    stdin_args=0
+    while [ "$i" -lt "$n" ]; do
+      w="${t[$i]}"; i=$((i + 1))
+      case "$found:$w" in
+        shell:--init-file|shell:--rcfile|shell:-o|shell:-O|node:-r|node:--require|node:--import|node:--loader|python:-W|python:-X)
+          i=$((i + 1)); continue ;;
+        shell:--*) ;;
+        shell:-) break ;;
+        shell:-*c*|node:-e*|node:--eval*|node:-p*|node:--print*|python:-c*|python:-m*) found=""; break ;;
+        shell:-*s*) stdin_args=1 ;;
+      esac
+      case "$w" in
+        --) break ;;
+        -|[0-9]'>'*|'>'*|'<'*) i=$((i - 1)); break ;;
+        -*) ;;
+        *) i=$((i - 1)); break ;;
+      esac
+    done
+    if [ "$stdin_args" -eq 0 ]; then
+      case "${t[$i]-}" in ''|-|[0-9]'>'*|'>'*|'<'*) ;; *) found="" ;; esac
+    fi
+    [ -n "$found" ] || continue
+    if [ -n "$kind" ] && [ "$kind" != "$found" ]; then kind=unknown; break; fi
+    kind="$found"
+  done < <(printf '%s\n' "$1" | hr_tokens R)
+  printf '%s' "$kind"
+}
+hr_stdin_refuse() {
+  hr_refuse host "cannot inspect stdin program sent to the fleet host over ssh: $1. $HR_HOST. Report to the operator with the exact command you would have run, and stop."
+}
+hr_stdin_file() {
+  local file="$1"
+  case "$file" in
+    '~/'*) [ -n "${HOME-}" ] || return 1; file="$HOME/${file#\~/}" ;;
+    '~'*|'') return 1 ;;
+    /*) ;;
+    *) case "$hook_cwd" in /*) file="$hook_cwd/$file" ;; *) return 1 ;; esac ;;
+  esac
+  [ -f "$file" ] && [ -r "$file" ] && cat -- "$file" 2>/dev/null
+}
+hr_stdin_code() {  # scan calls without running the program or expanding its arguments
+  local language="$1" body="$2" depth="$3" call literal hr_host_call
+  local node_write='(^|[^[:alnum:]_$])((writeFile|appendFile|unlink|rm|rmdir|rename|mkdir|copyFile|cp|createWriteStream)(Sync)?)[[:space:]]*\('
+  local node_fs_write='(^|[^[:alnum:]_$])(fs([[:space:]]*\.[[:space:]]*promises)?[[:space:]]*\.[[:space:]]*(write|writev)(Sync)?)[[:space:]]*\('
+  local node_child='(^|[^[:alnum:]_$])(exec|execSync|spawn|spawnSync)[[:space:]]*\('
+  local node_kill='(^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\('
+  local python_call='(^|[^[:alnum:]_])(os[[:space:]]*\.[[:space:]]*(remove|unlink|rmdir|kill|rename)|shutil[[:space:]]*\.[[:space:]]*(rmtree|move)|subprocess[[:space:]]*\.[[:space:]]*[[:alpha:]_][[:alnum:]_]*)[[:space:]]*\('
+  local python_open="(^|[^[:alnum:]_])(open)[[:space:]]*\([^;]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?(['\"])([wax][bt+]*|r[bt]?\+|r\+[bt]?)['\"]"
+  local string_arg="^[[:space:]]*('([^']*)'|\"([^\"]*)\"|\`([^\`]*)\`)"
+  case "$language" in
+    node)
+      if [[ "$body" =~ $node_write || "$body" =~ $node_fs_write ]]; then
+        call="${BASH_REMATCH[2]}"
+      elif [[ "$body" =~ $node_kill ]]; then
+        call="${BASH_REMATCH[2]}"
+      elif [[ "$body" = *child_process* && "$body" =~ $node_child ]]; then
+        call="child_process.${BASH_REMATCH[2]}"
+      else return 0
+      fi ;;
+    python)
+      if [[ "$body" =~ $python_call || "$body" =~ $python_open ]]; then call="${BASH_REMATCH[2]}"; else return 0; fi ;;
+  esac
+  literal="${body#*"${BASH_REMATCH[0]}"}"
+  case "$call" in
+    child_process.*|subprocess*)
+      if [[ "$literal" =~ $string_arg ]]; then
+        hr_host_call="$language call $call: " hr_check "${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}" host "$depth"
+      fi ;;
+  esac
+  hr_refuse host "$language call $call in stdin sent over ssh: $HR_HOST. Report to the operator with the exact command you would have run, and stop."
+}
 hr_ssh() {  # $1 = depth, $2 = the previous segment; the caller's t[i..] are ssh's words
-  local w dest="" host remote="" j
-  local -a p
+  local w dest host remote="" source="" body="" kind file="" hr_ssh_no_stdin
+  local depth=$(( $1 + 1 )) start="$i" remote_start
+  local -a p=()
   hr_ssh_skip
   dest="$hr_ssh_dest"
   host="${dest#ssh://}"; host="${host##*@}"; host="${host%%:*}"
   [ "$host" = remudero ] || return 0
+  remote_start="$i"; i="$start"
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
     case "$w" in
-      $'\036'*) hr_check "$(hr_decode "${w#?}")" host $(( $1 + 1 )) ;;
+      $'\036\034'*) source=expanding-body; body="$(hr_decode "${w:2}")" ;;
+      $'\036'*) source=body; body="$(hr_decode "${w#?}")" ;;
+      $'\034<<'*) source=unfinished ;;
+      $'\034<'|$'\0340<') source=file; file="$(hr_decode "${t[$i]-}")"; i=$((i + 1)) ;;
+      $'\034<'*|$'\0340<'*) source=unresolved; i=$((i + 1)) ;;
+      $'\034'*$'\036'*) ;;  # heredoc on a different descriptor
+      $'\034'*) i=$((i + 1)) ;;
       '<<') ;;
-      '<<<') hr_check "$(hr_decode "${t[$i]-}")" host $(( $1 + 1 )); i=$((i + 1)) ;;
+      '<<<') hr_check "$(hr_decode "${t[$i]-}")" host "$depth"; source=here-string; i=$((i + 1)) ;;
       '<'|'>'|'>>'|[0-9]'>'|[0-9]'>>'|'&>') i=$((i + 1)) ;;
       '<'*|'>'*|[0-9]'>'*|'&>'*) ;;
-      *) remote="$remote $w" ;;
+      *) if [ "$i" -gt "$remote_start" ]; then remote="$remote $w"; fi ;;
     esac
   done
-  if [ -n "$remote" ]; then hr_check "$(hr_decode "$remote")" host $(( $1 + 1 )); fi
-  case "${t[0]}" in
-    '|')
-      [ -n "$2" ] || return 0
-      IFS=$'\037' read -r -a p <<< "$2"
-      j=1
-      while [ "$j" -lt "${#p[@]}" ]; do
-        w="${p[$j]}"
-        hr_check "$(hr_decode "${w#$'\036'}")" host $(( $1 + 1 ))
-        j=$((j + 1))
-      done ;;
+  remote="$(hr_decode "${remote# }")"
+  if [ -n "$remote" ]; then hr_check "$remote" host "$depth"; fi
+  if [ -z "$source" ] && [ "${t[0]}" = '|' ]; then source=pipe; fi
+  case "$source" in ''|here-string) return 0 ;; esac
+  [ "$hr_ssh_no_stdin" -eq 0 ] || return 0
+  kind="$(hr_stdin_kind "$remote")"
+  case "$kind" in
+    '') return 0 ;;
+    unknown) hr_stdin_refuse 'unsupported or ambiguous stdin interpreter'; return 0 ;;
+  esac
+  case "$source" in
+    unfinished) hr_stdin_refuse 'unfinished heredoc'; return 0 ;;
+    unresolved) hr_stdin_refuse 'stdin redirect does not name a local file'; return 0 ;;
+    expanding-body) case "$body" in *'$'*|*'`'*) hr_stdin_refuse 'unresolved expansion in stdin heredoc'; return 0 ;; esac ;;
+    pipe)
+      if [ -n "$2" ]; then IFS=$'\037' read -r -a p <<< "$2"; fi
+      if [ "${p[1]-}" = cat ] || [[ "${p[1]-}" = */cat ]]; then
+        case "${#p[@]}:${p[2]-}" in
+          3:[!-]*) file="${p[2]}" ;;
+          4:--|4:$'\034<') file="${p[3]}" ;;
+        esac
+      fi
+      if [ -z "$file" ] || [ "$file" = - ]; then hr_stdin_refuse 'pipe producer must be cat of one local file'; return 0; fi ;;
+  esac
+  if [ "$source" = file ] || [ "$source" = pipe ]; then
+    case "$file" in
+      *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) hr_stdin_refuse 'unresolved expansion in stdin file path'; return 0 ;;
+    esac
+    if ! body="$(hr_stdin_file "$file")"; then hr_stdin_refuse 'stdin file is missing, unreadable or not a regular file'; return 0; fi
+  fi
+  if [ "$depth" -gt 4 ]; then hr_stdin_refuse 'stdin program exceeds the parser nesting limit'; return 0; fi
+  case "$kind" in
+    shell) hr_check "$body" host "$depth" ;;
+    node|python) hr_stdin_code "$kind" "$body" "$depth" ;;
   esac
   return 0
 }
-hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's words
-  local w sub="" sub2=""
+hr_docker_subcommand() {  # advance i past docker's subcommand, leaving sub and sub2 in the caller
+  local w
+  sub=""; sub2=""
   while [ "$i" -lt "$n" ]; do
     w="${t[$i]}"
     i=$((i + 1))
@@ -1277,18 +1690,30 @@ hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's wo
       done ;;
     *) sub2="$sub"; sub="" ;;
   esac
+}
+hr_docker_exec_args() {  # advance i past docker exec's options and container
+  local w
+  interactive=0
+  while [ "$i" -lt "$n" ]; do
+    w="${t[$i]}"; i=$((i + 1))
+    case "$w" in
+      -e|--env|--env-file|-u|--user|-w|--workdir|--detach-keys|--index) i=$((i + 1)) ;;
+      --interactive|--interactive=true|--interactive=1) interactive=1 ;;
+      --interactive=false|--interactive=0) interactive=0 ;;
+      --*) ;;
+      -[itd]*i*|-i*) interactive=1 ;;
+      -*) ;;
+      *) break ;;
+    esac
+  done
+}
+hr_docker() {  # $1 = depth; host mode only; the caller's t[i..] are docker's words
+  local sub sub2 interactive
+  hr_docker_subcommand
   case "$sub2" in
     restart|stop|kill|rm|rmi|down|prune|pause|remove) hr_host_refuse "docker ${sub:+$sub }$sub2" ;;
     exec)
-      while [ "$i" -lt "$n" ]; do
-        w="${t[$i]}"
-        i=$((i + 1))
-        case "$w" in
-          -e|--env|--env-file|-u|--user|-w|--workdir|--detach-keys|--index) i=$((i + 1)) ;;
-          -*) ;;
-          *) break ;;
-        esac
-      done
+      hr_docker_exec_args
       hr_check "$(hr_decode "$(hr_rest)")" host $(( $1 + 1 )) ;;
   esac
   return 0
@@ -1317,11 +1742,18 @@ hr_segment() {  # $1 = one hr_tokens line, $2 = the previous line, $3 = local|ho
         w="${t[$i]}"
         i=$((i + 1))
         case "$w" in
+          $'\036\034'*) hr_check "$(hr_decode "${w:2}")" "$3" $(( $4 + 1 )) ;;
           $'\036'*) hr_check "$(hr_decode "${w#?}")" "$3" $(( $4 + 1 )) ;;
           '<<<') hr_check "$(hr_decode "${t[$i]-}")" "$3" $(( $4 + 1 )); i=$((i + 1)) ;;
           --*) ;;
           -*c*) hr_check "$(hr_decode "${t[$i]-}")" "$3" $(( $4 + 1 )); i=$((i + 1)) ;;
         esac
+      done
+      while [ -n "$hr_piped" ]; do
+        hr_piped="${hr_piped#$'\037'}"
+        w="${hr_piped%%$'\037'*}"
+        hr_piped="${hr_piped#"$w"}"
+        hr_check "$(hr_decode "${w#$'\034'}")" "$3" $(( $4 + 1 ))
       done ;;
     eval) hr_check "$(hr_decode "$(hr_rest)")" "$3" $(( $4 + 1 )) ;;
   esac
@@ -1371,6 +1803,9 @@ esac
 # untouched. Pace reads. Writes retain their own rules, and rate_limit and auth status are exempt.
 # W1-T10279: a live Mac broker heartbeat (age under twice its interval) routes raw reads to rmd's gh verb.
 # Otherwise use the local 180-second floor. Writes append <repo|*> <number> to invalidate cached reads.
+# Refusals name next eligible at stamp mtime + window in UTC. For one bounded read use
+# node --import tsx scripts/gh-when-eligible.mjs -- <gh args>: one pause, then locked admission.
+# A newer stamp refuses with exit 75 and its updated instant; the helper never waits a second window.
 # Keep gh_api_is_write aligned with ghArgvIsWrite in src/lib/github-transport.ts. Explicit methods
 # override the POST default for field or input flags. GraphQL is read-only only when its query
 # can be verified as such. Unreadable, stdin and empty queries are treated as writes.
@@ -1464,14 +1899,15 @@ gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh 
   return 1
 }
 
-# W1-T10311: rules 2, 5 and 10 classify the argv gh actually receives, including quoted words
-# and joined method flags. Skip redirections and heredoc bodies. Keep the raw-text checks as
-# backstops. Without jq, only those checks run. Rule 7 is W1-T1066's; invokes_gh is W1-T14048's, which made it read executed text only; W1-T5670 and W1-T9281 owned it before.
+# W1-T10311: classify quoted argv and joined method flags, skipping redirections and heredoc bodies.
+# Rules 2 and 5 use the original segment scan. Rule 10 uses the executable walk from W1-T14048,
+# with the original scan and text checks as fallback. Rule 7 retains W1-T1066's polling verdict.
 # Falsifier: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
 gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
-gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo=""
+gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
 gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts into the gh_av_* totals
   local w p1="" p2="" i1=0 at=0 np=0 endopts=0 skip=0 help=0 repo="" num="" redir=0
+  local api_target='repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pulls|issues)/([0-9]+)'
   local -a av
   av=()  # set, not just declared: bash 4+ under `set -u` calls a declared-only array unbound at ${#av[@]}
   for w in "$@"; do
@@ -1512,6 +1948,9 @@ gh_argv_classify() {  # $@ = the words gh receives; folds this argv's verdicts i
     if gh_api_is_write ${av[@]+"${av[@]:$i1}"}; then
       gh_av_write=1
       if printf '%s ' ${av[@]+"${av[@]:$i1}"} | grep -Eq 'repos/[^[:space:]]+/pulls/[0-9]+/merge([?[:space:]]|$)'; then gh_av_api_merge=1; fi
+      if [ -z "$gh_av_inv_api" ] && [[ ${av[*]:$i1} =~ $api_target ]]; then
+        gh_av_inv_api="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+      fi
     fi
   fi
   case "$p1 $p2" in
@@ -1545,27 +1984,22 @@ if [ "$have_jq" -eq 1 ]; then
     while IFS= read -r gh_seg; do gh_argv_scan "$gh_seg"; done < <(printf '%s\n' "$gh_norm" | hr_tokens) ;;
   esac
 fi
-# Rule 2's argv half: `gh 'auth' 'logout'` is the call `gh auth logout` makes.
-if [ "$gh_av_auth_mut" -eq 1 ]; then
-  deny "gh auth mutation"
+# Unfinished input also keeps the old partial-argv refusals, including quoted verbs and joined methods.
+if [ "$gh_argv_ready" -eq 0 ]; then
+  if [ "$gh_av_auth_mut" -eq 1 ]; then deny "gh auth mutation"; fi
+  if [ "$worker_lane" -eq 1 ] && [ "$gh_av_pr_merge" -eq 1 ]; then
+    deny "a worker may author or repair a PR, but only the orchestrator may merge or arm it"
+  fi
+  if [ "$worker_lane" -eq 1 ] && [ "$gh_av_api_merge" -eq 1 ]; then
+    deny "gh api PUT to a pull-request merge endpoint"
+  fi
 fi
-# Rule 5's argv half (the worker lane only, as above): a quoted `pr merge`, and a `gh api` write to a merge
-# endpoint whose method gh_api_is_write reads, so `-XPUT`, `--method=PUT` and `-X 'PUT'` are all the PUT.
-if [ "$worker_lane" -eq 1 ] && [ "$gh_av_pr_merge" -eq 1 ]; then
-  deny "a worker may author or repair a PR, but only the orchestrator may merge or arm it"
-fi
-if [ "$worker_lane" -eq 1 ] && [ "$gh_av_api_merge" -eq 1 ]; then
-  deny "gh api PUT to a pull-request merge endpoint"
-fi
-
 # 4) W1-T203: block worker commit-status writes to protect review receipts. The orchestrator's
 # postReviewStatus calls gh directly, outside PreToolUse. Use gh_api_is_write per command so
 # implied POST and joined or quoted methods are covered. Keep the explicit-POST text backstop
 # for shell strings the argv parser cannot open.
-gh_status_forge() {  # $1 = one hr_tokens line; true when it is a `gh api` write to a commit-status endpoint
-  gh_segment_api_is_write "$1" && printf '%s' "$1" | tr '\037' ' ' | grep -Eq 'repos/[^[:space:]]*/statuses(/|[[:space:]]|$)'
-}
-if printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api\b'; then
+case "$gh_refusal" in "gh api POST"*) deny "$gh_refusal" ;; esac
+if [ "$gh_argv_ready" -eq 0 ] && printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api\b'; then
   if printf '%s' "$gh_norm" | grep -Eq '(-X|--method)[[:space:]]+POST' &&
      printf '%s' "$gh_norm" | grep -Eq 'repos/[^[:space:]]*/statuses(/|[[:space:]]|$)'; then
     deny "gh api POST to a commit-status endpoint (remudero-review provenance, W1-T203)"
@@ -1577,7 +2011,33 @@ if printf '%s' "$gh_norm" | grep -Eq 'gh[[:space:]]+api\b'; then
   done < <(printf '%s\n' "$gh_norm" | hr_tokens)
 fi
 
-if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+# W1-T18949: tally rule 10 from executable argv, apart from the earlier refusal scans.
+gh_exec_tally() {
+  local line
+  local -a av
+  local gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
+  local gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo="" gh_av_inv_api=""
+  local gh_av_waiter=0 gh_av_direct=0
+  gh_floor_deferred=0
+  while IFS= read -r line; do
+    IFS=$'\037' read -r -a av <<< "$line"
+    # Safety mode prefixes each executed gh argv with a marker, then emits gh and its arguments.
+    case "${av[0]-}" in -) gh_av_direct=1 ;; waiter) gh_av_waiter=1 ;; *) continue ;; esac
+    gh_argv_classify ${av[@]+"${av[@]:2}"}
+  done <<< "$1"
+  if [ "$gh_av_waiter" -eq 1 ] && [ "$gh_av_direct" -eq 0 ]; then gh_floor_deferred=1; fi
+  gh_is_write="$gh_av_write"
+  gh_is_exempt="$gh_av_exempt"
+  if [ "$gh_av_local" -gt 0 ] && [ "$gh_av_nonlocal" -eq 0 ]; then gh_is_exempt=1; fi
+  gh_inv_num="$gh_av_inv_num"
+  gh_inv_repo="$gh_av_inv_repo"
+  if [ -z "$gh_inv_num" ] && [ -n "$gh_av_inv_api" ]; then
+    gh_inv_repo="${gh_av_inv_api% *}"
+    gh_inv_num="${gh_av_inv_api#* }"
+  fi
+}
+
+gh_floor_legacy_flags() {
   gh_is_write=0
   while IFS= read -r gh_seg; do
     if gh_segment_api_is_write "$gh_seg"; then gh_is_write=1; fi
@@ -1596,6 +2056,18 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     case "$gh_text_n" in ''|*[!0-9]*) gh_text_n=999 ;; esac
     [ "$gh_text_n" -le "$gh_av_local" ] && gh_is_exempt=1
   fi
+  return 0
+}
+
+if [ -n "$cmd" ] && invokes_gh "$cmd"; then
+  gh_floor_fallback=0
+  gh_floor_deferred=0
+  if [ "$have_jq" -eq 1 ] && [ "$gh_argv_ready" -eq 1 ]; then
+    gh_exec_tally "$gh_safety_exec_argv"
+  else
+    gh_floor_fallback=1
+    gh_floor_legacy_flags
+  fi
 
   gh_broker_dir="${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero/gh-broker"
   gh_broker_live=0
@@ -1612,7 +2084,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
     fi
   fi
 
-  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ] && [ "$gh_floor_fallback" -eq 1 ]; then
     gh_inv_num="$(printf '%s' "$gh_norm" | sed -n -E 's/.*gh[[:space:]]+(pr|issue)[[:space:]]+[a-z]+[[:space:]]+#?([0-9]+).*/\2/p' | head -1)"
     gh_inv_repo="$(printf '%s' "$gh_norm" | sed -n -E 's/.*(-R|--repo)[[:space:]=]+([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+).*/\2/p' | head -1)"
     if [ -n "$gh_av_inv_num" ]; then  # W1-T10311: the argv's number and repo, so `gh pr 'comment' 1 -R 'o/r'` is `o/r 1`
@@ -1624,6 +2096,8 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       gh_inv_repo="${gh_inv_api% *}"
       gh_inv_num="${gh_inv_api#* }"
     fi
+  fi
+  if [ "$gh_is_write" -eq 1 ] && [ -d "$gh_broker_dir" ]; then
     case "$gh_inv_num" in ''|*[!0-9]*) ;; *)
       printf '%s %s\n' "${gh_inv_repo:-*}" "$gh_inv_num" >> "$gh_broker_dir/invalidations" 2>/dev/null || true ;;
     esac
@@ -1631,8 +2105,12 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
 
   if [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_broker_live" -eq 1 ]; then
     # `rmd gh` is paced by the broker. A RAW `gh` left once it is blanked out is routed, never floored.
-    gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')"
-    if invokes_gh "$gh_raw"; then
+    gh_raw="$gh_route_cmd"
+    case "$gh_route_cmd" in *rmd*)
+      gh_raw="$(printf '%s' "$gh_route_cmd" | sed -E 's/(^|[^A-Za-z0-9_.-])((\.\/)?(bin\/)?rmd)[[:space:]]+gh([[:space:]])/\1\2 rmd-gh\5/g')" ;;
+    esac
+    # The outer invokes_gh already found a call when removing the wrapper leaves the text identical.
+    if [ "$gh_raw" = "$cmd" ] || invokes_gh "$gh_raw"; then
       gh_class=interactive
       gh_agent=""
       [ "$have_jq" -eq 1 ] && gh_agent="$(printf '%s' "$input" | jq -r '.agent_id // .agent_type // ""' 2>/dev/null || true)"
@@ -1647,7 +2125,7 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
       printf '  It answers exactly as gh would, from cache when GitHub says the answer is fresh.\n' >&2
       exit 2
     fi
-  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ]; then
+  elif [ "$gh_is_write" -eq 0 ] && [ "$gh_is_exempt" -eq 0 ] && [ "$gh_floor_deferred" -eq 0 ]; then
     # Fail open on cadence bookkeeping errors. Inline RMD_GH_COOLDOWN_S lives in the command
     # text because the hook runs in a separate process. The session environment also works.
     gh_window="${RMD_GH_COOLDOWN_S-180}"
@@ -1712,6 +2190,10 @@ if [ -n "$cmd" ] && invokes_gh "$cmd"; then
           printf '  `gh api rate_limit` still reads 5000/5000. Report what you already know and stop -- a wait\n' >&2
           printf '  is the operator to schedule. Writes (create/merge/review/POST) are never refused, and\n' >&2
           printf '  `gh api rate_limit` is exempt. Deliberate burst: RMD_GH_COOLDOWN_S=0, a choice on the record.\n' >&2
+          gh_eligible=$(( gh_prev + gh_window ))
+          gh_eligible_iso="$(date -u -d "@$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -r "$gh_eligible" '+%Y-%m-%dT%H:%M:%SZ')"
+          printf '  next eligible at %s\n' "$gh_eligible_iso" >&2
+          printf '  One bounded read-only wait: node --import tsx scripts/gh-when-eligible.mjs -- <gh args>\n' >&2
           # W1-T12938: a stale or missing heartbeat in an existing broker directory gets the
           # broker-down diagnostic and recovery command (2026-11-11 to 11-15 outage).
           if [ -d "$gh_broker_dir" ]; then

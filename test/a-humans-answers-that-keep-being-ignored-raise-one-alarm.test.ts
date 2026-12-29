@@ -1,3 +1,4 @@
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { appendLedger } from "../src/lib/ledger.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { ghShim } from "./helpers/gh-shim.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for o/r.
-process.env.RMD_ESCALATION_REPOSITORY ??= "o/r";
+escalateIntoPrivate("o/r");
 
 const secret = "REFUSED PRIVATE TEXT: do not put this in a prompt";
 const comment = (id: number, over: Partial<EscalationIssueComment> = {}): EscalationIssueComment => ({
@@ -245,6 +246,7 @@ test("W1-T6407: merged archives are folded by event time when filenames put old 
 test("W1-T6407: the installed GitHub gateway delivers the alarm through its async transport", async t => {
   const f = fixture(t);
   const shim = ghShim([
+    { when: "--jq .private", stdout: "true" },
     { when: "/comments?", stdout: JSON.stringify([1, 2, 3].map(id => ({ id, body: secret, author_association: "MEMBER", user: { login: "cao825", type: "User" } }))) },
     { when: "/reactions?", stdout: "[]" },
     // W1-T13223: a MEMBER is re-checked for admin permission; this one holds write, so it is still refused.

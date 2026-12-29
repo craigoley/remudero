@@ -1379,6 +1379,53 @@ function openTrial(stateDir: string, trial: ArmTrial): { trial: ArmTrial; state?
   return { trial, state: read.kind === "read" ? read.state : { version: 1, epoch: trial.epoch, readThrough: trial.from, builds: [] } };
 }
 
+type OpenTrial = ReturnType<typeof openTrial> & { rows: Map<string, LedgerLine> };
+const openTrials = (stateDir: string, trials: readonly ArmTrial[]): OpenTrial[] =>
+  trials.map((trial) => ({ ...openTrial(stateDir, trial), rows: new Map<string, LedgerLine>() }));
+
+/** Keep what a ledger row says about each trial that has not read it yet. */
+function keepTrialRow(trials: readonly OpenTrial[], row: LedgerLine, nowIso: string): void {
+  const ts = String(row.ts);
+  for (const { trial, state, rows } of trials) {
+    if (state === undefined || ts < state.readThrough || ts >= nowIso || !isTrialRow(row, trial)) continue;
+    const kept = trialRow(row, trial);
+    rows.set(JSON.stringify(kept), kept as LedgerLine); // an archive and the live file may both hold a row
+  }
+}
+
+function foldKeptRows(entry: OpenTrial, state: TrialState, nowIso: string): TrialState {
+  const rows = [...entry.rows.values()].reverse().sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+  return { ...state, readThrough: nowIso, builds: foldTrialRows(state.builds, rows, entry.trial) };
+}
+
+/** One look at a trial's state, written to its file, and to the ledger when it ends the trial. */
+function takeTrialFurther(trial: ArmTrial, state: TrialState, at: { ledgerPath: string; now: Date; runId: string }): ReturnType<typeof reportTrial> {
+  const told = reportTrial(state, trial, at.now);
+  writeArmTrial(dirname(at.ledgerPath), trial.unit, told.state);
+  if (told.row !== undefined) appendLedger(at.ledgerPath, { run_id: at.runId, task_id: "DAEMON", ...told.row });
+  return told;
+}
+
+/** W1-T19748: a trial that takes something away from builds is looked at in every digest, so that harm ends it the next day
+ *  and not the next week. It says something only when the trial ends; the figures stay in the weekly section. */
+function removalTrialLines(ledgerPath: string, now: Date, runId: string): string[] {
+  const nowIso = fixedClock(now.getTime()).iso();
+  const running = openTrials(dirname(ledgerPath), ARM_TRIALS.filter((trial) => trial.removal !== undefined))
+    .flatMap((entry) => entry.state === undefined || entry.state.verdict !== undefined || entry.state.readThrough >= nowIso ? [] : [{ entry, state: entry.state }]);
+  if (running.length === 0) return [];
+  const fromIso = running.map(({ state }) => state.readThrough).sort()[0]!;
+  const read = readDigestWindow(ledgerPath, fromIso, { keep: (row) => { keepTrialRow(running.map(({ entry }) => entry), row, nowIso); return false; } });
+  // Without every row, the next look reads the same days again.
+  if (read.unread.length + read.archivesTruncated + read.rowsTruncated > 0) return [];
+  return running.flatMap(({ entry, state }) => {
+    const folded = foldKeptRows(entry, state, nowIso);
+    // As in the weekly section: until a build is read there is nothing to keep, and the digest writes no file for the trial.
+    if (folded.builds.length === 0) return [];
+    const told = takeTrialFurther(entry.trial, folded, { ledgerPath, now, runId });
+    return told.written === undefined ? [] : told.lines;
+  });
+}
+
 const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
 
 /** The week's runs, newest first, measured from their transcripts and rendered per task class.
@@ -1402,26 +1449,32 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const sessionIds = new Set<string>();
   const stateDir = dirname(ledgerPath);
-  const trials = ARM_TRIALS.map((trial) => ({ ...openTrial(stateDir, trial), rows: new Map<string, LedgerLine>() }));
+  const trials = openTrials(stateDir, ARM_TRIALS);
   // A late digest leaves a gap before the week, so a trial reads on from where it stopped.
   const fromIso = trials.reduce((from, { state }) => state !== undefined && state.readThrough < from ? state.readThrough : from, sinceIso);
   const nowIso = fixedClock(now.getTime()).iso();
   const read = readDigestWindow(ledgerPath, fromIso, {
     keep: (row) => {
-      const ts = String(row.ts);
-      for (const { trial, state, rows } of trials) {
-        if (state === undefined || ts < state.readThrough || ts >= nowIso || !isTrialRow(row, trial)) continue;
-        const kept = trialRow(row, trial);
-        rows.set(JSON.stringify(kept), kept as LedgerLine); // an archive and the live file may both hold a row
-      }
-      if (ts < sinceIso) return false;
+      keepTrialRow(trials, row, nowIso);
+      if (String(row.ts) < sinceIso) return false;
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
-      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskWeekRow(row);
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || row.step === "gardener_overseer.effect_verdict" || isRiskWeekRow(row);
     },
   });
+  const gardenerFixCounts = new Map<string, { helped: number; didNot: number }>();
+  for (const row of read.lines) {
+    if (row.step !== "gardener_overseer.effect_verdict" || typeof row.gardener !== "string") continue;
+    const counts = gardenerFixCounts.get(row.gardener) ?? { helped: 0, didNot: 0 };
+    if (row.verdict === "credit") counts.helped += 1;
+    else if (row.verdict === "debit") counts.didNot += 1;
+    gardenerFixCounts.set(row.gardener, counts);
+  }
+  const gardenerFixLine = gardenerFixCounts.size === 0
+    ? "gardener fixes measured this week: none"
+    : `gardener fixes measured this week: ${[...gardenerFixCounts].sort(([a], [b]) => a.localeCompare(b)).map(([gardener, counts]) => `${gardener} ${counts.helped} helped, ${counts.didNot} did not`).join("; ")}`;
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
+    if (row.step === "gardener_overseer.effect_verdict" || isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
     const runId = row.run_id;
     if (row.step === "fix.done") {
       const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
@@ -1439,8 +1492,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows), riskLearnedWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189, W1-T19191
   for (const entry of trials) {
     if (entry.state === undefined) continue;
-    const rows = [...entry.rows.values()].reverse().sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
-    entry.state = { ...entry.state, readThrough: nowIso, builds: foldTrialRows(entry.state.builds, rows, entry.trial) };
+    entry.state = foldKeptRows(entry, entry.state, nowIso);
     for (const build of entry.state.builds) {
       const run = build.found === undefined ? runs.get(build.run) : undefined;
       if (run !== undefined && build.threads !== undefined) runs.set(build.run, { ...run, codexThreads: build.threads });
@@ -1449,14 +1501,11 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   const trialLines = (): string[] => trials.flatMap(({ trial, state, notice }) => {
     if (state === undefined) return [notice!];
     if (state.builds.length === 0 && state.verdict === undefined) return [];
-    const told = reportTrial(state, trial, now);
-    writeArmTrial(stateDir, trial.unit, told.state);
-    if (told.row !== undefined) appendLedger(ledgerPath, { run_id: runId, task_id: "DAEMON", ...told.row });
-    return told.lines;
+    return takeTrialFurther(trial, state, { ledgerPath, now, runId }).lines;
   });
   // A week without a run or a session still says what the safety judge did.
   if (runs.size === 0 && sessionIds.size === 0) {
-    const lines = [...riskLines, ...trialLines()];
+    const lines = [...riskLines, ...(gardenerFixCounts.size > 0 ? [gardenerFixLine] : []), ...trialLines()];
     return { lines, measured: lines.length > 0 };
   }
   const tracked = trials.flatMap(({ state }) => state?.builds ?? []); // a build may be in two trials
@@ -1479,6 +1528,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
       ...riskLines,
+      gardenerFixLine,
       ...trialLines(),
     ],
     measured: true,
@@ -1522,8 +1572,9 @@ export function runDigestCadenceReport(opts: {
   const itemLines = renderDigestCadenceItems([...deterministicItems, ...(opts.suggestions ?? [])]);
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
+  const ended = removalTrialLines(opts.ledgerPath, now, opts.deps.runId);
   const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now, opts.deps.runId);
-  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
+  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...ended, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();
   notify(text, opts.deps);
   if (waste.measured && unavailable === undefined) {

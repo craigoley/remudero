@@ -5,7 +5,7 @@
  * of 246 fleet builds it edited such a test and the edit was dropped, because the task's files do not name the test. 15 of
  * those pull requests then needed a repair, 34 of the 114 repair rounds.
  *
- * Operator-approved 2026-12-26 as part of the one-week trial of W1-T19002, which ends for builds at {@link BUILD_TEST_SCOPE_TRIAL_END_MS}:
+ * Operator-approved 2026-12-26 as part of the trial of W1-T19002, which ends for builds at {@link BUILD_TEST_SCOPE_TRIAL_END_MS}:
  * INVARIANT build-test-only-when-broken: each file is a test main holds, that the pre-open gate saw pass on main and fail with this change.
  * INVARIANT build-test-keeps-its-assertions: an edit that removes or changes an assertion or an expected value of main's is
  * never asked for. One such edit ends the ask for all of them, since the pull request would open red anyway.
@@ -19,8 +19,9 @@ import { porcelainChangedPaths } from "./porcelain-status.js";
 import { BROKEN_SUITE_STEP } from "./preopen-gate-health.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
-/** One week from the operator's approval of W1-T19002, 2026-12-25 21:05Z. After it a build asks for no test. */
-export const BUILD_TEST_SCOPE_TRIAL_END_MS = Date.parse("2027-01-01T21:05:00Z");
+/** Three weeks from the operator's approval of W1-T19002, 2026-12-25 21:05Z: one week, extended by two on 2026-12-28.
+ *  After it a build asks for no test. */
+export const BUILD_TEST_SCOPE_TRIAL_END_MS = Date.parse("2027-01-15T21:05:00Z");
 
 /** The older tests among the steps a pre-open gate failed: each passed on main and failed with the build's change. */
 export const brokenOlderTests = (failedSteps: readonly string[]): string[] =>

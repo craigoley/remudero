@@ -163,6 +163,7 @@ import {
   refreshClaudeFleetCredentialEarly,
   seedClaudeFleetCredentials,
   type ClaudeFleetEarlyRefresh,
+  type ClaudeCredentialHealRefusal,
   type ClaudeCredentialSeedEvent,
   workerCredentialFilePath,
   workerClaudeCredentialDir,
@@ -183,7 +184,7 @@ import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
 import { recordAbandonedOutput } from "./abandoned-output-record.js";
-import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
+import { hostMemoryStallPct, recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
   messagesUntilAbandoned,
@@ -359,10 +360,8 @@ export interface WorkerResult {
   sdkReportedUsageRatedUsd?: number;
   /** W1-T5629: Codex NOTIONAL price (`codexNotionalCostUsd`), never billed or in costUsd; absent without a Codex price row. */
   notionalCostUsd?: number;
-  /** SDK num_turns on success AND error; feeds mounts.yaml calibration (W1-T5), never zeroed for failure.
-   * Check numTurnsAbsent before treating the numeric fallback of 0 as an observed count.
-   * TRAP: Options.maxTurns uses different units (failures at cap+1, success at 17 with cap 8).
-   * Judge only with the same row's {@link maxTurns} (W1-T303; docs/forensics/worker.md). */
+  /** SDK num_turns on success and error; check numTurnsAbsent before using the zero fallback.
+   * Compare only with this row's maxTurns: Options.maxTurns uses different units (W1-T303). */
   numTurns: number;
   /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
   numTurnsAbsent?: boolean;
@@ -386,17 +385,12 @@ export interface WorkerResult {
   /** Account session/usage refusal. TRAP: SDK emits success THEN throws; catch sets isError but leaves subtype untouched.
    * Cost is no proxy: seven refusals had non-zero cost (W1-T2564; docs/forensics/worker.md). See {@link apiError}. */
   usageRefusal?: { matched: string; resetsAtText?: string; resetsAtMs?: number };
-  /** The model declined this run under a SAFEGUARD classifier (`stop_reason: "refusal"`), read off the SDK's own
-   * `model_refusal_no_fallback` (`retried: false`) or `model_refusal_fallback` direction `retry` (`retried: true`,
-   * `fallbackModel` set) system message — the last one seen wins. `category` is `stop_details.category` verbatim, `null` when
-   * the API named none. `api_refusal_explanation` is display-only prose the SDK says never to parse, so it is never read.
-   * OBSERVATIONAL: nothing classifies on this, burns a strike on it or retries on it. Absent when no such message arrived —
-   * never a fabricated value, and never derived from `text` or `subtype`. Distinct from {@link usageRefusal}, an account limit. */
+  /** Observational SDK safeguard refusal: last model_refusal_no_fallback or model_refusal_fallback wins.
+   * Preserve stop_details.category (null if absent), retry direction and fallbackModel; never parse explanation prose.
+   * Absent without a message; never inferred from text/subtype or used for strikes/retries. Distinct from usageRefusal. */
   safeguardRefusal?: { category: string | null; retried: boolean; originalModel: string; fallbackModel?: string };
-  /** The final `stop_reason` the API reported for this run: the result envelope's `stop_reason` when it carries a string
-   * (`SDKResultSuccess` and `SDKResultError` both declare `string | null`), else the LAST assistant message that carried a
-   * non-null one (a streamed block's `stop_reason` is null; the real value arrives on the envelope). Absent when neither did,
-   * so an early stop (`end_turn` with work owed) and a refusal are measurable instead of unreadable. OBSERVATIONAL only. */
+  /** Final stop_reason: prefer a string on the result envelope, else the last non-null assistant value.
+   * Absent if neither supplied one; observational only, distinguishing early stops from refusals. */
   finalStopReason?: string;
   /** Permission denials the SDK surfaced (hook/permission blocks). */
   permissionDenials: unknown[];
@@ -410,13 +404,9 @@ export interface WorkerResult {
   model: string;
   /** Concrete provider model selected after health/capability routing. */
   routedModel?: string;
-  /** Cash budget attribution (W1-T3575): typed dollars only, never prompts or credentials.
-   * Only provider: "cash" bills per request against dailyCapUsd. W1-T3607 renamed "openweight":
-   * billing, not licence, defines the category (gpt-5-nano was mis-sorted).
-   * Reserve before sending, conservatively using adapter prices and its exact request ceiling;
-   * settle to provider receipts. Equal reservation/settlement on failure means unread spend stays charged.
-   * budgetRefused precedes a request, possibly after paid turns; it cannot prove no invocation.
-   * Retain accumulated reservation, settlement and usage evidence. */
+  /** Cash-only dollar attribution (W1-T3575/W1-T3607); billing, not model licence, defines cash.
+   * Reserve conservatively before requests using adapter prices/ceiling; settle to receipts.
+   * Failed unread spend stays charged. Refusal may follow paid turns; retain accumulated usage evidence. */
   budgetReservedUsd?: number;
   budgetSettledUsd?: number;
   /** Cash-only accounting evidence; absent on providers that do not expose these fields. */
@@ -434,9 +424,7 @@ export interface WorkerResult {
    *  result carries the error only as stderr text, which attribution never parses, so the class rides here instead. */
   openWeightErrorClass?: string;
   openWeightEmptyReply?: OpenWeightEmptyReply;
-  /** Opaque join key for the immutable, pre-execution routing assignment. A terminal worker row
-   * carries this only after its assignment event was emitted; the ID does NOT imply that a provider
-   * reported serving the selected model. */
+  /** Immutable pre-execution assignment join key, carried only after its event; not proof of the served model. */
   selectionAssignmentId?: string;
   /** Health of the originally preferred Claude candidate when Claude was considered. */
   modelHealthState?: ClaudeModelHealthState;
@@ -458,8 +446,7 @@ export interface WorkerResult {
    * TRAP: modelUsage keys are post-hoc costs, not live reports. Never echo the request;
    * null needs {@link servedModelReason} (W1-T2572; docs/forensics/worker.md). */
   servedModel?: string | null;
-  /** Present only when {@link servedModel} could not be resolved, naming WHY, so a `null` row reads as "checked, unreportable"
-   * rather than "forgot to check". Absent — never a blank string — whenever `servedModel` is a real id (W1-T2572). */
+  /** Reason for an unresolved servedModel (W1-T2572); absent, never blank, when a real model id is known. */
   servedModelReason?: string;
   /** Compaction events observed in this call's stream (MASTER-PLAN 8B), detected live off `type:"system",
    * subtype:"compact_boundary"` messages by `detectCompactionEvents` (compaction.ts). `[]` when the call never compacted. */
@@ -488,14 +475,11 @@ export interface WorkerResult {
   /** First nonempty assistant text relative to the same loop start; null carries a named timing gap. */
   workerFirstTextMs?: number | null;
   workerFirstTextReason?: string;
-  /** Reset-stable subscription-window percentage points consumed while this worker exclusively owned its selected provider.
-   * Present only on the opt-in multi-provider path; the default Claude-only path performs no extra capacity reads and omits
-   * this field byte-for-byte. */
+  /** Reset-stable window percentage points consumed under exclusive provider ownership.
+   * Opt-in multi-provider only; default Claude routing omits this field and performs no extra capacity reads. */
   windowConsumption?: ProviderWindowConsumption;
-  /** W1-T3097: reports, never blocks, the capability-table-unavailable Codex fallback (design (ii)).
-   * All .remudero/mounts.yaml locations failed; codexCapabilityForRequestedModel (worker-provider.ts)
-   * used degenerate "balanced". Absent for table-served spawns, including intentionally unmapped
-   * models also using "balanced"; same healthy-path absence as lostGrants/credentialHelperUnwired. */
+  /** W1-T3097: observational capability-table-unavailable fallback after all mounts paths fail.
+   * worker-provider.ts uses balanced; absent for table-served routes, including unmapped models using balanced. */
   codexCapabilityFallback?: {
     reason: "capability-table-unavailable";
     requestedModel?: string;
@@ -1371,6 +1355,9 @@ export interface SpawnWorkerArgs {
   /** W1-T13672: set only on the auction re-entry of a cash-mount spawn whose expected cost missed its allowance share.
    *  A blocked auction then hands the spawn back to its own cash route instead of a squeeze fallback. */
   cashDeferred?: CashAdmissionDecision;
+  /** A known-answer review measures this one cash deployment: no deferral to a subscription, no other rung of the ladder.
+   *  The fleet's daily cash limit still holds. */
+  cashPinnedDeployment?: string;
   /** The cash-simple trial's decision for this run; the cash arm also restricts the cash ladder. */
   routingTrial?: { id: string; arm: string; reason: string; models?: readonly string[] };
   /** Reasoning effort (mount-resolved, §9): 'low'|'medium'|'high'|'xhigh'|'max'. */
@@ -1434,6 +1421,8 @@ export interface SpawnWorkerArgs {
   cashTools?: readonly string[];
   /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
   declaredFiles?: readonly string[];
+  /** W1-T19748: the prompt carries one line that says where the rules are, in place of the list. Codex then loads no project file. */
+  rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
@@ -1797,6 +1786,14 @@ export function cashDivertSpawnFields(lane: string): { cashTools?: readonly stri
   return tools === undefined ? {} : { cashTools: tools };
 }
 
+/** What a spawn pinned to one cash deployment adds: that deployment, and the lane's cash tools, because no blocked auction
+ *  swaps them in for it. A mount on any other provider adds nothing. */
+export function cashPinSpawnFields(lane: string, mount: { provider?: WorkerProviderId; model?: string }): Pick<SpawnWorkerArgs, "cashPinnedDeployment" | "tools"> {
+  const tools = cashDivertToolsForLane(lane);
+  return mount.provider !== "cash" || mount.model === undefined || tools === undefined ? {}
+    : { cashPinnedDeployment: mount.model, tools: [...tools] };
+}
+
 /** W1-T3692: cash eligibility must check actual tools, not lane names: openWeightTools throws
  * on unsupported tools, turning a guessed fallback into a crash. Undefined inherits unrestricted
  * Bash (git write/forge), which the check-runner lacks, so an absent bound is never eligible. */
@@ -1845,7 +1842,7 @@ export function cashFallbackRefusal(
 /** W1-T13672: trial pins, emergency spawns, routing fallbacks and a lane with no subscription to defer to keep cash first. */
 function cashAdmissionApplies(args: SpawnWorkerArgs, routable: readonly WorkerProviderId[]): boolean {
   return args.routingTrial === undefined && args.routingFallback === undefined && args.cashOpusEmergency !== true &&
-    args.cashSonnetEmergency !== true && args.cashDeferred === undefined && routable.some((provider) => provider !== "cash");
+    args.cashSonnetEmergency !== true && args.cashDeferred === undefined && args.cashPinnedDeployment === undefined && routable.some((provider) => provider !== "cash");
 }
 
 /** The deferral when this cash-mount spawn's cheapest holding candidate misses its share; an unreadable allowance keeps
@@ -2379,7 +2376,8 @@ export async function readClaudeProviderCapacity(
 /** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
  * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
  * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
-function capabilityTableSearchPaths(cwd: string, installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))))): string[] {
+const INSTALL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+function capabilityTableSearchPaths(cwd: string, installRoot = INSTALL_ROOT): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
@@ -3027,7 +3025,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   const providers = args.mountProvider
     ? [args.mountProvider]
     : routingPolicy.routableProviders.filter((provider) => provider !== "cash");
-  const capabilities = resolveWorkerCapabilities(args.cwd);
+  // A pinned reviewer's checkout is the code under review, often months old, so its table can miss the pinned model: the running code's table routes.
+  const capabilities = args.sandboxIntent === "disposable-review" && args.mountProvider !== undefined
+    ? resolveWorkerCapabilities(INSTALL_ROOT) ?? resolveWorkerCapabilities(args.cwd) : resolveWorkerCapabilities(args.cwd);
   const trialRoute = routeModelTrial({ taskId: args.taskId, model: args.model, workerClass: workerClassOf(args), capabilities,
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
@@ -3636,6 +3636,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           (args.routingTrial?.id === KIMI_BUILD_CANARY_ID && args.routingTrial.models?.[0] === KIMI_BUILD_CANARY_MODEL)) &&
           args.routingTrial.arm === "cash" && args.routingTrial.models?.length === 1
           ? { bakeoffDeployment: args.routingTrial.models[0] } : {}),
+        ...(args.cashPinnedDeployment === undefined ? {} : { bakeoffDeployment: args.cashPinnedDeployment }),
         ...(args.routingTrial?.arm === "cash" && args.routingTrial.models ? { only: args.routingTrial.models } : {}),
       },
     );
@@ -4283,11 +4284,16 @@ async function holdResumedTranscript(home: string, sessionId: string): Promise<(
   const held: fs.promises.FileHandle[] = [];
   try {
     const projects = join(home, ".claude", "projects");
+    let matches = 0;
     for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
+      matches++;
       const handle = await fs.promises.open(join(projects, match), "r");
       held.push(handle);
       const now = systemClock.date();
       await handle.utimes(now, now);
+    }
+    if (matches === 0) {
+      console.error(JSON.stringify({ event: "worker.resumed_transcript_unmatched", session_id: sessionId, reason: "no-transcript-file" }));
     }
   } catch (error) {
     console.error(JSON.stringify({ event: "worker.resumed_transcript_unheld", session_id: sessionId, reason: String(error) }));
@@ -4402,6 +4408,8 @@ export function openUsageProbeSession(
     refresh?: UsageCredentialRefreshWait;
     /** W1-T6252: told when this probe provisioned or healed the shared credential store; run-task.ts ledgers it. */
     onCredentialSeed?: (event: ClaudeCredentialSeedEvent) => void;
+    /** W1-T19822: told when that heal was refused; stderr by default. */
+    onHealRefused?: (refusal: ClaudeCredentialHealRefusal) => void;
     /** The same toolchain-resolution seam as {@link SpawnWorkerArgs.claudeExecutable}: omitted means the shared per-process
      * `claudeExecutableCache` and live fs/PATH/subprocess (W1-T9362). */
     claudeExecutable?: SpawnWorkerArgs["claudeExecutable"];
@@ -4435,7 +4443,7 @@ export function openUsageProbeSession(
   if ((context.platform ?? process.platform) !== "darwin") {
     // The probe resolves the same shared store a spawn does, so it provisions or heals it the same way first.
     if (runQuery === undefined) {
-      seedClaudeFleetCredentials({ realHome: context.realHome ?? homedir(), onEvent: context.onCredentialSeed });
+      seedClaudeFleetCredentials({ realHome: context.realHome ?? homedir(), onEvent: context.onCredentialSeed, onHealRefused: context.onHealRefused });
     }
     options.env = {
       ...process.env,
@@ -4449,6 +4457,7 @@ export function openUsageProbeSession(
       earlyRefresh = () => refreshClaudeFleetCredentialEarly({
         realHome,
         renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, undefined, { claudeExecutable: context.claudeExecutable }),
+        hostStallPct: () => hostMemoryStallPct(),
       });
     }
     if (!usageHasEnvironmentAuthentication(options.env)) {
@@ -6190,7 +6199,8 @@ export type NodeModulesLinkOutcome =
   | "already-present"
   | "no-source"
   | "failed"
-  // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's: the worktree
+  // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's and its install does
+  // not hold the worktree's locked packages: the worktree
   // was cut from `origin/main` at HEAD while its `node_modules` came from `repoDir`, which may sit arbitrarily far behind.
   | "linked-lockfile-mismatch";
 
@@ -6323,6 +6333,17 @@ function samePackageNodeModulesSource(repoDir: string, worktreePath: string, dep
   }
 }
 
+/** {@link installHoldsLockedPackages}, where a lock file that does not parse proves nothing. A changed script in package.json moves the
+ * input hash and no package: on 2026-12-29 one such merge kept every build from publishing an engine until the shared install was refreshed. */
+function holdsLockedPackages(worktreePath: string, modules: string): boolean {
+  try {
+    return installHoldsLockedPackages(worktreePath, modules);
+  } catch (error) {
+    void error; // unread or torn: the caller's answer stays the mismatch the hashes gave it
+    return false;
+  }
+}
+
 /** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
  * here is what emptied the shared `node_modules` under the live daemon on 2026-07-29, so the commit-msg hook's own "run `npm
  * ci` first" advice must not be taken. Best-effort by contract: every outcome is a RETURN VALUE, never a throw, because
@@ -6379,7 +6400,7 @@ export function linkWorktreeNodeModules(
   try {
     // Both reads catch failures internally (see hashInstallInputs' contract). A missing file hashes as empty on both sides,
     // producing a MATCH — the safest verdict with nothing to compare.
-    mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir);
+    mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir) && !holdsLockedPackages(worktreePath, physicalSource);
   } catch {
     // The hash function is documented non-throwing, so a throw means an injected fake broke that contract. Treat it as
     // "cannot tell" and preserve the pre-fix outcome: never invent a mismatch a real read did not observe.

@@ -255,7 +255,7 @@ test("retroCommand's real-run path awaits followup publication before acknowledg
   // definition below, so this cannot admit a call aimed at some other registry.
   assert.match(
     nearby,
-    /publishFollowupHarvestAsync\(gather\.followups,\s*\{ registryPath: followupRegistryPath, ledgerPath \}, \{ signal,/,
+    /publishFollowupHarvestAsync\(gather\.followups,\s*\{ registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency \}, \{ signal,/,
     "publication must use the gathered harvest, shared registry and ledger with the attempt's signal",
   );
   if (/registryPath: followupRegistryPath, ledgerPath/.test(nearby)) {

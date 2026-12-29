@@ -326,6 +326,42 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
   }
 });
 
+test("W1-T19658 criterion 2: a source that throws withholds its own file and the day's other files still go out", async (t) => {
+  const root = tempRoot("one-source-fails");
+  try {
+    // An archive that is listed and can't be read makes the fix replay's reader throw.
+    mkdirSync(join(root, "state"), { recursive: true });
+    writeFileSync(join(root, "state", "ledger.2026-12-20T00-00-00-000Z.ndjson.gz"), "not a gzip file");
+    const site = stageFixture(t, root, "staged");
+    const github = siteRest();
+    const pass = await dailyPass(root, DAY(4, 7), [1, 2, 3], { fetch: github.fetch, siteUrl: site.url });
+    assert.equal(pass.code, 0, pass.lines.join("\n"));
+    assert.equal(pass.row.state, "staged", JSON.stringify(pass.row));
+    assert.equal(github.state.prs.length, 1, "the day's other files reach the site");
+    assert.equal(pass.row.fixLineage.state, "not-written");
+    assert.match(pass.row.fixLineage.reason, /^source-failed: unread ledger source/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19687 criterion 1: the daily pass sends the Fixes file to the site once one kind of fix has enough cases", async (t) => {
+  const root = tempRoot("fixes-out");
+  try {
+    const at = "2026-12-20T12:00:00.000Z";
+    writeLedger(Array.from({ length: 12 }, (_, i) => [
+      { step: "fix.lineage_replay", ts: at, arm: "A", case_key: `case-${i}`, run_id: "replay", fixer_model: "claude-sonnet-5-5", shadow_verdict: "pass" },
+      { step: "fix.lineage_replay.case", ts: at, case_key: `case-${i}`, run_id: "replay" }]).flat(), { dir: join(root, "state") });
+    const site = stageFixture(t, root, "staged");
+    const github = siteRest();
+    const pass = await dailyPass(root, DAY(4, 7), [1, 2, 3], { fetch: github.fetch, siteUrl: site.url });
+    assert.equal(pass.row.fixLineage.state, "written", JSON.stringify(pass.row.fixLineage));
+    assert.equal(github.state.trees[0]!.tree.some((entry) => entry.path === "data/fix-lineage.json"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("W1-T19424 criterion 1: the daily pass sends its other data and builds no field note", async (t) => {
   const root = tempRoot("no-note");
   try {

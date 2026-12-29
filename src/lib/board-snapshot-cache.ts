@@ -323,8 +323,12 @@ type DiskRow = ClosedDiskRow | BoardIssueRest;
 /** A closed PR row's key is its number; an issue row's is its URL (W1-T14998: escalation issues come from more than one
  *  repository, and equal numbers in two repositories are two issues). */
 type RowKey = number | string;
-/** `line` is held only by a cache that writes behind its caller (W1-T18935). */
-type RowLines = Map<RowKey, { row: DiskRow; line?: Buffer }>;
+/** `line` is held only by a cache that writes behind its caller (W1-T18935). W1-T19578: a closed row's entry keeps no `row`:
+ *  its disk row is {@link closedForDisk} of the row the cache holds under the same number, so it is projected when needed. */
+type RowLines = Map<RowKey, { row?: DiskRow; line?: Buffer }>;
+/** The entry of every closed row whose line is not kept: one shared object, since it holds nothing of its own. */
+const CLOSED_ENTRY: { row?: DiskRow; line?: Buffer } = Object.freeze({});
+const closedEntry = (line: Buffer | undefined): { line?: Buffer } => line === undefined ? CLOSED_ENTRY : { line };
 const prKey = (row: { number: number }): number => row.number;
 const issueKey = (row: { url: string }): string => row.url;
 const diskKey = (channel: keyof SnapshotRows, row: DiskRow): RowKey => channel === "issues" ? (row as BoardIssueRest).url : row.number;
@@ -358,9 +362,10 @@ export interface BoardClosedCollectionReceipt {
 /**
  * A closed-row identity survives unrelated issue updates in the shared snapshot file. W1-T13665: a version 2 receipt
  * hashes each row's number and the sha256 of its disk JSON, so a digest after a few changed rows hashes only those
- * rows' text, not all ~50 MB of it again.
+ * rows' text, not all ~50 MB of it again. W1-T19578: the memo keeps the row it hashed and no disk copy of it; a row
+ * that is another object projects the one it replaced to compare.
  */
-export function boardClosedRowsDigest(rows: Iterable<BoardPrRest>, memo?: Map<number, { row: ClosedDiskRow; hash: string; source?: BoardPrRest }>): string {
+export function boardClosedRowsDigest(rows: Iterable<BoardPrRest>, memo?: Map<number, { hash: string; source: BoardPrRest }>): string {
   const digest = createHash("sha256");
   for (const row of [...rows].sort((a, b) => a.number - b.number)) {
     const held = memo?.get(row.number);
@@ -372,8 +377,8 @@ export function boardClosedRowsDigest(rows: Iterable<BoardPrRest>, memo?: Map<nu
     }
     const disk = closedForDisk(row);
     // W1-T13616: a row unchanged since the last digest reuses its hash; the row's JSON text is the same.
-    const hash = held && sameFlatRow(held.row, disk) ? held.hash : createHash("sha256").update(JSON.stringify(disk)).digest("hex");
-    memo?.set(row.number, { row: disk, hash, source: row });
+    const hash = held && sameFlatRow(closedForDisk(held.source), disk) ? held.hash : createHash("sha256").update(JSON.stringify(disk)).digest("hex");
+    memo?.set(row.number, { hash, source: row });
     digest.update(`${row.number}:${hash}\n`);
   }
   return digest.digest("hex");
@@ -637,7 +642,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         const prior = readerOnly?.prior?.closed?.get(record.row.number);
         closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
-        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, ...(keepLines ? { line: lineCopy(raw) } : {}) });
+        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, closedEntry(keepLines ? lineCopy(raw) : undefined));
       } else if (record.type === "issues") {
         if (!header.channels.issues.complete || !isIssueRow(record.row, maxStringBytes)) {
           throw new SnapshotRefusal("invalid_row");
@@ -855,8 +860,9 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const rowLine = (channel: keyof SnapshotRows, disk: DiskRow, next: RowLines): Buffer => {
     const key = diskKey(channel, disk);
     const held = rowLines[channel].get(key);
-    const line = (held && sameFlatRow(held.row, disk) ? held.line : undefined) ?? lineBuffer({ type: channel, row: disk }, maxLineBytes);
-    next.set(key, { row: disk, ...(keepLines ? { line } : {}) });
+    // A closed row reaches here only when its disk row changed or no line was held, so its held line is never reused.
+    const line = (held?.row !== undefined && sameFlatRow(held.row, disk) ? held.line : undefined) ?? lineBuffer({ type: channel, row: disk }, maxLineBytes);
+    next.set(key, channel === "closed" ? closedEntry(keepLines ? line : undefined) : { row: disk, ...(keepLines ? { line } : {}) });
     return line;
   };
 
@@ -927,8 +933,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           next.set(row.number, { ...row });
           const disk = closedForDisk(row);
           // W1-T13616: a row whose disk form equals the one last committed was validated then; check only what changed.
-          const held = rowLines.closed.get(row.number);
-          if (held && sameFlatRow(held.row, disk)) { kept.add(row.number); continue; }
+          if (current !== undefined && rowLines.closed.has(row.number) && sameFlatRow(closedForDisk(current), disk)) { kept.add(row.number); continue; }
           if (!isClosedDiskRow(disk, maxStringBytes)) throw new SnapshotRefusal("invalid_row");
           changed.set(row.number, disk);
         }
@@ -937,7 +942,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         const issues = rows as readonly BoardIssueRest[];
         for (const row of issues) {
           const held = rowLines.issues.get(row.url);
-          if (held && sameFlatRow(held.row, row)) { kept.add(row.url); continue; }
+          if (held?.row !== undefined && sameFlatRow(held.row, row)) { kept.add(row.url); continue; }
           if (!isIssueRow(row, maxStringBytes)) throw new SnapshotRefusal("invalid_row");
         }
         nextRows = new Map(issues.map((row) => [row.url, { ...row }]));
@@ -987,19 +992,20 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
 
     const nextLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
     /** The held line of a row known unchanged: one this commit checked, or one of a channel it does not touch. */
-    const carriedLine = (lineChannel: keyof SnapshotRows, key: RowKey, rowsOf: ReadonlyMap<RowKey, unknown> | undefined,
+    const carriedLine = (lineChannel: keyof SnapshotRows, row: BoardPrRest | BoardIssueRest, rowsOf: ReadonlyMap<RowKey, unknown> | undefined,
       next: RowLines): Buffer | undefined => {
+      const key = lineChannel === "issues" ? (row as BoardIssueRest).url : row.number;
       const known = lineChannel === channel ? kept.has(key) : rowsOf !== undefined && rowsOf === linesState[lineChannel];
       const held = known ? rowLines[lineChannel].get(key) : undefined;
       if (held === undefined) return undefined;
       next.set(key, held);
-      return held.line ?? lineBuffer({ type: lineChannel, row: held.row }, maxLineBytes);
+      return held.line ?? lineBuffer({ type: lineChannel, row: held.row ?? closedForDisk(row as BoardPrRest) }, maxLineBytes);
     };
     const records = function* (): Generator<Buffer> {
       yield lineBuffer(header, maxLineBytes);
-      for (const row of nextState.closed?.values() ?? []) yield carriedLine("closed", row.number, nextState.closed, nextLines.closed) ??
+      for (const row of nextState.closed?.values() ?? []) yield carriedLine("closed", row, nextState.closed, nextLines.closed) ??
         rowLine("closed", changed.get(row.number) ?? closedForDisk(row), nextLines.closed);
-      for (const row of nextState.issues?.values() ?? []) yield carriedLine("issues", row.url, nextState.issues, nextLines.issues) ??
+      for (const row of nextState.issues?.values() ?? []) yield carriedLine("issues", row, nextState.issues, nextLines.issues) ??
         rowLine("issues", row, nextLines.issues);
       yield lineBuffer(footer, maxLineBytes);
     };
@@ -1114,7 +1120,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   let digestRows: ReadonlyMap<number, BoardPrRest> | undefined;
   let rowsDigest: string | null = null;
   // W1-T13616/W1-T13665: each closed row's hash as the last digest took it, so a digest after a few changed rows hashes only those.
-  const digestJson = new Map<number, { row: ClosedDiskRow; hash: string }>();
+  const digestJson = new Map<number, { hash: string; source: BoardPrRest }>();
   const cache: BoardSnapshotCache = {
     recordClosedAttempt(outcome) {
       const at = clock.iso(), complete = outcome.ok && outcome.truncated !== true && outcome.persisted === true && state.closed !== undefined;

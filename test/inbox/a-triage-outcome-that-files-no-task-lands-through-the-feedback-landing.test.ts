@@ -7,6 +7,7 @@
  * origin. Only the paid worker (`spawn`) and the `gh` binary (a shim on PATH) are replaced. The
  * landing itself runs for real: real git pushes the landing branch to the bare origin.
  */
+import { escalateIntoPrivate } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -23,7 +24,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { repoRoot } from "#test/helpers/repo-root.js";
 // W1-T14998: an escalation files in the host's escalation repository; this suite's gh fixture answers for craigoley/remudero.
-process.env.RMD_ESCALATION_REPOSITORY ??= "craigoley/remudero";
+escalateIntoPrivate("craigoley/remudero");
 
 const REPO_ROOT = repoRoot();
 const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };

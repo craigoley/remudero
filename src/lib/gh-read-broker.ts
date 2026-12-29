@@ -32,8 +32,9 @@ import {
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { hostname, tmpdir, userInfo } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { RmdError } from "./errors.js";
 import {
   brokerGhRead, brokerRequest, GH_BROKER_CLASSES, GH_BROKER_HEARTBEAT, GH_BROKER_INVALIDATIONS, GH_BROKER_SOCKET,
   ghBrokerCallerId, ghBrokerDir, ghBrokerDirLive, ghReadBrokerLive, isGhBrokerClass,
@@ -574,6 +575,45 @@ export interface GhBrokerCredentialOptions {
 /** The login of the last successful lookup, in the broker's own directory. */
 export const GH_BROKER_LOGIN = "login";
 
+class GhBrokerCachePathError extends RmdError {
+  constructor(component: string, cause: unknown) {
+    super("github", 2, `gh-broker: cannot prepare cache component ${component}: ${(cause as Error).message}`, { component });
+  }
+}
+
+function prepareGhBrokerCache(dir: string): void {
+  const components: string[] = [];
+  for (let path = resolve(dir, "cache"); dirname(path) !== path; path = dirname(path)) components.unshift(path);
+  for (const [index, component] of components.entries()) {
+    try {
+      let created = false;
+      try {
+        mkdirSync(component, { mode: 0o700 });
+        created = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      // Only directories this startup created are ours to chmod; umask may have removed owner bits.
+      if (created) chmodSync(component, 0o700);
+      if (!statSync(component).isDirectory()) throw new Error("not a directory");
+    } catch (cause) {
+      // A parent can disappear after we prepared it. Name the first broken component, not the leaf.
+      let failed = component;
+      for (const ancestor of components.slice(0, index)) {
+        try {
+          if (!statSync(ancestor).isDirectory()) {
+            failed = ancestor; cause = new Error("not a directory"); break;
+          }
+        } catch (error) {
+          // Carry the vanished ancestor and its syscall reason into the refusal below.
+          failed = ancestor; cause = error; break;
+        }
+      }
+      throw new GhBrokerCachePathError(failed, cause);
+    }
+  }
+}
+
 export class GhReadBroker {
   readonly dir: string;
   readonly counts: GhReadBrokerCounts = {
@@ -645,7 +685,7 @@ export class GhReadBroker {
       const fs = statfsSync(this.dir);
       return fs.bavail * fs.bsize;
     });
-    mkdirSync(join(dir, "cache"), { recursive: true, mode: 0o700 });
+    prepareGhBrokerCache(dir);
     this.bootLoad();
     // Invalidations written before this broker started describe cache it never served stale.
     try {
@@ -1707,9 +1747,11 @@ src/lib/ledger-line-search.ts
 src/lib/ledger-path.ts
 src/lib/ledger-union.ts
 src/lib/ledger.ts
+src/lib/left-behind-work.ts
 src/lib/live-write-guard.ts
 src/lib/log-rotation.ts
 src/lib/loop-bounded-child.ts
+src/lib/mkdir-named.ts
 src/lib/policy.ts
 src/lib/producer-identity.ts
 src/lib/short-path-root.ts
@@ -1902,7 +1944,13 @@ export async function ghBrokerCommand(
   }
   const sub = rest[0];
   if (sub === "serve") {
-    const server = await serve(dir);
+    let server: GhReadBrokerServer;
+    try { server = await serve(dir); }
+    catch (error) {
+      if (!(error instanceof GhBrokerCachePathError)) throw error;
+      print(`${error.message}\n`);
+      return error.exitCode;
+    }
     print(`gh-broker: serving ${server.socketPath}\n`);
     await server.closed;
     return 0;

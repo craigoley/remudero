@@ -705,10 +705,11 @@ const SEED_ROWS: readonly SeedRow[] = [
       "One webhook delivery GitHub sent to serve, read from GitHub's own delivery log for the App's webhook (W1-T14881, " +
       "W1-T14967; hook_id \"app\"): " +
       "hook_id, delivery_id, guid, event, action, repository_id, status_code (500 with duration_ms near 10000 is " +
-      "GitHub's own timeout), duration_ms, delivered_at and redelivery. No payload and no headers. It is the record of " +
+      "GitHub's own timeout), duration_ms, delivered_at and redelivery. No payload and no headers. W1-T19728: the deliveries of a " +
+      "pass that serve answered in time are one row with their count, every duration by kind, and the first and newest id. It is the record of " +
       "how serve answered GitHub; W1-T14979: its own pass reads the failed rows back to redeliver each one once.",
     writer: ["runGithubDeliveryLogPass"],
-    outcomes: ["one row per delivery, any status_code"],
+    outcomes: ["one row per delivery not answered 2xx in time", "one row per pass for the answered ones"],
   },
   {
     step: "github.delivery.read_failed",
@@ -834,6 +835,20 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "implement.luna_canary_escalated",
     meaning: "The first attempt of a Luna-arm build failed, so its next attempt runs on the mount route. The row names " +
+      "the failed assignment and the model it ran on.",
+    writer: ["runTaskBody"],
+    outcomes: ["escalated"],
+  },
+  {
+    step: "implement.kimi_canary",
+    meaning: "An implement run of a risk:low src task drew its Kimi build canary arm: `kimi` or `control`, or was " +
+      "`held` by the arm's evidence or policy, named in `reason`.",
+    writer: ["runTaskBody"],
+    outcomes: ["kimi", "control", "held"],
+  },
+  {
+    step: "implement.kimi_canary_escalated",
+    meaning: "The first attempt of a Kimi-arm build failed, so its next attempt runs on the mount route. The row names " +
       "the failed assignment and the model it ran on.",
     writer: ["runTaskBody"],
     outcomes: ["escalated"],
@@ -984,14 +999,16 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "host_resource.clone_gc_disabled",
     meaning:
-      "The install clone's .git/gc.log has stayed with the same reason across beats that span 30 minutes, so " +
-      "automatic gc does not run. One escalation was raised. `since` is the beat that first showed the reason.",
+      "A gc_tree_ row reported a persistent .git/gc.log with the same reason for 30 minutes. One escalation was raised for `tree`. " +
+      "Beats without gc_tree_ rows use gc_verdict and report `install_dir`. `since` is the beat that started the timer for this reason.",
     writer: ["observeCloneHealth"],
     outcomes: ["raised"],
   },
   {
     step: "host_resource.clone_gc_recovered",
-    meaning: "A beat read gc_verdict=ok after a gc.log escalation was raised. The episode ends.",
+    meaning:
+      "A known gc_tree_ row showed no persistent gc.log, ending the episode for `tree`. On beats without gc_tree_ rows, " +
+      "gc_verdict=ok ends an escalated install-clone episode and reports `install_dir`.",
     writer: ["observeCloneHealth"],
     outcomes: ["recovered"],
   },
@@ -1120,6 +1137,26 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["waived"],
   },
   {
+    step: "review.reviewer.economy_enabled",
+    meaning: "Luna passed the low-risk shadow replay and the latest known-answer calibration margins. " +
+      "Records both evaluators' disagreement, withholding and duration measurements, the calibration bounds and case counts.",
+    writer: ["readReviewerStartRows"],
+    outcomes: ["enabled"],
+  },
+  {
+    step: "review.reviewer.economy_disabled",
+    meaning: "The reviewer returns to its mount tier after a newer calibration misses a margin or Luna is named in a divergence incident.",
+    writer: ["readReviewerStartRows"],
+    outcomes: ["calibration-outside-margin", "evaluator-divergence"],
+  },
+  {
+    step: "review.reviewer.economy_escalated",
+    meaning: "The mount-tier reviewer took over after a same-head economy attempt was withheld, incomplete or contradicted by the floor. " +
+      "Names the prior attempt and the models on both sides.",
+    writer: ["runReview"],
+    outcomes: ["withheld", "incomplete", "floor-contradicted"],
+  },
+  {
     step: "review.reviewer.tail_stopped",
     meaning:
       "The routed reviewer's duration passed its model's observed bound and triggered a spawn abort. " +
@@ -1148,9 +1185,10 @@ const SEED_ROWS: readonly SeedRow[] = [
       "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
       "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
       "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
-      "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
+      "`why` says what evidence was missing, and `left_out_for` names the records whose `outside_cause` hours were not counted. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
       "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
-      "triage as one incident. Nothing else decides on the row.",
+      "triage as one incident. A scout filing needs no `after_check`: its origin names the step, and its class record learns " +
+      "from the verdict through the overseer.",
     writer: ["afterCheckPass"],
     outcomes: ["fell", "did_not_fall", "appeared", "never_ran", "not_measured"],
   },

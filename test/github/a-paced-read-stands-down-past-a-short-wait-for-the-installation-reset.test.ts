@@ -209,9 +209,9 @@ test("W1-T12820 criterion 2: the real first tick with an exhausted installation 
     // A read plane that runs the daemon's own inline tick read: the real producer, pacer and transport.
     startReadPlane: ((options: { inline: (input: unknown) => Promise<unknown> }) => ({
       read: async (input: unknown) => {
-        const publishedAtMs = Date.now();
+        const readStartedAtMs = Date.now();
         const facts = await options.inline(input);
-        return { generation: ++generation, source: "inline", publishedAtMs, settledAtMs: Date.now(), facts };
+        return { generation: ++generation, source: "inline", readStartedAtMs, settledAtMs: Date.now(), facts };
       },
       stop: async () => {},
     })) as never,

@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { stringify } from "yaml";
 
 import type { ActionsMinutesNotice } from "#src/lib/actions-minutes.js";
+import { resolveProjectPreflight } from "#src/lib/ci-project-preflight.js";
 import { fixedClock } from "#src/lib/clock.js";
 import {
   FLEET_STANDARD_FAILED_STEP, FLEET_STANDARD_NOTICE_STEP, FLEET_STANDARD_POINTS, FLEET_STANDARD_REPORT_STEP, FLEET_STANDARD_STATE_FILE,
@@ -13,6 +14,8 @@ import {
 } from "#src/lib/fleet-standard.js";
 import { FLOW_REPORT_FILE } from "#src/lib/flow-gardener.js";
 import { flowGardenPass } from "#src/lib/garden-registry.js";
+import { buildProjectInit } from "#src/lib/project-init.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -62,6 +65,7 @@ const ALIASES: Record<string, string> = { dependabot: ".github/dependabot.yml", 
 const row = (name: string, repo: string, extra = "") => `  ${name}:\n    repo: ${repo.split("/")[1]}\n    github_repo: ${repo}\n${extra}`;
 const SITE = "craigoley/remudero-site";
 const APP = "craigoley/askthebot";
+const SANDBOX = "craigoley/remudero-sandbox";
 
 function world(t: FixtureScope, repos: Record<string, FakeRepo>, registry = `instances:\n${Object.keys(repos).map((r, i) => row(`i${i}`, r)).join("")}`) {
   const { dir: stateDir } = ownedFixtureDir(t, "fleet-standard");
@@ -143,6 +147,42 @@ test("W1-T18666 criterion 1: a repository that meets every point has no gap, and
   await unlisted.pass();
   assert.deepEqual(unlisted.gaps(), [["test-folders"]], "core has no row for it");
   assert.deepEqual(FLEET_STANDARD_POINTS.map((p) => p.id).filter((id) => breaks[id] === undefined), ["test-folders"], "every point has a case here");
+});
+
+test("W1-T19489 criterion 1: a declared-empty repository passes the test-folders point", async (t) => {
+  const h = world(t, { [SANDBOX]: good() });
+  await h.pass();
+  assert.deepEqual(h.gaps(), [[]]);
+});
+
+test("W1-T19489 criterion 2: project init does not list test-folders as remaining for a declared-empty target", () => {
+  const [owner, repo] = SANDBOX.split("/") as [string, string];
+  const { remaining } = buildProjectInit({
+    owner, repo, profile: "ts-node",
+    baselines: { coveragePct: 73.4, branchesPct: 68.9, mutationScorePct: 61.2, dupPct: 4.2 },
+  });
+  assert.equal(remaining.some(({ point }) => point === "test-folders"), false);
+});
+
+test("W1-T19489 criterion 3: an unlisted repository still reports the test-folders gap", async (t) => {
+  const h = world(t, { "craigoley/new-game": good() });
+  await h.pass();
+  assert.deepEqual(h.gaps(), [["test-folders"]]);
+});
+
+test("W1-T19489 criterion 4: a registered target still passes the test-folders point", async (t) => {
+  const h = world(t, { [APP]: good() });
+  await h.pass();
+  assert.deepEqual(h.gaps(), [[]]);
+});
+
+test("W1-T19489 criterion 5: a declared-empty target preflight still has no commands", (t) => {
+  const checkout = gitRepo({ kind: "sandbox-preflight", scope: t });
+  checkout.addRemote("origin", `https://github.com/${SANDBOX}.git`);
+  const profile = resolveProjectPreflight(checkout.dir);
+  if (profile.kind !== "consumer") assert.fail(JSON.stringify(profile));
+  assert.equal(profile.repository, SANDBOX);
+  assert.deepEqual(profile.commands, []);
 });
 
 const forkJob = () => ({

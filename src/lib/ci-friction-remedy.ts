@@ -60,12 +60,39 @@ export interface CiFrictionRemedyTask {
 
 /** `ci-friction:<key>` is rung 1; `ci-friction:<key>#r<N>` is rung N. */
 export function parseCiFrictionOrigin(origin: string): { key: string; rung: number } | undefined {
+  // W1-T19903: a record of the retired hot-file gardener is the first rung of its file's conflict cause.
+  if (origin.startsWith("hot-file:")) return { key: `conflict:${origin.slice("hot-file:".length)}`, rung: 1 };
   const m = /^ci-friction:(.+?)(?:#r(\d+))?$/.exec(origin);
   return m ? { key: m[1]!, rung: m[2] === undefined ? 1 : Number(m[2]) } : undefined;
 }
 
 /** Whether a cause is a check that failed before the pull request opened, priced by the model round that repaired it. */
 export const isPreopenCause = (key: string): boolean => key.startsWith("preopen:");
+
+/** Whether a fix may be filed for the conflicts on `path`: a data file only. A large source file conflicts because many
+ *  tasks edit it, which no layout change ends, and a plan record is its own task's file. Both are reported with their cost. */
+export function conflictRemedyFile(path: string): boolean {
+  return path.includes("/") && !path.startsWith("plan/") && !/\.(?:[cm]?[jt]sx?|sh)$/.test(path);
+}
+
+/** The scripts that open a data file, likeliest first: a code line sets a constant to its name or passes it to a call that
+ *  opens or joins a path. A comment, or a list of file names, does not open it. */
+function conflictFileReaders(path: string, search: OwnerSearch): string[] {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const words = (file: string): string[] => file.slice(file.lastIndexOf("/") + 1).replace(/\.\w+$/, "").split("-");
+  const own = words(name);
+  const shared = (file: string): number => {
+    const theirs = words(file);
+    const differ = own.findIndex((word, i) => theirs[i] !== word);
+    return differ < 0 ? own.length : differ;
+  };
+  const opens = (line: string): boolean => line.includes(name) && !/^\s*(?:\/\/|\/?\*)/.test(line) &&
+    /\bconst \w+(?::[^=]+)? = ["'`]|\b(?:read|write)File|\b(?:join|resolve|URL|load\w*)\(/.test(line);
+  return search.filesContaining(name).map(({ file }) => file)
+    .filter((file) => (search.readSource?.(file) ?? "").split("\n").some(opens))
+    .sort((a, b) => shared(b) - shared(a) || Number(b.startsWith("scripts/")) - Number(a.startsWith("scripts/")) || a.localeCompare(b))
+    .slice(0, OWNER_LIMIT);
+}
 
 /** The origin a draft at `rung` carries — rung 1 keeps the original, unsuffixed spelling. */
 export function ciFrictionRungOrigin(key: string, rung: number): string {
@@ -188,9 +215,9 @@ export function ciFrictionRemedyEffect(rounds: readonly RemedyRound[], causeKey:
 /**
  * The one judgement every remedy effect shares (W1-T9060): a cause's share in a before window against the same share
  * after the merge. No cause in the before window is `unmeasurable`, never a verdict; a significant one-sided fall is a
- * credit. Count metrics use an exact pointwise tail; an inconclusive observed decrease keeps measuring.
- * Equal/worse shares are debited on equal exposure, and counts also need {@link countsCanSettle}; a significant rise in a count
- * is a debit at once. PR-hours keep their separate duration calculation.
+ * credit. An inconclusive decrease keeps measuring for counts and for PR-hours within the settle window.
+ * Counts use an exact pointwise tail and also need {@link countsCanSettle} to debit an equal/worse share on equal exposure.
+ * A significant rise in a count is a debit at once.
  */
 export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windowDays: number, causeKey: string,
   label: { noun: string; share: string; sampleUnit?: "count" }): RemedyEffect {
@@ -213,6 +240,9 @@ export function judgeShareWindows(before: ShareWindow, after: ShareWindow, windo
   const significant = label.sampleUnit === "count" ? exact?.significant === true : z <= ONE_SIDED_Z;
   if (after.n > 0 && significant) return { verdict: "credit", before, after, windowDays, z, ...measured, reason: `fell: ${line}` };
   if (label.sampleUnit === "count" && fell) return { verdict: "pending", before, after, windowDays, z, ...measured, reason: `measuring: ${line}` };
+  if (fell && windowDays * 86_400_000 < CI_FRICTION_EFFECT_SETTLE_WINDOW_MS) {
+    return { verdict: "pending", before, after, windowDays, z, reason: `measuring: ${line}` };
+  }
   // Equal evidence: the after window has seen as many rounds as the before window needed to show
   // the cause `before.k` times. A remedy is never debited on less evidence than it was filed on.
   const expectedAfter = share(before) * after.n;
@@ -404,6 +434,13 @@ export function locateCiFrictionOwner(key: string, details: readonly string[], s
     if (file === CI_FRICTION_REMEDY_SOURCE) return undefined;
     return /^(src|scripts)\/[\w./-]+$/.test(file) && !file.split("/").includes("..") && search.fileExists(file)
       ? { files: [file], why: [`${file}: repaired by hand in multiple distinct merged PRs`] } : undefined;
+  }
+  if (key.startsWith("conflict:")) {
+    const file = key.slice("conflict:".length);
+    if (!conflictRemedyFile(file) || !search.fileExists(file)) return undefined;
+    const readers = conflictFileReaders(file, search);
+    return readers.length === 0 ? undefined
+      : { files: [file, ...readers], why: [`${file}: merge conflicts on it cost these rounds`, ...readers.map((reader) => `${reader}: opens ${file}`)] };
   }
   // The step's own checker is not at fault. A build worker counts its saved edits before it finishes (#24736), so a census
   // that still fails here is one the count missed, and the count comes first. That includes a failure of the count itself

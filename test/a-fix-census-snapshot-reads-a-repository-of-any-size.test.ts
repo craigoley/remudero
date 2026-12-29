@@ -15,6 +15,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { trackedPathsAt } from "#scripts/proof-discrimination-gate.mjs";
 import { hostWorktreeGitAsync, type HostWorktreeGitOptions } from "#src/lib/worktree-git.js";
 import { writeFixCensusSnapshot, writeFixCensusSnapshotAsync } from "#test/helpers/run-task-test.js";
 
@@ -93,6 +95,15 @@ test("W1-T13458 criterion 2: file lists past Node's 1 MiB default give an availa
   }
 });
 
+test("W1-T19898: the proof gate reads a file list past Node's 1 MiB default whole", (t) => {
+  const repo = gitRepo({ scope: t, kind: "proof-gate-long-list" });
+  const oid = plumbing(repo, ["hash-object", "-w", "--stdin"], "export {};\n").trim();
+  const paths = Array.from({ length: 3000 }, (_, i) => `test/${"d".repeat(200)}/${"f".repeat(190)}-${String(i).padStart(4, "0")}.ts`);
+  commitIndex(repo, paths.map((path) => [path, oid] as const));
+  assert.ok(Buffer.byteLength(repo.git("ls-files")) > NODE_DEFAULT_MAX_BUFFER, "the fixture's git and its list are past the default");
+  assert.deepEqual(trackedPathsAt(repo.dir).sort(), [...paths].sort());
+});
+
 const BASE_FILES: Record<string, string> = {
   "src/a.ts": "export const a = 1;\n",
   "scripts/unicode.json": '{"text":"café 🐾"}\n',
@@ -168,8 +179,8 @@ test("W1-T13458 criterion 5: every list and header read passes the list bound, a
   const checks = calls.filter((call) => call.args.join(" ") === "cat-file --batch-check");
   const batches = calls.filter((call) => call.args.join(" ") === "cat-file --batch");
   assert.equal(lists.length, 3);
-  assert.equal(checks.length, 2);
+  assert.equal(checks.length, 0, "the tree listing names each size, so no header read is needed");
   assert.equal(batches.length, 2);
-  for (const call of [...lists, ...checks]) assert.equal(call.maxBuffer, OLD_BLOB_BOUND, call.args.join(" "));
+  for (const call of lists) assert.equal(call.maxBuffer, OLD_BLOB_BOUND, call.args.join(" "));
   for (const call of batches) assert.equal(call.maxBuffer, call.bytes, "the blob read's bound is its exact output size");
 });

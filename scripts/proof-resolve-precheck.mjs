@@ -26,12 +26,13 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { configPath, loadConfig } from "../src/lib/config.js";
+import { declaredTestTitles } from "../src/lib/fix-reproduction-check.js";
 import { loadPlanAtRef } from "../src/lib/plan.js";
-import { certainHeadRefusals, extractTaskTrailerId, planOnlyDiff } from "../src/lib/review.js";
+import { certainHeadRefusals, extractTaskTrailerId, parseWhitelistedProof, planOnlyDiff } from "../src/lib/review.js";
 import { CHECK_PROOF_EXIT, checkProofChildArgv } from "../src/lib/check-proof.js";
-import { certainStaleProofs, certainStaleUnitTestProofs } from "../src/lib/proof-base-stale.js";
+import { certainStaleProofs, certainStaleUnitTestProofs, grepGrowsAtHead, lsTreeArgv, lsTreeRows, LS_TREE_OPTIONS } from "../src/lib/proof-base-stale.js";
 import { taskIdFromRunBranch } from "../src/lib/status.js";
 import { findTaskInCatalogs } from "../src/lib/task-lookup.js";
 import { linkWorktreeNodeModules, worktreeRemove } from "../src/lib/worker.js";
@@ -42,11 +43,8 @@ import { git, gitOrThrow } from "./lib/git.mjs";
 
 const PLAN = "plan/tasks.yaml";
 
-/**
- * W1-T15763: asks the gate's own child, `rmd check-proof <proof> --base <rev>`, for one `unit test:` proof and returns its
- * exit (null on a signal); a broken spawn throws. Pinned to this head and base, so no self-sync replaces the question.
- */
-export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+/** Ask the gate's own check-proof child, pinned to this head and base; a broken spawn throws. */
+function runCheckProofChild(proof, cwd, baseRev, spawn) {
   const run = spawn(process.execPath, checkProofChildArgv(proof, baseRev), {
     cwd,
     env: { ...process.env, RMD_SELF_SYNC_DONE: "1" },
@@ -54,7 +52,22 @@ export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
     maxBuffer: 16 * 1024 * 1024,
   });
   if (run.error) throw run.error;
-  return run.status;
+  return run;
+}
+
+/** W1-T15763: the unit-test arm reads the child's exit (null on a signal). */
+export function runCheckProofAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+  return runCheckProofChild(proof, cwd, baseRev, spawn).status;
+}
+
+/** Count the gate's own head/base grep hits; an incomplete run cannot clear a stale row. */
+export function runCheckProofCountsAtBase(proof, cwd, baseRev, spawn = spawnSync) {
+  const run = runCheckProofChild(proof, cwd, baseRev, spawn);
+  const stdout = run.status === null ? "" : (run.stdout ?? "");
+  return {
+    head: /^hits:\s*(\d+)\s*$/m.exec(stdout)?.[1] ?? "not reported",
+    base: /^base hits:\s*(\d+)\s*$/m.exec(stdout)?.[1] ?? "not reported",
+  };
 }
 export const CHECK_PROOF_STALE = CHECK_PROOF_EXIT.executedStale;
 
@@ -62,8 +75,19 @@ export const CHECK_PROOF_STALE = CHECK_PROOF_EXIT.executedStale;
 export function staleProofsAt(criteria, repoRoot, mergeBase, {
   grep = certainStaleProofs,
   unit = (c, root, rev) => certainStaleUnitTestProofs(c, root, rev, runCheckProofAtBase),
+  count,
 } = {}) {
-  return [...grep(criteria, repoRoot, mergeBase), ...unit(criteria, repoRoot, mergeBase)];
+  const greps = grep(criteria, repoRoot, mergeBase).filter((row) => {
+    if (!count) return true;
+    try {
+      const { head, base } = count(row.proof, repoRoot, mergeBase);
+      return !grepGrowsAtHead(head, base);
+    } catch (error) {
+      console.error(`proof-resolve-precheck: could not read counts for ${row.proof} (${error.message}); keeping stale finding`);
+      return true;
+    }
+  });
+  return [...greps, ...unit(criteria, repoRoot, mergeBase)];
 }
 
 /**
@@ -72,6 +96,90 @@ export function staleProofsAt(criteria, repoRoot, mergeBase, {
  */
 export function proofResolveVerdict(input) {
   return checkTaskProofs(input, (taskId) => proofVerdict(taskId, input.resolveCriteria(taskId), input));
+}
+
+function wholeTestPath(proof) {
+  return proof?.kind === "test" && !proof.nameFiltered ? proof.label : undefined;
+}
+
+const isTestPath = (path) => wholeTestPath(parseWhitelistedProof(`unit test: ${path}`)) === path;
+
+/** Compare the base plan with removed paths (mapped to their old test sources) and added file contents. */
+export function mergedProofOrphans({ plan, removedPaths, addedFiles }) {
+  const orphans = [];
+  const addedTestTitles = new Map();
+  for (const task of plan.tasks) {
+    if (task.status !== "merged") continue;
+    for (const criterion of task.acceptance ?? []) {
+      const proof = parseWhitelistedProof(criterion.proof ?? "", undefined,
+        (path) => !path.endsWith("/") && removedPaths.has(posix.normalize(path)) ? "file" : undefined);
+      const testPath = wholeTestPath(proof);
+      const grep = proof?.kind === "grep" && proof.args[0] === "-arn" && proof.args[1] === "--" && !proof.authorSelectedArgv;
+      const path = testPath ?? (grep ? proof.args[3] : undefined);
+      if (path === undefined) continue;
+      const removedPath = posix.normalize(path);
+      if (!removedPaths.has(removedPath)) continue;
+
+      const candidates = [];
+      const oldTitles = testPath === undefined ? [] : declaredTestTitles(removedPaths.get(removedPath).toString());
+      for (const [file, contents] of addedFiles) {
+        if (grep && !proof.absent) {
+          // The executor's BRE over the file bytes. Stdin keeps the read pinned to the pushed commit.
+          if (spawnSync("grep", ["-an", "--", proof.args[2], "-"], {
+            input: contents, stdio: ["pipe", "ignore", "ignore"],
+          }).status === 0) candidates.push(file);
+        } else if (oldTitles.length > 0 && isTestPath(file)) {
+          if (!addedTestTitles.has(file)) addedTestTitles.set(file, declaredTestTitles(contents.toString()));
+          if (addedTestTitles.get(file).some((title) => oldTitles.some((old) => title.includes(old)))) candidates.push(file);
+        }
+      }
+      orphans.push({ taskId: task.id, claim: criterion.claim, removedPath, candidates });
+    }
+  }
+  return orphans;
+}
+
+function readOrphanProofFiles(repoRoot, rev, paths) {
+  if (paths.length === 0) return new Map();
+  const tree = gitOrThrow(lsTreeArgv(rev, paths, false), { ...LS_TREE_OPTIONS, cwd: repoRoot });
+  const files = new Map();
+  for (const { mode, path } of lsTreeRows(tree)) {
+    if (!mode.startsWith("100")) continue;
+    const blob = git(["cat-file", "blob", `${rev}:${path}`], { cwd: repoRoot, encoding: "buffer" });
+    if (blob.error || blob.status !== 0) throw new Error(`cannot read proof file ${rev}:${path}`, { cause: blob.error });
+    files.set(path, blob.stdout);
+  }
+  return files;
+}
+
+function reportMergedProofOrphans(repoRoot, base, headSha) {
+  const baseSha = gitOrThrow(["rev-parse", "--verify", `${base}^{commit}`], { cwd: repoRoot });
+  const changes = gitOrThrow(["diff", "--no-relative", "--name-status", "-z", "-M", "--diff-filter=ADR",
+    `${baseSha}...${headSha}`], { cwd: repoRoot }).split("\0");
+  const removed = [];
+  const added = [];
+  for (let i = 0; i < changes.length - 1;) {
+    const status = changes[i++];
+    const path = changes[i++];
+    if (status === "A") added.push(path);
+    else {
+      removed.push(path);
+      if (status.startsWith("R")) added.push(changes[i++]);
+    }
+  }
+  if (removed.length === 0) return;
+
+  // Use the base branch's current records even when the pushed branch predates one of them.
+  const plan = loadPlanAtRef(repoRoot, PLAN, baseSha);
+  const fork = gitOrThrow(["merge-base", baseSha, headSha], { cwd: repoRoot });
+  const oldTests = readOrphanProofFiles(repoRoot, fork, removed.filter(isTestPath));
+  const removedPaths = new Map(removed.map(path => [path, oldTests.get(path) ?? ""]));
+  const addedFiles = readOrphanProofFiles(repoRoot, headSha, added);
+  for (const { taskId, claim, removedPath, candidates } of mergedProofOrphans({ plan, removedPaths, addedFiles })) {
+    const hint = candidates.length === 0 ? "" : `; ${candidates.length === 1 ? "candidate" : "candidates"}: ${candidates.join(", ")}`;
+    console.error(`proof-resolve-precheck: ${taskId}: ${claim}; removed proof file: ${removedPath}${hint}; ` +
+      "a builder may not edit a merged criterion (Standing rule 15): name this in your PR body so the operator files the amendment");
+  }
 }
 
 function checkTaskProofs({ diff, headRef, headMessage }, check) {
@@ -204,8 +312,7 @@ async function withHeadTree(repoRoot, headSha, judge) {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+export async function main(argv = process.argv.slice(2)) {
   const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   const base = flag("--base") ?? "origin/main";
   let verdict;
@@ -216,15 +323,17 @@ async function main() {
       ? gitOrThrow(["rev-parse", "--verify", `${pushedHead}^{commit}`])
       : gitOrThrow(["rev-parse", "HEAD"]);
     const headRev = pushedHead ? headSha : "HEAD";
+    const diff = gitOrThrow(["diff", `${base}...${headRev}`]);
+    reportMergedProofOrphans(repoRoot, base, headSha);
     verdict = await checkTaskProofs({
-      diff: gitOrThrow(["diff", `${base}...${headRev}`]),
+      diff,
       headRef: flag("--head-ref") || (pushedHead ? headSha : gitOrThrow(["rev-parse", "--abbrev-ref", "HEAD"])),
       headMessage: gitOrThrow(["log", "-1", "--format=%B", ...(pushedHead ? [headSha] : [])]),
     }, async (taskId) => {
       const criteria = await criteriaAtHead(taskId, repoRoot, headSha);
       const judge = (tree) => proofVerdict(taskId, criteria, {
         refusalsFor: (c) => withClosestTitle(certainHeadRefusals(c, tree), tree),
-        staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev])),
+        staleFor: (c) => staleProofsAt(c, tree, gitOrThrow(["merge-base", base, headRev]), { count: runCheckProofCountsAtBase }),
       });
       return pushedHead ? withHeadTree(repoRoot, headSha, judge) : judge(repoRoot);
     });

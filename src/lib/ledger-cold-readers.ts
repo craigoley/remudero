@@ -37,7 +37,16 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
     names.split(" ").map((site) => ({ file, site: site === "(module)" ? "" : site, cold, reason })));
 }
 
+/** Where a reader is declared. The census names it, and the pre-open repair looks for it in the failure. */
+export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
+
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the board line says unknown" },
+  { file: "src/lib/operator-interventions.ts", site: "createShareHistory", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the day's share is not published" },
+  { file: "src/cli/commands/review.ts", site: "proofReuseAgreementHistory", cold: "refuses",
+    reason: "a cold archive in the listing empties the history, so every proof is audited" },
   { file: "src/lib/view-retirement-gate.ts", site: "startViewRetirementGate", cold: "refuses",
     reason: "onColdExcluded reports unknown when excluded history overlaps the seven-day window or its extent is unreadable" },
   { file: "src/lib/dispatch-claim.ts", site: "ownRunIdsSince", cold: "refuses",
@@ -68,7 +77,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
   { file: "src/lib/serve-policy-convergence.ts", site: "readFileSync", cold: "full-history",
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
-  { file: "src/log-request-child.ts", site: "answerLogRequests", cold: "refuses",
+  { file: "src/log-request-child.ts", site: "oneRead", cold: "refuses",
     reason: "onColdExcluded makes the answer report the count as incomplete" },
   { file: "src/run-task.ts", site: "auditedLifetimeTalliesFromArchives", cold: "refuses",
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
@@ -81,9 +90,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   }),
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
-    "src/lib/config-gardener.ts": "mountSweepKey",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
-    "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),
   ...declare("full-history", UNION_READ, {
     "scripts/core-boot-causes.mts": "main",
@@ -165,7 +172,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/now-view.ts": "ledgerRowsOver createNowView",
     "src/lib/onboarding-golive.ts": "shadowRows",
     "src/lib/operator-agent.ts": "readOperatorAgentUnion readOperatorAgentUnionAsync",
-    "src/lib/opportunity-outcomes.ts": "readSources",
     "src/lib/ops-pr-watch.ts": "readOpsPullRequestWatchLines",
     "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState newestActivityRows",
     "src/lib/papercuts.ts": "readPapercutInventory",
@@ -346,5 +352,5 @@ export function ledgerColdReaderFindings(root: string, registry: readonly Ledger
 export function assertLedgerColdReaderCensusClean(root: string, registry?: readonly LedgerColdReaderRow[]): void {
   const findings = ledgerColdReaderFindings(root, registry);
   if (findings.length === 0) return;
-  throw new Error(`ledger cold-reader census (declare each in src/lib/ledger-cold-readers.ts):\n${findings.join("\n")}`);
+  throw new Error(`ledger cold-reader census (declare each in ${LEDGER_COLD_READERS_FILE}):\n${findings.join("\n")}`);
 }

@@ -6,6 +6,7 @@
  * the host's private plan destination (the ops repository). With none named, the engine only records a ledger row
  * and managed repositories file in themselves.
  */
+import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,6 +38,7 @@ import { escalateHeadroomReserve } from "#src/lib/escalation-catalogue.js";
 
 const CODE = { owner: "craigoley", repo: "remudero" };
 const OPS = "craigoley/remudero-ops";
+confirmPrivateRepositories(OPS);
 const PR_URL = "https://github.com/craigoley/remudero/pull/20986";
 const toOps: EscalationDestinationRead = () => ({ outcome: "named", repository: OPS });
 const nowhere: EscalationDestinationRead = () => ({ outcome: "unfiled", reason: "no-private-escalation-repository", unrouted: true });
@@ -359,7 +361,7 @@ test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private o
     ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec })] as const);
   assert.equal(issueGatewayRepository(homeRoute), undefined, "control: HOME's state names no destination");
   assert.equal(issueGatewayRepository(alert), OPS, "the host alert files where its own state directory routes");
-  assert.deepEqual(withHostHome(t, undefined, () => escalationDestinationAt(stateDir)()), { outcome: "named", repository: OPS });
+  assert.deepEqual(withHostHome(t, undefined, () => escalationDestinationAt(stateDir)()), { outcome: "named", repository: OPS, checkPrivate: true });
   // Readers take ops-filed issues as this repository's, beside its own legacy ones.
   const code = `${CODE.owner}/${CODE.repo}`, repositories = escalationIssueRepositories(CODE.owner, CODE.repo, toOps);
   assert.deepEqual(repositories, [OPS, code]);

@@ -38,14 +38,15 @@ export interface FleetFlowDetector {
   evaluate(rows: readonly FleetFlowRow[], nowMs: number, history: FleetFlowHistory): readonly FleetFlowFinding[];
 }
 
-/** Trailing nearest-rank p90, matching flow-gardener; non-finite observations are not samples. */
+/** Trailing nearest-rank p90 unless `quantile` says otherwise, matching flow-gardener; non-finite observations are not samples. */
 export function ownHistoryBound(
   samples: readonly number[],
   policy: Pick<FleetFlowPolicy, "minSamples" | "maxSamples">,
+  quantile = 0.9,
 ): number | undefined {
   const sorted = samples.filter(Number.isFinite).slice(-policy.maxSamples).sort((a, b) => a - b);
   if (sorted.length < policy.minSamples || sorted.length === 0) return undefined;
-  return sorted[Math.ceil(sorted.length * 0.9) - 1];
+  return sorted[Math.ceil(sorted.length * quantile) - 1];
 }
 
 interface DetectorMemory {

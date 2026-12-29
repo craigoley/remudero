@@ -1,0 +1,37 @@
+{
+  "suite": "test/a-new-test-is-placed-by-its-imports.test.ts",
+  "edges": [
+    {
+      "path": "docs/docs-index.json",
+      "recordedBy": "coverage run 52333824938"
+    },
+    {
+      "path": "docs/research/README.md",
+      "recordedBy": "coverage run 52333824938"
+    },
+    {
+      "path": "docs/research/codex-home-read-options.md",
+      "recordedBy": "coverage run 52333824938"
+    },
+    {
+      "path": "scripts/codex-home-read-attribution.mjs",
+      "recordedBy": "coverage run 52333824938"
+    },
+    {
+      "path": "src/lib/ledger-cold-readers.ts",
+      "recordedBy": "coverage run 52333824938"
+    },
+    {
+      "path": "src/lib/memory-decisions.ts",
+      "recordedBy": "coverage run 52335961641"
+    },
+    {
+      "path": "test/gardeners/the-memory-loop-files-one-task-for-the-part-that-grew-or-costs-most.test.ts",
+      "recordedBy": "coverage run 52335961641"
+    },
+    {
+      "path": "test/worker/codex-home-reads-are-attributed-per-run.test.ts",
+      "recordedBy": "coverage run 52333824938"
+    }
+  ]
+}

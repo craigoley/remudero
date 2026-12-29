@@ -11,7 +11,7 @@ import { landTaskFilesAsync, PLAN_PREFLIGHT_REFUSED, type LandTaskFilesOpts, typ
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { gardenLedgerDigests } from "./gardener-runtime.js";
-import { readMainHistory } from "./hot-file-gardener.js";
+import { readMainHistory } from "./main-history.js";
 import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -709,11 +709,18 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   if (before.length !== 1) return { refused: `the shard holds ${before.length} records` };
   let next = text;
   const files = /^ {2}files:[ \t]*\n((?: {4}- .*\n)+)/m.exec(next);
+  // A record may also write its files on one line, `files: [a, b]`. A path YAML could misread there is quoted.
+  const inline = /^( {2}files:[ \t]*\[.*?)[ \t]*,?[ \t]*(\][ \t]*(?:#[^\]\n]*)?)$/m.exec(next);
   const fresh = [...new Set(edit.filesAdd)].filter((p) => !(before[0]!.files ?? []).includes(p));
   if (fresh.length > 0) {
-    if (files === null) return { refused: "the shard has no block-list files:" };
-    const at = files.index + files[0].length;
-    next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
+    if (files !== null) {
+      const at = files.index + files[0].length;
+      next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
+    } else if (inline !== null) {
+      const added = fresh.map((p) => (/^\w[\w@./-]*$/.test(p) ? p : JSON.stringify(p))).join(", ");
+      const line = `${inline[1]}${(before[0]!.files ?? []).length > 0 ? ", " : ""}${added}${inline[2]}`;
+      next = next.slice(0, inline.index) + line + next.slice(inline.index + inline[0].length);
+    } else return { refused: "the shard has no files: list, on one line or one path to a line, to add a path to" };
   }
   const evidence = grownEvidence(before[0]!, edit);
   if (evidence !== undefined && evidenceGrows(before[0]!, edit)) {
@@ -755,6 +762,7 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   const claims = (t: Task) => JSON.stringify((t.acceptance ?? []).map((c) => c.claim));
   if (claims(a) !== claims(b)) return { refused: "a claim changed" };
   if (!(a.files ?? []).every((p) => (b.files ?? []).includes(p))) return { refused: "a declared file was removed" };
+  if (!fresh.every((p) => (b.files ?? []).includes(p))) return { refused: "an added file does not read back from the edited shard" };
   if (a.status !== b.status || a.priority !== b.priority || a.verify !== b.verify ||
       JSON.stringify(a.depends_on ?? []) !== JSON.stringify(b.depends_on ?? [])) return { refused: "status, priority, verify or depends_on changed" };
   // Every other field is the record's own: only files, proofs, the amendment and the grown ledger rows may differ.

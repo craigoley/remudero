@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -215,6 +215,136 @@ export interface HostLoad {
   load1: number;
   /** W1-T16278: PSI `some avg10` of /proc/pressure/cpu when it reads; {@link cpuAdmission} then follows it, not load1. */
   cpuStallPercent?: number;
+}
+
+export type CpuValue = number | "UNKNOWN";
+export interface CpuObservationReaders {
+  readFile?: (path: string) => string;
+  allowedCpus?: () => number;
+  cgroupNamespace?: () => string | undefined;
+  load?: () => readonly number[];
+  pressure?: () => string;
+  platform?: NodeJS.Platform;
+  clock?: Clock;
+}
+export interface CpuCapacity {
+  allowedCpus: CpuValue;
+  allowedCpuSource: "os.availableParallelism (online affinity)";
+  visibleQuotas: { path: string; cores: CpuValue | "max"; quota: CpuValue | "max"; period: CpuValue }[];
+  effectiveCores: CpuValue;
+  capacityBasis: "allowed-online-and-visible-cgroup-v2" | "unknown";
+  unknownReasons: string[];
+}
+export interface CpuObservation extends CpuCapacity {
+  observedAt: string;
+  load: { source: "os.loadavg()[0]"; scope: "system"; observedAt: string; load1: CpuValue;
+    perEffectiveCore: CpuValue; unknownReasons: string[] };
+  psiSome: { source: "/proc/pressure/cpu some avg10"; scope: "system"; observedAt: string;
+    avg10: CpuValue; unknownReasons: string[] };
+}
+
+/** A partial cgroup view is diagnostic only: a hidden parent can impose a tighter quota. */
+export function effectiveCpuCapacity(readers: CpuObservationReaders = {}): CpuCapacity {
+  const read = readers.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const unknownReasons: string[] = [], visibleQuotas: CpuCapacity["visibleQuotas"] = [];
+  let allowedCpus: CpuValue = "UNKNOWN";
+  try {
+    const count = (readers.allowedCpus ?? availableParallelism)();
+    if (Number.isSafeInteger(count) && count > 0) allowedCpus = count;
+    else unknownReasons.push("allowed online CPUs: invalid affinity count");
+  } catch (error) {
+    // Affinity failures remain UNKNOWN with their reason in the observation.
+    unknownReasons.push(`allowed online CPUs: ${String(error)}`);
+  }
+  const readRequired = (path: string): string | undefined => {
+    try { return read(path); }
+    catch (error) {
+      // A required read failure invalidates capacity; retain the path and error for the receipt.
+      unknownReasons.push(`${path}: ${String(error)}`); return undefined;
+    }
+  };
+  if ((readers.platform ?? process.platform) !== "linux") unknownReasons.push("cgroup-v2 quota unsupported on this platform");
+  else {
+    try {
+      const namespace = (readers.cgroupNamespace ?? readCgroupNamespace)();
+      // Linux UAPI linux/nsfs.h: CGROUP_NS_INIT_INO = 0xEFFFFFFB. A namespace can hide parents even at mount root /.
+      if (namespace === undefined) unknownReasons.push("/proc/self/ns/cgroup: namespace visibility UNKNOWN");
+      else if (namespace !== `cgroup:[${0xEFFFFFFB}]`) unknownReasons.push(`/proc/self/ns/cgroup: parent quotas hidden or unproven (${namespace})`);
+    } catch (error) {
+      // Namespace read failures leave ancestor visibility UNKNOWN and preserve the error.
+      unknownReasons.push(`/proc/self/ns/cgroup: ${String(error)}`);
+    }
+    const cgroup = readRequired("/proc/self/cgroup"), mountinfo = readRequired("/proc/self/mountinfo");
+    if (cgroup !== undefined && mountinfo !== undefined) {
+      const leaf = /^0::(\/[^\n]*)$/m.exec(cgroup)?.[1];
+      const decode = (path: string): string => path.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+      const mounts = mountinfo.split("\n").filter(line => line.includes(" - cgroup2 ")).map(line => {
+        const fields = line.split(" ");
+        return { root: decode(fields[3] ?? ""), mount: decode(fields[4] ?? "") };
+      }).filter(({ root, mount }) => root.startsWith("/") && mount.startsWith("/") && leaf !== undefined &&
+        (root === "/" || leaf === root || leaf.startsWith(root + "/")));
+      const mounted = mounts.sort((a, b) => a.root.length - b.root.length)[0];
+      if (leaf === undefined || leaf.split("/").includes("..") || mounted === undefined) {
+        unknownReasons.push("cgroup-v2 leaf or visible mount cannot be resolved");
+      } else {
+        if (mounted.root !== "/") unknownReasons.push("parent cgroup quotas hidden above the visible root");
+        const relative = posix.relative(mounted.root, leaf);
+        let directory = posix.join(mounted.mount, relative);
+        for (;;) {
+          const path = posix.join(directory, "cpu.max"), text = readRequired(path);
+          const quota = text === undefined ? null : /^(max|[0-9]+)\s+([0-9]+)$/.exec(text.trim());
+          const period = Number(quota?.[2]), limit = quota?.[1] === "max" ? "max" : Number(quota?.[1]);
+          if (quota === null || !Number.isSafeInteger(period) || period <= 0 ||
+              (limit !== "max" && (!Number.isSafeInteger(limit) || limit <= 0))) {
+            if (text !== undefined) unknownReasons.push(`${path}: malformed cpu.max`);
+            visibleQuotas.push({ path, quota: "UNKNOWN", period: "UNKNOWN", cores: "UNKNOWN" });
+          } else visibleQuotas.push({ path, quota: limit, period, cores: limit === "max" ? "max" : limit / period });
+          if (directory === mounted.mount) break;
+          directory = posix.dirname(directory);
+        }
+      }
+    }
+  }
+  const effectiveCores = unknownReasons.length > 0 || allowedCpus === "UNKNOWN" ? "UNKNOWN" :
+    Math.min(allowedCpus, ...visibleQuotas.flatMap(quota => typeof quota.cores === "number" ? [quota.cores] : []));
+  return { allowedCpus, allowedCpuSource: "os.availableParallelism (online affinity)", visibleQuotas, effectiveCores,
+    capacityBasis: effectiveCores === "UNKNOWN" ? "unknown" : "allowed-online-and-visible-cgroup-v2", unknownReasons };
+}
+
+/** Telemetry only; neither normalized load nor cgroup capacity changes suite admission. */
+export function readCpuObservation(readers: CpuObservationReaders = {}): CpuObservation {
+  const observedAt = (readers.clock ?? systemClock).iso(), capacity = effectiveCpuCapacity(readers);
+  const platform = readers.platform ?? process.platform;
+  const loadReasons: string[] = [], psiReasons: string[] = [];
+  let load1: CpuValue = "UNKNOWN", avg10: CpuValue = "UNKNOWN";
+  try {
+    if (platform === "win32") loadReasons.push("one-minute load is unsupported on win32");
+    else {
+      const value = (readers.load ?? loadavg)()[0];
+      if (value !== undefined && Number.isFinite(value) && value >= 0) load1 = value;
+      else loadReasons.push("one-minute load is unsupported or malformed");
+    }
+  } catch (error) {
+    // An unavailable load is UNKNOWN, with its error carried to the receipt.
+    loadReasons.push(`one-minute load: ${String(error)}`);
+  }
+  try {
+    if (platform !== "linux") psiReasons.push(`CPU PSI some avg10 is unsupported on ${platform}`);
+    else {
+      const text = (readers.pressure ?? (() => (readers.readFile ?? ((path: string) => readFileSync(path, "utf8")))("/proc/pressure/cpu")))();
+      const some = /^some avg10=([0-9]+(?:\.[0-9]+)?)(?: |$)/m.exec(text)?.[1];
+      if (some !== undefined && Number(some) <= 100) avg10 = Number(some);
+      else psiReasons.push("CPU PSI some avg10 is unsupported or malformed");
+    }
+  } catch (error) {
+    // An unavailable PSI reading is UNKNOWN, with its error carried to the receipt.
+    psiReasons.push(`CPU PSI some avg10: ${String(error)}`);
+  }
+  const perEffectiveCore = load1 === "UNKNOWN" || capacity.effectiveCores === "UNKNOWN" ? "UNKNOWN" : load1 / capacity.effectiveCores;
+  return { ...capacity, observedAt,
+    load: { source: "os.loadavg()[0]", scope: "system", observedAt, load1, perEffectiveCore,
+      unknownReasons: [...loadReasons, ...(capacity.effectiveCores === "UNKNOWN" ? capacity.unknownReasons : [])] },
+    psiSome: { source: "/proc/pressure/cpu some avg10", scope: "system", observedAt, avg10, unknownReasons: psiReasons } };
 }
 
 export function readHostLoad(readPressure: () => HostPressure | undefined = readHostPressure): HostLoad {
@@ -823,8 +953,8 @@ export interface ReservedTreeEvidence {
   complete?: boolean;
   reservation?: TestSlotReservationIdentity;
   /** W1-T14253: this ONE scan was complete and quiescent: no process started since the owner carried its marker and
-   *  none was unreadable. A fact about one scan, never an end on its own ({@link quiescentScanEvidence}). */
-  quiescentScan?: { scanned: number };
+   *  none was unreadable, or (`endedSession`, W1-T19776) each unreadable one is unrelated. A fact about one scan, never an end on its own ({@link quiescentScanEvidence}). */
+  quiescentScan?: { scanned: number; endedSession?: { unrelated: number } };
   /** W1-T14253: the kept first quiescent scan a `proc-scan-quiescent` release still waits on. */
   firstScanAt?: string;
   /** W1-T14253: how many complete scans, and how far apart, a `proc-scan-quiescent` release rests on. */
@@ -907,7 +1037,9 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
+  const endedSession = evidence.quiescentScan?.endedSession;
+  const cadence = endedSession === undefined ? held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive)
+    : endedSessionScanSpacing(held, nowMs);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -917,12 +1049,15 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
-  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
+  const interval = held.heartbeatIntervalMs === undefined || endedSession !== undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
     reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
+    if (endedSession !== undefined) return { state: "ended", complete: true, coverage: "login-session-ended", reservation: identity, scans: 2, spacingMs,
+      reason: `the owner's login session scope is gone, and two scans ${spacingMs}ms apart found no process carrying the reservation marker ` +
+        `(${evidence.quiescentScan.scanned} read, ${endedSession.unrelated} unreadable and unrelated to that session)` };
     return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
       reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
@@ -943,6 +1078,13 @@ function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (
       !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
   // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
   return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+}
+/** W1-T19776: the scan spacing once the owner's login session ended and its last beat is stale. The scan compared the kernel
+ *  start of the process that now has the recorded pid, so a reused number is no reason to keep the slot. */
+function endedSessionScanSpacing(held: TestSlotHolder, nowMs: number): number | undefined {
+  const heartbeat = held.heartbeatIntervalMs ?? held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1) return undefined;
+  return nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat ? TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS : undefined;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -1475,6 +1617,35 @@ const dedicatedScopePath = (path: unknown): path is string => typeof path === "s
 /** A systemd-logind login scope: sshd, the shell and the agent CLI are the owner's ancestors yet outlive it (W1-T10870). */
 const loginSessionScopePath = (path: string): boolean => /\/user-[0-9]+\.slice\/session-[A-Za-z0-9]+\.scope$/.test(path);
 
+/**
+ * W1-T19776 — did the login session that held the owner end? The kernel removes a cgroup only when it holds no process, and
+ * logind does not use a session number twice in one boot. The answer needs the host's own cgroup view: in a container's
+ * view the path is missing while the session lives, and there /proc/1/cgroup does not name init.scope.
+ */
+function ownerLoginSessionEnded(held: TestSlotHolder, read: (path: string) => string, readCgroup: (path: string) => string): boolean {
+  const scope = held.cgroupScope;
+  if (held.workIdentity !== "reservation-marker-v1" || scope?.dedicated !== false || !dedicatedScopePath(scope.path) ||
+      !loginSessionScopePath(scope.path)) return false;
+  try {
+    if (read("/proc/1/cgroup").trim() !== "0::/init.scope") return false;
+    readCgroup("/sys/fs/cgroup/init.scope/cgroup.events");
+  } catch {
+    // Collapses "cannot read" into "no proof of the host's own view": the slot is kept, never freed.
+    return false;
+  }
+  try { readCgroup(`/sys/fs/cgroup${scope.path}/cgroup.events`); return false; }
+  catch (error) {
+    // Only an absent scope ended; any other failure (EACCES, EIO) proves nothing and keeps the slot.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** W1-T19776: groups that a user may not move a session's process into: the kernel's root group, init.scope, a system
+ *  service, a container and another login session. A systemd-run job lands in another group, so it is not unrelated. */
+const unrelatedToLoginSession = (cgroup: string): boolean =>
+  /^0::\/(?:init\.scope|system\.slice\/(?:[^/\n]+\.service(?:\/[^\n]*)?|docker-[0-9a-f]{64}\.scope(?:\/[^\n]*)?))?$/.test(cgroup) ||
+  (cgroup.startsWith("0::") && loginSessionScopePath(cgroup.slice(3)));
+
 /** Keep the directory descriptor open while its identity and cgroup.events are observed. */
 function withCgroupDirectory<T>(path: string, host: ReservedTreeProbeHost,
   use: (pinnedPath: string, identity: { dev: number; ino: number }) => T): T {
@@ -1634,7 +1805,8 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
  * replace an environment, and a process can fork during a scan. Without an independent complete run
  * monitor this probe returns `unknown` when it sees no live work. A recorded dedicated cgroup scope
  * supplies complete coverage once the owner is gone and the scope is absent or unpopulated. A complete scan
- * that sees no live work and no unreadable process says so in `quiescentScan` (W1-T14253): still `unknown`.
+ * that sees no live work and no unreadable process says so in `quiescentScan` (W1-T14253): still `unknown`. Once the owner's
+ * login session ended, an unreadable process that cannot come from it does not make the scan incomplete (W1-T19776).
  */
 export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const platform = host.platform ?? process.platform;
@@ -1662,6 +1834,7 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   catch (error) { return unknown(`process table unreadable: ${String(error)}`); }
   const markerPrefix = `${TEST_SLOT_RUN_ENV}=`;
   const unreadable: string[] = [];
+  const endedSession = ownerLoginSessionEnded(held, read, host.readCgroup ?? read) ? { unrelated: 0 } : undefined;
   const deadline = performance.now() + 2_000;
   let scanned = 0;
   for (const pid of pids) {
@@ -1685,6 +1858,15 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
     catch (error) {
       if (!goneProcess(error)) {
         const reason = `${pid}: environment unreadable (${String(error)})`;
+        if (endedSession !== undefined) {
+          try {
+            if (unrelatedToLoginSession(read(`/proc/${pid}/cgroup`).trim())) { endedSession.unrelated += 1; continue; }
+          } catch (cgroupError) {
+            // No proof that it is unrelated: the process stays unreadable, which keeps the slot.
+            unreadable.push(`${reason}; cgroup unreadable (${String(cgroupError)})`);
+            continue;
+          }
+        }
         unreadable.push(reason);
       }
       continue;
@@ -1705,7 +1887,7 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   }
   if (unreadable.length > 0) return unknown(`incomplete: ${unreadable.length} process(es) started since the owner could not be read (pid ${unreadable.slice(0, 5).join(",")})`, "proc-environ (incomplete)");
   return { ...unknown(`none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`, "proc-environ (incomplete)"),
-    quiescentScan: { scanned } };
+    quiescentScan: { scanned, ...(endedSession === undefined ? {} : { endedSession }) } };
 }
 
 /** What a beating process needs to rewrite exactly one reservation; the lease's own identity, never a new one. */
@@ -2260,6 +2442,7 @@ export interface TestSlotOptions {
   platform?: NodeJS.Platform;
   pid?: number;
   load?: () => HostLoad;
+  cpuObservationReaders?: CpuObservationReaders;
   log?: (line: string) => void;
   /** Join the FIFO waiter queue (W1-T9950). Default: on for the host's resolved shared slot dir; off for an
    *  injected `dir` or a per-test-process dir, whose owner (a fixture) owns nothing beside it to clean up. */
@@ -2327,6 +2510,7 @@ export function writeTestSlotLedgerRow(row: Record<string, unknown>): void {
 
 /** A held slot (or the named reason none is held), plus the concurrency the run should use. */
 export interface TestSlotLease {
+  cpuObservation?: CpuObservation;
   outcome: "acquired" | "wait_bound_exceeded" | "slot_unavailable";
   /** False is NOT_RUN, never permission to use the legacy unslotted fallback. */
   executionAllowed?: boolean;
@@ -2405,14 +2589,15 @@ function earlierBootEvidence(held: TestSlotHolder, currentBoot: string | undefin
 }
 
 /**
- * W1-T12295: a same-host, same-uid marker holder on darwin, where no boot id, pid namespace or tree probe exists.
+ * W1-T12295: a same-host marker holder on darwin, where no boot id, pid namespace or tree probe exists. W1-T19781: the
+ * waiter may be another account of this Mac, which sees every pid and its start. The record's file must be its owner's.
  * Undefined keeps today's rules. A gone or reused owner pid ends it only once its beat is past the lease.
  */
 function darwinMarkerOwnerEvidence(held: TestSlotHolder, fileUid: number | undefined, pidStale: boolean, now: number,
   waiter: { platform: NodeJS.Platform; hostname: string; bootId: string | undefined; pidNs: string | undefined }): ReservedTreeEvidence | undefined {
   if (waiter.platform !== "darwin" || held.bootId !== undefined || waiter.bootId !== undefined || held.pidNs !== undefined ||
       waiter.pidNs !== undefined || !sameHost(held.host, waiter.hostname) || held.ownerUid === undefined || held.ownerUid !== fileUid ||
-      held.ownerUid !== process.getuid?.() || !held.processStart || held.ownershipProtocol !== undefined) return undefined;
+      !held.processStart || held.ownershipProtocol !== undefined) return undefined;
   const kept = (reason: string): ReservedTreeEvidence => ({ state: "unknown", coverage: "darwin-owner-pid", reason });
   if (!pidStale || testSlotProcessFacts(held.pid)?.start === held.processStart) return kept(`owner pid ${held.pid} is alive with its recorded start`);
   if (!(now - Date.parse(held.heartbeatAt) > TEST_SLOT_LEASE_MS)) return kept(`owner pid ${held.pid} gone; last beat inside the lease, covered work may still run`);
@@ -2703,7 +2888,11 @@ export function* testSlotAcquisition(label: string, opts: TestSlotOptions): Gene
   const maximum = opts.maxConcurrency ?? Number.MAX_SAFE_INTEGER;
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new RangeError("test worker ceiling must be a positive safe integer");
   const guardHolder = createGuardHolderProbe();
-  try { return yield* testSlotPolls(label, opts, maximum, opts.guardProbe ?? guardHolder.probe); }
+  try {
+    const lease = yield* testSlotPolls(label, opts, maximum, opts.guardProbe ?? guardHolder.probe);
+    lease.cpuObservation = readCpuObservation({ platform: opts.platform, clock: opts.clock, ...opts.cpuObservationReaders });
+    return lease;
+  }
   finally { guardHolder.dispose(); }
 }
 
@@ -3083,6 +3272,20 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     giveCpuPlaceBack();
     opts.proofCpu?.leave();
   }
+  /**
+   * W1-T19776: the loop below judges the holder of a slot only when the other holders leave room for this run. Two dead
+   * holders on a full host each close the other's slot, so neither was ever judged. A silent holder with a marker is
+   * judged here in that case, by the owner release and its unchanged evidence rules.
+   */
+  function releaseEndedPeer(path: string, slot: number, held: TestSlotHolder): void {
+    if (parentPolicy || held.workIdentity !== "reservation-marker-v1" || !holderPidProbeable(held, { hostname: host, pidNamespace }) ||
+        endedSessionScanSpacing(held, clock.now()) === undefined || !held.ownerNonce || !held.processStart ||
+        (cpuShort(slot) ?? memoryShort(slot)) === undefined) return;
+    const result = releaseTestSlotForOwner(path, { ownerNonce: held.ownerNonce, pid: held.pid, processStart: held.processStart },
+      { treeProbe, isPidAlive, hostname: host, bootId, pidNamespace, log, clock });
+    if (result.outcome === "refused") observeOnce(`peer:${slot}:${held.ownerNonce}:${result.reason}`, { step: "test_slot.reclaim_withheld", label, slot,
+      pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart, reason: result.reason }, { path, ownerPid: held.pid });
+  }
   function* waitForSlot(): Generator<number, TestSlotLease> {
     /** Time spent waiting for CPU while a slot stood open: the slot's wait bound does not run meanwhile. */
     let cpuWaitedMs = 0;
@@ -3117,6 +3320,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           else if (st.isFile()) {
             const held = readTestSlotHolder(path, st);
             if (held?.heartbeatIntervalMs !== undefined || held?.workIdentity !== undefined) reservedWorkUnproven = true;
+            if (held) releaseEndedPeer(path, i, held);
           }
           if (!privateWriter) continue;
           const mutation = takeMutation(path);
@@ -3898,10 +4102,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       if (!held) continue;
       const stale = testSlotHolderStale(held, clock.now(), { hostname: host, bootId, isPidAlive, pidNamespace });
       const record = { name, st, text: text!, held }, ownNs = holderPidProbeable(held, { hostname: host, pidNamespace });
+      const ownAncestor = !slot && ownNs && testSlotHasAncestor(held.pid, pid);
       const ended = !slot && linux && ownNs ? ownNamespaceEnded(held, stale) : undefined;
-      if (ended && !testSlotHasAncestor(held.pid, pid) && removeDead(record, "own-namespace", ended)) continue;
+      if (ended && !ownAncestor && removeDead(record, "own-namespace", ended)) continue;
       if (stale) continue;
-      if (!slot && testSlotHasAncestor(held.pid, pid)) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
+      if (ownAncestor) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
       // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
       // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages
       // that were only waiting too, 27,648 MiB in all on a 32 GiB host, and every passed pull request waited behind it.

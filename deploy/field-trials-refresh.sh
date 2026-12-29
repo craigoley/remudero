@@ -109,6 +109,26 @@ test -n "$IMAGE" || { echo "field-trials-refresh: core image unavailable" >&2; e
 # is still running with a deleted /tmp, where every mkdir fails with ENOENT. The two steps that run for hours get their own
 # volume there. An explicit --mount wins over --volumes-from, and --rm removes it.
 OWN_TMP=(--mount type=volume,dst=/tmp)
+# W1-T19873: a pass runs for hours, and the daemon's installation moves to a new commit every few minutes. A step that was still
+# loading then met files of two commits and died at import. Every step now runs from one copy of the installation, made
+# here; the plan is still read from the installation. Without a copy the pass runs from the installation, as before.
+INSTALL=/home/node/Remudero/daemon-install
+CODE_COPY=/home/node/Remudero/state/field-trials-code
+CODE=""; CODE_ENV=()
+drop_code_copy() {
+  if [[ -n "$CODE" ]]; then docker exec remudero-daemon rm -rf "$CODE_COPY" || echo "field-trials-refresh: the code copy stays until the next pass" >&2; fi
+}
+CODE_SHA="$(docker exec remudero-daemon /bin/sh -c 'umask 077; rm -rf "$2" && git clone --quiet --shared "$1" "$2" >&2 &&
+  ln -s "$1/node_modules" "$2/node_modules" && git -C "$2" rev-parse HEAD' code-copy "$INSTALL" "$CODE_COPY" 2>&1)" || true
+if [[ "$CODE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+  CODE="$CODE_COPY/"
+  # The copy must stay at its commit, so the command does not look for a newer one.
+  CODE_ENV=(--env RMD_SELF_SYNC_DONE=1)
+  trap 'harden_private_output; drop_code_copy' EXIT
+  echo "field-trials-refresh: every step runs the code of $CODE_SHA"
+else
+  echo "field-trials-refresh: no copy of the code, so the steps run from the installation: ${CODE_SHA:-no answer}"
+fi
 # Review local evidence BEFORE GitHub collection: a remote outage cannot suppress the daily
 # routing review. Use the mounted installation checkout, whose main branch can satisfy the normal
 # freshness guard; serving generations are deliberately detached.
@@ -119,7 +139,7 @@ docker run --rm --network none --volumes-from remudero-daemon \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
   -c 'umask 077; exec "$@"' routing-daily-review /usr/local/bin/node \
-  --import tsx scripts/private-routing-daily-review.mjs \
+  --import tsx "${CODE}scripts/private-routing-daily-review.mjs" \
   --source core=/home/node/Remudero/state --source site=/field-trials/site --source console=/field-trials/console \
   --out-dir /home/node/Remudero/state/field-trials/routing-daily
 }
@@ -154,7 +174,7 @@ else
     --env RMD_FIELD_TRIALS_REPO_ROOT=/home/node/Remudero/daemon-install \
     --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
     -c 'umask 077; exec "$@"' field-trials-refresh /usr/local/bin/node \
-    --import tsx scripts/private-field-trials-case-files.mjs
+    --import tsx "${CODE}scripts/private-field-trials-case-files.mjs"
   }
   collect_cases || CASE_EXIT=$?
   if [[ "$CASE_EXIT" != 0 ]]; then
@@ -175,8 +195,8 @@ if (( CREDENTIAL_EXIT != 0 )); then
   if (( ${#CONSENT_MOUNT[@]} > 0 )); then
     echo "field-trials-refresh: a consent override outside the core state cannot reach the offline fallback; release withheld" >&2
   fi
-  docker exec --workdir /home/node/Remudero/daemon-install remudero-daemon \
-    /bin/sh -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
+  docker exec ${CODE_ENV[@]+"${CODE_ENV[@]}"} --workdir /home/node/Remudero/daemon-install remudero-daemon \
+    /bin/sh -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
     --offline --ledger core=/home/node/Remudero/state --out-dir /home/node/Remudero/state/field-trials \
     ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_EXEC_ARG[@]+"${CONSENT_EXEC_ARG[@]}"} "${REFRESH_ARG[@]}"
   return $?
@@ -186,14 +206,14 @@ fi
 rm -f "$PRIVATE_OUT/weekly-site-input"
 ( set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
   > "$PRIVATE_OUT/weekly-site-input" ) || echo "field-trials-refresh: could not pass weekly site inputs" >&2
-docker run --rm --network host --volumes-from remudero-daemon "${OWN_TMP[@]}" \
+docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${CODE_ENV[@]}"} "${OWN_TMP[@]}" \
   --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
   ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \
   --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
   --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
-  -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
+  -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
   --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
   --ledger core=/home/node/Remudero/state --ledger site=/field-trials/site --ledger console=/field-trials/console \
   --out-dir /home/node/Remudero/state/field-trials \
@@ -205,16 +225,16 @@ if (( SNAPSHOT_EXIT != 0 )); then
   registry_shadow_observe field-trials core craigoley/remudero host "$CORE"
   RECORD_EXIT=0
   if (( CREDENTIAL_EXIT != 0 )); then
-    docker exec --workdir /home/node/Remudero/daemon-install remudero-daemon \
-      /bin/sh -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
+    docker exec ${CODE_ENV[@]+"${CODE_ENV[@]}"} --workdir /home/node/Remudero/daemon-install remudero-daemon \
+      /bin/sh -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
       --ledger core=/home/node/Remudero/state --out-dir /home/node/Remudero/state/field-trials \
       "${REFRESH_ARG[@]}" --refresh-step "snapshot=$SNAPSHOT_EXIT" --refresh-record-only || RECORD_EXIT=$?
   else
-  docker run --rm --network host --volumes-from remudero-daemon \
+  docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${CODE_ENV[@]}"} \
     --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
     --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
     --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
-    -c 'umask 077; exec "$@"' field-trials-refresh /home/node/Remudero/daemon-install/bin/rmd field-trials \
+    -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
     --ledger core=/home/node/Remudero/state --out-dir /home/node/Remudero/state/field-trials \
     "${REFRESH_ARG[@]}" --refresh-step "snapshot=$SNAPSHOT_EXIT" --refresh-record-only || RECORD_EXIT=$?
   fi

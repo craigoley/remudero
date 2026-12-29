@@ -11,10 +11,12 @@ import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { planDestinationRepository } from "./plan-destination.js";
+import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { targetProfileFor, targetProfiles, type SuiteRoot } from "./target-profiles.js";
-// Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
+// Re-export for scripts already importing the proof dialect here.
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
@@ -42,7 +44,7 @@ import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFe
 import { isInPlanScope } from "./plan-scope.js";
 import { recordNotesOnly } from "./record-notes.js";
 import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
-import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, loadPlanAtRefQuarantiningAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { sourceCanHoldTitle } from "./proof-test-titles.js";
@@ -88,13 +90,13 @@ import { ACCEPTANCE_BULLET_RE, type ProofSpan, type ReadCriterion } from "./body
 /** After green CI, a fresh read-only session judges proofs and posts `remudero-review` (MASTER-PLAN §12 rules 4/3B).
  * Semantics may only downgrade the pure {@link judgeReview} floor. See docs/forensics/review.md#second-pass-2026-09-06. */
 
-/** The commit-status context string the merge gate keys on. Never change casually. */
+/** Merge-gate status context; change only deliberately. */
 export const REVIEW_CONTEXT = "remudero-review";
 
 /** A judged success/failure or a load/harvest hold, posted as pending until review can complete. */
 export type ReviewState = "success" | "failure" | "pending";
 
-/** States the commit-status poster accepts. */
+/** Accepted posting states. */
 export type PostableReviewState = ReviewState;
 
 /** The sweep treats `error` as unreviewed. Only {@link retireSupersededReview} and {@link releaseWithheldReviewClaim} use it to end their own pending claims. */
@@ -120,8 +122,7 @@ export interface ReviewDecisionDigestInput extends ReviewTaskNarrativeInput {
   headSha: string;
   diff: string;
   report: string;
-  /** The full implement report is material only when supplied: preserving omission keeps legacy
-   * digest identities stable, while a current worker refusal cannot replay a prior clean verdict. */
+  /** Include supplied implement reports: omission preserves legacy digests; worker refusals cannot replay clean verdicts. */
   implementationReport?: string;
   promisedFollowUpObservation?: PromisedFollowUpObservation;
   sharedReviewHistory?: { failureIds: readonly string[]; revision?: string };
@@ -193,8 +194,7 @@ export function reviewTaskNarrative(task: ReviewTaskNarrativeInput): { design?: 
   };
 }
 
-/** Stable identity of the reviewer contract, independent of a PR head, diff, or prose report.
- * Reuse may only carry a verdict across a base move when this identity is unchanged. */
+/** Head-, diff- and report-independent contract identity. Base-move verdict reuse requires an unchanged identity. */
 export interface ReviewContractDigestInput extends ReviewTaskNarrativeInput {
   taskId: string;
   acceptance: readonly AcceptanceCriterion[];
@@ -229,8 +229,7 @@ export function reviewContractDigest(input: ReviewContractDigestInput): string {
   return `contract-v1:${createHash("sha256").update(encoded, "utf8").digest("hex")}`;
 }
 
-/** W1-T5714: recompute an untasked PR's review contract (deterministic and semantic forms) from its body; keep
- * the semantic form only when it equals the recorded digest, so an unchanged contract reuses. */
+/** W1-T5714: recompute untasked body contracts; reuse the semantic form only if its digest matches the recorded one. */
 export function bodyReviewContractDigest(input: {
   reviewLedgerKey: string;
   body: string;
@@ -255,8 +254,7 @@ export interface ReviewEvaluatorProvenance {
   servedModel: string | null;
   effort: string | null;
   sessionId: string | null;
-  /** W1-T4615: what the router selected and the assignment that recorded it. Optional because
-   * rows ledgered before it carry neither; `requestedModel` is the mount's ask, often an alias. */
+  /** W1-T4615: what the router selected and the assignment that recorded it. Optional because rows ledgered before it carry neither; `requestedModel` is the mount's ask, often an alias. */
   routedModel?: string | null;
   selectionAssignmentId?: string | null;
 }
@@ -309,14 +307,12 @@ export function lastReviewDecisionTerminal(
   return terminal;
 }
 
-/** W1-T2898: live-only, undeduplicated rows; callers discard torn/present metadata. The leaf reader
- * avoids status.ts's three import cycles (W1-T2895). */
+/** W1-T2898: live-only, undeduplicated rows; callers discard torn/present metadata. The leaf reader avoids status.ts's three import cycles (W1-T2895). */
 function readLiveLedgerRecords(ledgerPath: string): Array<Record<string, unknown>> {
   return readLedgerUnionRecordsSync(dirname(ledgerPath), { maxRotations: 0, dedupe: false }).rows;
 }
 
-/** W1-T16241: the decision locks each in-process review lane holds, so the sweep that gives a stuck review up can free them.
- *  Only the review's own settlement freed one before, and a review that never settles held its decision for good. */
+/** W1-T16241: track lane decision locks for sweep release; previously, a never-settling review held its lock forever. */
 const laneDecisionLocks = new WeakMap<AbortSignal, Set<ReviewStatusLockHandle>>();
 
 function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
@@ -329,8 +325,7 @@ function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
   return held;
 }
 
-/** Release every decision lock `lane`'s review holds and say how many. Each handle releases once, so the given-up review's
- *  own late release never removes the lock of the review that re-runs. */
+/** Release and count `lane`'s decision locks once; late settlement cannot release a replacement review's lock. */
 export function releaseLaneDecisionLocks(lane: AbortSignal | undefined): number {
   const held = [...(lane === undefined ? [] : laneDecisionLocks.get(lane) ?? [])];
   for (const lock of held) lock.release();
@@ -570,9 +565,7 @@ export type ProofSkipReason =
   | "forward-reference"
   | "proof-form";
 
-/** Only executed_fail and stale_self_path lower the floor. executed_pass overrides prose and executed_stale also passes at base.
- * not_yet_built requires a declared head-absent path. stale_self_path refuses a self-hit when the context declares another target.
- * base_unreadable marks a failed blob read. Load and sandbox startup failures are inconclusive. See docs/forensics/review.md. */
+/** Only executed_fail and stale_self_path lower the floor. executed_pass overrides prose and executed_stale also passes at base. not_yet_built requires a declared head-absent path. stale_self_path refuses a self-hit when the context declares another target. base_unreadable marks a failed blob read. Load and sandbox startup failures are inconclusive. See docs/forensics/review.md. */
 export type ProofExecOutcome =
   | "executed_pass"
   | "executed_fail"
@@ -988,9 +981,7 @@ export interface ReviewVerdict {
   instrumentEntanglementPolicy?: "advisory";
   /** Observed instrument and product paths, present only on entanglement. */
   instrumentEntanglementPaths?: { instrumentPaths: string[]; srcPaths: string[] };
-  /** SHIPS-UNWIRED advisory floor (W1-T322): never affects `state`; W1-T323 flips severity later. Kinds:
-   * unwired_export, inverse_scope, scope_violation (W1-T401), unresolved_task_scope (W1-T458). Escapes:
-   * `WIRED-AT: <file>::<symbol>` or `SHIPS-UNWIRED: <task-id>`. Fail closed; ledger `review.unwired_advisory`. */
+  /** SHIPS-UNWIRED advisory floor (W1-T322): never affects `state`; W1-T323 flips severity later. Kinds: unwired_export, inverse_scope, scope_violation (W1-T401), unresolved_task_scope (W1-T458). Escapes: `WIRED-AT: <file>::<symbol>` or `SHIPS-UNWIRED: <task-id>`. Fail closed; ledger `review.unwired_advisory`. */
   unwiredAdvisories?: UnwiredAdvisory[];
   /** Reachability scan count, or `null` when {@link scanUnreachedExports} did not run. */
   reachabilityScanned?: number | null;
@@ -1060,8 +1051,7 @@ const STOPWORDS = new Set([
   "per",
 ]);
 
-/** Tokenise for keyword matching so `maxTurns` ≡ `max_turns` ≡ `max-turns`. TRAP: split camelCase before
- * lowercasing (false-blocked #42, W1-T5). */
+/** Tokenise for keyword matching so `maxTurns` ≡ `max_turns` ≡ `max-turns`. TRAP: split camelCase before lowercasing (false-blocked #42, W1-T5). */
 function tokenize(s: string): string[] {
   return s
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2") // split camelCase: maxTurns → max Turns
@@ -1070,8 +1060,7 @@ function tokenize(s: string): string[] {
     .filter(Boolean);
 }
 
-/** Distinctive keywords of a proof: tokens ≥4 chars, not stopwords, not bare numbers. Placeholders
- *  like `<sha>` reduce to `sha` (len 3) and drop out, so template noise does not pollute the responsiveness check. */
+/** Proof keywords exclude stopwords, numbers and tokens under four characters, including placeholder noise such as `<sha>`. */
 function proofKeywords(proof: string): string[] {
   return [
     ...new Set(
@@ -1080,8 +1069,7 @@ function proofKeywords(proof: string): string[] {
   ];
 }
 
-/** Keyword coverage floor, not a semantic judge. TRAP: at 0.34 shared vocabulary passed by accident (W1-T219,
- * recon R-13(i)). */
+/** Keyword coverage floor, not a semantic judge. TRAP: at 0.34 shared vocabulary passed by accident (W1-T219, recon R-13(i)). */
 const MIN_COVERAGE = 0.6;
 
 // ── Test-theater detection over a unified diff ─────────────────────────────
@@ -1092,8 +1080,7 @@ function isTestPath(path: string): boolean {
 }
 
 const ASSERTION_RE = /\b(assert|expect|should)\b|\.(is|ok|equal|deepEqual|match|throws|rejects)\(/;
-/** A new test case declared on added lines, including `.only`/`.skip`/`.each`. Matches the call, not a variable
- * named `test`. */
+/** A new test case declared on added lines, including `.only`/`.skip`/`.each`. Matches the call, not a variable named `test`. */
 const TEST_DECLARATION_RE = /\b(?:test|it|describe)\s*(?:\.\w+)?\s*\(/;
 /** A declaration's callee and LITERAL title. `describe.each([…])(…)` or `test(name, …)` has no literal title here. */
 export const TEST_DECLARATION_TITLE_RE = /\b(test|it|describe)\s*(?:\.\w+)?\s*\(\s*(["'`])((?:\\.|(?!\2)[^\\])*)\2/;
@@ -1202,22 +1189,18 @@ export interface WhitelistedProof {
   /** `kind==="test"` compiled from a bare test name (`--test-name-pattern`, W1-T72). TRAP: zero matches still
    * exit 0, so {@link execWhitelistedProof} must count it as FAIL. */
   nameFiltered?: boolean;
-  /** True only for the legacy fenced grep (W1-T2294), whose author picks the flags; the dialect form's argv is
-   * fixed BRE. */
+  /** True only for the legacy fenced grep (W1-T2294), whose author picks the flags; the dialect form's argv is fixed BRE. */
   authorSelectedArgv?: boolean;
   minMatches?: number;
-  /** W1-T15604: true for a `grep-absent: <pattern> in <path>` proof — compiled to the SAME `["-arn", "--", pattern, path]`
-   *  argv as `grep:`, but {@link execWhitelistedProof} passes it only when the pattern occurs ZERO times in the file. */
+  /** W1-T15604: `grep-absent:` uses `grep:` argv `["-arn", "--", pattern, path]`; {@link execWhitelistedProof} requires zero matches. */
   absent?: boolean;
-  /** The default executor's actual `grep -arn` match lines for a house-dialect `grep:` proof, after any
-   *  reviewer-owned filtering. Injected executors may omit it, keeping their pass/fail contract unchanged. */
+  /** Default executor's filtered house-dialect `grep -arn` matches; optional for injected executors without changing pass/fail semantics. */
   matchedLines?: string[];
   /** A runner resolved against the checkout being proved (Vitest is pinned there); node needs no entry. */
   runner?: "vitest";
   /** (W1-T10675) How the last owned Vitest cache for this proof was released; absent when none was made. */
   proofCacheRelease?: ProofCacheRelease;
-  /** W1-T18663: every test folder a bare title is searched in, set only when the target registers more than one; the
-   *  argv then ends with exactly these. Read through {@link proofTestRoots}. */
+  /** W1-T18663: multiple registered search roots, appended exactly to argv; read via {@link proofTestRoots}. */
   testRoots?: readonly string[];
   /** Test files named by the PR diff; used to focus a bare title when its source is known. */
   diffTestFiles?: readonly string[];
@@ -1227,8 +1210,7 @@ export interface WhitelistedProof {
   failureOutput?: string;
   /** Just the output tail of a run graded `"fail"` (no argv/exit header) — {@link recordFailureTail} writes it. */
   failureTail?: string;
-  /** W1-T15302: true when a node:test run graded `"fail"` printed a complete summary naming no failing test and at
-   *  least one cancelled one (a timeout or abort), read from its full output by {@link classifyPreflightOutput}. */
+  /** W1-T15302: failed node:test run with a complete summary, zero failures and ≥1 cancellation (timeout/abort); {@link classifyPreflightOutput} reads full output. */
   cancellationOnly?: boolean;
   /** Actual executor readings, retained when its result or error is replayed. */
   executionLoad?: ProofLoadRecord;
@@ -1245,15 +1227,13 @@ export interface WhitelistedProof {
 
 const TEST_PATH_RE = /\btest\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?\b/;
 
-/** A resolved canonical target repo: both fields, never a bare name (W1-T1062). Callers resolve it; this module
- * does not re-parse. */
+/** A resolved canonical target repo: both fields, never a bare name (W1-T1062). Callers resolve it; this module does not re-parse. */
 export interface SuiteRegistryTarget {
   readonly owner: string;
   readonly repo: string;
 }
 
-/** W1-T3178: roots for a call naming no target: this repo's suite, independent of registry lookup (W1-T3525).
- * Named targets read `contracts/target-profiles.json` (W1-T15818). */
+/** W1-T3178: roots for a call naming no target: this repo's suite, independent of registry lookup (W1-T3525). Named targets read `contracts/target-profiles.json` (W1-T15818). */
 const SUITE_ROOTS = [{ root: "test/", runner: "node" }] satisfies readonly SuiteRoot[];
 
 /** Whether `roots` is the default's shape, which takes the default's path matcher and node bare-title arm. */
@@ -1262,8 +1242,7 @@ function isDefaultSuite(roots: readonly SuiteRoot[]): boolean {
   return rest.length === 0 && only?.root === "test/" && only.runner === "node" && only.configPath === undefined;
 }
 
-/** W1-T14915 — the registered target carrying this repository name, read from the registry itself and never from a
- *  checkout's origin; `undefined` when no entry, or more than one, carries the name. */
+/** W1-T14915: registry target with this repository name, never checkout origin; missing or ambiguous names yield `undefined`. */
 export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undefined {
   const hits = targetProfiles().filter((e) => e.repo === repo);
   return hits.length === 1 ? { owner: hits[0]!.owner, repo: hits[0]!.repo } : undefined;
@@ -1271,22 +1250,19 @@ export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undef
 
 const TEST_PATH_EXACT_RE = /^(?:test|apps\/dashboard\/src)\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
-/** Structurally total for this classifier: a match is path-shaped. Undeclared roots are refused before title
- * matching, where paths such as `src/foo.test.ts` silently matched zero (W1-T3073). */
+/** Structurally total for this classifier: a match is path-shaped. Undeclared roots are refused before title matching, where paths such as `src/foo.test.ts` silently matched zero (W1-T3073). */
 const TEST_PATH_SHAPED_RE = /^[\w./-]+\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FILE_SUFFIX_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const LITERAL_NODE_TEST_ARG = "--rmd-literal-node-test";
 const VITEST_PATH_META = /[\[\]*?(){}\\]/;
 
-/** Registered suite roots of a target, or `undefined` if unregistered (W1-T3525: refuse, don't inherit). No
- * target = legacy default, this repo's roots. */
+/** Registered suite roots of a target, or `undefined` if unregistered (W1-T3525: refuse, don't inherit). No target = legacy default, this repo's roots. */
 function suiteRootsFor(target: SuiteRegistryTarget | undefined): readonly SuiteRoot[] | undefined {
   if (!target) return SUITE_ROOTS;
   return targetProfileFor(target.owner, target.repo)?.suiteRoots;
 }
 
-/** The suite root a declared path sits under, or `undefined` when it sits under none — within the
- *  ALREADY-RESOLVED `roots` list, never re-resolving the target. */
+/** Containing root from resolved `roots`, or `undefined`; never re-resolve the target. */
 function suiteRootFor(path: string, roots: readonly SuiteRoot[]): SuiteRoot | undefined {
   return roots.find((r) => path.startsWith(r.root));
 }
@@ -1297,8 +1273,7 @@ function suitePathExactRe(roots: readonly SuiteRoot[]): RegExp {
   return new RegExp(`^(?:${alt})/[\\w./-]+\\.(?:test|spec)\\.[cm]?[jt]sx?$`);
 }
 
-/** The exact-path matcher for a resolved root set — the module-level literal for the default
- *  (remudero) roots, a freshly built one otherwise, so the hot path never allocates a new RegExp. */
+/** Resolved-root exact-path matcher; default remudero roots reuse the module literal to avoid hot-path RegExp allocation. */
 function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
   return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
@@ -1309,13 +1284,11 @@ export function pinnedVitestCli(cwd: string): string {
   return join(cwd, "node_modules", "vitest", "vitest.mjs");
 }
 
-/** W1-T3073: `<test path>::<suffix>` is neither `unit test:` form; it was name-filtered to zero tests (W1-T3071).
- * Returns `null` so `proofDialectViolations` blocks it as `proof-dialect`. */
+/** W1-T3073: `<test path>::<suffix>` is neither `unit test:` form; it was name-filtered to zero tests (W1-T3071). Returns `null` so `proofDialectViolations` blocks it as `proof-dialect`. */
 const TEST_PATH_TITLE_SEPARATOR_RE = /^(test\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)::([\s\S]*)$/;
 const GREP_FENCE_RE = /`(grep\s+[^`]+)`/;
 const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
-/** The house-dialect PREFIXES a proof is WRITTEN in when it is meant to be mechanically checked (W1-T72). Matched
- *  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
+/** Mechanical proof prefixes (W1-T72): match leading text only, never mid-sentence dialect mentions. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
 /** `grep-absent: <pattern> in <path>` (W1-T15604): `grep:`'s parse, inverted verdict — it passes only on ZERO matches. */
 function matchGrepAbsent(text: string): RegExpMatchArray | null {
@@ -1327,31 +1300,28 @@ const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
  * parseWhitelistedProof} always refuses it; task-linter.ts owns its `verify:human` legality. */
 const DIALECT_DEMO_RE = /^demonstration:\s*(.+)$/i;
 
-/** A code span wrapping the whole string: matched backtick runs at both ends only (`\1`); interior backticks
- * untouched. */
+/** Whole-string code span with matching end backtick runs (`\1`); preserve interior backticks. */
 const WRAPPING_CODE_SPAN_RE = /^(`+)\s*([\s\S]*?)\s*\1$/;
 
-/** Unwrap a whole-string code span, once. Returns the input unchanged when it is not wrapped. */
+/** Unwrap one whole-string code span; otherwise preserve input. */
 function stripCodeSpan(s: string): string {
   const m = s.match(WRAPPING_CODE_SPAN_RE);
   return m ? m[2].trim() : s;
 }
 
-/** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
+/** Legacy worker-repair proof labels, before tracked-file support. */
 export function isLegacyDialectPrefixed(proof: string): boolean {
   const text = proof.trim();
   return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || matchGrepAbsent(text) !== null || DIALECT_DEMO_RE.test(text);
 }
 
-/** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
+/** Leading dialect label; keeps bare proofs on their fast path. */
 function matchesDialectPrefix(s: string): boolean {
   return isLegacyDialectPrefixed(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
 }
-/** The project's own `test` script glob (package.json) — reused verbatim so a
- * name-filtered run scopes to exactly the suite `npm test` would run. */
+/** Reuse package.json's test glob verbatim: filtered runs must search the same suite as `npm test`. */
 const TEST_GLOB = "test/**/*.test.ts";
-/** Per-process temp-dir reaper (W1-T131) on every `node --test` spawn; must follow `--import tsx`. TRAP: omitted,
- * leaks ENOSPC-crash-looped the daemon (fb-1785807201821-e4c9dc). */
+/** Per-process temp-dir reaper (W1-T131) on every `node --test` spawn; must follow `--import tsx`. TRAP: omitted, leaks ENOSPC-crash-looped the daemon (fb-1785807201821-e4c9dc). */
 const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
 /** node's test name filter flag, written by {@link nameFilterArgs}. */
 const NAME_FILTER_FLAG = "--test-name-pattern";
@@ -1361,14 +1331,12 @@ export function isDialectPrefixed(proof: string): boolean {
   return matchesDialectPrefix(proof.trim());
 }
 
-/** True when a proof's TEXT is written in the `demonstration:` dialect (W1-T277) — the single source of truth
- *  task-linter.ts imports rather than redeclaring {@link DIALECT_DEMO_RE}, so its legality check cannot drift. */
+/** W1-T277: shared `demonstration:` classifier; task-linter.ts imports it to avoid dialect-check drift. */
 export function isDemonstrationProof(proof: string): boolean {
   return DIALECT_DEMO_RE.test(proof.trim());
 }
 
-/** `grep:`/`unit test:` label present; meaningful only for a refused proof, marking `dialect-parse-error`
- * (W1-T305). */
+/** `grep:`/`unit test:` label present; meaningful only for a refused proof, marking `dialect-parse-error` (W1-T305). */
 function isMalformedDialectProof(proof: string): boolean {
   const trimmed = proof.trim();
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
@@ -1384,11 +1352,9 @@ function bareDialectProof(item: string): string {
     : "";
 }
 
-/** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside,
- * em/en dash, ellipsis. Any one marks a body as PROSE, not a plain title. */
+/** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside, em/en dash, ellipsis. Any one marks a body as PROSE, not a plain title. */
 const PROSE_PUNCTUATION_RE = /[,;:()]|--|—|–|\.\.\./;
-/** Above this length a body reads as a description, not a plausible bare
- * test title, regardless of punctuation (a title this long is prose). */
+/** Longer bodies are prose regardless of punctuation. */
 const BARE_TEST_NAME_MAX_LEN = 60;
 
 /** Does a name-filtered body read as long prose (W1-T161, #349)? {@link certainHeadRefusals} skips such. TRAP:
@@ -1399,22 +1365,19 @@ export function looksLikeProseDescription(body: string): boolean {
   return PROSE_PUNCTUATION_RE.test(trimmed);
 }
 
-/** Only multi-clause narratives (two commas, or `"; "` plus a comma) may yield `prose-no-match` (W1-T14715).
- * Task-id prefixes always indicate titles (W1-T18867). Keep in sync with task-linter.ts's `looksLikeScenarioNarrative`. */
+/** Only multi-clause narratives (two commas, or `"; "` plus a comma) may yield `prose-no-match` (W1-T14715). Task-id prefixes always indicate titles (W1-T18867). Keep in sync with task-linter.ts's `looksLikeScenarioNarrative`. */
 function readsAsScenarioNarrative(body: string): boolean {
   if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false; // W1-T18867: a leading task id makes it one title
   const commas = (body.match(/,/g) ?? []).length;
   return commas >= 2 || (body.includes("; ") && commas >= 1);
 }
 
-/** Split a `grep:` body at the last `in` followed by a path-like token; no split means no target and refusal
- * (W1-T219). */
+/** Split a `grep:` body at the last `in` followed by a path-like token; no split means no target and refusal (W1-T219). */
 const DIALECT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
 const CHECKOUT_GREP_PATH_RE = /^(.*?)\s+in\s+(\S+)$/i;
 export const GREP_MIN_MATCHES_RE = /\s+>=\s*(\d+)$/;
 
-/** (R-12) What a `grep:` proof may target, quoted by the parser, `rmd check-proof` and task-linter
- * `proof-grep-safety`. */
+/** (R-12) What a `grep:` proof may target, quoted by the parser, `rmd check-proof` and task-linter `proof-grep-safety`. */
 export const GREP_PROOF_FILE_TARGET_REQUIREMENT =
   "a `grep:` proof must name a FILE (a path whose final segment carries an extension, e.g. " +
   "src/lib/plan.ts) — a directory target is not a proof of anything specific";
@@ -1481,7 +1444,11 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   }
   if (minimum && Number(minimum[1]) === 0) return "the minimum match count must be a positive integer";
   const withPath = trimmed.slice(0, minimum?.index).match(readTargetKind ? CHECKOUT_GREP_PATH_RE : DIALECT_GREP_PATH_RE);
-  if (!withPath) return "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  if (!withPath) {
+    return absent
+      ? "a `grep-absent:` proof needs an explicit `in <path>` clause naming the file to search"
+      : "no `in <path>` clause — a `grep:` proof needs an explicit file target (W1-T219)";
+  }
   const path = withPath[2];
   if (path.includes("..")) return `target \`${path}\` traverses out of the checkout (\`..\`)`;
   if (isAbsolute(path)) return `target \`${path}\` is an absolute path — a proof may only read files the PR head contains`;
@@ -1490,8 +1457,7 @@ export function explainGrepProofRefusal(proof: string, readTargetKind?: GrepProo
   return parsedGrepTargetRefusal(path, readTargetKind);
 }
 
-/** Why a `unit test:` body failed to parse, for `rmd check-proof` and the task linter (W1-T3073); `undefined`
- * when it parses or isn't `unit test:`. */
+/** Why a `unit test:` body failed to parse, for `rmd check-proof` and the task linter (W1-T3073); `undefined` when it parses or isn't `unit test:`. */
 export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistryTarget): string | undefined {
   const m = proof.trim().match(/^unit test:\s*([\s\S]*)$/i);
   if (!m) return undefined;
@@ -1576,22 +1542,19 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader, 
   return proof;
 }
 
-/** Target path of a house-dialect `grep:` proof (W1-T2737); `undefined` otherwise (the legacy fenced form is
- * already engine-ambiguous). */
+/** Target path of a house-dialect `grep:` proof (W1-T2737); `undefined` otherwise (the legacy fenced form is already engine-ambiguous). */
 function dialectGrepTargetPath(w: WhitelistedProof): string | undefined {
   if (w.kind !== "grep" || w.authorSelectedArgv === true) return undefined;
   if (w.args.length !== 4 || w.args[0] !== "-arn" || w.args[1] !== "--") return undefined;
   return w.args[3];
 }
 
-/** W1-T3208: a self-targeting grep proof first matches its own criterion line. Matches only the exact
- * reconstructed `<pattern> in <path>` for this proof, never a neighbour's (W1-T2983). */
+/** W1-T3208: a self-targeting grep proof first matches its own criterion line. Matches only the exact reconstructed `<pattern> in <path>` for this proof, never a neighbour's (W1-T2983). */
 function dialectGrepSelfLineRe(pattern: string, path: string): RegExp {
   return new RegExp(`${escapeRegExp(pattern)}\\s+in\\s+${escapeRegExp(path)}`, "i");
 }
 
-/** W1-T3208: apply self-line exclusion only to plan shards; legacy monolith retirement records in
- * `plan/tasks.yaml` still depend on the unfiltered run. */
+/** W1-T3208: apply self-line exclusion only to plan shards; legacy monolith retirement records in `plan/tasks.yaml` still depend on the unfiltered run. */
 function dialectGrepSelfLineFilteringApplies(path: string): boolean {
   return /^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(path);
 }
@@ -1634,8 +1597,7 @@ function dialectGrepMatchedLineIsComment(line: string, path?: string): boolean {
 interface MatchedLineCommentContext {
   pattern: string;
   fileText: string;
-  /** The matched file's repo-relative path. Its extension picks the comment grammar
-   *  (W1-T10372); omitted, the legacy JavaScript reading applies. */
+  /** The matched file's repo-relative path. Its extension picks the comment grammar  (W1-T10372); omitted, the legacy JavaScript reading applies. */
   path?: string;
 }
 
@@ -1706,8 +1668,7 @@ function commentMaskByLine(fileText: string, grammar: CommentGrammar = "js"): bo
 /** A block-scalar header (`key: |`, `- >-`, `|2+`) at the end of a line's non-comment text. */
 export const YAML_BLOCK_SCALAR_HEADER_RE = /(?:^|\s)[|>][-+1-9]{0,2}$/;
 
-/** YAML comments: `#` at line start or after whitespace, unless inside a quoted or block scalar. A quote opens a
- * scalar only where one may start (`it's` opens nothing). */
+/** YAML comments: `#` at line start or after whitespace, unless inside a quoted or block scalar. A quote opens a scalar only where one may start (`it's` opens nothing). */
 function yamlCommentMaskByLine(lines: readonly string[]): boolean[][] {
   const masks: boolean[][] = [];
   let quote: '"' | "'" | undefined;
@@ -1832,8 +1793,7 @@ export function isRefusalAmendmentMarkerProof(pattern: string, path: string): bo
   return /^plan\/tasks\.d\/(?:[^/]+\/)*[^/]+\.ya?ml$/.test(path) && REFUSAL_AMENDMENT_MARKER_PROOF.test(pattern);
 }
 
-/** A grep proof that can only certify comments (review: `executed_stale`): its pattern opens with the
- *  path's comment opener, or every line it matches in `fileText` is a comment. */
+/** A grep proof that can only certify comments (review: `executed_stale`): its pattern opens with the  path's comment opener, or every line it matches in `fileText` is a comment. */
 export function grepProofCanOnlyCertifyComments(pattern: string, path: string, fileText?: string): boolean {
   if (isRefusalAmendmentMarkerProof(pattern, path)) return false;
   const literal = pattern.replace(/^[\s"'`]+/, "");
@@ -1862,8 +1822,7 @@ function matchedLineCommentContext(w: WhitelistedProof, cwd: string): MatchedLin
   return existsSync(fullPath) ? { pattern: w.args[2]!, fileText: readFileSync(fullPath, "utf8"), path } : undefined;
 }
 
-/** Compile a `unit test:` body (exact path or bare name) against the target's registered roots (W1-T3525). No
- * target = legacy default, unchanged; an unprofiled target refuses. */
+/** Compile a `unit test:` body (exact path or bare name) against the target's registered roots (W1-T3525). No target = legacy default, unchanged; an unprofiled target refuses. */
 function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile = false): WhitelistedProof | null {
   const trimmed = body.trim();
   if (!trimmed) return null;
@@ -1943,8 +1902,7 @@ function parseTestTarget(body: string, target?: SuiteRegistryTarget, encodedFile
   };
 }
 
-/** node's name filter. A dash-leading pattern must be one argv value (W1-T17454), else node refuses the run;
- * others keep the two-value form. */
+/** node's name filter. A dash-leading pattern must be one argv value (W1-T17454), else node refuses the run; others keep the two-value form. */
 function nameFilterArgs(pattern: string): string[] {
   return pattern.startsWith("-") ? [`${NAME_FILTER_FLAG}=${pattern}`] : [NAME_FILTER_FLAG, pattern];
 }
@@ -2025,8 +1983,7 @@ export const PROOF_DIALECT = {
   },
 } as const;
 
-/** Tokenise a fenced shell-like command, honoring simple `"…"` / `'…'` quoting. No
- * escape sequences (a proof needing one is simply not whitelisted — fine). */
+/** Tokenise a fenced shell-like command, honoring simple `"…"` / `'…'` quoting. No escape sequences (a proof needing one is simply not whitelisted — fine). */
 function tokenizeFenced(s: string): string[] {
   const tokens: string[] = [];
   const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
@@ -2035,8 +1992,7 @@ function tokenizeFenced(s: string): string[] {
   return tokens;
 }
 
-/** Diagnostic cap reason (pure). Trap: telling these apart externally cost a full recon (#1037, #1057). See
- * docs/forensics/review.md. */
+/** Diagnostic cap reason (pure). Trap: telling these apart externally cost a full recon (#1037, #1057). See docs/forensics/review.md. */
 export function cappedReason(
   criteria: ReadonlyArray<Pick<CriterionVerdict, "proof_exec" | "proof_skip">>,
 ): string | undefined {
@@ -2052,12 +2008,11 @@ export function cappedReason(
     .join(",");
 }
 
-/** Exactly delimiter-wrapped `grep:` pattern (W1-T2544): without `-F` the delimiters become required text. Only a
- * simple matching pair. Traps: #3356, #3413. */
+/** Detect a simple matching pair of delimiters around a `grep:` pattern, with an optional trailing comma. */
 export function wrappedGrepPattern(proof: string): { delimiter: string; bare: string } | undefined {
   const m = /^\s*grep:\s*(.+?)\s+in\s+\S+\s*$/.exec(proof ?? "");
   if (!m) return undefined;
-  const pattern = m[1].trim();
+  const pattern = m[1].trim().replace(/,$/, "");
   for (const d of ["`", '"', "'"]) {
     if (pattern.length > 2 && pattern.startsWith(d) && pattern.endsWith(d)) {
       const bare = pattern.slice(1, -1);
@@ -2135,8 +2090,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   return null;
 }
 
-/** The test path a proof cites when the basename fallback may resolve it (W1-T9860): whole-file node `unit test:`
- * or a grep target under test/. */
+/** The test path a proof cites when the basename fallback may resolve it (W1-T9860): whole-file node `unit test:` or a grep target under test/. */
 function citedTestPath(w: WhitelistedProof): string | undefined {
   if (w.kind === "test") return w.nameFiltered || w.runner === "vitest" ? undefined : w.label;
   const target = dialectGrepTargetPath(w);
@@ -2173,8 +2127,7 @@ export function resolveProofTestPath(
   return { proof: rewritten, cited, resolution, note: basenameResolutionNote(cited, resolution.path) };
 }
 
-/** Injectable executor. `"no-match"` (name-filtered only) means zero tests matched; the caller degrades it to
- * `not_executable`. */
+/** Injectable executor. `"no-match"` (name-filtered only) means zero tests matched; the caller degrades it to `not_executable`. */
 export type ProofResult = "pass" | "fail" | "no-match" | "cannot-load";
 export type ProofExecutor = (whitelisted: WhitelistedProof, cwd: string) => "pass" | "fail" | "no-match";
 export class ProofCannotLoadError extends RmdError {
@@ -2223,12 +2176,10 @@ export function resetBrowserPreflightForTests(from: string = import.meta.url): v
   browserPreflightPending = undefined;
 }
 
-/** The ONE process spawn a proof execution performs — the test/grep run itself. Injectable so a test can prove, by
- * COUNTING, that a fast-failed proof never spawns the runner at all; timing would only prove it was quick. */
+/** The ONE process spawn a proof execution performs — the test/grep run itself. Injectable so a test can prove, by COUNTING, that a fast-failed proof never spawns the runner at all; timing would only prove it was quick. */
 export type ProofSpawner = (command: string, args: readonly string[], cwd: string, timeoutMs: number) => string;
 
-/** The only env vars passed to a proof child (W1-T499); everything else, including every `RMD_*`, is excluded so
- * reviewer and CI agree. `GIT_CONFIG_*` and `GIT_TERMINAL_PROMPT` are deliberate (test/entrypoint-boot.test.ts). */
+/** The only env vars passed to a proof child (W1-T499); everything else, including every `RMD_*`, is excluded so reviewer and CI agree. `GIT_CONFIG_*` and `GIT_TERMINAL_PROMPT` are deliberate (test/entrypoint-boot.test.ts). */
 export const PROOF_ENV_ALLOWLIST = [
   "PATH",
   "HOME",
@@ -2268,8 +2219,7 @@ export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.P
 /** The Linux runner a proof child starts under (W1-T6124). */
 export const PROOF_SANDBOX_BINARY = "bwrap";
 
-/** W1-T18428: `1` when the caller's result counts only for sandboxed proofs. A proof whose sandbox can't start is then
- *  not run at all, instead of being run without one. GitHub's proof check sets it for the checks it starts. */
+/** W1-T18428: `1` when the caller's result counts only for sandboxed proofs. A proof whose sandbox can't start is then  not run at all, instead of being run without one. GitHub's proof check sets it for the checks it starts. */
 export const PROOF_SANDBOX_REQUIRED_ENV = "RMD_PROOF_SANDBOX_REQUIRED";
 
 /** Host runtime roots bound read-only into a proof sandbox, the same set the open-weight check sandbox binds. */
@@ -2293,16 +2243,14 @@ const PROOF_SANDBOX_ETC = [
  *  {@link ReviewVerdict.proofSandboxDegraded} records the degraded reason, never silently claiming containment. */
 export type ProofSandboxStatus = { mode: "bwrap"; binary: string } | { mode: "unsandboxed"; reason: string } | { mode: "unavailable"; reason: string };
 
-/** A sandbox that could not start for THIS proof. Unit-test proofs are `inconclusive_load`; other proofs remain
- *  `not_executable`: the proof's code was not run, so nothing was learned about the criterion. */
+/** A sandbox that could not start for THIS proof. Unit-test proofs are `inconclusive_load`; other proofs remain  `not_executable`: the proof's code was not run, so nothing was learned about the criterion. */
 export class ProofSandboxUnavailableError extends RmdError {
   constructor(readonly sandboxReason: string, readonly startFailure?: SandboxStartFailure) {
     super("usage", GENERIC_EXIT_CODE, `proof sandbox could not start: ${sandboxReason}`, { sandboxReason });
   }
 }
 
-/** W1-T15100: evidence from a failed sandbox start check (real argv around node; intermittent, about 13% on
- * 2026-11-27, cause unknown). */
+/** W1-T15100: evidence from a failed sandbox start check (real argv around node; intermittent, about 13% on 2026-11-27, cause unknown). */
 export interface SandboxStartFailure {
   stderr: string;
   exitCode: number | null;
@@ -2332,8 +2280,7 @@ export function sandboxStartFailureOf(error: unknown): SandboxStartFailure | und
   return error instanceof ProofSandboxUnavailableError ? error.startFailure : undefined;
 }
 
-/** The proof's cwd no longer exists (W1-T7822), named before spawn so it isn't misread as a missing sandbox;
- * graded `not_executable` / `cwd-missing`. */
+/** The proof's cwd no longer exists (W1-T7822), named before spawn so it isn't misread as a missing sandbox; graded `not_executable` / `cwd-missing`. */
 export class ProofCwdMissingError extends RmdError {
   constructor(readonly missingCwd: string) {
     super("usage", GENERIC_EXIT_CODE, `proof cwd no longer exists: ${missingCwd}`, { missingCwd });
@@ -2364,8 +2311,7 @@ function spawnFailureText(error: unknown): string {
   return line.trim().slice(0, 160);
 }
 
-/** Once per process: can proofs run under bwrap? Off Linux the review runs degraded. Linux probes the real argv
- * around node. */
+/** Once per process: can proofs run under bwrap? Off Linux the review runs degraded. Linux probes the real argv around node. */
 export function probeProofSandbox(
   platform: NodeJS.Platform = process.platform,
   exec: typeof execFileSync = execFileSync,
@@ -2419,8 +2365,7 @@ function isWithin(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith(pathSep) ? root : `${root}${pathSep}`);
 }
 
-/** The git directories a checkout's own `git` calls need: a worktree's private gitdir and the shared common dir it
- *  names. Read by OPENING `.git` once (EISDIR means an ordinary clone), never by a stat-then-read pair. */
+/** The git directories a checkout's own `git` calls need: a worktree's private gitdir and the shared common dir it  names. Read by OPENING `.git` once (EISDIR means an ordinary clone), never by a stat-then-read pair. */
 export function proofCheckoutGitDirs(cwd: string): { common?: string; worktree?: string } {
   const dotGit = join(cwd, ".git");
   let text: string;
@@ -2442,8 +2387,7 @@ export function proofCheckoutGitDirs(cwd: string): { common?: string; worktree?:
   return existsSync(worktree) ? { common, worktree } : {};
 }
 
-/** Where a checkout's `node_modules` really lives, plus package and .bin links out of that install.
- *  The tsc adapter's single imported helper is code too; its owning checkout stays hidden. */
+/** Where a checkout's `node_modules` really lives, plus package and .bin links out of that install.  The tsc adapter's single imported helper is code too; its owning checkout stays hidden. */
 export function proofLinkedModuleRoots(cwd: string): string[] {
   let target: string;
   try {
@@ -2479,8 +2423,7 @@ export function proofLinkedModuleRoots(cwd: string): string[] {
   return [...new Set(roots)];
 }
 
-/** Intermediate `node_modules` links (worktree -> engine tree -> canonical) must be bound read-only or the
- * checkout link dangles. */
+/** Intermediate `node_modules` links (worktree -> engine tree -> canonical) must be bound read-only or the checkout link dangles. */
 function intermediateModuleLinks(start: string, target: string, checkout: string): string[] {
   const hops: string[] = [];
   const seen = new Set<string>([start]);
@@ -2616,8 +2559,7 @@ function privateProofTmp(home: string): string {
   }
 }
 
-/** bwrap argv ending in `--`. Writable: checkout, HOME, worktree gitdir. Read-only: runtime, git common dir
- * (config masked), node_modules targets, browsers. Daemon HOME, state and App key are not mounted. */
+/** bwrap argv ending in `--`. Writable: checkout, HOME, worktree gitdir. Read-only: runtime, git common dir (config masked), node_modules targets, browsers. Daemon HOME, state and App key are not mounted. */
 export function proofSandboxArgv(input: ProofSandboxArgvInput): string[] {
   const env = input.env ?? process.env;
   const cwd = realpathSync(input.cwd);
@@ -2692,8 +2634,7 @@ export function proofSandboxArgv(input: ProofSandboxArgvInput): string[] {
   ];
 }
 
-/** The proof child's env uses its owned HOME for temporary writes, never a parent's TMPDIR.
- *  The browser cache remains pinned to the reviewer's installation. */
+/** The proof child's env uses its owned HOME for temporary writes, never a parent's TMPDIR.  The browser cache remains pinned to the reviewer's installation. */
 export function proofChildEnv(home: string, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
     ...buildProofEnv(parent),
@@ -2890,8 +2831,7 @@ function spawnPreparedProofSync(child: PreparedProofChild, cwd: string, timeoutM
   });
 }
 
-/** Match execFileSync's error shape so the shared proof classifier sees identical outcomes. W1-T9651: `timeout` is a
- *  loop-available budget, and a child stopped at it is a failure even when it exits 0 after the signal. */
+/** Match execFileSync's error shape so the shared proof classifier sees identical outcomes. W1-T9651: `timeout` is a  loop-available budget, and a child stopped at it is a failure even when it exits 0 after the signal. */
 function execFileAsync(
   command: string,
   args: readonly string[],
@@ -2934,8 +2874,7 @@ export interface ProofReview { runId: string; prUrl: string }
 /** W1-T18395: that review, carried to the waits of each proof it starts. */
 const proofReview = new AsyncLocalStorage<ProofReview>();
 
-/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total.
- *  W1-T18395: it carries the review's own run id and pull request; a proof with no known review keeps the shared id. */
+/** W1-T15002: each wait is ledgered under the review lane's sender, SWEEP, and added to the reviews' wait total.  W1-T18395: it carries the review's own run id and pull request; a proof with no known review keeps the shared id. */
 export function recordProofCpuWait(step: string, fields: Record<string, unknown>): void {
   if (step === PROOF_CPU_ADMISSION_WAIT_STEP && typeof fields.wait_ms === "number") proofCpuWaitMs += fields.wait_ms;
   try {
@@ -2946,9 +2885,7 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   }
 }
 
-/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` when the wait
- *  starts, with the slot's holders. W1-T18395: the row that ends it, with `waitedMs`: this one, or the printed `acquired`.
- *  A proof that got a slot at once writes none. */
+/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` records initial holders. W1-T18395: this row or printed `acquired` ends the wait with `waitedMs`. Immediate acquisition writes none. */
 const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.wait_bound_exceeded"]);
 
 /** The pull request a proof runs for: its review's, else its lane's. */
@@ -2970,8 +2907,7 @@ function logProofSlotWait(line: string, checkout: string): void {
   if (step === "test_slot.acquired") recordProofCpuWait(step, { ...fields, checkout, pr_url: proofPrUrl() });
 }
 
-/** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs
- *  of one review wait side by side, so adding up their own waits could count more time than the review took. */
+/** The time a review stands still: at least one of its proofs waits for a CPU place or a test slot, and none runs. Proofs  of one review wait side by side, so adding up their own waits could count more time than the review took. */
 class ReviewProofWaits {
   private readonly proofs = { waiting: 0, running: 0 };
   private sinceMs: number | undefined;
@@ -3000,15 +2936,13 @@ export function reviewProofWaits(): ReviewProofWaits | undefined {
   return proofWaits.getStore();
 }
 
-/** W1-T18587: the dialect's own grep over one regular file. It costs a fraction of a second, so it takes no CPU place:
- *  one waited 27 minutes behind long test runs. A folder search or an argv its author chose can cost more, and waits. */
+/** W1-T18587: the dialect's own grep over one regular file. It costs a fraction of a second, so it takes no CPU place:  one waited 27 minutes behind long test runs. A folder search or an argv its author chose can cost more, and waits. */
 function searchesOneFile(command: string, args: readonly string[], cwd: string): boolean {
   return command === "grep" && args.length === 4 && args[0] === "-arn" && args[1] === "--" &&
     statSync(join(cwd, args[3]!), { throwIfNoEntry: false })?.isFile() === true;
 }
 
-/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs
- *  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
+/** The async spawner every review proof runs through; `admit` is the host-wide CPU admission (W1-T15002). A proof that needs  a test slot too takes both at once through `cpuLine` (W1-T18129), so it holds neither while it waits for the other. */
 export function asyncProofSpawnerWith(admit: (signal?: AbortSignal) => Promise<ProofCpuAdmission>, cpuLine?: () => ProofCpuLine): AsyncProofSpawner {
   return async (command, args, cwd, timeoutMs, timedChild, signal) => {
     signal?.throwIfAborted();
@@ -3058,8 +2992,7 @@ async function spawnPreparedProofAsync(command: string, args: readonly string[],
   }
 }
 
-/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a
- *  review no sweep admitted has none, so its proofs count from its start. */
+/** W1-T18129: a proof's turn for CPU counts from its review's admission, and its rows name the pull request. W1-T18450: a  review no sweep admitted has none, so its proofs count from its start. */
 function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
   const prUrl = proofPrUrl();
   return { turnAtMs: reviewLanePr.turnAtMs(), log: (step, fields) => recordProofCpuWait(step, { ...fields, pr_url: prUrl }) };
@@ -3088,8 +3021,7 @@ export function proofInstallEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS
   return buildProofEnv(parent);
 }
 
-/** W1-T13974: the folder under the instance state dir (which survives a container recycle) that holds a reviewer's
- *  lockfile-keyed proof installs when the account configured no seed root. One install per lockfile, not per tree. */
+/** W1-T13974: the folder under the instance state dir (which survives a container recycle) that holds a reviewer's  lockfile-keyed proof installs when the account configured no seed root. One install per lockfile, not per tree. */
 export const REVIEWER_PROOF_SEED_STORE = "proof-dependency-seeds";
 const PROOF_INSTALL_STEP = "review.proof_install";
 const DEPENDENCY_SEED_SCRIPT = fileURLToPath(new URL("../../scripts/dependency-seeds.mjs", import.meta.url));
@@ -3108,8 +3040,7 @@ type ProofStateDir = { dir: string; usable: boolean };
 const FAILED_PRIME_SEED_KEY = /\[seed ([a-f0-9]{64})\]/;
 const SEED_KEY_ANNOUNCEMENT = /^\[seed [a-f0-9]{64}\]$/;
 
-/** W1-T13974: only a proof run's own priming reaches the state-dir store; paired-trial.ts also primes trees with
- * a bare call. */
+/** W1-T13974: only a proof run's own priming reaches the state-dir store; paired-trial.ts also primes trees with a bare call. */
 export interface ProofPriming {
   proofTree?: boolean;
 }
@@ -3124,8 +3055,7 @@ interface ProofInstallRecord {
   receipt?: DependencyGenerationRefusalReceipt;
 }
 
-/** Install plan for a checkout with no node_modules: account opt-in as before, explicit disable keeps a plain
- * clean install; only proof priming of a reviewer checkout uses the state-dir store. */
+/** Install plan for a checkout with no node_modules: account opt-in as before, explicit disable keeps a plain clean install; only proof priming of a reviewer checkout uses the state-dir store. */
 function proofInstallPlan(cwd: string, nodeModulesExists: boolean, stateDir: ProofStateDir, priming: ProofPriming): ProofInstallPlan {
   // W1-T17911: the checkout's own lockfile picks the tool; the seed store reads npm's only.
   const tool = resolveInstallTool(cwd);
@@ -3156,8 +3086,7 @@ function proofInstallCommand(cwd: string, plan: RunnablePlan): [string, readonly
   return [process.execPath, ["--experimental-strip-types", DEPENDENCY_SEED_SCRIPT, "prime", cwd, "--proof", "--root", plan.root], env];
 }
 
-/** Resolve the daemon's state dir without creating its config. An unreadable config still permits
- *  recording at the default path. */
+/** Resolve the daemon's state dir without creating its config. An unreadable config still permits  recording at the default path. */
 function proofStateDir(): ProofStateDir {
   const defaultRoot = join(homedir(), "Remudero");
   try {
@@ -3220,8 +3149,7 @@ function unplannedRecord(error: unknown): ProofInstallRecord {
   return { install: "none", seed_key: null, seed_store: null, ok: false, reason: installFailure(error) };
 }
 
-/** One review.proof_install row per primed reviewer checkout (sender SWEEP, PRODUCER_IDENTITIES); a failed write
- * never fails priming. */
+/** One review.proof_install row per primed reviewer checkout (sender SWEEP, PRODUCER_IDENTITIES); a failed write never fails priming. */
 function recordProofInstall(cwd: string, stateDir: ProofStateDir, record: ProofInstallRecord, startedMs: number): void {
   if (!record.ok && record.receipt) refusedProofPrimes.set(cwd, record.receipt);
   if (!reviewerOwnedCheckouts.has(resolve(cwd))) return;
@@ -3378,8 +3306,7 @@ export async function ensureDepsAsync(
   return runnerIsPresent();
 }
 
-/** A parsed Vitest argv is rooted at parser time, but the proof may execute against another
- * checkout. Resolve both its availability and its argv against that actual checkout. */
+/** A parsed Vitest argv is rooted at parser time, but the proof may execute against another checkout. Resolve both its availability and its argv against that actual checkout. */
 function checkoutRunnerPath(whitelisted: WhitelistedProof, cwd: string): string | undefined {
   return whitelisted.runner === "vitest" ? pinnedVitestCli(cwd) : undefined;
 }
@@ -3416,8 +3343,7 @@ function argsWithOwnedCache(args: readonly string[], cache: ProofCache): readonl
   return [...args.slice(0, 2), ...cache.args, ...args.slice(2)];
 }
 
-/** Release an owned cache after its child settled. Never throws: a cleanup failure is recorded on the proof and
- *  must not replace the proof's own error or verdict. */
+/** Release an owned cache after its child settled. Never throws: a cleanup failure is recorded on the proof and  must not replace the proof's own error or verdict. */
 function releaseOwnedCache(whitelisted: WhitelistedProof, cache: ProofCache | undefined): void {
   if (cache === undefined) return;
   const outcome: ProofCacheRelease = cache.release();
@@ -3429,8 +3355,7 @@ function copyToolchainInputs(tool: Exclude<InstallTool, RefusedTool>, from: stri
   for (const name of names) copyFileSync(join(from, name), join(stage, name));
 }
 
-/** Refresh once after a module-load failure. npm runs at the real root only when its installed hash is stale,
- * never through the link (W1-T4933). */
+/** Refresh once after a module-load failure. npm runs at the real root only when its installed hash is stale, never through the link (W1-T4933). */
 export function refreshProofToolchain(
   cwd: string,
   exec: typeof execFileSync = execFileSync,
@@ -3526,8 +3451,7 @@ export function refreshProofToolchain(
   }
 }
 
-/** W1-T17820: identity of a borrowed generation, lockfile-matched install or intact local generation (W1-T18891).
- * Returns undefined if refreshing could change dependencies or their identity is uncertain. */
+/** W1-T17820: identity of a borrowed generation, lockfile-matched install or intact local generation (W1-T18891). Returns undefined if refreshing could change dependencies or their identity is uncertain. */
 function settledToolchain(cwd: string): string | undefined {
   if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
   try {
@@ -3654,8 +3578,7 @@ export function argsScopedToFiles(w: TitleProofScope, files: readonly string[]):
   return [...w.args.slice(0, -(w.testRoots?.length ?? 1)), ...files];
 }
 
-/** Lists repo-relative test files. Missing folders are acceptable if another folder is readable (W1-T18663).
- * Throws if every folder is missing or any read fails for another reason. */
+/** Lists repo-relative test files. Missing folders are acceptable if another folder is readable (W1-T18663). Throws if every folder is missing or any read fails for another reason. */
 export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] {
   const roots = proofTestRoots(w);
   const files: string[] = [];
@@ -3673,8 +3596,7 @@ export function filesUnderProofRoots(w: TitleProofScope, cwd: string): string[] 
   return files;
 }
 
-/** Choose files by observed then renderable titles (W1-T18474). A single diff-named file wins only in a
- * one-folder product (W1-T18663). No candidates means immediate no-match. */
+/** Choose files by observed then renderable titles (W1-T18474). A single diff-named file wins only in a one-folder product (W1-T18663). No candidates means immediate no-match. */
 function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   const files = filesUnderProofRoots(w, cwd)
     .filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && !/(?:^|\/)e2e\//.test(file));
@@ -3698,8 +3620,7 @@ function vitestNameFilterScope(w: WhitelistedProof, cwd: string): string[] {
   return diffHits.length === 1 ? diffHits : rendering;
 }
 
-/** Missing checkout runner is a host gap, not a failed proof (W1-T3312). Uses RmdError `kind: "usage"` (nearest;
- * errors.ts census). Caught by `instanceof`; `runnerPath` is also in `details`. */
+/** Missing checkout runner is a host gap, not a failed proof (W1-T3312). Uses RmdError `kind: "usage"` (nearest; errors.ts census). Caught by `instanceof`; `runnerPath` is also in `details`. */
 class ProofRunnerUnavailableError extends RmdError {
   constructor(readonly runnerPath: string | undefined, receipt?: DependencyGenerationRefusalReceipt) {
     super("usage", GENERIC_EXIT_CODE,
@@ -3716,8 +3637,7 @@ class ProofBrowserUnavailableError extends RmdError {
   }
 }
 
-/** Required Chromium builds from pinned Playwright's `browsers.json` (e.g. `chromium-headless-shell` 1234 ->
- * `chromium_headless_shell-1234`). Trap: #863's bump falsely posted `executed_fail` (#892). */
+/** Required Chromium builds from pinned Playwright's `browsers.json` (e.g. `chromium-headless-shell` 1234 -> `chromium_headless_shell-1234`). Trap: #863's bump falsely posted `executed_fail` (#892). */
 export function requiredChromiumDirs(browsersJsonText: string): string[] {
   const parsed = JSON.parse(browsersJsonText) as { browsers?: { name?: string; revision?: string | number; installByDefault?: boolean }[] };
   const wanted = [];
@@ -3733,11 +3653,9 @@ export function requiredChromiumDirs(browsersJsonText: string): string[] {
 /** Everything {@link ensureBrowsers} touches outside itself, injected so the decision logic is provable without a
  * filesystem, a network fetch, or a 180MB download. */
 export interface BrowserPreflightDeps {
-  /** The pinned Playwright's `browsers.json`, or null when it could not be read
-   * (no `node_modules` yet, a truncated install) — NOT evidence of anything. */
+  /** The pinned Playwright's `browsers.json`, or null when it could not be read (no `node_modules` yet, a truncated install) — NOT evidence of anything. */
   browsersJsonText: string | null;
-  /** True when `<cacheRoot>/<dir>` holds a COMPLETE install. Playwright writes an `INSTALLATION_COMPLETE` marker last,
-   * so a half-extracted directory that would fail to launch reads as absent here rather than as present. */
+  /** True when `<cacheRoot>/<dir>` holds a COMPLETE install. Playwright writes an `INSTALLATION_COMPLETE` marker last, so a half-extracted directory that would fail to launch reads as absent here rather than as present. */
   isInstalled: (dir: string) => boolean;
   /** Fetch the missing builds (production: `npx playwright install chromium`). */
   install: () => void;
@@ -3804,8 +3722,7 @@ export function ownBrowserInstall(from: string = browserInstallFrom, parent: Nod
   }
 }
 
-/** The install that fetches every `missing` build, or undefined. A proof whose own file starts a browser is then not run,
- *  because its result would say nothing about the change. */
+/** The install that fetches every `missing` build, or undefined. A proof whose own file starts a browser is then not run,  because its result would say nothing about the change. */
 function installFor(missing: readonly string[], proofStartsBrowser: boolean): BrowserInstall | undefined {
   const own = ownBrowserInstall();
   if (own !== undefined && missing.every((dir) => own.provides.includes(dir))) return own;
@@ -3937,16 +3854,13 @@ export type NameFilterResolution =
   | { status: "absent" }
   | { status: "unresolvable"; reason: string; files?: string[] };
 
-/** ERE matching a test declaration whose title is a TEMPLATE LITERAL carrying at least one interpolation — the shape a
- *  fixed-string search structurally cannot find, the rendered title never appearing verbatim in the source. */
+/** ERE matching a test declaration whose title is a TEMPLATE LITERAL carrying at least one interpolation — the shape a  fixed-string search structurally cannot find, the rendered title never appearing verbatim in the source. */
 const INTERPOLATED_TITLE_RE = "(test|it|describe)\\(`[^`]*\\$\\{";
 
-/** Shortest static run of a template title we will treat as identifying. Short fragments (`" "`, `"'s "`, `": "`)
- * appear in almost any prose and would make every absent test look ambiguous, disabling the fast path entirely. */
+/** Shortest static run of a template title we will treat as identifying. Short fragments (`" "`, `"'s "`, `": "`) appear in almost any prose and would make every absent test look ambiguous, disabling the fast path entirely. */
 const MIN_STATIC_CHUNK_LEN = 12;
 
-/** Literal runs of a template-literal test title on one line, split on `${…}`: the only substrings `grep -F`
- * could match. */
+/** Literal runs of a template-literal test title on one line, split on `${…}`: the only substrings `grep -F` could match. */
 export function interpolatedTitleStaticChunks(sourceLine: string): string[] {
   const first = sourceLine.indexOf("`");
   const last = sourceLine.lastIndexOf("`");
@@ -3958,8 +3872,7 @@ export function interpolatedTitleStaticChunks(sourceLine: string): string[] {
     .filter((chunk) => chunk.length >= MIN_STATIC_CHUNK_LEN);
 }
 
-/** Files declaring an interpolated title whose static chunk `rawName` contains, since `grep -F` cannot see the
- * rendered title. */
+/** Files declaring an interpolated title whose static chunk `rawName` contains, since `grep -F` cannot see the rendered title. */
 function filesWithChunkOf(stdout: string, rawName: string): string[] {
   const files = stdout.split("\n").filter((line) => interpolatedTitleStaticChunks(line).some((c) => rawName.includes(c)))
     .map((line) => line.slice(0, line.indexOf(":")));
@@ -3979,9 +3892,7 @@ function interpolatedTitleFiles(cwd: string, rawName: string): string[] {
   }
 }
 
-/** Candidates via `grep -rl -F`, or null on no output. Trap: BSD grep exits 1 for no match and missing directory,
- * so a control probe is used. Excludes `mutants-*` (W1-T3734, test/helpers/mutant-module.ts shadow checkouts;
- * broke test/check-proof-executor-parity.test.ts). */
+/** Candidates via `grep -rl -F`, or null on no output. Trap: BSD grep exits 1 for no match and missing directory, so a control probe is used. Excludes `mutants-*` (W1-T3734, test/helpers/mutant-module.ts shadow checkouts; broke test/check-proof-executor-parity.test.ts). */
 function grepFilesContaining(cwd: string, fixedPattern: string): string[] | null {
   try {
     const stdout = execFileSync(
@@ -4064,8 +3975,7 @@ export interface CertainHeadRefusal {
   blocking?: true;
 }
 
-/** True when every line of the candidate files that carries `label` is a comment line: node --test can match no title
- *  there. A read failure THROWS — the precheck reports it as unreadable (exit 2), never as a refusal. */
+/** True when every line of the candidate files that carries `label` is a comment line: node --test can match no title  there. A read failure THROWS — the precheck reports it as unreadable (exit 2), never as a refusal. */
 function titleOnlyInComments(cwd: string, files: readonly string[], label: string): boolean {
   const lines = files.flatMap((f) => readFileSync(join(cwd, f), "utf8").split("\n").filter((l) => l.includes(label)));
   return lines.length > 0 && lines.every((l) => /^\s*(\/\/|\/\*|\*)/.test(l));
@@ -4076,8 +3986,7 @@ function isTitleLiteralOfExistingTest(pattern: string, target: string, cwd: stri
   return /^test\("/.test(pattern) && !pattern.includes("\n") && target.startsWith("test/") && existsSync(join(cwd, target));
 }
 
-/** Pre-push mirror of certain proof refusals: absent titles, missing test files and failing grep (W1-T3225).
- * Runs without test runners or holdout reads. */
+/** Pre-push mirror of certain proof refusals: absent titles, missing test files and failing grep (W1-T3225). Runs without test runners or holdout reads. */
 export function certainHeadRefusals(
   criteria: readonly AcceptanceCriterion[],
   cwd: string,
@@ -4137,8 +4046,7 @@ export function narrowNameFilteredArgs(baseArgs: readonly string[], candidateFil
   return [...baseArgs.filter((a) => a !== TEST_GLOB), ...candidateFiles];
 }
 
-/** (R-18) A `grep:` target resolving outside the checkout. Every throw is `exec_error`, so the refusal is
- * content-independent. */
+/** (R-18) A `grep:` target resolving outside the checkout. Every throw is `exec_error`, so the refusal is content-independent. */
 export class ProofTargetOutsideCheckoutError extends Error {
   constructor(
     readonly token: string,
@@ -4154,9 +4062,7 @@ export class ProofTargetOutsideCheckoutError extends Error {
   }
 }
 
-/** (R-18) Refuse outside-checkout grep targets before spawn: a committed symlink could make any readable file a
- * one-bit oracle, repeatable by body edits. Every non-flag token is checked with `realpathSync`; absent ones
- * skipped. */
+/** (R-18) Refuse outside-checkout grep targets before spawn: a committed symlink could make any readable file a one-bit oracle, repeatable by body edits. Every non-flag token is checked with `realpathSync`; absent ones skipped. */
 function assertGrepTargetsInsideCheckout(args: readonly string[], cwd: string): void {
   let root: string;
   try {
@@ -4177,8 +4083,7 @@ function assertGrepTargetsInsideCheckout(args: readonly string[], cwd: string): 
   }
 }
 
-/** (R-12) A dialect grep target that is a directory (dotted names pass the parse check). A throw, so `-r` never
- * certifies on an incidental line. */
+/** (R-12) A dialect grep target that is a directory (dotted names pass the parse check). A throw, so `-r` never certifies on an incidental line. */
 export class ProofTargetIsDirectoryError extends Error {
   constructor(readonly target: string) {
     super(`grep proof target \`${target}\` is a directory in this checkout — ${GREP_PROOF_FILE_TARGET_REQUIREMENT}`);
@@ -4241,8 +4146,7 @@ function splitProofOutput(args: readonly string[], raw: string): { stdout: strin
   return { stdout: output, tallyText };
 }
 
-/** The judge's line for an exit-0 proof run that did not finish every file it named; `undefined` when it did, or
- *  when the run is one this judge does not read (see the block comment above). */
+/** The judge's line for an exit-0 proof run that did not finish every file it named; `undefined` when it did, or  when the run is one this judge does not read (see the block comment above). */
 function unfinishedProofRun(args: readonly string[], cwd: string, tallyText: string, expectedFiles?: readonly string[]): string | undefined {
   const judge = loadProofJudge();
   if (!judge.hasInlineJudge(args) || args.includes(TEST_GLOB)) return undefined;
@@ -4443,16 +4347,14 @@ export function proofFailureTail(stdout: string, stderr = ""): string {
   return formatTail(stdout, stderr, PROOF_FAILURE_EXCERPT_LINES, PROOF_FAILURE_EXCERPT_CHARS);
 }
 
-/** W1-T15302: a node:test run that FINISHED (printed `# tests N`), with no failing test, `# fail 0` where printed, and
- *  at least one cancelled test — it timed out or was aborted, it never asserted and failed. */
+/** W1-T15302: a node:test run that FINISHED (printed `# tests N`), with no failing test, `# fail 0` where printed, and  at least one cancelled test — it timed out or was aborted, it never asserted and failed. */
 export function nodeTestRunCancellationOnly(output: string): boolean {
   const run = classifyPreflightOutput(output);
   return run.hasSummary && run.failingTests.length === 0 && !/^# fail [1-9]\d*$/m.test(output) &&
     (run.cancelledTests.length > 0 || (run.cancelledCount ?? 0) > 0);
 }
 
-/** Record a graded-`"fail"` run's own output on the proof: the full excerpt as `failureOutput` and the bare output
- *  tail as `failureTail`, which the criterion verdict then carries. */
+/** Record a graded-`"fail"` run's own output on the proof: the full excerpt as `failureOutput` and the bare output  tail as `failureTail`, which the criterion verdict then carries. */
 export function recordFailureTail(
   whitelisted: WhitelistedProof,
   shownArgs: readonly string[],
@@ -4476,16 +4378,14 @@ export function proofFailureExcerpt(command: string, args: readonly string[], st
   ].join("\n");
 }
 
-/** W1-T15022: a run's time limit. A known duration is scaled by the CPU pressure and capped by the review's remaining
- *  time; without a duration or a pressure reading, or when the scaled value is no longer, the fixed limit stays. */
+/** W1-T15022: a run's time limit. A known duration is scaled by the CPU pressure and capped by the review's remaining  time; without a duration or a pressure reading, or when the scaled value is no longer, the fixed limit stays. */
 function proofRunLimitMs(fixedMs: number, knownMs: number | undefined, pressure: number | undefined, remainingMs: number): number {
   if (knownMs === undefined || pressure === undefined || pressure <= 0 || pressure > 100) return fixedMs;
   const scaled = Math.ceil(knownMs * 100 / (100 - pressure));
   return scaled > fixedMs ? Math.min(scaled, Math.floor(remainingMs)) : fixedMs;
 }
 
-/** W1-T18435: the limit a run stopped at, if one longer run would now help. Undefined on a quiet host, short of
- * time, or after that longer run. */
+/** W1-T18435: the limit a run stopped at, if one longer run would now help. Undefined on a quiet host, short of time, or after that longer run. */
 function limitWorthOneLongerRun(error: unknown, timing: NonNullable<WhitelistedProof["timing"]>): number | undefined {
   if (error === null || typeof error !== "object") return undefined;
   const end = (error as ProofRunEndCarrier).proofRunEnd;
@@ -4706,8 +4606,7 @@ function pureTestNeverExecutedWrapperName(stdout: string): string | undefined {
   return wrapperName;
 }
 
-/** Node's TAP wrapper names exactly the file when no internal title matches. A title ending in the path
- * still counts as a test (W1-T18773). */
+/** Node's TAP wrapper names exactly the file when no internal title matches. A title ending in the path still counts as a test (W1-T18773). */
 function isFileWrapperResultName(name: string): boolean {
   return /^\S+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(name.trim());
 }
@@ -4758,8 +4657,7 @@ function nodeTestTimedOutOnly(stdout: string): string | undefined {
 export const MODULE_LOAD_ERROR_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND/i;
 /** W1-T17820: a file, package or export the checkout does not have. It stays missing while the files and install do. */
 export const MISSING_IMPORT_RE = /Cannot find (?:package|module)|ERR_MODULE_NOT_FOUND|does not provide an export named/i;
-/** Detects no loaded files via a top-level TAP plan of `1..0`, Node's `# tests 0` without a wrapper,
- * or Vitest's "No test files found" (W1-T10919). A file wrapper or empty output cannot prove an empty scope. */
+/** Detects no loaded files via a top-level TAP plan of `1..0`, Node's `# tests 0` without a wrapper, or Vitest's "No test files found" (W1-T10919). A file wrapper or empty output cannot prove an empty scope. */
 export function runnerLoadedNoTestFile(stdout: string, stderr = ""): boolean {
   if (/No test files found/i.test(`${stdout}\n${stderr}`)) return true;
   if (/^(?:not )?ok \d+/m.test(stdout)) return false;
@@ -4780,8 +4678,7 @@ function recordLoadError(w: WhitelistedProof, output: string): void {
   w.loadError = output.split("\n").find((line) => MODULE_LOAD_ERROR_RE.test(line))?.trim().slice(0, 180) ?? "test files failed to load";
 }
 
-/** A completed run with no leaf result and failing wrappers never tested the proof; the diagnostic handles mixed
- * majority-failing runs. */
+/** A completed run with no leaf result and failing wrappers never tested the proof; the diagnostic handles mixed majority-failing runs. */
 function wrappersCouldNotLoad(failed: number, total: number, stdout: string, stderr: string): boolean {
   if (failed === 0) return false;
   if (failed === total) return true;
@@ -4797,8 +4694,7 @@ class NameFilteredProofIncompleteRunError extends RmdError {
   }
 }
 
-/** A name-filtered run node refused before any test ran (W1-T17454): its stdout is empty and its stderr names why. The
- *  proof could not start, so it is neither a verdict nor a run cut short under load. */
+/** A name-filtered run node refused before any test ran (W1-T17454): its stdout is empty and its stderr names why. The  proof could not start, so it is neither a verdict nor a run cut short under load. */
 class NodeRefusedProofRunError extends RmdError {
   constructor(readonly nodeMessage: string) {
     super("usage", GENERIC_EXIT_CODE, `node refused the name-filtered proof run before any test ran: ${nodeMessage}`);
@@ -4811,8 +4707,7 @@ function nodeRefusal(stdout: string, stderr: string): string | undefined {
   return stderr.split("\n").find((line) => line.startsWith("node: "))?.trim().slice(0, 240);
 }
 
-/** Verdict from real subtests, not exit code. Zero matches on a completed run = fail (W1-T72); on a truncated run
- * it throws (W1-T112: a criterion flapped). Wrapper `not ok` lines are ignored. */
+/** Verdict from real subtests, not exit code. Zero matches on a completed run = fail (W1-T72); on a truncated run it throws (W1-T112: a criterion flapped). Wrapper `not ok` lines are ignored. */
 export function nameFilteredOutcome(stdout: string, stderr = ""): ProofResult {
   let matched = false;
   let anyRealFailure = false;
@@ -4850,8 +4745,7 @@ export function nameFilteredOutcome(stdout: string, stderr = ""): ProofResult {
 export const VITEST_TAP_RESULT_LINE_RE = /^( *)(ok|not ok) \d+ - (.+?)\s*$/;
 /** Vitest's TAP13 plan line (`1..N`): fewer top-level wrappers than planned means truncation. */
 export const VITEST_TAP_PLAN_RE = /^1\.\.(\d+)\s*$/m;
-/** Vitest marks a SKIPPED leaf with a trailing `# SKIP` comment on an `ok` line — never a `not ok`,
- *  whatever the reason for the skip (name-filtered out, or `test.skip()` in the source). */
+/** Vitest marks a SKIPPED leaf with a trailing `# SKIP` comment on an `ok` line — never a `not ok`,  whatever the reason for the skip (name-filtered out, or `test.skip()` in the source). */
 export const VITEST_TAP_SKIP_RE = /#\s*SKIP\b/i;
 
 /** Vitest counterpart to {@link nodeTestTimedOutOnly} (W1-T18683). Returns the first timeout diagnostic
@@ -4963,8 +4857,7 @@ export interface ProofExecContext {
   baseCwd?: string;
   /** (W1-T460) Paths whose base blob could not be read; a proof naming one is `base_unreadable`. */
   baseUnreadablePaths?: ReadonlySet<string>;
-  /** (R-11) True only when `baseCwd` is a real merge-base checkout; else `unit test:` base outcomes are
-   * `base_unknown`. */
+  /** (R-11) True only when `baseCwd` is a real merge-base checkout; else `unit test:` base outcomes are `base_unknown`. */
   baseIsCheckout?: boolean;
   /** (W1-T3190) `test/**` paths this diff adds, copied into the base by {@link buildBaseProofDir}; a grep on one
    * must not read the copy. */
@@ -4976,8 +4869,7 @@ export interface ProofExecContext {
   filingBuildCriteria?: boolean;
   /** Build tests belong to a repository outside this filing checkout. */
   filingBuildRepositoryDiffers?: boolean;
-  /** True on a plan/docs filing PR (W1-T2737): the grep carve-out needs it because the consumer file exists in
-   * both worlds (W1-T2732). */
+  /** True on a plan/docs filing PR (W1-T2737): the grep carve-out needs it because the consumer file exists in both worlds (W1-T2732). */
   planOnlyDiff?: boolean;
   /** Every path THIS diff changes, from the same walk `planOnlyDiff` reads — see {@link filingHeadForwardTarget}. */
   diffFiles?: ReadonlySet<string>;
@@ -5069,8 +4961,7 @@ function staleProofIsSelfPath(whitelisted: WhitelistedProof, declaredFiles: Read
   return false;
 }
 
-/** (W1-T460) Absent path (`status` 128, no `code`) vs broken read (e.g. ENOBUFS); locked by
- * test/base-blob-read-failure.test.ts. Unrecognised = read failure. */
+/** (W1-T460) Absent path (`status` 128, no `code`) vs broken read (e.g. ENOBUFS); locked by test/base-blob-read-failure.test.ts. Unrecognised = read failure. */
 export function baseBlobErrorIsAbsence(e: unknown): boolean {
   if (typeof e !== "object" || e === null) return false;
   const err = e as { status?: unknown; code?: unknown };
@@ -5079,8 +4970,7 @@ export function baseBlobErrorIsAbsence(e: unknown): boolean {
   return err.status === 128;
 }
 
-/** (W1-T362) Base re-run of a passing proof: `stale`, `discriminates`, `could_not_link` (attributed export/module
- * gap), `base_unknown` (threw, or no real checkout for unit tests), `base_unreadable` (W1-T460). */
+/** (W1-T362) Base re-run of a passing proof: `stale`, `discriminates`, `could_not_link` (attributed export/module gap), `base_unknown` (threw, or no real checkout for unit tests), `base_unreadable` (W1-T460). */
 function classifyBaseProofOutcome(
   whitelisted: WhitelistedProof,
   exec: ProofExecutor,
@@ -5225,16 +5115,14 @@ export function judgeCriterion(
   execCtx?: ProofExecContext,
   /** `reportTokens` from a substitute (worker chat, W1-T1100) never substantiates coverage; execution unaffected. */
   reportSubstituted?: boolean,
-  /** A bounded trailing clause the reviewer attached to a FAIL line naming what would answer the claim (W1-T2263).
-   * Consulted ONLY where `semantic === false && met`: it never rescues a proof and never annotates a PASS. */
+  /** A bounded trailing clause the reviewer attached to a FAIL line naming what would answer the claim (W1-T2263). Consulted ONLY where `semantic === false && met`: it never rescues a proof and never annotates a PASS. */
   semanticClause?: string,
   /** WHY `reportSubstituted` is true -- consulted ONLY for the refusal's wording, never for the
    *  verdict. See {@link ReviewEvidence.reportSubstituteCause}. */
   reportSubstituteCause?: ReportSubstituteCause,
   /** Supplies claim keywords for scoring the report. Adding proof keywords made coverage always 1.0 (W1-T2713, #3665). */
   floorKeywords: "proof" | "claim" = "proof",
-  /** A syntactically valid implementation-worker refusal. It is advisory evidence with one
-   * deterministic consequence: the worker may make its own criterion fail, never pass. */
+  /** A syntactically valid implementation-worker refusal. It is advisory evidence with one deterministic consequence: the worker may make its own criterion fail, never pass. */
   refusal?: CriterionRefusal,
   reviewerUnable?: string,
 ): CriterionVerdict {
@@ -5774,8 +5662,7 @@ export interface MergedClaimAuditReport {
   findings: MergedClaimFinding[];
   uncheckable: MergedClaimUncheckable[];
   tasksAudited: number;
-  /** Criteria whose proof DID parse to a whitelisted dialect and were actually run —
-   *  i.e. `findings.length` plus every executable criterion that passed cleanly. */
+  /** Criteria whose proof DID parse to a whitelisted dialect and were actually run —  i.e. `findings.length` plus every executable criterion that passed cleanly. */
   executableClaimsChecked: number;
 }
 
@@ -5869,13 +5756,11 @@ function looksLikePath(token: string): boolean {
   return /[./]/.test(token);
 }
 
-/** Words that mark a sentence as being ABOUT THE CHANGESET rather than about anything else a body might count files
- *  for. Kept as DATA so widening it is a one-line review, not a regex rewrite. */
+/** Words that mark a sentence as being ABOUT THE CHANGESET rather than about anything else a body might count files  for. Kept as DATA so widening it is a one-line review, not a regex rewrite. */
 const CHANGESET_CONTEXT_RE =
   /\b(?:diff|diffs|changed|changes|change|changeset|touch|touches|touched|modif\w*|edits?|edited|adds?|added|deletes?|deleted|removes?|removed|numstat|--stat|git\s+show|this\s+pr|the\s+pr)\b/i;
 
-/** Shared inline-quote guard for every arm (W1-T2549). Counts backticks and double quotes on the match's line
- * so quoted text cannot assert scope (W1-T2534, W1-T308). */
+/** Shared inline-quote guard for every arm (W1-T2549). Counts backticks and double quotes on the match's line so quoted text cannot assert scope (W1-T2534, W1-T308). */
 function isInsideInlineQuote(report: string, index: number): boolean {
   const lineStart = report.lastIndexOf("\n", index - 1) + 1;
   const before = report.slice(lineStart, index);
@@ -5887,8 +5772,7 @@ function isInsideInlineQuote(report: string, index: number): boolean {
   return false;
 }
 
-/** A quoted `no <path>` is still a claim when a changeset word follows the closing delimiter; a standalone
- * mention is not. */
+/** A quoted `no <path>` is still a claim when a changeset word follows the closing delimiter; a standalone mention is not. */
 function quotedAbsenceIsAboutChangeset(report: string, index: number, matchLength: number): boolean {
   const rest = report.slice(index + matchLength);
   const next = /^[ \t`"')]*([A-Za-z][A-Za-z0-9_-]*)/.exec(rest);
@@ -5927,8 +5811,7 @@ export function noClaimIsAboutChangeset(rest: string): boolean {
   return !NEED_CLAUSE_RE.test(rest.slice(next[0].length));
 }
 
-/** Self-referential subject plus linking verb ("This PR is ..."); "a merged PR is plan-only" has a generic
- * subject. Anchored at `$`. */
+/** Self-referential subject plus linking verb ("This PR is ..."); "a merged PR is plan-only" has a generic subject. Anchored at `$`. */
 const SELF_REFERENTIAL_CLAIM_RE =
   /\b(?:this|these|it|the)(?:\s+(?:pr|diff|changeset|changes|change|commit|patch|revert))?\s+(?:is|are|was|were)\s+[*_`]*$/i;
 
@@ -5938,26 +5821,21 @@ const SELF_REFERENTIAL_CLAIM_RE =
 export const CONDITIONAL_CLAUSE_RE =
   /\b(?:unless|if|when|whenever|provided|only\s+when)\s+(?:this|these|it|the)(?:\s+(?:pr|diff|changeset|changes|change|commit|patch|revert))?\s+(?:is|are|was|were)\s+[*_`]*$/i;
 
-/** The word a shorthand MODIFIES, if it modifies one: `[ \t]+` and never `\s+`, because a word on the NEXT line
- *  belongs to another sentence, and a leading `[*_`]*` so markdown emphasis does not hide the noun. */
+/** The word a shorthand MODIFIES, if it modifies one: `[ \t]+` and never `\s+`, because a word on the NEXT line  belongs to another sentence, and a leading `[*_`]*` so markdown emphasis does not hide the noun. */
 const SHORTHAND_HEAD_NOUN_RE = /^[*_`]*[ \t]+([A-Za-z][A-Za-z0-9_-]*)/;
 
-/** (W1-T3061) Captures the subject of `<subject> is a ... <shorthand> <noun>`; no match leaves the arm refusing
- * (fail closed). */
+/** (W1-T3061) Captures the subject of `<subject> is a ... <shorthand> <noun>`; no match leaves the arm refusing (fail closed). */
 export const ATTRIBUTIVE_SUBJECT_RE = /([A-Za-z0-9][\w'-]*(?:\s+[\w'-]+){0,3})\s+(?:is|are|was|were)\s+(?:a|an|the)\s+(?:[\w'-]+\s+){0,3}[*_`]*$/i;
 
 /** Is that subject this changeset? ("the diff" yes, "1020 files" no.) */
 export const SELF_REFERENTIAL_SUBJECT_RE = /(?:^|\s)(?:this|these|it)$|(?:^|\s)the\s+(?:pr|diff|changeset|changes|change|commit|patch|revert)$/i;
 
-/** (W1-T2533) A denied claim is not a claim (#3373 `Plan-only: no.`). `no`/`nope` deny only when followed by
- * punctuation; `not` always. */
+/** (W1-T2533) A denied claim is not a claim (#3373 `Plan-only: no.`). `no`/`nope` deny only when followed by punctuation; `not` always. */
 export const DENIED_LABEL_ANSWER_RE = /^[*_`'")\]\s]*:\s*(?:(?:no|nope)(?![ \t]*[\w])|not\b)/i;
 
-/** (W1-T2533) Attributive denial ("this is NOT a plan-only change"); negator must be immediately before the
- * shorthand. */
+/** (W1-T2533) Attributive denial ("this is NOT a plan-only change"); negator must be immediately before the shorthand. */
 export const DENIED_ATTRIBUTIVE_RE = /\b(?:not|never|isn't|aren't|wasn't)\s+(?:a|an|the)?\s*$/i;
-/** Parenthesised enumerations name verdict states, not the diff (W1-T2679, #3569): require a comma in an open
- * bracket on the line. Falsifier: test/a-verdict-state-named-in-prose-is-read-as-a-scope-claim.test.ts. */
+/** Parenthesised enumerations name verdict states, not the diff (W1-T2679, #3569): require a comma in an open bracket on the line. Falsifier: test/a-verdict-state-named-in-prose-is-read-as-a-scope-claim.test.ts. */
 function shorthandIsInsideEnumeration(report: string, index: number): boolean {
   const lineStart = report.lastIndexOf("\n", index - 1) + 1;
   let depth = 0;
@@ -6009,8 +5887,7 @@ function fileUnderClaimedPath(file: string, path: string): boolean {
   return file === normalized || file.startsWith(`${normalized}/`);
 }
 
-/** A quotation is not an assertion (W1-T308; #1194, #1206, #4867, #4879): blank blockquotes, fences and HTML
- * comments, preserving positions. Not inline code. Reports `fenceUnbalancedAtEof` (W1-T1264). */
+/** A quotation is not an assertion (W1-T308; #1194, #1206, #4867, #4879): blank blockquotes, fences and HTML comments, preserving positions. Not inline code. Reports `fenceUnbalancedAtEof` (W1-T1264). */
 export function stripQuotedRegions(report: string): { scan: string; fenceUnbalancedAtEof: boolean } {
   // W1-T3142: the acceptance block restates shard criteria (W1-T3060, #4577); blanked for claim scanning only.
   const acceptance = acceptanceBlockRegion(report);
@@ -6028,8 +5905,7 @@ export function stripQuotedRegions(report: string): { scan: string; fenceUnbalan
   return { scan, fenceUnbalancedAtEof: state.fence !== undefined };
 }
 
-/** Does a token name a diff file (W1-T2224)? Exact, unique suffix/basename, or unique member embedded in it;
- * ambiguous is no match. TRAP: #1192, #1209. */
+/** Does a token name a diff file (W1-T2224)? Exact, unique suffix/basename, or unique member embedded in it; ambiguous is no match. TRAP: #1192, #1209. */
 function enumeratedTokenMatchesChangeset(token: string, diffFiles: readonly string[]): boolean {
   if (diffFiles.includes(token)) return true;
   const bySuffix = diffFiles.filter((f) => f === token || f.endsWith(`/${token}`));
@@ -6038,8 +5914,7 @@ function enumeratedTokenMatchesChangeset(token: string, diffFiles: readonly stri
   return byEmbed.length === 1;
 }
 
-/** Checks file counts, absence claims and named files in exact-count lists (W1-T274, #974, #1025).
- * Undecidable claims are ignored. */
+/** Checks file counts, absence claims and named files in exact-count lists (W1-T274, #974, #1025). Undecidable claims are ignored. */
 export function recognizeChangesetClaims(report: string, diffFiles: string[]): ChangesetClaimRecognition {
   const out: ChangesetClaimContradiction[] = [];
   const staleCounts: ChangesetClaimContradiction[] = [];
@@ -6128,15 +6003,13 @@ export interface ChangesetClaimRecognition {
   recognisedCount: number;
   /** Identical to {@link bodyContradictsDiff}'s own return value — the FALSE-claim subset. */
   contradictions: ChangesetClaimContradiction[];
-  /** Claims whose only fault is a drifted NUMBER — every path they name IS in the changeset.
-   *  Deliberately not contradictions; reported so the fix rung can tidy the sentence in place. */
+  /** Claims whose only fault is a drifted NUMBER — every path they name IS in the changeset.  Deliberately not contradictions; reported so the fix rung can tidy the sentence in place. */
   staleCountClaims: ChangesetClaimContradiction[];
   /** A fence still open at EOF (W1-T1264 iv) hides later claims; named, never auto-repaired. */
   fenceUnbalancedAtEof: boolean;
 }
 
-/** Falsifier technique (W1-T1264): reword the claim into a false variant of the same shape; still `0` means the
- * gate is blind to that wording. */
+/** Falsifier technique (W1-T1264): reword the claim into a false variant of the same shape; still `0` means the gate is blind to that wording. */
 export const CHANGESET_CLAIM_FALSIFIER_NOTE =
   "A changeset-claims-recognised count of 0 does not mean your claim was true — it means this " +
   "check never read it, and that prints identically to a claim it read and found correct. To tell " +
@@ -6145,8 +6018,7 @@ export const CHANGESET_CLAIM_FALSIFIER_NOTE =
   "variant also recognises as 0, the gate is blind to that wording; if it fires a contradiction, " +
   "your original claim was read, and it was true.";
 
-/** Every claim read and found wrong (contradictions plus stale counts): what parser tests ask, unlike what a
- * verdict refuses on. */
+/** Every claim read and found wrong (contradictions plus stale counts): what parser tests ask, unlike what a verdict refuses on. */
 export function changesetClaimsDisagreeing(report: string, diffFiles: string[]): ChangesetClaimContradiction[] {
   const recognition = recognizeChangesetClaims(report, diffFiles);
   return [...recognition.contradictions, ...recognition.staleCountClaims];
@@ -6157,8 +6029,7 @@ export function bodyContradictsDiff(report: string, diffFiles: string[]): Change
   return recognizeChangesetClaims(report, diffFiles).contradictions;
 }
 
-/** Is the diff empty against its declared scope (W1-T963)? Nothing declared = no refusal. TRAP: #2075/#2077/#2078
- * passed changing nothing. */
+/** Is the diff empty against its declared scope (W1-T963)? Nothing declared = no refusal. TRAP: #2075/#2077/#2078 passed changing nothing. */
 export function diffEmptyAgainstScope(diffFiles: readonly string[], scopeFiles: readonly string[]): boolean {
   if (scopeFiles.length === 0) return false;
   const touched = new Set(diffFiles);
@@ -6170,8 +6041,7 @@ export function diffEmptyAgainstScope(diffFiles: readonly string[], scopeFiles: 
 const WIRED_AT_RE = /\bWIRED-AT:\s*([^\s:]+)::(\w+)/g;
 const SHIPS_UNWIRED_RE = /\bSHIPS-UNWIRED:\s*([^\s,;]+)/g;
 
-/** Every `file::symbol` pair the report claims is wired — scanned over the WHOLE report, since a marker can sit
- *  anywhere in the body and is never something a body would legitimately quote from another PR. */
+/** Every `file::symbol` pair the report claims is wired — scanned over the WHOLE report, since a marker can sit  anywhere in the body and is never something a body would legitimately quote from another PR. */
 function wiredAtPairs(report: string): Set<string> {
   const out = new Set<string>();
   for (const m of report.matchAll(WIRED_AT_RE)) out.add(`${m[1]}::${m[2]}`);
@@ -6199,8 +6069,7 @@ export const SCOPE_EXEMPT_GENERATED_ARTIFACTS: ReadonlySet<string> = new Set([
   "packages/api-client/src/schema.d.ts",
 ]);
 
-/** Inverse scope (#839): declared `files:` the diff never touched, seen by every review. Empty scope is
- * `scopeGuardOutOfScopeFiles`'s case. */
+/** Inverse scope (#839): declared `files:` the diff never touched, seen by every review. Empty scope is `scopeGuardOutOfScopeFiles`'s case. */
 function inverseScopeUntouchedFiles(diffFiles: readonly string[], declaredFiles: readonly string[] | undefined): string[] {
   if (!declaredFiles || declaredFiles.length === 0) return [];
   const touched = new Set(diffFiles);
@@ -6326,15 +6195,37 @@ export function reviewScopeContext(
   };
 }
 
+const opsPromiseSourcePath = (path: string | undefined): path is string =>
+  typeof path === "string" && /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
+
+export const SYNTHETIC_TASK_ID_PREFIX = "synthetic-";
+
+/** Read the configured ops snapshot, never a similarly named path in the public checkout. */
+export async function readOpsPromiseSource(task: { id: string }, stateDir: string | undefined,
+  readSnapshot: typeof readOpsCatalogSnapshotAsync = readOpsCatalogSnapshotAsync) {
+  const destination = planDestinationRepository(stateDir);
+  if (destination.outcome !== "named") throw new Error(`ops-catalog destination ${destination.outcome}`);
+  const snapshot = await readSnapshot({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir });
+  if (snapshot.outcome !== "ok" || snapshot.plan === undefined) throw new Error(`ops-catalog snapshot ${snapshot.outcome}`);
+  const record = snapshot.plan.byId.get(task.id);
+  if (record === undefined) throw new Error(`ops-catalog record ${task.id} is absent`);
+  const path = record.sourcePath;
+  if (!opsPromiseSourcePath(path)) throw new Error(`ops-catalog record ${task.id} has no source label`);
+  const promised = promisedFollowUps([`plan/${path}`], () => JSON.stringify([record]))
+    .map(promise => ({ ...promise, path }));
+  return { promised, planRecords: followUpPlanRecords(JSON.stringify(snapshot.plan.tasks)) };
+}
+
 /** Observe promises before decision claiming. Git reads are awaited, bounded and pinned to two immutable objects. */
 export async function observePromisedFollowUps(args: {
   diff: string; headSha: string; headCheckoutDir?: string;
-  /** `sealedRecord` (W1-T17007): the exact text of a record that exists only where its run wrote it (a generated
-   *  wipe-test subject). It is read in place of the record at the base; every other read is unchanged. */
+  /** `sealedRecord` (W1-T17007): the exact text of a record that exists only where its run wrote it (a generated  wipe-test subject). It is read in place of the record at the base; every other read is unchanged. */
   task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown };
   /** W1-T15069: a synthetic task's sealed record. Its pinned promises are the only source; no plan shard is read. */
   synthetic?: { readonly id: string; readonly promises?: readonly { readonly path: string; readonly text: string }[] };
   runGit?: (args: string[], stdin?: string) => Promise<string>;
+  stateDir?: string;
+  readOpsSnapshot?: typeof readOpsCatalogSnapshotAsync;
 }): Promise<PromisedFollowUpObservation> {
   const empty: PromisedFollowUpObservation = { state: "complete", promised: [], planRecords: [] };
   if (args.synthetic !== undefined) {
@@ -6344,7 +6235,11 @@ export async function observePromisedFollowUps(args: {
     if (args.synthetic.promises === undefined) return { state: "unknown", reason: "sealed synthetic record pins no promises" };
     return { state: "complete", promised: args.synthetic.promises.map(promise => ({ path: promise.path, text: promise.text, taskId: args.task.id })), planRecords: [] };
   }
+  if (args.task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX)) {
+    return { state: "unknown", reason: `no readable sealed synthetic record for ${args.task.id}` };
+  }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
+  const opsSource = args.task.catalog === "ops" && opsPromiseSourcePath(args.task.sourcePath);
   const taskPath = args.task.sourcePath?.match(/(?:^|[:/])(plan\/tasks(?:\.yaml|\.d\/[^/]+\.ya?ml))$/)?.[1];
   // W1-T15846: a head-resolved design says the task has a record. With no usable path, its pinned copy is found by id.
   // An ops record is not in this checkout's plan, so it is never looked up there.
@@ -6362,7 +6257,7 @@ export async function observePromisedFollowUps(args: {
     });
   };
   let at = { step: "task-source-check", path: String(args.task.sourcePath ?? "").slice(0, 200) };
-  const refused = args.task.sourcePath !== undefined && taskPath === undefined ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
+  const refused = args.task.sourcePath !== undefined && taskPath === undefined && !opsSource ? `promise task source path is unavailable: ${at.path}; expected <ref>:plan/tasks.yaml or <ref>:plan/tasks.d/<name>.yaml|yml` : undefined;
   const lead = recover && refused !== undefined ? `at ${at.step} reading ${at.path}: ${refused}; pinned plan recovery: ` : "";
   /** The pinned plan files that hold `pattern`; the PR head is never searched. */
   const pinnedPlanMatches = async (baseSha: string, step: string, syntax: "-E" | "-F", pattern: string): Promise<string[]> => {
@@ -6381,6 +6276,21 @@ export async function observePromisedFollowUps(args: {
   };
   try {
     if (refused !== undefined && !recover) throw new Error(refused);
+    let ops: Awaited<ReturnType<typeof readOpsPromiseSource>> | undefined;
+    if (opsSource) {
+      at = { step: "ops-catalog-snapshot", path: args.task.sourcePath! };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        ops = await Promise.race([
+          readOpsPromiseSource(args.task, args.stateDir, args.readOpsSnapshot),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("promise source read deadline expired")), Math.max(1, deadline - performance.now()));
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+      if (performance.now() >= deadline) throw new Error("promise source read deadline expired");
+      if (paths.length === 0 && ops.promised.length === 0) return empty;
+    }
     at = { step: "rev-parse", path: "HEAD origin/main" };
     const [headSha, baseSha] = (await runGit(["rev-parse", "HEAD", "origin/main"])).trim().split("\n");
     if (headSha !== args.headSha || !/^[a-f0-9]{40}$/.test(baseSha ?? "")) throw new Error("promise source is not the exact head/pinned origin/main");
@@ -6393,7 +6303,9 @@ export async function observePromisedFollowUps(args: {
     const atBase = new Set(present.length ? (await runGit(["ls-tree", "--name-only", baseSha!, "--", ...present])).trim().split("\n").filter(Boolean) : []);
     const baseBlobs = new Map<string, string>(); for (const path of present) if (atBase.has(path)) { at = { step: "show-base", path }; baseBlobs.set(path, await runGit(["show", `${baseSha}:${path}`])); }
     const promised: PromisedFollowUp[] = promisedFollowUps(present, path => contents.get(path)!, path => baseBlobs.get(path) ?? "").map(promise => ({ ...promise, taskId: args.task.id }));
-    if (taskPath !== undefined) {
+    if (ops !== undefined) {
+      promised.push(...ops.promised);
+    } else if (taskPath !== undefined) {
       // W1-T15688: an absent own shard at the pinned base is named as such; the shard is never read from the PR head.
       at = { step: "show-task-source", path: taskPath };
       if (args.task.sealedRecord === undefined &&
@@ -6427,7 +6339,7 @@ export async function observePromisedFollowUps(args: {
     if (promised.length === 0) return empty;
     const filingPaths = await pinnedPlanMatches(baseSha!, "grep-filings", "-F", args.task.id);
     if (filingPaths.length > 256) throw new Error("promise filing corpus exceeds its bounded read limit");
-    const planRecords: FollowUpPlanRecord[] = [];
+    const planRecords: FollowUpPlanRecord[] = [...(ops?.planRecords ?? [])];
     for (const path of filingPaths) { at = { step: "show-filing", path }; planRecords.push(...followUpPlanRecords(await runGit(["show", `${baseSha}:${path}`]))); }
     at = { step: "rev-parse-recheck", path: "HEAD" };
     if ((await runGit(["rev-parse", "HEAD"])).trim() !== headSha) throw new Error("promise source head changed during observation");
@@ -6548,7 +6460,7 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
-  /** W1-T16575: a synthetic task's sealed record, forwarded unchanged to {@link observePromisedFollowUps}. */
+  /** The sealed promise source for a synthetic task. Plan tasks use their usual sources even if this is supplied. */
   synthetic?: Parameters<typeof observePromisedFollowUps>[0]["synthetic"];
   /** W1-T18395: this review's run, which its proofs' rows carry. */
   runId?: string;
@@ -6561,7 +6473,9 @@ export async function preparePromisedReviewDecision(args: {
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
   args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
-    diff: input.diff, headSha: input.headSha, headCheckoutDir, task, synthetic: args.synthetic,
+    diff: input.diff, headSha: input.headSha, headCheckoutDir, task,
+    synthetic: task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? args.synthetic : undefined,
+    stateDir: dirname(ledgerPath),
   });
   args.onStep?.("follow-up-recover");
   const observation = await recoverPromisedFollowUpReports(sources, {
@@ -6713,8 +6627,7 @@ function unwiredAdvisoriesFor(
 
 // ── Weakened test bounds (W1-T14672) ───────────────────────────────────────
 
-/** A numeric bound a diff weakened inside an existing test (lower bound down, upper up, timeout raised). `reason`
- * is the body's quoted reason. Why: Wreckterra #28. */
+/** A numeric bound a diff weakened inside an existing test (lower bound down, upper up, timeout raised). `reason` is the body's quoted reason. Why: Wreckterra #28. */
 export interface WeakenedTestBound {
   file: string;
   line: number;
@@ -6774,8 +6687,7 @@ function boundTemplate(text: string, bounds: BoundMatch[]): string {
   return (out + text.slice(from)).trim();
 }
 
-/** W1-T14672 INVARIANT a-lowered-bar-is-named: a removed/added pair in one block differing only in the bound. New
- * tests and tightenings are never named. */
+/** W1-T14672 INVARIANT a-lowered-bar-is-named: a removed/added pair in one block differing only in the bound. New tests and tightenings are never named. */
 export function weakenedTestBoundsInDiff(diff: string): WeakenedTestBound[] {
   const out: WeakenedTestBound[] = [];
   let file = "";
@@ -6841,8 +6753,7 @@ export function weakenedTestBoundsInDiff(diff: string): WeakenedTestBound[] {
   return out;
 }
 
-/** A body line `Weakened-Test-Bound: <file>:<line> — <reason>` stating why the OLD bound was wrong. The reason must
- *  be a measurement: at least three words and a digit, so "CI is slow" never clears it. */
+/** A body line `Weakened-Test-Bound: <file>:<line> — <reason>` stating why the OLD bound was wrong. The reason must  be a measurement: at least three words and a digit, so "CI is slow" never clears it. */
 export const WEAKENING_REASON_RE = /^\s*(?:[-*]\s+)?weakened-test-bound:\s*(\S+?)\s*(?:[—–-]+\s+|\s+)(.+?)\s*$/i;
 
 /** {@link weakenedTestBoundsInDiff}, each annotated with the quoted measured reason the report states for it. */
@@ -6865,12 +6776,10 @@ export function weakenedTestBoundFindings(diff: string, report: string): Weakene
 /** The one file this floor watches — never any other markdown file's headers. */
 const DECISIONS_MD_PATH = "DECISIONS.md";
 
-/** An added entry header: DECISIONS.md's own convention is a level-2 ATX header (`## <date> — <title>`) per entry; a
- *  deeper header (`### …`) is prose inside one entry, not the start of a new one. */
+/** An added entry header: DECISIONS.md's own convention is a level-2 ATX header (`## <date> — <title>`) per entry; a  deeper header (`### …`) is prose inside one entry, not the start of a new one. */
 const DECISIONS_ENTRY_HEADER_RE = /^##\s+/;
 
-/** Closed provenance vocabulary (W1-T352 ii, #1303), case-insensitive substring over an entry's added lines.
- * Pinned by test/review.test.ts. */
+/** Closed provenance vocabulary (W1-T352 ii, #1303), case-insensitive substring over an entry's added lines. Pinned by test/review.test.ts. */
 const DECISIONS_PROVENANCE_MARKERS: readonly string[] = [
   "chosen (recommended, auto)",
   "operator-authored",
@@ -6948,8 +6857,7 @@ function planClassificationFiles(diff: string): string[] {
   return [...files];
 }
 
-/** W1-T2743: one execution per unique proof per review (N criteria citing one proof cost 2N runs, #3744).
- * INVARIANT: key is checkout, executable, argv and grep minimum; not cross-review; throws are memoised too. */
+/** W1-T2743: one execution per unique proof per review (N criteria citing one proof cost 2N runs, #3744). INVARIANT: key is checkout, executable, argv and grep minimum; not cross-review; throws are memoised too. */
 export interface ProofExecutionMemo {
   /** The wrapped executor to hand {@link ProofExecContext.exec}. */
   exec: ProofExecutor;
@@ -7015,8 +6923,7 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   };
 }
 
-/** Share one prepared decision's observations across its two folds; directory identity is in the key, and without
- * it the real executor runs. */
+/** Share one prepared decision's observations across its two folds; directory identity is in the key, and without it the real executor runs. */
 interface AsyncProofExecutionObservation {
   cwd: string; command: string; args: string[]; outcome?: ReturnType<ProofExecutor>; error?: string;
   load?: ProofLoadRecord;
@@ -7119,8 +7026,7 @@ export function parseMoverReceipts(message: string): MoverReceiptsRead {
   return unique ? { receipts } : { refused: "receipt-count" };
 }
 
-/** What the pull request alone shows: its head ref, the commit messages beyond the merge base, the base-to-head
- *  name-status entries (`undefined` when unreadable), and the blob the merge base holds at a receipt's path. */
+/** What the pull request alone shows: its head ref, the commit messages beyond the merge base, the base-to-head  name-status entries (`undefined` when unreadable), and the blob the merge base holds at a receipt's path. */
 export interface MoverRemovalPublicInput {
   headRefName?: string;
   message: string;
@@ -7152,8 +7058,7 @@ export function verifyMoverRemovalPublic(input: MoverRemovalPublicInput): MoverR
   return { ok: true, receipts };
 }
 
-/** The ops view of one receipt: `"unreadable"`, or the record text at its commit, whether it is on ops main, and
- * the public blob at moved_from. */
+/** The ops view of one receipt: `"unreadable"`, or the record text at its commit, whether it is on ops main, and the public blob at moved_from. */
 export type MoverOpsRead = "unreadable" | { text: string | undefined; reachableFromMain: boolean; publicBlobAtMovedFrom: string | undefined };
 /** What only the ops repository shows. `destination` is the configured plan destination (`owner/name`); `reads` is keyed by task id. */
 export interface MoverRemovalOpsInput { destination?: string; reads?: Readonly<Record<string, MoverOpsRead | undefined>> }
@@ -7188,8 +7093,7 @@ export function moverRemovalOpsRefusal(receipt: MoverReceipt, ops: { destination
 
 export type MoverRemovalVerdict = { verified: true; receipts: MoverReceipt[] } | { verified: false; reason: string; id?: string };
 
-/** Both halves. The public half runs first, so a pull request that is not a mover removal never reaches an ops read.
- *  Receipts are proved in order and the first failure refuses the whole pull request, naming its task id. */
+/** Both halves. The public half runs first, so a pull request that is not a mover removal never reaches an ops read.  Receipts are proved in order and the first failure refuses the whole pull request, naming its task id. */
 export function verifyMoverRemoval(input: { public: MoverRemovalPublicInput; ops: MoverRemovalOpsInput }): MoverRemovalVerdict {
   const pub = verifyMoverRemovalPublic(input.public);
   if (!pub.ok) return { verified: false, reason: pub.reason, ...(pub.id === undefined ? {} : { id: pub.id }) };
@@ -7693,8 +7597,7 @@ export async function runPendingProofExecutions(
   return results;
 }
 
-/** W1-T14036: start the base checkout's priming while the first fold's head runs, after the head's own install, so
- *  the two never contend; a base run awaits the same install. */
+/** W1-T14036: start the base checkout's priming while the first fold's head runs, after the head's own install, so  the two never contend; a base run awaits the same install. */
 function primeBaseCheckoutEarly(
   pending: ReadonlyMap<string, { whitelisted: WhitelistedProof; cwd: string }>, evidence: ReviewEvidence,
 ): Promise<void> | undefined {
@@ -7725,8 +7628,7 @@ const PROOF_EXECUTION_STEP = "review.proof_execution";
 const PROOF_DURATION_WINDOW = 20;
 const PROOF_DURATION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** W1-T16895: each archived rotation's proof-execution lines, stored once beside the state dir; a review's p90 read
- *  then streams only the live ledger and rotations it has not seen, never 7 days of archives per judge call. */
+/** W1-T16895: each archived rotation's proof-execution lines, stored once beside the state dir; a review's p90 read  then streams only the live ledger and rotations it has not seen, never 7 days of archives per judge call. */
 const PROOF_DURATION_LINES = { holder: "review-proof-durations", version: "1", steps: [PROOF_EXECUTION_STEP] } as const;
 
 async function proofDurationP90s(ledger: string, repository: string, proofs: ReadonlySet<string>): Promise<Map<string, number>> {
@@ -7753,8 +7655,7 @@ async function proofDurationP90s(ledger: string, repository: string, proofs: Rea
   }));
 }
 
-/** A review.proof_execution row's outcome: a failed sandbox start check is `sandbox_start_failed` and carries bwrap's
- *  stderr, exit code, signal and each bind source's existence (W1-T15100); any other error is `error`. */
+/** A review.proof_execution row's outcome: a failed sandbox start check is `sandbox_start_failed` and carries bwrap's  stderr, exit code, signal and each bind source's existence (W1-T15100); any other error is `error`. */
 export function proofExecutionOutcome(observation: ProofObservation): Record<string, unknown> {
   if (!("error" in observation)) return { outcome: observation.outcome };
   const { error } = observation;
@@ -7774,8 +7675,7 @@ function proofExecutionRowOutcome(observation: ProofObservation): Record<string,
 const PROOF_PHASE_STEP = "review.proof_phase";
 let proofPhases = 0;
 
-/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut, under that
- *  review's run id (W1-T18395). */
+/** W1-T14036: the proof phase's timing rows, written only for a review of a checkout the reviewer cut, under that  review's run id (W1-T18395). */
 function proofPhaseRecorder(evidence: ReviewEvidence, ledger: string | undefined, repository: string | undefined): {
   executions: (fold: number, slots: number, results: readonly ProofExecutionResult[]) => void;
   phase: (folds: number, outcome: "converged" | "not_converged" | "aborted") => void;
@@ -7966,8 +7866,7 @@ function planLintRefusalText(lint: PlanLintOutcome | undefined): string | undefi
   return `${head}${first.length > budget ? `${first.slice(0, budget - 1)}…` : first}${more}`;
 }
 
-/** PASS status text, shared with stability suppression so both are byte-identical. `keywordOnly` tags unexecuted
- * (W1-T185); `partial` adds "(PARTIAL: X/Y)" (W1-T305). */
+/** PASS status text, shared with stability suppression so both are byte-identical. `keywordOnly` tags unexecuted (W1-T185); `partial` adds "(PARTIAL: X/Y)" (W1-T305). */
 function passSummary(criteriaCount: number, keywordOnly = false, partial?: { executed: number; executable: number }): string {
   return (
     `remudero-review: PASS — ${criteriaCount} criteria substantiated, no test theater` +
@@ -8033,27 +7932,22 @@ export interface VerdictStabilityResult {
 
 export { UNFILED_RUN_SENTINEL };
 
-/** W1-T5839: ledger key is the task id, else `PR-<n>` (`unfiled` counts as else). Mismatched keys caused 16
- * re-reviews in 31 minutes. */
+/** W1-T5839: ledger key is the task id, else `PR-<n>` (`unfiled` counts as else). Mismatched keys caused 16 re-reviews in 31 minutes. */
 export function reviewLedgerKeyFor(taskId: string | undefined, prNumber: number): string {
   return taskId === undefined || taskId === UNFILED_RUN_SENTINEL ? `PR-${prNumber}` : taskId;
 }
 
-/** W1-T5839: a row naming a `pr_url` belongs to that PR; only url-less legacy rows fall back to the key
- * (W1-T5813). */
+/** W1-T5839: a row naming a `pr_url` belongs to that PR; only url-less legacy rows fall back to the key (W1-T5813). */
 export function reviewRowNamesPr(line: Record<string, unknown>, key: string | undefined, prUrl: string): boolean {
   return typeof line.pr_url === "string" ? line.pr_url === prUrl : key !== undefined && line.task_id === key;
 }
 
-/** W1-T11340: the admitting review lane's cancellation, carried through a review's awaits. sweep.ts runs each in-process
- *  review inside it; review.ts reads it here, so a lookup this module owns stops when the lane aborts the review. */
+/** W1-T11340: the admitting review lane's cancellation, carried through a review's awaits. sweep.ts runs each in-process  review inside it; review.ts reads it here, so a lookup this module owns stops when the lane aborts the review. */
 export const reviewLaneCancellation = new AsyncLocalStorage<AbortSignal>();
 
-/** W1-T11340: the PR an admitting lane is reviewing, as that lane's open-PR view read it. sweep.ts runs each in-process
- *  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
+/** W1-T11340: the PR an admitting lane is reviewing, as that lane's open-PR view read it. sweep.ts runs each in-process  review inside it, so the review's own lookups learn the PR's lifetime without another GitHub read. */
 export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: string; createdAt?: string }> {
-  /** W1-T16175: enter `lane` for a review admitted at `admittedAtMs`; non-numbers carry no admission.
-   * `startedAtMs` may be much later. */
+  /** W1-T16175: enter `lane` for a review admitted at `admittedAtMs`; non-numbers carry no admission. `startedAtMs` may be much later. */
   admitted<R>(lane: { prUrl?: string; createdAt?: string }, admittedAtMs: unknown, callback: () => R, startedAtMs?: unknown): R {
     const at = epochMsOf(admittedAtMs), started = epochMsOf(startedAtMs);
     if (at !== undefined) reviewAdmittedAtMs.set(lane, at);
@@ -8072,8 +7966,7 @@ export const reviewLanePr = new (class extends AsyncLocalStorage<{ prUrl?: strin
     return lane && reviewAdmittedAtMs.get(lane);
   }
 
-  /** W1-T18450: run `callback` as a review no sweep admitted, such as one started by hand, that began at `atMs`. Its
-   *  proofs take their turn for CPU from that time. It carries no admission, so nothing measures it against a ceiling. */
+  /** W1-T18450: run `callback` as a review no sweep admitted, such as one started by hand, that began at `atMs`. Its  proofs take their turn for CPU from that time. It carries no admission, so nothing measures it against a ceiling. */
   unadmitted<R>(atMs: number, callback: () => R): R {
     const lane = { ...this.getStore() };
     reviewTurnAtMs.set(lane, atMs);
@@ -8119,12 +8012,10 @@ export function underHandedReviewAdmission<R>(review: () => R, env: NodeJS.Proce
   return reviewLanePr.turnAtMs() === undefined ? reviewLanePr.unadmitted(systemClock.now(), review) : review();
 }
 
-/** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.
- *  review.ts cannot import sweep.ts, so a test holds the two equal. */
+/** BACKSTOP (W1-T16175): the sweep's `pendingCeilingMinutes`, past which it reclaims a review that has not settled.  review.ts cannot import sweep.ts, so a test holds the two equal. */
 export const REVIEW_PENDING_CEILING_MINUTES = 60;
 
-/** Longest test-slot wait that still fits before the ceiling; `undefined` outside an admitted review. Own-process
- * reviews time from start (Console #4474). */
+/** Longest test-slot wait that still fits before the ceiling; `undefined` outside an admitted review. Own-process reviews time from start (Console #4474). */
 function reviewSlotWaitBoundMs(timeoutMs: number): number | undefined {
   const countedFromMs = reviewLanePr.startedAtMs() ?? reviewLanePr.admittedAtMs();
   if (countedFromMs === undefined) return undefined;
@@ -8146,16 +8037,14 @@ export interface PriorPostedReviewLookup {
   archiveReader?: PriorReviewArchiveReader;
 }
 
-/** Later rotations and their `review.posted` rows, oldest first (W1-T15806). Missing kept rows yield undefined
- * and trigger a bounded union lookup. sweep.ts injects the reader to avoid an import cycle. */
+/** Later rotations and their `review.posted` rows, oldest first (W1-T15806). Missing kept rows yield undefined and trigger a bounded union lookup. sweep.ts injects the reader to avoid an import cycle. */
 export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string | undefined) =>
   Promise<{ rotations: ReadonlyArray<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> } | undefined>;
 
 /** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
 export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
-/** W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at`
- * (W1-T11340: an unbounded read hung a review for hours). */
+/** W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at` (W1-T11340: an unbounded read hung a review for hours). */
 export async function priorPostedReviewRow(
   ledgerPath: string,
   taskId: string | undefined,
@@ -8249,8 +8138,7 @@ export function priorReviewVerdictFromLedger(
   return prior;
 }
 
-/** Apply the W1-T178 verdict-stability rule (see the block comment above) to a freshly computed verdict. Pure — the
- * falsifier this exists to prove is a unit fixture, like `judgeReview` itself. */
+/** Apply the W1-T178 verdict-stability rule (see the block comment above) to a freshly computed verdict. Pure — the falsifier this exists to prove is a unit fixture, like `judgeReview` itself. */
 export function applyVerdictStability(
   computed: ReviewVerdict,
   headSha: string,
@@ -8460,8 +8348,7 @@ export function reproducedReviewFailuresFromHistory(
   return results;
 }
 
-/** W1-T15564 (Craig, 2026-12-03, R3): later rounds FAIL only on unfixed earlier findings or blocking defects in
- * newly changed lines; other findings pass with a follow-up. Commit absent: judge as round one. */
+/** W1-T15564 (Craig, 2026-12-03, R3): later rounds FAIL only on unfixed earlier findings or blocking defects in newly changed lines; other findings pass with a follow-up. Commit absent: judge as round one. */
 export function laterRoundRule(newestEarlierHead: string): string {
   return `Later round: this head follows the review of ${newestEarlierHead}. Read what changed since with ` +
     `\`git diff ${newestEarlierHead} HEAD\`. A FAIL here binds only for (i) an earlier finding above that this head ` +
@@ -8593,8 +8480,7 @@ export function applyReviewStatusHistoryGuard(
   return { kind: "post", verdict: { ...computed, state: "failure", criteria, summary } };
 }
 
-/** The LOUD console annotation for a degraded floor (W1-T72 design (i)), printed once per review. `criteriaCount` is
- * the "N" in "0/N". Pure and exported so the exact text is a unit-testable falsifier. */
+/** The LOUD console annotation for a degraded floor (W1-T72 design (i)), printed once per review. `criteriaCount` is the "N" in "0/N". Pure and exported so the exact text is a unit-testable falsifier. */
 export function floorDegradedAnnotation(criteriaCount: number): string {
   return (
     `FLOOR DEGRADED: 0/${criteriaCount} proofs executed; keyword floor was binding — ` +
@@ -8609,8 +8495,7 @@ export function isTddStrict(principles?: Record<string, unknown>): boolean {
   return principles?.tdd === "strict";
 }
 
-/** Loud CAPPED console annotation (W1-T185), exported for tests. `planOnly` last and defaulted (W1-T1085): capped
- * wording is false for plan-only; unchanged otherwise. */
+/** Loud CAPPED console annotation (W1-T185), exported for tests. `planOnly` last and defaulted (W1-T1085): capped wording is false for plan-only; unchanged otherwise. */
 export function cappedAnnotation(criteriaCount: number, planOnly = false): string {
   if (planOnly) {
     // Mirrors {@link planOnlySummary}'s own ruling — never "CAPPED", never "not certified": those words read as
@@ -8653,8 +8538,7 @@ export interface ArmDecision {
   bandWarning?: string;
 }
 
-/** Band class of an already-arming verdict (W1-T2579), mirroring verdict-calibration.ts without importing it;
- * "degraded-arm" is never returned. */
+/** Band class of an already-arming verdict (W1-T2579), mirroring verdict-calibration.ts without importing it; "degraded-arm" is never returned. */
 type BandEligibleVerdictClass = "full-pass" | "keyword-floor";
 
 /** Apply {@link PolicyValues.armCalibrationBands} to an arming decision (W1-T2579): no row = unchanged; `hold`
@@ -8754,8 +8638,7 @@ export function decideAutoMergeArm(
   };
 }
 
-/** Arming with its ledger side effect (W1-T185): logs `automerge.capped_override_used` when only an override
- * armed. TRAP: silent override (#411). */
+/** Arming with its ledger side effect (W1-T185): logs `automerge.capped_override_used` when only an override armed. TRAP: silent override (#411). */
 export function resolveAutoMergeArm(
   verdict: Pick<ReviewVerdict, "state" | "capped" | "planOnly"> &
     Partial<Pick<ReviewVerdict, "partiallyExecuted" | "executedProofCount" | "executableProofCount">>,
@@ -8789,8 +8672,7 @@ export const REVIEWER_TOKEN_ENV = "REMUDERO_REVIEWER_TOKEN";
 // ── The pin precondition (W1-T2442) ── A null `checks[].app_id` is no pin. Pinning before the reviewer identity
 // is live would fail closed silently (W1-T203/W1-T990). This section only reads.
 
-/** One entry off GitHub's `required_status_checks.checks[]` — the array that actually carries the pin (`contexts[]`
- *  is the deprecated name-only mirror and carries no `app_id` at all). */
+/** One entry off GitHub's `required_status_checks.checks[]` — the array that actually carries the pin (`contexts[]`  is the deprecated name-only mirror and carries no `app_id` at all). */
 export interface RequiredStatusCheckEntry {
   context: string;
   /** `null` = not pinned. A pin is the App's numeric `app_id`, never the bot user id. */
@@ -8804,14 +8686,12 @@ export interface RequiredStatusChecksSnapshot {
   checks: readonly RequiredStatusCheckEntry[];
 }
 
-/** Acceptance criterion 1: names every required context whose `app_id` is `null` — unpinned, satisfied by any
- * repo-scoped token — and omits any context already carrying a real `app_id`. Pure; reads only `checks[]`. */
+/** Acceptance criterion 1: names every required context whose `app_id` is `null` — unpinned, satisfied by any repo-scoped token — and omits any context already carrying a real `app_id`. Pure; reads only `checks[]`. */
 export function unpinnedRequiredContexts(snapshot: RequiredStatusChecksSnapshot): string[] {
   return snapshot.checks.filter((c) => c.app_id === null || c.app_id === undefined).map((c) => c.context);
 }
 
-/** Reviewer identity posture: `dark` (neither env var), `unknown` (read failed or only one set), `provisioned`.
- * Pure. */
+/** Reviewer identity posture: `dark` (neither env var), `unknown` (read failed or only one set), `provisioned`. Pure. */
 export function reviewerIdentityPosture(readEnvVar: (name: string) => string | undefined): ReviewerIdentityPosture {
   let token: string | undefined;
   let login: string | undefined;
@@ -8835,8 +8715,7 @@ export type ReviewerIdentityPosture = "provisioned" | "dark" | "unknown";
  *  the value. Mirrors {@link ReviewerIdentityPosture} 1:1 so the two can never disagree about which arm produced them. */
 export type ReviewerCredentialPresence = "present" | "absent" | "unknown";
 
-/** `"safe"` ⇒ pinning the currently-unpinned context(s) would not fail the gate closed. `"unsafe"` ⇒ pinning now
- *  risks the no-signal failure Q2 records: every fleet-posted status silently rejected for a mismatched app. */
+/** `"safe"` ⇒ pinning the currently-unpinned context(s) would not fail the gate closed. `"unsafe"` ⇒ pinning now  risks the no-signal failure Q2 records: every fleet-posted status silently rejected for a mismatched app. */
 export type ReviewGatePinVerdict = "safe" | "unsafe";
 
 export interface ReviewGatePinPrecondition {
@@ -8988,8 +8867,7 @@ function reviewAppConfigured(env: NodeJS.ProcessEnv): boolean {
   return Number.isSafeInteger(appId) && appId > 0 && !env[REVIEWER_TOKEN_ENV];
 }
 
-/** W1-T15030: what a review run's token renewal before it publishes found. `not_held`: no App token this process minted
- *  is the one it presents (an operator token, say), so nothing is renewed. */
+/** W1-T15030: what a review run's token renewal before it publishes found. `not_held`: no App token this process minted  is the one it presents (an operator token, say), so nothing is renewed. */
 export type ReviewTokenRenewal = "fresh" | "renewed" | "not_held" | "token_unrenewable";
 
 export interface RenewReviewTokenOpts {
@@ -9004,8 +8882,7 @@ export interface RenewReviewTokenOpts {
   log?: RefreshOptions["log"];
 }
 
-/** W1-T15030: renew the run's App token when near expiry (or `force`) before publishing; only daemons run a
- * refresh loop. */
+/** W1-T15030: renew the run's App token when near expiry (or `force`) before publishing; only daemons run a refresh loop. */
 export async function renewReviewPublisherToken(opts: RenewReviewTokenOpts = {}): Promise<ReviewTokenRenewal> {
   const env = opts.env ?? process.env;
   const now = (opts.clock ?? systemClock).now();
@@ -9029,8 +8906,7 @@ export async function renewReviewPublisherToken(opts: RenewReviewTokenOpts = {})
 /** W1-T15030: set while {@link postRenewingOnce} owns a status post's single 401 renewal and retry. */
 const guardedRenewalScope = new AsyncLocalStorage<true>();
 
-/** W1-T15030: posts `status`, and on a 401 renews the token once and retries once. Undefined once a post lands; the
- *  second 401's message when GitHub refused the renewed token too. Any other failure is thrown, as before. */
+/** W1-T15030: posts `status`, and on a 401 renews the token once and retries once. Undefined once a post lands; the  second 401's message when GitHub refused the renewed token too. Any other failure is thrown, as before. */
 async function postRenewingOnce<S>(post: (status: S) => Promise<void> | void, status: S,
   renewToken: (() => Promise<ReviewTokenRenewal>) | undefined, signal?: AbortSignal): Promise<string | undefined> {
   // W1-T15030: this is the stack's one renew-and-retry. Whatever poster wraps a raw postReviewStatus (the outbox replay,
@@ -9134,8 +9010,7 @@ async function replayPublisher(
   return { trusted, canPublish, evidence };
 }
 
-/** Only a trusted, case-insensitive login supplies the status state, including pending (W1-T913).
- * Missing or untrusted status is treated as absent. */
+/** Only a trusted, case-insensitive login supplies the status state, including pending (W1-T913). Missing or untrusted status is treated as absent. */
 export function resolveReviewProvenance(
   entry: ReviewStatusEntry | undefined,
   trustedLogin: string,
@@ -9182,8 +9057,7 @@ export function decideAutoMergeArmAtSha(entry: ReviewStatusEntry | undefined, tr
 // ── Ledger-keyed arm decision (W1-T230) ── The status channel is mutable (#449: seven writes on one sha) and
 // provenance is dark, so arming derives from our ledgered verdict, never the status.
 
-/** Arm from the latest ledgered verdict and live head sha: no record or another sha refuses (fail closed); same
- * sha arms only on success. */
+/** Arm from the latest ledgered verdict and live head sha: no record or another sha refuses (fail closed); same sha arms only on success. */
 export function decideArmFromLedgerVerdict(
   prior: PriorReviewVerdict | undefined,
   headSha: string,
@@ -9221,8 +9095,7 @@ export function decideArmFromLedgerVerdict(
   };
 }
 
-/** Latest `automerge.capped_override_granted` line (`rmd review --override-capped-by`). Head-bound (W1-T219,
- * R-14): `head_sha` must match; a missing one never matches. */
+/** Latest `automerge.capped_override_granted` line (`rmd review --override-capped-by`). Head-bound (W1-T219, R-14): `head_sha` must match; a missing one never matches. */
 export function cappedOverrideFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -9247,8 +9120,7 @@ export interface AutomergeHold {
   by: string;
   /** Why — mirroring {@link CappedOverride.reason}. */
   reason: string;
-  /** W1-T7721 — the evidence the WRITER gathered about who really ran the command (never typed by the caller).
-   *  Absent on rows older than the field, which every surface reads as "actor unrecorded". */
+  /** W1-T7721 — the evidence the WRITER gathered about who really ran the command (never typed by the caller).  Absent on rows older than the field, which every surface reads as "actor unrecorded". */
   actor?: MergeHoldActor;
 }
 
@@ -9288,8 +9160,7 @@ function readMergeHoldActor(raw: unknown): MergeHoldActor | undefined {
   };
 }
 
-/** W1-T7721 — true when the recorded actor contradicts the claimed `by`: an agent wrote a row naming something
- *  other than its own `agent:<session>` identity. An unrecorded actor is not a mismatch, merely unknown. */
+/** W1-T7721 — true when the recorded actor contradicts the claimed `by`: an agent wrote a row naming something  other than its own `agent:<session>` identity. An unrecorded actor is not a mismatch, merely unknown. */
 export function holdClaimMismatch(hold: Pick<AutomergeHold, "by" | "actor">): boolean {
   return hold.actor !== undefined && hold.actor.kind === "agent" && !/^agent:\S+/.test(hold.by);
 }
@@ -9316,13 +9187,11 @@ export function automergeHoldFromLedger(
   return standingHoldFromLedger(lines, prNumber, "automerge.hold_engaged", "automerge.hold_released", true);
 }
 
-/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no
- *  fix round on that PR. It never blocks review, arm or merge. */
+/** W1-T15461 — the steps of the PER-PR FIX HOLD, a fix scope beside the merge hold: while it stands the sweep starts no  fix round on that PR. It never blocks review, arm or merge. */
 export const FIX_HOLD_ENGAGED_STEP = "fix.hold_engaged";
 export const FIX_HOLD_RELEASED_STEP = "fix.hold_released";
 
-/** W1-T15461: current per-PR fix hold, same authority rule over `fix.hold_*`; PR-scoped only; `agent-cli` rows
- * are audit-only. */
+/** W1-T15461: current per-PR fix hold, same authority rule over `fix.hold_*`; PR-scoped only; `agent-cli` rows are audit-only. */
 export function fixHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
@@ -9500,17 +9369,14 @@ export function proofConcludedNothing(outcome: ProofExecOutcome | undefined): bo
   return outcome === "inconclusive_load" || outcome === "sandbox_start_failed";
 }
 
-/** Publication and rollup report failures for applicable criteria whose proof could conclude, and for a
- *  load-inconclusive criterion the reviewer judged unmet (W1-T15607). */
+/** Publication and rollup report failures for applicable criteria whose proof could conclude, and for a  load-inconclusive criterion the reviewer judged unmet (W1-T15607). */
 export function unmetReviewCriteria<
   T extends Pick<CriterionVerdict, "met"> & Partial<Pick<CriterionVerdict, "proof_exec" | "notApplicableToFiling" | "reviewerUnmet">>,
 >(criteria: readonly T[]): T[] {
   return criteria.filter(c => !c.met && !c.notApplicableToFiling && (!proofConcludedNothing(c.proof_exec) || c.reviewerUnmet === true));
 }
 
-/** `reasons` for `review.posted` (W1-T1016): one per visible unmet criterion, plus test theater. Changeset
- * contradictions unmet no criterion, so fall back to it only when nothing else claimed the array (sweep.ts
- * `actionableGateFailuresFromReasons` needs exactly one). */
+/** `reasons` for `review.posted` (W1-T1016): one per visible unmet criterion, plus test theater. Changeset contradictions unmet no criterion, so fall back to it only when nothing else claimed the array (sweep.ts `actionableGateFailuresFromReasons` needs exactly one). */
 export function reviewLedgerReasons(
   verdict: Pick<ReviewVerdict, "testTheater" | "summary"> &
     Partial<Pick<ReviewVerdict, "changesetContradictions" | "unprovenancedDecisionsEntries" | "refusalContradictions" |
@@ -9535,9 +9401,7 @@ export function reviewLedgerReasons(
   return reasons;
 }
 
-/** Arming facts of the verdict for one exact head from the ledger (W1-T219/W1-T230). No verdict = `undefined`
- * (arm as before). Verdict without `plan_only` = false, so a capped one refuses (unattended merges are
- * irreversible). */
+/** Arming facts of the verdict for one exact head from the ledger (W1-T219/W1-T230). No verdict = `undefined` (arm as before). Verdict without `plan_only` = false, so a capped one refuses (unattended merges are irreversible). */
 export interface PostedArmFacts {
   capped: boolean;
   planOnly: boolean;
@@ -9585,9 +9449,7 @@ export function unknownReservationReads(findings: readonly TaskIdOwnershipFindin
   return (findings ?? []).flatMap((f) => (f.kind === "unknown" ? [{ id: f.id, reason: f.reason }] : []));
 }
 
-/** Status-length summary of the first unmet criterion, preempted by criterion tampering, changeset contradiction,
- * unprovenanced decisions, then instrument entanglement if nothing blocks. Uses visible-only `unmetClaims`.
- * Two reasons share the limit, letting a short one keep its full text. */
+/** Status-length summary of the first unmet criterion, preempted by criterion tampering, changeset contradiction, unprovenanced decisions, then instrument entanglement if nothing blocks. Uses visible-only `unmetClaims`. Two reasons share the limit, letting a short one keep its full text. */
 function joinFailReasons(first: string, second: string): string {
   const separator = " — ";
   const budget = STATUS_DESC_MAX - FAIL_PREFIX.length - separator.length;
@@ -9733,8 +9595,7 @@ export function reviewVisualEvidence(args: {
   return collectVisualEvidence({ ...args, changedPaths: reviewScopeContext(args.diff, undefined).changedFiles });
 }
 
-/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the
- *  builder reads the same bar the reviewer applies. */
+/** W1-T15530: review step 5, the producer trace. Shared with the implement prompt's reviewer_rubric part, so the  builder reads the same bar the reviewer applies. */
 export const REVIEW_PRODUCER_TRACE_LINES: readonly string[] = [
   `When an implementation introduces a new input, field, option, or configuration`,
   `value, trace each new input backwards through the production caller to the`,
@@ -9787,8 +9648,7 @@ export const PRODUCER_ANCHOR_RULE =
   `the failing input. If you cannot name both, the finding is not a blocking defect: emit PASS and a REVIEW_FOLLOW_UP ` +
   `line.`;
 
-/** W1-T16350: does a FAIL clause name a production producer present at the PR head, and how often reached?
- * Outside `checkoutDir`, missing file/symbol or line past end is unanchored. */
+/** W1-T16350: does a FAIL clause name a production producer present at the PR head, and how often reached? Outside `checkoutDir`, missing file/symbol or line past end is unanchored. */
 export function producerAnchorOf(clause: string | undefined, checkoutDir: string):
   { anchored: true; path: string } | { anchored: false; why: string } {
   const producer = clause === undefined ? null : /\bPRODUCER\s*:?\s*`?([A-Za-z0-9_.][A-Za-z0-9_.\/-]*)(?::([A-Za-z0-9_$.]+))?`?/.exec(clause);
@@ -9814,8 +9674,7 @@ export function producerAnchorOf(clause: string | undefined, checkoutDir: string
   return { anchored: true, path: rel };
 }
 
-/** Read-only worker prompt: verify repo state, run proofs in a disposable head checkout, and emit
- * `REVIEW_VERDICT` lines for the orchestrator to post (W1-T203). */
+/** Read-only worker prompt: verify repo state, run proofs in a disposable head checkout, and emit `REVIEW_VERDICT` lines for the orchestrator to post (W1-T203). */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
   const narrative = reviewTaskNarrative(input.task);
   if (narrative === undefined) throw new Error("review task narrative is unavailable");
@@ -9949,8 +9808,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
   ].join("\n");
 }
 
-/** Machine-readable contract folding per-criterion judgment in as a downgrade only (rules 2/4/12): nothing
- * parseable leaves the floor. */
+/** Machine-readable contract folding per-criterion judgment in as a downgrade only (rules 2/4/12): nothing parseable leaves the floor. */
 export function reviewerVerdictContract(count: number): string {
   return [
     ``,
@@ -10021,8 +9879,7 @@ export function withoutReviewerFollowUpRecords(text: string): string {
   return text.replace(REVIEWER_RECORD_LINE_RE, "$1");
 }
 
-/** `REVIEW_VERDICT` lines to an index-aligned semantic array: missing stays `undefined` (distinct from PASS);
- * only `false` downgrades. */
+/** `REVIEW_VERDICT` lines to an index-aligned semantic array: missing stays `undefined` (distinct from PASS); only `false` downgrades. */
 export function parseReviewerVerdicts(text: string, count: number): (boolean | undefined)[] {
   const semantic: (boolean | undefined)[] = new Array(count).fill(undefined);
   for (const m of withoutReviewerFollowUpRecords(text).matchAll(REVIEW_VERDICT_LINE_RE)) {
@@ -10056,8 +9913,7 @@ export function clauseCutLength(clause: string | undefined): number | undefined 
   return cut ? Number(cut[2]) : undefined;
 }
 
-/** Pull the bounded explanation off a verdict line. Untagged lines accept legacy parenthetical explanations.
- *  After a class tag, parentheses are part of the explanation (for example, `() => reload()`). */
+/** Pull the bounded explanation off a verdict line. Untagged lines accept legacy parenthetical explanations.  After a class tag, parentheses are part of the explanation (for example, `() => reload()`). */
 function extractBoundedClause(trailing: string): string | undefined {
   const tag = DOWNGRADE_TAG_RE.exec(trailing);
   const text = trailing.slice(tag?.[0].length ?? 0).trim();
@@ -10089,8 +9945,7 @@ export function parseReviewerHistoryEvidence(text: string, count: number): Revie
   return { passClauses, acknowledgements };
 }
 
-/** (W1-T2263) Bounded FAIL-line clauses from the same transcript; `undefined` otherwise. W1-T11428: criteria the
- * reviewer could not inspect. */
+/** (W1-T2263) Bounded FAIL-line clauses from the same transcript; `undefined` otherwise. W1-T11428: criteria the reviewer could not inspect. */
 export function parseReviewerUnable(text: string, count: number): (string | undefined)[] {
   const unable: (string | undefined)[] = new Array(count).fill(undefined);
   for (const m of withoutReviewerFollowUpRecords(text).matchAll(REVIEW_VERDICT_LINE_RE)) {
@@ -10101,8 +9956,7 @@ export function parseReviewerUnable(text: string, count: number): (string | unde
   return unable;
 }
 
-/** W1-T13849: the class a FAIL clause opens with — (a) the claim's own input, (c) a regression elsewhere, (b) beyond
- *  the claim. No tag is `unclassified`. The text is the clause without its tag, as origin/main would have folded it. */
+/** W1-T13849: the class a FAIL clause opens with — (a) the claim's own input, (c) a regression elsewhere, (b) beyond  the claim. No tag is `unclassified`. The text is the clause without its tag, as origin/main would have folded it. */
 export type DowngradeClass = "a" | "b" | "c" | "unclassified";
 export const DOWNGRADE_TAG_RE = /^\s*\(\s*([abc])\s*\)[\s:]*/i;
 export function classifyDowngrade(clause: string | undefined): { class: DowngradeClass; text: string | undefined } {
@@ -10185,8 +10039,7 @@ function stripQuotes(s: string, isProof = false): string {
  * bodyProofsAgainstRecord}). */
 const quotedProofAsWritten = new WeakMap<AcceptanceCriterion, string>();
 
-/** W1-T14913: compare proofs by index under one reading for the whole body. Use legacy raw text only if
- * every raw proof matches the record. Otherwise use YAML-decoded text. Mixing readings can falsely accept (#20963). */
+/** W1-T14913: compare proofs by index under one reading for the whole body. Use legacy raw text only if every raw proof matches the record. Otherwise use YAML-decoded text. Mixing readings can falsely accept (#20963). */
 export function bodyProofsAgainstRecord(criteria: readonly AcceptanceCriterion[], recordProofs: ReadonlySet<string>): string[] {
   const asWritten = criteria.map((c) => quotedProofAsWritten.get(c)?.trim() ?? c.proof.trim());
   const written = new Set(asWritten.filter((p) => p.length > 0));
@@ -10194,8 +10047,7 @@ export function bodyProofsAgainstRecord(criteria: readonly AcceptanceCriterion[]
   return sameSet ? asWritten : criteria.map((c) => c.proof.trim());
 }
 
-/** W1-T14913: the one body-versus-record proof-set comparison (author gate, run-task normalizer, fix rung
- * body-coverage). */
+/** W1-T14913: the one body-versus-record proof-set comparison (author gate, run-task normalizer, fix rung body-coverage). */
 export function bodyProofSetDivergence(bodyCriteria: readonly AcceptanceCriterion[], recordProofs: readonly string[]):
   { onlyInBody: string[]; onlyInRecord: string[] } {
   const record = recordProofs.map((p) => p.trim()).filter((p) => p.length > 0);
@@ -10221,8 +10073,7 @@ export const ACCEPTANCE_HEADER_RE = /^\s*#{0,6}\s*\**\s*acceptance(\s+criteria)?
  * (W1-T14913). */
 export { ACCEPTANCE_BULLET_RE };
 
-/** A CommonMark fence opener — three or more backticks (whose info string holds no backtick) or tildes. Exported so a
- *  fixture can drive both of its arms by name (the negative-reachability ratchet). */
+/** A CommonMark fence opener — three or more backticks (whose info string holds no backtick) or tildes. Exported so a  fixture can drive both of its arms by name (the negative-reachability ratchet). */
 export const FENCE_OPEN_RE = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 
 export interface MarkdownLineState {
@@ -10230,8 +10081,7 @@ export interface MarkdownLineState {
   fence?: string;
 }
 
-/** Walk one line, mutating ownership state and blanking hidden text without moving UTF-16 offsets.
- * An active fence owns comment syntax; otherwise comments own their fence markers. */
+/** Walk one line, mutating ownership state and blanking hidden text without moving UTF-16 offsets. An active fence owns comment syntax; otherwise comments own their fence markers. */
 export function classifyMarkdownLine(
   line: string,
   state: MarkdownLineState,
@@ -10295,8 +10145,7 @@ function acceptanceHeaderLocation(lines: readonly string[]): { headerLine: numbe
   return { headerLine: -1, headerInsideFence };
 }
 
-/** First Acceptance header outside comments and matching CommonMark fences, or -1.
- * Shared by the parser, block region and repair emitter (W1-T5621). */
+/** First Acceptance header outside comments and matching CommonMark fences, or -1. Shared by the parser, block region and repair emitter (W1-T5621). */
 export function acceptanceHeaderLine(lines: readonly string[]): number {
   return acceptanceHeaderLocation(lines).headerLine;
 }
@@ -10324,8 +10173,7 @@ export function acceptanceBlockRegion(body: string): { headerLine: number; endLi
 }
 
 
-/** Claim/proof split in a single-line bullet. Prefer the separator yielding an executable proof: first bare `|`,
- * then each ` | ` right to left, else the old fallback. TRAP: first-pipe splitting truncated claims (W1-T2781). */
+/** Claim/proof split in a single-line bullet. Prefer the separator yielding an executable proof: first bare `|`, then each ` | ` right to left, else the old fallback. TRAP: first-pipe splitting truncated claims (W1-T2781). */
 function acceptanceSeparator(item: string): { index: number; width: number } | null {
   const bare = item.indexOf("|");
   if (bare < 0) return null;
@@ -10344,8 +10192,7 @@ function acceptanceSeparator(item: string): { index: number; width: number } | n
   return spaced.length ? spaced[spaced.length - 1] : legacy;
 }
 
-/** Parse a PR body's `Acceptance:` block: `- <claim> | <proof>` or `- claim:` plus indented `proof:` (#277/#280).
- * Stops at the first other line after bullets. Fails closed: `[]`. */
+/** Parse a PR body's `Acceptance:` block: `- <claim> | <proof>` or `- claim:` plus indented `proof:` (#277/#280). Stops at the first other line after bullets. Fails closed: `[]`. */
 export function parseAcceptanceBlock(body: string): AcceptanceCriterion[] {
   return readAcceptanceBlock(body).criteria;
 }
@@ -10356,8 +10203,7 @@ export function acceptanceProofSpans(body: string): (ProofSpan | undefined)[] {
   return acceptanceCriteriaRead(body).map((criterion) => criterion.span);
 }
 
-/** W1-T14913: every Acceptance criterion's claim and proof as parseAcceptanceBlock reads them, with the span its proof was
- *  read from. body-repair's rewrites take this, so a rewrite that changes any claim, or any proof but its target, refuses. */
+/** W1-T14913: every Acceptance criterion's claim and proof as parseAcceptanceBlock reads them, with the span its proof was  read from. body-repair's rewrites take this, so a rewrite that changes any claim, or any proof but its target, refuses. */
 export function acceptanceCriteriaRead(body: string): ReadCriterion[] {
   const { criteria, proofSpans } = readAcceptanceBlock(body);
   return criteria.map((criterion, index) => {
@@ -10384,8 +10230,7 @@ function readAcceptanceBlock(body: string): { criteria: AcceptanceCriterion[]; p
     const m = line.match(/^(\s*proof\s*:\s*)(.*?)\s*$/i);
     return m ? spanOf(line, m[2]!, m[1]!.length, at, /^(["'])[\s\S]*\1$/.test(m[2]!)) : undefined;
   };
-  /** Claim text of a `claim:` bullet before a separator split; an indented `proof:` below proves the split wrong
-   * and restores it. */
+  /** Claim text of a `claim:` bullet before a separator split; an indented `proof:` below proves the split wrong and restores it. */
   const unsplitLabelledClaims: (string | undefined)[] = [];
   // Header: "Acceptance:", "**Acceptance:**", "## Acceptance", "Acceptance criteria:" — never one inside a fence.
   const headerLine = acceptanceHeaderLine(lines);
@@ -10452,8 +10297,7 @@ function readAcceptanceBlock(body: string): { criteria: AcceptanceCriterion[]; p
 /** W1-T14627: the refusal a body guard earns when no task record declares it. */
 export const BODY_GUARD_UNBACKED = "body-guard-unbacked";
 
-/** W1-T14627: a body `kind: guard` with no record behind it (Actions cannot read ops records) is marked
- * `bodyGuardUnbacked` and refused. Matched by trimmed proof text. */
+/** W1-T14627: a body `kind: guard` with no record behind it (Actions cannot read ops records) is marked `bodyGuardUnbacked` and refused. Matched by trimmed proof text. */
 export function markUnbackedBodyGuards<T extends AcceptanceCriterion>(criteria: readonly T[], bodyCriteria: readonly AcceptanceCriterion[],
   fromBody: boolean): { criteria: T[]; unbacked: string[] } {
   const recordProofs = new Set(criteria.map((c) => c.proof.trim()));
@@ -10500,8 +10344,7 @@ export interface AcceptanceBlockDiagnostics {
   defective: boolean;
 }
 
-/** Report what an author wrote vs what parsed. TRAP: a wrapped claim silently truncates the block. Deliberately
- * does not change `parseAcceptanceBlock` (would fail bodies that merge today). */
+/** Report what an author wrote vs what parsed. TRAP: a wrapped claim silently truncates the block. Deliberately does not change `parseAcceptanceBlock` (would fail bodies that merge today). */
 export function acceptanceBlockDiagnostics(body: string): AcceptanceBlockDiagnostics {
   const parsed = parseAcceptanceBlock(body);
   // One walk shared with {@link stripQuotedRegions} (W1-T3142).
@@ -10522,8 +10365,7 @@ export function acceptanceBlockDiagnostics(body: string): AcceptanceBlockDiagnos
 
 // ── AUTHOR-TIME acceptance check (W1-T952) ──────────────────────────────────
 
-/** The single answer to "which id does this body name": anchored, last-wins (W1-T2624, W1-T70), matching
- * `ensureTaskTrailer` and `reviewTaskIdFromBody`. */
+/** The single answer to "which id does this body name": anchored, last-wins (W1-T2624, W1-T70), matching `ensureTaskTrailer` and `reviewTaskIdFromBody`. */
 export { extractTaskTrailerId } from "./untasked-review.js";
 
 /** The four defects {@link acceptanceAuthorTimeCheck} names — design item (iii), W1-T952: "the diagnostic must say
@@ -10662,8 +10504,7 @@ export function acceptanceAuthorTimeCheck(
 // ── Criteria at the PR's own head (W1-T2432) ── Reading the daemon's booted checkout missed shards merged since
 // boot (#3168: "no acceptance criteria").
 
-/** Why a head sha is unreadable, via `git cat-file -e <sha>^{commit}` (W1-T2511; git's message is identical for
- * absent object and missing path). Unrunnable probe = `"undetermined"`. */
+/** Why a head sha is unreadable, via `git cat-file -e <sha>^{commit}` (W1-T2511; git's message is identical for absent object and missing path). Unrunnable probe = `"undetermined"`. */
 export function classifyHeadShaAvailability(
   repoRoot: string,
   headSha: string,
@@ -10686,17 +10527,14 @@ export function classifyHeadShaAvailability(
 export interface PlanCriteriaAtHeadDivergence {
   taskId: string;
   reason: string;
-  /** Cause of `reason` (W1-T2511): `absent-object` (ordering defect, fixed by the hoisted fetch),
-   * `readable-object`, or `undetermined`. */
+  /** Cause of `reason` (W1-T2511): `absent-object` (ordering defect, fixed by the hoisted fetch), `readable-object`, or `undetermined`. */
   cause?: "absent-object" | "readable-object" | "undetermined";
 }
 
-/** Like run-task's `resolvePlanCriteriaForReview` for four of five fields; `openTaskIds` omitted on purpose
- * (W1-T2623; test/resolver-swap-field-parity.test.ts). */
+/** Like run-task's `resolvePlanCriteriaForReview` for four of five fields; `openTaskIds` omitted on purpose (W1-T2623; test/resolver-swap-field-parity.test.ts). */
 export interface PlanCriteriaAtHeadResult {
   criteria: AcceptanceCriterion[];
-  /** The `Remudero-Task:` trailer's id, when the body carried one. `undefined` when it did not
-   *  (claim 4: an untrailered body is unchanged — this function never touches git for it). */
+  /** The `Remudero-Task:` trailer's id, when the body carried one. `undefined` when it did not  (claim 4: an untrailered body is unchanged — this function never touches git for it). */
   taskId?: string;
   taskDeclaredFiles?: string[];
   /** Repository from the exact task record that supplied the criteria. */
@@ -10819,13 +10657,15 @@ export async function resolvePlanCriteriaAtHeadAsync(
   headSha: string,
   runGit?: (args: string[], stdin?: string) => Promise<string>,
   keepsUnseenDependency?: KeepsUnseenDependency,
+  /** The commit has merged already (a calibration case): another task's record that today's rules refuse is left out. */
+  headHasMerged = false,
 ): Promise<PlanCriteriaAtHeadResult> {
   const taskId = extractTaskTrailerId(body ?? "");
   if (taskId === undefined) return { criteria: [] };
   const gitRunner = runGit ?? defaultGitRunnerAsync(repoRoot);
   try {
     // W1-T13794: a satellite's catalog keeps another repository's task whose dependency it cannot hold.
-    const plan = await loadPlanAtRefAsync(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
+    const plan = await (headHasMerged ? loadPlanAtRefQuarantiningAsync : loadPlanAtRefAsync)(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
     const t = plan.byId.get(taskId);
     const criteria = t?.acceptance?.length ? t.acceptance : [];
     const identity = criteria.length ? await formatPlanReadIdentityAtHeadAsync(gitRunner, headSha, planRelPath) : undefined;
@@ -10887,8 +10727,7 @@ export interface PrAuthoringPathCoverage {
   reason: string;
 }
 
-/** Every PR-body authoring path (W1-T952 i). `reachable: false` (REST, `gh pr create`, MCP) needs a server-side
- * check; `wiredByThisChange: false` rows are deliberate. */
+/** Every PR-body authoring path (W1-T952 i). `reachable: false` (REST, `gh pr create`, MCP) needs a server-side check; `wiredByThisChange: false` rows are deliberate. */
 export const PR_AUTHORING_PATHS: readonly PrAuthoringPathCoverage[] = [
   {
     path: "openPlanPr (src/run-task.ts) — rmd approve's plan-ratification PR",
@@ -10978,8 +10817,7 @@ export interface RubricItemResult {
 export interface RubricPrMeta {
   /** The PR touches ONLY plan/docs (no product code) — an Architect plan PR. */
   planOnly?: boolean;
-  /** Not a dispatched run editing its own task; derived from the head ref (`runReview`, `isDispatchedRunBranch`).
-   * Absent = false, as in `runFixRung` (W1-T385). */
+  /** Not a dispatched run editing its own task; derived from the head ref (`runReview`, `isDispatchedRunBranch`). Absent = false, as in `runFixRung` (W1-T385). */
   humanAuthored?: boolean;
 }
 
@@ -11047,8 +10885,7 @@ function diffGitHeaderPaths(line: string): [string, string] | undefined {
   return fallback === null ? undefined : [fallback[1]!, fallback[2]!];
 }
 
-/** W1-T15331 C1: a header where git quoted either side (core.quotePath, the default, quotes any byte above 0x7f).
- *  Either side may be quoted alone, as in a rename from an ASCII path. Anything else unparsable is `undefined`. */
+/** W1-T15331 C1: a header where git quoted either side (core.quotePath, the default, quotes any byte above 0x7f).  Either side may be quoted alone, as in a rename from an ASCII path. Anything else unparsable is `undefined`. */
 function quotedDiffGitHeaderPaths(rest: string): [string, string] | undefined {
   let left: string;
   let right: string;
@@ -11074,8 +10911,7 @@ function quotedDiffGitHeaderPaths(rest: string): [string, string] | undefined {
 
 const GIT_QUOTE_ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
 
-/** Decode one git-quoted path starting at `text[0] === '"'`: C escapes and `\ooo` octal bytes, read as UTF-8.
- *  `end` is the index after the closing quote; `undefined` when the quote never closes or an escape is unknown. */
+/** Decode one git-quoted path starting at `text[0] === '"'`: C escapes and `\ooo` octal bytes, read as UTF-8.  `end` is the index after the closing quote; `undefined` when the quote never closes or an escape is unknown. */
 function readGitQuotedPath(text: string): { value: string; end: number } | undefined {
   const bytes: number[] = [];
   for (let index = 1; index < text.length; index++) {
@@ -11099,15 +10935,12 @@ function readGitQuotedPath(text: string): { value: string; end: number } | undef
   return undefined;
 }
 
-/** A plan-shard's own `files:` line, house convention: a single flow-style YAML array, `  files: [a/b.ts, c/d.ts]` —
- *  verified against every shard under `plan/tasks.d/` at W1-T456's own commit: all single-line, none block-style. */
+/** A plan-shard's own `files:` line, house convention: a single flow-style YAML array, `  files: [a/b.ts, c/d.ts]` —  verified against every shard under `plan/tasks.d/` at W1-T456's own commit: all single-line, none block-style. */
 const SHARD_FILES_LINE_RE = /^\s*files:\s*\[(.*)\]\s*$/;
-/** A diff-touched path this repo's task shards live at — `plan/tasks.yaml` (the monolith some flows still write) or
- *  `plan/tasks.d/<id>.yaml` (the sharded form). */
+/** A diff-touched path this repo's task shards live at — `plan/tasks.yaml` (the monolith some flows still write) or  `plan/tasks.d/<id>.yaml` (the sharded form). */
 const SHARD_PATH_RE = /^plan\/(tasks\.yaml|tasks\.d\/[^/]+\.ya?ml)$/;
 
-/** (W1-T456) `files:` a plan shard adds in this diff, read from ADDED lines, so a filing PR without a trailer
- * (#1527) still gets forward references. Only single-line `files: [...]`; under-matching fails as before. */
+/** (W1-T456) `files:` a plan shard adds in this diff, read from ADDED lines, so a filing PR without a trailer (#1527) still gets forward references. Only single-line `files: [...]`; under-matching fails as before. */
 export function shardDeclaredFilesInDiff(diff: string): Set<string> {
   const declared = new Set<string>();
   for (const line of walkDiff(diff)) {
@@ -11193,8 +11026,7 @@ function declarationsInShards(files: readonly string[], texts: readonly string[]
 /** An awaited {@link GitBlobRunner}: resolves stdout, rejects on any failure. */
 export type AsyncGitBlobRunner = (args: string[], stdin?: string) => Promise<string>;
 
-/** BACKSTOP per git call on the review's base reads (ls-tree, cat-file --batch, show). MEASURED 2026-09-05: one
- *  batch over 1,079 shards took 208 ms, so this fires only on a hung git, never on a slow healthy one. */
+/** BACKSTOP per git call on the review's base reads (ls-tree, cat-file --batch, show). MEASURED 2026-09-05: one  batch over 1,079 shards took 208 ms, so this fires only on a hung git, never on a slow healthy one. */
 export const REVIEW_BASE_READ_GIT_TIMEOUT_MS = 120_000;
 
 /** A review base read killed at its bound. Named, so the evidence reads `unknown` and never an empty base. */
@@ -11270,8 +11102,7 @@ function baselineIdsIn(text: string): Set<string> {
   return new Set((Array.isArray(rows) ? rows : []).filter(ok).map((r) => r.id));
 }
 
-/** `reservation hand-off: <holder> -> <head>` on an ADDED line of the shard that declares the id —
- *  the same escape scripts/task-id-existence-check.mjs honours, so the two gates never disagree. */
+/** `reservation hand-off: <holder> -> <head>` on an ADDED line of the shard that declares the id —  the same escape scripts/task-id-existence-check.mjs honours, so the two gates never disagree. */
 function recordsHandoff(diff: string, file: string, holder: string, head: string): boolean {
   return walkDiff(diff).some((l) => {
     const m = l.kind === "add" && l.file === file ? /reservation hand-?off:\s*(.*?)\s*->\s*(.*?)\s*$/i.exec(l.text.trim()) : null;
@@ -11311,8 +11142,7 @@ function judgeTaskIdOwnership(
   return findings;
 }
 
-/** Every id this diff ADDS to plan/ that the base does not declare, judged against refs/rmd-id/<id> on
- *  `repoDir`'s origin: absent, or held by a branch other than `headRef`, fails; unreadable is UNKNOWN. */
+/** Every id this diff ADDS to plan/ that the base does not declare, judged against refs/rmd-id/<id> on  `repoDir`'s origin: absent, or held by a branch other than `headRef`, fails; unreadable is UNKNOWN. */
 export function taskIdOwnershipFindings(
   diff: string,
   added: readonly TaskIdDeclaration[],
@@ -11347,8 +11177,7 @@ export async function taskIdOwnershipFindingsAsync(
 /** W1-T13817: the core prefix, whose ids a satellite's filings may hold in core's refs/rmd-id/ instead of their own. */
 const CORE_RESERVATION_PREFIX = "W1";
 
-/** W1-T13817: satellite reviews re-read a W1 id the subject provably lacks from core's origin; other ids keep
- * their own read. */
+/** W1-T13817: satellite reviews re-read a W1 id the subject provably lacks from core's origin; other ids keep their own read. */
 export function satelliteReservationRead(
   subjectDir: string,
   homeDir: string,
@@ -11402,8 +11231,7 @@ export async function reviewReservationOwnershipEvidenceAsync(
   return (await reviewTaskIdEvidenceAsync(diff, headRefName, headCheckoutDir, read, runGit)).ownership;
 }
 
-/** What runReview hands the judge: the reservation ownership snapshot, and origin/main's declarations the judge's
- *  collision check would otherwise re-read synchronously (`undefined` exactly when the judge would not read them). */
+/** What runReview hands the judge: the reservation ownership snapshot, and origin/main's declarations the judge's  collision check would otherwise re-read synchronously (`undefined` exactly when the judge would not read them). */
 export interface ReviewTaskIdEvidence {
   ownership: TaskIdOwnershipFinding[] | undefined;
   baseDeclarations: TaskIdDeclaration[] | undefined;
@@ -11434,8 +11262,7 @@ const BASE_READ_RETRY_DEFAULTS: BaseReadRetryPorts = {
   },
 };
 
-/** Median duration from live-ledger rows with timed run IDs, independent of claim rows that may rotate.
- * Kept in sync with daemon.ts's `medianReviewRunMs`. An unreadable ledger is reported to stderr and supplies no history. */
+/** Median duration from live-ledger rows with timed run IDs, independent of claim rows that may rotate. Kept in sync with daemon.ts's `medianReviewRunMs`. An unreadable ledger is reported to stderr and supplies no history. */
 async function measuredReviewMedianMs(): Promise<number | undefined> {
   const lengths: number[] = [];
   let unread: string | undefined;
@@ -11522,8 +11349,7 @@ export async function reviewTaskIdEvidenceAsync(
 
 // ── Item 1: ONE CONCERN per PR ─────────────────────────────────────────────
 
-/** The concern a changed file belongs to, keyed by its source STEM: `src/lib/foo.ts` and its co-located
- *  `test/foo.test.ts` are the SAME concern (`foo`). Non-source files carry none. */
+/** The concern a changed file belongs to, keyed by its source STEM: `src/lib/foo.ts` and its co-located  `test/foo.test.ts` are the SAME concern (`foo`). Non-source files carry none. */
 function concernStem(path: string): string | null {
   const isSource = /^src\//.test(path) || /(^|\/)test(s)?\//.test(path) || /\.(test|spec)\./.test(path);
   if (!isSource) return null;
@@ -11724,8 +11550,7 @@ function formatUntouchedSiblingCallSites(sites: readonly UntouchedSiblingCallSit
   return omitted > 0 ? `${list}; ${omitted} more not shown` : list;
 }
 
-/** ALL CALLERS AUDITED: a gained parameter must reach every call site; W1-T3239 also flags semantic drift in
- * untouched sibling call sites (advisory). */
+/** ALL CALLERS AUDITED: a gained parameter must reach every call site; W1-T3239 also flags semantic drift in untouched sibling call sites (advisory). */
 export function checkCallersAudited(diff: string): RubricItemResult {
   const lines = walkDiff(diff);
   const siblingSites = untouchedSiblingCallSites(lines);
@@ -11873,6 +11698,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/select-affected-suites\\.mjs$",
   "^scripts/select-executed-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
+  // W1-T19753: decides that a failed ci-shard is main's failure and passes it.
+  "^scripts/main-owns-red\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
   "^scripts/expiring-fixture-census\\.mjs$",
@@ -12066,6 +11893,7 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "package.json": "defines every `npm run <script>` a gate job invokes — widening deferred, see above",
   "scripts/claims-check.mjs": "the claims gate script — widening deferred, see above",
   "scripts/generate-api-client.mjs": "api-client-drift's regeneration + comparison logic — widening deferred, see above",
+  "scripts/contract-compat-check.mjs": "api-client-drift's check that a contract takes nothing from a caller — widening deferred, see above",
   "scripts/learnings-assert-check.mjs": "the learnings-assert gate script — widening deferred, see above",
   "scripts/mutation-nightly-scope.json": "mutation-nightly's sampling scope config — widening deferred, see above",
   "scripts/no-hand-rolled-fetch-check.mjs": "the no-hand-rolled-fetch gate script — widening deferred, see above",
@@ -12123,14 +11951,12 @@ export const ENFORCEMENT_DATA_EXCLUSIONS: Readonly<Record<string, string>> = {
     "scripts/test-placement/subsystem-map.json, matched here only by shared basename; no gate reads the seed",
 };
 
-/** Enforcement-data paths a changed-file list touches (W1-T427), named on the status; exact `Object.hasOwn`
- * membership. */
+/** Enforcement-data paths a changed-file list touches (W1-T427), named on the status; exact `Object.hasOwn` membership. */
 export function enforcementDataInDiff(diffFiles: string[]): string[] {
   return diffFiles.filter((f) => Object.hasOwn(ENFORCEMENT_DATA, f));
 }
 
-/** The board's `github-files` rule (classifyPlanFiling): non-empty, all plan scope, no enforcement data;
- * W1-T14902's hold resolver shares it. */
+/** The board's `github-files` rule (classifyPlanFiling): non-empty, all plan scope, no enforcement data; W1-T14902's hold resolver shares it. */
 export function planFilingFromChangedFiles(paths: readonly string[]): boolean {
   return paths.length > 0 && paths.every(isInPlanScope) && enforcementDataInDiff([...paths]).length === 0;
 }
@@ -12184,8 +12010,7 @@ export const ENTANGLEMENT_EXEMPT_INSTRUMENTS: ReadonlySet<string> = new Set([
   "scripts/gh-transport-baseline.json",
 ]);
 
-/** Declarations whose data grades other PRs: a changed line inside counts as executable even as a bare string, so
- * a diff can't register or exempt its own instrument (rule 25). Matched against git's hunk-header declaration. */
+/** Declarations whose data grades other PRs: a changed line inside counts as executable even as a bare string, so a diff can't register or exempt its own instrument (rule 25). Matched against git's hunk-header declaration. */
 const GRADING_POWER_DECLARATIONS: readonly string[] = [
   "INSTRUMENT_SURFACE",
   "INSTRUMENT_SURFACE_EXCLUSIONS",
@@ -12193,8 +12018,7 @@ const GRADING_POWER_DECLARATIONS: readonly string[] = [
   "ENFORCEMENT_DATA",
 ];
 
-/** Could a changed line be mis-graded? Non-executable: blank, comment, or only string text and punctuation.
- * Fail-closed; type-only declarations are deliberately not exempt (needs a parser). */
+/** Could a changed line be mis-graded? Non-executable: blank, comment, or only string text and punctuation. Fail-closed; type-only declarations are deliberately not exempt (needs a parser). */
 export function changedLineIsExecutable(text: string): boolean {
   const t = text.trim();
   if (t === "") return false;
@@ -12260,8 +12084,7 @@ export function srcChangeIsExecutable(diff: string, file: string): boolean {
 /** The path a census gate's registration lives at (#3331/#3335's own shared root cause). */
 const CENSUS_REGISTRATION_PATH = "src/lib/ci-parity.ts";
 
-/** True when `file` is a brand-new addition in this diff — a `diff --git` block carrying git's own `new file mode`
- * marker, or, equivalently, a `--- /dev/null` source side. Neither a rename nor an ordinary edit qualifies. */
+/** True when `file` is a brand-new addition in this diff — a `diff --git` block carrying git's own `new file mode` marker, or, equivalently, a `--- /dev/null` source side. Neither a rename nor an ordinary edit qualifies. */
 function fileIsNewInDiff(diff: string, file: string): boolean {
   for (const block of diff.split(/(?=^diff --git )/m)) {
     const header = block.match(/^diff --git a\/\S+ b\/(\S+)/);
@@ -12271,8 +12094,7 @@ function fileIsNewInDiff(diff: string, file: string): boolean {
   return false;
 }
 
-/** The bare stem a `scripts/<stem>.mjs` (or `.ts`/`.sh`/`.json`) path reduces to — the shape a `src/lib/ci-parity.ts`
- *  registration entry actually cites (e.g. `script: "source-size-ratchet"`), never the full path. */
+/** The bare stem a `scripts/<stem>.mjs` (or `.ts`/`.sh`/`.json`) path reduces to — the shape a `src/lib/ci-parity.ts`  registration entry actually cites (e.g. `script: "source-size-ratchet"`), never the full path. */
 function scriptStem(path: string): string {
   const base = path.split("/").pop() ?? path;
   return base.replace(/\.(mjs|[cm]?[jt]s|sh|json)$/, "");
@@ -12283,8 +12105,7 @@ function scriptStem(path: string): string {
 const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 const CI_GATE_WORKFLOW_PATH = ".github/workflows/ci-gate.yml";
 
-/** Registries censuses force a diff to edit when adding a gate: `CI_PARITY_TABLE` and
- * `INSTRUMENT_SURFACE_EXCLUSIONS` (W1-T402), tolerated only while the file carries nothing else. */
+/** Registries censuses force a diff to edit when adding a gate: `CI_PARITY_TABLE` and `INSTRUMENT_SURFACE_EXCLUSIONS` (W1-T402), tolerated only while the file carries nothing else. */
 const MANDATORY_REGISTRIES: ReadonlyArray<{ path: string; declaration: string }> = [
   { path: CENSUS_REGISTRATION_PATH, declaration: "CI_PARITY_TABLE" },
   // W1-T3272: `CENSUS_POPULATION` must classify each new census suite (#4851); neither half can land first.
@@ -12334,10 +12155,7 @@ function changeIsConfinedToRegistry(diff: string, file: string): boolean {
   return !walkDiff(diff).some((l) => l.file === file && l.kind === "del");
 }
 
-/** W1-T3171: subtract unavoidable CI registrations from the verdict only. All of: every changed instrument is a
- * CI workflow; ci.yml adds jobs, each registered in ci-gate.yml and the parity table; every product src path is
- * a registry changed within its declaration. A new `scripts/<stem>.*` file is the "new" half of the step
- * pairing. */
+/** W1-T3171: subtract unavoidable CI registrations from the verdict only. All of: every changed instrument is a CI workflow; ci.yml adds jobs, each registered in ci-gate.yml and the parity table; every product src path is a registry changed within its declaration. A new `scripts/<stem>.*` file is the "new" half of the step pairing. */
 function diffFilesForStem(diff: string, stem: string): boolean {
   return /^new file mode\b/m.test(diff)
     ? diff.split(/(?=^diff --git )/m).some((block) => {
@@ -12390,8 +12208,7 @@ function mandatoryRegistrationPaths(
 }
 
 
-/** A ci.yml job introduced here (W1-T2738): ci.yml gains a job key and ci-parity.ts registers that name. TRAP:
- * test/preflight-ci-parity.test.ts refuses either half alone. */
+/** A ci.yml job introduced here (W1-T2738): ci.yml gains a job key and ci-parity.ts registers that name. TRAP: test/preflight-ci-parity.test.ts refuses either half alone. */
 function isIntroducingCiYmlJob(diff: string, diffFiles: string[]): boolean {
   if (!diffFiles.includes(CENSUS_REGISTRATION_PATH)) return false;
   const lines = walkDiff(diff);
@@ -12416,8 +12233,7 @@ function isIntroducingCensusGate(diff: string, diffFiles: string[], scriptFile: 
   return walkDiff(diff).some((l) => l.file === CENSUS_REGISTRATION_PATH && l.kind === "add" && l.text.includes(stem));
 }
 
-/** W1-T3133: which way is stricter per instrument, declared, never inferred: ledgers lower, score floors higher.
- * No row = `undetermined`, fully blocking. Guessing wrong inverts the exemption. */
+/** W1-T3133: which way is stricter per instrument, declared, never inferred: ledgers lower, score floors higher. No row = `undetermined`, fully blocking. Guessing wrong inverts the exemption. */
 const INSTRUMENT_STRICTER_DIRECTION: ReadonlyArray<{ re: RegExp; stricter: "lower" | "higher" }> = [
   { re: /^scripts\/mutation-baseline\.json$/, stricter: "higher" },
   { re: /^scripts\/coverage-baseline\.json$/, stricter: "higher" },
@@ -12433,9 +12249,7 @@ function stricterDirectionFor(file: string): "lower" | "higher" | undefined {
 
 export type InstrumentChangeDirection = "tightening" | "loosening" | "introduced" | "undetermined";
 
-/** Provenance/prose keys (never an allowance) that honest recapture must update. `path`, `reason`, `id`,
- * `testFile`, `target`, `literal`, `scopeConfig` are excluded: they name exemptions or repoint scope, so a
- * lowered ceiling can't hide one. */
+/** Provenance/prose keys (never an allowance) that honest recapture must update. `path`, `reason`, `id`, `testFile`, `target`, `literal`, `scopeConfig` are excluded: they name exemptions or repoint scope, so a lowered ceiling can't hide one. */
 const INSTRUMENT_CAPTURE_KEYS: ReadonlySet<string> = new Set([
   "capturedAt",
   "capturedAtSha",
@@ -12445,8 +12259,7 @@ const INSTRUMENT_CAPTURE_KEYS: ReadonlySet<string> = new Set([
   "priorBumpRationale",
 ]);
 
-/** True for a provenance/prose key: `_`-prefixed by this repo's baseline convention (`_comment`,
- *  `_methodology`, `_history`), or one of the capture fields above. */
+/** True for a provenance/prose key: `_`-prefixed by this repo's baseline convention (`_comment`,  `_methodology`, `_history`), or one of the capture fields above. */
 function isInstrumentProvenanceKey(key: string): boolean {
   return key.startsWith("_") || INSTRUMENT_CAPTURE_KEYS.has(key);
 }
@@ -12455,8 +12268,7 @@ function isInstrumentProvenanceKey(key: string): boolean {
  *  token, so a blank or re-indented line holds none and a line break moves none. */
 interface InstrumentToken { kind: DiffLine["kind"]; text: string; str?: string; num?: number; punct?: string; literal: boolean }
 
-/** One key/value pair on one side of a hunk: `value` number/string (else `undefined`), `tokens`, `path` under
- * enclosing containers, `full` adds closed containers, `whole`/`end` the full value tokens. */
+/** One key/value pair on one side of a hunk: `value` number/string (else `undefined`), `tokens`, `path` under enclosing containers, `full` adds closed containers, `whole`/`end` the full value tokens. */
 interface InstrumentPair {
   hunk: number; key: string; path: string; full: string; value: number | string | undefined; tokens: [number, number, number];
   end?: number; whole?: string;
@@ -12467,12 +12279,10 @@ function samePlace(a: InstrumentPair, b: InstrumentPair): boolean {
   return a.path === b.path && (a.hunk !== b.hunk || a.full === b.full);
 }
 
-/** What a token is on one side, and the containers around it there. An `orphan` is a token no pair can hold: a number
- *  or string whose key lies outside the hunk (or an array element), a colon with no key, a stray literal, a non-JSON run. */
+/** What a token is on one side, and the containers around it there. An `orphan` is a token no pair can hold: a number  or string whose key lies outside the hunk (or an array element), a colon with no key, a stray literal, a non-JSON run. */
 interface InstrumentRole { name: "key" | "colon" | "value" | "comma" | "bracket" | "orphan"; scope: string }
 
-/** One JSON token per match (complete numbers, so `9e-1` is 0.9). Structurally total: `\s+` and `\S+` match any
- * character; non-JSON runs are the uncaptured `\S+` arm, driven through classifyInstrumentChange. */
+/** One JSON token per match (complete numbers, so `9e-1` is 0.9). Structurally total: `\s+` and `\S+` match any character; non-JSON runs are the uncaptured `\S+` arm, driven through classifyInstrumentChange. */
 const INSTRUMENT_TOKEN_RE = /\s+|("(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w.+-])|([{}[\]:,])|(true|false|null)(?!\w)|\S+/gy;
 
 function hunkTokens(hunk: ReadonlyArray<{ kind: DiffLine["kind"]; text: string }>): InstrumentToken[] {
@@ -12543,8 +12353,7 @@ function instrumentSide(tokens: readonly InstrumentToken[], skip: DiffLine["kind
   return { pairs, roles };
 }
 
-/** Cells past which a change block's tokens stay unaligned, each read as changed (the line-level reading): 2^21
- *  two-byte cells, 4 MiB, about 1,400 tokens a side once the block's shared prefix and suffix are set aside. */
+/** Cells past which a change block's tokens stay unaligned, each read as changed (the line-level reading): 2^21  two-byte cells, 4 MiB, about 1,400 tokens a side once the block's shared prefix and suffix are set aside. */
 export const INSTRUMENT_ALIGN_CELLS = 1 << 21;
 
 /** A longest common subsequence of `a` and `b`, as index pairs: the shared prefix and suffix, and between them the
@@ -12686,8 +12495,7 @@ function instrumentDiffPairs(diff: string, file: string): {
 /** A JSON number at the cursor (sticky): `numberSkeleton` sets `lastIndex` before each read. */
 export const JSON_NUMBER_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 
-/** One diff line as its JSON numbers and the text around them, whitespace dropped. A string stays whole in the
- *  skeleton, so a digit inside it is text. `undefined` for a line holding an unterminated string. */
+/** One diff line as its JSON numbers and the text around them, whitespace dropped. A string stays whole in the  skeleton, so a digit inside it is text. `undefined` for a line holding an unterminated string. */
 function numberSkeleton(line: string): { skeleton: string; numbers: number[] } | undefined {
   let skeleton = "";
   const numbers: number[] = [];
@@ -12715,8 +12523,7 @@ function numberSkeleton(line: string): { skeleton: string; numbers: number[] } |
   return { skeleton, numbers };
 }
 
-/** PR #20033's fourth review: a blank-line gap can leave a changed number unpaired; a removed/added line pair
- * differing only in numbers that moved looser loosens the file. A stricter move proves nothing without its key. */
+/** PR #20033's fourth review: a blank-line gap can leave a changed number unpaired; a removed/added line pair differing only in numbers that moved looser loosens the file. A stricter move proves nothing without its key. */
 export function unkeyedLoosening(diff: string, file: string, direction: "lower" | "higher"): boolean {
   let current = "";
   let dels: string[] = [];
@@ -12751,8 +12558,7 @@ export function unkeyedLoosening(diff: string, file: string, direction: "lower" 
   return current === file && flush();
 }
 
-/** W1-T3133: `introduced` needs a new file and reader in this diff. `tightening` requires only removed
- * allowances or stricter values, with new keys permitted for new source files. Otherwise `undetermined`. */
+/** W1-T3133: `introduced` needs a new file and reader in this diff. `tightening` requires only removed allowances or stricter values, with new keys permitted for new source files. Otherwise `undetermined`. */
 function classifyInstrumentDiff(diff: string, diffFiles: string[], file: string): InstrumentChangeDirection {
   if (fileIsNewInDiff(diff, file)) {
     const stem = scriptStem(file);
@@ -12812,8 +12618,7 @@ export interface InstrumentSides {
   baseUnreadablePaths?: ReadonlySet<string>;
 }
 
-/** One instrument's change: the diff's reading, or, where the diff cannot key a value (git's context cut the key
- *  away; PR #20033's fifth review), both sides' parsed JSON. A side that cannot be read leaves the diff's reading. */
+/** One instrument's change: the diff's reading, or, where the diff cannot key a value (git's context cut the key  away; PR #20033's fifth review), both sides' parsed JSON. A side that cannot be read leaves the diff's reading. */
 export function classifyInstrumentChange(diff: string, diffFiles: string[], file: string, sides?: InstrumentSides): InstrumentChangeDirection {
   const fromDiff = classifyInstrumentDiff(diff, diffFiles, file);
   const direction = stricterDirectionFor(file);
@@ -12846,8 +12651,7 @@ function jsonLeaves(value: unknown, path: ReadonlyArray<string | number> = [], o
   return out;
 }
 
-/** Keyed rules: stricter move or removed entry tightens, looser loosens, provenance may change, new key only for
- * an added source file; looser outranks unaccountable. */
+/** Keyed rules: stricter move or removed entry tightens, looser loosens, provenance may change, new key only for an added source file; looser outranks unaccountable. */
 function parsedInstrumentChange(base: { value: unknown }, head: { value: unknown }, direction: "lower" | "higher", diff: string,
   diffFiles: string[]): InstrumentChangeDirection {
   const [before, after] = [jsonLeaves(base.value), jsonLeaves(head.value)];
@@ -12946,8 +12750,7 @@ export function detectInstrumentEntanglement(
   };
 }
 
-/** Rename-only (W1-T4811): every raw diff row must be R100 between plan shards with unchanged blob IDs and modes.
- * Other changes run the full matrix. */
+/** Rename-only (W1-T4811): every raw diff row must be R100 between plan shards with unchanged blob IDs and modes. Other changes run the full matrix. */
 export function isRenameOnlyDiff(raw: string): { renameOnly: boolean; reason: string } {
   const lines = raw.split("\n").filter((l) => l.trim().length > 0);
   if (lines.length === 0) return { renameOnly: false, reason: "the diff is empty" };
@@ -12971,8 +12774,7 @@ function isDocsPath(path: string): boolean {
 /** A reason the report states for no doc update; a bare "no docs update" doesn't count. */
 const STATED_REASON_RE = /\bno\s+docs?\s+(?:change|update)\b[^.\n]{0,6}(?:because|:|-|—)\s*\S/i;
 
-/** DOCS AWARENESS: a diff touching a CLI, config, gate or verdict surface must also touch `docs/`,
- * or the report must state why not. Silence is a fail — exactly the drift the awareness layer exists to catch. */
+/** DOCS AWARENESS: a diff touching a CLI, config, gate or verdict surface must also touch `docs/`, or the report must state why not. Silence is a fail — exactly the drift the awareness layer exists to catch. */
 export function checkDocsAwareness(diff: string, report?: string): RubricItemResult {
   const files = changedFiles(walkDiff(diff));
   const rawSurfaceTouched = files.filter((f) => USER_VISIBLE_SURFACE_RE.test(f));
@@ -13045,8 +12847,7 @@ function newOperatorImpactfulFailureIds(lines: DiffLine[]): string[] {
 const TROUBLESHOOTING_STATED_REASON_RE =
   /\bno\s+troubleshooting\s+entry\b[^.\n]{0,6}(?:because|:|-|—)\s*\S/i;
 
-/** A new `operator_impact: true` entry in `learnings/failures.yaml` must also touch `docs/troubleshooting.md`
- * with its id, or say why not. */
+/** A new `operator_impact: true` entry in `learnings/failures.yaml` must also touch `docs/troubleshooting.md` with its id, or say why not. */
 export function checkTroubleshootingCoverage(diff: string, report?: string): RubricItemResult {
   const lines = walkDiff(diff);
   const newIds = newOperatorImpactfulFailureIds(lines);
@@ -13113,8 +12914,7 @@ function newDrillObligatingFailureIds(lines: DiffLine[]): string[] {
  * same shape as {@link TROUBLESHOOTING_STATED_REASON_RE}, scoped to this item's own excuse phrase. */
 const DRILL_STATED_REASON_RE = /\bno\s+drill\s+(?:table\s+)?entry\b[^.\n]{0,6}(?:because|:|-|—)\s*\S/i;
 
-/** A new `drill_obligating: true` entry must touch `scripts/recovery-drill.mjs` (`RECOVERY_PATHS`,
- * W1-T366/W1-T938), or say why not. */
+/** A new `drill_obligating: true` entry must touch `scripts/recovery-drill.mjs` (`RECOVERY_PATHS`, W1-T366/W1-T938), or say why not. */
 export function checkDrillCoverage(diff: string, report?: string): RubricItemResult {
   const lines = walkDiff(diff);
   const newIds = newDrillObligatingFailureIds(lines);
@@ -13150,14 +12950,12 @@ export function checkDrillCoverage(diff: string, report?: string): RubricItemRes
 
 // ── The GUARD: no worker-authored criteria edit (rule 15) ──────────────────
 
-/** `plan/tasks.yaml` or a `plan/tasks.d/*.y(a)ml` shard (W1-T399; monolith frozen since #1060). Structural match
- * (no README, no nesting). TRAP: `.yml` was once missed (R-14). */
+/** `plan/tasks.yaml` or a `plan/tasks.d/*.y(a)ml` shard (W1-T399; monolith frozen since #1060). Structural match (no README, no nesting). TRAP: `.yml` was once missed (R-14). */
 function isTaskRecordPath(file: string): boolean {
   return /(^|\/)plan\/tasks\.yaml$/.test(file) || /(^|\/)plan\/tasks\.d\/[^/]+\.ya?ml$/.test(file);
 }
 
-/** Criterion-field lines of one diff kind, including block-scalar CONTINUATION lines (R-16): an indent state
- * machine over diff lines, `ctx` included. Fails closed when the header is outside the hunk. */
+/** Criterion-field lines of one diff kind, including block-scalar CONTINUATION lines (R-16): an indent state machine over diff lines, `ctx` included. Fails closed when the header is outside the hunk. */
 function planTasksCriterionFieldLines(lines: DiffLine[], kind: "add" | "del"): DiffLine[] {
   // Requires `:` immediately after the key, so `unit test: x` / `grep: y` content lines aren't field headers.
   const fieldLineRe = /^(\s*)(-\s+)?([A-Za-z_][\w-]*)\s*:\s*(.*)$/;
@@ -13214,8 +13012,7 @@ function planTasksCriterionFieldLines(lines: DiffLine[], kind: "add" | "del"): D
   return out;
 }
 
-/** Rule 15 (W1-T58): detects task-record `claim:`, `proof:`, `satisfied_by:` or `kind:` edits, including pure appends.
- * Callers, including pre-push (W1-T3040), apply their own exemptions. */
+/** Rule 15 (W1-T58): detects task-record `claim:`, `proof:`, `satisfied_by:` or `kind:` edits, including pure appends. Callers, including pre-push (W1-T3040), apply their own exemptions. */
 export function criterionFieldTampered(diff: string): boolean {
   const lines = walkDiff(diff);
   const addedField = planTasksCriterionFieldLines(lines, "add").length > 0;
@@ -13223,8 +13020,7 @@ export function criterionFieldTampered(diff: string): boolean {
   return addedField || removedField;
 }
 
-/** Rule-15 guard: adding, editing or removing criteria fields fails unless the PR is plan-only and
- * human-authored. */
+/** Rule-15 guard: adding, editing or removing criteria fields fails unless the PR is plan-only and human-authored. */
 export function checkSatisfiedByGuard(diff: string, meta: RubricPrMeta = {}): RubricItemResult {
   if (!criterionFieldTampered(diff)) {
     return {
@@ -13262,8 +13058,7 @@ export function checkSatisfiedByGuard(diff: string, meta: RubricPrMeta = {}): Ru
   };
 }
 
-/** Full rubric: the four §5 items plus docs awareness, troubleshooting, drill coverage and the satisfied_by
- * guard. Advisory. */
+/** Full rubric: the four §5 items plus docs awareness, troubleshooting, drill coverage and the satisfied_by guard. Advisory. */
 export function judgeRubric(input: RubricInput): RubricResult {
   const items: RubricItemResult[] = [
     checkOneConcern(input.diff),
@@ -13360,21 +13155,16 @@ export function reviewerRerunDecision(
   return first.exit?.kind === "signal" && priorSignal === undefined ? "rerun" : "accept";
 }
 
-/** Outcome of the advisory reviewer spawn, for `review.posted` and console (P10-a); never affects the verdict.
- * TRAP: a floor-only pass looked like a completed review. */
+/** Outcome of the advisory reviewer spawn, for `review.posted` and console (P10-a); never affects the verdict. TRAP: a floor-only pass looked like a completed review. */
 export function reviewerOutcome(opts: {
-  /** false when spawnReviewer===false or there were no criteria to judge — the
-   * reviewer was never dispatched, by design, not by failure. */
+  /** false when spawnReviewer===false or there were no criteria to judge — the reviewer was never dispatched, by design, not by failure. */
   attempted: boolean;
-  /** The reviewer WorkerResult.subtype, when a spawn actually ran to a terminal
-   * state ("success" | "error_max_turns" | …). */
+  /** The reviewer WorkerResult.subtype, when a spawn actually ran to a terminal state ("success" | "error_max_turns" | …). */
   subtype?: string;
   exit?: { kind: "signal"; signal: string } | { kind: "exit"; code: number } | { kind: "unobserved" };
-  /** true when the spawn itself THREW (e.g. before yielding any result) —
-   * distinct from a subtype, since there is none to report. */
+  /** true when the spawn itself THREW (e.g. before yielding any result) — distinct from a subtype, since there is none to report. */
   spawnError?: boolean;
-  /** Spawn skipped because the changeset is plan-only (W1-T2472): distinct from `attempted: false`'s other
-   * causes. */
+  /** Spawn skipped because the changeset is plan-only (W1-T2472): distinct from `attempted: false`'s other causes. */
   planOnlySkip?: boolean;
   /** W1-T18397: only records changed and every proof ran and passed, so no reviewer was dispatched. */
   recordNotesSkip?: boolean;
@@ -13395,8 +13185,7 @@ export function reviewerOutcome(opts: {
 /** W1-T14235 (invariant no-semantic-no-code-pass): the reason a pass stays unpublished. */
 export const SEMANTIC_REVIEW_NOT_RUN = "semantic-review-not-run";
 
-/** W1-T14235: what a review recorded about its semantic judgement — read from a live run, a `review.posted` row or an
- *  outbox entry. Untyped on purpose: a recorded fact is read back from JSON and may be missing or malformed. */
+/** W1-T14235: what a review recorded about its semantic judgement — read from a live run, a `review.posted` row or an  outbox entry. Untyped on purpose: a recorded fact is read back from JSON and may be missing or malformed. */
 export interface SemanticJudgementFact {
   planOnly?: unknown;
   reviewerOutcome?: unknown;
@@ -13409,8 +13198,7 @@ function newestTerminalReviewPostedRow(ledgerPath: string, sha: string, prUrl?: 
     (line.state === "success" || line.state === "failure")).at(-1);
 }
 
-/** W1-T14235 (no-semantic-no-code-pass): why a success may not be published. Only plan-only and records-only
- * (W1-T18397) diffs keep the deterministic path; others need `reviewer_outcome: success`. Unknown refuses. */
+/** W1-T14235 (no-semantic-no-code-pass): why a success may not be published. Only plan-only and records-only (W1-T18397) diffs keep the deterministic path; others need `reviewer_outcome: success`. Unknown refuses. */
 export function semanticJudgementRefusal(fact: SemanticJudgementFact): string | undefined {
   if (fact.planOnly === true || fact.reviewerOutcome === "success" || fact.reviewerOutcome === RECORD_NOTES_REVIEWER_OUTCOME) return undefined;
   const outcome = typeof fact.reviewerOutcome === "string" && fact.reviewerOutcome.trim() !== ""
@@ -13550,8 +13338,7 @@ export async function postReviewStatus(
 // acquireReviewStatusLock}); (iv) throws become ledgered `review.post_failed` (W1-T135); (v) subject freshness
 // (W1-T2793). Read after the lock (TOCTOU).
 
-/** Did any proof execute on this sha? Keyword-only and CAPPED are `no_evidence`; evidence outranks absence one
- * way. */
+/** Did any proof execute on this sha? Keyword-only and CAPPED are `no_evidence`; evidence outranks absence one way. */
 export type ReviewEvidenceStrength = "executed" | "no_evidence";
 
 export function reviewEvidenceStrength(
@@ -13612,8 +13399,7 @@ function lastPostedReviewStatusForInput(
   return prior;
 }
 
-/** Ownership record for a pending post (W1-T913): its own step, not `review.posted`. `runId`/`postedAt` drive
- * sweep.ts's stuck-pending remedy. */
+/** Ownership record for a pending post (W1-T913): its own step, not `review.posted`. `runId`/`postedAt` drive sweep.ts's stuck-pending remedy. */
 export interface PendingReviewStatusRecord {
   headSha: string;
   /** The `run_id` that posted this pending — the traceability handle design (c) calls for. */
@@ -13645,12 +13431,10 @@ function pendingReviewStatusRecord(line: Record<string, unknown>): PendingReview
 /** W1-T15030: how long a pending owner with no live process may write no ledger row before it owns nothing. */
 export const ORPHANED_REVIEW_OWNER_SILENCE_MS = 30 * 60_000;
 
-/** W1-T15030: the review runs alive in this process. A run in the daemon claims under the daemon's own live pid, so its
- *  pid alone cannot show that the run died. */
+/** W1-T15030: the review runs alive in this process. A run in the daemon claims under the daemon's own live pid, so its  pid alone cannot show that the run died. */
 const reviewRunsLiveHere = new Map<string, number>();
 
-/** Holds `runId` as live in this process until the returned release is called. Holds nest (reviewCommand holds the
- *  run, and runReview inside it holds it again): the run stays live until its last hold is released. */
+/** Holds `runId` as live in this process until the returned release is called. Holds nest (reviewCommand holds the  run, and runReview inside it holds it again): the run stays live until its last hold is released. */
 export function holdReviewRunLive(runId: string): () => void {
   reviewRunsLiveHere.set(runId, (reviewRunsLiveHere.get(runId) ?? 0) + 1);
   let released = false;
@@ -13690,8 +13474,7 @@ export function reviewOwnerOrphaned(
   return !(opts.isPidAlive ?? defaultIsPidAlive)(claim.ownerPid);
 }
 
-/** W1-T15805: a `review.run_threw` row settles only its own run and head. PR URL and input digest must
- * agree when supplied by both row and caller. Reads no GitHub state. */
+/** W1-T15805: a `review.run_threw` row settles only its own run and head. PR URL and input digest must agree when supplied by both row and caller. Reads no GitHub state. */
 export function reviewRunThrew(
   lines: ReadonlyArray<Record<string, unknown>>, runId: string, headSha: string,
   scope: { prUrl?: string; reviewInputDigest?: string } = {},
@@ -13702,8 +13485,7 @@ export function reviewRunThrew(
       line.review_input_digest === scope.reviewInputDigest));
 }
 
-/** W1-T15030: the run that took `runId`'s claim at `headSha` over after that run's own newest claim, or undefined while
- *  `runId` still holds it. */
+/** W1-T15030: the run that took `runId`'s claim at `headSha` over after that run's own newest claim, or undefined while  `runId` still holds it. */
 export function reviewClaimTakenOverBy(
   lines: ReadonlyArray<Record<string, unknown>>, runId: string, headSha: string, prUrl?: string,
 ): string | undefined {
@@ -13804,8 +13586,7 @@ const reviewHeadHoldPath = (prUrl: string, headSha: string, scope: ReviewHeadHol
 const localReviewHeadHolds = new Map<string, number>();
 const sharedReviewHeadHolds = new Map<string, number>();
 
-/** Record the hold before pending publication, and release it when the review exits. The command and
- * its inner review can hold the same run independently. A failure to create the file stops acquisition. */
+/** Record the hold before pending publication, and release it when the review exits. The command and its inner review can hold the same run independently. A failure to create the file stops acquisition. */
 export interface ReviewHeadHoldIo {
   /** Removes an ended record; absent, `rmSync(path, { force: true })`. */
   remove?: (path: string) => void;
@@ -13873,8 +13654,7 @@ export interface LiveReviewHeadHoldersOpts {
   readFile?: (path: string) => string;
 }
 
-/** A matching record is live while the same process generation and start identity are present.
- * A released hold has no file. A dead holder leaves a file that cannot match a live process. */
+/** A matching record is live while the same process generation and start identity are present. A released hold has no file. A dead holder leaves a file that cannot match a live process. */
 export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   return liveReviewHeadHolds(ledgerPath, opts).filter((record) => record.head_sha === headSha);
 }
@@ -14365,8 +14145,7 @@ export interface PostReviewStatusGuardedOpts {
   /** Stale or unprovable producing code withholds terminal verdicts. Pending remains publishable. */
   reviewerCodeFreshness?: ReviewerCodeFreshness;
   finishedReview?: { admission: ReviewAdmission; reviewerMs: number };
-  /** Fresh lifecycle read for THIS attempt — real callers pass `() => fetchPrLifecycle(prUrl)`,
-   * tests inject a fake. Called INSIDE the lock, never before (see the module doc above). */
+  /** Fresh lifecycle read for THIS attempt — real callers pass `() => fetchPrLifecycle(prUrl)`, tests inject a fake. Called INSIDE the lock, never before (see the module doc above). */
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
   /** Read the current status inside the lock on replay. A newer pending claim may cover the ledgered terminal decision. */
   fetchCurrentStatus?: () => PostableReviewState | ReviewStatusEntry | undefined;
@@ -14426,16 +14205,14 @@ export interface PostReviewStatusGuardedResult {
   reason?: string;
 }
 
-/** W1-T14035: the run a description names, the LAST "owned by run <id>)", so quoted claims never outrank the
- * appended marker. */
+/** W1-T14035: the run a description names, the LAST "owned by run <id>)", so quoted claims never outrank the appended marker. */
 export function reviewStatusOwnerRun(description: string | undefined): string | undefined {
   let run: string | undefined;
   for (const match of (description ?? "").matchAll(/owned by run ([^\s)]+)\)/g)) run = match[1];
   return run;
 }
 
-/** W1-T14035: the run that wrote a live status, never one it quotes: a claim opens with it, else only a trailing
- * marker with no other run; ambiguous = no writer, so hold. */
+/** W1-T14035: the run that wrote a live status, never one it quotes: a claim opens with it, else only a trailing marker with no other run; ambiguous = no writer, so hold. */
 export function reviewLiveStatusWriterRun(description: string | undefined): string | undefined {
   const text = description ?? "";
   const claimant = /^(?:remudero-review: review in progress|pending) \(owned by run ([^\s)]+)\)/.exec(text)?.[1];
@@ -14445,14 +14222,12 @@ export function reviewLiveStatusWriterRun(description: string | undefined): stri
   return trailing !== undefined && named.size === 1 ? trailing : undefined;
 }
 
-/** W1-T17255: a review that ended with no review running: only the whole opening "pending (owned by run <id>) —
- * no review running" followed by "; " or ": " counts. */
+/** W1-T17255: a review that ended with no review running: only the whole opening "pending (owned by run <id>) — no review running" followed by "; " or ": " counts. */
 export function reviewStatusEndedRun(description: string | undefined): string | undefined {
   return /^pending \(owned by run ([^\s)]+)\) — no review running[;:] /.exec(description ?? "")?.[1];
 }
 
-/** W1-T18701: is `runId`'s live claim one only another machine can answer for? True for the text of a running review, never for
- *  a hold, and only while no row of this ledger names the run. */
+/** W1-T18701: is `runId`'s live claim one only another machine can answer for? True for the text of a running review, never for  a hold, and only while no row of this ledger names the run. */
 export function reviewClaimUnseenHere(description: string | undefined, runId: string,
   rows: ReadonlyArray<Record<string, unknown>>): boolean {
   return /^(?:remudero-review: review in progress|pending) \(owned by run ([^\s)]+)\)(?:$| — (?:took over|re-review of) )/
@@ -14500,8 +14275,7 @@ interface PlanLintRetryPublicationRequest {
   observe: PlanLintRetryObserver;
 }
 
-/** W1-T14902 (round 10, C1): a clean lint retry whose success a task hold turned to pending. Its pending write carries no
- *  decision digest (a hold is no terminal decision), so the retry gate is handed the digest it was admitted under. */
+/** W1-T14902 (round 10, C1): a clean lint retry whose success a task hold turned to pending. Its pending write carries no  decision digest (a hold is no terminal decision), so the retry gate is handed the digest it was admitted under. */
 interface HeldLintRetry {
   decisionDigest: string;
 }
@@ -14548,9 +14322,7 @@ async function decidePlanLintRetryPublication(
   }
 }
 
-/** Single posting path (W1-T228): lock, refresh ledger and lifecycle, decide, then record every attempt.
- * Permanent or exhausted post errors record `review.post_failed` and return `{posted:false}` (W1-T135).
- * A transferred claim prevents posting (W1-T15030). */
+/** Single posting path (W1-T228): lock, refresh ledger and lifecycle, decide, then record every attempt. Permanent or exhausted post errors record `review.post_failed` and return `{posted:false}` (W1-T135). A transferred claim prevents posting (W1-T15030). */
 async function claimLostRefusal(opts: PostReviewStatusGuardedOpts): Promise<PostReviewStatusGuardedResult | undefined> {
   const taker = await opts.claimLost?.();
   if (taker === undefined) return undefined;
@@ -14684,8 +14456,7 @@ export function supersededReviewDescription(newHeadSha: string | undefined): str
     .slice(0, STATUS_DESC_MAX);
 }
 
-/** Replace this run's own pending on `sha` with non-verdict `error` when the live status is pending and ours.
- * Caller holds the lock. Returns why it was kept; never throws. */
+/** Replace this run's own pending on `sha` with non-verdict `error` when the live status is pending and ours. Caller holds the lock. Returns why it was kept; never throws. */
 async function replaceOwnPending(opts: {
   owner: string; repo: string; sha: string; runId: string; description: string;
   read: (args: string[]) => unknown; post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
@@ -14712,8 +14483,7 @@ async function replaceOwnPending(opts: {
   }
 }
 
-/** W1-T18701: renews this run's visible GitHub claim under the status lock only while its own pending
- * status is live. Returns the reason on refusal and never throws. */
+/** W1-T18701: renews this run's visible GitHub claim under the status lock only while its own pending status is live. Returns the reason on refusal and never throws. */
 export async function renewReviewClaimOnGitHub(opts: {
   owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
   lockOpts?: AcquireReviewStatusLockOpts;
@@ -14760,8 +14530,7 @@ export interface ReleaseReviewClaimIo {
   post?: NonNullable<PostReviewStatusGuardedOpts["retireOnSubjectChange"]>["post"];
 }
 
-/** W1-T17032: release a deferred review by replacing its own pending status with error. Keep the status
- * if another owner took over or head history is terminal or unreadable. Never throws. */
+/** W1-T17032: release a deferred review by replacing its own pending status with error. Keep the status if another owner took over or head history is terminal or unreadable. Never throws. */
 export async function releaseWithheldReviewClaim(opts: {
   owner: string; repo: string; sha: string; taskId: string; runId: string; ledgerPath: string;
   /** Why the verdict was withheld: it opens with the host and the cause. */
@@ -14834,8 +14603,7 @@ async function liveReviewState(opts: PostReviewStatusGuardedOpts): Promise<Posta
   return reviewStatusEntryFromCombined(await fetch(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)))?.state;
 }
 
-/** W1-T14235: an uncertified success leaves a standing failure, else posts pending naming why; an unreadable live
- * status posts nothing. */
+/** W1-T14235: an uncertified success leaves a standing failure, else posts pending naming why; an unreadable live status posts nothing. */
 async function publishSemanticHold(opts: PostReviewStatusGuardedOpts, verdict: ReviewVerdict,
   refusal: string): Promise<PostReviewStatusGuardedResult> {
   const description = `remudero-review: pending — ${refusal}; a code PR passes only on a semantic review`
@@ -14880,9 +14648,7 @@ function recordedCappedOverride(opts: PostReviewStatusGuardedOpts): CappedOverri
   return cappedOverrideFromLedger(readLiveLedgerRecords(opts.ledgerPath), opts.taskId, opts.sha, opts.prUrl);
 }
 
-/** W1-T14241: a capped code success without override posts pending under the CAPPED description. W1-T14902: the
- * hold is the caller's reading, else the task the live PR names, read fresh inside the lock (W1-T5939
- * test-runner precedent). */
+/** W1-T14241: a capped code success without override posts pending under the CAPPED description. W1-T14902: the hold is the caller's reading, else the task the live PR names, read fresh inside the lock (W1-T5939 test-runner precedent). */
 async function guardedTaskHold(opts: PostReviewStatusGuardedOpts): Promise<PullRequestTaskHold | undefined> {
   if (opts.taskHold !== undefined) return { reading: opts.taskHold };
   if (isTestRunner()) return undefined;
@@ -15193,9 +14959,24 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     const ownSocketRefusal = opts.description?.startsWith(REVIEWER_OWN_SANDBOX_SOCKET_PREFIX) === true;
     const repeatedSocketRefusal = ownSocketRefusal && opts.reviewInputDigest !== undefined &&
       hasPriorOwnSocketPendingReview(lines, opts.taskId, opts.sha, opts.reviewInputDigest);
+    const promiseSourceUnavailable = opts.description?.startsWith("remudero-review: cannot-evaluate — promise source ") === true;
+    const promiseSourceRetry = lines.find(line => line.step === "review.promise_source_retry" &&
+      line.task_id === opts.taskId && line.head_sha === opts.sha);
+    const priorPromiseSourceRetry = promiseSourceRetry !== undefined && promiseSourceRetry.run_id !== opts.runId;
+    const promiseSourceReason = opts.verdict?.criteria.find(criterion => criterion.claim === "promised follow-ups reported for harvest" &&
+      criterion.proof_exec === "cannot_evaluate")?.reason ?? opts.description;
+    if (opts.state === "pending" && promiseSourceUnavailable && promiseSourceRetry === undefined) appendLedger(opts.ledgerPath, {
+      run_id: opts.runId, task_id: opts.taskId, step: "review.promise_source_retry", head_sha: opts.sha,
+      source_kind: promiseSourceReason!.includes("ops-catalog") ? "ops-catalog" : "public-plan",
+      reason: promiseSourceReason,
+    });
+    const proofLoadFailed = !promiseSourceUnavailable && (opts.verdict?.criteria.some(criterion =>
+      criterion.proof_exec === "cannot_evaluate" && criterion.loadError !== undefined &&
+      criterion.claim !== "promised follow-ups reported for harvest") === true ||
+      MODULE_LOAD_ERROR_RE.test(opts.description ?? "") || /test files (?:could not|failed to) load/.test(opts.description ?? ""));
     if (opts.state === "pending" && opts.description?.startsWith("remudero-review: cannot-evaluate") &&
         !/^remudero-review: cannot-evaluate — promise harvest (?:unavailable:|corpus is unreadable)/.test(opts.description) && opts.prUrl &&
-        (!ownSocketRefusal || repeatedSocketRefusal) &&
+        (!ownSocketRefusal || repeatedSocketRefusal) && (!promiseSourceUnavailable || priorPromiseSourceRetry) &&
         !lines.some((line) => line.step === "review.cannot_evaluate_escalated" && line.task_id === opts.taskId && line.head_sha === opts.sha)) {
       // escalate.ts's functions are injected (a computed import() isn't bundled); unwired, escalation is skipped
       // and pending stands.
@@ -15220,12 +15001,18 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
             detail: `${opts.description}. The reviewer reported UNABLE (its tools or sandbox failed), so no verdict was judged.`,
             options: [{ label: "Repair reviewer toolchain", detail: "Fix the reviewer's sandbox or tools, then rerun this head's review." }],
           }
-          : {
+          : proofLoadFailed ? {
             summary: `PR ${opts.prUrl} proof runner cannot load test files`,
             detail: `${opts.description}. The toolchain refresh and one retry did not resolve the load error.`,
             options: [{ label: "Repair reviewer toolchain", detail: "Refresh the canonical install, then rerun this head's review." }],
+          } : {
+            summary: `PR ${opts.prUrl} ${opts.description}`,
+            detail: opts.description,
+            options: [{ label: "Restore review source", detail: "Restore access to the named review source, then rerun this head's review." }],
           }),
-        recommendation: "Repair reviewer toolchain",
+        recommendation: promiseSourceUnavailable || (!ownSocketRefusal && !proofLoadFailed &&
+          !opts.description.startsWith("remudero-review: cannot-evaluate — reviewer unable:"))
+          ? "Restore review source" : "Repair reviewer toolchain",
         consequence: "The required review remains pending and the PR cannot merge.",
       }, opts.issues);
       if (issueUrl) appendLedger(opts.ledgerPath, {
@@ -15236,8 +15023,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     return { posted: true, ...(publisherEvidence ? { publisherEvidence } : {}) };
 }
 
-/** A removal the filesystem refused (read-only mount, append-only or unwritable directory). Node's `rm` message
- *  starts with the code, then a colon or a comma. */
+/** A removal the filesystem refused (read-only mount, append-only or unwritable directory). Node's `rm` message  starts with the code, then a colon or a comma. */
 const PROTECTED_REMOVAL_ERROR = /^(?:EACCES|EPERM|EROFS)\b/;
 
 function reportCleanupRefusal(leftover: string, recordPath: string, cleanupError: string): string {
@@ -15245,8 +15031,7 @@ function reportCleanupRefusal(leftover: string, recordPath: string, cleanupError
     `any earlier decision at ${recordPath} was left in place`;
 }
 
-/** W1-T15922: the cleanup refusal for a failed review-record write whose staging file `stage` could not be removed, or
- *  undefined when the removal failed for a reason other than protection. It only reports: nothing is touched. */
+/** W1-T15922: the cleanup refusal for a failed review-record write whose staging file `stage` could not be removed, or  undefined when the removal failed for a reason other than protection. It only reports: nothing is touched. */
 export function failedRecordCleanupRefusal(recordPath: string, stage: string, stageError: string): string | undefined {
   return PROTECTED_REMOVAL_ERROR.test(stageError) ? reportCleanupRefusal(stage, recordPath, stageError) : undefined;
 }
@@ -15272,8 +15057,7 @@ export interface ReviewOutboxEntry {
   evaluator_provenance?: ReviewEvaluatorProvenance;
   presented_failure_ids?: string[];
   reviewer_code_sha?: string;
-  /** W1-T14235: the semantic judgement the verdict rests on. Missing (an entry written before it was recorded) is not
-   *  success, so its settlement re-publishes no pass. */
+  /** W1-T14235: the semantic judgement the verdict rests on. Missing (an entry written before it was recorded) is not  success, so its settlement re-publishes no pass. */
   reviewer_outcome?: string;
   written_at: string;
   posting?: true;
@@ -15567,13 +15351,10 @@ export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
 /** W1-T18701: how often a review that posts under a person's login renews its claim on GitHub ({@link renewReviewClaimOnGitHub}).
  *  Its heartbeat rows stay on its own machine, so the age of its status is all another machine can see. */
 export const REVIEW_CLAIM_RENEW_MS = 5 * 60_000;
-/** BACKSTOP, bound kind: calibrated — a claim this machine's ledger has no row of is given up after this long with no renewal:
- *  three missed renewals. OBSERVED 2026-12-23/24: of 170 claims from another machine, 164 ended within 8.3 minutes and 6 were
- *  never heard of again, each holding its pull request for 14 to 72 minutes. */
+/** BACKSTOP, bound kind: calibrated — a claim this machine's ledger has no row of is given up after this long with no renewal:  three missed renewals. OBSERVED 2026-12-23/24: of 170 claims from another machine, 164 ended within 8.3 minutes and 6 were  never heard of again, each holding its pull request for 14 to 72 minutes. */
 export const UNSEEN_REVIEW_CLAIM_SILENCE_MS = 3 * REVIEW_CLAIM_RENEW_MS;
 
-/** W1-T14764: claim-settling rows besides terminal `review.posted`. Mirrors sweep.ts's REVIEW_RUN_SETTLED_STEPS
- * without an import cycle. Error and pending posts remain reclaimable (W1-T11930). */
+/** W1-T14764: claim-settling rows besides terminal `review.posted`. Mirrors sweep.ts's REVIEW_RUN_SETTLED_STEPS without an import cycle. Error and pending posts remain reclaimable (W1-T11930). */
 export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review.stood_down", "review.post_refused",
   "review.replay_input", "review.skipped_closed_lifecycle", "review.run_threw"]);
 
@@ -15582,11 +15363,9 @@ export const REVIEW_CLAIM_SETTLING_STEPS: ReadonlySet<string> = new Set(["review
 
 /** The row a running review writes so the sweep can tell a live reviewer from an orphaned claim. */
 export const REVIEW_HEARTBEAT_STEP = "review.heartbeat";
-/** W1-T16875: one row as each awaited step between a review's diff and its decision claim starts. Evidence only: nothing
- *  branches on it, and it is not a heartbeat (a beat would change the claim's measured silence bound). */
+/** W1-T16875: one row as each awaited step between a review's diff and its decision claim starts. Evidence only: nothing  branches on it, and it is not a heartbeat (a beat would change the claim's measured silence bound). */
 export const REVIEW_DECISION_STEP = "review.decision_step";
-/** PRIMARY CONTROL of the heartbeat's write rate: a phase change always writes; streamed judge output writes a beat for an
- *  unchanged phase at most this often. */
+/** PRIMARY CONTROL of the heartbeat's write rate: a phase change always writes; streamed judge output writes a beat for an  unchanged phase at most this often. */
 export const REVIEW_HEARTBEAT_MIN_INTERVAL_MS = 60_000;
 /** BACKSTOP under the measured bound: a run of short gaps never releases a reviewer between two streamed events sooner. */
 export const REVIEW_HEARTBEAT_SILENCE_FLOOR_MS = 5 * 60_000;
@@ -15618,8 +15397,7 @@ export function reviewHeartbeat(
   return beat;
 }
 
-/** One pass over the claim history: each run's newest beat per head, the runs that settled their claim (and those that
- *  settled because the reviewer checkout vanished), and the silence bound measured from settled runs' beat gaps. */
+/** One pass over the claim history: each run's newest beat per head, the runs that settled their claim (and those that  settled because the reviewer checkout vanished), and the silence bound measured from settled runs' beat gaps. */
 export interface ReviewClaimHeartbeats {
   newest: ReadonlyMap<string, number>;
   settled: ReadonlySet<string>;
@@ -15691,9 +15469,7 @@ const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(is
   holder: "review-claim-heartbeats", pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
 });
 
-/** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if
- * any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a
- * review in its proofs writes rows and no beat. */
+/** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a review in its proofs writes rows and no beat. */
 export async function readReviewClaimHeartbeats(
   ledgerPath: string, liveRows: ReadonlyArray<Record<string, unknown>>, readAtMs: number = systemClock.now(),
   runs?: { ids: ReadonlySet<string>; windowMs: number },
@@ -15714,8 +15490,7 @@ export async function readReviewClaimHeartbeats(
   }) } : undefined;
 }
 
-/** Heartbeat reading: `fresh` holds; `silent` and `checkout-vanished` release; undefined leaves the TTL and
- * pending ceiling. No measured bound: a beat inside the floor is fresh. */
+/** Heartbeat reading: `fresh` holds; `silent` and `checkout-vanished` release; undefined leaves the TTL and pending ceiling. No measured bound: a beat inside the floor is fresh. */
 export type ReviewClaimBeat =
   | { state: "fresh" | "silent"; silentMs: number; boundMs: number; gaps: number; phase?: string }
   | { state: "checkout-vanished" };
@@ -15748,8 +15523,7 @@ export function reviewClaimBeatText(beat: ReviewClaimBeat): string {
   return `heartbeat ${beat.state} ${Math.floor(beat.silentMs / 60_000)}m (${bound} ${Math.round(beat.boundMs / 60_000)}m, n=${beat.gaps})`;
 }
 
-/** Polls the reviewer's checkout every `everyMs` while the judge runs and calls `onVanished` once, the first time `exists`
- *  finds it gone. The timer never holds the process open. Returns the stop function. */
+/** Polls the reviewer's checkout every `everyMs` while the judge runs and calls `onVanished` once, the first time `exists`  finds it gone. The timer never holds the process open. Returns the stop function. */
 export function watchReviewerCheckout(
   cwd: string, onVanished: () => void, everyMs: number = REVIEW_HEARTBEAT_MIN_INTERVAL_MS,
   exists: (path: string) => boolean = existsSync,
@@ -15776,11 +15550,9 @@ export interface PostReviewPendingOpts {
   reviewEngineRevision?: string;
   signal?: AbortSignal;
   fetchLifecycle: () => PrLifecycleState | Promise<PrLifecycleState>;
-  /** W1-T15389: if the fresh lifecycle read names another head, post nothing and return `headMoved` (no extra
-   * GitHub call). */
+  /** W1-T15389: if the fresh lifecycle read names another head, post nothing and return `headMoved` (no extra GitHub call). */
   standDownOnMovedHead?: boolean;
-  /** W1-T17997/W1-T18278: a pass posted by another reviewer since `sinceMs` stays if `trusted` accepts it; asked
-   * only for a newer success. */
+  /** W1-T17997/W1-T18278: a pass posted by another reviewer since `sinceMs` stays if `trusted` accepts it; asked only for a newer success. */
   keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
   /** Combined commit-status reader; the default observes claims from every host. */
   fetchStatus?: GhApiFetcher;
@@ -16113,8 +15885,7 @@ function repairLeaseRecord(line: Record<string, unknown>): RepairLeaseRecord | u
   };
 }
 
-/** Current lease holder for `taskId` on `sha`; a line naming an older sha releases it (pushed fixes change the
- * sha). */
+/** Current lease holder for `taskId` on `sha`; a line naming an older sha releases it (pushed fixes change the sha). */
 export function currentRepairLeaseHolder(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
@@ -16129,8 +15900,7 @@ export function currentRepairLeaseHolder(
   return prior && prior.headSha === sha ? prior : undefined;
 }
 
-/** Advisory lease, never a mutex (W1-T3646): always `true`, anyone may repair a claimed PR. The one integration
- * point. */
+/** Advisory lease, never a mutex (W1-T3646): always `true`, anyone may repair a claimed PR. The one integration point. */
 export function repairLeaseAllowsPush(_holder: RepairLeaseRecord | undefined): true {
   return true;
 }
@@ -16154,8 +15924,7 @@ export interface PostRepairLeaseResult {
   reason?: string;
 }
 
-/** Post `remudero-repair-lease: repair in progress (owned by run <runId>)` and ledger `repair.lease_posted`.
- * Idempotent per sha, but no lock, retry or throw: a `gh` hiccup never blocks the repair. */
+/** Post `remudero-repair-lease: repair in progress (owned by run <runId>)` and ledger `repair.lease_posted`. Idempotent per sha, but no lock, retry or throw: a `gh` hiccup never blocks the repair. */
 export async function postRepairLease(opts: PostRepairLeaseOpts): Promise<PostRepairLeaseResult> {
   const lines = readLiveLedgerRecords(opts.ledgerPath);
   const holder = currentRepairLeaseHolder(lines, opts.taskId, opts.sha);

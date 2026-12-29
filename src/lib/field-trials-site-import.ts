@@ -1,4 +1,4 @@
-import { SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials-fix-lineage.js";
+import { FIX_LINEAGE_SITE_SCHEMA, SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials-fix-lineage.js";
 /**
  * lib/field-trials-site-import.ts — W1-T10832: THE DAILY FIELD NOTE REACHES THE SITE AS ONE OWNER-REVIEWED PR.
  *
@@ -20,10 +20,12 @@ import { SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials
  * approved for publication ({@link SITE_CONSENTED_DATA_FILES}), the PR opens on {@link SITE_CONSENTED_DATA_BRANCH}, which
  * the fleet merges like any reviewed PR once its required checks and review pass. Any other file puts the whole PR on
  * {@link SITE_IMPORT_BRANCH}, whose `field-trials/` head the sweep and both review arms hold for the owner's merge.
+ * W1-T10878: the per-model guidance (lib/field-trials-model-guidance.ts) rides in the same PR as data/model-guidance.json. Its
+ * file is not on the approved list, so an import that carries it waits for the owner, whose merge is the guidance's review.
  * Falsifier: test/routing/a-field-note-candidate-opens-one-reviewed-site-pr.test.ts.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { PreflightFastDeps } from "./ci-parity.js";
 import { hostWorktreeGitAsync, hostWorktreeGitEnv } from "./worktree-git.js";
@@ -38,6 +40,7 @@ import type { CrossLabReviewDerivation } from "./field-trials-cross-lab-review.j
 import type { ModelTrialsDerivation } from "./field-trials-model-trials.js";
 import { fixedClock } from "./clock.js";
 import { namesWithheldModel } from "./withheld-models.js";
+import type { GuidanceCopyOutcome, ModelGuidanceResult } from "./field-trials-model-guidance.js";
 
 export const SITE_IMPORT_OWNER = "craigoley";
 export const SITE_IMPORT_REPO = "remudero-site";
@@ -64,6 +67,10 @@ export const SITE_IMPORT_BASE = "main";
 export const SITE_IMPORT_GRANT = "GitHub App installation on craigoley/remudero-site with Contents: write and Pull requests: write";
 export const SITE_STAGE_SCRIPT = "scripts/import-model-field-note.mjs";
 export const SITE_STAGE_EXIT = { staged: 0, refused: 1, unchanged: 3 } as const;
+export const SITE_GUIDANCE_FILE = "data/model-guidance.json";
+/** W1-T10878: the stage script's guidance mode, called like `--daily-stage` with a candidate and a summary path. A script that
+ *  does not name it cannot stage guidance yet (PORTAL-T48), and the field note and the aggregates go out alone. */
+export const SITE_GUIDANCE_STAGE_FLAG = "--daily-stage-guidance";
 const OWNER_PUBLICATION_LINE = "- Review: the fleet reviews this PR; the owner merge of this PR is the only publication gate.";
 const CONSENTED_PUBLICATION_LINE = "- Review: every file here is a kind of data the owner approved for standing publication on 2026-12-21; the fleet merges this PR once its checks and review pass.";
 /** A summary's own `- Review:` line; a site-written one names the owner's merge whatever the branch. */
@@ -85,18 +92,22 @@ export interface SiteRelease { releaseId: string; windowStart: string; windowEnd
 
 export type SiteImportOutcome =
   | { state: "withheld"; reason: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite; modelGuidance?: ModelGuidanceWrite }
   | { state: "refused"; by: "exporter" | "site" | "withheld-models"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
   | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite; modelGuidance?: ModelGuidanceWrite }
   | { state: "stage-failed"; releaseId: string; reason: string }
   | { state: "staged"; releaseId: string; pr: "opened" | "updated"; prUrl: string; prNumber: number; files: string[];
       verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite; crossLabReview?: DecisionModelsWrite;
-      fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
+      fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite; modelGuidance?: ModelGuidanceWrite }
   | { state: "site-grant-missing"; releaseId: string; reason: string; missing: string[]; grant: string }
   | { state: "publish-failed"; releaseId: string; reason: string; grant: string };
+
+/** W1-T10878: whether this pass staged the guidance, and what happened to each model's text either way. */
+export type ModelGuidanceWrite = { state: "written"; releaseId: string; copy: GuidanceCopyOutcome[]; overLimit: number }
+  | { state: "not-written"; reason: string; releaseId?: string; copy?: GuidanceCopyOutcome[]; overLimit?: number };
 
 export interface SiteImportRun { status: number | null; stdout: string; stderr: string }
 
@@ -115,6 +126,48 @@ export interface SiteImportInput {
   /** W1-T17712: the registered model trials' input (lib/field-trials-model-trials.ts) and the receipts that authorise it. */
   modelTrials?: SiteModelTrialsSource;
   fixLineage?: SiteFixLineageSource;
+  /** W1-T10878: builds the guidance candidate from the site's currently published guidance (null when it has none). */
+  modelGuidance?: (published: unknown) => Promise<ModelGuidanceResult>;
+}
+
+/** The site's published guidance; a file that is absent or holds null is none published. Any other fault throws. */
+function publishedGuidance(siteDir: string): unknown {
+  try { return JSON.parse(readFileSync(join(siteDir, SITE_GUIDANCE_FILE), "utf8")) as unknown; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** Hand the guidance candidate to the site's own stage script. Every fault is a reason, so guidance never stops the import. */
+async function stageGuidance(spawn: NonNullable<PreflightFastDeps["spawn"]>, siteDir: string, workDir: string,
+  build: NonNullable<SiteImportInput["modelGuidance"]>): Promise<ModelGuidanceWrite> {
+  try {
+    const built = await build(publishedGuidance(siteDir));
+    if (built.state !== "candidate") return { state: "not-written", reason: built.reason, ...(built.copy ? { copy: built.copy } : {}) };
+    const told = { releaseId: built.guidance.releaseId, copy: built.copy, overLimit: built.overLimit };
+    if (!existsSync(join(siteDir, SITE_STAGE_SCRIPT)) || !readFileSync(join(siteDir, SITE_STAGE_SCRIPT), "utf8").includes(SITE_GUIDANCE_STAGE_FLAG)) {
+      return { state: "not-written", reason: "site-guidance-stage-unavailable", ...told };
+    }
+    const candidatePath = join(workDir, "model-guidance.json");
+    writeFileSync(candidatePath, `${JSON.stringify(built.guidance, null, 2)}\n`, { mode: 0o600 });
+    const run = spawn(process.execPath, ["--experimental-strip-types", SITE_STAGE_SCRIPT, SITE_GUIDANCE_STAGE_FLAG, candidatePath,
+      join(workDir, "model-guidance-summary.md")], { cwd: siteDir });
+    if (run.status === SITE_STAGE_EXIT.staged) return { state: "written", ...told };
+    const said = run.stdout.trim().split("\n").at(-1) || run.stderr.trim();
+    return { state: "not-written", reason: run.status === SITE_STAGE_EXIT.unchanged ? "unchanged" : `site-stage-exit-${run.status}: ${said}`, ...told };
+  } catch (error) {
+    return { state: "not-written", reason: `guidance-failed: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** The PR body's account of the guidance: what moved, model by model, so the owner reviews exactly that. */
+function modelGuidanceLines(write: ModelGuidanceWrite): string {
+  const cards = (write.copy ?? []).map(({ modelId, copy, reason }) => `  - ${modelId}: ${copy === "carried" ? "copy carried"
+    : copy === "redrafted" ? "copy redrafted (status or categories changed)"
+    : reason?.startsWith("copy-lint") ? "card withheld (copy failed lint)" : "card withheld (no copy or public name)"}\n`);
+  return write.state === "written" ? `- Model guidance: ${SITE_GUIDANCE_FILE} staged by ${SITE_STAGE_SCRIPT}; the owner's merge is its review.\n${cards.join("")}`
+    : `- Model guidance: not written (${write.reason}).\n`;
 }
 
 export interface SiteFixLineageSource { derivation: FixLineageDerivation; receipts: readonly string[] }
@@ -124,7 +177,8 @@ function writeFixLineage(siteDir: string, source: SiteFixLineageSource, nowIso: 
   if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
   const consent = consentAtFromReceipts(source.receipts, nowIso);
   if ("reason" in consent) return { state: "not-written", reason: consent.reason };
-  writeFileSync(join(siteDir, SITE_FIX_LINEAGE_FILE), JSON.stringify(source.derivation.input, null, 2) + "\n");
+  writeFileSync(join(siteDir, SITE_FIX_LINEAGE_FILE), JSON.stringify({ schema: FIX_LINEAGE_SITE_SCHEMA,
+    consent: { by: "owner", at: consent.at }, ...source.derivation.input }, null, 2) + "\n");
   return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
 }
 
@@ -466,6 +520,35 @@ export function aggregateAcceptance(siteDir: string, files: readonly string[], s
   return criteria.length === 0 ? summary : `${summary.replace(/\n*$/, "\n")}\n### Acceptance\n${criteria.join("\n")}\n`;
 }
 
+/** Clone site main into `siteDir`; the reason when it could not be. */
+async function checkoutSite(spawn: NonNullable<PreflightFastDeps["spawn"]>, workDir: string, siteDir: string,
+  deps: NonNullable<Parameters<typeof syncFieldNoteSiteImport>[1]>): Promise<string | undefined> {
+  const url = deps.siteUrl ?? `https://github.com/${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}.git`;
+  // A local fixture URL needs no credential; the private site on github.com does.
+  const tokenSource = deps.cloneToken ?? (deps.siteUrl === undefined ? appCloneToken() : undefined);
+  const minted = tokenSource === undefined ? undefined : await tokenSource(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
+  if (minted !== undefined && !minted.ok) return `site-clone-token-unavailable: ${minted.reason}`;
+  const clone = siteClone(spawn, workDir, url, siteDir, minted?.token);
+  const cloneError = minted?.token === undefined ? clone.stderr.trim() : clone.stderr.trim().split(minted.token).join("<token>");
+  return clone.status === 0 ? undefined : `git-clone-exit-${clone.status}: ${cloneError}`;
+}
+
+/** W1-T10878: `--guidance` with no import. Build the candidate against the copy published on site main; the site is only read. */
+export async function buildGuidanceFromSite(workRoot: string, build: NonNullable<SiteImportInput["modelGuidance"]>,
+  deps: Parameters<typeof syncFieldNoteSiteImport>[1] = {}): Promise<ModelGuidanceResult> {
+  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+  const workDir = mkdtempSync(join(workRoot, "site-guidance-"));
+  try {
+    const siteDir = join(workDir, "site");
+    const reason = await checkoutSite(deps.spawn ?? defaultStageSpawn, workDir, siteDir, deps);
+    return reason === undefined ? await build(publishedGuidance(siteDir)) : { state: "withheld", reason: `site-checkout-failed: ${reason}` };
+  } catch (error) {
+    return { state: "withheld", reason: `guidance-failed: ${error instanceof Error ? error.message : String(error)}` };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
 /**
  * One pass of the daily site import: fresh site main, the exporter after its released windows, the site's
  * own stage mode, and — only on `staged` — one open import PR. Every outcome is a value, never a throw.
@@ -479,19 +562,13 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
   const workDir = mkdtempSync(join(input.workRoot, "site-import-"));
   try {
     const siteDir = join(workDir, "site");
-    const url = deps.siteUrl ?? `https://github.com/${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}.git`;
-    // A local fixture URL needs no credential; the private site on github.com does.
-    const tokenSource = deps.cloneToken ?? (deps.siteUrl === undefined ? appCloneToken() : undefined);
-    const minted = tokenSource === undefined ? undefined : await tokenSource(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
-    if (minted !== undefined && !minted.ok) return { state: "site-checkout-failed", reason: `site-clone-token-unavailable: ${minted.reason}` };
-    const clone = siteClone(spawn, workDir, url, siteDir, minted?.token);
-    const cloneError = minted?.token === undefined ? clone.stderr.trim() : clone.stderr.trim().split(minted.token).join("<token>");
-    if (clone.status !== 0) return { state: "site-checkout-failed", reason: `git-clone-exit-${clone.status}: ${cloneError}` };
+    const reason = await checkoutSite(spawn, workDir, siteDir, deps);
+    if (reason !== undefined) return { state: "site-checkout-failed", reason };
     const released = readReleases(siteDir);
     if (typeof released === "string") return { state: "site-checkout-failed", reason: released };
     const exported = input.exportCandidate(released);
     // The daily aggregates the site's own scripts derive; each rides in the one reviewed PR.
-    const deriveAggregates = () => {
+    const deriveAggregates = async () => {
       // W1-T14985: the verified outcome, derived by the site's own script.
       const verifiedOutcome = input.verifiedOutcome === undefined ? undefined
         : deriveVerifiedOutcome(spawn, siteDir, workDir, withheld, input.verifiedOutcome, input.nowIso);
@@ -505,19 +582,21 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       const modelTrials = input.modelTrials === undefined ? undefined
         : deriveFromInput(spawn, siteDir, workDir, { script: SITE_MODEL_TRIALS_SCRIPT, file: SITE_MODEL_TRIALS_FILE }, input.modelTrials, input.nowIso);
       const fixLineage = input.fixLineage === undefined ? undefined : writeFixLineage(siteDir, input.fixLineage, input.nowIso);
-      const written = [verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage].some((write) => write?.state === "written");
-      return { written, verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage,
-        fields: { ...(fixLineage === undefined ? {} : { fixLineage }), ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
+      const modelGuidance = input.modelGuidance === undefined ? undefined : await stageGuidance(spawn, siteDir, workDir, input.modelGuidance);
+      const written = [verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage, modelGuidance].some((write) => write?.state === "written");
+      return { written, verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage, modelGuidance,
+        fields: { ...(modelGuidance === undefined ? {} : { modelGuidance }), ...(fixLineage === undefined ? {} : { fixLineage }), ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
           ...(crossLabReview === undefined ? {} : { crossLabReview }), ...(modelTrials === undefined ? {} : { modelTrials }) } };
     };
-    const withAggregateLines = (head: string, aggregates: ReturnType<typeof deriveAggregates>): string => {
+    const withAggregateLines = (head: string, aggregates: Awaited<ReturnType<typeof deriveAggregates>>): string => {
       const lines = [aggregates.fixLineage === undefined ? undefined : aggregates.fixLineage.state === "written"
         ? `- Fix lineage: ${SITE_FIX_LINEAGE_FILE} derived from consented core replays (consent at ${aggregates.fixLineage.consentAt}).\n`
         : `- Fix lineage: not written (${aggregates.fixLineage.reason}).\n`,
         aggregates.verifiedOutcome === undefined ? undefined : verifiedOutcomeLine(aggregates.verifiedOutcome),
         aggregates.decisionModels === undefined ? undefined : decisionModelsLine(aggregates.decisionModels),
         aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview),
-        aggregates.modelTrials === undefined ? undefined : modelTrialsLine(aggregates.modelTrials)];
+        aggregates.modelTrials === undefined ? undefined : modelTrialsLine(aggregates.modelTrials),
+        aggregates.modelGuidance === undefined ? undefined : modelGuidanceLines(aggregates.modelGuidance)];
       return lines.reduce<string>((text, line) => line === undefined ? text : `${text.replace(/\n*$/, "\n")}${line}`, head);
     };
     const ship = async (releaseId: string, files: string[], summary: string, fields: object, stagedNote: boolean): Promise<SiteImportOutcome> => {
@@ -542,7 +621,7 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
     if (exported.state !== "candidate") {
       if (exported.state === "refused") return { state: "refused", by: "exporter", reason: exported.reason };
       // A day with no field note still refreshes the aggregates: they ship alone, and each says what it wrote or why not.
-      const aggregates = deriveAggregates();
+      const aggregates = await deriveAggregates();
       if (!aggregates.written) return { state: "withheld", reason: exported.reason, ...aggregates.fields };
       const files = await stagedFiles(siteDir);
       if (files === "stage-reported-staged-but-changed-nothing") return { state: "withheld", reason: exported.reason, ...aggregates.fields };
@@ -583,7 +662,7 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       const noted = await stagedFiles(siteDir);
       if (typeof noted === "string") return { state: "stage-failed", releaseId, reason: noted };
     }
-    const aggregates = deriveAggregates();
+    const aggregates = await deriveAggregates();
     const outcomeFields = aggregates.fields;
     if (unchanged && !aggregates.written) return { state: "unchanged", releaseId, ...outcomeFields };
     const files = await stagedFiles(siteDir);

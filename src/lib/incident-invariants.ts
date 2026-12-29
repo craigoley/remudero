@@ -41,6 +41,8 @@ export type IncidentInvariantRow = Record<string, unknown>;
 interface RuleVerdict {
   bad: boolean;
   message: string;
+  /** Which ones of many are over the line, for a rule that names them. */
+  subjects?: ReadonlySet<string>;
 }
 
 /** A firing rule, ready to become an `incident.event` ledger row (design: "name is the rule id,
@@ -59,7 +61,9 @@ interface InvariantRule {
   /** W1-T8233: the ledger steps `bad` reads. A census asserts each has a writer outside this module, so a
    *  rule can never again watch a step nothing writes. */
   inputs: readonly string[];
-  bad: (window: readonly IncidentInvariantRow[]) => RuleVerdict;
+  /** `windowMs` is the width of the window it is given, for a rule that bounds a rate. `among` is what the short window's
+   *  verdict named (`subjects`), given with the long window: a rule about one of many finds the same one in both. */
+  bad: (window: readonly IncidentInvariantRow[], windowMs: number, among?: ReadonlySet<string>) => RuleVerdict;
 }
 
 function numberField(row: IncidentInvariantRow, key: string): number {
@@ -138,6 +142,30 @@ export const LEGACY_RELIEF_HEADROOM = 0.25;
 export const SERVE_MEMORY_DIP_HEADROOM = 1 / 8;
 /** W1-T19037: the rule id of a handoff whose two servers together left the container almost no memory. */
 export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
+/** W1-T19707: the rule id of a live ledger filled by rows a rotation may not drop. */
+export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
+/** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
+const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
+/** W1-T19706: the rule id of a reader that unpacks the same log archives again and again. */
+export const LEDGER_ARCHIVES_REREAD_RULE_ID = "ledger-archives-reread";
+/** ledger-union.ts's LEDGER_ROTATION_READS_STEP: every ten minutes, what each reader of a process unpacked. */
+const LEDGER_ROTATION_READS_STEP = "ledger.rotation_reads";
+/**
+ * PRIMARY CONTROL (W1-T19706): the packed archive bytes one reader may unpack in an hour, held for three hours. REPLAYED on the
+ * 3,014 rows of 2026-12-21 06:30Z to 12-28 23:13Z: ten readers pass it, and none from 12-24 04:20Z to 12-27 23:10Z. The worst (26 GiB
+ * in one hour) would have been named on 12-28 at 05:20Z, twelve hours before its fix. One full read was 2 to 5 GiB in those rows,
+ * so the first one after a start stays under the 9 GiB of three hours.
+ */
+export const LEDGER_REREAD_BYTES_PER_HOUR = 3 * 2 ** 30;
+/** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
+export const ERROR_REPORTS_REFUSED_RULE_ID = "error-reports-refused";
+/** W1-T19778: the rule id of a light pass that went on without work that never settled. */
+export const LIGHT_PASS_LEFT_WORK_RULE_ID = "light-pass-left-work";
+/** Written by the daemon for a whole pass, and by a light pass (sweep.ts) for one pull request's walk. */
+const DAEMON_PASS_LEFT_STEP = "daemon.light_pass_left_behind";
+const WALK_LEFT_STEP = "sweep.light_pass.walk_left_behind";
+/** The row incident-events.ts writes for each refused report, under its cap per minute. */
+const REPORT_REFUSED_STEP = "incident.refused";
 /** The supervisor's rows that end a handoff; each carries the lowest free memory it read while two servers ran. */
 const SERVE_HANDOFF_END_STEPS = ["serve.handoff_done", "serve.handoff_aborted"];
 
@@ -322,10 +350,13 @@ const RULES: readonly InvariantRule[] = [
       const best = readings.length > 0 ? Math.max(...readings) : 1;
       const reliefs = window.filter((row) => row.step === SERVE_MEMORY_RELIEVED_STEP).length;
       const last = window.filter((row) => row.step === SERVE_MEMORY_STEP).at(-1) ?? {};
+      const bytes = last.unattributed_bytes;
+      const unattributed = typeof bytes === "number" && Number.isFinite(bytes)
+        ? bytes : `omitted (${stringField(last, "unattributed_omitted") || "no reason recorded"})`;
       return {
         bad: readings.length > 0 && best < LEGACY_RELIEF_HEADROOM,
         // W1-T14647: one source line, so incident-templates.ts quotes it whole.
-        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${numberField(last, "unattributed_bytes")}`,
+        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${unattributed}`,
       };
     },
   },
@@ -396,6 +427,79 @@ const RULES: readonly InvariantRule[] = [
       return {
         bad: grew !== undefined || (steady !== undefined && prev !== undefined && steady > bound && prev > bound),
         message: `steady ${steady ?? "unread"} cores (previous hour ${prev ?? "unread"}${own}), budget ${SERVE_STEADY_CPU_BUDGET_CORES}; top: ${top.join(", ") || "unread"}${threadProfileText(window)}`,
+      };
+    },
+  },
+  {
+    id: LEDGER_ROTATION_FULL_RULE_ID,
+    // One such rotation is the incident. Rotations come from every few minutes to about hourly, so the short window is an hour.
+    longMs: 12 * 60 * 60_000,
+    inputs: [LEDGER_ROTATION_OVER_LIMIT_STEP],
+    bad: (window) => {
+      const last = window.findLast((row) => row.step === LEDGER_ROTATION_OVER_LIMIT_STEP);
+      const steps = Array.isArray(last?.heaviest_steps)
+        ? (last.heaviest_steps as unknown[]).map((entry) => Array.isArray(entry) ? `${String(entry[0])}=${String(entry[1])}` : "?") : [];
+      return {
+        bad: last !== undefined,
+        message: `the live ledger holds ${String(last?.protected_bytes)} bytes no rotation may drop, over its limit of ` +
+          `${String(last?.limit_bytes)}; largest steps: ${steps.join(", ") || "unread"}`,
+      };
+    },
+  },
+  {
+    id: LEDGER_ARCHIVES_REREAD_RULE_ID,
+    // A process writes its row every ten minutes or later, so the short window of 15 minutes holds one or two, and the rule may
+    // miss a minute; the monitor asks every minute.
+    longMs: 3 * 60 * 60_000,
+    inputs: [LEDGER_ROTATION_READS_STEP],
+    bad: (window, windowMs, among) => {
+      const packed = new Map<string, number>();
+      for (const row of window) {
+        for (const read of Array.isArray(row.sites) ? (row.sites as Array<Record<string, unknown> | null>) : []) {
+          if (typeof read?.site !== "string" || typeof read.gzBytes !== "number") continue;
+          packed.set(read.site, (packed.get(read.site) ?? 0) + read.gzBytes);
+        }
+      }
+      const hours = windowMs / (60 * 60_000);
+      const over = [...packed].filter(([site, bytes]) => bytes >= LEDGER_REREAD_BYTES_PER_HOUR * hours && among?.has(site) !== false).sort((a, b) => b[1] - a[1]);
+      const named = over.slice(0, 3).map(([site, bytes]) => `${site}=${(bytes / 2 ** 30 / hours).toFixed(1)}`).join(", ");
+      return {
+        bad: over.length > 0,
+        subjects: new Set(over.map(([site]) => site)),
+        message: `log archives are unpacked again and again; packed GiB an hour by reader: ${named}; line: ${LEDGER_REREAD_BYTES_PER_HOUR / 2 ** 30}`,
+      };
+    },
+  },
+  {
+    id: LIGHT_PASS_LEFT_WORK_RULE_ID,
+    // One is the incident: both limits lie far past any pass that settles. MEASURED 2026-12-28: repairs and safety rulings
+    // stood still for hours behind two walks, and no rule saw it, because reviews and merges went on.
+    longMs: 12 * 60 * 60_000,
+    inputs: [DAEMON_PASS_LEFT_STEP, WALK_LEFT_STEP],
+    bad: (window) => {
+      const last = window.at(-1);
+      const waits = last?.step === WALK_LEFT_STEP ? [{ pr_number: last.pr_number, step: last.waiting_on }]
+        : Array.isArray(last?.unsettled) ? (last.unsettled as Array<{ pr_number?: unknown; step?: unknown }>) : [];
+      const waited = Number(last?.waited_ms ?? last?.age_ms);
+      return {
+        bad: last !== undefined,
+        message: `core went on without ${window.length} piece(s) of light pass work that never settled; last: waited ${Math.round(waited / 60_000)} min on ${waits.map((wait) => `#${String(wait.pr_number)} at ${String(wait.step)}`).join(", ") || String(last?.step)}`,
+      };
+    },
+  },
+  {
+    id: ERROR_REPORTS_REFUSED_RULE_ID,
+    // One refusal is the incident: a report's template is a literal in its sender, so the same report is refused every time.
+    // MEASURED 2026-12-28: every Console report had been refused since 2026-11-22 and only its own server log said so.
+    // Errors are rare, so the short window is an hour.
+    longMs: 12 * 60 * 60_000,
+    inputs: [REPORT_REFUSED_STEP],
+    bad: (window) => {
+      const first: IncidentInvariantRow = window[0] ?? {};
+      return {
+        bad: window.length > 0,
+        // One source line, so incident-templates.ts quotes it whole.
+        message: `core refused ${window.length} error report(s); first: source=${stringField(first, "source") ?? "unknown"} kind=${stringField(first, "kind") ?? "unknown"} reason=${stringField(first, "reason") ?? "unknown"}. A refused report is lost: its sender must name a template of incident-templates.ts`,
       };
     },
   },
@@ -503,8 +607,8 @@ export function evaluateIncidentInvariants(
     const shortMs = rule.longMs / 12;
     // W1-T13828: a rule reads only its declared inputs, so each window scans those rows, not the whole tail.
     const inputs = rows.filter((row) => stepMatches(row.step, rule.inputs));
-    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs));
-    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs));
+    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs), shortMs);
+    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs, short.subjects);
     if (long.bad && short.bad) {
       findings.push({ ruleId: rule.id, message: long.message, longMs: rule.longMs, shortMs });
     }
@@ -536,6 +640,10 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-memory-dip": "invariant.serve-memory-dip",
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
+  "ledger-rotation-full": "invariant.ledger-rotation-full",
+  "ledger-archives-reread": "invariant.ledger-archives-reread",
+  "light-pass-left-work": "invariant.light-pass-left-work",
+  "error-reports-refused": "invariant.error-reports-refused",
 };
 
 /** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its

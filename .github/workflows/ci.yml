@@ -241,15 +241,20 @@ jobs:
               : > admission-files.txt
             fi
           fi
-          SETUP="$(node scripts/ci-shard-admission.mjs --changed-files admission-files.txt --shard ${{ matrix.shard }})" || SETUP="true"
+          # W1-T19753: a short coverage run leaves tests out, and until now those first ran on main. While it is short, every
+          # shard has work here: the fast tests. A doubt runs them.
+          LEFT_OUT="$(node scripts/ci-shard-admission.mjs --decide-left-out --changed-files admission-files.txt)" || LEFT_OUT="true"
+          case "$LEFT_OUT" in false) ;; *) LEFT_OUT="true" ;; esac
+          SETUP="$(node scripts/ci-shard-admission.mjs --changed-files admission-files.txt --left-out "$LEFT_OUT" --shard ${{ matrix.shard }})" || SETUP="true"
           case "$SETUP" in false) ;; *) SETUP="true" ;; esac
           BROWSER="$SETUP"
           if [ "$SETUP" != "false" ] && [ "${{ matrix.shard }}" = "1" ] && ! grep -qxF ".github/workflows/ci.yml" admission-files.txt; then
-            BROWSER="$(node scripts/ci-shard-admission.mjs --changed-files admission-files.txt --shard 2)" || BROWSER="true"
+            BROWSER="$(node scripts/ci-shard-admission.mjs --changed-files admission-files.txt --left-out "$LEFT_OUT" --shard 2)" || BROWSER="true"
             case "$BROWSER" in false) ;; *) BROWSER="true" ;; esac
           fi
           echo "setup=${SETUP}" >> "$GITHUB_OUTPUT"
           echo "browser=${BROWSER}" >> "$GITHUB_OUTPUT"
+          echo "left_out=${LEFT_OUT}" >> "$GITHUB_OUTPUT"
           echo "- ci shard ${{ matrix.shard }}/8: setup=${SETUP}, browser=${BROWSER} (W1-T5697: shard 1 keeps setup for Typecheck; its browser serves Test, or a ci.yml diff's guard-mutation suites); full required coverage is unchanged." >> "$GITHUB_STEP_SUMMARY"
       - name: Restore npm cache only for admitted work
         if: ${{ steps.admission.outputs.setup != 'false' }}
@@ -530,11 +535,14 @@ jobs:
         # Why: measured on PR #3542 — docs/forensics/ci-yml.md.
         env:
           RENAME_ONLY: ${{ steps.classify.outputs.rename_only }}
+          LEFT_OUT: ${{ steps.admission.outputs.left_out }}
           RMD_JOB_STARTED_MS: ${{ steps.admission.outputs.started_ms }}
           RMD_JOB_TIMEOUT_MINUTES: 35
           # W1-T17701: a passed shard writes its leak search here and reports at once.
           RMD_POOL_LEAK_HANDOFF: ${{ runner.temp }}/pool-leak/record.json
         run: |
+          # This step's own answer, kept from the tests it starts: two of them run this step's text, and took it as theirs.
+          export -n LEFT_OUT
           CLASS="${{ steps.classify.outputs.class }}"
           # W1-T4811: a rename-only pull request (every path an R100 rename between plan/tasks.d shards, blobs
           # unchanged) merges on the plan lint alone; nothing it touches is reachable by a suite. The verdict is
@@ -563,7 +571,7 @@ jobs:
           fi
           # W1-T5930: ONE TEST VERDICT. RMD_AFFECTED_SUITE_LIVE narrows coverage-shard (W1-T5705), the
           # instrumented owner of a SOURCE pull request's test verdict; this step no longer reads it, so
-          # a SOURCE pull request takes the W1-T3207 skip below at either flag value.
+          # a SOURCE pull request takes the W1-T3207 skip below at either flag value, while that lane runs every test.
           if [ "$CLASS" != "SOURCE" ]; then
             COUNT=0
             if [ "$CLASS" = "TEST_ONLY" ]; then
@@ -610,7 +618,7 @@ jobs:
           # names the tokens; this comment must not, because a comment inside a run body IS part of
           # the body the census reads.) It was briefly written as two adjacent string literals to
           # dodge the census by text, which is what prompted narrowing the rule instead.
-          if [ "$CLASS" = "SOURCE" ] && [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "$TEST_ONLY_RUN" != "full" ]; then
+          if [ "$CLASS" = "SOURCE" ] && [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "$TEST_ONLY_RUN" != "full" ] && [ "${LEFT_OUT:-false}" != "true" ]; then
             echo "W1-T3207: coverage-ratchet owns the single instrumented test verdict; ci skips the quieter second harness on PR source diffs."
             echo "- W1-T3207: skipped the quieter ci test harness on SOURCE; coverage-ratchet owns the single instrumented test verdict for this PR." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -628,6 +636,18 @@ jobs:
               2>&1 | tee test-shard-output.log
             CODE="${PIPESTATUS[0]}"
             set -e
+            # W1-T19753: a red main must not turn every open pull request red. When this pull request runs the tests its short
+            # coverage run left out, a failure that main's own tree repeats twice is reported as main's.
+            if [ "$CODE" -ne 0 ] && [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ "$TEST_ONLY_RUN" != "full" ] && [ "${LEFT_OUT:-false}" = "true" ]; then
+              MAINS=0
+              node scripts/main-owns-red.mjs --output test-shard-output.log > main-owns-red.log 2>&1 || MAINS=$?
+              cat main-owns-red.log
+              if [ "$MAINS" -eq 0 ]; then
+                CODE=0
+                echo "::warning::ci-shard ${{ matrix.shard }}/8: $(tail -n 1 main-owns-red.log)"
+                echo "- W1-T19753: **main is red, not this pull request** — $(tail -n 1 main-owns-red.log)" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
             if [ "$CODE" -ne 0 ] && ! grep -qE '^# tests [0-9]+' test-shard-output.log; then
               echo "::error::ci-shard ${{ matrix.shard }}/8 exited ${CODE} with NO node-test-runner summary ('# tests'/'# pass'/'# fail') anywhere in its output. A killed or timed-out run prints only the assertions it reached and no totals, so its failure set is a SUBSET BY CONSTRUCTION — this red is UNVERIFIED, not a diagnosed failure set (W1-T2597)."
               echo "- **W1-T2597: NO-SUMMARY SHARD** — ci-shard (${{ matrix.shard }}/8) exited ${CODE} with no trailing \`# tests\` summary. Its failure set is UNVERIFIED (truncated evidence), distinct from a shard that reported a complete, genuine failure set." >> "$GITHUB_STEP_SUMMARY"
@@ -1207,7 +1227,7 @@ jobs:
           if [ "${{ steps.plan-reading.outputs.class }}" = "PUSH" ]; then
             BASH32_SLOW_ARGS=(--run slow --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base HEAD --retry)
           else
-            BASH32_SLOW_ARGS=(--run slow --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base "origin/${GITHUB_BASE_REF}")
+            BASH32_SLOW_ARGS=(--run slow --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base "origin/${GITHUB_BASE_REF}" --retry)
           fi
           if [ -f "${RUNNER_TEMP:-}/bash32-provision.sh" ]; then
             : > bash32-slow-files.txt
@@ -1237,13 +1257,28 @@ jobs:
           fi
           RMD_TEST_DURATION_OUTPUT="${RUNNER_TEMP}/test-duration/slow.json"
           export RMD_TEST_DURATION_OUTPUT
+          SLOW_LOG="${RUNNER_TEMP}/slow-tier-output.log"
+          CODE=0
+          set -o pipefail
           if [ "${{ steps.plan-reading.outputs.class }}" = "PUSH" ]; then
-            # W1-T4396: main's push lane. One bounded failed-file retry, as the fast shards get.
+            # W1-T4396: main's push lane. Both lanes get one bounded failed-file retry, as the fast shards do.
             echo "W1-T4396: push to main — running the slow tier."
             node scripts/test-tier-manifest.mjs --run slow --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base HEAD --retry
           else
-            npm run --silent test:slow -- --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base "origin/${GITHUB_BASE_REF}"
-          fi
+            npm run --silent test:slow -- --shard ${{ matrix.shard }}/${{ needs.test-slow-plan.outputs.count }} --base "origin/${GITHUB_BASE_REF}" --retry
+          fi 2>&1 | tee "$SLOW_LOG" || CODE=$?
+          # A test that passes only on its retry must still be counted: keep the retry's own lines for flake-retry-aggregate.
+          mkdir -p "${RUNNER_TEMP}/flake-retry"
+          grep -E '^FLAKE-RETRY:' "$SLOW_LOG" > "${RUNNER_TEMP}/flake-retry/slow-shard-${{ matrix.shard }}.log" || true
+          exit "$CODE"
+      - name: Upload this slow shard's flake-retry evidence (read by flake-retry-aggregate)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flake-retry-shard-slow-${{ matrix.shard }}
+          path: ${{ runner.temp }}/flake-retry
+          retention-days: 1
+          if-no-files-found: ignore
       - name: Upload slow-tier duration evidence (structured Node test events, W1-T3302)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2856,16 +2891,17 @@ jobs:
               ;;
           esac
       - name: Restore the full checkout for coverage artifact consumption
+        # Every file, but no older history: the later steps compare HEAD with HEAD^1, and the depth-2 checkout above holds
+        # both. `git fetch --unshallow` here downloaded the history of every branch while the merge waited.
         id: coverage-full-checkout
         env:
           NOT_APPLICABLE: ${{ steps.coverage-gate.outputs.not_applicable }}
         run: |
           if [ "${NOT_APPLICABLE:-}" = "true" ]; then
-            echo "coverage-ratchet: PLAN_ONLY — no full checkout or history is needed."
+            echo "coverage-ratchet: PLAN_ONLY — no full checkout is needed."
             exit 0
           fi
           git sparse-checkout disable
-          git fetch --unshallow
       - name: Download coverage shards
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

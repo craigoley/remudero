@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { parse } from "yaml";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -18,7 +19,15 @@ const HOST_MIB = 32000;
 const RESERVE_MIB = 2048;
 const CORE = "remudero-daemon", SERVE = "remudero-serve", CONSOLE = "remudero-console-daemon", SITE = "remudero-site-daemon";
 const FLEET = [CORE, SERVE, CONSOLE, SITE];
+const OLEYARCADE = "remudero-oleyarcade-daemon";
 const FLOORS: Record<string, number> = { [CORE]: 8192, [SERVE]: 5632, [CONSOLE]: 2048, [SITE]: 2304 };
+
+function registryContainers(): string[] {
+  const { instances } = parse(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")) as {
+    instances: Record<string, { container_name: string; retired?: boolean }>;
+  };
+  return Object.values(instances).filter((row) => row.retired !== true).map((row) => row.container_name);
+}
 
 function host(t: TestContext, meminfo = `MemTotal:       ${HOST_MIB * 1024} kB\n`) {
   const { dir } = ownedFixtureDir(t, "shared-memory-budget");
@@ -44,7 +53,7 @@ function learn(dir: string, container: string, learned: { high?: number; peak?: 
  * never passed here is not running, as on a real host.
  */
 function running(dir: string, container: string, peakMib: number) {
-  const id = String(FLEET.indexOf(container) + 1).repeat(64);
+  const id = String([...FLEET, OLEYARCADE].indexOf(container) + 1).repeat(64);
   mkdirSync(join(dir, "bin"), { recursive: true });
   mkdirSync(join(dir, "ids"), { recursive: true });
   writeFileSync(join(dir, "bin", "docker"),
@@ -85,6 +94,34 @@ function memoryMax(dir: string, container: string, env: Record<string, string | 
   const flag = /^--memory=(\d+)m$/m.exec(out);
   return { mib: flag ? Number(flag[1]) : undefined, note: /^note=(.*)$/m.exec(out)?.[1] ?? "", out };
 }
+
+test("W1-T19089 criterion 1: every non-retired registry instance is a weighted member of the default fleet", (t) => {
+  const dir = host(t);
+  const containers = registryContainers();
+  assert.ok(containers.includes(OLEYARCADE), "the registry includes the newly weighted instances");
+  for (const container of containers) {
+    const expected = container === CORE ? "16" : container === CONSOLE ? "3" : "2";
+    const weight = policy(dir, 'resource_policy_lookup "$CONTAINER" "$RMD_MEMORY_WEIGHTS" || printf missing', { CONTAINER: container });
+    assert.equal(weight, expected, `${container} has its fleet weight in the default list`);
+  }
+});
+
+test("W1-T19089 criterion 2: a learned peak of an added instance is subtracted from every other fleet memory.max", (t) => {
+  // Leave enough headroom that a peer with no recorded peak uses the formula above its first ceiling.
+  const dir = host(t, `MemTotal:       ${56 * 1024 * 1024} kB\n`);
+  const peers = [SERVE, ...registryContainers().filter((container) => container !== OLEYARCADE)];
+  const before = peers.map((container) => ({ container, max: memoryMax(dir, container).mib }));
+  const peak = 1536;
+  running(dir, OLEYARCADE, peak);
+
+  for (const { container, max } of before) {
+    assert.ok(max !== undefined, `${container} starts with a finite memory.max`);
+    const got = memoryMax(dir, container);
+    assert.equal(got.mib, max - peak, `${container} gives back oleyarcade's ${peak} MiB peak`);
+    assert.ok(got.note.includes(`- ${OLEYARCADE} ${peak} (memory.peak)`), got.note);
+  }
+  assert.equal(policy(dir, `resource_policy_recorded_peak ${OLEYARCADE}`), String(peak));
+});
 
 test("each container's memory.max is the host less the reserve less the OTHER containers' learned peaks, serve included", (t) => {
   const dir = host(t);

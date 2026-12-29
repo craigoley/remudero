@@ -37,7 +37,7 @@ function readInstalledSdkVersion(): string {
 function trackedSrcFiles(): string[] {
   return execFileSync("git", ["ls-files", "src/*.ts", "src/**/*.ts"], {
     cwd: REPO_ROOT,
-    encoding: "utf8",
+    encoding: "utf8", maxBuffer: 1 << 28,
   })
     .split("\n")
     .filter(Boolean);

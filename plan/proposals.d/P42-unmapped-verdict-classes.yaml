@@ -40,6 +40,8 @@
 # 24 ships against 18 excluded and handed_off x6. The join still reads run start, not verdict time (DR-5). The falsifier does not match.
 # R157: the join excludes 0 runs, yet W1-T19610 (#25023) and W1-T19613 (#25025) merged gate-side on runs ended
 # handed_off, so two of the four unmapped handed_off are merged work. blocked x2 is now unmapped beside failed x3 and incomplete x6.
+# R158: the join excludes 13 handed_off runs that merged gate-side (R157: 0), leaving 3 handed_off unmapped beside failed x3,
+# failed:error_codex x2, incomplete x4 and blocked_external_data x1, a verdict class no earlier gather printed.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

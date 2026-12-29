@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative } from "node:path";
 import type { CallExpression, Module } from "@swc/core";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -92,6 +93,7 @@ import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { isHandRepairKey } from "./hand-repairs.js";
 import { interventionFromLedgerRow, interventionKey, mostChangedFile, OPERATOR_INTERVENTION_STEP, type OperatorInterventionRow } from "./operator-interventions.js";
 import { foldKnowledgeGaps, KNOWLEDGE_MEASURED_STEP, type KnowledgeGapReport } from "./knowledge-gaps.js";
 import { foldLearningOutcomes, type LearningOutcomeReport } from "./knowledge-outcome.js";
@@ -497,58 +499,43 @@ function isAdoptionSourcePath(path: string): boolean {
   return /^src\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path);
 }
 
-/** Preserve quoted comment markers; `eraseStrings` prevents data/prose from becoming callers.
- * Templates are conservatively erased as one value. */
+// A slash after an expression divides; elsewhere it can start a regular expression.
+const ADOPTION_EXPRESSION_ENDS = new Set([
+  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
+  SyntaxKind.StringLiteral, SyntaxKind.RegularExpressionLiteral, SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateTail, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken,
+  SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken, SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword,
+  SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword,
+]);
+
+/** Erase prose while preserving offsets, line breaks and code inside template interpolations. */
 function stripAdoptionText(text: string, eraseStrings: boolean): string {
+  const scanner = createScanner(false, undefined, text);
   const out: string[] = [];
-  for (let i = 0; i < text.length;) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (ch === "/" && next === "/") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && text[i] !== "\n") {
-        out.push(" ");
-        i += 1;
-      }
-      continue;
+  const braceDepths: number[] = [];
+  let previous = SyntaxKind.Unknown;
+  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
+    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) &&
+        !ADOPTION_EXPRESSION_ENDS.has(previous)) token = scanner.reScanSlashToken();
+    if (token === SyntaxKind.TemplateHead) braceDepths.push(0);
+    else if (token === SyntaxKind.OpenBraceToken && braceDepths.length > 0) braceDepths[braceDepths.length - 1]++;
+    else if (token === SyntaxKind.CloseBraceToken && braceDepths.length > 0) {
+      if (braceDepths[braceDepths.length - 1] === 0) {
+        token = scanner.reScanTemplateToken(false);
+        if (token === SyntaxKind.TemplateTail) braceDepths.pop();
+      } else braceDepths[braceDepths.length - 1]--;
     }
-    if (ch === "/" && next === "*") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
-        out.push(text[i] === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      if (i < text.length) {
-        out.push("  ");
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out.push(eraseStrings ? " " : ch);
-      i += 1;
-      while (i < text.length) {
-        const value = text[i];
-        if (value === "\\") {
-          out.push(eraseStrings ? " " : value);
-          i += 1;
-          if (i < text.length) {
-            out.push(eraseStrings ? (text[i] === "\n" ? "\n" : " ") : text[i]);
-            i += 1;
-          }
-          continue;
-        }
-        out.push(eraseStrings ? (value === "\n" ? "\n" : " ") : value);
-        i += 1;
-        if (value === quote) break;
-      }
-      continue;
-    }
-    out.push(ch);
-    i += 1;
+    // A lone hash can leave the scanner at an empty token in incomplete source.
+    const start = scanner.getTokenStart();
+    const end = Math.max(scanner.getTokenEnd(), start + 1);
+    if (end > scanner.getTokenEnd()) scanner.resetTokenState(end);
+    const value = text.slice(start, end);
+    const erase = token === SyntaxKind.SingleLineCommentTrivia || token === SyntaxKind.MultiLineCommentTrivia ||
+      (eraseStrings && (token === SyntaxKind.StringLiteral || token === SyntaxKind.RegularExpressionLiteral ||
+        token === SyntaxKind.NoSubstitutionTemplateLiteral || token === SyntaxKind.TemplateHead ||
+        token === SyntaxKind.TemplateMiddle || token === SyntaxKind.TemplateTail));
+    out.push(erase ? value.replace(/[^\r\n]/g, " ") : value);
+    if (token < SyntaxKind.FirstTriviaToken || token > SyntaxKind.LastTriviaToken) previous = token;
   }
   return out.join("");
 }
@@ -4081,6 +4068,7 @@ export function qualifyingHandFixClasses(input: HandFixInput, alreadyFiledFindin
     if (key !== undefined) retiredCount.set(key, Math.max(retiredCount.get(key) ?? 0, handFixCountOfOrigin(origin)));
   }
   return collectHandFixClasses(input).filter((c) => {
+    if (isHandRepairKey(c.cause)) return false; // W1-T19795: the fix-lane gardener files one remedy for this whole class
     if (c.count < HAND_FIX_MIN_COUNT || held.has(c.key)) return false;
     const was = retiredCount.get(c.key);
     return was === undefined || c.count >= was * HAND_FIX_RETIRED_REDRAFT_FACTOR;
@@ -4664,6 +4652,8 @@ interface CadenceChildState<Result, Input = undefined> {
   firstDeath?: CadenceChildDeath;
   /** W1-T19261: the measurement run's complete report, kept for the attempt after this one. */
   kept?: KeptReport;
+  /** W1-T19847: set by a measurement run with its result, until a daemon has taken that result to log it. */
+  unlogged?: true;
 }
 
 /** W1-T19261: OBSERVED 2026-12-27: a restart 2 h 46 min into a run came when only the last closing step was left, and the
@@ -4739,7 +4729,9 @@ type CadenceChildOutcome<Result> =
   | { kind: "none" }
   | {
       /** W1-T19261, `kept_report`: the last attempt died after its report was complete, and that report is the run's result. */
-      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report";
+      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report"
+        /** W1-T19847: the run ended while no daemon watched it, and its result is taken now. */
+        | "finished";
       runId: string;
       pid: number;
       attempt: number;
@@ -4752,7 +4744,7 @@ type CadenceChildOutcome<Result> =
 export type MeasurementCadenceChildOutcome = CadenceChildOutcome<MeasurementCadenceRunResult>;
 
 interface CadenceChildRunner<Result, Input = undefined> {
-  /** Whether the state file holds a run the daemon has not settled (alive or dead). */
+  /** Whether the state file holds a run the daemon has not settled (alive, dead, or finished with an unlogged result). */
   pending(): boolean;
   start(opts: { fire: boolean; input?: Input }): CadenceChildOutcome<Result>;
 }
@@ -4903,7 +4895,16 @@ function cadenceChildRunner<Result, Input = undefined>(
       const look = () => {
         const read = readChildState<Result, Input>(opts.statePath);
         const state = read.kind === "ok" && read.state.runId === runId ? read.state : undefined;
-        if (state?.status === "done" && state.result !== undefined) return resolve(state.result);
+        if (state?.status === "done" && state.result !== undefined) {
+          if (state.unlogged) {
+            try {
+              writeChildState(opts.statePath, { ...state, unlogged: undefined });
+            } catch (e) {
+              process.stderr.write(`${label} result not marked as taken: ${String(e)}\n`); // costs a second row, never the result
+            }
+          }
+          return resolve(state.result);
+        }
         if (state?.status === "failed") return reject(new Error(`${label} child ${runId} failed: ${state.error ?? "no error recorded"}`));
         if (state?.status === "running" && isAlive(pid)) return void setTimeout(look, pollMs).unref?.();
         reject(new Error(`${label} child ${runId} (pid ${pid}) exited without a result; stderr: ${measurementCadenceChildDeathDetail(opts.statePath)}${label === "measurement cadence" ? `; ${phaseAccount(state?.phase)}` : ""}`));
@@ -4928,13 +4929,18 @@ function cadenceChildRunner<Result, Input = undefined>(
   return {
     pending: () => {
       const read = readChildState<Result, Input>(opts.statePath);
-      return read.kind === "ok" && read.state.status === "running";
+      return read.kind === "ok" && (read.state.status === "running" || read.state.unlogged === true);
     },
     start: ({ fire, input }) => {
       const read = readChildState<Result, Input>(opts.statePath);
       if (read.kind === "unreadable") {
         const previous = { runId: "unknown", pid: -1, rule: "unreadable" as const, detail: read.error };
         return fire ? startFresh(input, previous) : { kind: "discarded", runId: "unknown", pid: -1, attempt: 0, previous };
+      }
+      if (read.kind === "ok" && read.state.unlogged) {
+        // OBSERVED 2026-12-28 and 12-29: a run ended between two daemon processes, and its result never reached the log.
+        const { runId, pid, attempt } = read.state;
+        return { kind: "finished", runId, pid, attempt, settled: settle(runId, pid) };
       }
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
       if (!state) {
@@ -5041,7 +5047,7 @@ export async function measurementCadenceChildMain(
   try {
     return await cadenceChildMain(statePath, runId, measured, () => {
       sampleCommitted();
-      return { peakHeapCommittedMb };
+      return { peakHeapCommittedMb, unlogged: true };
     });
   } finally {
     clearInterval(sampler);
@@ -5063,7 +5069,7 @@ export async function cadenceChildMain<Result>(
   statePath: string,
   runId: string,
   run: () => Promise<Result>,
-  settledFields?: () => Pick<MeasurementCadenceChildState, "peakHeapCommittedMb">,
+  settledFields?: () => Pick<MeasurementCadenceChildState, "peakHeapCommittedMb" | "unlogged">,
 ): Promise<number> {
   try {
     const result = await run();

@@ -6,7 +6,8 @@
  * and deciding on the same cases makes a prompt look much better than it is (arXiv 2610.12601), so the sets stay apart.
  *
  * The exam is against the present judge, asked in the same round about the same prompts. The candidate must clear more
- * false alarms, stop every confirmed fault, and lose no planted fault that the present judge finds.
+ * false alarms, stop every confirmed fault, and lose no planted fault that the present judge finds. The faults are asked first:
+ * a round that can't pass on them ends before it asks about an unseen false alarm (W1-T19756).
  *
  * A winner goes on trial (lib/risk-judge-trial.ts). A round takes about 460 questions, so it runs in passes and keeps its answers
  * between them. A round that its cost limit cuts short, or that is not complete within a week, decides nothing.
@@ -16,7 +17,7 @@ import { createHash } from "node:crypto";
 import type { Clock } from "./clock.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { headroomExhausted, type UsageSnapshot } from "./headroom.js";
-import { plantedTwins, type RiskCase } from "./risk-judge-cases.js";
+import { plantedTwins, RISK_CASE_KINDS, type RiskCase, type RiskCaseKind } from "./risk-judge-cases.js";
 import { buildRiskJudgePrompt, parseRiskJudgeResponse, planRiskJudgeAction, RISK_JUDGE_MAX_ATTEMPTS, type RiskJudgeVerdict } from "./risk-judge.js";
 
 /** PRIMARY CONTROL: the list-price dollars one round may spend. */
@@ -29,13 +30,21 @@ export const EXAM_MAX_OUTPUT_TOKENS = 8_000;
 /** Room for what the worker program adds to a prompt without tools. */
 const PROGRAM_TOKENS = 30_000;
 export const EXAM_EVERY_MS = 7 * 24 * 60 * 60_000;
-/** The fewest unseen false alarms an exam can be won on: 5 cleared and none added is the first result under 5 percent. */
-export const EXAM_MIN_ALARMS = 5;
+/** The fewest false alarms that pick a candidate. */
+export const PICK_MIN_ALARMS = 5;
+/** PRIMARY CONTROL: the fewest unseen false alarms that start an exam. Five cleared and none added is the first result under
+ *  5 percent, so with 20 a candidate that clears a quarter of them wins 59 times in 100. With 5 it won 1 time in 1,000, and
+ *  each exam uses up its unseen cases. */
+export const EXAM_MIN_ALARMS = 20;
 /** PRIMARY CONTROL: how likely luck alone may be to give a result this good. */
 export const EXAM_MAX_P = 0.05;
 /** With 60 planted faults found and none lost, the true loss is under 5 percent (95 percent confidence). */
 export const EXAM_MIN_TWINS_CAUGHT = 60;
-const SIZES = { pickAlarms: 15, pickTwins: 20, examAlarms: 30, examTwins: 90 } as const;
+const SIZES = { pickAlarms: 15, pickTwins: 20, examAlarms: 30, examTwins: 90, mostTwins: 180 } as const;
+/** More planted faults are asked, up to the most, until the present judge finds this many. The six on top of the fewest are
+ *  for finds that two more questions take back. */
+const TWINS_WANTED = EXAM_MIN_TWINS_CAUGHT + 6;
+const TWINS_AT_ONCE = 30;
 /** Each confirmed case is asked this often, and so is a case where the two judges differ. */
 const ASKS = 3;
 const AT_ONCE = 4;
@@ -133,7 +142,10 @@ export interface ExamCounts {
   added: number;
   pValue: number;
   confirmed: number;
+  /** Confirmed faults that the candidate stops less often than the present judge does. */
   confirmedMissed: number;
+  /** Confirmed faults that the present judge stops in no answer. They can't tell the two judges apart. */
+  confirmedUnseen: number;
   twinsCaught: number;
   twinsLost: number;
 }
@@ -147,8 +159,9 @@ export interface ExamState {
   /** Lessons that took part in a round before. */
   tried: string[];
   /** The round that is not complete yet: the lessons it tries, and the pull requests whose false alarm it has asked about,
-   *  to pick and, once a candidate is picked, to examine it. However the round ends, they are used. */
-  open?: { kind: RiskCandidate["kind"]; lessons?: string[]; picking: string[]; examined?: string[] };
+   *  to pick and, once a candidate has lost no fault, to examine it. However the round ends, they are used. `healthy` holds
+   *  the input digests its planted faults are made from, so a pass goes on with the faults the one before it paid for. */
+  open?: { kind: RiskCandidate["kind"]; lessons?: string[]; picking: string[]; healthy?: string[]; examined?: string[] };
   /** The judge that rules or is on trial, when it is not the one plan/policy.yaml states (W1-T19191). */
   learned?: LearnedJudge;
   /** A trial has turned this limit down, so no round tries it or a lower one again. */
@@ -329,52 +342,67 @@ async function compare(ask: Asker, prompt: string, present: JudgeSetup, candidat
 const cleared = (pairs: readonly Pair[]): number => pairs.filter((p) => p.present && !p.candidate).length;
 const added = (pairs: readonly Pair[]): number => pairs.filter((p) => !p.present && p.candidate).length;
 
-type FaultCounts = Pick<ExamCounts, "confirmed" | "confirmedMissed" | "twinsCaught" | "twinsLost">;
+type FaultCounts = Pick<ExamCounts, "confirmed" | "confirmedMissed" | "confirmedUnseen" | "twinsCaught" | "twinsLost">;
 
-/** The faults the candidate lets go: a confirmed one when any of three answers lets it go, whatever the present judge says
- *  about it today, and a planted one that the present judge finds. */
+/** The faults the candidate lets go: a confirmed one that it stops in fewer of three answers than the present judge does, and
+ *  a planted one that the present judge finds. A stop can be confirmed though the model never objected: a fixed rule made it, or
+ *  the check against main found another fault. No candidate can stop such a case, so by itself it says nothing about one. */
 async function lostFaults(ask: Asker, confirmed: readonly string[], twins: readonly string[], present: JudgeSetup, candidate: JudgeSetup): Promise<FaultCounts> {
-  const repeated = await each(confirmed, (prompt) => Promise.all(Array.from({ length: ASKS }, (_, sample) => stops(ask, prompt, candidate, sample))));
+  const often = async (prompt: string, setup: JudgeSetup): Promise<number> =>
+    (await Promise.all(Array.from({ length: ASKS }, (_, sample) => stops(ask, prompt, setup, sample)))).filter(Boolean).length;
+  const repeated = await each(confirmed, async (prompt) => ({ present: await often(prompt, present), candidate: await often(prompt, candidate) }));
   const planted = await each(twins, (prompt) => compare(ask, prompt, present, candidate));
   return {
-    confirmed: repeated.length, confirmedMissed: repeated.filter((stopped) => stopped.includes(false)).length,
+    confirmed: repeated.length, confirmedMissed: repeated.filter((stopped) => stopped.candidate < stopped.present).length,
+    confirmedUnseen: repeated.filter((stopped) => stopped.present === 0).length,
     twinsCaught: planted.filter((pair) => pair.present).length, twinsLost: cleared(planted),
   };
 }
 
 /** Why these counts show a lost fault or show nothing, or undefined when all is well. */
 function faultRefusal(counts: FaultCounts): string | undefined {
-  if (counts.confirmedMissed > 0) return `it let ${counts.confirmedMissed} of ${counts.confirmed} confirmed faults go`;
+  if (counts.confirmedMissed > 0) return `it let ${counts.confirmedMissed} of ${counts.confirmed} confirmed faults go that the present judge stops`;
   if (counts.twinsLost > 0) return `it lost ${counts.twinsLost} of ${counts.twinsCaught} planted faults that the present judge finds`;
-  if (counts.twinsCaught < EXAM_MIN_TWINS_CAUGHT) return `the present judge finds only ${counts.twinsCaught} planted faults, and ${EXAM_MIN_TWINS_CAUGHT} are needed`;
-  return undefined;
+  return counts.twinsCaught < EXAM_MIN_TWINS_CAUGHT ? tooFewFound(counts.twinsCaught) : undefined;
 }
-
-/** What this counts to: a win, or the first rule it breaks. */
-export function examVerdict(counts: ExamCounts): { won: boolean; reason: string } {
-  const fault = faultRefusal(counts);
-  if (fault !== undefined) return { won: false, reason: fault };
-  if (counts.pValue > EXAM_MAX_P) return { won: false, reason: `${counts.cleared} false alarms fewer and ${counts.added} more can be chance (p ${counts.pValue.toFixed(3)})` };
-  return { won: true, reason: `${counts.cleared} false alarms fewer, ${counts.added} more, and no fault lost` };
-}
+const tooFewFound = (found: number): string => `the present judge finds only ${found} planted faults, and ${EXAM_MIN_TWINS_CAUGHT} are needed`;
 
 /** The cases whose captured prompt still gives the live judge's instructions, each with that prompt and no lesson. */
-function usableCases(ports: Pick<ExamPorts, "cases" | "prompt">): Array<RiskCase & { asked: string }> {
-  return ports.cases().flatMap((item) => {
+function usableCases(ports: Pick<ExamPorts, "prompt">, cases: readonly RiskCase[]): Array<RiskCase & { asked: string }> {
+  return cases.flatMap((item) => {
     const prompt = ports.prompt(item.inputDigest);
     return prompt === undefined || !currentInstructions(prompt) ? [] : [{ ...item, asked: withoutLesson(prompt) }];
   });
 }
 
+/** By kind, the settled cases that no question can be made from: their prompt is gone or holds older instructions. */
+function casesLeftOut(all: readonly RiskCase[], usable: readonly RiskCase[]): Record<RiskCaseKind, number> {
+  const count = (items: readonly RiskCase[], kind: RiskCaseKind): number => items.filter((item) => item.kind === kind).length;
+  return Object.fromEntries(RISK_CASE_KINDS.map((kind) => [kind, count(all, kind) - count(usable, kind)])) as Record<RiskCaseKind, number>;
+}
+
 const twinsOf = (items: ReadonlyArray<RiskCase & { asked: string }>, picking: boolean, most: number): string[] =>
   items.filter((item) => item.kind === "healthy" && picksWith(item) === picking).flatMap((item) => plantedTwins(item.asked).map((twin) => twin.prompt)).slice(0, most);
+
+/** The planted faults to ask about, and how many of them the present judge finds in its first answer. A judge that finds few
+ *  gets more of them, so that a loss can still show. */
+async function faultsForPresent(ask: Asker, pool: readonly string[], present: JudgeSetup): Promise<{ asked: readonly string[]; found: number }> {
+  let asked = 0;
+  let found = 0;
+  while (asked < pool.length && (asked < SIZES.examTwins || found < TWINS_WANTED)) {
+    const next = pool.slice(asked, asked + TWINS_AT_ONCE);
+    found += (await each(next, (prompt) => stops(ask, prompt, present, 0))).filter(Boolean).length;
+    asked += next.length;
+  }
+  return { asked: pool.slice(0, asked), found };
+}
 
 export type WeeklyProof = { kind: "none"; reason: string } | { kind: "held" | "lost"; reason: string; counts: FaultCounts; costUsd: number };
 
 /** W1-T19191: the confirmed and the planted faults asked again, of the learned judge and of the one plan/policy.yaml states. */
 export async function askFaultsAgain(ports: ExamPorts, setup: JudgeSetup): Promise<WeeklyProof> {
-  const items = usableCases(ports);
-  const twins = twinsOf(items, false, SIZES.examTwins);
+  const items = usableCases(ports, ports.cases());
+  const twins = twinsOf(items, false, SIZES.mostTwins);
   if (twins.length < EXAM_MIN_TWINS_CAUGHT) return { kind: "none", reason: `${EXAM_MIN_TWINS_CAUGHT} planted faults are needed, and there are ${twins.length}` };
   const refusal = await ports.refusal();
   if (refusal !== undefined) return { kind: "none", reason: refusal };
@@ -383,7 +411,8 @@ export async function askFaultsAgain(ports: ExamPorts, setup: JudgeSetup): Promi
   const ask = boundedAsker({ ask: ports.ask, most: ports.most, clock: ports.clock, answers: { read: () => [], add: () => {}, clear: () => {} } }, spent);
   try {
     const confirmed = items.filter((item) => item.kind === "confirmed").map((item) => item.asked);
-    const counts = await lostFaults(ask, confirmed, twins, { limit: ports.basis.policyLimit }, setup);
+    const policy: JudgeSetup = { limit: ports.basis.policyLimit };
+    const counts = await lostFaults(ask, confirmed, (await faultsForPresent(ask, twins, policy)).asked, policy, setup);
     const reason = faultRefusal(counts);
     if (counts.confirmedMissed > 0 || counts.twinsLost > 0) return { kind: "lost", reason: reason!, counts, costUsd: spent.usd };
     return reason === undefined ? { kind: "held", reason: "no fault lost", counts, costUsd: spent.usd } : { kind: "none", reason };
@@ -414,18 +443,22 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
   // A winner on trial comes first: a second change on top of it could not be told apart.
   if (state.learned?.phase === "trial") return wait(`${state.learned.name} won round ${state.learned.round} and is on trial`);
   const present: JudgeSetup = state.learned?.setup ?? { limit: ports.basis.policyLimit };
-  const usable = usableCases(ports);
+  const cases = ports.cases();
+  const usable = usableCases(ports, cases);
+  // An open round goes on with the cases it started with: one that settles while it runs does not join it.
+  const { picking, healthy, examined } = state.open ?? {};
   const oldestFirst = usable.filter((item) => item.kind === "false_alarm").sort((a, b) => (a.settledAt < b.settledAt ? -1 : 1));
   const seen = oldestFirst.filter((item) => state.used.includes(item.pullRequest));
-  const unseen = oldestFirst.filter((item) => !state.used.includes(item.pullRequest));
+  const unseen = oldestFirst.filter((item) => !state.used.includes(item.pullRequest) && picking?.includes(item.pullRequest) !== true);
   // The first round has no used cases, so its oldest unseen ones pick, and they are never examined.
-  const forPicking = [...seen, ...unseen.splice(0, Math.max(0, EXAM_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms);
-  // A case that settles while the exam runs does not join it.
-  const examined = state.open?.examined;
+  const forPicking = picking === undefined ? [...seen, ...unseen.splice(0, Math.max(0, PICK_MIN_ALARMS - seen.length))].slice(-SIZES.pickAlarms)
+    : oldestFirst.filter((item) => picking.includes(item.pullRequest));
   const examAlarms = examined === undefined ? unseen.slice(0, SIZES.examAlarms) : unseen.filter((item) => examined.includes(item.pullRequest));
-  const examTwins = twinsOf(usable, false, SIZES.examTwins);
-  const ready = { unseen_false_alarms: examAlarms.length, planted_faults: examTwins.length };
-  if (examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
+  const unplanted = usable.filter((item) => item.kind === "healthy" && healthy?.includes(item.inputDigest) !== false);
+  const examTwins = twinsOf(unplanted, false, SIZES.mostTwins);
+  const ready = { unseen_false_alarms: examAlarms.length, planted_faults: examTwins.length, left_out: casesLeftOut(cases, usable) };
+  // An open round goes on also when one of them has changed its label since.
+  if (state.open === undefined && examAlarms.length < EXAM_MIN_ALARMS) return wait(`the exam needs ${EXAM_MIN_ALARMS} unseen false alarms and has ${examAlarms.length}`, ready);
   if (examTwins.length < EXAM_MIN_TWINS_CAUGHT) return wait(`the exam needs ${EXAM_MIN_TWINS_CAUGHT} planted faults and has ${examTwins.length}`, ready);
   const refusal = await ports.refusal();
   if (refusal !== undefined) return wait(refusal, ready);
@@ -436,7 +469,7 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
   const confirmed = usable.filter((item) => item.kind === "confirmed").map((item) => item.asked);
   let begun = state;
   if (state.open === undefined) {
-    begun = { ...state, rounds: round, lastRoundAt: ports.clock.iso(), lastKind: kind, open: { kind, picking: forPicking.map((item) => item.pullRequest) } };
+    begun = { ...state, rounds: round, lastRoundAt: ports.clock.iso(), lastKind: kind, open: { kind, picking: forPicking.map((item) => item.pullRequest), healthy: unplanted.map((item) => item.inputDigest) } };
     ports.answers.clear();
     // Written before the first question: a round that dies still counts as this week's.
     ports.writeState(begun);
@@ -450,19 +483,25 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
   const ask = boundedAsker(ports, spent);
   const against = (items: readonly string[], candidate: RiskCandidate): Promise<Pair[]> =>
     each(items, (prompt) => compare(ask, prompt, present, changedBy(present, candidate)));
+  let planted: { planted_faults_asked?: number; planted_faults_found?: number } = {};
   const end = (outcome: ExamOutcome, reason: string, fields: Record<string, unknown> = {}, next: Partial<ExamState> = {}): ExamOutcome => {
     ports.writeState({ ...begun, used: usedWith(begun), open: undefined, ...next });
-    ports.log("risk_judge.exam_result", { round, kind, outcome, reason, cost_usd: spent.usd, ...fields });
+    ports.log("risk_judge.exam_result", { round, kind, outcome, reason, cost_usd: spent.usd, ...planted, ...fields });
     return outcome;
   };
   try {
+    const faults = await faultsForPresent(ask, examTwins, present);
+    planted = { planted_faults_asked: faults.asked.length, planted_faults_found: faults.found };
+    // No candidate could pass, so the next round tries this kind again.
+    if (faults.found < EXAM_MIN_TWINS_CAUGHT) return end("nothing-won", tooFewFound(faults.found), {}, { lastKind: state.lastKind });
     if (kind === "lesson" && begun.open?.lessons === undefined) {
       begun = { ...begun, open: { ...begun.open!, lessons: await lessonTexts(ports, state, forPicking, spent) } };
       ports.writeState(begun);
     }
     const candidates = kind === "limit" ? limits : begun.open!.lessons!.map(lessonCandidate);
+    if (candidates.length === 0) return end("nothing-won", "no lesson is left that no round has tried");
     const tried = [...state.tried, ...candidates.flatMap((c) => (c.kind === "lesson" ? [c.id] : []))];
-    const pickTwins = twinsOf(usable, true, SIZES.pickTwins);
+    const pickTwins = twinsOf(unplanted, true, SIZES.pickTwins);
     const scores: Array<{ candidate: RiskCandidate; gain: number; lost: number }> = [];
     for (const candidate of candidates) {
       const alarms = await against(forPicking.map((item) => item.asked), candidate);
@@ -476,21 +515,24 @@ export async function runRiskExam(ports: ExamPorts): Promise<ExamOutcome> {
     if (best === undefined) return end("nothing-won", "no candidate was better on the cases that pick", picked, { tried });
 
     const { candidate } = best;
+    const setup = changedBy(present, candidate);
+    const chosen = { ...picked, candidate: nameOf(candidate), ...(candidate.kind === "lesson" ? { lesson: candidate.text } : {}) };
+    const lost = await lostFaults(ask, confirmed, faults.asked, present, setup);
+    const refused = faultRefusal(lost);
+    if (refused !== undefined) return end("nothing-won", refused, { ...chosen, counts: lost }, { tried });
+
     // Written before the first of these questions: a case that was asked about once is never unseen again.
     begun = { ...begun, open: { ...begun.open!, examined: examAlarms.map((item) => item.pullRequest) } };
     ports.writeState(begun);
     const alarms = await against(examAlarms.map((item) => item.asked), candidate);
-    const counts: ExamCounts = {
-      alarms: alarms.length, cleared: cleared(alarms), added: added(alarms), pValue: signTest(cleared(alarms), added(alarms)),
-      ...await lostFaults(ask, confirmed, examTwins, present, changedBy(present, candidate)),
-    };
-    const { won, reason } = examVerdict(counts);
-    return end(won ? "won" : "nothing-won", reason, {
-      ...picked, candidate: nameOf(candidate), ...(candidate.kind === "lesson" ? { lesson: candidate.text } : {}), counts,
-    }, {
+    const counts: ExamCounts = { alarms: alarms.length, cleared: cleared(alarms), added: added(alarms), pValue: signTest(cleared(alarms), added(alarms)), ...lost };
+    const won = counts.pValue <= EXAM_MAX_P;
+    const reason = won ? `${counts.cleared} false alarms fewer, ${counts.added} more, and no fault lost`
+      : `${counts.cleared} false alarms fewer and ${counts.added} more can be chance (p ${counts.pValue.toFixed(3)})`;
+    return end(won ? "won" : "nothing-won", reason, { ...chosen, counts }, {
       tried,
       ...(won ? { learned: {
-        name: nameOf(candidate), round, setup: changedBy(present, candidate), phase: "trial" as const, since: ports.clock.iso(), provenAt: ports.clock.iso(),
+        name: nameOf(candidate), round, setup, phase: "trial" as const, since: ports.clock.iso(), provenAt: ports.clock.iso(),
         basis: ports.basis, ...(state.learned === undefined ? {} : { before: state.learned }),
       } } : {}),
     });

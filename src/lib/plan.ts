@@ -202,6 +202,20 @@ function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
   return { ...rows, appears_when: chance.rows };
 }
 
+/** W1-T19792: hours in which something else than the failure itself made it occur, named on the record that repaired or caused
+ *  that. `affects` is a ledger step, or the origin of any filing for the cause (`fix-lane:<cause>`, `scout:<step>`, with or without `#r2`). */
+export interface OutsideCauseSpec { affects: string; from: string; to: string }
+
+const UTC_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z$/;
+function validateOutsideCause(value: unknown, id: string): OutsideCauseSpec {
+  const { affects, from, to, ...unknown } = (value !== null && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const time = (at: unknown): number => (typeof at === "string" && UTC_TIME.test(at) ? Date.parse(at) : Number.NaN);
+  if (typeof affects !== "string" || affects.trim() === "" || !(time(from) < time(to)) || Object.keys(unknown).length > 0) {
+    throw new PlanError(`task ${id}: outside_cause takes affects (a ledger step or a gardener's origin), from and to (UTC times such as 2026-12-28T06:00Z, from before to)`);
+  }
+  return { affects, from: from as string, to: to as string };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -227,6 +241,8 @@ export interface Task {
   ledger_evidence?: LedgerEvidenceSpec;
   /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
   after_check?: AfterCheckSpec;
+  /** W1-T19792: hours that no measured remedy of `affects` is blamed or credited for. */
+  outside_cause?: OutsideCauseSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -704,20 +720,13 @@ const CODE_OWNED_REMEDY_ORIGINS = ["ci-friction:", "flow-regression:"] as const;
 
 function isCiFrictionRemedyProposal(task: Task): boolean {
   const files = task.files ?? [];
+  // W1-T19903: a conflict cause names the data file its rounds met, which may sit outside src/ and scripts/.
+  const conflicted = /^ci-friction:conflict:(.+?)(?:#r\d+)?$/.exec(task.origin ?? "")?.[1];
   return (
     CODE_OWNED_REMEDY_ORIGINS.some((prefix) => task.origin?.startsWith(prefix) === true) &&
     files.some((f) => CI_FRICTION_OWNER.test(f)) &&
-    files.every((f) => CI_FRICTION_OWNER.test(f) || NEW_TEST_FILE.test(f))
+    files.every((f) => CI_FRICTION_OWNER.test(f) || NEW_TEST_FILE.test(f) || f === conflicted)
   );
-}
-
-/** A hot-file restructuring (W1-T4803): the hot file its origin names, first, plus the NEW regression
- *  test proving two pull requests no longer conflict on it, and `.gitattributes` when a merge driver is
- *  the remedy. The hot file is never a source module (hot-file-gardener.ts's hotFileRemedy). */
-function isHotFileRemedyProposal(task: Task): boolean {
-  const files = task.files ?? [];
-  const hot = task.origin?.startsWith("hot-file:") === true ? task.origin.slice("hot-file:".length) : undefined;
-  return hot !== undefined && files[0] === hot && files.slice(1).every((f) => NEW_TEST_FILE.test(f) || f === ".gitattributes");
 }
 
 /** The origins of the draft -> measure -> escalate ladder (flow-remedy-gardener.ts's LadderKind prefixes): the flow
@@ -802,7 +811,7 @@ function isParkedMachineProposal(task: Task): boolean {
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
-      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
+      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
   return (
     task.author_class === "machine" &&
     task.verify === "human" &&
@@ -1100,6 +1109,7 @@ function parsedTasks(
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
       // Absent stays absent, so a record that declares none hashes as before.
       ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
+      ...(e.outside_cause !== undefined ? { outside_cause: validateOutsideCause(e.outside_cause, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")
@@ -1879,6 +1889,21 @@ export async function loadPlanAtRefAsync(
   keepsUnseenDependency?: KeepsUnseenDependency,
   parseCache: PlanBlobCache = planAtRefParseCache(planRelPath),
 ): Promise<Plan> {
+  return mergePlanBlobsReusingParses(await planBlobsAtRefAsync(repoRoot, planRelPath, ref, runGit), parseCache, keepsUnseenDependency, repoRoot);
+}
+
+/** {@link loadPlanAtRefAsync} for a commit that merged under older plan rules: a record today's rules refuse is left out,
+ *  with the tasks that depend on it, and every other task still reads. Never for a commit that can still merge. */
+export async function loadPlanAtRefQuarantiningAsync(
+  repoRoot: string, planRelPath: string, ref: string, runGit: AsyncGitBlobRunner, keepsUnseenDependency?: KeepsUnseenDependency,
+): Promise<Plan> {
+  return mergePlanBlobsQuarantiningDuplicates(await planBlobsAtRefAsync(repoRoot, planRelPath, ref, runGit), undefined, keepsUnseenDependency).plan;
+}
+
+/** The plan file and its shards at `ref`, every git call awaited. */
+async function planBlobsAtRefAsync(
+  repoRoot: string, planRelPath: string, ref: string, runGit: AsyncGitBlobRunner,
+): Promise<Array<{ label: string; text: string }>> {
   let monolithBlob: string;
   try {
     monolithBlob = await runGit(["show", `${ref}:${planRelPath}`]);
@@ -1900,7 +1925,7 @@ export async function loadPlanAtRefAsync(
   } catch (err) {
     throw new PlanError(`cannot read plan shard at ${ref} in ${repoRoot}: ${String(err)}`);
   }
-  return mergePlanBlobsReusingParses(withShardBlobs(blobs, ref, shardRelPaths, shardBlobs), parseCache, keepsUnseenDependency, repoRoot);
+  return withShardBlobs(blobs, ref, shardRelPaths, shardBlobs);
 }
 
 const planAtRefParseCaches = new Map<string, PlanBlobCache>();
@@ -2481,10 +2506,8 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) ||
+    isSelectorShadowStructuralShape(task) || isPapercutRemedyShape(task) ||
     isSessionDraftShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
-  // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
-  const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];
   const scoutNew = isScoutDraftShape(task) ? declared[declared.length - 1] : undefined;
   const ciLearning = task.origin?.startsWith("ci-learning:") === true;
@@ -2495,7 +2518,7 @@ export function machineFilingAdmissionViolations(
   const approvedNew = newPathAdmission(task, context);
   reasons.push(...approvedNew.refusals);
   const missing = missingDeclaredPaths(task, context, (path) =>
-    (newTestAllowed && created(path)) || path === scoutNew || newLessonAllowed || approvedNew.admitted.has(path));
+    (newTestAllowed && NEW_TEST_FILE.test(path)) || path === scoutNew || newLessonAllowed || approvedNew.admitted.has(path));
   if (missing.length > 0) {
     reasons.push(
       `task ${task.id} declares file path(s) that exist in neither the checkout nor the base tree: ` +

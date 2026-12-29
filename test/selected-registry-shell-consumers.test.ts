@@ -468,6 +468,10 @@ test("selected shell shadow reaches real lifecycle and heartbeat consumers acros
 const withoutRetiredPageBound = (call: string) => call.replace(" --max-pages 24 ", " ");
 /** W1-T18273 gave the refresh's hours-long steps a /tmp of their own, which the pinned old revision lacks. */
 const withoutOwnTmp = (call: string) => call.replace(" --mount type=volume,dst=/tmp ", " ");
+/** W1-T19873: the refresh first asks the daemon's container for one copy of its code. This stand-in gives none, so the steps run
+ *  from the installation, exactly as the pinned old revision does: one extra command and the line that says so. */
+const withoutCodeCopy = (calls: string[]) => calls.join("\n").replace(/exec remudero-daemon \/bin\/sh -c umask 077; rm -rf [^]*? code-copy .*\n/, "").split("\n");
+const withoutCodeLine = (stdout: string) => stdout.replace(/^field-trials-refresh: no copy of the code, .*\n/, "");
 
 test("selected shell qualification preserves mixed version legacy effects", t => {
   const f = refreshFixture(t);
@@ -485,12 +489,12 @@ test("selected shell qualification preserves mixed version legacy effects", t =>
   assert.equal(after.stdout, before.stdout);
   assert.deepEqual(after.calls, before.calls, "qualification cannot change Docker arguments or effects");
   assert.equal(old.status, before.status, old.stderr);
-  assert.equal(old.stdout, before.stdout);
+  assert.equal(old.stdout, withoutCodeLine(before.stdout));
   const withoutVersionReceipt = (calls: string[], script: string) => {
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
+    return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   assert.deepEqual(withoutVersionReceipt(old.calls, join(pinned, "deploy/field-trials-refresh.sh")),
     withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")),
@@ -587,12 +591,12 @@ test("bash 3.2 runs the old and maintained shell consumers and launchers with un
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
+    return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   for (const script of [join(pinned, "deploy/field-trials-refresh.sh"), join(REPO_ROOT, "deploy/field-trials-refresh.sh")]) {
     const result = f.run([], script, historical.shell, historical.env);
     assert.equal(result.status, before.status, result.stderr);
-    assert.equal(result.stdout, before.stdout);
+    assert.equal(withoutCodeLine(result.stdout), withoutCodeLine(before.stdout));
     assert.deepEqual(withoutVersionReceipt(result.calls, script),
       withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")));
   }
@@ -870,5 +874,71 @@ test("selected shell unsafe session closes its opened handle before reporting ob
     open.mock.restore();
     syncBuiltinESMExports();
     await opened?.close();
+  }
+});
+
+/**
+ * W1-T19909: bash 3.2 ends a command substitution at the first unpaired `)`, so a bare `case` pattern inside a
+ * multi-line `$( ... )` breaks there when the line RUNS; `bash -n` accepts it. Returns each such pattern, by line number.
+ */
+function bareCasePatternsInSubstitutions(source: string): string[] {
+  const found: string[] = [];
+  let close: string | undefined, patternNext = false;
+  source.split("\n").forEach((line, i) => {
+    if (close === undefined) {
+      if (/"?\$\($/.test(line)) { close = /^\s*/.exec(line)![0]; patternNext = false; }
+      return;
+    }
+    if (line.startsWith(`${close})`)) { close = undefined; return; }
+    if (/^\s*(#|$)/.test(line)) return;
+    const head = /^\s*case .* in(?:\s+(.*))?$/.exec(line);
+    const pattern = head ? head[1] : patternNext ? line.trim() : undefined;
+    if (pattern && !pattern.startsWith("(") && !pattern.startsWith("esac")) found.push(`${i + 1}: ${line.trim()}`);
+    patternNext = head ? !head[1] : /;;\s*$/.test(line);
+  });
+  return found;
+}
+test("W1-T19909: no case pattern inside a command substitution of the safety hook is one bash 3.2 cannot read", () => {
+  const hook = readFileSync(join(REPO_ROOT, "hooks", "deny-floor.sh"), "utf8");
+  assert.ok(/"\$\($/m.test(hook), "the hook still has a multi-line command substitution for this check to read");
+  assert.deepEqual(bareCasePatternsInSubstitutions(hook), []);
+  const bare = ['x="$(', '  case "$a" in */b*) echo 1 ;; esac', '  case "$a" in', "    c|d)", "      echo 2 ;;", "    e) echo 3 ;;", "  esac", ')"', 'case "$a" in f) ;; esac'];
+  assert.deepEqual(bareCasePatternsInSubstitutions(bare.join("\n")).map((row) => row.split(":")[0]), ["2", "4", "6"]);
+  assert.deepEqual(bareCasePatternsInSubstitutions(bare.join("\n").replace("*/b*)", "(*/b*)").replace("c|d)", "(c|d)").replace("e)", "(e)")), []);
+});
+
+test("W1-T19909: the safety hook writes no regex with a parenthesis inline, which bash 3.2.0 cannot read", () => {
+  const inline = (source: string) => source.split("\n").filter((line) => /=~\s+(?!["']?\$)[^\]]*\(/.test(line) && !/^\s*#/.test(line));
+  assert.deepEqual(inline(readFileSync(join(REPO_ROOT, "hooks", "deny-floor.sh"), "utf8")), []);
+  assert.deepEqual(inline('[[ "$a" =~ (^|b)c ]]\n[[ "$a" =~ $re ]] && f=$(x)'), ['[[ "$a" =~ (^|b)c ]]']);
+});
+
+test("W1-T19909: the safety hook allows and refuses the same commands under a real bash 3.2", async (t) => {
+  const old = bash32();
+  const cases: [string, 0 | 2, string][] = [
+    ["git status", 0, ""],
+    ["echo 'gh auth login'", 0, ""],
+    ["git stash", 2, "git stash"],
+    ["gh auth login", 2, "gh auth mutation"],
+    ["gh api -X POST repos/a/b/statuses/abc -f state=success", 2, "commit-status endpoint"],
+  ];
+  const fire = (shell: string, command: string) => {
+    const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hook-bash32-`));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const r = spawnSync(shell, [join(REPO_ROOT, "hooks", "deny-floor.sh")], {
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }), encoding: "utf8",
+      env: { ...deadHostSwitchEnv(), PATH: process.env.PATH, HOME: home, RMD_GH_CACHE_HOME: home, XDG_CACHE_HOME: home },
+    });
+    return { status: r.status, stderr: r.stderr };
+  };
+  for (const [name, shell] of [["the current bash", "bash"], ["bash 3.2", old?.shell]] as const) {
+    await t.test(name, { skip: shell === undefined ? BASH32_SKIP : false }, () => {
+      for (const [command, status, says] of cases) {
+        const got = fire(shell!, command);
+        assert.equal(got.status, status, `${command}: ${got.stderr}`);
+        if (says === "") assert.equal(got.stderr, "", command);
+        else assert.ok(got.stderr.startsWith("deny-floor: blocked") && got.stderr.includes(says), got.stderr);
+      }
+    });
   }
 });

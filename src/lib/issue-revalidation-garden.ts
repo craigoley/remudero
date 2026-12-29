@@ -42,7 +42,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { ghTextAsync } from "./github-transport.js";
 import { issueFeedbackId, renderIssueRaw } from "./issues-intake.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
-import { appendLedger, queueDispatchRunStarts } from "./ledger.js";
+import { appendLedger, heldDispatchRunStarts } from "./ledger.js";
 import type { Mount } from "./mounts.js";
 import { installPolicyPath } from "./policy.js";
 import { stalledStageIssueIdentity } from "./stage-stall-identity.js";
@@ -819,12 +819,12 @@ export function noStartPageNewestStart(issue: Pick<RevalidationIssue, "title" | 
   return isNoStartPage(issue) ? newestStartInNoStartBody(issue.body) : undefined;
 }
 
-/** W1-T16311: the newest queue dispatch in `rows` that started after `afterIso`, through {@link queueDispatchRunStarts}
- *  (the predicate the dispatch-stall readers share): a run the dispatch claim refused, and a triage or retro run, never count. */
+/** W1-T16311: the newest queue dispatch in `rows` that started after `afterIso`, through {@link heldDispatchRunStarts}
+ *  (the predicate the dispatch-stall readers share): a run the dispatch claim refused, one whose worker program could not start, and a triage or retro run never count. */
 export function newestQueueDispatchStartAfter(rows: readonly Record<string, unknown>[], afterIso: string): QueueDispatchStart | undefined {
   const after = Date.parse(afterIso);
   let newest: QueueDispatchStart | undefined;
-  for (const row of queueDispatchRunStarts(rows)) {
+  for (const row of heldDispatchRunStarts(rows)) {
     if (typeof row.run_id !== "string" || typeof row.ts !== "string") continue;
     const at = Date.parse(row.ts);
     if (!Number.isFinite(at) || at <= after) continue;
@@ -1647,7 +1647,7 @@ export function productionIssueRevalidationPorts(opts: ProductionIssueRevalidati
     },
     // W1-T16311: run.start and dispatch.claim rows since the page's newest start, through the garden's own ledger read.
     queueDispatchStartAfter: (afterIso) => newestQueueDispatchStartAfter(
-      readLedgerRows(["run.start", "dispatch.claim"], afterIso, true).filter(row => {
+      readLedgerRows(["run.start", "dispatch.claim", "daemon.spawn_infra_blocked"], afterIso, true).filter(row => {
         if (row.step !== "run.start" || typeof row.repo !== "string") return true;
         const repo = row.repo.trim().replace(/\/+$/, "").toLowerCase();
         return repo === opts.repo.toLowerCase() || repo === repoArg.toLowerCase();

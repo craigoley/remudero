@@ -492,7 +492,7 @@ test("W1-T8396: the trial-merge probe merges the head into main's tip and caches
   const first = await probeMerge({ prNumber: PR, headSha: HEAD } as OpenPrView, [FILE], MAIN);
   assert.deepEqual(first.map(({ file, outcome, cached }) => ({ file, outcome, cached })), [{ file: FILE, outcome: "fails", cached: false }],
     "main's recorded pass is not the merged tree's outcome");
-  assert.deepEqual(executions, [FILE]);
+  assert.deepEqual(executions, [FILE], "a failure on the merged tree counts the first time");
   const worktree = calls.find((args) => args.includes("worktree") && args.includes("add"))!;
   assert.ok(worktree.includes(MAIN));
   const wt = worktree[worktree.indexOf("--detach") + 1]!;

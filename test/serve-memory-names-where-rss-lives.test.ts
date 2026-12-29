@@ -59,6 +59,8 @@ function headroomAt(fraction: number): () => CgroupHeadroom {
   return () => ({ limitBytes: 8 * GIB, freeBytes: Math.round(fraction * 8 * GIB), fraction });
 }
 
+const zeroSwapOptions = { usage: () => USAGE, headroom: headroomAt(0.5), readStatus: () => "VmSwap:\t0 kB\n" };
+
 /** A fake interval that hands its callback back to the test instead of arming a real timer. */
 function manualTimer(): { tick: () => void; setInterval: typeof setInterval; clearInterval: typeof clearInterval } {
   let run: () => void = () => {};
@@ -155,11 +157,23 @@ test("W1-T5355: worker heaps group by spawn site, and a thread that cannot be re
 
 test("W1-T5355: the unattributed remainder is rss less the main heap, its external memory and every sized worker heap", () => {
   const workerHeaps: HolderReading[] = [{ name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB }];
-  const sample = sampleServeMemory([], { usage: () => USAGE, headroom: headroomAt(0.5), workerHeaps });
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, workerHeaps });
   assert.equal(sample.heap_total_bytes, USAGE.heapTotal);
   assert.deepEqual(sample.holders, workerHeaps);
   assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB);
-  assert.equal(sampleServeMemory([], { usage: () => USAGE, headroom: headroomAt(0.5) }).unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external);
+});
+
+test("W1-T19740 criterion 3: a pinned zero swap reading leaves the remainder at rss less heap and external", () => {
+  const sample = sampleServeMemory([], zeroSwapOptions);
+  assert.equal(sample.swap_bytes, 0);
+  assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external);
+});
+
+test("W1-T19740 criterion 4: a pinned swap reading adds exactly its bytes to the remainder", () => {
+  const swapKiB = 123;
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => `VmSwap:\t${swapKiB} kB\n` });
+  assert.equal(sample.swap_bytes, swapKiB * 1024);
+  assert.equal(sample.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external + swapKiB * 1024);
 });
 
 test("W1-T5355: an async sample is ledgered when it resolves and recorded when it rejects", async () => {
@@ -221,6 +235,53 @@ test("W1-T5355: sustained low headroom with nothing to relieve fires the serve-m
   stop();
 });
 
+function attributionFindings(sample: object, headrooms = Array<number | null>(20).fill(0.2)) {
+  const rows = headrooms.map((headroom, i) => ({
+    ...sample, headroom, step: SERVE_MEMORY_STEP,
+    ts: new Date(T0 + (i + 1) * SERVE_MEMORY_SAMPLE_MS).toISOString(),
+  }));
+  return evaluateIncidentInvariants(rows, T0 + headrooms.length * SERVE_MEMORY_SAMPLE_MS);
+}
+
+test("W1-T19743 criterion 1: an omitted attribution is named with its reason, not rendered as zero", () => {
+  const sample = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => "" });
+  assert.equal(sample.unattributed_bytes, undefined);
+  assert.ok(sample.unattributed_omitted);
+  const findings = attributionFindings(sample);
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(` unattributed=omitted (${sample.unattributed_omitted})`));
+});
+
+test("W1-T19743 criterion 2: an omitted attribution with no recorded reason reads no reason recorded", () => {
+  const findings = attributionFindings({ rss_bytes: USAGE.rss });
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(" unattributed=omitted (no reason recorded)"));
+});
+
+test("W1-T19743 criterion 3: a measured attribution still renders its integer after unattributed=", () => {
+  const sample = sampleServeMemory([], zeroSwapOptions);
+  const findings = attributionFindings(sample);
+  assert.equal(findings.length, 1);
+  assert.ok(findings[0].message.endsWith(` unattributed=${sample.unattributed_bytes}`));
+  assert.ok(attributionFindings({ ...sample, unattributed_bytes: 0 })[0].message.endsWith(" unattributed=0"));
+});
+
+test("W1-T19743 criterion 4: the headroom rule fires on an omitted attribution exactly as on a measured one", () => {
+  const measured = sampleServeMemory([], zeroSwapOptions);
+  const omitted = sampleServeMemory([], { ...zeroSwapOptions, readStatus: () => "" });
+  for (const headrooms of [
+    Array<number | null>(20).fill(0.2),
+    [...Array<number>(10).fill(0.2), 0.5, ...Array<number>(9).fill(0.2)],
+    Array<number | null>(20).fill(null),
+    Array<number>(20).fill(LEGACY_RELIEF_HEADROOM),
+  ]) {
+    const verdicts = (sample: object) => attributionFindings(sample, headrooms)
+      .map(({ message, ...finding }) => finding);
+    assert.deepEqual(verdicts(omitted), verdicts(measured));
+    assert.equal(verdicts(omitted).length, headrooms.every((value) => value === 0.2) ? 1 : 0);
+  }
+});
+
 test("W1-T5355: a dip, a null headroom and a healthy series never fire the headroom invariant", () => {
   const series = (headrooms: (number | null)[]): Row[] =>
     headrooms.map((headroom, i) => ({ ts: new Date(T0 + (i + 1) * SERVE_MEMORY_SAMPLE_MS).toISOString(), step: SERVE_MEMORY_STEP, headroom }));
@@ -273,9 +334,10 @@ function fleet(t: { after: (fn: () => void) => void }, serveMemory: ServeDeps["s
   return { deps, rows };
 }
 
-test("W1-T5355: serve's sample names each worker heap, every instance analytics cache, the goal board and the unattributed remainder", async (t) => {
+test("W1-T19741 criterion 3: a serve-sampled worker heap is subtracted from the remainder, not left in it", async (t) => {
   const timer = manualTimer();
-  const projector: TrackedWorker = { kind: "read-model-worker:spawn", thread: fakeThread(7, heapOf(900 * MB)) };
+  const thread = Object.assign(fakeThread(7, heapOf(900 * MB)), { cpuUsage: async () => ({ user: 7_000, system: 300 }) });
+  const projector: TrackedWorker = { kind: "read-model-worker:spawn", thread };
   const { deps, rows } = fleet(t, { ...timer, usage: () => USAGE, headroom: headroomAt(0.5), workers: () => [projector] });
   const server = buildServeServer(deps);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -300,10 +362,12 @@ test("W1-T5355: serve's sample names each worker heap, every instance analytics 
   const holders = samples[0].holders as HolderReading[];
   const byName = new Map(holders.map((holder) => [holder.name, holder]));
   assert.deepEqual(byName.get("worker-heap:read-model-worker:spawn"), {
-    name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB, parts: { "thread-7": { entries: 1, bytes: 900 * MB } },
+    name: "worker-heap:read-model-worker:spawn", kind: "worker-heap", entries: 1, bytes: 900 * MB,
+    parts: { "thread-7": { entries: 1, bytes: 900 * MB, cpu_user_us: 7_000, cpu_system_us: 300 } },
   });
   assert.equal(byName.get("analytics:site")?.kind, "refreshable", "the site instance's analytics cache is named and sheddable");
   assert.equal(byName.get("goal-board")?.kind, "measured");
   assert.ok((byName.get("goal-board")?.bytes ?? 0) > 0, "the goal board serve built is sized");
-  assert.equal(samples[0].unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB, "the worker heap is attributed, not left in the remainder");
+  assert.ok(Number.isSafeInteger(samples[0].swap_bytes), "serve's own swap reading must be a safe integer");
+  assert.equal(samples[0].unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB + (samples[0].swap_bytes as number), "the worker heap is attributed, not left in the remainder");
 });

@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/adoption-listshardfiles-finding.md",
+      "title": "Why the adoption scan reports `listShardFiles` as caller-less",
+      "summary": "The scanner erases a reachable call when it reads regex quotes as string delimiters.",
+      "grepHint": "Why the adoption scan reports `listShardFiles` as caller-less"
+    },
+    {
       "path": "docs/audits/adoption-symbol-no-caller-DEFAULT_SHINGLE_K-recon.md",
       "title": "Recon: why the adoption scan reports `DEFAULT_SHINGLE_K` as `symbol-no-caller`",
       "summary": "Task W1-T19245. Read-only trace. No `src` file, detector or constant was changed.",
@@ -126,6 +132,12 @@
       "title": "Campaign shard writers and projection vocabulary",
       "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",
       "grepHint": "Campaign shard writers and projection vocabulary"
+    },
+    {
+      "path": "docs/audits/fix-dispatch-ci-red-scope.md",
+      "title": "Audit note scoping the fix-dispatch path and its CI-red tests",
+      "summary": "Source inspection distinguishes the retained fix-dispatch entry-point anchor from live sweep execution and maps the shared rung's CI-red tests.",
+      "grepHint": "Audit note scoping the fix-dispatch path and its CI-red tests"
     },
     {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
@@ -812,6 +824,12 @@
       "grepHint": "What drives the fix class's learned peak estimate (W1-T13842)"
     },
     {
+      "path": "docs/forensics/fixoutcome-typecheck-followup.md",
+      "title": "Check the reported fixOutcome typecheck break on origin/main",
+      "summary": "The reported `fixOutcome` typecheck failure reproduced at `8c465818d`. The checked `origin/main` tip passed with the repair in place.",
+      "grepHint": "Check the reported fixOutcome typecheck break on origin/main"
+    },
+    {
       "path": "docs/forensics/flake-screen-classification.md",
       "title": "Flake-screen failure classification",
       "summary": "Eleven verified flake-screen failures across eight pull requests were races, accounting for 22.1 PR-minutes of observed job time.",
@@ -1092,6 +1110,12 @@
       "title": "panel-graph.ts comment forensics",
       "summary": "The measured forensics, incidents and design arguments that were removed from",
       "grepHint": "panel-graph.ts comment forensics"
+    },
+    {
+      "path": "docs/forensics/parked-pr-close-and-rebuild-cross-pass-guard.md",
+      "title": "forensics/parked-pr-close-and-rebuild-cross-pass-guard",
+      "summary": "",
+      "grepHint": "forensics/parked-pr-close-and-rebuild-cross-pass-guard"
     },
     {
       "path": "docs/forensics/pending-review-owner-unknown.md",
@@ -1892,6 +1916,12 @@
       "grepHint": "Trace fix-round task-trailer sourcing and the PR-body fallback point"
     },
     {
+      "path": "docs/recon/fix-seed-settle-map.md",
+      "title": "Taskless fix-seed settlement and boot confirmation",
+      "summary": "",
+      "grepHint": "Taskless fix-seed settlement and boot confirmation"
+    },
+    {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
       "title": "W1-T16119 acceptance proof and move receipt",
       "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",
@@ -2208,6 +2238,12 @@
       "title": "Options for a second instance holding the Codex history prune",
       "summary": "Separate Codex homes remove the sibling mount hold when mounts are disjoint, but the nightly rollout sweep must cover each home to reclaim old history.",
       "grepHint": "Options for a second instance holding the Codex history prune"
+    },
+    {
+      "path": "docs/research/codex-home-read-options.md",
+      "title": "Shared Codex SQLite reads per run",
+      "summary": "The October 17, 2026 investigation reported 0.34–2.7 MB/s of reads attributed to Codex children on core's `nvme0n1`, depending on the method. It reported `stat…",
+      "grepHint": "Shared Codex SQLite reads per run"
     },
     {
       "path": "docs/research/core-container-recycles.md",

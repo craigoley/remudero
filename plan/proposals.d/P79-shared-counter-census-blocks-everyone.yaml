@@ -5,6 +5,11 @@
 # Remedy: warn and file rather than block unrelated PRs.
 # R132: PR-23652's test gardener adopted a manifest duration (1400ms -> 3800ms) across the 2000ms bound a cost-refusal
 # test reads, so the gardener's own PR went red; its fix worker asks that the test stop depending on a figure the gardener rewrites.
+# R158: W1-T19578's fix rounds on #25008 report the base red on comment-load-ratchet and say hard-coded fixture dates read
+# against sweep.staleDays go stale from 2027-01-01, so every PR will hit them; they ask that no more fix rounds be sent until
+# the base is green. The test they cite injects its own NOW, so the clock-reading fixture is not yet located.
+# R159: W1-T9054 (#25166) asks for scope over the failing tests' timing setup so their landing assertions can run after the
+# six-hour window: a wall-clock fixture again.
 id: P79
 title: 'A required check fed by the wall clock or a shared counter goes red for every PR and none may clear it'
 status: open
