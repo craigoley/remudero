@@ -30,6 +30,7 @@ const pool = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "pure-test-p
     files: string[],
     opts: {
       fast: string[];
+      now?: () => number;
       readFile?: (path: string) => string;
       run: (files: string[], opts: RunOpts) => number;
       log?: (line: string) => void;
@@ -139,15 +140,20 @@ test("unit test: a shard runs its admitted files in one child under --experiment
   assert.equal(pool.POOL_ISOLATION_FLAG, "--experimental-test-isolation=none");
 });
 
-test("unit test: a pool failure re-runs the pool isolated and names the file that leaks", () => {
+function assertPoolFailureNamesLeak(probeDelayMs: number): void {
+  const fixedClock = () => 0;
   const calls: Array<{ files: string[]; pool: boolean; role: string }> = [];
   const log: string[] = [];
   // b leaks into c: whenever both are in ONE shared process, the process fails.
   const result = pool.runShardWithPool(SHARD, {
     fast: SHARD,
+    now: fixedClock,
     readFile: sourceOf,
     log: (line) => log.push(line),
     run: (files, opts) => {
+      if (opts.role === "locate" && probeDelayMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, probeDelayMs);
+      }
       calls.push({ files, pool: opts.pool, role: opts.role });
       return opts.pool && files.includes("test/b.test.ts") && files.includes("test/c.test.ts") ? 1 : 0;
     },
@@ -159,6 +165,14 @@ test("unit test: a pool failure re-runs the pool isolated and names the file tha
   assert.ok(log.some((l) => l.includes("POOL DEFECT") && l.includes("leaking file: test/b.test.ts")), log.join("\n"));
   const roles = calls.map((c) => c.role);
   assert.ok(roles.includes("rest") && roles.indexOf("rest") < roles.indexOf("locate"), "the non-pooled file runs before the leak is located");
+}
+
+test("unit test: a pool failure re-runs the pool isolated and names the file that leaks", () => {
+  assertPoolFailureNamesLeak(0);
+});
+
+test("W1-T19862 criterion 1: a slow locate probe does not change the file the pool failure names", () => {
+  assertPoolFailureNamesLeak(3);
 });
 
 test("unit test: a pooled file that also fails isolated is a test failure, not a pool defect", () => {
