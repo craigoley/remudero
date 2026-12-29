@@ -4384,41 +4384,29 @@ export async function runTask(
     /** Frozen at the executing module boundary by default; trial runners may supply pinned artifacts. */
     benchmarkStackEvidence?: BenchmarkStackEvidence;
     allowStale?: boolean;
-    /** Explicit `--plan <path>` escape hatch (daemon only): read that file LITERALLY, with no git sync, like the daemon's
-     *  non-self clone-sync guard (`!flagValue(rest, "--plan")`). */
+    /** Daemon-only `--plan <path>` reads the explicit file without Git sync. */
     skipGitSync?: boolean;
-    /** W1-T2513: drain and daemon share one fetch and parse per tick through
-     * {@link createPlanSyncCoalescer} and {@link syncPlanOrRefuse}. Other callers sync independently. */
+    /** W1-T2513 shares one fetch and parse per drain or daemon tick via {@link createPlanSyncCoalescer}. */
     planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan | Promise<SyncedPlan>;
     /** A run child's collection at each agent wait, ledgered by {@link observeAgentWait}; absent in-process. */
     atAgentWait?: () => Promise<AgentWaitHeap>;
-    /** W1-T319 (fb-1784773321502-86793d): override the zero-cost refusal for a merged task.
-     * `dispatch.rerun_override` records deliberate reruns. */
+    /** W1-T319 allows deliberate reruns of merged tasks and logs `dispatch.rerun_override`. */
     rerun?: boolean;
-    /** Injectable worker-spawn — behavioral tests (W1-T20c criterion 5) count calls to prove
-     *  a linter-failing task NEVER reaches a spawn. Default: the real {@link spawnWorker}. */
+    /** W1-T20c tests count spawns to verify lint refusal. Defaults to {@link spawnWorker}. */
     spawn?: typeof spawnWorker;
-    /** Injectable GitHub gateway for the status projection — lets a behavioral test drive the
-     *  dispatch path without a network round-trip. Default: the real {@link ghGateway}. */
+    /** Status projection gateway. Defaults to {@link ghGateway}. */
     github?: GitHub;
-    /** W1-T2509: share warm batched gateways by (owner, task.repo), since a task can target another repo than the drain;
-     *  per-lane construction forces a cold walk. An injected `github` takes precedence. */
+    /** W1-T2509 shares batched gateways by owner and task repository. An injected `github` takes precedence. */
     githubFor?: (owner: string, repo: string) => GitHub;
-    /** W1-T86 (P12 wipe-test): arm B of a LEARNINGS-factor pair. Forces the prompt's matched-learnings text to "" WITHOUT reading
-     *  the store ({@link computeMatchedLearningsForArm}). Only `wipeTestCommand` sets it. */
+    /** W1-T86 wipe-test arm B empties the matched-learnings text without reading the store. */
     maskLearnings?: boolean;
-    /** W1-T2512: the recon wipe-test arm skips the spawn and leaves the artifact store alone.
-     * Only `wipeTestCommand` sets it. Implement receives {@link reconMaskedContextNote}. */
+    /** W1-T2512 wipe-tests skip the recon spawn and store. Implement receives {@link reconMaskedContextNote}. */
     maskRecon?: boolean;
-    /** W1-T2761 (P12 wipe-test): arm B of a RULES-factor pair. Forces the `rule_headlines` part to "" whatever
-     *  `workerRuleHeadlines.enabled` says, masking nothing else ({@link wipeTestFactorMasksRules}). Only `wipeTestCommand`
-     *  sets it. */
+    /** W1-T2761 wipe-test arm B clears only `rule_headlines` regardless of policy. */
     maskRules?: boolean;
-    /** Overrides the `workerRuleHeadlines.enabled` policy gate (design (i)), so tests need no real `plan/policy.yaml`
-     *  row. Same `?? loadDefaultPolicy()` seam as other knobs; default off unless an operator commits the row. */
+    /** Overrides `workerRuleHeadlines.enabled`, which defaults off unless enabled in policy. */
     workerRuleHeadlinesEnabled?: boolean;
-    /** Injectable containment probe (W1-T91): tests drive the REAL blocked_containment catch branch without `loadConfig()`
-     *  (unavailable in CI) or a sandboxed worker. Default: the spawn-backed executor. */
+    /** W1-T91 tests drive `blocked_containment` offline. Defaults to the spawn-backed probe. */
     containmentExec?: ProbeExecutor;
     externalWaitFreshness?: ExternalWaitFreshness;
     externalWaitRecycle?: () => string | undefined;
@@ -4426,26 +4414,20 @@ export async function runTask(
     handOffAtPrOpen?: boolean;
     /** Injectable isolation probe (W1-T91), sibling of `containmentExec`, driving the REAL blocked_isolation catch branch. */
     isolationExec?: IsolationProbeExecutor;
-    /** Injectable cash boundary proof. Default executes the production bubblewrap-backed proof;
-     * behavioral tests use this only to drive the capacity-recovery terminal paths. */
+    /** Capacity-recovery tests inject this proof. Production uses bubblewrap. */
     cashContainmentBoundary?: typeof assertOpenWeightToolBoundary;
-    /** Injectable reads for the BINARY-PIN rung; default {@link defaultBinaryPinDeps} over `config.claudeBin`.
-     *  test/binary-pin-rung.test.ts exercises the default for real. */
+    /** BINARY-PIN reads default to {@link defaultBinaryPinDeps} over `config.claudeBin`. */
     binaryPinDeps?: Parameters<typeof readBinaryPin>[0];
-    /** Inject the primary review after CI greens. W1-T125 uses this seam to drive capped
-     * refusal and disarm deterministically. The real {@link runReview} owns its own spawn. */
+    /** W1-T125 injects capped review and disarm outcomes after green CI. Defaults to {@link runReview}. */
     runReview?: (args: Parameters<RunTaskCommandHost["runReview"]>[0]) => ReturnType<RunTaskCommandHost["runReview"]>;
-    /** Judge the PR's current body via {@link fetchPrBodyViaGh}.
-     * A failed fetch falls back to the worker text. */
+    /** {@link fetchPrBodyViaGh} reads the current PR body. On failure, judge the worker text. */
     fetchPrBody?: (prUrl: string) => Promise<string>;
     /** Fresh REST read for the exact-head producer claim; injectable for offline runTask tests. */
     readHeadShaForProvenance?: (prUrl: string) => string;
-    /** W1-T191: inject the decision writer for the auto-choose test. In production
-     * {@link recordDecisionAsync} lands `plan/decisions.d/<taskId>-<runId>.md` via the W1-T243 bridge. */
+    /** W1-T191 decision writer. Production lands the decision via {@link recordDecisionAsync} (W1-T243). */
     recordDecision?: typeof recordDecision | typeof recordDecisionAsync;
     decisionLanding?: LandFeedbackAsyncOpts;
-    /** W1-T1045: override the resolved clock bound (ms) — the SAME injection convention as
-     *  every other opt-in seam above. Default: `policy.values.workerAbandon`, read below. */
+    /** W1-T1045 clock bound override in milliseconds. Defaults to `policy.values.workerAbandon`. */
     workerAbandonMs?: number;
     /** W1-T7807: override the quiet-worker watchdog's no-history fallback bound (ms). Default: `policy.values.workerStall`. */
     workerStallMs?: number;
@@ -4453,23 +4435,18 @@ export async function runTask(
     armAdhocLaneReap?: boolean;
     /** W1-T4797: test seam for the pre-push diff-coverage precheck; production reads the real ones. */
     coveragePrecheckPorts?: CoveragePrecheckPorts;
-    /** W1-T1044: override the fix spawn's wall-clock bound. W1-T1219 gave it its own `fixSpawnWallClockBoundMs` policy so tuning
-     *  sweep cannot move it; test/config-reader-seams.test.ts uses this seam. */
+    /** W1-T1044 fix-spawn bound override. W1-T1219 separates its policy from sweep's. */
     spawnWallClockBoundMs?: number;
-    /** W1-T1062: daemonCommand threads the owner from `--repo <owner>/<name>` through runOne; clone, gateway and PR/issue writes
-     *  must all use it. Other callers resolve it from this checkout's origin. */
+    /** W1-T1062 uses the daemon's `--repo` owner for clone, gateway and GitHub writes. Default: checkout origin. */
     owner?: string;
-    /** W1-T1256 (operator ruling 2026-08-23): only wipeTestCommand sets this, for both arms.
-     *  {@link resolveWipeTestArmPermission} opens the PR but never arms it: a merged arm A would trip the W1-T319 guard for arm B. */
+    /** W1-T1256 keeps both wipe-test PRs unarmed so a merged arm A cannot block arm B under W1-T319. */
     noMerge?: boolean;
     /** W1-T17007: see {@link RunTaskBodyOptions.sealedSubjectRecord}. */
     sealedSubjectRecord?: string;
     onArmWorktreeProvisioned?: RunTaskBodyOptions["onArmWorktreeProvisioned"];
-    /** W1-T1268: inject claim reserve/release for contention and cleanup tests. Production uses
-     *  {@link dispatchClaimReserverFor} on `repoDir` with `refs/rmd-dispatch/` CAS; release covers refusals and the finally. */
+    /** W1-T1268 defaults to {@link dispatchClaimReserverFor} on `repoDir`. Release covers refusals and final cleanup. */
     claimReserver?: DispatchClaimReserverAsync;
-    /** W1-T1268: inject worktreeAdd's independent remote-head read to drive claim release on
-     * {@link WorktreeBaseStaleError}. The default is a fresh ls-remote. See test/worktree-base-currency.test.ts. */
+    /** W1-T1268 injects the fresh remote-head read to test claim release on {@link WorktreeBaseStaleError}. */
     worktreeBaseDeps?: Parameters<typeof worktreeAdd>[4];
     /** W1-T4356/W1-T4933: refreshes a managed checkout whose lockfile hash moved; default {@link stagedInstall}. */
     managedCheckoutInstall?: (repoDir: string) => void;
@@ -4550,22 +4527,19 @@ export async function runTask(
   const planPath = opts.planPath ?? join(repoRoot, "plan", "tasks.yaml");
   const ledgerPath = ledgerPathFor(config);
   const owner = opts.owner ?? resolveOwner();
-  // W1-T1045: THE CLOCK BOUND, read once and threaded into the `spawn` wrapper below so every real dispatch spawn
-  // (recon, implement, diagnose, decision resume) gets it by construction.
+  // W1-T1045 reads the clock bound once for all real dispatch spawns.
   const workerAbandonMs = opts.workerAbandonMs ?? loadDefaultPolicy().values.workerAbandon;
   // W1-T7807: the policy `workerStall` row is the quiet-worker watchdog's no-history fallback bound.
   const workerStallFallbackMs = opts.workerStallMs ?? loadDefaultPolicy().values.workerStall;
 
-  // W1-T2528: not routed through `nextLaneEpochMs` — `taskId` is already the per-rung
-  // component, and same-taskId reruns are refused earlier by the dispatch claim/inflight check.
+  // W1-T2528 uses the task ID as the per-rung component. Claims and inflight checks refuse overlaps.
   const runId = `${taskId}-${Date.now()}`;
   opts.onRunCreated?.(runId);
   const log = benchmarkRunLedgerLogger((step, fields) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: taskId, step, lane: "run-task", ...fields }),
     opts.benchmarkStackEvidence ?? workerBoundaryStack);
 
-  // W1-T942: ONE worker-state sensor for the whole run, shared by recon, implement and the DECISION_REQUEST resume
-  // (see `buildWorkerStateSensor`: a per-spawn tracker would misreport a restart).
+  // W1-T942 shares one worker-state sensor across spawns so restarts are tracked correctly.
   const workerStateSensor = buildWorkerStateSensor({ ledgerPath, runId, taskId, root: config.root });
   const restartPhase = { current: "recon" };
   const noteRestartPhase = (phase: string): void => {
@@ -4610,8 +4584,7 @@ export async function runTask(
       assertProviderProven: providerProof.assertProven,
       // A dispatch run builds in its task worktree: its workers reserve (and learn) host memory as "implement".
       workerClass: effectiveSpawnArgs.workerClass ?? "implement",
-      // Every dispatch-phase worker inherits the run identity at the ONE wrapper that already owns its state/error telemetry, so the
-      // routing assignment and terminal worker row join without inferring a task; an injected observer still runs, but after the ledger.
+      // Join routing and terminal rows by run identity. Notify injected observers after logging.
       runId: effectiveSpawnArgs.runId ?? runId,
       taskId: effectiveSpawnArgs.taskId ?? taskId,
       onSelectionAssignment: (assignment) => {
@@ -4631,16 +4604,13 @@ export async function runTask(
             path: err.path ?? null,
             error: String(err.message ?? err),
           })),
-      // Provider and model attribution is per SPAWN, from the selected assignment. The selected model is not promoted to a
-      // served-model receipt.
+      // Record the selected provider and model per spawn. Served models require a receipt.
       streamObserver: dispatchStreamObserver(baseStreamObserver, effectiveSpawnArgs, () => selectionAssignment),
-      // W1-T1045: every real dispatch spawn gets the clock bound by construction, like `onSpawnError`/`streamObserver` above.
-      // A caller that sets its own `clockBound` is respected.
+      // W1-T1045 supplies the dispatch clock bound unless the caller sets one.
       clockBound: effectiveSpawnArgs.clockBound ?? { boundMs: workerAbandonMs },
     })), receiptLog, () => selectionAssignment, () => { agentWaitEnded(); stopPolling(); });
   };
-  // W1-T143: a raw synchronous write, not console.log, whose buffered async writes left daemon.out.log empty for a whole
-  // live run (see writeSyncLine).
+  // W1-T143 writes synchronously so live output reaches daemon.out.log despite buffering.
   const say = (msg: string) => writeSyncLine(1, `\n### [${taskId}] ${msg}`);
 
   // ── GIT SELF-SYNC (W1-T60): read the plan from `origin/main`, never the working tree, so local WIP or a stale `main`
@@ -4721,8 +4691,7 @@ export async function runTask(
       say(
         `REFUSED: ${task.id} is already merged${mergedPrUrl ? ` (${mergedPrUrl})` : ""} — pass --rerun to dispatch anyway`,
       );
-      // W1-T2446: EVIDENCE ARM, HOISTED HERE. Release a merged task's stale claim before returning.
-      // W1-T2424's merged claim needed manual deletion. Existing projection evidence suffices.
+      // W1-T2446 releases the stale claim using the projection's existing merge evidence.
       const staleClaimReserver = opts.claimReserver ?? dispatchClaimReserverAsyncFor(join(config.root, "repos", task.repo));
       if ((await staleClaimReserver.holder(task.id)) !== undefined) {
         const released = await releaseDispatchClaimAsync(task.id, staleClaimReserver, { evidenceObserved: true });
@@ -4762,8 +4731,7 @@ export async function runTask(
         `REFUSED: task ${taskId} failed the pre-dispatch linter — ${e.violations.length} violation(s):\n` +
           e.violations.map((v) => `  • [${v.check}] ${v.message}`).join("\n"),
       );
-      // W1-T3657: repeated deterministic refusals wasted ticks. Dispatch one repair with the original violations,
-      // escalate on a matching refusal, then hold without another GitHub write.
+      // W1-T3657 repairs once with the original violations, escalates a repeat, then holds without another GitHub write.
       const dispatchRepairLaneDefault = (input: { taskId: string; verdict: string; progress: boolean }) => {
         log("dispatch.repair.dispatched", input);
         say(
@@ -7336,8 +7304,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       !checkPrOwnership(claimedUrl, branch, ghPrHeadGateway(), costUsd);
     let stagedClosureCatalogFiles: string[] = [];
 
-    // W1-T9741: a build that ran no pre-open gate is committed here, exactly once; one that ran it commits what its
-    // repair or self-check turns left since.
+    // W1-T9741 commits the first build here or captures edits made since the pre-open gate.
     const decidedBeforeGate = harnessCommitDecided;
     await commitShellLessBuild();
     await commitShellLessEditsAgain();
@@ -7422,14 +7389,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
 
     if (!prUrl && commitCount === 0) {
-      // W1-T412: harvest before the PR-less returns so implement follow-ups survive an empty diff
-      // (W1-T388/W1-T392/W1-T393). Omit prUrl here. The disjoint PR-open harvest supplies it there.
+      // W1-T412 harvests follow-ups even for an empty diff. The PR-open path harvests with a URL.
       harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
-      // W1-T272: the THIRD exit. Before the drain-halting `no_pr`, check for an ALREADY_SATISFIED claim that verifies against the
-      // board gateway. An unverified claim falls through to the unchanged `no_pr` path.
+      // W1-T272 checks the board for verified ALREADY_SATISFIED credit before returning `no_pr`.
       const claim = parseAlreadySatisfied(fullText(impl));
-      // W1-T2370: an UNVERIFIABLE read is re-asked here, between the resolution and the verdict —
-      // never inside the resolver, which stays a pure function over the gateway it is handed.
+      // W1-T2370 retries unavailable reads here, keeping retry policy outside the resolver.
       const verify = claim ? resolveAlreadySatisfiedWithRetry(claim, github, taskId) : undefined;
       const resolution = verify?.resolution;
       const resolved = resolution?.outcome === "verified" ? resolution : undefined;
@@ -7449,14 +7413,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { taskId, runId, prUrl: v.prUrl, merged: true, costUsd, verdict: "already_satisfied" };
       }
       if (claim && resolution?.outcome === "unverifiable") {
-        // NEITHER CREDIT NOR REFUSAL: the gateway could not answer. Recording `already_satisfied.refused` once re-dispatched two
-        // shipped tasks. It still falls to `no_pr`, but the record does not call the claim false.
+        // An unavailable gateway falls through to `no_pr`. A false refusal can redispatch shipped work.
         log("already_satisfied.unverified", {
           claimed_ref: claim.ref,
           claimed_number: prNumberFromRef(claim.ref) ?? null,
           reason: resolution.reason,
-          // W1-T2370: how many gateway READS were spent before giving up, so a later reader can tell
-          // "the bound was exhausted" from "the read failed once" without replaying anything.
+          // W1-T2370 records reads to distinguish one failure from exhausted retries.
           verify_attempts: verify?.attempts ?? 1,
         });
         say(
@@ -7467,8 +7429,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log("already_satisfied.refused", {
           claimed_ref: claim.ref,
           claimed_number: prNumberFromRef(claim.ref) ?? null,
-          // WHICH of the three things happened — the row is the forensic record and could not
-          // say before. `credited_number` rides along on the one reason that has a rival PR.
+          // Record the refusal reason and any rival PR number.
           reason: resolution.reason,
           ...(resolution.creditedNumber !== undefined ? { credited_number: resolution.creditedNumber } : {}),
         });
@@ -7523,8 +7484,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       };
     }
     if (!branchOnOrigin) {
-      // W1-T2267: ledger WHY the fallback fired (design (i)) before the push below, from the probe's status/stderr and the
-      // worker's transcript and stderr. It never gates the push: an undetermined cause still pushes (acceptance #4).
+      // W1-T2267 logs fallback evidence before pushing. An undetermined cause still permits the push.
       const pushCause = fallbackPushCause(probeFailure, workerSignal(impl).text ?? "");
       // W1-T2522: `evidence`, the scrubbed and bounded text the class was read from, rides the same line as `cause`/`detail`.
       log("fallback_push.cause", { branch, cause: pushCause.cause, detail: pushCause.detail, evidence: pushCause.evidence });
@@ -7538,8 +7498,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           .map((f) => f.trim())
           .filter(Boolean);
       } catch (e) {
-        // W1-T434: keep the branch if git cannot read the diff. Omit out_of_scope because comparison
-        // never happened. An empty list means a successful comparison found no overruns (W1-T186).
+        // W1-T434 keeps the branch on unreadable diffs. Empty `out_of_scope` requires a successful comparison (W1-T186).
         log("scope_guard.diff_unreadable", {
           error: String((e as Error)?.message ?? e),
           declared_files: task.files ?? [],
@@ -7566,8 +7525,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             "phantom revert from an under-declared files:, and a refusal reaped it — W1-T401's review-side " +
             "advisory carries the overrun to the human gate instead",
         });
-        // THE MESSAGE NAMES WHAT IT OBSERVED, NOT A CAUSE IT CANNOT SEE. It once asserted a "forged merge-base", the RAREST cause
-        // of this file list. The three-dot fix above removed the stale-base cause, so say which two things were compared.
+        // Name the two trees compared. The resulting file list cannot establish why they differ.
         say(
           `SCOPE OVERRUN: branch ${branch}'s diff against its merge base with origin/main touches file(s) ` +
             `outside task ${taskId}'s declared scope — either the work genuinely went out of scope or ` +
@@ -7576,12 +7534,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       say("fallback: pushing branch from orchestrator (outside sandbox)");
       dropTierRowsBeforePush(worktreePath, log);
-      // W1-T4797: CI's diff-coverage, scoped, BEFORE the push. `uncovered` goes to the bounded repair rung with
-      // CI's own uncovered lines; `covered` and `unavailable` (ledgered with its reason) push as before.
+      // W1-T4797 sends uncovered lines to bounded repair. Covered and unavailable outcomes proceed to push.
       const precheck = await onPushedTree(() => coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE));
       const coverageRefusal = coveragePushRefusal(precheck, log, COVERAGE_BUILD_PUSH_SITE);
-      // W1-T5309: an `uncovered-narrow` gap refuses nothing. The worker gets ONE pre-PR repair with the narrow pass's
-      // lines, then the push below proceeds whatever that attempt did; CI's coverage-ratchet stays the authority.
+      // W1-T5309 offers one repair for `uncovered-narrow` before pushing. CI retains coverage authority.
       if (precheck.outcome === "uncovered-narrow") {
         const advisory = await repairCensusRefusedPush({
           refusal: { text: `${COVERAGE_PUSH_CHECK}: the diff's own and direct-importer suites leave these added lines uncovered (advisory; the push proceeds after this one attempt) —\n${precheck.text}`, censuses: ["diff-coverage"], offeredBaselines: [] },
@@ -7592,8 +7548,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         providerProof.assertNotRefused();
         say(`coverage: one advisory repair for an uncovered-narrow head ended ${advisory.outcome}; pushing as before`);
       }
-      // W1-T16405: a suite of the diff's own that fails at this head, uninstrumented too, and passes at its merge base
-      // gets the same ONE pre-PR repair. The push proceeds whatever it did: CI stays the authority.
+      // W1-T16405 offers the same repair for a changed suite failing without instrumentation but passing at base.
       if (precheck.outcome === "tests-failed") {
         const advisory = await repairCensusRefusedPush({
           refusal: { text: `${COVERAGE_PUSH_CHECK}: a selected suite fails at this head and passes at its merge base (advisory; the push proceeds after this one attempt) —\n${precheck.text}`, censuses: ["selected-suite"], offeredBaselines: [] },
@@ -7704,8 +7659,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const unproven = err.refusalClass === "stale-proof" ? undefined : err.refusedProof?.proof;
         const besideThem = leftOut.paths.length === 0 || unproven === undefined ? undefined
           : await runFiledProof(unproven, undefined, worktreePath, { owner, repo: task.repo });
-        // OBSERVED 2026-12-28: a task filed before its function moved to another file does not name that file. Each of its builds
-        // was finished, proven beside the file, refused here and thrown away. So it asks for the file, as for one it imports.
+        // A moved function can leave its proof outside filed scope. Request that file as for a missing import.
         const neededByProof = unproven === undefined || besideThem?.status !== 0 ? undefined
           : await leftOutFilesAProofNeeds(worktreePath, (args) => hostWorktreeGitAsync(worktreePath, args), leftOut.paths,
             (path) => !path.startsWith("test/") && !path.startsWith("plan/") && !isUngrantableInstrumentPath(path),
@@ -7720,8 +7674,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           contractRevision, previousRefusal, leftOut: { fields: leftOutLedgerFields(leftOut),
             ...(besideThem === undefined ? {} : { proofPassesWithThem: besideThem.status === 0 }) } }, log, { issues, ledgerPath, runId });
         if (granting) return await stopForScope(granting, headSha, "a filed proof passes only beside");
-        // W1-T10919: the runner's scope refused this, so hold the task (W1-T3959's own record) until main moves that
-        // scope or the task is amended; a rebuild on the same tree would be refused identically.
+        // W1-T10919 holds this refusal until main or the task scope changes. A rebuild would repeat it.
         if (err.refusalClass === "proof-collected-nothing" && err.runnerConfigDigest !== undefined) {
           writePriorRefusal(join(config.root, "state"), taskId, {
             verdict: `proof-collected-nothing: ${boundedVerdictReason(err.message)}`,
@@ -8511,8 +8464,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // Drop the liveness token at terminal exit so a later prune can reclaim the worktree. Idempotent.
     captureQualification();
     removeRunLock(worktreePath);
-    // W1-T1268: HOLDER ARM. Drop this run's dispatch claim, CAS'd on `claimAnchor` so another lane's claim is never deleted.
-    // Best-effort like `removeRunLock`: a throw must not replace the verdict.
+    // W1-T1268 releases this run's claim using `claimAnchor` CAS. Cleanup errors preserve the verdict.
     await releaseHeldDispatchClaim(task.id, claimReserver, await claimLease.stop(), log);
   }
   } finally {
