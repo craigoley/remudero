@@ -98,6 +98,7 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
+import { diffAnchor, removedLineAbsentCriterion } from "../../lib/main-repair-acceptance.js";
 import { lockfileInstall } from "../../lib/merged-head-check.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
@@ -1063,10 +1064,30 @@ function bodyRepairFallback(
   readDiff: () => string | undefined,
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  worktreePath?: string,
 ): AcceptanceCriterion[] {
   if (headOnly.length) return headOnly;
   const check = acceptanceAuthorTimeCheck(body);
-  if (check.ok || (check.defect !== "no-header" && check.defect !== "empty-proofs")) return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  if (check.ok) return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  if (check.defect !== "no-header" && check.defect !== "empty-proofs") {
+    const diff = readDiff();
+    const anchor = diffAnchor(diff);
+    let inHunk = false;
+    const hasRemoval = diff?.split("\n").some((row) => {
+      if (row.startsWith("diff --git ")) inHunk = false;
+      if (row.startsWith("@@ ")) inHunk = true;
+      return inHunk && row.startsWith("-");
+    });
+    if (anchor.kind === "unavailable" && anchor.reason === "no-safe-candidate" && hasRemoval) {
+      const absent = removedLineAbsentCriterion(diff, (path) =>
+        worktreePath === undefined ? undefined : readFileIfExists(join(worktreePath, path)));
+      if (absent) return [{ claim: `${host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK[0].claim}; its proof checks a removed line is absent at head`, proof: absent.proof }];
+      const reason = "no removed line qualifies for a grep-absent proof at head";
+      log?.("acceptance.fallback.removal_refused", { ...context, site: "body-repair", reason });
+      throw new Error(`acceptance fallback refused: ${reason}`);
+    }
+    return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  }
   return host.diffAnchoredFallback(readDiff(), host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK, "body-repair", log, context);
 }
 
@@ -5279,7 +5300,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const readDiff = () => (deps.diffAtHead ?? ((sha: string) => host.diffSinceMergeBase(opts.worktreePath, sha)))(review.headSha);
       const repair =
         liveBody !== undefined
-          ? host.acceptanceGateBodyRepair(liveBody, bodyRepairFallback(liveBody, headOnly, readDiff, deps.log, { pr_url: opts.prUrl }))
+          ? host.acceptanceGateBodyRepair(liveBody, bodyRepairFallback(liveBody, headOnly, readDiff, deps.log, { pr_url: opts.prUrl }, opts.worktreePath))
           : undefined;
       // W1-T3506: parse the candidate body and validate its proofs at the write boundary. The pure repair helper does neither.
       const repairedCriteria = repair !== undefined ? parseAcceptanceBlock(repair.repairedBody) : [];
