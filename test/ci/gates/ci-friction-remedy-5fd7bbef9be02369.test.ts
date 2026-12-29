@@ -48,14 +48,14 @@ test("dependency lock stays healthy", () => {
   const calls: string[][] = [];
   return {
     unhealthy: () => write("package-lock.json", '{"packages":{"node_modules/minimatch":{"version":"11.0.7"}}}'),
-    check: () => {
+    check: (countsOnly = false) => {
       const output: string[] = [];
       const log = console.log, error = console.error;
       const snapshot = process.env.RMD_CENSUS_SNAPSHOT;
       process.env.RMD_CENSUS_SNAPSHOT = "";
       console.log = console.error = (...args) => { output.push(args.join(" ")); };
       try {
-        const status = precheck.main(["--root", repo.dir, "--skip-when-unread"], {
+        const status = precheck.main(["--root", repo.dir, countsOnly ? "--counts-only" : "--skip-when-unread"], {
           admitted: () => [],
           runSuites: ({ root, files }: { root: string; files: string[] }) => {
             const target = files.filter((file) => file === rule);
@@ -77,6 +77,10 @@ test("dependency lock stays healthy", () => {
 test("W1-T19829: check:test:test/every-ci-census-is-asked-before-the-push.test.ts is prevented, not retried", (t) => {
   for (const rule of [AUTO_RULE, NEW_RULE]) {
     const round = unregisteredRuleRound(t, rule);
+    const counted = round.check(true);
+    assert.equal(counted.status, 1, counted.output);
+    assert.ok(counted.output.includes(`census-parity: ${rule} is a CI census nothing asks`), counted.output);
+    assert.deepEqual(counted.calls, [], "counts-only cannot claim automatic execution when it starts no suite");
     const measured = round.check();
     assert.equal(measured.status, 0, measured.output);
     assert.deepEqual(measured.calls, [[rule]], "the newly discovered rule actually executes once before publication");

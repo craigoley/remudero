@@ -2558,7 +2558,7 @@ function workerCensusDeclarations(text) {
 /** W1-T10798: test/every-ci-census-is-asked-before-the-push.test.ts, asked before the push. A diff that moves a test,
  *  PRECHECK_PARITY or the shrink-only baseline must leave no CI census unasked and no stale or grown baseline row. `population`
  *  is CI's census population on this tree; absent (snapshot mode) the check is not measured and returns []. */
-export function censusParityViolations({ changed, readHead, readBase = () => null, population }) {
+export function censusParityViolations({ changed, readHead, readBase = () => null, population, countsOnly = false }) {
   if (!population) return [];
   if (!changed.some((p) => p === PRECHECK_PARITY_BASELINE || p === "scripts/census-precheck.mjs" || p === "src/lib/rule-suites.ts" || p.startsWith("test/"))) return [];
   const text = readHead(PRECHECK_PARITY_BASELINE);
@@ -2576,7 +2576,9 @@ export function censusParityViolations({ changed, readHead, readBase = () => nul
   const worker = readHead("scripts/census-precheck.mjs");
   if (worker === null) throw new Error("worker PRECHECK_PARITY source is unavailable");
   const { parity, extras, autoRuleDir } = workerCensusDeclarations(worker);
-  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population, baseline, baseBaseline, parity, autoRuleDir });
+  // Counts-only starts no suite child, so automatic execution cannot answer its parity check.
+  const verdict = precheckParityVerdict({ population: typeof population === "function" ? population(extras) : population,
+    baseline, baseBaseline, parity, autoRuleDir: countsOnly ? null : autoRuleDir });
   return [
     ...verdict.unasked.map((p) => `census-parity: ${p} is a CI census nothing asks before the push — model it in PRECHECK_PARITY (scripts/census-precheck.mjs); ${PRECHECK_PARITY_BASELINE} may only shrink`),
     ...verdict.stale.map((p) => `census-parity: ${p} is baselined but precheck now asks it or CI no longer runs it — delete the row from ${PRECHECK_PARITY_BASELINE}`),
@@ -3351,7 +3353,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         : () => runWriteOnlyLedgerStepChild({ root, mergeBase }),
     });
     if (!snapshot) {
-      violations = [...violations, ...censusParityViolations({ changed, ...readers,
+      violations = [...violations, ...censusParityViolations({ changed, ...readers, countsOnly: values["counts-only"],
         population: (extras) => ciCensusPopulation(listCiRuleSuites(root), extras) })];
     }
     // The full pass runs the reach ratchet itself, so only the counts-only pass, which starts no suite, counts it here.
