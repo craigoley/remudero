@@ -16,6 +16,7 @@ import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
+import { preDispatchContractRevision, readPriorRefusal } from "./dispatch-repair.js";
 import { readOperatorReleaseRecords, renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
 import { releasePinMatches } from "./operator-release.js";
 import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
@@ -172,6 +173,9 @@ export interface RedesignSources {
   readTarget?: (rel: string) => string | undefined;
   /** W1-T18767: when the operator released this task's present contract, or undefined. Throws when the releases cannot be read. */
   operatorReleasedAt?: (task: Task) => number | undefined;
+  /** Whether the hold a refusal recorded still covers this task's present contract, as the daemon decides it. Undefined
+   *  when no hold is on record: the comment is then the only evidence, as it was. */
+  refusalHoldStands?: (task: Task) => boolean | undefined;
   /** Undefined means the head could not be read; it is not evidence that a proof is absent. */
   proofResolvesAt?: (proof: string, head: string) => boolean | undefined | Promise<boolean | undefined>;
   /** W1-T17184: every step the ledger's archives hold. Throws when none can be read. */
@@ -354,6 +358,10 @@ const trailerlessText = (id: string, prUrl: string | undefined) =>
  *  ends only when the record changes, so its task stays the Architect's. */
 function releasedSinceRefusal(sources: RedesignSources, task: Task, shardText: string, refusedAt: number): boolean {
   if (liveRefusalClasses(shardText).size > 0) return false;
+  // A record corrected by hand has no live hold line and a contract the recorded hold no longer covers, so the daemon
+  // offers it again. Its comment is history: read as evidence, the edited line signed as a new refusal and was asked
+  // about a second time (W1-T19612, 2026-12-29).
+  if (sources.refusalHoldStands?.(task) === false) return true;
   const releasedAt = sources.operatorReleasedAt?.(task);
   return releasedAt !== undefined && releasedAt > refusedAt;
 }
@@ -1230,6 +1238,11 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
       const { at, pin } = (releases.get(task.id) ?? {}) as { at?: unknown; pin?: unknown };
       const ms = Date.parse(String(at));
       return Number.isFinite(ms) && releasePinMatches(task, pin) ? ms : undefined;
+    },
+    refusalHoldStands: (task) => {
+      const held = readPriorRefusal(deps.stateDir, task.id);
+      if (held?.escalated !== true || held.preDispatchContractRevision === undefined) return undefined;
+      return held.preDispatchContractRevision === preDispatchContractRevision(task);
     },
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
