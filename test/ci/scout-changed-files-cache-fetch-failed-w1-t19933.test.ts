@@ -16,11 +16,13 @@ const stopped: SpawnResult = {
 };
 
 function pullFilesChild(t: TestContext, afterTimeout: SpawnResult) {
+  let calls = 0;
   const run = t.mock.fn(async ({ file, args, timeoutMs }: SpawnRequest): Promise<SpawnResult> => {
     assert.equal(file, "gh");
     assert.deepEqual(args, ["api", "--paginate", "repos/o/r/pulls/17/files", "--jq", ".[].filename"]);
     assert.equal(timeoutMs, 60_000);
-    return run.mock.callCount() === 1 ? stopped : afterTimeout;
+    calls += 1;
+    return calls === 1 ? stopped : afterTimeout;
   });
   const previous = installedSpawnHelper();
   installSpawnHelper({ pid: undefined, unhealthy: () => undefined, run, noteDirect() {}, stop() {} });
