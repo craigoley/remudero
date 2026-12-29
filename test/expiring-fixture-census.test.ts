@@ -201,6 +201,25 @@ test("W1-T15284: full test-tree population matches the comment-aware baseline", 
 });
 
 
+test("W1-T19164 criterion 1: the real test tree's measured fixture population clears the recorded census ledger", () => {
+  const measured = censusExpiringFixtures({
+    files: [...realTestFiles(), ...listJsonFixtureFiles()],
+    readFile: (file: string) => readFileSync(joinPath(PROJECT_ROOT, file), "utf8"),
+    now: Date.now(),
+    thresholdDays: THRESHOLD,
+  });
+  assert.ok(measured.population > 50, "positive control: the census sees the real test tree");
+  assert.ok(Object.keys(RECORDED_POPULATION_BY_FILE).length > 300, "the recorded ledger covers the corpus");
+  assert.deepEqual(refusePopulationDrop(measured.populationByFile), [], "every recorded file retains its fixture population");
+});
+
+test("W1-T19164 criterion 2: a dropped recorded fixture file is still refused by the population ratchet", () => {
+  const measured = censusExpiringFixtures(tree({}));
+  assert.deepEqual(refusePopulationDrop(measured.populationByFile, { "test/deleted.test.ts": 1 }), [
+    { file: "test/deleted.test.ts", current: 0, recorded: 1, missing: 1 },
+  ]);
+});
+
 test("Code health scope clocks are registered without weakening the fixture census", () => {
   const row = AGED_FIELDS.find(value => value.field === "asOf" && value.source === "src/lib/code-health-view.ts");
   assert.ok(row, "the existing scope clock must have its own source-pinned registration");

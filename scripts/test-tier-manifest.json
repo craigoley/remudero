@@ -3147,7 +3147,7 @@
     "test/evidence-coverage-findings-reach-their-records.test.ts": 11000,
     "test/evidence-is-retrieved-never-injected.test.ts": 400,
     "test/experiment-promotion.test.ts": 1,
-    "test/expiring-fixture-census.test.ts": 34000,
+    "test/expiring-fixture-census.test.ts": 60000,
     "test/export-gardener-removes-unreferenced-exports.test.ts": 1,
     "test/failed-arm-fresh-evidence.test.ts": 31,
     "test/failed-ci-infrastructure-requeue.test.ts": 25,
