@@ -125,7 +125,7 @@ test("W1-T19925 criterion 5: a sweep's close reads the head fresh, not from a sa
       readHeadContractRefreshHistory: async () => ({ complete: true, lines: ledger }), appendLine: (_path, row) => { ledger.push(row as Row); },
       fixProgressJudge: async () => ({ verdict: "continue", reason: "the judge permits another round" }),
       readTaskContractRevision: () => "contract-A", readMainTip: async () => "a".repeat(40), behindMainByPr: new Map([[PR, 4]]),
-      updateBranch: async () => "updated",
+      updateBranch: async () => "updated" as const,
       arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => {}, claimFixAdmission: () => ({ admitted: true }),
       parkedPr: parked.host, readLiveState: read,
     };
