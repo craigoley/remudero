@@ -2674,12 +2674,10 @@ separate guarded task with an ownership check.
 
 ## Ops-record rewrite target trace
 
-This trace makes no runtime change. It records repository selection at
-`5c7ea460bba60873f02ed29fb2d7cb86cf254363`; line numbers below are from that checkout.
-The locally stored `origin/main` was one commit ahead when checked. The production machine
-judge now composes an ops snapshot and holds ops-only records, so the earlier public-only
-plan premise is obsolete. This section proposes operator decisions; it grants no new
-authority to judge, rewrite or publish an ops record.
+The original trace records repository selection at `5c7ea460bba60873f02ed29fb2d7cb86cf254363`.
+W1-T18187 updates the garden trace and the holding-repository citation. The production
+machine judge composes an ops snapshot and holds ops-only records. The operator rulings
+below concern that judge's eligibility and rewrite behavior.
 
 ### Trace
 
@@ -2692,13 +2690,12 @@ validation `codeRoot` and the owner/repo used to open a PR serve different purpo
 | `src/lib/plan-destination.ts:67`, `planDestinationRepository` | Reads the host's named repository and derives its checkout, independently of enabled kinds. An empty `kinds` list still names the ops catalog for readers and existing-file writers. |
 | `src/lib/plan-destination.ts:110`, `resolvePlanDestination` | For a **new** file: absent host file gives `off`; an unlisted kind gives `not_listed`; both return the caller's public repository. A listed kind gives `destination`; malformed or unreadable configuration gives `unreadable` with no repository. |
 | `src/lib/plan-destination.ts:134`, `resolvePlanDestinationForTarget` | Compares the target supplied by a product lane with the instance's own identity. A different product target gives `another_repository` and keeps that target; failure to read the instance identity gives `unreadable`. |
-| `src/run-task.ts:28024`, `gardenTaskDestination`; caller `daemonGardenWorkspace` at `28010` | Resolves kind `task` from the host switch. Only `destination` and `unreadable` become `taskDestination`; `off` and `not_listed` leave it absent. The caller supplies the public root and identity. |
-| `src/run-task.ts:27695`, `gardenCheckoutAsync` | Opens a worktree of `opts.repoDir` at `origin/main`. Its landing callback at `27711` passes either the selected destination root/identity or `opts.repoDir` and `opts.owner`/`opts.repo` to shared landing. The reservation branch at `27702` also uses the selected identity for task-files-only gardens. |
-| `src/run-task.ts:27778`, `gardenLandTarget` | No `taskDestination` means `own`. With a destination, task-shard paths absent from this workspace's `HEAD` by `git cat-file -e HEAD:<path>` are classified as new. All absent selects destination; all present selects own; a mixture refuses. An unreadable destination refuses when new paths need it. This tests path presence, not the record's holding catalog. |
-| `src/run-task.ts:27804`, `sealedTaskFileInputs` | Requires each file to exist physically in the workspace. The same HEAD absence test distinguishes edits from new files; an absent path is accepted only with `newFiles`, then produces `newFile: true`. `gardenLandSteps` supplies that flag from task-files-only mode, not from catalog ownership. In the public garden both tests are against public HEAD; in an ops workspace they are against ops HEAD. |
-| `src/run-task.ts:27880`, `gardenLandSteps` | Selects the target before sealed landing. Shared landing receives that target; otherwise it calls the destination path or `gardenCommitAndOpen` with the caller's identity. Some task-files-only inputs refuse rather than falling through to an own PR. |
-| `src/run-task.ts:27912`, `gardenLandInDestination` | Opens the destination checkout, transfers the files and commits there. Validation reads public code via `codeRoot`; the PR still uses the destination identity. |
-| `src/run-task.ts:27936`, `gardenCommitAndOpen` | Pushes to that checkout's origin. The REST PR call at `27978` and `createPlanPrRest` at `27979` use its `to.owner` and `to.repo` arguments. Preflight can refuse before push; selecting a repository is not proof that a PR lands. |
+| `src/run-task.ts:26980`, `gardenTaskDestination`, called by `daemonGardenWorkspace` at `26966` | Reads the host switch for new task files and supplies `taskCatalogs` for existing-record lookup. Only `destination` and `unreadable` set `taskDestination`. The catalog sources are supplied even when `task` is unlisted. |
+| `src/run-task.ts:26492`, `gardenCheckoutAsync` | Opens a worktree of `opts.repoDir` at `origin/main`. The landing callback resolves shard catalogs before selecting a landing target. The new-file destination controls the reservation branch for task-files-only gardens. |
+| `src/run-task.ts:26609`, `gardenShardCatalogs`, and `gardenLandTarget` at `26670` | Resolves records by ID through the public plan and the named ops catalog. Existing edits use their holding catalog, new files use the kind switch, and one landing call that spans two repositories is refused before staging. |
+| `src/run-task.ts:26724`, `sealedTaskFileInputs`, and `gardenLandSteps` at `26806` | For an ops edit, the garden reads the base blob from the bound ops commit and passes it and the ops target into shared landing. Public edits use their public base. A standalone PR uses the destination checkout or the caller's checkout and identity. |
+| `src/run-task.ts:26855`, `gardenLandInDestination` | Opens the destination checkout, checks the bound base, transfers the files and commits there. Validation reads public code via `codeRoot`, and the PR uses the destination identity. |
+| `src/run-task.ts:26893`, `gardenCommitAndOpen` | Runs preflight before pushing to the selected checkout's origin. The REST PR call uses the selected owner and repository. |
 | `src/run-task.ts:38196`, `productionMachineFilingJudgePorts`; `plan` at `38231` | Reads the committed public plan at `mainSha` through `loadPlanAtRefAsync` and anchors public `sourcePath` values at public `opts.repoRoot`. This loader reads the monolith **and committed shards**. It then calls `machineJudgeComposedPlan`; it does not read only the committed public monolith. The default ops producer is the named repository's pinned snapshot reader, not just an injected fixture. |
 | `src/lib/machine-filing-judge.ts:885`, `machineJudgeComposedPlan`; `runMachineFilingJudge` filter at `1521` | Composes the public plan with an ok ops snapshot, removes ops-only `sourcePath` values and returns their held IDs. The production factory supplies those through `opsHeld` at `src/run-task.ts:38221`; the pass excludes them before judging or landing. A refused snapshot leaves the public plan and a refusal code. |
 | `src/run-task.ts:38324`, `productionMachineFilingJudgePorts.openWorkspace`; `openOpsWorkspace` at `38333` | The first opens public `opts.repoRoot` with the garden destination switch. The second opens the named ops checkout regardless of kinds, with public validation code. Its existence does not make held ops records eligible: the production factory sets landing-group `ops.ids` to an empty set at `38243`. |
@@ -2710,19 +2707,16 @@ validation `codeRoot` and the owner/repo used to open a PR serve different purpo
 | `src/lib/sweep.ts:4235`, `taskFilesLandingOpts`; parked-PR `readTaskShard` at `7052`, `landTaskFiles` at `7092` | The parked-PR remedy reads through `taskFileRepository`, retains its target, checks for stale ops edits and calls `landTaskFilesAsync(target.checkoutDir, ..., taskFilesLandingOpts(target))` at `7095`. Options preserve target identity and select validation code separately. New held-task filing still has its own kind-based resolver at `7047`. |
 | `src/lib/plan-pr-emitter.ts:611`, `createPlanPrRest`; `planPrReviewInvocation` at `627` | The emitter takes owner and repo from its caller and chooses no repository itself. Review invocation carries the supplied destination identity in `--repo` and uses the full URL for destination PRs. `preflightCodeRoot` at `689` selects validation code, not the PR repository. |
 | `src/lib/plan-task-move.ts:388`, `movePlanTask`, write step at `502` | `planned.repository` selects public or ops repository, root, pinned parent and base branch. Those derive from the move's explicit public/ops inputs. Ops preflight receives the public code root; that does not change the selected write repository. |
-| `docs/operator-guide.md:879`, holding-repository promise | Says a changed file is always edited in the repository that holds it and recommends retaining the named host file with empty `kinds`. That promise is stronger than the garden's kind-based routing alone. |
+| `docs/operator-guide.md:904`, holding-repository promise | Says a changed file is edited in the repository that holds it and recommends retaining the named host file with empty `kinds`. |
 
 ### Hypotheses
 
-Fixture evidence below is from this checkout. All runs use Node's TAP reporter and
-`--import tsx --import ./test/setup/tmp-hygiene.ts`; multi-file runs use
-`--test-concurrency=1`. Git origins/workspaces are private fixtures; GitHub writes and
-preflight verdicts in the garden suite are fakes. Their success proves routing under those
-ports, not acceptance by the real public-catalog admission gate.
+The fixture runs use Node's TAP reporter and `--import tsx --import ./test/setup/tmp-hygiene.ts`.
+Multi-file runs use `--test-concurrency=1`. The garden fixture measures routing against private
+Git origins with fake GitHub endpoints and preflight verdicts.
 
-The production composition suite completed with `# tests 5`, `# pass 5`, `# fail 0` and
-`# cancelled 0`. The other three suites named below completed together with `# tests 20`,
-`# pass 20`, `# fail 0` and `# cancelled 0`; both runner processes exited 0.
+In the original trace, the production composition suite passed all five tests. The three
+companion suites passed 20 tests together. Both runners exited 0.
 
 - **H1 — REFUTED.** The hypothesis was that the machine judge plan port reads only the
   committed public monolith at public `repoRoot`, anchors every source there, and never sees
@@ -2735,32 +2729,14 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   composition; the production default producer is traced above, not measured against a
   live private catalog. Commit `33074d9bc4c5f7614f1c93e5973a327d62f2f7d4` introduced this
   composed-plan/ops-held behavior; this is local history evidence, not a GitHub merge query.
-- **H2 — OBSERVED under fixture ports (W1-T18612).** Observed landing repository, kinds off
-  (`kinds: []`): the public repository `acme/remudero`. The edit to existing ops record
-  `W1-T90002` (present only in the ops origin, absent from public HEAD) opened pull request
-  `https://github.com/acme/remudero/pull/701` on a public branch `plan-garden-<epochMs>`; the
-  ops origin gained no branch. Same result with sealed landing on and off. Kinds on
-  (`kinds: ["task"]`): no repository took it. The garden refused with
-  `the cause fixture:W1-T90002 is already filed as W1-T90002, which is open`, opened no pull
-  request and pushed no branch to either origin (both stayed `main` only), sealed on and off.
-  Probe: a scratch test, not committed and deleted afterwards, copying the `world` fixture of
-  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts`; it wrote an
-  edited `plan/tasks.d/W1-T90002-fixture.yaml` into a `gardenCheckoutAsync` workspace of the
-  public clone and called `ws.land` for each of the four kinds/sealed combinations (4 tests,
-  `# pass 4`). GitHub and preflight were that fixture's fakes. Earlier conditional reading, kept
-  for the record: Conditional source behavior:
-  an ops path materialized in a public garden but absent from public HEAD is “new” to
-  `gardenLandTarget`. With task enabled it selects destination; with task unlisted,
-  including `kinds: []` (kinds-off), absent `taskDestination` selects own/public. That does
-  not prove it passes sealed-input or preflight checks. The existing garden fixture
-  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts` exercises
-  destination routing for a genuinely new path (criterion 1), public edits (criterion 2),
-  mixed-path refusal and switch changes (criterion 6). The resolver fixture
-  `test/plan/one-resolver-names-the-repository-that-takes-a-new-plan-file.test.ts`, criterion 3,
-  exercises the empty list and confirms the repository remains named for readers. Neither
-  fixture supplies an existing ops edit to the public garden. A full current-judge run of
-  that scenario cannot reach landing: the production producer holds ops-only records and
-  removes their source paths. No other production producer of that input was established.
+- **H2 — VERIFIED under fixture ports (W1-T18187 criteria 1–3).** With the ops repository
+  named and `kinds: []`, the production garden uses catalog lookup to identify an edit to
+  an ops-held shard from a public worktree. Criterion 1 verifies that the edited shard is
+  pushed to the ops origin through shared landing, with no public branch or pull request.
+  Criterion 2 submits both edits in one batch, observes the single-call refusal, then lands
+  the edits in two passes with one push and one pull request per origin. Criterion 3 verifies
+  that a new task file still goes to the public origin. The fixture uses two real Git origins
+  and fakes the GitHub endpoints and preflight. [Two-origin garden fixture](../test/gardeners/two-origin-garden-proof-an-ops-held-task-record-edit-lands-in-its-holdin.test.ts)
 - **H3 — REFUTED as a description of the current judge.** The first ruled record's root
   is saved for subsequent pin checks; it does not select a mixed batch's write workspace.
   `test/plan/the-machine-filing-judge-judges-ops-catalog-records.test.ts`,
@@ -2771,19 +2747,11 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   production-port fixture separately proves ops records never enter that mixed landing.
   The garden fixture's mixed new/existing-path refusal is real, but is a different claim
   from a production mixed-catalog judge batch being refused and reported unlanded.
-- **H4 — OBSERVED as a contradiction with kinds off under the same probe (W1-T18612).** The
-  observed landing repository with kinds off was the public one, which breaks the promise that
-  an edit lands in the repository that holds the file; with kinds on the edit was refused, not
-  landed in its holding repository either. Both observations come from the H2 probe above, via a
-  fixture-supplied ops edit; no production producer of that input is established, so this is
-  not a reported production wrong-repository landing. Earlier reading, kept for the record: The holding-repository promise is
-  present verbatim at lines 879–883. H2's conditional kinds-off routing would conflict
-  with it if a producer sent an ops edit through the public garden and it passed admission.
-  The fixtures above establish the component decisions, not that full path. The current
-  production judge holds the record, and the lower-level ops-workspace fixture instead
-  preserves its holding repository with kinds off. A fixture demonstrating an actual
-  production producer of the contradictory rewrite is therefore unavailable at this HEAD;
-  do not report an observed wrong-repository landing from these controls.
+- **H4 — HOLDING-REPOSITORY PROMISE VERIFIED** by the two-origin garden fixture in
+  W1-T18187 criteria 1 and 2. With `task` unlisted, the garden pushes each existing edit to
+  its holding repository. Criterion 3 verifies the separate rule for a new task file, which
+  still lands in public. Machine filing judge eligibility for ops-held tasks remains open
+  under R1.
 
 ### OPERATOR RULING
 
@@ -2816,9 +2784,6 @@ Draft only; nothing is filed by this trace. These are the work implied by the ru
    Reuse the parked-PR remedy's bound shard read, stale-edit check, target options and
    per-repository shared landing queue. Prove empty kinds, unlisted task, task enabled,
    unreadable catalog, public edits and separate mixed-catalog passes through that producer.
-4. Reconcile the holding-repository promise with the resulting behavior and replace H2/H4's
-   unverified status with fixture evidence. Reuse the existing two-origin garden fixtures
-   and production-port composition fixtures; retain admission and privacy checks.
 
 Adjacent tasks, **not dependencies**: W1-T403 (owner derivation via `resolveOwnerRepo`) and
 W1-T13165 (repository enrollment recon). This trace neither files work for them nor changes
