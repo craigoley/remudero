@@ -3790,9 +3790,9 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       holders: memory.holders,
       sample: async (holders) => {
         // W1-T13684: each holder in its own turn, a large one in slices, so the sample never holds the request loop.
-        const sample = await sampleServeMemorySliced(holders, {
+        const sample = { ...await sampleServeMemorySliced(holders, {
           usage: deps.serveMemory?.usage, headroom: deps.serveMemory?.headroom, workerHeaps: await readWorkerHeaps(liveThreads()),
-        });
+        }), uptime_s: Math.round(process.uptime()), ...(consoleSha === CONSOLE_SHA_UNKNOWN ? {} : { boot_head_sha: consoleSha }) };
         publishServe("serve-steady");
         const child = await readModel?.processMemory?.();
         return child ? { ...sample, child_processes: [child] } : sample;
