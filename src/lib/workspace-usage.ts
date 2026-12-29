@@ -13,7 +13,7 @@ export interface WorkspaceUsageSample {
   entries: number;
   durationMs: number;
   hostFreeBytes: number | null;
-  dependencyMethod: "borrowed-link" | "apfs-clone" | "private-copy" | "readonly-links" | "unrecorded" | "missing" | "unknown";
+  dependencyMethod: "borrowed-link" | "apfs-clone" | "private-copy" | "readonly-links" | "hardlink-copy" | "unrecorded" | "missing" | "unknown";
   reasons: string[];
   warning: "observed-generated-at-least-1GiB" | null;
 }
@@ -49,7 +49,8 @@ function dependencyMethod(root: string): WorkspaceUsageSample["dependencyMethod"
       const bytes = Buffer.alloc(65537), size = readSync(fd, bytes, 0, bytes.length, 0);
       if (size === bytes.length) return "unknown";
       const method: unknown = (JSON.parse(bytes.subarray(0, size).toString("utf8")) as { method?: unknown }).method;
-      return method === "apfs-clone" || method === "private-copy" || method === "readonly-links" ? method : "unknown";
+      return method === "apfs-clone" || method === "private-copy" || method === "readonly-links" ||
+        method === "hardlink-copy" ? method : "unknown";
     } catch (error) {
       // An absent marker is unrecorded; an unreadable marker cannot establish a method.
       return (error as NodeJS.ErrnoException).code === "ENOENT" ? "unrecorded" : "unknown";
