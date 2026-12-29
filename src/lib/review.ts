@@ -16,7 +16,7 @@ import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { basenameResolutionNote, listBaseTests, observeComputedPlacement, resolveTestPath, type TestPathResolution, type TestPathResolverGit } from "./test-path-resolver.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { targetProfileFor, targetProfiles, type SuiteRoot } from "./target-profiles.js";
-// Re-exported so a script already importing the proof dialect from here reaches the resolver through one import.
+// Re-export for scripts already importing the proof dialect here.
 export { resolveTestPath };
 import { AsyncLocalStorage } from "node:async_hooks";
 import { addAbortListener } from "node:events";
@@ -122,7 +122,7 @@ export interface ReviewDecisionDigestInput extends ReviewTaskNarrativeInput {
   headSha: string;
   diff: string;
   report: string;
-  /** The full implement report is material only when supplied: preserving omission keeps legacy digest identities stable, while a current worker refusal cannot replay a prior clean verdict. */
+  /** Include supplied implement reports: omission preserves legacy digests; worker refusals cannot replay clean verdicts. */
   implementationReport?: string;
   promisedFollowUpObservation?: PromisedFollowUpObservation;
   sharedReviewHistory?: { failureIds: readonly string[]; revision?: string };
