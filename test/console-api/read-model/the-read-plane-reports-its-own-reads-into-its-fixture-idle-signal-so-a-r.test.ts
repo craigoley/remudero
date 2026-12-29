@@ -6,6 +6,13 @@ import { startReadPlane } from "#src/lib/read-plane.js";
 type Facts = { prs: number[] };
 type Input = { facts: Facts; gate?: SharedArrayBuffer; workerError?: boolean };
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 const workerUrl = new URL(`data:text/javascript,${encodeURIComponent(`
   import { parentPort } from "node:worker_threads";
   parentPort.on("message", ({ generation, input }) => {
@@ -20,7 +27,7 @@ const workerUrl = new URL(`data:text/javascript,${encodeURIComponent(`
 `)}`);
 
 function fixture(inline: (input: Input) => Facts | Promise<Facts> = (input) => input.facts) {
-  const started = Promise.withResolvers<void>();
+  const started = deferred<void>();
   const plane = startReadPlane<Input, Facts>({
     workerUrl, workerInput: {}, inline,
     log: (step) => { if (step === "fixture.read_started") started.resolve(); },
@@ -68,8 +75,8 @@ test("W1-T19940 criterion 1: a read awaiting its worker holds the plane not idle
 test("W1-T19940 criterion 2: an inline fallback read is named fallback answered until it settles", { timeout: 5_000 }, async (t) => {
   for (const outcome of ["resolve", "reject"]) {
     await t.test(outcome, async (t) => {
-      const answer = Promise.withResolvers<Facts>();
-      const began = Promise.withResolvers<void>();
+      const answer = deferred<Facts>();
+      const began = deferred<void>();
       const { plane, idle } = fixture(() => { began.resolve(); return answer.promise; });
       t.after(async () => { answer.resolve({ prs: [] }); await plane.stop(); });
       const result = plane.read({ facts: { prs: [3] }, workerError: true });
