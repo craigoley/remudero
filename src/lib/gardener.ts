@@ -742,9 +742,9 @@ function gardenActionKey(action: GardenAction<string>): string {
   return gardenFindingKey(action) ?? `${action.class}:${action.target}`;
 }
 
-/** W1-T14640: the landed path that is `action`'s own task shard (`<target>-<slug>.yaml`), when the landing holds one. */
-function gardenActionShard(action: GardenAction<string>, paths: readonly string[]): string | undefined {
-  return paths.find((p) => /\.ya?ml$/.test(p) && (basename(p).startsWith(`${action.target}-`) || basename(p).replace(/\.ya?ml$/, "") === action.target));
+/** W1-T14640: the landed shard named for the target task or the draft's reserved id. */
+function gardenActionShard(target: string, paths: readonly string[]): string | undefined {
+  return paths.find((p) => /\.ya?ml$/.test(p) && (basename(p).startsWith(`${target}-`) || basename(p).replace(/\.ya?ml$/, "") === target));
 }
 
 /** W1-T14640: what a refused action's record is matched on: its shard's bytes in the planning checkout, or itself. */
@@ -787,15 +787,16 @@ function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPl
  */
 function attributeGardenRefusal<C extends string>(
   state: GardenState<C>, drafted: readonly GardenAction<C>[], paths: readonly string[], repoRoot: string, at: string,
-  refusal: { outcome: GardenLandingRefusedError["outcome"] | "lint"; text?: string; digest?: string; exact?: true },
+  refusal: { outcome: GardenLandingRefusedError["outcome"] | "lint"; text?: string; digest?: string; exact?: ExactGardenRefusal },
 ): { state: GardenState<C>; recorded: string[]; suspects?: string[] } {
   const keys = drafted.map(gardenActionKey);
   const suspects = state.refusedSuspects?.keys ?? [];
   const bisecting = keys.length > 0 && keys.every((k) => suspects.includes(k));
+  const shard = (a: GardenAction<C>) => refusal.exact?.shardsByFinding.get(gardenActionKey(a)) ?? gardenActionShard(a.target, paths);
   const record = (list: readonly GardenAction<C>[], digest?: string): GardenState<C> => {
     const next = { ...(state.refusedActions ?? {}) };
     for (const a of list) {
-      const path = gardenActionShard(a, paths);
+      const path = shard(a);
       next[gardenActionKey(a)] = { ...(path === undefined ? {} : { path }), blob: refusedActionBlob(repoRoot, a, path), ...(digest === undefined ? {} : { digest }), at };
     }
     return { ...state, refusedActions: next, ...(bisecting ? { refusedSuspects: undefined } : {}) };
@@ -804,14 +805,19 @@ function attributeGardenRefusal<C extends string>(
     if (refusal.outcome === "lint" && !bisecting) return { state, recorded: [] };
     return { state: record(drafted, refusal.digest), recorded: keys };
   }
-  const named = refusal.text === undefined ? [] : drafted.filter((a) => {
-    const path = gardenActionShard(a, paths);
-    return path !== undefined && refusal.text!.includes(path);
+  const named = drafted.filter((a) => {
+    const path = shard(a);
+    return path !== undefined && (refusal.exact?.paths.includes(path) ?? refusal.text?.includes(path));
   });
   // W1-T14657: the plan-PR preflight named these paths itself, so naming every drafted shard is a verdict, not a guess.
-  if (named.length > 0 && (refusal.exact === true || named.length < drafted.length)) return { state: record(named), recorded: named.map(gardenActionKey) };
+  if (named.length > 0 && (refusal.exact !== undefined || named.length < drafted.length)) return { state: record(named), recorded: named.map(gardenActionKey) };
   if (bisecting || refusal.outcome === "repeat") return { state: { ...state, refusedSuspects: { keys, at } }, recorded: [], suspects: keys };
   return { state, recorded: [] };
+}
+
+interface ExactGardenRefusal {
+  paths: readonly string[];
+  shardsByFinding: ReadonlyMap<string, string>;
 }
 
 /** W1-T14640: a landing of `drafted` opened or waits: none of its actions is refused or suspect any longer. */
@@ -1763,8 +1769,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   let refusalText: string | undefined;
   // W1-T14657: the actions a preflight-refused landing named, which the landing's other paths must not clear.
   let preflightRefused: string[] = [];
-  const attribute = (outcome: GardenLandingRefusedError["outcome"] | "lint", digest?: string, exact?: true): string[] => {
-    const attributed = attributeGardenRefusal(state, drafted.actions, landingPaths, deps.repoRoot, clock.iso(), { outcome, text: refusalText, digest, ...(exact ? { exact } : {}) });
+  const attribute = (outcome: GardenLandingRefusedError["outcome"] | "lint", digest?: string, exact?: ExactGardenRefusal): string[] => {
+    const attributed = attributeGardenRefusal(state, drafted.actions, landingPaths, deps.repoRoot, clock.iso(), { outcome, text: refusalText, digest, exact });
     if (attributed.recorded.length > 0 || attributed.suspects) deps.log(`${spec.name}.garden_refusal_attributed`, { refused: attributed.recorded, suspects: attributed.suspects ?? null });
     state = attributed.state;
     return attributed.recorded;
@@ -1822,13 +1828,20 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
           // whatever the landing's other paths did: no bisection, and no filing-failure streak for a check working.
           const refusals = isGardenLandRefused(landed) ? landed.refused : isGardenLandWaiting(landed) ? landed.refused ?? [] : [];
           if (refusals.length > 0) {
-            refusalText = refusals.map((r) => r.path).join("\n");
-            deps.log(`${spec.name}.garden_landing_preflight_refused`, { paths: refusals.map((r) => r.path), task_ids: [...new Set(refusals.flatMap((r) => r.task_ids ?? []))], landed: prUrl ?? waiting?.paths ?? [] });
+            const paths = refusals.map((r) => r.path);
+            deps.log(`${spec.name}.garden_landing_preflight_refused`, { paths, task_ids: [...new Set(refusals.flatMap((r) => r.task_ids ?? []))], landed: prUrl ?? waiting?.paths ?? [], refusals });
+            // A new shard is named for its reserved id, while the action targets the finding's origin.
+            const refusedShards = paths.filter((p) => landingPaths.includes(p) && isTaskFile(p));
+            const shardsByFinding = new Map<string, string>();
+            for (const [id, finding] of gardenHeldIds.get(ws)?.findings ?? []) {
+              const path = gardenActionShard(id, refusedShards);
+              if (path !== undefined) shardsByFinding.set(finding, path);
+            }
             const before = state;
-            preflightRefused = attribute("not_opened", undefined, true);
+            preflightRefused = attribute("not_opened", undefined, { paths, shardsByFinding });
             if (state !== before) writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
             if (prUrl === undefined && waiting === undefined && preflightRefused.length > 0) {
-              unfiled = `the plan-PR preflight refused ${refusals.map((r) => r.path).join(", ")}`;
+              unfiled = `the plan-PR preflight refused ${paths.join(", ")}`;
               settled = true;
               deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: null, awaiting: state.pending?.prUrl ?? null, landing_refused: true });
               return { ran: true, plan: drafted, scorecard };
