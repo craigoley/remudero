@@ -32,6 +32,56 @@ import { assertLiveWriteAllowed, LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedErro
 /** PRIMARY CONTROL: every GitHub CLI invocation gets a wall-clock ceiling unless a caller narrows it. */
 export const DEFAULT_GH_CALL_TIMEOUT_MS = 60_000;
 
+// gh api --slurp first shipped in https://github.com/cli/cli/releases/tag/v2.48.0.
+export const GH_MINIMUM_VERSION = { version: "2.48.0", flag: "--slurp" } as const;
+
+/** What `gh --version` said: `unknown` with its reason, or the version. */
+export interface GhVersionReading { version: string; reason: string; }
+let ghVersionReading: Promise<GhVersionReading> | undefined;
+let ghVersionUnknownReported = false;
+
+class GhVersionRefusal extends RmdError {
+  constructor(found: string) {
+    super("github", 1,
+      `gh ${found} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
+    this.name = "GhVersionRefusal";
+  }
+}
+
+/** Unknown is recorded once and never treated as old; a known old version always refuses. */
+function checkGhVersionReading(reading: GhVersionReading): void {
+  if (reading.version === "unknown" && !ghVersionUnknownReported) {
+    ghVersionUnknownReported = true;
+    process.stderr.write(`gh version unknown: ${reading.reason}; continuing without a version refusal\n`);
+  }
+  const versionParts = reading.version.split(".").map(Number);
+  const minimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
+  const difference = versionParts.findIndex((part, index) => part !== minimumParts[index]);
+  const ghVersionOld = reading.version !== "unknown" && difference >= 0 &&
+    versionParts[difference] < minimumParts[difference];
+  if (ghVersionOld) throw new GhVersionRefusal(reading.version);
+}
+
+async function readGhVersion(): Promise<GhVersionReading> {
+  if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
+    return { version: "unknown", reason: "offline test sentinel" };
+  }
+  try {
+    const { stdout } = await execFileRouted("gh", ["--version"], { encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, maxBuffer: 4096 });
+    return { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(stdout)?.[1] ?? "unknown", reason: "unreadable version string" };
+  } catch (error) {
+    return { version: "unknown", reason: `version read failed (${String((error as NodeJS.ErrnoException).code ?? "no exit code")})` };
+  }
+}
+
+/** A runner (daemon, serve, sweep, fix) awaits this before its first gh call; the transport itself never asks, so a
+ *  command that is no runner works without it. The version is read once per process. */
+export async function requireGhVersion(): Promise<GhVersionReading> {
+  const reading = await (ghVersionReading ??= readGhVersion());
+  checkGhVersionReading(reading);
+  return reading;
+}
+
 const DEFAULT_GH_MAX_BUFFER = 1 << 24;
 
 export async function writeHandShipPullRequest(

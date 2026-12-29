@@ -15,17 +15,16 @@ import { join } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { readImprovementThread, readSavedImprovementSource } from "./improvement-thread.js";
 import { codeHealthRepositoryStateDir, readCodeHealthSnapshot, readCodeHealthCollectionFailure, readCodeHealthArtifactJson, improvementOutcomeStateDir } from "./code-health-store.js";
-import { codeqlSnapshot, reconcileCodeqlQualityProposals, type CodeqlFilingSnapshot } from "./codeql-quality-intake.js";
+import type { CodeqlFilingSnapshot } from "./codeql-quality-intake.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { GardenerDeps } from "./gardener.js";
 import type { GardenerOverseerPorts, OpportunityMeasurement, productionGardenerOverseerPorts } from "./gardener-overseer.js";
 import { ghJson, ghJsonAsync } from "./github-transport.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { loadProposalRegistry, parseProposalRegistryResult, proposalShardDir } from "./inbox.js";
+import { parseProposalRegistryResult, proposalShardDir } from "./inbox.js";
 import { INBOX_GARDENER_SOURCE_LIMITS } from "./inbox-gardener.js";
 import { readInboxGardenerFile } from "./inbox-retirement.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
-import { opportunityKey, openOpportunityIntakePorts, productionOpportunityIntakePorts, type OpportunityCandidate, type OpportunityIntakePorts, type OpportunityWork } from "./opportunity-intake.js";
+import { opportunityKey, type OpportunityCandidate, type OpportunityIntakePorts, type OpportunityWork } from "./opportunity-intake.js";
 import { loadCreditStore } from "./status.js";
 
 export type { OpportunityWindow, OpportunityMeasurement } from "./gardener-overseer.js";
@@ -234,7 +233,7 @@ export function reconcileOpportunityOutcomes(ports: OpportunityOutcomePorts): Op
   } finally { ports.dispose?.(); }
 }
 
-/** The daemon awaits workspace cleanup even when source reading or persistence fails. */
+/** Await port cleanup even when source reading or persistence fails. */
 export async function reconcileOpportunityOutcomesAsync(ports: OpportunityOutcomePorts): Promise<OpportunityOutcome[]> {
   try {
     if (!ports.readEvidenceAsync) return reconcileOpportunityOutcomes({ ...ports, dispose: undefined });
@@ -270,49 +269,25 @@ function readOutcomes(path: string, maxBytes?: number): OpportunityOutcome[] {
   }
 }
 
-function sourceFromText(text: string, proposalId: string, repo: string): OpportunitySource | undefined {
-  const line = text.split("\n").find((row) => row.startsWith("{") && row.includes('"observedAt"'));
-  if (!line) return undefined;
-  const candidate = JSON.parse(line) as OpportunityCandidate;
-  if (candidate.repo !== repo || !candidate.key || !candidate.population || !candidate.impact) throw new Error(`invalid opportunity source: ${proposalId}`);
-  return { candidate, proposalId, sourceIds: candidate.anchor ? [candidate.anchor] : [] };
-}
-
-function matchingTasks(work: OpportunityWork, source: OpportunitySource) {
-  const candidate = source.candidate;
-  return work.tasks.filter((t) => (t.repo === candidate.repo || t.repo === candidate.repo.split("/")[1]) &&
-    (t.origin === candidate.key || t.origin === opportunityKey(candidate) || t.note?.split("\n").includes(`Opportunity-Key: ${opportunityKey(candidate)}`)));
-}
-
-/** Acquire the daemon's asynchronous workspace before using the unchanged outcome evidence fold. */
-export async function openOpportunityOutcomePorts(garden: GardenerDeps,
-  deps: NonNullable<Parameters<typeof productionOpportunityOutcomePorts>[1]> = {},
-): Promise<OpportunityOutcomePorts> {
-  const intake = deps.intake ?? await openOpportunityIntakePorts(garden);
-  return productionOpportunityOutcomePorts(garden, { ...deps, intake });
-}
-
-/** Re-read source and runtime receipts on the admitted intake cadence; never change policy. */
-export function productionOpportunityOutcomePorts(garden: GardenerDeps, deps: Partial<
+/** Re-read saved improvement sources and their independent measurement evidence. */
+export function productionOpportunityOutcomePorts(garden: Pick<GardenerDeps, "stateDir" | "clock" | "log">, deps: Partial<
   Pick<GardenerOverseerPorts, "readRows"> & Pick<Parameters<typeof productionGardenerOverseerPorts>[0], "fetch">
 > & {
-  intake?: OpportunityIntakePorts;
+  intake: OpportunityIntakePorts;
   /** The managed follow-up owns only its central projection; native repository stores are read-only. */
   nativeStateDir?: string;
   evidenceStateDir?: string;
   improvementOnly?: boolean;
   mayPublish?: () => boolean;
   fetchImprovementAsync?: (args: string[]) => Promise<unknown>;
-} = {}): OpportunityOutcomePorts {
-  const intake = deps.intake ?? productionOpportunityIntakePorts(garden);
+}): OpportunityOutcomePorts {
+  const { intake } = deps;
   const clock = garden.clock ?? systemClock;
   const fetch = deps.fetch ?? ghJson;
   const path = join(garden.stateDir, "opportunity-outcomes.json");
   const nativeStateDir = deps.nativeStateDir ?? garden.stateDir, evidenceStateDir = deps.evidenceStateDir ?? garden.stateDir;
-  const registryPath = join(nativeStateDir, "inbox-proposals.json");
   let work: OpportunityWork;
   let nativeSourceUnavailable = false;
-  let rows: Record<string, unknown>[];
   const sources = new Map<string, OpportunitySource>();
   const previousOutcomes = new Map<string, OpportunityOutcome>();
   // PRIMARY CONTROL: bounded new evidence reads on the existing admitted gardener pass.
@@ -362,7 +337,7 @@ export function productionOpportunityOutcomePorts(garden: GardenerDeps, deps: Pa
       ...(measurement.merges?.[0] ? { pr: { ...measurement.merges[0], repo: intake.repo } } : {}) };
   }
   return {
-    clock, dispose: intake.dispose,
+    clock,
     readSources: () => {
       const previous = readOutcomes(path, deps.improvementOnly ? OPPORTUNITY_EVIDENCE_MAX_BYTES : undefined);
       if (deps.improvementOnly && projectGardenerOpportunityEvidence(previous, intake.repo, clock).state !== "reported") throw new Error("The saved improvement projection is invalid.");
@@ -376,30 +351,6 @@ export function productionOpportunityOutcomePorts(garden: GardenerDeps, deps: Pa
         if (!deps.improvementOnly || previous.length === 0) throw error;
         nativeSourceUnavailable = true;
         return [...sources.values()];
-      }
-      if (!deps.improvementOnly) {
-      for (const [text, id] of [
-        ...work.proposals.map((p) => [p.summary, p.id]),
-        ...work.tasks.map((t) => [t.prompt ?? "", t.origin ?? t.id]),
-        ...work.feedback.map((f) => [f.raw, f.submission_key ?? f.id]),
-      ]) {
-        const source = sourceFromText(text!, id!, intake.repo);
-        if (source && !sources.has(opportunityKey(source.candidate))) sources.set(opportunityKey(source.candidate), source);
-      }
-      for (const proposal of work.proposals) {
-        if (!proposal.id.startsWith("codeql-quality:")) continue;
-        const snapshot = codeqlSnapshot(proposal);
-        const ruleId = snapshot?.ruleId ?? proposal.id.slice("codeql-quality:".length);
-        const ids = snapshot?.alertNumbers ?? [...proposal.summary.matchAll(/#([0-9]+)/g)].map((m) => m[1]!);
-        const key = `${intake.repo}/${proposal.id}`;
-        const prior = sources.get(key);
-        if (prior?.codeql && matchingTasks(work, prior).length) continue;
-        sources.set(key, { proposalId: proposal.id, sourceIds: ids, codeql: snapshot ?? { proposalId: proposal.id, ruleId, alertNumbers: ids }, candidate: {
-          source: "codeql-quality", repo: intake.repo, key: proposal.id, observedAt: clock.iso(), anchor: `https://github.com/${intake.repo}/security/code-scanning`,
-          availability: "available", freshness: "fresh", population: { affected: ids.length, denominator: ids.length, unit: "filed alerts" },
-          impact: { value: ids.length, unit: "open quality alerts" }, remedy: proposal.summary, authority: "machine", related: {},
-        } });
-      }
       }
       for (const proposal of work.proposals) {
         const saved = proposal.improvement;
@@ -423,29 +374,6 @@ export function productionOpportunityOutcomePorts(garden: GardenerDeps, deps: Pa
           impact: { value: 1, unit: "targeted rule findings" }, remedy: improvement.expectedEffect, authority: "operator", related: {},
         } });
       }
-      const pins = [...sources.values()].filter((s) => s.codeql && matchingTasks(work, s).length).map((s) => s.codeql!);
-      let scannerSha: string | undefined;
-      if ([...sources.values()].some((s) => s.codeql)) {
-        const analyses = fetch(["api", `repos/${intake.repo}/code-scanning/analyses?per_page=100`]) as Array<{ tool: { name: string }; commit_sha: string; ref: string }>;
-        scannerSha = analyses.find((a) => a.tool.name.toLowerCase() === "codeql" && a.ref === "refs/heads/main")?.commit_sha;
-        for (const s of sources.values()) {
-          if (s.codeql && !pins.includes(s.codeql)) s.codeql = { ...s.codeql, scannerSha };
-        }
-      }
-      if (pins.length) {
-        const read = intake.readCodeql();
-        if (!read.ok) throw new Error(`CodeQL drift unavailable: ${read.error}`);
-        reconcileCodeqlQualityProposals(registryPath, read.alerts, work.feedback, { ratified: pins, scannerSha });
-        for (const proposal of loadProposalRegistry(registryPath)) {
-          const snapshot = codeqlSnapshot(proposal);
-          if (snapshot && proposal.id.includes(":delta:") && !sources.has(`${intake.repo}/${proposal.id}`)) {
-            const parent = [...sources.values()].find((s) => s.codeql?.ruleId === snapshot.ruleId);
-            if (!parent) throw new Error(`delta source unavailable: ${proposal.id}`);
-            sources.set(`${intake.repo}/${proposal.id}`, { ...parent, proposalId: proposal.id, sourceIds: snapshot.alertNumbers, codeql: snapshot, candidate: { ...parent.candidate, key: proposal.id, observedAt: clock.iso(), remedy: proposal.summary, population: { ...parent.candidate.population, affected: snapshot.alertNumbers.length }, impact: { ...parent.candidate.impact, value: snapshot.alertNumbers.length } } });
-          }
-        }
-      }
-      rows = deps.readRows ? deps.readRows() : readLedgerUnionRecordsSync(garden.stateDir, { pattern: /"step":"(gardener_overseer\.effect_verdict|ratify\.approved)"/ }).rows;
       return [...sources.values()].sort((a, b) => (a.effectCheckedAt ?? "").localeCompare(b.effectCheckedAt ?? ""));
     },
     readEvidenceAsync: deps.fetchImprovementAsync ? async source => {
@@ -472,31 +400,7 @@ export function productionOpportunityOutcomePorts(garden: GardenerDeps, deps: Pa
         while (!next.done) next = evidence.next(readImprovementApi(next.value));
         return next.value;
       }
-      const tasks = matchingTasks(work, source);
-      if (tasks.length > 1) throw new Error("ambiguous ratified task join");
-      const task = tasks[0];
-      if (!task) return {};
-      const filing = rows.find((r) => r.step === "ratify.approved" && r.task_id === source.proposalId);
-      const result: OpportunityEvidence = { task: { id: task.id, repo: intake.repo, key: source.candidate.key, filedAt: typeof filing?.ts === "string" ? filing.ts : undefined } };
-      const credit = loadCreditStore(join(nativeStateDir, "merge-credit.json"))[task.id];
-      if (credit === undefined) return result;
-      const entry = [credit.trailer, credit["head-branch"]].find((e) => e?.prState === "MERGED" && credit.invalidated?.[e.source] === undefined);
-      if (!entry) return result;
-      const pr = fetch(["api", `repos/${intake.repo}/pulls/${entry.prNumber}`]) as { merged: boolean; html_url: string; merged_at: string; merge_commit_sha: string; head: { sha: string }; base: { repo: { full_name: string } } };
-      if (!pr.merged) throw new Error("credited PR is not merged");
-      if (entry.prUrl !== pr.html_url) throw new Error("credited PR repository or URL changed");
-      result.pr = { taskId: task.id, repo: pr.base.repo.full_name, url: pr.html_url, headSha: pr.head.sha, mergeSha: pr.merge_commit_sha, mergedAt: pr.merged_at };
-      const pages = fetch(["api", `repos/${intake.repo}/deployments?sha=${pr.merge_commit_sha}&per_page=100`, "--paginate", "--slurp"]) as Array<Array<{ id: number; sha: string }>>;
-      for (const deployment of pages.flat()) {
-        const statuses = fetch(["api", `repos/${intake.repo}/deployments/${deployment.id}/statuses?per_page=100`]) as Array<{ state: string; created_at: string }>;
-        const status = statuses[0];
-        if (status?.state !== "success") continue;
-        result.deployment = { repo: intake.repo, revision: deployment.sha, at: status.created_at, receipt: `https://github.com/${intake.repo}/deployments/${deployment.id}` };
-        break;
-      }
-      const effect = rows.findLast((r) => r.step === "gardener_overseer.effect_verdict" && r.pr_url === pr.html_url && r.opportunity_measurement);
-      if (effect) result.measurement = { ...effect.opportunity_measurement as OpportunityMeasurement, verdict: effect.verdict as "credit" | "debit" };
-      return result;
+      throw new Error("This follow-up accepts saved improvements only.");
     },
     save: (outcomes) => {
       const body = JSON.stringify(outcomes, null, 2) + "\n";
@@ -581,9 +485,7 @@ export async function reconcileManagedImprovementEffects(input: {
       };
       const nativeStateDir = join(options.controlRoot, "state");
       const registryPath = join(nativeStateDir, "inbox-proposals.json");
-      const forbidden = (): never => { throw new Error("Improvement follow-up is read-only and cannot draft, file, or open a workspace."); };
-      const intake: OpportunityIntakePorts = { repo: scope.repository, clock, standingDebtAnchor: "", readStandingDebt: forbidden,
-        readCodeql: forbidden, readFriction: forbidden, riskJudge: async () => forbidden(), fileCandidate: async () => forbidden(), stageProposal: forbidden,
+      const intake: OpportunityIntakePorts = { repo: scope.repository,
         readWork: () => {
           let text: string;
           try {
@@ -592,14 +494,14 @@ export async function reconcileManagedImprovementEffects(input: {
             // Inbox creates its registry on the first proposal, not on instance registration.
             // Missing native state or shards without their mirrored blob remain failures.
             if ((error as NodeJS.ErrnoException).code !== "ENOENT" || readdirSync(nativeStateDir).includes(basename(proposalShardDir(registryPath)))) throw error;
-            return { proposals: [], tasks: loadPlan(options.planPath!).tasks, prs: [], mergedKeys: [], feedback: [] };
+            return { proposals: [], tasks: loadPlan(options.planPath!).tasks };
           }
           const parsed = parseProposalRegistryResult(text);
           if (parsed.kind !== "ok" || parsed.proposals.some(p => !p || typeof p.id !== "string" || typeof p.summary !== "string" || !Array.isArray(p.evidenceAnchors))) throw new Error("The native planning registry is unavailable or invalid.");
           const improvements = parsed.proposals.filter(p => p.improvement !== undefined);
           // The pass follows saved improvements; unrelated native producers do not consume its cap.
           if (improvements.length > 512) throw new Error("The saved improvements exceed this evidence pass's bounded population.");
-          return { proposals: improvements, tasks: loadPlan(options.planPath!).tasks, prs: [], mergedKeys: [], feedback: [] };
+          return { proposals: improvements, tasks: loadPlan(options.planPath!).tasks };
         } };
       const log: GardenerDeps["log"] = (step, fields) => {
         if (step === "opportunity_outcome.effect_observed") {
@@ -609,8 +511,8 @@ export async function reconcileManagedImprovementEffects(input: {
           input.log(step, observed);
         } else input.log(step, fields);
       };
-      const ports = productionOpportunityOutcomePorts({ stateDir: scope.stateDir, repoRoot: input.repoRoot, clock, log, openWorkspace: forbidden },
-        { intake, fetchImprovementAsync: boundedFetch, readRows: () => [], nativeStateDir, evidenceStateDir: input.stateDir, improvementOnly: true, mayPublish: owns });
+      const ports = productionOpportunityOutcomePorts({ stateDir: scope.stateDir, clock, log },
+        { intake, fetchImprovementAsync: boundedFetch, nativeStateDir, evidenceStateDir: input.stateDir, improvementOnly: true, mayPublish: owns });
       const outcomes = await reconcileOpportunityOutcomesAsync(ports);
       if (!outcomes.some(row => row.state === "unavailable")) publishedScopes++;
     } catch (error) {

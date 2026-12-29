@@ -708,6 +708,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T13470: a capture once per head and check id, an escalation once per head; archived, each would repeat.
   "security.codeql_configuration_warning_captured",
   "security.codeql_configuration_warning_escalated",
+  "security.codeql_summary_wording_captured",
+  "security.codeql_summary_wording_escalated",
   "security.producer_redispatched", // W1-T13787: keep recent claims live; older claims are read from rotations.
   "automerge.rearmed_after_disarm",
   "automerge.rearm_exhausted",
@@ -830,6 +832,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.pass",
   "sweep.summary",
   "sweep.disposed",
+  "sweep.repeat_escalated",
   "sweep.merge_probe", // W1-T9578: exact head/main conflict evidence selects the regeneration route.
   "sweep.conflict_regenerated", // W1-T9578: retain the once-per-(head, main) attempt receipt.
   "sweep.coverage_ledger_cancel.claimed", // W1-T17017: the sweep's once-per-head coverage-ledger-cancellation remedy claim.

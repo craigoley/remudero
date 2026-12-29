@@ -18,7 +18,7 @@ import { maintenanceRetryDueAt, repositoryMaintenanceRunning } from "../../lib/o
 import { startedProcessStillRunning } from "../../lib/started-processes.js";
 import { GATEWAY_FETCH_TIMEOUT_MS, setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../lib/sweep.js";
-import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
+import { requireGhVersion, ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -143,6 +143,7 @@ import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.j
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
 import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { latestViewRetirementReport } from "../../lib/view-retirement-gate.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
@@ -1249,6 +1250,7 @@ export function daemonHoldRelease(o: {
       const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
       return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
     },
+    viewRetirement: (task) => latestViewRetirementReport(dirname(o.ledgerPath), task),
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
     report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
@@ -2087,6 +2089,7 @@ export async function daemonCommand(
     writeSyncLine(2, "rmd daemon: --shadow-ops-catalog takes <owner>/<name>\n" + USAGE);
     return 2;
   }
+  await requireGhVersion();
   const allowStale = rest.includes("--allow-stale");
   const maxIdx = rest.indexOf("--max");
   const pollIdx = rest.indexOf("--poll-ms");
