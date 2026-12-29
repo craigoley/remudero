@@ -1020,12 +1020,19 @@ interface GardenState {
   pagesClear: Record<string, string>;
 }
 
-/** W1-T13410: the install clone of one host, as its newest beats read. */
+interface CloneGcEpisode {
+  reason: string;
+  /** The beat time at which this gc reason was first seen. */
+  since: string;
+  escalatedAt?: string;
+}
+
+/** The install clone and mounted trees of one host, as its newest beats read. */
 interface CloneEpisode {
   beatTs: string;
   refs?: { count: number; first: string; escalatedAt?: string };
-  /** `since` is the beat time at which this gc reason was first seen. */
-  gc?: { reason: string; since: string; escalatedAt?: string };
+  gc?: CloneGcEpisode;
+  trees?: Record<string, CloneGcEpisode>;
 }
 
 /** BACKSTOP: six beats, so a gc.log that the next automatic gc clears raises nothing. */
@@ -1230,7 +1237,7 @@ function cloneRefsDetail(host: string, installDir: string, beatTs: string, count
   ].join("\n");
 }
 
-/** One episode per host for refs that name a missing object, and one for a gc.log that stays (W1-T13410). */
+/** Observe install-clone refs and gc.log episodes on the trees named in the beat. */
 function observeCloneHealth(state: GardenState, host: string, payload: Record<string, string>, ports: HostResourcePorts, clock: Clock): void {
   const beatTs = payload["beat_ts"];
   const beatMs = Date.parse(beatTs ?? "");
@@ -1262,8 +1269,45 @@ function observeCloneHealth(state: GardenState, host: string, payload: Record<st
       }
     }
   }
+  const treeRows = Object.entries(payload).filter(([key]) => key.startsWith("gc_tree_"));
   const gcVerdict = payload["gc_verdict"];
-  if (gcVerdict?.startsWith("DISABLED")) {
+  if (treeRows.length > 0) {
+    for (const [, row] of treeRows) {
+      const reading = /^(\/.*?) mounters=\S* verdict=(?:ok|first-seen|UNHEALTHY) source=\S* (.*)$/.exec(row);
+      if (!reading) continue;
+      const [, tree, fields] = reading;
+      const persistent = /(?:^| )persistent=(\S+)/.exec(fields)?.[1];
+      if (persistent === undefined) continue;
+      if (!persistent.split(",").includes("gc.log")) {
+        if (next.trees?.[tree]) {
+          delete next.trees[tree];
+          ports.log(`${HOST_RESOURCE}.clone_gc_recovered`, { host, ts: beatTs, source: "gc_tree", tree });
+        }
+        continue;
+      }
+
+      const reason = / gc_log_reason=(.*)$/.exec(fields)?.[1] ?? "none";
+      const trees = (next.trees ??= {});
+      const prior = trees[tree];
+      const gc = (trees[tree] = prior?.reason === reason ? prior : { ...prior, reason, since: beatTs });
+      if (!gc.escalatedAt && ports.escalate && beatMs - Date.parse(gc.since) >= CLONE_GC_RAISE_AFTER_MS) {
+        const treeId = createHash("sha256").update(tree).digest("hex").slice(0, 12);
+        const logPath = `${tree}/.git/gc.log`;
+        const command = `rm ${/^\/[\w./-]+$/.test(logPath) ? logPath : `'${logPath.replaceAll("'", "'\\''")}'`}`;
+        const issueUrl = ports.escalate({
+          class: "MANUAL",
+          taskId: `host-clone-gc-${host}-${treeId}`,
+          summary: `host ${host}: automatic gc of ${tree} stays disabled by .git/gc.log: ${reason}`,
+          detail: `Host ${host}, mounted tree ${tree}: .git/gc.log has stayed from beat ${gc.since} to beat ${beatTs}, so automatic gc does not run.\ngit's first line: ${reason}\nRepair the cause named there, then run on that host: ${command}`,
+          options: [{ label: "repair-gc", detail: `repair the cause, then ${command} on ${host}`, kind: { type: "operator-only" } }],
+          recommendation: "repair-gc",
+          headDedup: "independent",
+        });
+        gc.escalatedAt = clock.iso();
+        ports.log(`${HOST_RESOURCE}.clone_gc_disabled`, { host, ts: beatTs, source: "gc_tree", tree, since: gc.since, reason, issue_url: issueUrl });
+      }
+    }
+  } else if (gcVerdict?.startsWith("DISABLED")) {
     const reason = payload["gc_disabled_reason"] || "none";
     const gc = (next.gc = next.gc?.reason === reason ? next.gc : { reason, since: beatTs, escalatedAt: next.gc?.escalatedAt });
     if (!gc.escalatedAt && ports.escalate && beatMs - Date.parse(gc.since) >= CLONE_GC_RAISE_AFTER_MS) {
@@ -1278,10 +1322,10 @@ function observeCloneHealth(state: GardenState, host: string, payload: Record<st
         headDedup: "independent",
       });
       gc.escalatedAt = clock.iso();
-      ports.log(`${HOST_RESOURCE}.clone_gc_disabled`, { host, ts: beatTs, since: gc.since, install_dir: installDir, reason, issue_url: issueUrl });
+      ports.log(`${HOST_RESOURCE}.clone_gc_disabled`, { host, ts: beatTs, source: "gc_verdict", since: gc.since, install_dir: installDir, reason, issue_url: issueUrl });
     }
   } else if (gcVerdict === "ok") {
-    if (next.gc?.escalatedAt) ports.log(`${HOST_RESOURCE}.clone_gc_recovered`, { host, ts: beatTs, install_dir: installDir });
+    if (next.gc?.escalatedAt) ports.log(`${HOST_RESOURCE}.clone_gc_recovered`, { host, ts: beatTs, source: "gc_verdict", install_dir: installDir });
     delete next.gc;
   }
   state.cloneHealth[host] = next;

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { INITIAL_RETRY_STATE, MAX_STRIKES, MAX_TRANSIENT_RETRIES, type RetryState } from "../src/lib/classify.js";
 import { loadPlanFromYaml, type Plan } from "../src/lib/plan.js";
-import { reasonAboutBlock, verdictFailureClass } from "../src/lib/block-reason.js";
+import * as blockReason from "#src/lib/block-reason.js";
+
+const { reasonAboutBlock } = blockReason;
 
 // A -> B -> C (chain); D independent (no dependents at all, no dependencies).
 const YAML = `
@@ -36,13 +38,20 @@ function plan(): Plan {
   return loadPlanFromYaml(YAML, "fixture");
 }
 
-// ── verdictFailureClass: blocked_transient is the ONLY transient verdict ───
-
-test("verdictFailureClass: blocked_transient classifies transient", () => {
-  assert.equal(verdictFailureClass("blocked_transient"), "transient");
+test("W1-T19657 criterion 1: verdictFailureClass is private to block-reason", () => {
+  assert.equal("verdictFailureClass" in blockReason, false);
 });
 
-test("verdictFailureClass: every failure verdict classifies strike (fail-closed)", () => {
+test("W1-T19657 criterion 2: reasonAboutBlock preserves verdict dispositions", () => {
+  const fixture = plan();
+  assert.deepEqual(reasonAboutBlock(fixture, "A", "blocked_transient", INITIAL_RETRY_STATE), {
+    kind: "retry_transient",
+    state: { ...INITIAL_RETRY_STATE, transientRetries: 1 },
+  });
+  assert.deepEqual(reasonAboutBlock(fixture, "A", "task_already_merged", INITIAL_RETRY_STATE), {
+    kind: "already_merged",
+  });
+
   const verdicts = [
     "blocked",
     "blocked_ci",
@@ -57,11 +66,12 @@ test("verdictFailureClass: every failure verdict classifies strike (fail-closed)
     "pr_attribution_failed",
     "failed",
   ] as const;
-  for (const v of verdicts) assert.equal(verdictFailureClass(v), "strike", v);
-});
-
-test("verdictFailureClass: task_already_merged is done, not a retryable failure", () => {
-  assert.equal(verdictFailureClass("task_already_merged"), "done");
+  for (const verdict of verdicts) {
+    assert.deepEqual(reasonAboutBlock(fixture, "A", verdict, INITIAL_RETRY_STATE), {
+      kind: "genuine_blocker",
+      dependents: ["B", "C"],
+    }, verdict);
+  }
 });
 
 test("reasonAboutBlock: awaiting_merge is a non-failure disposition, not a strike or retry", () => {
