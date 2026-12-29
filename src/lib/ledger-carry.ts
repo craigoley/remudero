@@ -51,7 +51,7 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
   "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
   "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
-  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory", "review.post_failed",
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",

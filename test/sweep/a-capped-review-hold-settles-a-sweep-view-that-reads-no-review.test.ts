@@ -118,7 +118,7 @@ test("W1-T19643 criterion 1: a capped hold settles a view that reads no review",
   assert.ok(rotated.rows().some(row => row.step === "review.post_failed"));
   assert.equal(rotateLedger(rotated.ledger.path, { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
   assert.ok(rotated.rows().some(row => row.step === "review.capped_pass_held"));
-  assert.equal(rotated.rows().some(row => row.step === "review.post_failed"), false);
+  assert.ok(rotated.rows().some(row => row.step === "review.post_failed"), "an open pull request's failed post stays beside its hold");
   const disposed = await rotated.sweep(rotated.pr, runSweepLightPass);
   assert.equal(Object.hasOwn(disposed, "review_view_settled"), false);
   assert.deepEqual(rotated.escalations, []);

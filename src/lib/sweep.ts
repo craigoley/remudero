@@ -188,7 +188,7 @@ import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from 
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
-  ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
+  ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
   resolveLedgerUnion, rotationStatKey, withinRotationWindow,
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
@@ -21795,7 +21795,7 @@ async function sweepClaimHeartbeats(
 }
 
 function promiseHarvestRetryView(
-  view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "sampleLoad">,
+  view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
   now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
   if (cappedPassHoldForInput(view, lines) !== undefined) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
@@ -21810,7 +21810,7 @@ function promiseHarvestRetryView(
   // along as a sweep-local flag that only the alongside-CI row and reviewDemandLooping read.
   const proven = producerProvedOwnerDead(pr) ? { reviewPendingOwnerPidProven: true as const } : {};
   const incompleteHarvest = incompletePromiseHarvestFromLedger(pr, lines);
-  const proofRetry = incompleteHarvest ? undefined : pendingProofRetryDecision(pr, lines, deps.sampleLoad ?? sampleHostLoad, now);
+  const proofRetry = incompleteHarvest ? undefined : pendingProofRetryDecision(pr, lines, sample, now);
   if (pr.pendingProofWaitReason !== proofRetry?.waitReason) pr = { ...pr, pendingProofWaitReason: proofRetry?.waitReason };
   const result: SweepPrView = incompleteHarvest
     ? { ...pr, ...proven, reviewPendingOwnerDead: true, reviewPendingOwnerGone: "promise-harvest-incomplete" }
@@ -21854,23 +21854,6 @@ function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<stri
     return hold;
   }
   return undefined;
-}
-
-/** Archived post failures can disprove delivery; read them asynchronously because this path runs in the daemon loop. */
-async function cappedPassHoldForMissingStatus(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>,
-  deps: Pick<SweepDeps, "ledgerPath" | "readLedger">): Promise<Record<string, unknown> | undefined> {
-  const hold = cappedPassHoldForInput(pr, lines, true);
-  if (hold === undefined || deps.readLedger !== undefined || typeof hold.ts !== "string") return hold;
-  const key = reviewOutcomeTaskIdFor(pr);
-  const namesHead = (row: Record<string, unknown>) => row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl);
-  const matchesAttempt = (row: Record<string, unknown>) => row.run_id === hold.run_id && namesHead(row) && row.attempted_state === "pending" &&
-    (row.review_input_digest === undefined || row.review_input_digest === pr.reviewInputDigest);
-  let unread = false;
-  const failures = await readLedgerUnionRecords(dirname(deps.ledgerPath), {
-    since: String(hold.ts), step: ["review.post_refused", "review.post_failed"], where: matchesAttempt,
-    includeLive: false, onUnreadArchive: () => { unread = true; }, onUnreadDirectory: () => { unread = true; },
-  });
-  return unread || failures.length > 0 ? undefined : hold;
 }
 
 function completedRefusalRetryView(pr: SweepPrView, prior: PriorActions): SweepPrView {
@@ -29351,7 +29334,7 @@ async function runSweepPinned(
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
   const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
   if (deps.repairAdmissionSurface !== "light") await readTaskHolds(openPrs, deps, ledgerLines);
-  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps, now, claimHeartbeats));
+  openPrs = openPrs.map(pr => promiseHarvestRetryView(pr, ledgerLines, deps.sampleLoad, now, claimHeartbeats));
   // W1-T9970: the running reviewer image, read at most once per pass and only when a blocked-fixable PR asks.
   let runningImage: { sha: string | undefined } | undefined;
   // W1-T9124: a body-only edit leaves the head-keyed status on the old verdict; queue one re-review of the new input.
@@ -32253,7 +32236,7 @@ async function runSweepPinned(
     }
     // Settle a stale review reading before deriving its disposition.
     const cappedHold = pr.reviewState === "none" && pr.rollupUnreadable !== true
-      ? await cappedPassHoldForMissingStatus(pr, ledgerLines, deps) : undefined;
+      ? cappedPassHoldForInput(pr, ledgerLines, true) : undefined;
     const settledView = typeof cappedHold?.ts === "string"
       ? { view: { ...pr, reviewState: "pending" as const }, basis: "capped-hold-without-status", deliveredAt: cappedHold.ts }
       : reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
@@ -32261,7 +32244,7 @@ async function runSweepPinned(
     if (settledView !== undefined) pr = settledView.view;
     pr = reviewAttemptsSettledFromDeliveredSuccess(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)), ledgerLines) ?? pr;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
-    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps, now,
+    const dispositionView = promiseHarvestRetryView(completedRefusalRetryView(pr, prior), ledgerLines, deps.sampleLoad, now,
       claimHeartbeats);
     pr = { ...pr, reviewCappedPassHeld: dispositionView.reviewCappedPassHeld,
       ...(dispositionView.reviewCappedPassHeld === true ? { reviewPendingOwnerDead: undefined } : {}),
@@ -39489,7 +39472,7 @@ export function observeLightPassReviewEligibility(
   if (openPrs.length === 0 || deps.dryRun) return [];
   const now = deps.now ? deps.now() : systemClock.now();
   const lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
-  const retryViews = openPrs.map(pr => promiseHarvestRetryView(pr, lines, deps, now));
+  const retryViews = openPrs.map(pr => promiseHarvestRetryView(pr, lines, deps.sampleLoad, now));
   const prior = priorActionsFromLedger(lines, retryViews, deps.sampleLoad, now);
   const views = retryViews.map(pr => completedRefusalRetryView(pr, prior));
   const freshnessBackoffs = new Set<string>();
@@ -39862,7 +39845,7 @@ async function runSweepLightPassCore(
   const claimHeartbeats = await sweepClaimHeartbeats(queuePrs, deps, selectionLedgerLines, now);
   await readTaskHolds(openPrs, deps, selectionLedgerLines);
   note({ step: "selection" });
-  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps, now, claimHeartbeats));
+  queuePrs = queuePrs.map(pr => promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, now, claimHeartbeats));
   let selectionPrior = priorActionsFromLedger(selectionLedgerLines, queuePrs, deps.sampleLoad, now);
   queuePrs = queuePrs.map(pr => requeueAdmissionView(completedRefusalRetryView(pr, selectionPrior), selectionLedgerLines, policy, now, deps.ledgerPath));
   openPrs = queuePrs.filter((pr) => ownNumbers.has(pr.prNumber));
@@ -40581,7 +40564,7 @@ async function runSweepLightPassCore(
     refillViewReadAtMs = deps.now ? deps.now() : systemClock.now();
     refillListReadStartedAtMs = fresh.listReadStartedAtMs;
     const freshViews = fresh.map(pr => requeueAdmissionView(completedRefusalRetryView(
-      promiseHarvestRetryView(pr, selectionLedgerLines, deps, refillViewReadAtMs, claimHeartbeats), selectionPrior),
+      promiseHarvestRetryView(pr, selectionLedgerLines, deps.sampleLoad, refillViewReadAtMs, claimHeartbeats), selectionPrior),
       selectionLedgerLines, policy, refillViewReadAtMs, deps.ledgerPath));
     const unheld = freshViews.filter((pr) => {
       const key = lightPassHeadKey(pr);
