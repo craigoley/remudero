@@ -52,11 +52,32 @@ async function consoleApprove(deps: PanelGraphDeps) {
   return { status, body };
 }
 
-test("W1-T19700 criterion 1: a draft-failed ask is not approvable into a fresh draft", t => {
-  const f = fixture(t);
-  const c = classification(f.deps);
-  assert.ok(c.reasons.some(r => r.detail.startsWith("draft-failed:")), "production classification supplies the failure reason");
-  assert.equal(needsDraftBeforeApprove(ask, c), false);
+test("W1-T19700 criterion 1: a draft-failed ask is not approvable into a fresh draft", async t => {
+  for (const attemptLane of [lane, { leadDeployment: "other-lead", effort: "medium" as const }]) {
+    const f = fixture(t);
+    writeFileSync(join(f.state, "inbox-draft-attempts.json"), JSON.stringify({ [ask.id]: draftAttemptKey(ask, attemptLane) }));
+    const c = classification(f.deps);
+    assert.ok(c.reasons.some(r => r.detail.startsWith("draft-failed:")), "production classification supplies the failure reason");
+    assert.equal(needsDraftBeforeApprove(ask, c), false);
+    const batches: Proposal[][] = [], calls: string[] = [];
+    const code = await approveCommand([ask.id], { config: f.config, planPath: f.planPath,
+      github: fakeGitHub(),
+      draftBatch: async batch => { batches.push(batch); return []; },
+      gateway: {
+        createRatificationBranch: () => { calls.push("branch"); return "run-fixture"; },
+        openPlanPr: () => { calls.push("pr"); return "https://github.com/craigoley/remudero/pull/999999"; },
+      },
+    });
+    assert.equal(code, 1);
+    assert.deepEqual(batches, [], "terminal approve must not redraft unchanged failed input on any lane");
+    assert.deepEqual(calls, [], "terminal approve must not publish a failed ask");
+    const rows = readFileSync(f.ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const refused = rows.filter(row => row.step === "ratify.approve_refused" && row.task_id === ask.id);
+    assert.equal(refused.length, 1);
+    assert.match(refused[0].reason, /draft-failed:.*decline it or ask for changes/);
+    assert.equal(rows.some(row => row.step === "ratify.approved"), false);
+    assert.deepEqual(parseProposalRegistry(readFileSync(join(f.state, "inbox-proposals.json"), "utf8")), [ask]);
+  }
 });
 
 test("W1-T19700 criterion 2: console approve refuses a draft-failed ask with 409 and starts nothing", async t => {

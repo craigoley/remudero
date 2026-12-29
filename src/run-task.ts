@@ -1670,6 +1670,7 @@ import {
   answeringModel,
 } from "./lib/risk-judge.js";
 import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { withSettledDraftFailure } from "./lib/inbox-draft-settled.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
@@ -36486,7 +36487,8 @@ function loadProposalForRatify(
     isDeclined: declinedWithReceipts(ledgerLines, join(inboxRoot, "state")),
     isReleasedHumanTask: releasedHumanTaskPredicate(plan, ledgerLines),
   };
-  const classification = classifyProposal(proposal, drafts[proposal.id], ctx);
+  const attempts = parseDraftAttemptCache(readFileIfExists(join(inboxRoot, "state", "inbox-draft-attempts.json")));
+  const classification = withSettledDraftFailure(classifyProposal(proposal, drafts[proposal.id], ctx), proposal, attempts);
   return { proposal, proposals, drafts, draftsPath, classification };
 }
 
