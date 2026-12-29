@@ -10,6 +10,12 @@ const NOW = Date.parse("2026-12-29T12:00:00Z");
 const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
 type Judgment = Awaited<ReturnType<NonNullable<SweepDeps["fixProgressJudge"]>>>;
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(settle => { resolve = settle; });
+  return { promise, resolve };
+}
+
 function red(prNumber: number, minutesAgo: number, fields: Partial<OpenPrView> = {}): OpenPrView {
   return {
     prNumber, prUrl: `https://github.com/acme/fixture/pull/${prNumber}`,
@@ -27,7 +33,7 @@ function fixture(rows: Record<string, unknown>[]) {
   const codeRounds: number[] = [];
   const planRounds: number[] = [];
   const merges: number[] = [];
-  const finishWorkers = Promise.withResolvers<void>();
+  const finishWorkers = deferred();
   let occupied = false;
   const deps: SweepDeps = {
     ledgerPath: "/unused/w1-t19656", runId: "W1-T19656", now: () => NOW,
@@ -75,9 +81,9 @@ async function planRace(outcome: "claim" | "refuse" | "throw") {
     { step: "sweep.disposed", pr_number: plan.prNumber, head_sha: plan.headSha, reason: parkedReason, ts: at(20) },
   ];
   const f = fixture(rows);
-  const judged = Promise.withResolvers<void>();
-  const planWalkSettled = Promise.withResolvers<void>();
-  const judgment = Promise.withResolvers<Judgment>();
+  const judged = deferred();
+  const planWalkSettled = deferred();
+  const judgment = deferred<Judgment>();
   let receiptFailed = false;
   const deps: SweepDeps = {
     ...f.deps,
@@ -104,7 +110,7 @@ async function planRace(outcome: "claim" | "refuse" | "throw") {
       pass.then(() => assert.fail("the pass settled before the paused plan judgment"))]);
     await setImmediate();
     assert.deepEqual([...f.claims], [], "the plan walk has settled while its round still owns the turn");
-    judgment.resolve(outcome === "refuse" ? { verdict: "unavailable", reason: "no judgment" }
+    judgment.resolve(outcome === "refuse" ? undefined
       : { verdict: "continue", reason: "the round can still converge" });
     await pass;
     assert.deepEqual(f.claims, outcome === "claim" ? [plan.prNumber, newer.prNumber] : [newer.prNumber]);
@@ -141,8 +147,8 @@ test("W1-T19656 criterion 4: non-plan red and conflicting heads keep their claim
     });
     const f = fixture([{ ts: at(5), step: "review.posted", task_id: plan.taskId, pr_url: plan.prUrl,
       head_sha: plan.headSha, state: "success", capped: false, plan_only: true }]);
-    const finishMerge = Promise.withResolvers<void>();
-    const newerSettled = Promise.withResolvers<void>();
+    const finishMerge = deferred();
+    const newerSettled = deferred();
     const pass = runSweepLightPass([newer, plan, conflict], {
       ...f.deps,
       arm: async (pr) => {
