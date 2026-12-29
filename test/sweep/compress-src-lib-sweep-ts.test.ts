@@ -264,3 +264,29 @@ test("W1-T19496: the compressed file keeps its executable tokens", (t) => {
   assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
     "the token comparison must accompany a real comment reduction");
 });
+
+test("W1-T19738: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "compression preserves executable tokens and line-break boundaries");
+  const previous = countCommentLines(before, SOURCE_PATH).comments;
+  const comments = countCommentLines(source, SOURCE_PATH).comments;
+  assert.ok(comments > 0 && comments < previous, `comments must decrease: ${previous} -> ${comments}`);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+});
+
+test("W1-T19738: the compressed file keeps its executable tokens", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "a changed statement must fail the shared comparator");
+  const emit = (text: string) => transformSync(text, {
+    loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true,
+  }).code;
+  assert.ok(emit(source) === emit(before), "emitted JavaScript must remain unchanged");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "the token comparison must accompany a real comment reduction");
+});

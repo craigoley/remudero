@@ -279,7 +279,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
-import { ledgerDayRowsMemoSize, readLedgerDayRows } from "./lib/ledger-day-rows.js";
+import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
@@ -435,7 +435,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -1429,10 +1429,10 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, observeSe
 import { collectPrOwnerReceipts, matchRecoveryReceipt, readPrOwnerLedgerProjection, type PrOwnerLedgerProjection } from "./lib/pr-owner-ledger.js";
 import {
   decideStaleFixDispatchRecovery,
+  staleFixDispatchCwdCensus,
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
-  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -2654,7 +2654,12 @@ export function buildBaseReproductionProbe(
         }
       }
       const missing = files.filter((file) => !results.has(file));
-      if (missing.length === 0) return files.map((file) => results.get(file)!);
+      // One file that still fails on the trial merge already refuses the refresh, so the files after it are not run. Each says
+      // so in its own row and is not cached: it has no outcome to reuse. Main's own probe names every red, so it runs them all.
+      const failedOnMerge = () => deps.merge ? files.find((file) => results.get(file)?.outcome === "fails") : undefined;
+      const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
+        cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
+      if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
       let worktreePath = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
       const clock = deps.clock ?? systemClock;
@@ -2706,6 +2711,7 @@ export function buildBaseReproductionProbe(
         const read = deps.readFile ?? readFileAsync;
         await read(join(worktreePath, "node_modules", "tsx", "package.json"));
         for (const file of missing) {
+          if (failedOnMerge() !== undefined) break;
           const fileStarted = clock.now();
           try {
             await read(join(worktreePath, file));
@@ -2724,11 +2730,12 @@ export function buildBaseReproductionProbe(
               });
             };
             const first = await run();
-            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
-            // gives no answer leaves the first one standing and says why.
+            // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
+            // run that gives no answer leaves the first one standing and says why. W1-T19730: a trial merge carries the pull
+            // request's own diff, so its first failure stands; a pass on a retry would send a red it caused to a refresh.
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
-            if (first === "fail") {
+            if (first === "fail" && !deps.merge) {
               try { second = await run(); }
               catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
@@ -2753,8 +2760,8 @@ export function buildBaseReproductionProbe(
         }
         catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
       }
-      if (setupError === undefined) for (const file of missing) baseReproductionHostCache.set(key(file), results.get(file)!);
-      return Object.assign(files.map((file) => results.get(file)!), setupError === undefined ? {} : { setup_error: setupError });
+      if (setupError === undefined) for (const file of missing) if (results.has(file)) baseReproductionHostCache.set(key(file), results.get(file)!);
+      return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
     });
     // The caller receives a rejection; settling the queue lets the next probe run (W1-T5528).
     baseReproductionQueue = pending.then(() => {}, (error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
@@ -3354,6 +3361,7 @@ import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageA
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
+import { routeRecurringProposalSafely } from "./lib/retro-proposal-route.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
 export { resolveRepoRoot };
 let composedRealGraph: ComposedRealGraph | undefined;
@@ -4476,7 +4484,11 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: readStaleFixDispatchCwdCensus,
+    cwdCensus: (path) => {
+      let unreadable: UnreadableCwdDetail | undefined;
+      const census = readProcessCwdCensus(path, { onUnreadable: (detail) => { unreadable = detail; } });
+      return staleFixDispatchCwdCensus(census, unreadable);
+    },
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -22843,6 +22855,10 @@ async function retroCommand(
     { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
+  // W1-T19757: a proposal that retrospectives keep adding to goes the way of a follow-up. It never stops the retro.
+  await withRetroPublicationCancellation(signal => routeRecurringProposalSafely(
+    join(resolveRepoLayout(checkoutRoot).planDir, "proposals.d"), dirname(ledgerPath), systemClock.date(),
+    (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }), { signal }));
 
   // W1-T2559: retro ships no code and supervises no worker, so G-17's Tier Invariant — which
   // exists to keep a supervisor strictly above what it reviews — does not bind it to plan
@@ -24117,7 +24133,8 @@ export function costGovernorGateFor(
     // would put the same ledger snapshot in a different UTC day window.
     const consultationNow = now();
     // W1-T14632: every rotation cut today and the live file, read incrementally (ledger-read-intent: union).
-    const { rows } = readLedgerDayRows(dirname(ledgerPath), consultationNow);
+    // W1-T19745: a day with an unread file throws, which both dispatch paths read as "defer new dispatch".
+    const { rows } = readWholeLedgerDayRows(dirname(ledgerPath), consultationNow);
     const dayCostUsd = deriveDayCostUsd(rows, consultationNow);
     const unpricedRows = deriveDayUnpricedRows(rows, consultationNow);
     const policy = dailyCostCeilingUsd === undefined ? DEFAULT_SWEEP_POLICY : { ...DEFAULT_SWEEP_POLICY, dailyCostCeilingUsd };
@@ -27263,6 +27280,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           if (opsTasks.outcome === "unavailable") throw new Error(`the ops catalog could not be read: ${opsTasks.reason}`);
           return [...loadPlan(resolveRepoLayout(repoRoot).planMonolith).tasks, ...(opsTasks.outcome === "ok" ? opsTasks.tasks : [])].filter((t) => t.repo === repo);
         },
+        originCheck: scoutAfterCheck,
         credited: () => new Set(Object.keys(loadCreditStore(join(stateDir, "merge-credit.json")))),
         mergeLog: () => hostWorktreeGitAsync(repoRoot, [...AFTER_CHECK_MERGE_LOG_ARGS], { maxBuffer: 1 << 28 }),
         handoff: ({ id, raw, origin }) => {
