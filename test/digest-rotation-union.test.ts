@@ -12,7 +12,7 @@
  * that symbol's doc establishes the property this rests on: every line in a rotation is at or before
  * that instant. So an archive stamped before `sinceIso` is skipped WITHOUT BEING OPENED.
  *
- * NOTHING IS REGISTERED. No unrelated step is added to `DECISION_RELEVANT_LEDGER_STEPS` — that set's own doc
+ * NOTHING IS REGISTERED. No step is added to `DECISION_RELEVANT_LEDGER_STEPS` — that set's own doc
  * says a step belongs there only while a real DECIDING reader consults it, and the digest is a
  * reporter.
  */
@@ -190,7 +190,7 @@ test("W1-T2388: the ARCHIVE cap is a backstop that names what it dropped", () =>
 
 // ══ what must NOT change ═══════════════════════════════════════════════════════════════════════
 
-test("W1-T2388: no unrelated step is added to DECISION_RELEVANT_LEDGER_STEPS by this task", () => {
+test("W1-T2388: no step is added to DECISION_RELEVANT_LEDGER_STEPS by this task", () => {
   for (const step of [
     "board_review.ran", "inbox.polled", "issues.polled", "learnings.injected",
     "ops.alerts_polled", "review.downgrade_suppressed",

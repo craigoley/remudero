@@ -29,7 +29,7 @@ const ended = (pr: number, state: string): Row => row(pr, "pr.terminal", { pr_ur
 const noise = (): Row[] => Array.from({ length: 200 }, (_, i) =>
   ({ ts: at(), run_id: "n", task_id: "n", step: "cli.invoked", pad: "x".repeat(400), i }));
 
-/** One row of every spent step for `pr`, shaped as its producer writes it: most carry the number and no url. */
+/** Shared rows for `pr`, shaped as their producers write them: most carry the number and no url. */
 const spent = (pr: number): Row[] => [
   row(pr, "refresh.clearance", { arm: "fix-rung", refresh: false, evidence: "merged-probe", main_sha: MAIN, test_files: ["test/a.test.ts"] }),
   row(pr, "fix.progress_judged", { verdict: "continue", round_count: 2, reason: "r", input_key: "k" }),
@@ -42,7 +42,6 @@ const spent = (pr: number): Row[] => [
   row(pr, "sweep.update_branch.skipped_not_open", { pr_url: url(pr), reason: "merged" }),
   row(pr, "automerge.arm_skipped", { pr_url: url(pr), outcome: "hold-refused" }),
   row(pr, "sweep.merge_probe", { main_sha: MAIN, verdict: "conflict", conflict_paths: ["a"] }),
-  row(pr, "sweep.repeat_escalated", { disposition: "blocked-ambiguous", streak: 3 }),
   row(pr, "review.provider_provenance", { pr_url: url(pr), review_attempt_id: `attempt-${pr}` }),
   row(pr, "pr.stuck", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "pr.stuck.resolved", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
@@ -87,7 +86,10 @@ const answers = (rows: Row[], pr: number) => {
 };
 
 test("W1-T18004 criterion 1: a merged pull request's spent rows leave the live file and the archive holds them", t => {
-  const rows = [...spent(1), ended(1, "merged"), ...spent(2), swept(2)];
+  const rows = [
+    ...spent(1), row(1, "sweep.repeat_escalated", { disposition: "blocked-fixable", streak: 50 }), ended(1, "merged"),
+    ...spent(2), swept(2),
+  ];
   assert.deepEqual(spentRowsOf(rows, 1), [...MERGED_PR_SPENT_STEPS].sort(), "the fixture covers every spent step");
   const { live, archived } = rotate(t, rows);
   assert.deepEqual(spentRowsOf(live, 1), []);
