@@ -1044,6 +1044,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T2244: the override record. `panel.escalation_marked_handled` stays out: nothing to calibrate on.
   RISK_OVERRIDE_RECORDED_STEP,
   "daemon.boot",
+  "daemon.boot_held",
   // fixSeedRead needs the empty boot census and later ownership/uncertainty rows.
   "run_child.adoption_pass",
   "run_child.adopted",
@@ -1261,9 +1262,9 @@ export function riskOverrideFromLedger(
 /** Steps matched by PREFIX, so a future `deploy.*` step (deployer.ts) is covered automatically. */
 const HEALTH_RELEVANT_LEDGER_STEP_PREFIXES: readonly string[] = ["deploy."];
 
-/** True for `daemon.boot` and any `deploy.*` step: W1-T244's health-window-bounded steps. */
+/** Completed and held boots and any `deploy.*` step share the health retention window. */
 function isHealthOrDeployStep(step: string): boolean {
-  return step === "daemon.boot" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
+  return step === "daemon.boot" || step === "daemon.boot_held" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
 }
 
 /** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
@@ -1466,7 +1467,7 @@ function drainReplacedInode(fd: number, from: number, path: string, nowIso: stri
     console.error(`ledger: rotation drained a torn ${rows.length}-byte tail into ${path}; kept, newline-terminated`);
     rows = Buffer.concat([rows, Buffer.from("\n")]);
   }
-  if (rows.length > 0) appendFileSync(path, rows);
+  if (rows.length > 0) reappendBehindSeal(path, [rows]);
 }
 
 /** W1-T5514: `rows` this appender wrote AFTER a rotation's seal on an inode it already replaced
@@ -1482,8 +1483,10 @@ function rowsBehindRotationSeal(fd: number, rows: Buffer[]): Buffer[] {
 
 function reappendBehindSeal(path: string, rows: Buffer[]): void {
   for (let behind: Buffer[] = [Buffer.concat(rows)]; behind.length > 0; ) {
-    const fd = openSync(path, "a+");
+    const fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
+      const live = fstatSync(fd);
+      if (!live.isFile() || live.nlink > 1) throw new Error("ledger rotation reappend requires a private regular file");
       writeSync(fd, behind[0]!, 0, behind[0]!.length);
       behind = rowsBehindRotationSeal(fd, behind);
     } finally {
@@ -2644,7 +2647,7 @@ function rotateLedgerLocked(
   try {
     const swapped = writeFileAtomic(path, newLiveContent, () => {
       beforeRename?.();
-      replaced = openSync(path, "a+");
+      replaced = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const st = fstatSync(replaced);
       return st.dev === snapshotIdentity.dev && st.ino === snapshotIdentity.ino;
     });

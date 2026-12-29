@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -573,4 +573,25 @@ test("openweight probe default seams record their calls without a network or a r
   assert.equal(fetched[0].init.method, "POST");
   assert.equal(fetched[0].init.body, "{}");
   assert.equal(fetched[0].init.signal.aborted, false, "the deadline is armed, not fired");
+});
+
+test("W1-T17667 criterion 1: openweight evidence cannot write outside its session directory", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-probe-boundary-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outDir = join(root, "output");
+  const session = join(outDir, "session");
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  const prompt = join(root, "prompt");
+  writeFileSync(prompt, "fixture prompt");
+  await assert.rejects(probe.runProbe(
+    ["--mode", "authoring", "--prompt-file", prompt, "--out-dir", outDir, "--endpoint", ENDPOINT, "--name", "session"],
+    baseDeps({ transport: async () => {
+      renameSync(session, join(outDir, "original"));
+      symlinkSync(outside, session, "dir");
+      return chatReply("{}");
+    } }),
+  ), /evidence session directory changed/);
+  assert.deepEqual(readdirSync(outside), []);
+  assert.ok(readSession(join(outDir, "original")).has("session.json"));
 });

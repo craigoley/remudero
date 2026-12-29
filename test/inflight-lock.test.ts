@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, symlinkSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, symlinkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -308,4 +308,17 @@ test("strict inflight acquisition refuses existing garbage, dead, symlink and FI
     const own = acquireInflightLock(dir, "free", { run_id: "strict", reclaim: false });
     assert.equal(readInflightLock(dir, "free")?.run_id, "strict"); own.release(); assert.equal(existsSync(inflightLockPath(dir, "free")), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("W1-T17667 criterion 7: inflight lock writes stay in the task lock directory", (t) => {
+  const root = tmp();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "inflight");
+  mkdirSync(dir);
+  assert.throws(() => acquireInflightLock(dir, "../outside", { run_id: "fixture" }), /invalid inflight lock task id/);
+  assert.equal(existsSync(join(root, "outside.lock")), false);
+  const lock = acquireInflightLock(dir, "W1-T17667", { run_id: "fixture" });
+  assert.equal(readInflightLock(dir, "W1-T17667")?.run_id, "fixture");
+  lock.release();
+  assert.equal(existsSync(lock.path), false);
 });
