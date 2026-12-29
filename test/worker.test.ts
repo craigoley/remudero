@@ -2369,3 +2369,18 @@ test("W1-T11791 criterion 4: API and Codex refusals and ordinary failure write n
     assert.equal(fs.existsSync(path) && readFileSync(path, "utf8").includes("provider.refusal_hold"), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("W1-T11791: an unreadable refusal history makes Claude's capacity unreadable, and no history leaves it alone", async () => {
+  const { applyClaudeRefusalHold, providerEligibility } = await import("#src/lib/worker-provider.js");
+  const capacity = { provider: "claude" as const, readable: true, windows: [{ name: "session", usedPercent: 0 }] };
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+  try {
+    const now = Date.now();
+    assert.deepEqual(await applyClaudeRefusalHold(capacity, join(root, "absent"), now), capacity);
+    writeFileSync(join(root, "ledger.ndjson"), "");
+    writeFileSync(join(root, `ledger.${new Date(now).toISOString().replace(/[:.]/g, "-")}.ndjson.gz`), "not gzip");
+    const unread = await applyClaudeRefusalHold(capacity, root, now);
+    assert.equal(unread.detail, "Claude refusal history unreadable");
+    assert.deepEqual(providerEligibility(unread, 10).reason, "unreadable");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
