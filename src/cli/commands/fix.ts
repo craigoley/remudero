@@ -786,10 +786,7 @@ export interface FixRebaseDecision {
   reason: string;
 }
 
-/**
- * BACKSTOP for repeated retriggers on one head in one `runFixRung` call (W1-T1266, W1-T2403). Persistent red checks
- * exhaust this counter, separately from `fixStrikeCap`, and the escalation names the checks that stayed red.
- */
+/** W1-T1266/W1-T2403: per-head retrigger BACKSTOP, separate from `fixStrikeCap`; escalation names persistent reds. */
 export const DEFAULT_FIX_RETRIGGER_CAP = 2;
 
 /** W1-T12714: what a NEEDS_DESIGN report waits on. Each kind has its own remedy; only `design` asks a person. */
@@ -814,10 +811,7 @@ const NEEDS_DESIGN_REPORT_TAIL_CHARS = 2000;
 /** Environment rounds one rung gives back. A later one is still dispatched again, but it spends its round. */
 const NEEDS_DESIGN_ENVIRONMENT_REFUNDS = 1;
 
-/**
- * W1-T12714: sort a NEEDS_DESIGN report by kind, from the reason, the `REFUSED:` block and the report's end.
- * No match is `design`.
- */
+/** W1-T12714: classify the reason, REFUSED block and report tail; unmatched reports are `design`. */
 export function classifyNeedsDesign(reason: string, report?: string): NeedsDesignSort {
   const text = `${reason}\n${(report ?? "").slice(-NEEDS_DESIGN_REPORT_TAIL_CHARS)}`;
   if (NEEDS_DESIGN_ENVIRONMENT.test(text)) return { kind: "environment" };
@@ -843,10 +837,8 @@ const NEEDS_DESIGN_AMENDMENT_CLASS: Readonly<Record<NeedsDesignKind, CriterionRe
 const NEEDS_DESIGN_COMMIT_NOTE = "Needs-design route (W1-T12714): the harness makes this round's commit from your COMMIT " +
   "line and never rewrites an earlier commit. Put the corrected commit message on your COMMIT line and make the change.";
 
-/**
- * W1-T5544: repair in-scope proof tests when a fleet PR is red only on `proof-discrimination` (#8866, #8861).
- * Precedes {@link FIX_MODE_RULES} on current-head gate logs; the capped-review rule still handles posted reviews.
- */
+/** W1-T5544: repair in-scope discrimination proofs from current-head gate logs before {@link FIX_MODE_RULES}.
+ * Posted reviews retain the capped-review rule (#8866, #8861). */
 export const PROOF_REPAIR_FIX_MODE = "proof-repair";
 
 export const PROOF_REPAIR_FIX_MODE_RULES: typeof FIX_MODE_RULES = [
@@ -881,8 +873,7 @@ export interface FixDeps {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T11146: names the pull request's head now, so a judgment is never asked about a head it has left. */
   readLiveState?: SweepDeps["readLiveState"];
-  /** W1-T15751: the epoch millisecond PR age is judged at; unset ⇒ the wall clock. A spread `SweepDeps` carries its
-   *  clock function under this name, which `routeFix` does not read. */
+  /** W1-T15751: age's epoch milliseconds, defaulting to wall time; ignores a spread `SweepDeps` clock function. */
   now?: number | SweepDeps["now"];
 }
 
@@ -921,10 +912,8 @@ const helpersByHost = new WeakMap<FixCommandHost, ReturnType<typeof buildFixComm
 
 export { undeclaredPathsLedgerFields };
 
-/**
- * W1-T15825: every dirty path in `cwd` mapped to the digest `commitGeneratorOutputViaGit` re-takes after the generator ran (`git hash-object`, or
- * `deleted`, `non-file:*`, `unreadable:*`) — the rung's own snapshot when its caller wired none. A path with no git checkout has nothing to snapshot.
- */
+/** W1-T15825: snapshot dirty paths for `commitGeneratorOutputViaGit` to recheck after generation.
+ * Values are git hashes, `deleted`, `non-file:*` or `unreadable:*`; no checkout yields no snapshot. */
 async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!existsSync(join(cwd, ".git"))) return out;
@@ -952,10 +941,7 @@ async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
   return out;
 }
 
-/**
- * W1-T19543: put back every path the generator changed after its commit was refused, and leave the paths that were dirty before it ran.
- * Left in place, that output reads as a foreign edit at the first worker turn, so each round stood down and the sweep dispatched it again.
- */
+/** W1-T19543: discard refused generator output, preserving prior dirty paths to prevent repeated foreign-edit stand-downs. */
 async function discardGeneratorOutput(cwd: string, carried: ReadonlyMap<string, string>): Promise<string[]> {
   const paths = [...(await dirtyPathDigests(cwd)).keys()].filter((path) => !carried.has(path));
   if (paths.length === 0) return [];
@@ -979,10 +965,7 @@ export function fixCommandHelpers(host: FixCommandHost) {
 function buildFixCommandHelpers(host: FixCommandHost) {
 const ciRemedyComponent = captureCiRemedyComponent(host.workerBoundaryStack.loadedModule, ciLogNamedSourcePaths, existsSync, join);
 
-/**
- * Split one enumerated item's wrapping (backticks, quotes, parens) from its core, so
- * {@link rebuildChangesetEnumeration} can copy the body's own house style onto the new file list.
- */
+/** Split item wrapping for {@link rebuildChangesetEnumeration} to preserve the body's style. */
 function splitEnumerationWrap(item: string): { prefix: string; suffix: string } {
   const prefixMatch = /^[`'"([]+/.exec(item);
   const prefix = prefixMatch ? prefixMatch[0] : "";
@@ -992,11 +975,8 @@ function splitEnumerationWrap(item: string): { prefix: string; suffix: string } 
   return { prefix, suffix };
 }
 
-/**
- * Rebuild an "exactly N files: a, b, c" enumeration against the current `diffFiles`, copying the wrap style.
- * Returns `undefined` when the wrapping is not uniform: a mechanical splice, never a prose rewriter
- * (see {@link deriveChangesetClaimUpdate}).
- */
+/** Rebuild "exactly N files" with `diffFiles`, preserving uniform wrapping; otherwise return undefined.
+ * Mechanical splice for {@link deriveChangesetClaimUpdate}. */
 function rebuildChangesetEnumeration(raw: string, diffFiles: string[]): string | undefined {
   if (diffFiles.length === 0) return undefined;
   const items = raw
@@ -1012,8 +992,7 @@ function rebuildChangesetEnumeration(raw: string, diffFiles: string[]): string |
   if (!nonLast.every((w) => w.suffix === suffix)) return undefined;
   const last = wraps[wraps.length - 1];
   if (!last.suffix.startsWith(suffix)) return undefined;
-  // The last item may carry EXTRA trailing sentence punctuation beyond the shared wrap (e.g.
-  // "`d.ts`." vs every other item's "`b.ts`") — preserved on the new last item, never invented.
+  // Preserve the last item's extra sentence punctuation on the new last item.
   const trailingPunct = last.suffix.slice(suffix.length);
   if (trailingPunct && !/^[.,;:)\]}]*$/.test(trailingPunct)) return undefined;
   return diffFiles
@@ -1023,8 +1002,7 @@ function rebuildChangesetEnumeration(raw: string, diffFiles: string[]): string |
 
 function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string | undefined {
   if (diffFiles.length === 0) return undefined;
-  // A drifted count is no longer a refusal (lib/review.ts) but is still worth tidying. `staleCountClaims` holds the
-  // claims the count arm used to refuse; reading both keeps this rung's behaviour unchanged.
+  // Include `staleCountClaims`: drifted counts no longer refuse in lib/review.ts but still need repair.
   const recognition = recognizeChangesetClaims(body, diffFiles);
   const repairable = [...recognition.contradictions, ...recognition.staleCountClaims];
   const countClaims = repairable.filter((c) => /^exactly\s+\w+\s+files?\b/i.test(c.claim));
@@ -1032,12 +1010,10 @@ function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string |
 
   const claim = countClaims[0].claim;
   const firstIdx = body.indexOf(claim);
-  // The claim must appear, and appear EXACTLY ONCE — a repeat means the splice below could land
-  // on the wrong occurrence (or both), which is exactly the "wrong edit" design point 4 forbids.
+  // Require exactly one occurrence to avoid splicing the wrong claim (design point 4).
   if (firstIdx === -1 || body.indexOf(claim, firstIdx + 1) !== -1) return undefined;
 
-  // The detector reads comma-separated paths, so in `exactly two files: src/x.ts and src/y.ts` it stops before `and`
-  // and a splice would leave a fourth path. Refuse when `and` introduces a path-shaped token (`.` or `/`).
+  // The comma-only detector stops before `and`; refuse a following path to avoid leaving it behind.
   const afterClaim = body.slice(firstIdx + claim.length);
   if (/^\s*(?:,\s*)?and\s+\S*[./]\S*/i.test(afterClaim)) return undefined;
 
@@ -1160,8 +1136,7 @@ function fixRungScopeStandDownReason(
     }
   | undefined {
   if (!declaredFiles || declaredFiles.length === 0) return undefined;
-  // W1-T5118: the role is read from the inherited diff — a plan-only filing stays plan-scoped even
-  // when its shard declares future src/test paths. The SAME selection `renderFixPrompt` reads.
+  // W1-T5118: use `renderFixPrompt`'s inherited-diff role; future declared paths cannot widen plan-only scope.
   const regime = fixScopeRegime(declaredFiles, baselineDiffFiles);
   const planOnlyTask = regime === "plan";
   const planFiling = planOnlyTask && !declaredFiles.every(isInPlanScope);
@@ -1173,8 +1148,7 @@ function fixRungScopeStandDownReason(
     : reachableRemedyPaths.length > 0
     ? [...declaredFiles, ...reachableRemedyPaths]
     : declaredFiles;
-  // W1-T11501: the shared computed-folder predicate over BOTH diffs, so a declared test at its computed folder is
-  // never "new out-of-scope" and the baseline/current comparison keeps one answer for it.
+  // W1-T11501: admit computed test placement consistently across both diffs.
   const placementAdmitted = placement === undefined ? new Set<string>() : observeComputedPlacement({
     root: placement.root, declaredFiles, baseRev: "origin/main", proofs: placement.proofs,
     candidates: [...baselineDiffFiles, ...currentDiffFiles],
@@ -1205,9 +1179,7 @@ function fixRungScopeStandDownReason(
   };
 }
 
-/** W1-T2804: the sha a gate verdict was read for, or `undefined` when the reader did not report
- *  one. Undefined PINS NOTHING and every consumer falls back to its own read — fail open, exactly
- *  as before this task, so a stub that returns a bare verdict changes no behavior. */
+/** W1-T2804: verdict SHA; undefined pins nothing, so consumers retain their fail-open reads. */
 function ciGateSha(r: CiGateOutcome | "green" | "red" | "timeout"): string | undefined {
   return typeof r === "string" ? undefined : r.sha;
 }
