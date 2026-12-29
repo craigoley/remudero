@@ -128,6 +128,12 @@
       "grepHint": "Campaign shard writers and projection vocabulary"
     },
     {
+      "path": "docs/audits/fix-dispatch-ci-red-scope.md",
+      "title": "Audit note scoping the fix-dispatch path and its CI-red tests",
+      "summary": "Source inspection maps fix dispatch, the shared fix rung, and existing CI-red test coverage.",
+      "grepHint": "Audit note scoping the fix-dispatch path and its CI-red tests"
+    },
+    {
       "path": "docs/audits/flow-gardener-whole-file-hang-2026-11.md",
       "title": "Diagnose whole-file hang in the flow-gardener remedy test file (audit document)",
       "summary": "The cold whole-file run passed all 11 tests inside the worker sandbox. The historical hang was not reproduced at the audited HEAD.",
