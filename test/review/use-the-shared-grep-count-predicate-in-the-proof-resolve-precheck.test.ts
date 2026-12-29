@@ -91,7 +91,7 @@ test("the precheck reads count lines from the gate's check-proof child and retai
   assert.match(errors.join("\n"), /spawn ENOENT/);
 });
 
-test("the production precheck counts real grep hits and reports only the equal-count proof stale", { timeout: 120_000 }, (t) => {
+test("the production precheck counts real grep hits and reports only the equal-count proof stale", { timeout: 120_000 }, async (t) => {
   const repo = gitRepo({ scope: t, kind: "w1-t19550" });
   mkdirSync(join(repo.dir, "src"));
   mkdirSync(join(repo.dir, "plan"));
@@ -112,6 +112,29 @@ test("the production precheck counts real grep hits and reports only the equal-c
     assert.deepEqual(precheck.runCheckProofCountsAtBase(proof, repo.dir, baseRev), {
       head: String(headHits), base: "9",
     });
+    assert.equal(precheck.runCheckProofAtBase(proof, repo.dir, baseRev), precheck.CHECK_PROOF_STALE,
+      "the real child reports both passing proofs stale; the precheck must distinguish them by counts");
+    const lines: string[] = [];
+    const log = t.mock.method(console, "log", (line: string) => lines.push(line));
+    const error = t.mock.method(console, "error", (line: string) => lines.push(line));
+    const previousCwd = process.cwd();
+    let exit: number;
+    try {
+      process.chdir(repo.dir);
+      exit = await precheck.main(["--base", baseRev, "--head-ref", "run-W1-T19550-1"]);
+    } finally {
+      process.chdir(previousCwd);
+      log.mock.restore();
+      error.mock.restore();
+    }
+    assert.equal(exit, 0);
+    if (headHits > 9) {
+      assert.deepEqual(lines, ["proof-resolve-precheck: OK -- 1 W1-T19550 criteria, none the reviewer is certain to refuse"]);
+    } else {
+      assert.match(lines.join("\n"), /1 of W1-T19550's grep proofs ALSO PASS at the merge base/);
+      assert.ok(lines.join("\n").includes(proof));
+      assert.match(lines.join("\n"), /name this defect in your report and stop/);
+    }
     const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"),
       join(REPO_ROOT, "scripts/proof-resolve-precheck.mjs"),
       "--base", baseRev, "--head-ref", "run-W1-T19550-1"], {

@@ -312,8 +312,7 @@ async function withHeadTree(repoRoot, headSha, judge) {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+export async function main(argv = process.argv.slice(2)) {
   const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
   const base = flag("--base") ?? "origin/main";
   let verdict;
