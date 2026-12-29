@@ -27583,7 +27583,9 @@ export function createSweepFixAdmissionController(input: {
       // W1-T13879: With no reservation, admit one fix at its typical peak beside live fixes if the host reads calm.
       // Charge each live fix's measured resident memory again to reserve that much growth. Check host calm last.
       const liveFixMib = live.fix.reduce((sum, mib) => sum + mib, 0);
-      if (charge.headroomMib - charge.reviewChargeMib - liveFixMib - charge.fixTypicalMib >= 0 && fixMemoryCalm(live)) {
+      // The child's RSS is already in host pressure; swapped pages still need room to return.
+      const typicalRemainingMib = Math.max(0, charge.fixTypicalMib - ownResidentMib) + ownSwapMib;
+      if (charge.headroomMib - charge.reviewChargeMib - liveFixMib - typicalRemainingMib >= 0 && fixMemoryCalm(live)) {
         charge.admissionRung = "typical-beside-live";
         charge.liveFixResidentMib = liveFixMib;
       }
