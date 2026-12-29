@@ -18,7 +18,8 @@ function pr(prNumber: number): OpenPrView {
 }
 
 function harness() {
-  const held = Promise.withResolvers<void>();
+  let resolveHeld!: () => void;
+  const held = new Promise<void>((resolve) => { resolveHeld = resolve; });
   const started: number[] = [];
   const detached: Promise<void>[] = [];
   let signal: AbortSignal | undefined;
@@ -33,7 +34,7 @@ function harness() {
       started.push(view.prNumber);
       if (view.prNumber === first.prNumber) signal = currentReviewSignal();
       onPhase?.("proofs");
-      await held.promise;
+      await held;
     },
   };
   return {
@@ -48,7 +49,7 @@ function harness() {
     }, policy),
     aborted: () => signal?.aborted,
     finish: async () => {
-      held.resolve();
+      resolveHeld();
       await Promise.all(detached);
     },
   };
