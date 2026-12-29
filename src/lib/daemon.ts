@@ -39,6 +39,7 @@ import { daemonSreGovernorEnforcer, receiptFromLedgerRow, type SreGovernorEnforc
 import { startGarden, type GardenerDeps, type PrState } from "./gardener.js";
 import { knowledgeGardenSpec, type GardenWorkspace } from "./knowledge-gardener.js";
 import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.js";
+import { LeavableWork } from "./left-behind-work.js";
 import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
 import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
@@ -155,6 +156,7 @@ import type {
 import {
   DEFAULT_SWEEP_POLICY,
   closeLightPassRefills,
+  LIGHT_PASS_WALK_LIMIT_MS,
   withLightPassProgress,
   readSweepFlowPlan,
   readPendingSweepFlowClaims,
@@ -3373,6 +3375,7 @@ export function startInterphaseReviewClock(
           if (!eventWakePending && elapsedMs < pollIntervalMs && !repairTurnDue) continue;
           // W1-T4732: a long reviewer must not hide a newly green head. Allow two passes: only the first takes ordinary light actions; the follow-up only
           // reviews and arms (W1-T11510). Retain wake/time debt when full. W1-T17016: count every launcher and stopped clock's passes in the daemon's total.
+          leaveOverdueLightPasses(deps, log, interphaseClock.now());
           const alive = daemonLightPasses(deps).size;
           if (alive >= LIGHT_PASSES_ALIVE) continue;
           if (repairTurnDue && alive > 0) continue;
@@ -3418,7 +3421,7 @@ export function startInterphaseReviewClock(
                 ...(observe ? { observeRepairTurn: observe } : {}) } as const;
               const ordinary: LightPassScope | undefined = handoff
                 ? { reviewOnly: false, ...(passAdmit ? { admit: passAdmit } : {}), observeRepairTurn: observeHandoff } : undefined;
-              await withLightPassProgress(waits.report, () => (reviewOnly
+              await waits.run(() => (reviewOnly
                 ? deps.sweepLight!(heapHeldLightPass(deps, log, passAdmit ? { ...named, admit: passAdmit } : named))
                 : deps.sweepLight!(heapHeldLightPass(deps, log, ordinary))));
               if (reviewOnly) log("daemon.review_clock.pass", { trigger, ...scopeTag, review_only: true });
@@ -3434,7 +3437,7 @@ export function startInterphaseReviewClock(
             }
           })();
           activePasses.set(pass, { pass: passes, trigger, review_only: reviewOnly, started_at_ms: startedAtMs });
-          void pass.finally(() => activePasses.delete(pass));
+          void Promise.race([pass, waits.work.left]).finally(() => activePasses.delete(pass));
           trackLightPass(deps, `review_clock:${phase}`, pass, startedAtMs, waits);
         }
       })()
@@ -3634,6 +3637,12 @@ export const LIGHT_PASS_WAITS_NAMED = 8;
 /** W1-T17033: what a running light pass waits on. The pass tells {@link report} each wait it enters; this keeps the newest and each pull request still
  * waited on with its newest step, longest unchanged first. Evidence only. */
 export class LightPassWaits {
+  /** W1-T19778: the pass itself, which the daemon can go on without. */
+  readonly work = new LeavableWork();
+  /** Runs `start` as this pass: its waits are reported here, and its effects are refused once the pass is left. */
+  run<T>(start: () => T): T {
+    return this.work.run(() => withLightPassProgress(this.report, start));
+  }
   last: { readonly step: LightPassWaitStep; readonly prNumber?: number } | undefined;
   readonly unsettled = new Map<number, LightPassWaitStep>();
   readonly report: LightPassProgress = (event) => {
@@ -3669,7 +3678,29 @@ function trackLightPass(
   // The caller awaits `pass` and handles its error; both arms only free the slot, so this chain never rejects.
   const free = (): void => { passes.delete(pass); };
   void pass.then(free, free);
-  return pass;
+  void waits.work.left.then(free);
+  return Promise.race([pass, waits.work.left]);
+}
+
+/**
+ * BACKSTOP (W1-T19778): a light pass older than this no longer holds a slot. A pass goes on without one walk after
+ * {@link LIGHT_PASS_WALK_LIMIT_MS}, so one twice as old hangs somewhere else. On 2026-12-28 one such pass kept every
+ * later pass to reviews only for hours: no repair and no safety ruling started. The next pass is a full one again.
+ */
+export const LIGHT_PASS_LIMIT_MS = 2 * LIGHT_PASS_WALK_LIMIT_MS;
+/** The row the daemon writes for each pass it goes on without. */
+export const LIGHT_PASS_LEFT_BEHIND_STEP = "daemon.light_pass_left_behind";
+
+/** Leaves every light pass past {@link LIGHT_PASS_LIMIT_MS}: its slot is free, and it changes nothing when it wakes up. */
+export function leaveOverdueLightPasses(deps: DaemonDeps, log: (step: string, extra?: Record<string, unknown>) => void, nowMs: number): void {
+  const passes = daemonLightPasses(deps);
+  for (const [pass, { launcher, started_at_ms: startedAtMs, waits }] of passes) {
+    if (nowMs - startedAtMs < LIGHT_PASS_LIMIT_MS) continue;
+    const { step: waitingOn, ...waited } = waits.describe(launcher, startedAtMs, nowMs); // a row's `step` is its own name
+    log(LIGHT_PASS_LEFT_BEHIND_STEP, { ...waited, waiting_on: waitingOn, limit_ms: LIGHT_PASS_LIMIT_MS });
+    waits.work.leave(`its daemon went on after ${Math.round((nowMs - startedAtMs) / 1000)}s`);
+    passes.delete(pass);
+  }
 }
 
 /** The light passes filling every slot, for the held row; undefined while a slot is free. */
@@ -4072,6 +4103,7 @@ function startInFlightTicker(
           }
           // W1-T4191: the light pass can admit fix and review workers, so an operator PAUSE withholds the ORDINARY pass while the batch drains. Withheld, never
           // aborted: work already in flight finishes. The main loop owns STOP; this clock must keep serving an already admitted retro until it settles.
+          leaveOverdueLightPasses(deps, log, daemonClock.now());
           const lightHalt = deps.checkPause?.();
           const admit = owner.sweepRetrigger?.latchedAdmission?.();
           if (lightHalt) {
@@ -4105,7 +4137,7 @@ function startInFlightTicker(
             const pass = (async () => {
               try {
                 const passAdmit = recycleAdmit ?? admit;
-                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log,
+                await waits.run(() => deps.sweepLight!(heapHeldLightPass(deps, log,
                   passAdmit ? { reviewOnly: true, scope: "pause", admit: passAdmit } : { reviewOnly: true, scope: "pause" })));
               } catch (e) {
                 log("daemon.sweep_light.failed", { phase: owner.phase, review_only: true, error: String((e as Error)?.message ?? e) });
@@ -4113,7 +4145,7 @@ function startInFlightTicker(
             })();
             pausedReviewPass = pass;
             trackLightPass(deps, "pause", pass, daemonClock.now(), waits);
-            void pass.finally(() => {
+            void Promise.race([pass, waits.work.left]).finally(() => {
               if (pausedReviewPass === pass) pausedReviewPass = undefined;
             });
             continue;
@@ -4124,7 +4156,7 @@ function startInFlightTicker(
             continue;
           }
           const running = owner.lightPass;
-          if (running) {
+          if (running && daemonLightPasses(deps).has(running)) {
             // W1-T17033: include every pass when this ticker's pass fills the last slot. The clock can already own another pass, so describing only `running`
             // would hide the pass that occupied the first slot and leave the full-slot hold unexplained.
             const own = daemonLightPasses(deps).get(running);
@@ -4144,7 +4176,7 @@ function startInFlightTicker(
           const waits = new LightPassWaits();
           const pass = (async () => {
             try {
-              await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined)));
+              await waits.run(() => deps.sweepLight!(heapHeldLightPass(deps, log, admit ? { reviewOnly: false, admit } : undefined)));
             } catch (e) {
               log("daemon.sweep_light.failed", { error: String((e as Error)?.message ?? e) });
             }
@@ -9786,7 +9818,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       const bootWaits = new LightPassWaits();
       const bootPass = (async () => {
         try {
-          await withLightPassProgress(bootWaits.report, () => deps.sweepLight?.(heapHeldLightPass(deps, log,
+          await bootWaits.run(() => deps.sweepLight?.(heapHeldLightPass(deps, log,
             { reviewOnly: true, scope: "boot", claimSweepPending: () => claimSweepPending, waitForClaimSweep })));
         } catch (e) {
           log("daemon.sweep_light.failed", { phase: "boot", error: String((e as Error)?.message ?? e) });
@@ -9937,7 +9969,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             await pulseStage.during("idle_light_pass", daemonClock.now(), async () => {
               const waits = new LightPassWaits();
               await trackLightPass(deps, "idle", (async () => {
-                await withLightPassProgress(waits.report, () => deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })));
+                await waits.run(() => deps.sweepLight!(heapHeldLightPass(deps, log, { reviewOnly: true, scope: "idle" })));
               })(), daemonClock.now(), waits);
             });
           } catch (e) {
