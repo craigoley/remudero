@@ -136,7 +136,7 @@ test("a manifest naming NO chromium build is UNKNOWN, not present — an empty r
 /** Every test file that launches a browser, by the guards' own fixed-string definition. */
 function browserLaunchingSuites(): string[] {
   const tracked = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "--", "test/*.test.ts"], {
-    encoding: "utf8",
+    encoding: "utf8", maxBuffer: 1 << 28,
   });
   const launchCall = "browserPromise = chromium.launch" + "(";
   return tracked

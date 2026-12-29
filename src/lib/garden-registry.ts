@@ -1229,13 +1229,18 @@ export function selectorShadowGardenPass(
   return Object.assign(pass, { due: () => gardenPacingDue(d.stateDir, "selector-shadow", { clock: d.clock }) });
 }
 
-/** An established ledger uses the shared rotation digests. A fresh instance may only have live rows. */
+/** An established ledger uses the shared rotation digests. A fresh instance may only have live rows.
+ *  An archive rotated away mid-read is read once more; one still on disk and unreadable is the failure. */
 async function readShadowCiFrictionLedger(stateDir: string) {
   if (ledgerRotationEntries(readdirSync(stateDir), stateDir).length > 0) return readCiFrictionLedgerRecords(stateDir);
   const stepNames = CI_FRICTION_LEDGER_STEPS.map((step) => JSON.stringify(step));
-  const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
-    keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
-  if (!read.ok) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${read.unread.join(", ")}`);
+  const keep = (line: string): boolean => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step));
+  let read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep });
+  if (!read.ok && read.unread.every((path) => !existsSync(path))) {
+    read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep });
+  }
+  const unreadable = read.ok ? [] : read.unread.filter((path) => existsSync(path));
+  if (unreadable.length > 0) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${unreadable.join(", ")}`);
   return parseLedger(read.rawLines.join("\n"));
 }
 

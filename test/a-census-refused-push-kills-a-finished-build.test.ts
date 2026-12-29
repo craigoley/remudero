@@ -219,7 +219,7 @@ function originBranchTree(fx: Fixture): string[] {
     .split("\n")
     .filter(Boolean);
   assert.equal(heads.length, 1, "exactly one run branch reached origin");
-  return execFileSync("git", ["-C", fx.origin, "ls-tree", "-r", "--name-only", heads[0]!], { encoding: "utf8" }).split("\n").filter(Boolean);
+  return execFileSync("git", ["-C", fx.origin, "ls-tree", "-r", "--name-only", heads[0]!], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean);
 }
 
 test("W1-T4656: a census refusal reaches the fix rung with the refusal text, and the retried push goes through the hook", async () => {

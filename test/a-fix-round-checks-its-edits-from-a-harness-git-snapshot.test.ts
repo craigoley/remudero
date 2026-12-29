@@ -893,3 +893,32 @@ test("the real census refusal keeps the hardened worktree Git boundary", async t
     assert.equal(sync?.refusal?.inheritedMain?.state, "unavailable", "the synchronous CLI check has the same pinned Git boundary");
   } finally { repo.git("config", "--unset", "diff.external"); }
 });
+
+test("W1-T19878: a repair check hands its count the newest engine's facts, in place of whatever its own environment names", async (t) => {
+  const { checkFixCensusSnapshot } = await import("#src/run-task.js");
+  const home = mkdtempSync(join(tmpdir(), "rmd-repair-facts-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const facts = join(home, "Remudero", "state", "engines", "a".repeat(64), "dist", "ledger-step-facts");
+  mkdirSync(dirname(facts), { recursive: true });
+  const saved = { HOME: process.env.HOME, RMD_LEDGER_STEP_FACTS: process.env.RMD_LEDGER_STEP_FACTS };
+  const handed = () => {
+    const seen: Array<string | undefined> = [];
+    checkFixCensusSnapshot(home, join(home, "snapshot.json"), () => {}, ((file: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+      if (args.includes("--snapshot-budget")) return spawnSync(file, args, { encoding: "utf8" });
+      seen.push(opts.env.RMD_LEDGER_STEP_FACTS);
+      return { status: 0, stdout: "", stderr: "" };
+    }) as unknown as typeof spawnSync);
+    return [...new Set(seen)];
+  };
+  Object.assign(process.env, { HOME: home, RMD_LEDGER_STEP_FACTS: "/somewhere/else" });
+  try {
+    assert.deepEqual(handed(), [""], "an instance with no facts names none");
+    writeFileSync(facts, "facts");
+    assert.deepEqual(handed(), [facts]);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});

@@ -5,11 +5,15 @@
  */
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
-import type { AddressInfo } from "node:net";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { mountInstanceInboxRoutes } from "#src/lib/instance-inbox-contract.js";
+import { INSTANCE_INBOX_ROUTES, mountInstanceInboxRoutes } from "#src/lib/instance-inbox-contract.js";
+import { NO_INSTANCE_RATIFY } from "#src/lib/instance-gateway.js";
+import { buildInstanceProposalRoutes } from "#src/lib/instance-inbox-proposal.js";
+import { buildPanelReadRoutes } from "#src/lib/panel-graph.js";
 import { inboxThreadId } from "#src/lib/inbox-thread.js";
 import { sendJson } from "#src/lib/panel-actions.js";
 import { createService, type Route } from "#src/lib/service.js";
@@ -88,6 +92,77 @@ test("every query name a read looks up is declared", async (t) => {
   }
   assert.ok(answered > 60, `the reads were called, saw ${answered}`);
   assert.deepEqual(undeclared, [], "declare each of these names on its route in openapi/daemon.yaml: a caller cannot know it otherwise");
+});
+
+function mountedInboxReads(t: TestContext) {
+  const deps = serveDeps(t).panelGraph;
+  const stateDir = join(deps.root, "state");
+  writeFileSync(join(stateDir, "inbox-proposals.json"), "[]\n");
+  const sources = [...buildPanelReadRoutes({ ...deps, inboxRoot: deps.root, ratify: NO_INSTANCE_RATIFY }),
+    ...buildInstanceProposalRoutes({ stateDir, ledgerPath: deps.ledgerPath })];
+  const routes = mountInstanceInboxRoutes({
+    instance: "site", repository: "craigoley/remudero-site", stateDir,
+    routes: sources.filter((route) => route.method === "GET"),
+  });
+  return async (path: string) => {
+    const url = new URL(INSTANCE_PREFIX + path, "http://localhost");
+    const route = routes.find((candidate) => candidate.path === url.pathname);
+    assert.ok(route, `the read is mounted for ${url.pathname}`);
+    const req = new IncomingMessage(new Socket());
+    req.url = url.pathname + url.search;
+    req.method = "GET";
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, "end", (_body: string) => res);
+    await route.handler(req, res, { params: {} });
+    assert.equal(end.mock.callCount(), 1, path);
+    return { status: res.statusCode, body: JSON.parse(String(end.mock.calls[0]!.arguments[0])) as Record<string, unknown> };
+  };
+}
+
+test("W1-T19892: every query name an instance's Inbox reads look up is declared", async (t) => {
+  const get = mountedInboxReads(t);
+  const looked = new Set<string>();
+  for (const method of ["get", "has", "getAll"] as const) {
+    const real = URLSearchParams.prototype[method];
+    t.mock.method(URLSearchParams.prototype, method, function (this: URLSearchParams, ...args: [name: string, value?: string]) {
+      looked.add(args[0]);
+      return Reflect.apply(real, this, args);
+    });
+  }
+  const undeclared: string[] = [];
+  for (const { capability } of INSTANCE_INBOX_ROUTES.filter((route) => route.method === "GET")) {
+    const path = `/v1/i/{instance}/${capability}`;
+    const item = SPEC.paths[path]!;
+    const parameters = [...((item.parameters as unknown as Schema[]) ?? []), ...(item.get!.parameters ?? [])];
+    const names = new Set(parameters.map(resolve).filter((p) => p.in === "query").map((p) => p.name));
+    looked.clear();
+    await get(`/${capability}`);
+    if (capability === "inbox") await get("/inbox?section=ready&limit=1");
+    if (capability === "inbox/threads") await get("/inbox/threads?limit=1");
+    assert.ok(looked.size > 0, `the mounted read looked up queries for ${path}`);
+    for (const name of looked) if (!names.has(name)) undeclared.push(`${path}?${name}`);
+  }
+  assert.deepEqual(undeclared, []);
+});
+
+test("W1-T19892: an instance's Inbox answers only declared fields, for the whole body and for one section", async (t) => {
+  const get = mountedInboxReads(t);
+  const schema = resolve(declaredBody("/v1/i/{instance}/inbox", "get", 200));
+  const variants = (schema.oneOf ?? [schema]) as Schema[];
+  for (const query of ["", "?section=ready&limit=1"]) {
+    const { status, body } = await get(`/inbox${query}`);
+    assert.equal(status, 200, JSON.stringify(body));
+    const errors = variants.map((variant) => {
+      const excluded = (variant.not as Schema | undefined)?.required as string[] | undefined;
+      if (excluded?.every((key) => key in body)) return [`contains all excluded fields: ${excluded.join(", ")}`];
+      const parts = ((variant.allOf ?? [variant]) as Schema[]).map(resolve);
+      return violations(body, {
+        properties: Object.assign({}, ...parts.map((part) => part.properties)),
+        required: parts.flatMap((part) => (part.required ?? []) as string[]),
+      });
+    });
+    assert.equal(errors.filter((problems) => problems.length === 0).length, 1, JSON.stringify({ query, errors }));
+  }
 });
 
 test("each analytics version the contract names is served, and any other is refused", async (t) => {

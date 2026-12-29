@@ -584,6 +584,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("REMUDERO_TASK_ID", "Carries task attribution into worker process trees.", ["src/lib/worker-containment.ts"]),
   envEntry("REMUDERO_WORKER_SCOPE", "Carries worker scope attribution into process trees.", ["src/lib/worker-containment.ts", "src/lib/ledger.ts"]),
   envEntry("RMD_AUTHOR_CENSUS_ANSWERED", "Set only by the author preflight for its static stage: the HEAD sha and outcome its census-precheck step answered, so the fast gate does not run that census again.", ["src/lib/ci-parity.ts"]),
+  envEntry("RMD_LEDGER_STEP_FACTS", "Set only by harness code on its own runs of scripts/census-precheck.mjs: the file, in an engine tree, that holds what each of main's sources says to the write-only ledger step count, or empty for none.", ["src/lib/ledger-step-facts.ts"]),
   envEntry("RMD_CENSUS_COUNTS_LOG", "Set only by the fast gate's census-precheck leaf under rmd preflight --step-log: the step log census-precheck appends its counts verdict to, so a gate killed later still records it.", ["src/lib/ci-parity.ts"]),
   envEntry("RMD_ACCOUNT_FILE_PATH", "Points serve account-usage reads at the operator's account file copy.", ["src/lib/serve.ts"]),
   envEntry("RMD_ALLOW_LIVE_SPAWN", "Opt-in guard for live worker spawn boundaries.", ["src/lib/spawn-guard.ts"]),

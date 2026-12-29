@@ -69,7 +69,7 @@ function gitIn(dir: string, fail: (args: string[]) => Error | undefined = () => 
 }
 
 const tipFiles = (bare: string): string[] =>
-  execFileSync("git", ["-C", bare, "ls-tree", "-r", "--name-only", BRANCH], { encoding: "utf8" }).split("\n").filter(Boolean).sort();
+  execFileSync("git", ["-C", bare, "ls-tree", "-r", "--name-only", BRANCH], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean).sort();
 
 const findings = (n: number) => ({ prNumber: 21000 + n, headSha: `${n}`.padStart(2, "0").repeat(20), content: `# findings ${n}\n` });
 
