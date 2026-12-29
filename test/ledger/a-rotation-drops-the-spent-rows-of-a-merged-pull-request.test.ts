@@ -42,6 +42,7 @@ const spent = (pr: number): Row[] => [
   row(pr, "sweep.update_branch.skipped_not_open", { pr_url: url(pr), reason: "merged" }),
   row(pr, "automerge.arm_skipped", { pr_url: url(pr), outcome: "hold-refused" }),
   row(pr, "sweep.merge_probe", { main_sha: MAIN, verdict: "conflict", conflict_paths: ["a"] }),
+  row(pr, "sweep.repeat_escalated", { disposition: "blocked-ambiguous", streak: 3 }),
   row(pr, "review.provider_provenance", { pr_url: url(pr), review_attempt_id: `attempt-${pr}` }),
   row(pr, "pr.stuck", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "pr.stuck.resolved", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
