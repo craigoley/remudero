@@ -446,7 +446,7 @@ export function freshnessHandover(input: {
   /** The blue-green switch (`state/daemon-handoff.on`). */
   enabled: boolean;
   busyReasons: readonly string[];
-  /** The drain's prediction at now: each kind in flight with its measured source, and the largest wait. */
+  /** The drain's prediction at now: each kind in flight with its source (measured, or `bounded` by its own limit), and the largest wait. */
   drain?: { derivedWaitMs: number; predictions: ReadonlyArray<{ kind: string; source: string }> };
   maxDrainWaitMs: number;
   /** The standby's memory check, as the handoff applies it; absent when the handoff cannot say. */
@@ -468,7 +468,7 @@ export function freshnessHandover(input: {
   if (input.headroom === undefined) return { safe: false, reason: "the standby's memory headroom is unread" };
   if (!input.headroom.ok) return { safe: false, reason: `no memory headroom for the standby: ${input.headroom.detail}` };
   if (input.drain === undefined) return { safe: false, reason: "the drain's wait is unpredicted" };
-  const unmeasured = input.drain.predictions.filter((prediction) => prediction.source !== "observed").map((prediction) => prediction.kind);
+  const unmeasured = input.drain.predictions.filter((prediction) => prediction.source !== "observed" && prediction.source !== "bounded").map((prediction) => prediction.kind);
   if (unmeasured.length > 0) return { safe: false, reason: `no measured length covers the ${unmeasured.join(", ")} in flight` };
   if (input.drain.derivedWaitMs > input.maxDrainWaitMs) {
     return { safe: false, reason: `the drain's predicted wait ${input.drain.derivedWaitMs} ms passes its limit ${input.maxDrainWaitMs} ms` };
