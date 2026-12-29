@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { forkWorkerEntry } from "#src/lib/child-entry-argv.js";
-import { fixedClock } from "#src/lib/clock.js";
+import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { createLedgerProjector, openProjectorReadModel } from "#src/lib/ledger-projector.js";
 import { readIngestMark } from "#src/lib/read-model-consistency.js";
 import { acquireLease } from "#src/lib/read-model-db.js";
@@ -230,4 +230,31 @@ test("an unresponsive helper and a refused submission both name their direct fal
   const refused = await slice(t, request(), { ...helper, fork: () => { throw new Error("submission refused"); } }, entry);
   assert.equal(refused.row.via, "direct");
   assert.equal(refused.row.reason, "helper_fork_failed: submission refused");
+});
+
+test("a held calling loop lets the helper acknowledge its fork before timing out", async (t) => {
+  let now = 0;
+  const helper = startSpawnHelper({ clock: clockFromMillisFn(() => now) });
+  onReadModelClose(t, () => helper.stop());
+  await helper.run({ file: process.execPath, args: ["-e", ""] });
+  const entry = smallChild(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const launched = forkWorkerEntry(worker, [], { execArgv: [], serialization: "advanced" }, { override: entry, helper });
+  onReadModelClose(t, () => { launched.child.kill(); });
+  const ready = once(launched.child, "message");
+  const exited = once(launched.child, "exit");
+  now = 6_000;
+  t.mock.timers.tick(6_000);
+  assert.equal(launched.via, "helper", "a late deadline leaves the queued acknowledgment time to arrive");
+  assert.equal(launched.reason, undefined);
+  assert.deepEqual((await ready)[0], { type: "ready" });
+  // The acknowledgment cancels the re-armed deadline even if the oracle is still running.
+  now = 12_000;
+  t.mock.timers.tick(6_000);
+  assert.equal(launched.via, "helper");
+  assert.equal(launched.reason, undefined);
+  const answer = once(launched.child, "message");
+  launched.child.send({ type: "check", id: 1 });
+  assert.equal((await answer)[0].result.ok, true);
+  assert.deepEqual(await exited, [0, null]);
 });

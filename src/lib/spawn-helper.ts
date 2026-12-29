@@ -3,7 +3,7 @@ import { closeSync, openSync } from "node:fs";
 import { deserialize, serialize } from "node:v8";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
-import { clockFromMillisFn, type Clock } from "./clock.js";
+import { clockFromMillisFn, loopAvailableDeadline, type Clock } from "./clock.js";
 import { boundChildByLoopTime, execFileLoopBounded, LoopBoundedChildTimeout, type LoopBound } from "./loop-bounded-child.js";
 
 /** The sub-millisecond reading a spawn's loop time is measured with, through the Clock port. */
@@ -413,10 +413,10 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       let acknowledged = false;
       let ended = false;
       let cancelled: NodeJS.Signals | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancelAckDeadline: (() => void) | undefined;
       const queued: unknown[] = [];
       const write = (value: Record<string, unknown>): void => { child.stdin?.write(`${JSON.stringify({ id, ...value })}\n`); };
-      const release = (): void => { clearTimeout(timer); forks.delete(id); refs(); };
+      const release = (): void => { cancelAckDeadline?.(); forks.delete(id); refs(); };
       const fallback = (reason: string): void => {
         release();
         if (cancelled) { ended = true; queueMicrotask(() => proxy.emit("exit", null, cancelled)); return; }
@@ -453,7 +453,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         if (ended) return;
         if (event === "spawn") {
           acknowledged = true;
-          clearTimeout(timer);
+          cancelAckDeadline?.();
           Object.assign(proxy, { pid: Number(answer.pid) });
           proxy.emit("spawn");
           if (cancelled) proxy.kill(cancelled);
@@ -482,8 +482,10 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       if (why) queueMicrotask(() => fallback(why));
       else {
         refs();
-        // Bound an alive but unresponsive helper too. A late fork is cancelled before falling back.
-        timer = setTimeout(() => { write({ stop: true }); fallback("helper_fork_ack_timeout"); }, 5_000);
+        // Let a queued acknowledgment arrive after a held loop; bound an unresponsive helper on a free loop.
+        cancelAckDeadline = loopAvailableDeadline(clock, 5_000, () => {
+          write({ stop: true }); fallback("helper_fork_ack_timeout");
+        });
         write({ event: "fork", module, args, options: { execArgv: options.execArgv, cwd: options.cwd, env: options.env ?? process.env } });
       }
       result.spawnSyncMs += performance.now() - began;
