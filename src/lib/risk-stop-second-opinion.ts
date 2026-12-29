@@ -9,6 +9,7 @@
  */
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
+import { refuseIfLeftBehind } from "./left-behind-work.js";
 import { subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import type { OperatorNoteEntry } from "./operator-notes.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
@@ -90,6 +91,7 @@ export async function settleStandingStop(stop: StandingRiskStop, ports: SecondOp
     });
   }
   if (opinion.label === "false_alarm") {
+    refuseIfLeftBehind("a safety ruling"); // W1-T19778
     // The row every merge gate already reads as the judge's later word on this head.
     ports.log("risk_judge.decision", {
       pr_url: stop.prUrl, pr_number: stop.prNumber, head_sha: stop.headSha, verdict: "low", action: "proceed", decided_by: "second_opinion",

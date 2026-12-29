@@ -1550,7 +1550,7 @@ export function adoptRunChildren(input: {
  * counts type-only edges). The sweep's own `DetachedActionKind` is checked against `DETACHED_WORK_KINDS` by the inventory test.
  */
 type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-learning" | "measurement-cadence" | "benchmark-cohort"
-  | "light-pass-action" | "plan-task-move";
+  | "light-pass-action" | "plan-task-move" | "test-probe";
 
 /** Every in-process unit a restart drains today: the detached-action kinds, and the review registry. */
 export type DetachedWorkKind = DetachedActionKind | "review";
@@ -1801,6 +1801,8 @@ export const DETACHED_WORK_INVENTORY: Readonly<Record<DetachedWorkKind, Detached
   "light-pass-action": { kind: "light-pass-action", holds: "an action bound to the pass that started it", resumableFromFiles: false },
   // W1-T13681: the mover runs in its own process; a released tick loses nothing, since the next step converges.
   "plan-task-move": { kind: "plan-task-move", holds: "the await of one move-task step's child process", resumableFromFiles: false },
+  // W1-T19785: a probe answers a question and writes nothing else, so a restart releases it and a later pass asks again.
+  "test-probe": { kind: "test-probe", holds: "the await of one test probe of main or of a trial merge", resumableFromFiles: false },
 };
 
 export const DETACHED_WORK_KINDS = Object.keys(DETACHED_WORK_INVENTORY) as DetachedWorkKind[];

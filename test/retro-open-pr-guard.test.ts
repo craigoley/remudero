@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   openRetroPrBlocking,
   RETRO_BRANCH_PREFIX,
@@ -13,6 +13,11 @@ import {
 import { resolveRepoRoot, retroCommand } from "../src/run-task.js";
 import { configPath } from "../src/lib/config.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
+import { systemClock } from "#src/lib/clock.js";
+import { loadProposalRegistry } from "#src/lib/inbox.js";
+import { readProposals } from "#src/lib/retro-proposal-route.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { offlineGithub } from "./setup/offline-github.js";
 import { withHealthyRetroProbeGh } from "./helpers/w4226-g1-retro-probe-gh.js";
 
@@ -287,4 +292,39 @@ test("W1-T9363: a dry-run retro writes nothing, so it never waits on the lane", 
   assert.equal(r.spawned, 0);
   assert.equal(r.ledger.filter((l) => l.step === "retro.skipped_in_flight").length, 0);
   assert.deepEqual(JSON.parse(r.lockAfter ?? "null"), holder);
+});
+
+// ── W1-T19757: what the retro hands to the fleet before it asks the guard ───────────────────────
+
+test("W1-T19757 criterion 6: the retrospective hands proposals over after its follow-ups, and core's own records are read", async (t) => {
+  const own = readProposals(join(REPO_ROOT, "plan", "proposals.d"));
+  assert.ok(own.some((p) => p.readings.length >= 3), "the way core writes its readings is the way they are read");
+
+  const root = ownedFixtureDir(t, "retro-proposals-run").dir;
+  const stateDir = join(root, "state");
+  for (const dir of [stateDir, join(root, "plan", "proposals.d"), join(root, ".remudero")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
+  writeFileSync(join(root, "plan", "proposals.d", "P1-x.yaml"),
+    "# R156: seen\n# R157: seen\n# R158: seen\nid: P1\ntitle: 'What P1 says'\nstatus: open\nfalsifier: 'grep: fixed in src/lib/x.ts'\n");
+  copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
+  const followup = { ts: systemClock.iso(), run_id: "R-FOLLOW", task_id: "W1-T1", step: "report.followups",
+    entries: [{ type: "task", text: "teach the zebrafish exporter to retry a refused quokka upload" }] };
+  writeFileSync(join(stateDir, `ledger.${followup.ts.replace(/[:.]/g, "-")}.ndjson`), `${JSON.stringify(followup)}\n`);
+  const savedHome = process.env.HOME;
+  t.after(() => { if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome; });
+  process.env.HOME = root;
+  mkdirSync(dirname(configPath()), { recursive: true });
+  writeFileSync(configPath(), JSON.stringify({ claudeBin: "/bin/true", root, installRoot: REPO_ROOT }));
+  t.mock.method(console, "log", () => {});
+
+  // An open retrospective pull request stops the real command before it pays for a worker.
+  const open: OpenPrRow = { number: 1, html_url: "https://github.com/o/r/pull/1", created_at: systemClock.iso(), head: { ref: `${RETRO_BRANCH_PREFIX}1` } };
+  assert.equal(await withHealthyRetroProbeGh(() => withLiveWritesAllowed(() => retroCommand([], { repoRoot: root, github: offlineGithub(),
+    openPrs: () => [open], spawn: () => { throw new Error("no worker is paid for here"); } }))), 1);
+
+  const ids = loadProposalRegistry(join(stateDir, "inbox-proposals.json")).map((p) => p.id);
+  assert.equal(ids.length, 2);
+  assert.match(ids[0]!, /^followup:/);
+  assert.equal(ids[1], "retro-proposal:P1");
+  assert.match(readFileSync(join(stateDir, "ledger.ndjson"), "utf8"), /"step":"retro_proposal\.count","open":1/); // ledger-read-intent: live
 });

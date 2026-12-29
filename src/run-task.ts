@@ -256,7 +256,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
-import { importClosureAt } from "./lib/import-closure.js";
+import { IMPORT_GRAPH_WAIT_MS, importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -1429,10 +1429,10 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, observeSe
 import { collectPrOwnerReceipts, matchRecoveryReceipt, readPrOwnerLedgerProjection, type PrOwnerLedgerProjection } from "./lib/pr-owner-ledger.js";
 import {
   decideStaleFixDispatchRecovery,
+  staleFixDispatchCwdCensus,
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
-  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -2654,7 +2654,12 @@ export function buildBaseReproductionProbe(
         }
       }
       const missing = files.filter((file) => !results.has(file));
-      if (missing.length === 0) return files.map((file) => results.get(file)!);
+      // One file that still fails on the trial merge already refuses the refresh, so the files after it are not run. Each says
+      // so in its own row and is not cached: it has no outcome to reuse. Main's own probe names every red, so it runs them all.
+      const failedOnMerge = () => deps.merge ? files.find((file) => results.get(file)?.outcome === "fails") : undefined;
+      const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
+        cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
+      if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
       let worktreePath = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
       const clock = deps.clock ?? systemClock;
@@ -2706,6 +2711,7 @@ export function buildBaseReproductionProbe(
         const read = deps.readFile ?? readFileAsync;
         await read(join(worktreePath, "node_modules", "tsx", "package.json"));
         for (const file of missing) {
+          if (failedOnMerge() !== undefined) break;
           const fileStarted = clock.now();
           try {
             await read(join(worktreePath, file));
@@ -2724,11 +2730,12 @@ export function buildBaseReproductionProbe(
               });
             };
             const first = await run();
-            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
-            // gives no answer leaves the first one standing and says why.
+            // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
+            // run that gives no answer leaves the first one standing and says why. W1-T19730: a trial merge carries the pull
+            // request's own diff, so its first failure stands; a pass on a retry would send a red it caused to a refresh.
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
-            if (first === "fail") {
+            if (first === "fail" && !deps.merge) {
               try { second = await run(); }
               catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
@@ -2753,8 +2760,8 @@ export function buildBaseReproductionProbe(
         }
         catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
       }
-      if (setupError === undefined) for (const file of missing) baseReproductionHostCache.set(key(file), results.get(file)!);
-      return Object.assign(files.map((file) => results.get(file)!), setupError === undefined ? {} : { setup_error: setupError });
+      if (setupError === undefined) for (const file of missing) if (results.has(file)) baseReproductionHostCache.set(key(file), results.get(file)!);
+      return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
     });
     // The caller receives a rejection; settling the queue lets the next probe run (W1-T5528).
     baseReproductionQueue = pending.then(() => {}, (error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
@@ -2765,13 +2772,13 @@ export function buildBaseReproductionProbe(
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
-export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void): ImportClosureRead {
-  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26 });
+export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void, waitMs?: number): ImportClosureRead {
+  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26, timeout: IMPORT_GRAPH_WAIT_MS });
   return async (pr, testFiles, mainSha) => {
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles, waitMs);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;
@@ -3354,6 +3361,7 @@ import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageA
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
+import { routeRecurringProposalSafely } from "./lib/retro-proposal-route.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
 export { resolveRepoRoot };
 let composedRealGraph: ComposedRealGraph | undefined;
@@ -4476,7 +4484,11 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: readStaleFixDispatchCwdCensus,
+    cwdCensus: (path) => {
+      let unreadable: UnreadableCwdDetail | undefined;
+      const census = readProcessCwdCensus(path, { onUnreadable: (detail) => { unreadable = detail; } });
+      return staleFixDispatchCwdCensus(census, unreadable);
+    },
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -22843,6 +22855,10 @@ async function retroCommand(
     { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
+  // W1-T19757: a proposal that retrospectives keep adding to goes the way of a follow-up. It never stops the retro.
+  await withRetroPublicationCancellation(signal => routeRecurringProposalSafely(
+    join(resolveRepoLayout(checkoutRoot).planDir, "proposals.d"), dirname(ledgerPath), systemClock.date(),
+    (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }), { signal }));
 
   // W1-T2559: retro ships no code and supervises no worker, so G-17's Tier Invariant — which
   // exists to keep a supervisor strictly above what it reviews — does not bind it to plan

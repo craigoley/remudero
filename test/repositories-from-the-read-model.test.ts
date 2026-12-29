@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { serialize } from "node:v8";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
@@ -13,10 +15,17 @@ import { acquireLease, flushReadModelTransactions, openReadModel, READ_MODEL_DB_
 import {
   createReadModelTicker,
   ledgerSource,
+  readModelLaneViews,
+  type ReadModelViewFactory,
   readModelSwitchesPath,
   type ReadModelBodyEntry,
   type ReadModelInstanceState,
 } from "#src/lib/read-model-worker.js";
+import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
+import { planDestinationRepository } from "#src/lib/plan-destination.js";
+import { createWorkerBoardCatalogClient, type BoardCatalogReply } from "#src/lib/serve-plan-reload.js";
+import { threadStrictPlan } from "#src/lib/thread-plan.js";
+import { createDemandBook } from "#src/lib/view-demand.js";
 import { buildRepoDashboardRoutes, type RepoDashboardResult } from "#src/lib/repo-dashboard-route.js";
 import { createRepoLedgerIndex } from "#src/lib/repo-ledger-index.js";
 import {
@@ -845,4 +854,70 @@ test("the repo ledger index reads only the rows through a projector watermark in
   assert.deepEqual(pass.rows.map((row) => row.task_id).sort(), names([older, low!]), "a row sharing the watermark's millisecond is read only when its hash sorts at or before it");
   assert.notEqual(high, low);
   assert.equal(createRepoLedgerIndex(WEEK_MS).refresh(live, NOW).rows.length, 4, "no watermark reads every row");
+});
+
+test("W1-T19331 criterion 1: repositories view counts catalog tasks per instance", (t) => {
+  const f = fixture(t);
+  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
+  const clock = fixedClock(NOW);
+  const requests: string[] = [];
+  const catalogs = createWorkerBoardCatalogClient(true, request => requests.push(request.root), clock);
+  const accept = (root: string, plan: Plan | undefined, sequence: number): void => {
+    const bytes = serialize({ observedAt: clock.iso(), ...(plan ? { plan } : { reason: "snapshot-unreadable" }) });
+    const buffer = new SharedArrayBuffer(bytes.length);
+    Buffer.from(buffer).set(bytes);
+    const reply: BoardCatalogReply = { type: "ops_catalog_snapshot", version: 1, root, sequence, buffer,
+      selection: createHash("sha256").update(JSON.stringify(planDestinationRepository(root))).digest("hex"),
+      sha256: createHash("sha256").update(bytes).digest("hex") };
+    catalogs.accept(reply);
+  };
+  for (const { instanceId, options } of f.sources) {
+    const state = join(options.root, "state");
+    writeFileSync(join(state, "plan-destination.json"), JSON.stringify({ repository: `private/${instanceId}`, kinds: [] }));
+    catalogs.current(threadStrictPlan(options.planPath!), state);
+  }
+  assert.deepEqual(requests, [f.stateDir, join(f.consoleRoot, "state")]);
+  const factory = readModelLaneViews({ instances: [] }, clock, () => {}, createDemandBook({ clock }), catalogs)
+    .find(view => view.name === "repositories") as ReadModelViewFactory;
+  const view = factory.create() as ReturnType<typeof createRepositoriesReadModelView<ReadModelInstanceState>>;
+  const run = ticker(f, { view });
+  t.after(() => run.release());
+  const pending = repositories(run.tick());
+  for (const instance of pending.instances) {
+    assert.equal(instance.summary, undefined, "a pending catalog cannot certify public-only counts");
+    assert.match(instance.reason!, /task catalog unavailable: catalog-pending/);
+  }
+  for (const { instanceId, options } of f.sources) {
+    const state = join(options.root, "state");
+    const repo = instanceId === "core" ? "craigoley/remudero" : "craigoley/remudero-console";
+    const ids = instanceId === "core" ? ["OPS-T1", "OPS-T2"] : ["OPS-T3", "OPS-T4", "OPS-T5"];
+    accept(state, mergePlanBlobs([{ label: "ops.yaml", text: planYaml(repo, ids) }]), 1);
+  }
+  run.at(NOW + 2_000);
+  const first = repositories(run.tick());
+  assert.deepEqual(first.instances.map(i => i.summary!.repos[0]!.health.queuedtasks), [4, 4]);
+  assert.deepEqual(first.instances.map(i => i.summary!.repos[0]!.health.queued), [2, 2]);
+  assert.deepEqual(run.sample().diffs, [], "legacy replays each instance's composed plan");
+
+  accept(f.stateDir, mergePlanBlobs([{ label: "empty.yaml", text: "[]" }]), 2);
+  run.at(NOW + 4_000);
+  const changed = repositories(run.tick());
+  assert.deepEqual(changed.instances.map(i => i.summary!.repos[0]!.health.queuedtasks), [2, 4], "catalog-only changes rebuild the right instance");
+  assert.deepEqual(run.sample().diffs, []);
+
+  accept(f.stateDir, undefined, 3);
+  run.at(NOW + 6_000);
+  const failed = run.tick()!;
+  const kept = repositories(failed).instances.find(i => i.instanceId === "core")!;
+  assert.equal(kept.summary!.repos[0]!.health.queuedtasks, 2);
+  assert.match(kept.reason!, /task catalog unavailable: snapshot-unreadable/);
+  assert.equal(failed.body.sources.find(s => s.name === "repositories:core")!.state, "stale");
+
+  unlinkSync(join(f.stateDir, "plan-destination.json"));
+  run.at(NOW + 8_000);
+  const unconfigured = run.tick()!;
+  const core = repositories(unconfigured).instances.find(i => i.instanceId === "core")!;
+  assert.equal(core.summary!.repos[0]!.health.queuedtasks, 2);
+  assert.equal(core.reason, undefined);
+  assert.equal(unconfigured.body.sources.find(s => s.name === "repositories:core")!.state, "fresh");
 });
