@@ -27048,7 +27048,7 @@ export async function readFixLanePrOpenings(
 export function filterFixLaneInterventions(result: InterventionRead, openings: FixLanePrOpenings): InterventionRead {
   if (!result.ok) return result;
   if (!openings.ok) return openings;
-  return { ok: true, interventions: result.interventions.filter(i => {
+  return { ...result, interventions: result.interventions.filter(i => {
     if (i.kind !== "push" && i.kind !== "update-branch") return true;
     const openedAt = openings.times.get(i.pr);
     return openedAt === undefined || Date.parse(i.at) >= openedAt;
