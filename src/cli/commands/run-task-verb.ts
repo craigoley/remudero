@@ -100,7 +100,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { extractRefusal, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
-import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
+import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, refusalVerdictText, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
 import { loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
@@ -4815,21 +4815,13 @@ export async function runTask(
           ],
           recommendation: "restructure-task",
         };
-        const issueUrl = escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
-        log("dispatch.repair.escalated", { ...input, issue_url: issueUrl });
+        return escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
       };
       const violations: RefusalViolation[] = e.violations.map((v) => ({ check: v.check, message: v.message }));
-      const refusalStateRoot = join(config.root, "state");
-      const repairAction = repairRefusedTask(
-        taskId,
-        violations,
-        (id) => readPriorRefusal(refusalStateRoot, id),
-        (id, prior) => writePriorRefusal(refusalStateRoot, id, prior),
-        dispatchRepairLaneDefault,
-        escalateDefault,
-        preDispatchContractRevision(task),
+      const repairAction = handleDispatchRefusal(
+        task, violations, join(config.root, "state"), dispatchRepairLaneDefault, escalateDefault, log,
       );
-      if (repairAction.kind === "held") {
+      if (repairAction?.kind === "held") {
         log("dispatch.repair.held", {
           reason: "unchanged pre-dispatch verdict was already escalated",
           verdict: repairAction.verdict,
@@ -4960,6 +4952,32 @@ export function claimRunTaskFixBranch(input: {
       return reason;
     }
   });
+}
+
+export function handleDispatchRefusal(
+  task: Task,
+  violations: readonly RefusalViolation[],
+  stateRoot: string,
+  dispatchRepair: Parameters<typeof repairRefusedTask>[4],
+  openEscalation: (input: { taskId: string; verdict: string; attempts: number }) => string | null,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): ReturnType<typeof repairRefusedTask> | undefined {
+  const revision = preDispatchContractRevision(task);
+  if (violations.length > 0 && violations.every(({ check }) => check === "proof-grep-already-true")) {
+    // A stale filed proof needs a contract edit or retirement. A build retry cannot give it a base miss.
+    writePriorRefusal(stateRoot, task.id, {
+      verdict: refusalVerdictText(violations), attempts: 1, escalated: true, preDispatchContractRevision: revision,
+    });
+    return;
+  }
+  return repairRefusedTask(
+    task.id, violations,
+    (id) => readPriorRefusal(stateRoot, id),
+    (id, prior) => writePriorRefusal(stateRoot, id, prior),
+    dispatchRepair,
+    (input) => log("dispatch.repair.escalated", { ...input, issue_url: openEscalation(input) }),
+    revision,
+  );
 }
 
 /** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever
