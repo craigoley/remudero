@@ -18,10 +18,18 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { BAKED_RUNTIME_SOURCE_PATHS } from "#src/lib/baked-runtime-inputs.js";
 import { imageDependenciesCommitsBehind, imageDependencyInputFingerprint, newestImageDependencyInputSha, realDeployDeps } from "#src/lib/deployer.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const SDK_KEY = "node_modules/@anthropic-ai/claude-agent-sdk";
+const BAKED_LIST = "src/lib/baked-runtime-inputs.ts";
+
+/** A real push holds the list the guard reads, so each sample repository gets the real one. */
+function writeBakedList(dir: string, text = readFileSync(join(REPO_ROOT, BAKED_LIST), "utf8")): void {
+  mkdirSync(dirname(join(dir, BAKED_LIST)), { recursive: true });
+  writeFileSync(join(dir, BAKED_LIST), text);
+}
 
 interface GuardStep {
   name?: string;
@@ -69,6 +77,7 @@ function guardSays(before: string, after: string, extraChangedFile?: string): st
   const git = (...args: string[]): string => repo.git("-c", "commit.gpgsign=false", ...args);
   writeFileSync(join(dir, "package.json"), "{}");
   writeFileSync(join(dir, "package-lock.json"), before);
+  writeBakedList(dir);
   git("add", "-A");
   git("commit", "-q", "-m", "before");
   const beforeSha = git("rev-parse", "HEAD");
@@ -167,6 +176,7 @@ function dependencyDecisions(before: DependencyTree, after: DependencyTree) {
     repo.git("add", "-A"); repo.git("commit", "-q", "--allow-empty", "-m", "dependency input");
     return repo.git("rev-parse", "HEAD");
   };
+  writeBakedList(repo.dir);
   const base = save(before), head = save(after);
   repo.git("update-ref", "refs/remotes/origin/main", head);
   const output = join(repo.dir, "github-output"); writeFileSync(output, "");
@@ -261,4 +271,49 @@ test("image dependency uncertainty and newest input identity remain explicit", (
   const got=dependencyDecisions(before,after);
   assert.equal(got.build,true); assert.equal(got.drift,1); assert.equal(got.newest,got.head);
   assert.equal(dependencyDecisions(before,{...after,workspace:undefined}).drift,undefined);
+});
+
+/** Commit each path alone, one push after another, in a repository whose baked list is `list`; undefined leaves it out. */
+function guardPerPath(paths: readonly string[], list: string | undefined): Record<string, string> {
+  const repo = gitRepo({ seedCommit: false, kind: "acr-baked-list" });
+  try {
+    const commit = (message: string): string => {
+      repo.git("add", "-A");
+      repo.git("commit", "-q", "-m", message);
+      return repo.git("rev-parse", "HEAD");
+    };
+    writeFileSync(join(repo.dir, "package.json"), "{}");
+    if (list !== undefined) writeBakedList(repo.dir, list);
+    let before = commit("base");
+    const output = join(repo.dir, ".git", "github-output");
+    const said: Record<string, string> = {};
+    for (const path of paths) {
+      mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
+      writeFileSync(join(repo.dir, path), path === BAKED_LIST ? `${list}// changed\n` : "changed\n");
+      const after = commit(path);
+      writeFileSync(output, "");
+      execFileSync("bash", ["-c", guardScript()], { cwd: repo.dir, encoding: "utf8",
+        env: { ...process.env, BEFORE_SHA: before, AFTER_SHA: after, GITHUB_OUTPUT: output } });
+      said[path] = readFileSync(output, "utf8").trim();
+      before = after;
+    }
+    return said;
+  } finally {
+    repo.cleanup();
+  }
+}
+
+test("W1-T19905 criterion 1: each baked source file alone makes the step build", () => {
+  assert.ok(BAKED_RUNTIME_SOURCE_PATHS.includes("src/lib/ledger-key-manifest.ts"), "a file the step's old copy lacked");
+  const list = readFileSync(join(REPO_ROOT, BAKED_LIST), "utf8");
+  assert.deepEqual(guardPerPath([...BAKED_RUNTIME_SOURCE_PATHS, "src/run-task.ts"], list), {
+    ...Object.fromEntries(BAKED_RUNTIME_SOURCE_PATHS.map((path) => [path, "build=true"])),
+    "src/run-task.ts": "build=false",
+  });
+});
+
+test("W1-T19905 criterion 3: a list that cannot be read makes the step build", () => {
+  assert.deepEqual(guardPerPath(["src/run-task.ts"], undefined), { "src/run-task.ts": "build=true" }, "no list file");
+  const empty = "export const BAKED_RUNTIME_SOURCE_PATHS: readonly string[] = [];\n";
+  assert.deepEqual(guardPerPath(["src/run-task.ts"], empty), { "src/run-task.ts": "build=true" }, "a list with no path");
 });

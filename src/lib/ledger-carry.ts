@@ -27,6 +27,7 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
+  ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],

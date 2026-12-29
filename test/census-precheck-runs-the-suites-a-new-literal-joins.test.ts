@@ -170,3 +170,37 @@ test("W1-T5692: the existing real suite child reports a triggered failure", () =
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("W1-T19926: a change that can move the census of live ledger reads asks it before the push, and no other change does", () => {
+  const suite = "test/every-live-ledger-decision-step-survives-rotation.test.ts";
+  const row = precheck.PRECHECK_PATH_TRIGGERED_SUITES.find((it: { testFile: string }) => it.testFile === suite);
+  const asks = (head: string | null, base: string | null, path = SOURCE, present = true): boolean => row.trigger({
+    changed: [path],
+    readHead: (file: string) => file === suite ? (present ? "here" : null) : head,
+    readBase: (file: string) => file === suite ? "here" : base,
+  });
+  const reader = (name: string, body: string) => `export function ${name}(rows) {\n  ${body}\n}\n`;
+  const constant = reader("latest", "return rows.findLast((row) => row.step === RETRO_LEDGER_READ_STEP);");
+  const reads = [
+    constant,
+    reader("share", "return rows.some(row => row.step !== steps.OPERATOR_INTERVENTION_STEP);"),
+    reader("probe", 'if (step === "sweep.merge_probe.main_pinned") return true;'),
+    reader("cause", 'switch (row.step) {\n    case "daemon.pause": return 1;\n  }'),
+    reader("archived", "return readLedgerUnionLines(dir);"),
+  ];
+  for (const text of reads) {
+    assert.equal(asks(text, "const a = 1;"), true, `added: ${text}`);
+    assert.equal(asks("const a = 1;", text), true, `removed, which leaves a stale entry: ${text}`);
+    assert.equal(asks(null, text), true, `deleted: ${text}`);
+    assert.equal(asks(text.replace("function ", "function renamed_"), text), true, `moved to a new name: ${text}`);
+    assert.equal(asks(`const a = 1;\n${text}`, text), false, `untouched: ${text}`);
+    assert.equal(asks(text, "", "test/example.test.ts"), false, "a test file is not in the census");
+    assert.equal(asks(text, "", SOURCE, false), false, "a tree without the suite starts no child");
+  }
+  for (const text of [
+    "// row.step === RETRO_LEDGER_READ_STEP", 'if (typeof step === "string") return;',
+    'switch (kind) {\n  case "daemon.pause": return 1;\n}', 'import { readLedgerUnionLines } from "./ledger-union.js";',
+  ]) assert.equal(asks(text, ""), false, text);
+  assert.equal(asks("", "", "src/lib/ledger.ts"), true, "the retained steps live there");
+  assert.equal(asks("", "", suite), true, "the suite's own entries");
+});

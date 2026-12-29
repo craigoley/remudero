@@ -73,7 +73,6 @@ export const REGISTERED_GARDEN_NAMES = [
   "overseer",
   // W1-T5361: the machine-filing judge, in the slot its in-process starter held (its git work froze the loop).
   "machine-judge",
-  "hot-file",
   "host-resource",
   "backlog",
   // W1-T5454: the scout files the recurring failure-shaped ledger step no task or scorecard covers.
@@ -486,14 +485,14 @@ export function recordGardenPacing(stateDir: string, name: PacedGardenName, foun
 }
 
 /** W1-T19794: the gardens that keep their own pace: a pass that finds nothing new makes the next one wait longer, also when
- *  main moved. Operator ruling 2026-12-28; stuck-state, host-resource and gate stay out of it by the same ruling. These four
+ *  main moved. Operator ruling 2026-12-28; stuck-state, host-resource and gate stay out of it by the same ruling. These
  *  were chosen by replaying their recorded passes; plan, backlog, redesign and machine-judge stay out, since tasks wait on them. */
-export const OWN_PACE_GARDENS: ReadonlySet<RegisteredGardenName> = new Set<RegisteredGardenName>(["ci-friction", "hot-file", "config", "scout"]);
+export const OWN_PACE_GARDENS: ReadonlySet<RegisteredGardenName> = new Set<RegisteredGardenName>(["ci-friction", "config", "scout"]);
 
 /** Rows a pass writes whether or not it learned anything. A row that is not listed counts as a finding, so a new one never
  *  slows its garden down unseen. */
 const ROUTINE_GARDEN_ROWS: ReadonlySet<string> = new Set([
-  "github_app.token_refreshed", "run_child.main_thread_cpu",
+  "github_app.token_refreshed", "run_child.main_thread_cpu", "private_records.off",
   "ci-friction.stage", "ci-friction.own_red_dropped", "ci-friction.own_red_unread", "ci-friction.pass", "ci-friction.plan_destination",
   "config.randomised_recommendations_unread",
   "scout.repeats_read",

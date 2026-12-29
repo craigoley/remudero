@@ -43,6 +43,7 @@ import {
   CONTROL_INTERVENTION_STEPS,
   chargedByFixLane,
   deriveControlInterventions,
+  publishInterventionShare,
   interventionFieldsOfKey,
   interventionFromLedgerRow,
   interventionIncidentEvent,
@@ -654,6 +655,7 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
     // W1-T8264: every hand action is a cause-classed intervention, routed as one incident per class.
     ...await routeOperatorInterventions({ ...flowInput, detectors, readRoutingHistory: deps.readRoutingHistory, readDispositions: deps.readDispositions, log: deps.log }),
   ];
+  await publishInterventionShare(deps.stateDir, now);
   const store = readSreLaneStore(deps.stateDir);
   const withinDay = (ts: string) => now - Date.parse(ts) < DAY_MS;
   const filedToday = Object.values(store).filter((d) => withinDay(d.ts)).length;
