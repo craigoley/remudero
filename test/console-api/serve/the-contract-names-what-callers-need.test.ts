@@ -124,9 +124,9 @@ test("W1-T19892: every query name an instance's Inbox reads look up is declared"
   const looked = new Set<string>();
   for (const method of ["get", "has", "getAll"] as const) {
     const real = URLSearchParams.prototype[method];
-    t.mock.method(URLSearchParams.prototype, method, function (this: URLSearchParams, name: string) {
-      looked.add(name);
-      return real.call(this, name);
+    t.mock.method(URLSearchParams.prototype, method, function (this: URLSearchParams, ...args: [name: string, value?: string]) {
+      looked.add(args[0]);
+      return Reflect.apply(real, this, args);
     });
   }
   const undeclared: string[] = [];
