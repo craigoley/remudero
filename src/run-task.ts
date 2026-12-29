@@ -27595,7 +27595,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "overseer":
       return async () => {
         try {
-          const pass = runGardenerOverseer(productionGardenerOverseerPorts({ stateDir, repoRoot, owner, repo, fetch: ghJson, log, escalate: raiseDuplicate }));
+          const ports = productionGardenerOverseerPorts({ stateDir, repoRoot, owner, repo, fetch: ghJson, log, escalate: raiseDuplicate });
+          let pass;
+          try {
+            pass = runGardenerOverseer(ports);
+          } catch (error) {
+            if (!(error instanceof Error) || !/^overseer ledger union incomplete: [1-9]\d* file\(s\) unread$/.test(error.message)) throw error;
+            // The ledger read failed before the overseer changed state or delivered effects.
+            pass = runGardenerOverseer(ports);
+          }
           if (pass.ran) {
             try { log("improvement_effects.pass", await reconcileManagedImprovementEffects({ stateDir, repoRoot, repository: `${owner}/${repo}`, log })); }
             catch (error) {
