@@ -1818,8 +1818,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const home = slots[0];
     if (home?.db === undefined || home.lease === undefined) return undefined;
     if (comparator?.db !== home.db) {
+      const store = fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications);
       comparator = { db: home.db, shadow: createViewShadow({
-        clock, log, qualifications, store: fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications),
+        clock, log, qualifications,
+        // Retry only persistence: comparing again would count the same sample and requests twice.
+        store: { ...store, save: (...args) => retryBusy(() => store.save(...args)) },
         ...(inboxPopulations ? { populations: inboxPopulations, populationViews: [INBOX_VIEW_NAME] } : {}),
         evidence: (input) => readShadowEvidence(slots.flatMap((slot) => (slot.db ? [slot.db] : [])), input),
       }) };
