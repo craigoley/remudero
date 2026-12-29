@@ -747,8 +747,6 @@ export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "h
   view: string;
   /** Required keys, from committed pages for project and paged views, or from the sampled streak. */
   keys: number;
-  /** Committed routing keys used to qualify a per-project view, also checked on warm boot. */
-  projectPages?: string[];
   requestsPerDay: number | null;
   requiredSamples: number | null;
   ready: boolean;
@@ -918,7 +916,7 @@ function projectPageRequirement(readers: ProjectPageReaders | undefined, view: s
   catch (error) { return { reason: `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}` }; }
 }
 
-function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadowState, now: number, trafficFloor: number): Pick<ShadowReadiness, "ready" | "reason" | "projectPages"> {
+function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadowState, now: number, trafficFloor: number): Pick<ShadowReadiness, "ready" | "reason"> {
   const { pages, reason } = requirement;
   if (pages === undefined) return { ready: false, reason };
   if (pages.size === 0) return { ready: false, reason: "no committed project pages" };
@@ -933,12 +931,12 @@ function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadow
     if (!byDay && !byHours) {
       const daily = `${evidence?.samples ?? 0} of ${keys * CADENCE_SAMPLES_PER_DAY} daily samples`;
       const hourly = `${evidence?.hourly.samples ?? 0} of ${keys * SHADOW_READY_HOURS} hourly samples in ${evidence?.hourly.hours ?? 0} of ${SHADOW_READY_HOURS} hours`;
-      return { projectPages, ready: false, reason: `project ${project} needs its own full count (${daily}, ${hourly})` };
+      return { ready: false, reason: `project ${project} needs its own full count (${daily}, ${hourly})` };
     }
     matching += byDay ? evidence!.samples : evidence!.hourly.samples;
   }
-  if (matching < trafficFloor) return { projectPages, ready: false, reason: `${matching} of ${trafficFloor} matching project samples required by view traffic` };
-  return { projectPages, ready: true, reason: `every committed project has its own full count (${matching} matching samples)` };
+  if (matching < trafficFloor) return { ready: false, reason: `${matching} of ${trafficFloor} matching project samples required by view traffic` };
+  return { ready: true, reason: `every committed project has its own full count (${matching} matching samples)` };
 }
 
 interface PopulationRequirement { population?: ShadowPopulation; refusal?: string }

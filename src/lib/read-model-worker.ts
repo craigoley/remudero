@@ -3853,18 +3853,6 @@ export function readModelBodyKey(view: string, key = ""): string {
   return `${view}\u0000${key}`;
 }
 
-/** Keep the committed project keys available for warm qualification without exposing them in status responses. */
-function preparePublicStatus(entry: ReadModelBodyEntry, readinessChanged = false): void {
-  if (entry.view !== READ_MODEL_STATUS_VIEW) return;
-  const data = entry.body.data as { shadow?: ShadowReadiness[] } | undefined;
-  for (const readiness of data?.shadow ?? []) {
-    if (readiness.projectPages === undefined) continue;
-    delete readiness.projectPages;
-    readinessChanged = true;
-  }
-  if (readinessChanged) entry.etag = viewEtag(entry.view, entry.version, entry.body.stale, data);
-}
-
 /** Serve's side: warm bodies now, one worker on `start()`, respawned with back-off if it dies. */
 export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWorkerHandle {
   const clock = opts.clock ?? systemClock;
@@ -3882,23 +3870,20 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     const loaded = loadCommittedViewBodies(opts.stateDir, home, clock.now());
     const status = loaded.bodies.find(entry => entry.view === READ_MODEL_STATUS_VIEW);
     if (!status) return loaded;
-    let changed = false;
     const data = status.body.data as { shadow?: ShadowReadiness[] } | undefined;
     for (const readiness of data?.shadow ?? []) {
       if (!readiness.ready || (readiness.view !== NOW_VIEW_NAME && readiness.view !== AGENT_VIEW_NAME)) continue;
       try {
         const keys = loaded.bodies.filter(entry => entry.view === readiness.view).map(entry => entry.key);
         const current = [...registeredProjectPages(keys, registered).keys()].sort();
-        if (current.length > 0 && JSON.stringify(current) === JSON.stringify(readiness.projectPages)) continue;
         readiness.reason = "committed project pages need current per-project shadow counts";
       } catch (error) {
         const reason = `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}`;
         readiness.reason = reason;
       }
       readiness.ready = false;
-      changed = true;
     }
-    preparePublicStatus(status, changed);
+    status.etag = viewEtag(status.view, status.version, status.body.stale, data);
     return loaded;
   };
   const warm = loadWarmBodies();
@@ -4152,7 +4137,6 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
         opts.log?.("read_model.qualification_unknown", { view: INBOX_VIEW_NAME, reason: matches ? "population message arrived without its complete page batch" : "population message does not match configured scope or generation" });
       }
     } else if (msg.type === "body") {
-      preparePublicStatus(msg.entry);
       bodies.set(readModelBodyKey(msg.entry.view, msg.entry.key), msg.entry);
       posted.add(readModelBodyKey(msg.entry.view, msg.entry.key));
       for (const listener of bodyListeners) listener(msg.entry);

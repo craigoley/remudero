@@ -1091,9 +1091,9 @@ test("W1-T19902 criterion 2: the worker still requires a committed project page 
   assert.equal(status.requiredSamples, 2 * 1440);
   assert.equal(status.ready, false);
   assert.match(status.reason, /project site/);
-  assert.deepEqual(status.projectPages, ["instance=core", "instance=site"]);
+  assert.equal(Object.hasOwn(status, "projectPages"), false);
   const warm = f.warmReadiness();
-  assert.equal(warm.reason, status.reason);
+  assert.match(warm.reason, /committed project pages need current per-project shadow counts/);
   assert.equal(Object.hasOwn(warm, "projectPages"), false);
 
   f.restart(["core"]);
