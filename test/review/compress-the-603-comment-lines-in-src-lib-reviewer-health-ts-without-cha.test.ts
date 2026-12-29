@@ -66,7 +66,7 @@ test("W1-T19924 criterion 2: comment lines and bytes both fall below the pre-com
   const previousLayouts = new Map<string, Set<string>>();
   for (const comment of base.comments) {
     const words = commentWords(comment);
-    const layouts = previousLayouts.get(words) ?? new Set<number>();
+    const layouts = previousLayouts.get(words) ?? new Set<string>();
     layouts.add(comment);
     previousLayouts.set(words, layouts);
   }
