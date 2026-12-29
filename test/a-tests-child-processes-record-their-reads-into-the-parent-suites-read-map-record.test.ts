@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import child from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -220,15 +220,16 @@ test("W1-T12536 criterion 3: invariant:unknown-stays-unknown — a child read th
 
     // A record that another process wrote, or that is not whole, credits nothing.
     const forge = (change: (record: Record<string, unknown>) => string) => (env: NodeJS.ProcessEnv) => {
-      const path = child.execFileSync(process.execPath, ["-p", `require("node:fs").readFileSync("/proc/self/environ", "utf8").match(/RMD_READ_MAP_CHILD_RECORD=([^\\0]+)/)[1]`], { cwd: fx.root, env, encoding: "utf8" }).trim();
+      child.execFileSync(process.execPath, ["-e", READ], { cwd: fx.root, env });
+      const dir = readdirSync(tmpdir()).find((name) => name.startsWith(`rmd-test-read-map-children-${process.pid}-`));
+      assert.ok(dir, "the child record directory exists until the suite flushes");
+      const path = join(tmpdir(), dir, readdirSync(join(tmpdir(), dir))[0]!);
       writeFileSync(path, change(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>));
     };
-    if (existsSync("/proc/self/environ")) {
-      assert.equal((await launching(fx, forge((r) => JSON.stringify(r)))).unknownDescriptors, false, "control: the record as written");
-      assert.equal((await launching(fx, forge((r) => JSON.stringify({ ...r, ppid: 1 })))).unknownDescriptors, true);
-      assert.equal((await launching(fx, forge((r) => JSON.stringify({ ...r, suite: "test/other.test.ts" })))).unknownDescriptors, true);
-      assert.equal((await launching(fx, forge((r) => JSON.stringify(r).slice(0, 20)))).unknownDescriptors, true);
-    }
+    assert.equal((await launching(fx, forge((r) => JSON.stringify(r)))).unknownDescriptors, false, "control: the record as written");
+    assert.equal((await launching(fx, forge((r) => JSON.stringify({ ...r, ppid: 1 })))).unknownDescriptors, true);
+    assert.equal((await launching(fx, forge((r) => JSON.stringify({ ...r, suite: "test/other.test.ts" })))).unknownDescriptors, true);
+    assert.equal((await launching(fx, forge((r) => JSON.stringify(r).slice(0, 20)))).unknownDescriptors, true);
   });
 });
 
