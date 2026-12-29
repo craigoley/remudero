@@ -202,6 +202,20 @@ function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
   return { ...rows, appears_when: chance.rows };
 }
 
+/** W1-T19792: hours in which something else than the failure itself made it occur, named on the record that repaired or caused
+ *  that. `affects` is a ledger step, or the origin a gardener files the cause under (`fix-lane:<cause>`). */
+export interface OutsideCauseSpec { affects: string; from: string; to: string }
+
+const UTC_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z$/;
+function validateOutsideCause(value: unknown, id: string): OutsideCauseSpec {
+  const { affects, from, to, ...unknown } = (value !== null && typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const time = (at: unknown): number => (typeof at === "string" && UTC_TIME.test(at) ? Date.parse(at) : Number.NaN);
+  if (typeof affects !== "string" || affects.trim() === "" || !(time(from) < time(to)) || Object.keys(unknown).length > 0) {
+    throw new PlanError(`task ${id}: outside_cause takes affects (a ledger step or a gardener's origin), from and to (UTC times such as 2026-12-28T06:00Z, from before to)`);
+  }
+  return { affects, from: from as string, to: to as string };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -227,6 +241,8 @@ export interface Task {
   ledger_evidence?: LedgerEvidenceSpec;
   /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
   after_check?: AfterCheckSpec;
+  /** W1-T19792: hours that no measured remedy of `affects` is blamed or credited for. */
+  outside_cause?: OutsideCauseSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -1100,6 +1116,7 @@ function parsedTasks(
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
       // Absent stays absent, so a record that declares none hashes as before.
       ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
+      ...(e.outside_cause !== undefined ? { outside_cause: validateOutsideCause(e.outside_cause, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")

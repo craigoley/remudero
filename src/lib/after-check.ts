@@ -16,6 +16,11 @@
  * A gardener's own filing needs no `after_check` where its origin names the step it was filed for (W1-T19758). Its verdict
  * keeps where the step's fall ranks among the compared ones, and {@link measuredRemedies} hands that to the overseer.
  *
+ * A record may carry `outside_cause: {affects, from, to}` (W1-T19792): hours in which something else made that step or cause occur.
+ * MEASURED 2026-12-28: 59 rows of one step came in three hours after a build format changed, days after the scout had fixed
+ * that step, and none since. Those hours are left out for the remedy and for all it is compared with. A record can't excuse
+ * itself, and where they are more than half of a window nothing is measured.
+ *
  * INVARIANT: the pass reopens nothing and changes no priority or dispatch decision, and a failure that did not become rarer
  * files nothing, because a plain count is weak evidence. Only a gardener's record of its own filings learns from a verdict.
  */
@@ -67,7 +72,7 @@ export interface StepHours {
 }
 
 export type AfterCheckGap = "no-step-named" | "no-merge-time" | "windows-too-old" | "logs-missing" | "too-few-rows-before" | "too-few-steps-to-compare"
-  | "appeared-before-merge" | "too-few-chances";
+  | "appeared-before-merge" | "too-few-chances" | "outside-cause-too-long";
 
 export interface AfterCheckVerdict {
   verdict: "fell" | "did_not_fall" | "appeared" | "never_ran" | "not_measured";
@@ -80,6 +85,8 @@ export interface AfterCheckVerdict {
   fell_as_far: number;
   /** Other merged records that name the same step in overlapping windows. With any, no record is credited alone. */
   shared_with: string[];
+  /** W1-T19792: the records whose `outside_cause` hours were left out. */
+  left_out_for?: string[];
   /** The `appears_when` rows while the merge was live; only a check that names them has a count. */
   chances?: number;
 }
@@ -95,11 +102,45 @@ const windowsOf = (mergedMs: number): Windows => {
   return { before: [merged - WINDOW_HOURS, merged], after: [live, live + WINDOW_HOURS] };
 };
 
-const sum = (hours: Hours | undefined, [from, to]: readonly [number, number]): number => {
+const sum = (hours: Hours | undefined, [from, to]: readonly [number, number], leftOut?: ReadonlySet<number>): number => {
   let total = 0;
-  for (let hour = from; hour < to; hour++) total += hours?.get(hour) ?? 0;
+  for (let hour = from; hour < to; hour++) if (!leftOut?.has(hour)) total += hours?.get(hour) ?? 0;
   return total;
 };
+
+/** W1-T19792: one record's `outside_cause`, in milliseconds. */
+export interface OutsideCause { id: string; affects: string; fromMs: number; toMs: number }
+
+/** The spans to leave out when `judged`'s remedy of `cause` is measured. A record never excuses its own remedy. */
+export function spansLeftOut(causes: readonly OutsideCause[], cause: string, judged: string): OutsideCause[] {
+  return causes.filter((o) => o.affects === cause && o.id !== judged);
+}
+
+/** `spans` without their overlaps, so that a time two records name counts once. */
+function joined(spans: readonly OutsideCause[]): Array<{ fromMs: number; toMs: number }> {
+  const out: Array<{ fromMs: number; toMs: number }> = [];
+  for (const { fromMs, toMs } of [...spans].sort((a, b) => a.fromMs - b.fromMs)) {
+    const last = out.at(-1);
+    if (last && fromMs <= last.toMs) last.toMs = Math.max(last.toMs, toMs);
+    else out.push({ fromMs, toMs });
+  }
+  return out;
+}
+
+/** Whether `spans` leave less than half of `[fromMs, toMs)` to measure. */
+export function mostlyLeftOut(spans: readonly OutsideCause[], fromMs: number, toMs: number): boolean {
+  const out = joined(spans).reduce((ms, s) => ms + Math.max(0, Math.min(s.toMs, toMs) - Math.max(s.fromMs, fromMs)), 0);
+  return out * 2 > toMs - fromMs;
+}
+
+/** `items` without the parts of them inside `spans`. */
+export function outsideSpans<T extends { start: number; end: number }>(items: readonly T[], spans: readonly OutsideCause[]): T[] {
+  return joined(spans).reduce<T[]>((kept, { fromMs, toMs }) => kept.flatMap((item) => {
+    // An item of no length is in or out as a whole.
+    if (item.end <= fromMs && item.start < fromMs || item.start >= toMs) return [item];
+    return [...(item.start < fromMs ? [{ ...item, end: fromMs }] : []), ...(item.end > toMs ? [{ ...item, start: toMs }] : [])];
+  }), [...items]);
+}
 
 const selectionKey = (rows: LedgerRowSelector): string =>
   JSON.stringify([rows.step, Object.entries(rows.match ?? {}).sort(([a], [b]) => a.localeCompare(b)), [...(rows.has ?? [])].sort()]);
@@ -162,7 +203,7 @@ export function neverRanIncident(record: MergedRecord & { mergedMs: number }, ch
 }
 
 /** The verdict for one merged record whose windows are complete. */
-export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: readonly MergedRecord[], hours: StepHours): AfterCheckVerdict {
+export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: readonly MergedRecord[], hours: StepHours, outside: readonly OutsideCause[] = []): AfterCheckVerdict {
   const { mergedMs, check } = record;
   const none = { before: 0, after: 0, compared: 0, fell_as_far: 0, shared_with: [] };
   if (check === undefined) return { verdict: "not_measured", why: "no-step-named", ...none };
@@ -171,10 +212,17 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
   const shared_with = sharedWith(record, near);
   const windows = windowsOf(mergedMs);
   const counted = hoursOf(check, hours);
-  const before = sum(counted, windows.before);
-  const after = sum(counted, windows.after);
-  const gap = (why: AfterCheckGap, compared = 0): AfterCheckVerdict => ({ verdict: "not_measured", why, before, after, compared, fell_as_far: 0, shared_with });
+  const spans = spansLeftOut(outside, check.step, record.id).filter((s) => [windows.before, windows.after].some(([from, to]) => s.fromMs < to * HOUR_MS && s.toMs > from * HOUR_MS));
+  const leftOut = new Set<number>();
+  for (const s of spans) for (let hour = Math.floor(s.fromMs / HOUR_MS); hour * HOUR_MS < s.toMs; hour++) leftOut.add(hour);
+  const count = (step: Hours | undefined, window: readonly [number, number]): number => sum(step, window, leftOut);
+  const kept = ([from, to]: readonly [number, number]): number => to - from - [...leftOut].filter((hour) => hour >= from && hour < to).length;
+  const before = count(counted, windows.before);
+  const after = count(counted, windows.after);
+  const named = spans.length === 0 ? {} : { left_out_for: spans.map((s) => s.id).sort() };
+  const gap = (why: AfterCheckGap, compared = 0): AfterCheckVerdict => ({ verdict: "not_measured", why, before, after, compared, fell_as_far: 0, shared_with, ...named });
 
+  if (kept(windows.before) * 2 < WINDOW_HOURS || kept(windows.after) * 2 < WINDOW_HOURS) return gap("outside-cause-too-long");
   if (logsMissing(windows.before, hours) || logsMissing(windows.after, hours)) return gap("logs-missing");
   if (before < MIN_ROWS_BEFORE) return gap("too-few-rows-before");
 
@@ -183,14 +231,15 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
   let fellAsFar = 0;
   for (const [step, counts] of hours.steps) {
     if (aimedAt.has(step)) continue;
-    const size = sum(counts, windows.before);
+    const size = count(counts, windows.before);
     if (size * SIMILAR_SIZE_FACTOR < before || size > before * SIMILAR_SIZE_FACTOR) continue;
     compared++;
-    if (sum(counts, windows.after) * before <= after * size) fellAsFar++;
+    if (count(counts, windows.after) * before <= after * size) fellAsFar++;
   }
   if (compared < MIN_COMPARED) return gap("too-few-steps-to-compare", compared);
-  const fell = after * 2 <= before && fellAsFar <= compared * MAX_SHARE_FALLING_AS_FAR;
-  return { verdict: fell ? "fell" : "did_not_fall", before, after, compared, fell_as_far: fellAsFar, shared_with };
+  // Per hour that was read, so hours left out on one side are no fall by themselves.
+  const fell = after * 2 * kept(windows.before) <= before * kept(windows.after) && fellAsFar <= compared * MAX_SHARE_FALLING_AS_FAR;
+  return { verdict: fell ? "fell" : "did_not_fall", before, after, compared, fell_as_far: fellAsFar, shared_with, ...named };
 }
 
 /**
@@ -289,7 +338,9 @@ type Scorecard = Record<string, unknown>;
 type JudgedVerdict = Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with"> & { /** The UTC day the verdict was given. A verdict stored before W1-T19273 has none. */ day?: string;
   /** W1-T19758: only on a verdict whose step came from the record's origin. */
   remedy?: { origin: string } & Pick<AfterCheckVerdict, "before" | "after" | "compared" | "fell_as_far"> };
-interface AfterCheckState { day?: string; judged: Record<string, JudgedVerdict>; scorecard?: Scorecard }
+interface AfterCheckState { day?: string; judged: Record<string, JudgedVerdict>; scorecard?: Scorecard;
+  /** W1-T19792: every record's `outside_cause`, for the gardeners that measure their own remedies. */
+  outside?: OutsideCause[] }
 
 /** The state file {@link afterCheckPass} keeps beside the ledger. */
 export const AFTER_CHECK_STATE_FILE = "after-checks.json";
@@ -309,7 +360,7 @@ export interface AfterCheckPorts {
   stateDir: string;
   clock: Clock;
   /** Every record of this repository; it throws when a catalog could not be read. */
-  tasks: () => Promise<ReadonlyArray<Pick<Task, "id" | "after_check" | "origin" | "acceptance">>>;
+  tasks: () => Promise<ReadonlyArray<Pick<Task, "id" | "after_check" | "outside_cause" | "origin" | "acceptance">>>;
   /** W1-T19758: the step a gardener's filing was meant to make rarer, read from its origin; undefined when it names none. */
   originCheck?: (task: Pick<Task, "id" | "origin" | "acceptance">) => AfterCheckSpec | undefined;
   credited: () => ReadonlySet<string>;
@@ -329,6 +380,7 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
   const measure = async (state: AfterCheckState): Promise<Record<string, unknown>> => {
     const now = ports.clock.now();
     const tasks = await ports.tasks();
+    const outside = state.outside = tasks.flatMap(({ id, outside_cause: o }) => (o === undefined ? [] : [{ id, affects: o.affects, fromMs: Date.parse(o.from), toMs: Date.parse(o.to) }]));
     const bodies = taskMergeTimes(await ports.mergeLog());
     const credited = ports.credited();
     const recent = (mergedMs: number): boolean => now - mergedMs <= SCORECARD_DAYS * DAY_HOURS * HOUR_MS;
@@ -353,7 +405,7 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
     for (const r of ready) {
       const chance = r.check.appears_when;
       const timed = r.mergedMs === undefined || !recent(r.mergedMs) ? undefined : { ...r, mergedMs: r.mergedMs };
-      const judged = chance !== undefined && timed !== undefined ? judgeAppearance(timed, chance, hours, now) : judgeAfterCheck(r, named, hours);
+      const judged = chance !== undefined && timed !== undefined ? judgeAppearance(timed, chance, hours, now) : judgeAfterCheck(r, named, hours, outside);
       if (judged === undefined) continue;
       const verdict: AfterCheckVerdict = r.mergedMs !== undefined && timed === undefined ? { ...judged, verdict: "not_measured", why: "windows-too-old" } : judged;
       if (verdict.verdict === "never_ran") {
@@ -402,7 +454,7 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       const state = readState(path);
       const outcome = await measure(state).catch((e: unknown) => ({ error: String((e as Error)?.message ?? e) }));
       const scorecard = { day, window_days: SCORECARD_DAYS, ...outcome };
-      writeAtomic(path, JSON.stringify({ day, judged: state.judged, scorecard }));
+      writeAtomic(path, JSON.stringify({ day, judged: state.judged, scorecard, ...(state.outside?.length ? { outside: state.outside } : {}) }));
       doneDay = day;
       ports.record(AFTER_CHECK_SCORECARD_STEP, scorecard);
     },
@@ -424,6 +476,11 @@ export function measuredRemedies(stateDir: string, sinceDay: string): MeasuredRe
     const { origin, before, after, compared, fell_as_far: fellAsFar } = v.remedy;
     return [{ taskId, origin, before, after, compared, fellAsFar, verdict: fellAsFar * 2 < compared ? "credit" as const : "debit" as const }];
   });
+}
+
+/** Every `outside_cause` the last daily pass read. An unreadable file names none, as {@link readState} says. */
+export function outsideCauses(stateDir: string): OutsideCause[] {
+  return readState(join(stateDir, AFTER_CHECK_STATE_FILE)).outside ?? [];
 }
 
 const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
