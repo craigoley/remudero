@@ -10,12 +10,14 @@ const suite = "test/fix.test.ts";
 const fix = "src/cli/commands/fix.ts";
 const prompt = "src/lib/prompt-render.ts";
 const gate = "src/lib/preopen-gate.ts";
+const suiteImport = 'import "#src/cli/commands/fix.js";';
 
 test("W1-T19875 criterion 1: fix command quoted-path edges reach run-task", () => {
   // @source-text-subject: the selector consumes production module text as graph input.
+  // @census-reads: src/cli/commands/fix.ts src/lib/prompt-render.ts src/lib/preopen-gate.ts
   // Isolate the preopen route so the separate measurement-cadence read cannot satisfy the proof.
   const files = new Map([fix, prompt, gate].map(path => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
-  files.set(suite, 'import "../src/cli/commands/fix.js";');
+  files.set(suite, suiteImport);
   const selected = selectAffectedSuites(["src/run-task.ts"], { files, pathReaders: [] });
   assert.equal(selected.fullRun, false);
   assert.ok(selected.suites.includes(suite));
@@ -23,8 +25,8 @@ test("W1-T19875 criterion 1: fix command quoted-path edges reach run-task", () =
 
 test("W1-T19875 criterion 2: ordinary import edges still select affected suites", () => {
   const files = new Map([
-    [suite, 'import "../src/cli/commands/fix.js";'],
-    [fix, 'import "../../lib/preopen-gate.js";'],
+    [suite, suiteImport],
+    [fix, 'import "#src/lib/preopen-gate.js";'],
     [gate, "export const gate = 1;"],
   ]);
   const selected = selectAffectedSuites([gate], { files, pathReaders: [] });
