@@ -37901,10 +37901,13 @@ async function runSweepPinned(
       return workerAdmissionHoldReason(deps) ?? stackParentHold(deps, pr).reason;
     };
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
-      const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
+      const read = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
         bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
         checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
+      // The strike handed this conflict to the sweep. Its ended seed can be retried by the conflict gardener.
+      const seed: FixSeedRead | undefined = read?.kind === "held" && read.hold?.site === "rung.strike" &&
+        read.hold.reason === CONFLICT_REPAIR_HANDOFF_REASON ? { kind: "ended", seed: read.seed } : read;
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),
