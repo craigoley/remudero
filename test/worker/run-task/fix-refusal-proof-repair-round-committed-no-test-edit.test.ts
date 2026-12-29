@@ -30,13 +30,42 @@ test("W1-T11334: fix_refusal:proof-repair-round-committed-no-test-edit is preven
 import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { proofDiscriminationEvidenceFromCheckLog } from "#src/lib/sweep.js";
+import { judgeReview } from "#src/lib/review.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { Config } from "#src/lib/config.js";
 
-async function replay(t: import("node:test").TestContext, fresh: "green" | "red" | "unreadable" | "different-head" | "withheld") {
+async function replay(t: import("node:test").TestContext, fresh: "green" | "red" | "unreadable" | "different-head" | "withheld" | "stale-production" | "historical-24884") {
   const repo = gitRepo({ scope: t });
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  // PR #24884 body and check 161359827773 (run 52181496987). The failed
+  // head 9433fb87cf merged a10db0d44d; both contain this exact import.
+  // Unlike its original dc6f1499f9@d0dbc05a2d review, this red is NOT healed.
+  const historical = fresh === "historical-24884";
+  const historicalProof = 'grep: import { createRequire } from "node:module"; in src/lib/measurement-cadence.ts';
+  const proof = historical ? historicalProof : (fresh === "stale-production" || fresh === "green") ? "grep: repaired in proof.txt" : "unit test: repaired proof";
+  if (fresh === "green") {
+    writeFileSync(join(repo.dir, "proof.txt"), "original\n");
+    repo.git("add", "proof.txt");
+    repo.git("commit", "-m", "seed base proof");
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  }
+  if (fresh === "stale-production" || fresh === "green") {
+    writeFileSync(join(repo.dir, "proof.txt"), "repaired\n");
+    repo.git("add", "proof.txt");
+    repo.git("commit", "-m", "seed existing proof");
+    if (fresh === "stale-production") repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  }
+  if (historical) {
+    mkdirSync(join(repo.dir, "src/lib"), { recursive: true });
+    writeFileSync(join(repo.dir, "src/lib/measurement-cadence.ts"), 'import { createRequire } from "node:module";\n');
+    repo.git("add", "src/lib/measurement-cadence.ts");
+    repo.git("commit", "-m", "record PR 24884 base import");
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+    repo.git("commit", "--allow-empty", "-m", "record PR 24884 unchanged proof at head");
+  }
   const headSha = repo.git("rev-parse", "HEAD");
-  const proof = "unit test: repaired proof";
   const review = {
     state: "failure", criteria: [{ claim: "repair", proof, met: true,
       reason: "capped proof requires base discrimination", proof_exec: "executed_stale" }],
@@ -48,7 +77,13 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
   const rows: Record<string, unknown>[] = [];
   let workers = 0;
   let reviews = 0;
+  let gradedProof: string | undefined;
   const dispatched = new Error("worker dispatched");
+  const fromLog = proofDiscriminationEvidenceFromCheckLog([{
+    name: "proof-discrimination",
+    logTail: `proof-discrimination: FAIL — 1 proof(s) pass at both PR head and merge base (a10db0d44d8479890585ae3ec529041cdbb02b42):\n  proof: ${proof}`,
+  }]);
+  assert.ok(fromLog, "the production check-log reader must recover the proof");
   const dispatch = buildFixRungDispatchArgs({
     task: { id: "W1-T19717", title: "repair", acceptance: [{ claim: "repair", proof }] },
     runId: "proof-replay",
@@ -56,7 +91,7 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
     worktreePath: repo.dir, mount, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir } as Config, budgetUsd: 5, strikeCap: 1,
     evidence: { unmetCriteria: [], proofDiscrimination: {
-      source: "gate-log", proofs: [{ claim: "", proof, proofExec: "executed_stale" }],
+      source: "gate-log", proofs: fromLog.proofs.map(row => ({ ...row, claim: "" })),
     } },
     pr: { headSha },
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
@@ -67,8 +102,17 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
     deps: {
       spawn: async () => { workers++; throw dispatched; },
       fetchPrBody: async () => "Remudero-Task: W1-T19717",
-      runReview: async () => {
+      runReview: async args => {
         reviews++;
+        if (historical || fresh === "stale-production" || fresh === "green") {
+          const verdict = judgeReview([{ claim: "repair", proof }], {
+            report: "repair repaired", diff: "", headCheckoutDir: args.headCheckoutDir,
+            baseCheckoutDir: args.baseCheckoutDir, baseIsCheckout: args.baseIsCheckout,
+            baseUnreadablePaths: args.baseUnreadablePaths, addedTestFiles: args.addedTestFiles,
+          });
+          gradedProof = verdict.criteria[0]?.proof_exec;
+          return { ...verdict, headSha, reviewerOutcome: "deterministic" };
+        }
         if (fresh === "unreadable") throw new Error("review unavailable");
         return fresh === "red" ? review : { ...review, state: "success", capped: false,
           headSha: fresh === "different-head" ? "another-head" : headSha,
@@ -93,6 +137,9 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
     assert.equal(workers, 1);
   }
   assert.equal(reviews, 1);
+  if (historical || fresh === "green" || fresh === "stale-production") {
+    assert.equal(gradedProof, fresh === "green" ? "executed_pass" : "executed_stale");
+  }
 }
 
 test("W1-T19717: fix_refusal:proof-repair-round-committed-no-test-edit is prevented, not retried", async t => {
@@ -100,6 +147,8 @@ test("W1-T19717: fix_refusal:proof-repair-round-committed-no-test-edit is preven
 });
 
 test("W1-T19717: a failure the remedy does not heal still gets its fix round", async t => {
+  await t.test("PR #24884 recorded proof remains stale after its base acquired the import", sub => replay(sub, "historical-24884"));
+  await t.test("passing proof still passes at base through production grading", sub => replay(sub, "stale-production"));
   await t.test("proof still stale", sub => replay(sub, "red"));
   await t.test("review unavailable", sub => replay(sub, "unreadable"));
   await t.test("review is for another head", sub => replay(sub, "different-head"));
