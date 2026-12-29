@@ -2054,109 +2054,101 @@ export interface DaemonDeps {
     parkedMs: number;
     ceilingMs: number;
   }) => void | Promise<void>;
-  /** The two rate-limit buckets, read fresh each tick. An undefined bucket means unreadable, never an exhaustion — the same fail-soft contract `readUsage`
-   * carries. Consulted on the same per-tick cadence as the headroom block, so no second rate-limit call is made per tick (W1-T372). */
+  /** Both rate-limit buckets fresh once per tick, sharing headroom cadence with no extra call (W1-T372). Undefined is unreadable, never exhausted, as in
+   * `readUsage`. */
   readGhQuota?: () => GhRateLimitBuckets;
-  /** W1-T10271: the gh read cadence since the previous poll, carried on that poll's `daemon.quota` row: this process's reads stamped by floor mode and by
-   * call site (W1-T13182), slots it yielded to a waiting gated read, and every process's admitted gated reads. Defaults to {@link takeGhReadCadenceTally}. */
+  /** W1-T10271: previous-poll gh reads for `daemon.quota`: this process by floor mode and call site (W1-T13182), yielded slots, and all processes'
+   * admitted gated reads. Default: {@link takeGhReadCadenceTally}. */
   takeGhReadCadence?: () => GhReadCadenceTally;
-  /** Called at most once per bucket per exhaustion episode, when it first has no budget. Trap: a bare zero check re-fires every tick, so the loop latches
-   * per bucket. Unlike `onHeadroomBreach` it never pauses dispatch (W1-T372). Forensics: docs/forensics/daemon.md. */
+  /** Once per bucket per exhaustion episode; latch to avoid a zero re-firing each tick. Never pauses dispatch (W1-T372). Forensics:
+   * docs/forensics/daemon.md. */
   onQuotaExhausted?: (info: { bucket: "core" | "graphql"; remaining: number; resetsAt: string }) => void | Promise<void>;
   onQuotaRecovered?: (info: { bucket: "core" | "graphql"; remaining: number; resetsAt: string }) => void | Promise<void>;
   /** CLI judges free disk on rmd doctor's thresholds to avoid contradictory advice. Undefined means unreadable, never zero (W1-T1082). */
   readDiskHeadroom?: () => { freeBytes?: number; verdict: "OK" | "WARN" | "FAIL" };
   /** Escalate disk headroom once per breach; OK clears it. WARN must fire before FAIL's ENOSPC defeats the writes. Unreadable never fires (W1-T1082). */
   onDiskHeadroomBreach?: (info: { freeBytes: number; verdict: "WARN" | "FAIL"; ts: string }) => void | Promise<void>;
-  /** Reclaim SIGKILL-stranded review-PR* trees via sweepStrandedReviewWorktrees (W1-T3378, review-worktree-reclaim.js). Caller binds config/log in this
-   * zero-arg closure. Catch/log throws; absent means no sweep. */
+  /** Reclaim SIGKILL-stranded review-PR* trees via sweepStrandedReviewWorktrees (W1-T3378, review-worktree-reclaim.js). Caller binds config/log; throws
+   * are caught/logged; absent skips. */
   sweepStrandedReviewWorktrees?: () => void | Promise<void>;
-  /** Reclaim regenerable output inside kept trees via sweepReclaimableArtifacts (W1-T3528, disk-artifact-reclaim.js). Whole-tree rungs cannot free
-   * coverage/node_modules held by uncommitted work. Same zero-arg best-effort seam as above; absent means no sweep. */
+  /** Reclaim regenerable output in kept trees via sweepReclaimableArtifacts (W1-T3528, disk-artifact-reclaim.js): whole-tree rungs cannot free
+   * coverage/node_modules held by uncommitted work. Zero-arg, best-effort; absent skips. */
   sweepReclaimableArtifacts?: () => void;
   worktreeRetire?: WorktreeRetireOptions;
   /** W1-T7093: update this instance's shared host-memory reservation every heartbeat. A failure is logged and never delays or gates work. */
   sweepHostMemoryReservations?: () => void;
-  /** Called on an idle tick whose census names a recoverable-class blocker (see {@link StarvationCensus}), at most once per episode. A pure notification;
-   * the real command dedups its escalation on the ledger, as this bound resets on restart. Optional. */
+  /** Notify once per idle recoverable-blocker episode ({@link StarvationCensus}). Optional; production dedups via ledger because this bound resets on
+   * restart. */
   onStarvation?: (census: StarvationCensus) => void | Promise<void>;
-  /** The cleared half of `onStarvation`; without it the escalation stays open forever. Mirrors it: optional, same try/catch, same two sites, on the edge
-   * rather than per tick. */
+  /** Clear `onStarvation` on the recovery edge, else its escalation stays open. Optional; same try/catch and two sites. */
   onStarvationCleared?: (info: StarvationClearedInfo) => void | Promise<void>;
-  /** W1-T13248: two consecutive ticks whose every admitted run was refused before spend by a claim silent past the bound. Idle ticks never reach
-   * `onStarvation`, so this pages a fleet whose slots go to refused runs. Once per stall. Optional. */
+  /** W1-T13248: Page once after two consecutive ticks where every admitted run was refused before spend by a claim silent past the bound. Those ticks never reach `onStarvation`. Optional. */
   onClaimStall?: (info: ClaimStallInfo) => void | Promise<void>;
   /** The cleared half: the first run that passes its claim after the page. Optional, edge-triggered. */
   onClaimStallCleared?: (info: ClaimStallClearedInfo) => void | Promise<void>;
-  /** W1-T14608: two ticks past the measured pick gap, each with a free lane and a dispatchable task, started no task,
-   *  whatever path they took. Fires once per episode. Unwired, the daemon runs no part of the check. Optional. */
+  /** W1-T14608: page once after two ticks past the measured pick gap with a free lane and dispatchable task but no start, on any path. Unwired skips
+   * the check. */
   onNoTaskStarted?: (info: NoTaskStartedInfo) => void | Promise<void>;
   /** The cleared half: the first task started after the page. Optional, edge-triggered. */
   onNoTaskStartedCleared?: (info: NoTaskStartedClearedInfo) => void | Promise<void>;
-  /** W1-T14600: a managed-target job deferred for capacity past {@link TARGET_JOB_STALL_BOUND_MS}. Fires once per deferral
-   *  episode in this process (the catalogue entry dedups across boots); a throw costs one row, never the loop. Optional. */
+  /** W1-T14600: page once per managed-target capacity deferral past {@link TARGET_JOB_STALL_BOUND_MS}; catalogue dedups across boots. Throws cost one
+   * row. Optional. */
   onTargetJobStalled?: (info: TargetJobStallInfo) => void | Promise<void>;
-  /** Fleet control: a defined return means a hard STOP is in effect, and the string is the ledger and summary detail. Checked first, every tick, so it takes
-   * precedence over PAUSE and wins the race if both flags are set (W1-T11, MASTER-PLAN §4A/§4B). */
+  /** Fleet STOP: defined detail feeds ledger/summary. Checked first each tick, beating PAUSE even when both flags are set (W1-T11, MASTER-PLAN
+   * §4A/§4B). */
   checkStop?: () => string | undefined;
   /** W1-T3335 — V8 heap accounting, injectable so the pressure arm is testable without allocating gigabytes. Defaults to {@link v8HeapStatistics}. */
   heapStatistics?: () => { used_heap_size: number; heap_size_limit: number };
-  /** The memory governor (daemon-memory-policy.ts): RSS plus swap as a share of the container's budget,
-   *  read once per tick. Defaults to one on the default policy and the real /proc and cgroup readings. */
+  /** Memory governor (daemon-memory-policy.ts): RSS plus swap / container budget, once per tick. Defaults to default policy with real /proc and cgroup
+   * reads. */
   memoryGovernor?: DaemonMemoryGovernor;
-  /** Fleet control: a defined return means a graceful PAUSE, a drain-and-hold. Checked between iterations only, after the current dispatch has resolved, so
-   * in-flight work always runs to full completion before a pause is honoured (W1-T11). */
+  /** Fleet PAUSE: defined means drain-and-hold. Checked between iterations after dispatch resolves; in-flight work completes before pausing (W1-T11). */
   checkPause?: () => string | undefined;
   /** W1-T14707: `checkPause` answered from a shared read begun after the call, awaited once a cycle top's ops wait ends; absent, `checkPause` itself is read. */
   checkPauseFresh?: () => Promise<string | undefined>;
   pauseInFlight?: () => ReadonlyArray<PauseInFlightUnit>; // W1-T12939: garden children + judge calls; absent = partial census, never drained
   workerAdmissionHold?: () => WorkerAdmissionHold | undefined;
-  /** W1-T17943: the workers running now, how many of them are reviews, the reviews running with or without a worker, and the tasks whose worker runs in this
-   * process. A new build is held while it would take a worker a waiting review wants ({@link reviewRoomHold}). Absent, no room is kept. */
+  /** W1-T17943: active/review workers, review runs with or without workers, and this process's worker tasks. Hold builds that would take a waiting
+   * review's worker ({@link reviewRoomHold}); absent keeps no room. */
   readWorkerPlaces?: () => { active: number; reviewWorkers: number; reviewRuns: number; workerTasks: ReadonlySet<string> };
-  /** W1-T17976: the shared record of builds started and waiting. Core leaves its next build's place while a product that has had
-   *  less than its share waits for room. Absent, nothing is recorded or held. */
+  /** W1-T17976: shared started/waiting builds. Core yields its next place to a waiting product below its share. Absent records/holds nothing. */
   buildShare?: BuildShareBook;
-  /** Reads freshness between iterations and on the dispatch ticker's cadence. A restart-worthy advance closes admission; lanes settle before the drain and
-   * stale exit (W1-T5308). A promise is awaited at tick boundaries; a sync refill reads the latest settled one (W1-T5282). */
+  /** Freshness between iterations and on dispatch ticker cadence: restart-worthy advance closes admission; lanes settle before drain/stale exit
+   * (W1-T5308). Await promises at tick boundaries; sync refills use the latest settled read (W1-T5282). */
   checkFreshness?: () => DaemonFreshness | Promise<DaemonFreshness>;
-  /** W1-T14360: a task's declared `expedite` reason from the catalogs the daemon already holds, or undefined. Asked only
-   *  for the tasks a pending commit's own Remudero-Task line names (`DeployWorthChange.tasks`); absent, no expedite. */
+  /** W1-T14360: catalog `expedite` reason, only for a pending commit's Remudero-Task ids (`DeployWorthChange.tasks`). Undefined/absent means no
+   * expedite. */
   taskExpedite?: (taskId: string) => string | undefined;
-  /** W1-T15462: the incident fingerprints a task's record declares it ends (`ends_incidents`), from the same catalogs as
-   *  {@link DaemonDeps.taskExpedite}. Asked only for a pending commit's tasks; absent, no blocked row is written. */
+  /** W1-T15462: catalog `ends_incidents`, as {@link DaemonDeps.taskExpedite}, only for pending-commit tasks. Absent writes no blocked row. */
   taskEndsIncidents?: (taskId: string) => readonly string[] | undefined;
   /** W1-T9631: the sha the boot checkout could not reach; defaults to the entrypoint's RMD_BOOT_CHECKOUT_BLOCKED. */
   bootCheckoutBlocked?: string;
-  /** Peek pending "run this queued task now" kick markers, oldest first. Each is gated through {@link assertRunnable} and the merged projection and cleared
-   * on dispatch or refusal, so an unserviced runnable kick survives (fb-1784988460437-9daa9b). */
+  /** Peek kicks oldest first; gate via {@link assertRunnable} and merged projection, clear on dispatch/refusal. Unserviced runnable kicks survive
+   * (fb-1784988460437-9daa9b). */
   pendingKicks?: () => Array<DaemonKick>;
-  /** Delete one kick marker (consumed-once) after the daemon dispatches or refuses it. W1-T10615: `repo` is the
-   *  SAME repo the pending kick carried, so the clear names that exact marker, never a sibling repo's. */
+  /** Consume one dispatched/refused kick. W1-T10615: `repo` must match its marker, never a sibling repo's. */
   clearKick?: (taskId: string, repo?: string) => void;
-  /** W1-T10799: the repo-scoped kick markers for a MANAGED TARGET with no daemon of its own, which only the core daemon
-   *  may service. Never offered to {@link pendingKicks}' consumer, so a foreign marker cannot dispatch a core task. */
+  /** W1-T10799: managed-target kicks without their own daemon, core-only. Never feed {@link pendingKicks}: foreign markers cannot dispatch core tasks. */
   pendingTargetJobs?: () => Array<DaemonKick & { repo: string; requestedAt?: string }>;
-  /** W1-T10799: runs ONE such job to its terminal verdict through the maintained drain, awaited with the daemon's deps so every governor applies. `held` or
-   * `resumed` keeps the marker; `ended` and `refused` closed it. */
+  /** W1-T10799: await ONE job's terminal verdict through maintained drain with daemon deps/all governors. `held`/`resumed` retain the marker;
+   * `ended`/`refused` close it. */
   runTargetJob?: (kick: DaemonKick & { repo: string }, daemonDeps: DaemonDeps, onDispatch?: () => void) => Promise<{ state: "ended" | "refused" | "held" | "resumed" }>;
   /** Read and delete the "drain now" marker, consumed once; a defined return means the operator asked for one immediate dispatch cycle. */
   consumeDrainNow?: () => { origin: string } | null;
-  /** W1-T11327: read and delete the `RESTART_REQUESTED` marker, consumed once. A defined return asks this process to
-   *  leave through its freshness exit (DAEMON_EXIT_STALE), leaving run children for the next boot to adopt. */
+  /** W1-T11327: consume `RESTART_REQUESTED` once; a defined return requests freshness exit (DAEMON_EXIT_STALE), leaving run children for boot adoption. */
   consumeRestartRequest?: () => { origin: string; requestedAt: string; codeSha?: string } | null;
   /** Writes the one heap snapshot the host asked for (lib/daemon-heap-snapshot.ts), on the freshness exit after the drain. */
   takeRequestedHeapSnapshot?: () => void;
-  /** W1-T15427: receives the drain a SIGTERM runs before the process exits (daemonCommand's `onSignal`): the drain the
-   *  freshness exit takes, bounded by the predicted end of the work in flight. The returned function withdraws it. */
+  /** W1-T15427: register SIGTERM drain via daemonCommand's `onSignal`: the freshness drain bounded by predicted in-flight completion. Returned function
+   * unregisters. */
   registerSignalDrain?: (drain: SignalDrain) => () => void;
   /** W1-T14545: a freshness restart hands off to a standby while `state/daemon-handoff.on` exists. Absent: today's exit. */
   handoff?: DaemonHandoff;
-  /** W1-T14662: whether a successor booting now would adopt the run child in `dir` (run-child.ts `runChildHandsOver`). Under
-   *  the handoff switch such a lane is not freshness-busy. Unwired, no child is adoptable and every live lane stays busy. */
+  /** W1-T14662: would a successor adopt `dir` (run-child.ts `runChildHandsOver`)? Under handoff, adoptable lanes are not freshness-busy. Unwired keeps
+   * all live lanes busy. */
   runChildAdoptable?: (dir: string) => boolean;
-  /** Pending bounded PR repair/review requests recorded by the authenticated console. The daemon consumes at most one per poll and keeps final fix/review
-   * authority in its established command path; the HTTP writer never starts a process. */
+  /** Authenticated console's bounded PR fix/review requests: consume at most one per poll through established command authority. HTTP writer never
+   * starts a process. */
   pendingPrActions?: () => Array<{ action: "fix" | "review"; prNumber: number; origin: string; requestedAt: string; operator?: string }>;
   pendingImprovementActions?: () => AsyncIterable<{ operationId: string; stateDir: string; repoRoot: string }>;
   handOffImprovementAction?: (target: { operationId: string; stateDir: string; repoRoot: string }) => Promise<unknown>;
@@ -2170,12 +2162,11 @@ export interface DaemonDeps {
   changesSummary?: (intervalMs: number) => { stop: () => void; isBusy: () => boolean };
   /** W1-T4089: files and folds the fleet's own findings, on its own timer beside the main loop. */
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
-  /** W1-T9097: the lane governor's mode, memory reading and CPU count (lib/lane-governor.ts). Absent, the real ports over
-   *  `fleetLane`'s state directory; neither, no governor. Single-lane shadow reads only the mode. */
+  /** W1-T9097: lane mode, memory and CPU ports (lib/lane-governor.ts). Default real ports use `fleetLane`'s state directory; neither means no governor.
+   * Single-lane shadow reads mode only. */
   laneGovernor?: LaneGovernorPorts;
-  /** W1-T4390: the SRE governor's second enforcer, run every tick over the SRE instance's ledger ({@link stepSreGovernor}). Absent, it reads `fleetLane`'s
-   * state root: the registry (W1-T4227) names no instance `state_dir`, and the SRE lane runs on this daemon's root; that default has no repo to escalate
-   * under. */
+  /** W1-T4390: second SRE enforcer each tick ({@link stepSreGovernor}). Default ledger root is `fleetLane`'s: registry (W1-T4227) has no instance
+   * `state_dir`, SRE runs here, and that default has no escalation repo. */
   sreGovernor?: SreGovernorEnforcer;
   /** W1-T4110/W1-T4941: registered gardens, including the backlog gardener, start off the loop through `rmd garden run <name>` on independent timers. */
   gardens?: ReadonlyArray<(intervalMs: number) => { stop: () => void }>;
@@ -2185,19 +2176,18 @@ export interface DaemonDeps {
   livenessPulse?: boolean;
   /** Bound by the CLI to the selected repo's `rmd fix` / `rmd review`; injected so this module never grows a second repair implementation. */
   runPrAction?: (request: { action: "fix" | "review"; prNumber: number; origin: string; requestedAt: string; operator?: string }) => Promise<{ outcome: "completed" | "refused"; detail?: string }>;
-  /** The injected clock, pacing idle polling when nothing is runnable. The real command wires a timer-backed wait;
-   * tests inject a fake that resolves immediately, so the loop is provable without a real wall-clock wait. */
+  /** Idle polling clock: production waits on a timer; tests resolve immediately to prove the loop without wall-clock waits. */
   sleep: (ms: number) => Promise<void>;
-  /** The daemon's interruptible reconciliation wait. The top-level loop always uses it; phase tickers use it only when they carry the full-pass retrigger, so
-   * a GitHub event reaches the same gated pass without an ordinary heartbeat consuming the event. Only an explicit wake bypasses it (W1-T2568). */
+  /** Interruptible reconciliation wait: always in the main loop, in phase tickers only with full-pass retrigger, so heartbeats cannot consume GitHub
+   * events. Only explicit wake bypasses the wait (W1-T2568). */
   sleepUntilSweepWake?: (ms: number) => Promise<"wake" | "timeout" | void>;
-  /** Acknowledge one durable event wake only after the full-pass liveness gate accepts a pass. A hold, or a still-settling prior pass, leaves the marker for
-   * a later accepted pass. This module stays filesystem-free; production injects the claim (W1-T2656). */
+  /** Claim a durable wake only after full-pass liveness accepts; holds/unsettled prior passes retain it. Filesystem-free: production injects the claim
+   * (W1-T2656). */
   acknowledgeSweepWake?: () => void;
   /** W1-T18328 — calls `onPass` with each head whose successful review GitHub reports, until the returned stop runs. */
   watchPostedPasses?: (onPass: (headSha: string) => void) => () => void;
-  /** The injected wall clock, distinct from the pacing clock above: read once per headroom check to resolve each window's hours-to-reset against the
-   * time-aware ceiling. Tests inject a fake the pacing fake can advance, so "resumes once the window resets" is provable without a real wait. */
+  /** Wall clock, separate from pacing: once per headroom check for hours-to-reset ceilings. Tests advance it with fake pacing to prove reset/resume
+   * without waiting. */
   now?: () => Date;
   /** One ledger line per tick/task/terminal reason (reuses run-task's ledger). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -2206,16 +2196,15 @@ export interface DaemonDeps {
   flowAllocationInstance?: string;
   flowAllocationPolicyPath?: string;
   flowAllocationLocation?: Parameters<typeof readSweepFlowPlan>[0]["location"];
-  /** The level-triggered PR-pipeline reconciler (`rmd sweep`'s entry point), run once per poll iteration alongside dispatch, best-effort (W1-T77, P22).
-   * W1-T3618: may resolve a {@link SweepCycleOutcome} naming a mid-pass reviewer-code freshness discovery; `void` carries no signal. */
+  /** Best-effort level-triggered PR reconciler (`rmd sweep`), once per poll alongside dispatch (W1-T77, P22). W1-T3618: {@link SweepCycleOutcome} may
+   * signal mid-pass reviewer-code staleness; void signals nothing. */
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
   /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
   alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
-  /** The same orphan sweep `daemonBoot` runs once at boot, wired here so it also runs once per poll iteration — a stray from a run that ended between polls
-   * is then found within one cycle. Best-effort. Optional (W1-T117 part ii). */
+  /** Boot's orphan sweep each poll too: finds runs ending between polls within one cycle. Best-effort, optional (W1-T117 part ii). */
   sweepOrphans?: () => Promise<OrphanSweepReport> | OrphanSweepReport;
-  /** The same feedback-landing sweep `daemonBoot` runs once at boot, wired here so it also runs once per poll iteration. Why: an entry captured while landing
-   * was unavailable, or on a host that never captures again, is otherwise stranded off origin/main forever (W1-T530, ratifies P22). */
+  /** Boot's feedback landing sweep each poll too: otherwise feedback captured during landing outages or on hosts with no later capture stays off
+   * origin/main (W1-T530, ratifies P22). */
   sweepFeedbackLanding?: () => Promise<LandFeedbackResult> | LandFeedbackResult;
   /** W1-T15465: one review-reasons mirror pass. Omitted: live in a live process, none under test; `null` turns it off. Never awaited. */
   mirrorReviewReasons?: (() => Promise<unknown>) | null;
