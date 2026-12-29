@@ -113,7 +113,7 @@ import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
-  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
+  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync, readRunBranchActivity,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
@@ -1205,6 +1205,10 @@ export function daemonHoldRelease(o: {
       } catch {
         return undefined; // unreadable: the hold stays and the next pass asks again
       }
+    },
+    branchMovedAtMs: async (task, branch) => {
+      const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
+      return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
     },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),

@@ -52,7 +52,7 @@ export const LOG_REQUEST_WORD_FIELDS: ReadonlySet<string> = new Set([
   "action", "admission_rung", "ahead_worker_class", "amendment_outcome", "amendment_state", "arm", "arm_failure_class", "arm_outcome", "backstop_basis", "basis",
   "billing_mode", "binding", "blocker", "blocker_owner", "catalog", "cause", "cause_class", "channel", "check_name", "class", "cold", "container", "continued_by",
   "decision", "delivered_state", "discrimination_result", "disposition", "effective_review_mode", "end_step", "engine_sha", "entry", "entry_kind", "entry_reason",
-  "error_class", "event", "exit", "exit_class", "file", "fix_outcome", "fold", "former_state", "gate", "gate_mode", "guard", "hosted_outcome", "hosted_result",
+  "error_class", "event", "exit", "exit_class", "file", "fix_outcome", "fold", "former_state", "gate", "gate_mode", "guard", "hold_task", "hosted_outcome", "hosted_result",
   "input_digest", "instance_mode", "judge", "light_pass_scope", "main_sha", "mergeable_state", "merge_state", "method", "mode", "no_pr_shape", "old_sha",
   "origin_main", "outcome_class", "own_files_cause", "own_files_held_by", "part", "pass_scope", "phase", "pressure_binding", "previous_cause", "previous_rule",
   "prior_head_sha", "proof_correction", "proof_status", "provider_class", "push_gate", "rank_as", "red_class", "refusal", "refusal_class", "remedy",
@@ -1181,6 +1181,7 @@ Commit \`requests/<name>.json\` with only these fields:
 
 \`count\` goes up to ${TASK_ID_REQUEST_MOST}, and is 1 when you leave it out. The answer names each \`W1-T\` id and its holder, usually within five minutes.
 The core daemon reserves them on origin, so two threads never get the same id. To get more ids, use a new name.
+The answer also says how to hold a task that you build yourself, so the fleet does not build it too.
 `;
 
 /** The guide kept at the top of the branch, written from this file so it never drifts from what is accepted. */
