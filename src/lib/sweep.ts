@@ -31277,7 +31277,6 @@ async function runSweepPinned(
     }
     // Release this pass's claim (its capacity too), then let the registry hold the same key at once: no await between the two.
     claim.release();
-    detachedFixes.push(hosted.settled);
     void adoptChildWork({
       runId: hosted.runId, taskId: escalationTaskIdFor(pr),
       work: { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: pr.headSha, fixKey: claim.fixKey,
@@ -36902,7 +36901,8 @@ async function runSweepPinned(
     }
   }
   if (walkEndedAt === undefined && endsForRestart("walk", 0)) walkEndedAt = walkOrder.length;
-  // W1-T12237: finish this pass's begun fixes before its early settlement, including detached CI waits.
+  // W1-T12237: finish the fixes this pass runs in the daemon before its early settlement, including detached CI waits.
+  // A fix in its own process is not among them: it outlives the restart, and the next daemon adopts it (W1-T9114).
   if (walkEndedAt !== undefined) await Promise.allSettled(detachedFixes);
   await refreshAdmission.run((row) => appendLine(deps.ledgerPath, row), deps.runId);
   for (const finalize of admissionFinalizations) await finalize();
