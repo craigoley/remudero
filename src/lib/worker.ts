@@ -360,10 +360,8 @@ export interface WorkerResult {
   sdkReportedUsageRatedUsd?: number;
   /** W1-T5629: Codex NOTIONAL price (`codexNotionalCostUsd`), never billed or in costUsd; absent without a Codex price row. */
   notionalCostUsd?: number;
-  /** SDK num_turns on success AND error; feeds mounts.yaml calibration (W1-T5), never zeroed for failure.
-   * Check numTurnsAbsent before treating the numeric fallback of 0 as an observed count.
-   * TRAP: Options.maxTurns uses different units (failures at cap+1, success at 17 with cap 8).
-   * Judge only with the same row's {@link maxTurns} (W1-T303; docs/forensics/worker.md). */
+  /** SDK num_turns on success and error; check numTurnsAbsent before using the zero fallback.
+   * Compare only with this row's maxTurns: Options.maxTurns uses different units (W1-T303). */
   numTurns: number;
   /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
   numTurnsAbsent?: boolean;
@@ -387,17 +385,12 @@ export interface WorkerResult {
   /** Account session/usage refusal. TRAP: SDK emits success THEN throws; catch sets isError but leaves subtype untouched.
    * Cost is no proxy: seven refusals had non-zero cost (W1-T2564; docs/forensics/worker.md). See {@link apiError}. */
   usageRefusal?: { matched: string; resetsAtText?: string; resetsAtMs?: number };
-  /** The model declined this run under a SAFEGUARD classifier (`stop_reason: "refusal"`), read off the SDK's own
-   * `model_refusal_no_fallback` (`retried: false`) or `model_refusal_fallback` direction `retry` (`retried: true`,
-   * `fallbackModel` set) system message — the last one seen wins. `category` is `stop_details.category` verbatim, `null` when
-   * the API named none. `api_refusal_explanation` is display-only prose the SDK says never to parse, so it is never read.
-   * OBSERVATIONAL: nothing classifies on this, burns a strike on it or retries on it. Absent when no such message arrived —
-   * never a fabricated value, and never derived from `text` or `subtype`. Distinct from {@link usageRefusal}, an account limit. */
+  /** Observational SDK safeguard refusal: last model_refusal_no_fallback or model_refusal_fallback wins.
+   * Preserve stop_details.category (null if absent), retry direction and fallbackModel; never parse explanation prose.
+   * Absent without a message; never inferred from text/subtype or used for strikes/retries. Distinct from usageRefusal. */
   safeguardRefusal?: { category: string | null; retried: boolean; originalModel: string; fallbackModel?: string };
-  /** The final `stop_reason` the API reported for this run: the result envelope's `stop_reason` when it carries a string
-   * (`SDKResultSuccess` and `SDKResultError` both declare `string | null`), else the LAST assistant message that carried a
-   * non-null one (a streamed block's `stop_reason` is null; the real value arrives on the envelope). Absent when neither did,
-   * so an early stop (`end_turn` with work owed) and a refusal are measurable instead of unreadable. OBSERVATIONAL only. */
+  /** Final stop_reason: prefer a string on the result envelope, else the last non-null assistant value.
+   * Absent if neither supplied one; observational only, distinguishing early stops from refusals. */
   finalStopReason?: string;
   /** Permission denials the SDK surfaced (hook/permission blocks). */
   permissionDenials: unknown[];
@@ -411,13 +404,9 @@ export interface WorkerResult {
   model: string;
   /** Concrete provider model selected after health/capability routing. */
   routedModel?: string;
-  /** Cash budget attribution (W1-T3575): typed dollars only, never prompts or credentials.
-   * Only provider: "cash" bills per request against dailyCapUsd. W1-T3607 renamed "openweight":
-   * billing, not licence, defines the category (gpt-5-nano was mis-sorted).
-   * Reserve before sending, conservatively using adapter prices and its exact request ceiling;
-   * settle to provider receipts. Equal reservation/settlement on failure means unread spend stays charged.
-   * budgetRefused precedes a request, possibly after paid turns; it cannot prove no invocation.
-   * Retain accumulated reservation, settlement and usage evidence. */
+  /** Cash-only dollar attribution (W1-T3575/W1-T3607); billing, not model licence, defines cash.
+   * Reserve conservatively before requests using adapter prices/ceiling; settle to receipts.
+   * Failed unread spend stays charged. Refusal may follow paid turns; retain accumulated usage evidence. */
   budgetReservedUsd?: number;
   budgetSettledUsd?: number;
   /** Cash-only accounting evidence; absent on providers that do not expose these fields. */
@@ -435,9 +424,7 @@ export interface WorkerResult {
    *  result carries the error only as stderr text, which attribution never parses, so the class rides here instead. */
   openWeightErrorClass?: string;
   openWeightEmptyReply?: OpenWeightEmptyReply;
-  /** Opaque join key for the immutable, pre-execution routing assignment. A terminal worker row
-   * carries this only after its assignment event was emitted; the ID does NOT imply that a provider
-   * reported serving the selected model. */
+  /** Immutable pre-execution assignment join key, carried only after its event; not proof of the served model. */
   selectionAssignmentId?: string;
   /** Health of the originally preferred Claude candidate when Claude was considered. */
   modelHealthState?: ClaudeModelHealthState;
@@ -459,8 +446,7 @@ export interface WorkerResult {
    * TRAP: modelUsage keys are post-hoc costs, not live reports. Never echo the request;
    * null needs {@link servedModelReason} (W1-T2572; docs/forensics/worker.md). */
   servedModel?: string | null;
-  /** Present only when {@link servedModel} could not be resolved, naming WHY, so a `null` row reads as "checked, unreportable"
-   * rather than "forgot to check". Absent — never a blank string — whenever `servedModel` is a real id (W1-T2572). */
+  /** Reason for an unresolved servedModel (W1-T2572); absent, never blank, when a real model id is known. */
   servedModelReason?: string;
   /** Compaction events observed in this call's stream (MASTER-PLAN 8B), detected live off `type:"system",
    * subtype:"compact_boundary"` messages by `detectCompactionEvents` (compaction.ts). `[]` when the call never compacted. */
@@ -489,14 +475,11 @@ export interface WorkerResult {
   /** First nonempty assistant text relative to the same loop start; null carries a named timing gap. */
   workerFirstTextMs?: number | null;
   workerFirstTextReason?: string;
-  /** Reset-stable subscription-window percentage points consumed while this worker exclusively owned its selected provider.
-   * Present only on the opt-in multi-provider path; the default Claude-only path performs no extra capacity reads and omits
-   * this field byte-for-byte. */
+  /** Reset-stable window percentage points consumed under exclusive provider ownership.
+   * Opt-in multi-provider only; default Claude routing omits this field and performs no extra capacity reads. */
   windowConsumption?: ProviderWindowConsumption;
-  /** W1-T3097: reports, never blocks, the capability-table-unavailable Codex fallback (design (ii)).
-   * All .remudero/mounts.yaml locations failed; codexCapabilityForRequestedModel (worker-provider.ts)
-   * used degenerate "balanced". Absent for table-served spawns, including intentionally unmapped
-   * models also using "balanced"; same healthy-path absence as lostGrants/credentialHelperUnwired. */
+  /** W1-T3097: observational capability-table-unavailable fallback after all mounts paths fail.
+   * worker-provider.ts uses balanced; absent for table-served routes, including unmapped models using balanced. */
   codexCapabilityFallback?: {
     reason: "capability-table-unavailable";
     requestedModel?: string;
