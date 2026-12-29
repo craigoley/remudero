@@ -346,11 +346,11 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
 
 
 /** Calls that spawn, fork or read the path in their arguments — through an argv array. */
-const PATH_SINKS: ReadonlySet<string> = new Set(["spawn", "spawnSync", "execFile", "execFileSync", "fork", "runBoundedSuite", "readFileSync", "readFile", "URL"]);
+const TEST_PATH_SINKS: ReadonlySet<string> = new Set(["spawn", "spawnSync", "execFile", "execFileSync", "fork", "runBoundedSuite", "readFileSync", "readFile"]);
+/** Source paths also reach child entry points through the launcher that builds their argv. */
+const PATH_SINKS: ReadonlySet<string> = new Set([...TEST_PATH_SINKS, "URL", "childEntryArgv"]);
 /** Calls that resolve a repo-relative path against a directory. */
 const PATH_JOINS = new Set(["join", "resolve"]);
-/** W1-T13788 — the calls that run a test file as a child or read its text. */
-const TEST_PATH_SINKS: ReadonlySet<string> = new Set([...PATH_SINKS].filter((sink) => sink !== "URL"));
 
 /** W1-T6089 — whether the path named at `at` is USED at runtime: it sits in the arguments of a
  *  `sinks` call (through any argv `[…]`), or is joined onto a RUNTIME directory —
