@@ -53,6 +53,12 @@ inside that same window, and no Console reads of any old path. Fleet reads do no
 answer. The evidence comes from mode-change ledger rows and the route rollup's per-consumer
 `lastAt`, including the active hour and each view answered within a batch request.
 
+A restart of Serve keeps the evidence. A view that is promoted again within 15 minutes of the start keeps the
+time it was first served; a later promotion starts the seven days again. A clean stop hands its partial hour to
+the next Serve, also when it had no read, so the hourly coverage has no gap. A Serve that crashed leaves one.
+`state/view-retirement-evidence.json` holds the evidence, so only the first report reads the whole ledger; each
+later one reads from the last complete read on, with one hour of overlap.
+
 `not_met` names every missing condition with its view or path, reason and `lastSeenAt` (`null`
 when never observed). `unknown` means evidence could not be read or cannot establish the full
 seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
