@@ -5012,7 +5012,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     headTaskRepos, reviewerCheckout: repoRoot });
   if (taskId) {
     const resolved = await resolvePlanCriteriaAtHeadAsync(body, subjectRepoDir, "plan/tasks.yaml", view.headRefOid, undefined,
-      keepsUnseenDependency)
+      keepsUnseenDependency, calibrationCase)
       .then(recordHeadSuccess, recordHeadFailure);
     criteria = resolved.criteria;
     if (resolved.source) source = resolved.source;

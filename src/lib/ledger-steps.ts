@@ -839,6 +839,20 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["escalated"],
   },
   {
+    step: "implement.kimi_canary",
+    meaning: "An implement run of a risk:low src task drew its Kimi build canary arm: `kimi` or `control`, or was " +
+      "`held` by the arm's evidence or policy, named in `reason`.",
+    writer: ["runTaskBody"],
+    outcomes: ["kimi", "control", "held"],
+  },
+  {
+    step: "implement.kimi_canary_escalated",
+    meaning: "The first attempt of a Kimi-arm build failed, so its next attempt runs on the mount route. The row names " +
+      "the failed assignment and the model it ran on.",
+    writer: ["runTaskBody"],
+    outcomes: ["escalated"],
+  },
+  {
     step: "fix.learnings_shadow",
     meaning: "At first fix prompt assembly, the round recorded its task's arm and the learning IDs selected by symbol or error evidence. The prompt carries neither arm's learning text.",
     writer: ["runFixRung"],
@@ -1150,7 +1164,8 @@ const SEED_ROWS: readonly SeedRow[] = [
       "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
       "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
       "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
-      "triage as one incident. Nothing else decides on the row.",
+      "triage as one incident. A scout filing needs no `after_check`: its origin names the step, and its class record learns " +
+      "from the verdict through the overseer.",
     writer: ["afterCheckPass"],
     outcomes: ["fell", "did_not_fall", "appeared", "never_ran", "not_measured"],
   },

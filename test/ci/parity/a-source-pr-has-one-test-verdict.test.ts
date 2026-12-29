@@ -33,10 +33,12 @@ const FLAGS = ["0", "1"] as const;
 // rather than refused: the assertions read the call log, never the stub's exit code.
 const NODE_STUB = `#!/usr/bin/env bash
 echo "node $*" >> "$CALL_LOG"
+[ -z "\${LEFT_OUT+x}" ] || echo "LEFT_OUT reached: node $*" >> "$CALL_LOG"
 case "$*" in
   *--import\\ tsx\\ -e*) printf 'test/x.test.ts\\n' > affected-suites-selected.txt ;;
   *--select-candidates*) cat "$3"; echo "test-tier-manifest: plan-reading shard summary candidate_count=1" >&2 ;;
-  *) echo "# tests 1"; echo "# pass 1"; echo "# fail 0" ;;
+  *main-owns-red*) echo "main-owns-red answered"; exit "\${STUB_MAINS_EXIT:-1}" ;;
+  *) echo "# tests 1"; echo "# pass 1"; echo "# fail 0"; exit "\${STUB_TEST_EXIT:-0}" ;;
 esac
 `;
 
@@ -78,6 +80,41 @@ test("W1-T5930: SOURCE PR CI delegates its test verdict to coverage with either 
       assert.equal(r.calls, "", `flag ${flag}, shard ${shard}: a SOURCE PR must reach neither the live selector nor a test runner`);
       assert.match(r.out, /W1-T3207: coverage-ratchet owns the single instrumented test verdict/);
     }
+  }
+});
+
+test("W1-T19753: while the coverage lane leaves tests out, a SOURCE PR runs the fast tier on its shard", () => {
+  for (const shard of ["1", "2", "8"]) {
+    const r = runTest(shard, { LEFT_OUT: "true" });
+    assert.equal(r.status, 0, r.out);
+    assert.match(r.calls, new RegExp(`test-tier-manifest\\.mjs --run fast --shard ${shard}/8 --base origin/main`));
+    assert.doesNotMatch(r.calls, /main-owns-red/, "a green shard asks nothing of main");
+    assert.doesNotMatch(r.out, /W1-T3207: coverage-ratchet owns/);
+  }
+});
+
+// Two suites run this step's own text. Given the lane's answer, they failed on every pull request, and on main's tree too.
+test("W1-T19779: the tests a shard starts never see the shard's own LEFT_OUT answer", () => {
+  const r = runTest("2", { LEFT_OUT: "true", STUB_TEST_EXIT: "1", STUB_MAINS_EXIT: "0" });
+  assert.match(r.calls, /--run fast --shard 2\/8/);
+  assert.match(r.calls, /main-owns-red/, "the step itself still knows its answer");
+  assert.doesNotMatch(r.calls, /LEFT_OUT reached/);
+});
+
+test("W1-T19753: a failed fast shard passes only when main-owns-red answers yes, and only on that lane", () => {
+  const fail = (lane: Record<string, string>, mains: number, files: Record<string, string> = {}) => runTest("2", { ...lane, STUB_TEST_EXIT: "1", STUB_MAINS_EXIT: String(mains) }, files);
+  const inherited = fail({ LEFT_OUT: "true" }, 0);
+  assert.equal(inherited.status, 0, inherited.out);
+  assert.match(inherited.calls, /main-owns-red\.mjs --output test-shard-output\.log/);
+  assert.match(inherited.out, /::warning::ci-shard 2\/8: main-owns-red answered/);
+  assert.equal(fail({ LEFT_OUT: "true" }, 1).status, 1, "the pull request's own failure stays red");
+  // The lanes that already ran the full fast tier keep their verdict and never ask.
+  for (const r of [
+    fail({ LEFT_OUT: "true", GITHUB_EVENT_NAME: "push", GITHUB_BASE_REF: "" }, 0),
+    fail({ LEFT_OUT: "false" }, 0, { "test-only-run.txt": "full\n" }),
+  ]) {
+    assert.equal(r.status, 1, r.out);
+    assert.doesNotMatch(r.calls, /main-owns-red/);
   }
 });
 
