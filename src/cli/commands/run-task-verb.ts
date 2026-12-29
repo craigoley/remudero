@@ -100,7 +100,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { extractRefusal, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
-import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, refusalVerdictText, type RefusalViolation } from "../../lib/dispatch-repair.js";
+import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
 import { loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
@@ -4964,11 +4964,8 @@ export function handleDispatchRefusal(
 ): ReturnType<typeof repairRefusedTask> | undefined {
   const revision = preDispatchContractRevision(task);
   if (violations.length > 0 && violations.every(({ check }) => check === "proof-grep-already-true")) {
-    // A stale filed proof needs a contract edit or retirement. A build retry cannot give it a base miss.
-    writePriorRefusal(stateRoot, task.id, {
-      verdict: refusalVerdictText(violations), attempts: 1, escalated: true, preDispatchContractRevision: revision,
-    });
-    return;
+    // A stale filed proof cannot be repaired by a build, but it still gets one repair lane
+    // before the matching repeat escalates through the shared refusal state machine.
   }
   return repairRefusedTask(
     task.id, violations,

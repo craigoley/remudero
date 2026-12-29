@@ -13,6 +13,8 @@ const task: Task = {
 
 test("W1-T19884: dispatch.repair.escalated no longer recurs", (t) => {
   const state = ownedFixtureDir(t, "stale-dispatch-proof").dir;
+  const rows: unknown[] = [];
+  let escalated = 0;
   const candidates = (record: Task) => {
     const held = terminalPreDispatchRefusalRevisions(state);
     return runnableCandidates({ tasks: [record], byId: new Map([[record.id, record]]) }, () => false, 1, {
@@ -20,11 +22,29 @@ test("W1-T19884: dispatch.repair.escalated no longer recurs", (t) => {
     });
   };
   assert.deepEqual(candidates(task), [task]);
-  handleDispatchRefusal(task, [{ check: "proof-grep-already-true", message: "proof already passes on main" }], state,
-    () => assert.fail("a build cannot repair a filed stale proof"),
-    () => assert.fail("no repair attempt failed"),
-    () => assert.fail("no escalation should be recorded"),
+  const staleProof = [{ check: "proof-grep-already-true", message: "proof already passes on main" }];
+  const first = handleDispatchRefusal(task, staleProof, state,
+    () => { rows.push({ step: "dispatch.repair.dispatched" }); },
+    () => { escalated++; return "https://example.com/issues/stale-proof"; },
+    (step, fields) => rows.push({ step, ...fields }),
   );
+  assert.equal(first?.kind, "dispatch_repair");
+  assert.equal(handleDispatchRefusal(task, staleProof, state,
+    () => assert.fail("a stale proof gets only one repair lane"),
+    () => { escalated++; return "https://example.com/issues/stale-proof"; },
+    (step, fields) => rows.push({ step, ...fields }),
+  )?.kind, "escalate");
+  assert.equal(handleDispatchRefusal(task, staleProof, state,
+    () => assert.fail("a terminal stale proof cannot dispatch twice"),
+    () => assert.fail("a terminal stale proof cannot escalate twice"),
+    (step, fields) => rows.push({ step, ...fields }),
+  )?.kind, "held");
+  assert.equal(escalated, 1);
+  assert.deepEqual(rows, [{ step: "dispatch.repair.dispatched" }, {
+    step: "dispatch.repair.escalated", taskId: task.id,
+    verdict: "[proof-grep-already-true] proof already passes on main", attempts: 2,
+    issue_url: "https://example.com/issues/stale-proof",
+  }]);
   assert.deepEqual(candidates(task), []);
   const amended = { ...task, acceptance: [{ claim: "amended", proof: "grep: new message in src/example.ts" }] };
   assert.deepEqual(candidates(amended), [amended]);
