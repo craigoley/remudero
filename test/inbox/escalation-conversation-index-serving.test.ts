@@ -36,6 +36,16 @@ function saved(store: string, identity: ThreadIdentity, issueUrl: string, questi
   if (question !== undefined) appendThreadMessage(identity, "escalation", "Agent follow-up", deps, { question });
 }
 
+/** Serve's analytics save its own checkpoint whenever a first read ends, and that row is no write of the listing. */
+const withoutServeCheckpoints = (ledger: string): string =>
+  ledger.split("\n").filter(line => !line.includes('"step":"analytics.checkpoint_written"')).join("\n");
+
+test("the listing comparison leaves out serve's own checkpoint row and no other row", () => {
+  const before = '{"step":"verdict"}\n';
+  assert.equal(withoutServeCheckpoints(before + '{"ts":"t","step":"analytics.checkpoint_written"}\n'), before);
+  assert.notEqual(withoutServeCheckpoints(before + '{"step":"reply.posted","detail":"analytics.checkpoint_written"}\n'), before);
+});
+
 async function withService<T>(t: { after: (fn: () => void) => void }, fn: (ctx: { base: string; reads: () => number; files: () => string[]; stores: { core: string; site: string } }) => Promise<T>): Promise<T> {
   const base = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t11110-`));
   t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -70,7 +80,7 @@ async function withService<T>(t: { after: (fn: () => void) => void }, fn: (ctx: 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     return await fn({ base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, reads: () => reads, stores,
-      files: () => [core.ledgerPath, site.ledgerPath, stores.core, stores.site].map(p => readFileSync(p, "utf8")) });
+      files: () => [core.ledgerPath, site.ledgerPath, stores.core, stores.site].map(p => withoutServeCheckpoints(readFileSync(p, "utf8"))) });
   } finally {
     stopServeReadModel(server); server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

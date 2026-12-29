@@ -462,19 +462,23 @@ export function readCiFrictionLedgerRecords(
   cut?: (row: Record<string, unknown>) => Record<string, unknown>,
 ): LedgerRecord[] {
   const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1], project = (row: Record<string, unknown>) => row): LedgerRecord[] => {
-    const held = cutLedgerRows(cut ?? (row => row));
-    const accept = (row: Record<string, unknown>) => held.options.where(project(row));
-    const read = reader(stateDir, { ...options, ...held.options, where: accept });
-    if (!read.ok) {
-      const reason = read.archiveCount === 0
-        ? "no ledger rotations"
-        : read.unread.length > 0
-          ? `unread ledger file(s): ${read.unread.map((path) => basename(path)).join(", ")}`
-          : "incomplete ledger union";
-      throw new Error(`ci-friction ledger union unreadable: ${reason}`);
+    for (let attempt = 0; ; attempt++) {
+      const held = cutLedgerRows(cut ?? (row => row));
+      const accept = (row: Record<string, unknown>) => held.options.where(project(row));
+      const read = reader(stateDir, { ...options, ...held.options, where: accept });
+      if (!read.ok) {
+        // Compaction publishes a replacement before retiring sources a prior listing may contain.
+        if (attempt === 0 && read.archiveCount > 0 && read.unread.length > 0 && read.unread.every(path => !existsSync(path))) continue;
+        const reason = read.archiveCount === 0
+          ? "no ledger rotations"
+          : read.unread.length > 0
+            ? `unread ledger file(s): ${read.unread.map((path) => basename(path)).join(", ")}`
+            : "incomplete ledger union";
+        throw new Error(`ci-friction ledger union unreadable: ${reason}`);
+      }
+      for (const row of read.rows) accept(row);
+      return held.rows as LedgerRecord[];
     }
-    for (const row of read.rows) accept(row);
-    return held.rows as LedgerRecord[];
   };
   const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps }, ciFrictionHistoryRow);
   const byRun = runPrIndex(rows);

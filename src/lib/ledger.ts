@@ -919,6 +919,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T3407: the restore half; one latest-wins pass reads both, so losing either inverts the answer.
   "panel.proposal_restored",
   "fix.dispatch",
+  "fix.remedy_path_execution", // The daily component observer joins invocation receipts to later repair work.
   "fix.retrigger",
   "fix.review",
   // W1-T1110: sweep.ts's `fixRungStalledWithoutNewHead` reads "fix.ci_not_green"/"fix.resolved" beside
@@ -1004,6 +1005,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // status.ts's plan-only credit refusal reads it once rotation stops carrying a merged PR's review rows.
   PLAN_ONLY_REVIEW_MARKER_STEP,
   "review.post_refused",
+  "review.post_failed", // the sweep asks whether a capped hold's own post failed
   "review.capped_pass_held", // W1-T16614: a settled capped hold must not reopen its claim after rotation.
   "review.dispatch_hold_held", // W1-T17940: the retry wait counts these rows, so a rotation must not reset it.
   // review.ts and sweep.ts need these receipts to settle claims retained by review.pending_posted.
