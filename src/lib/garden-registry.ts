@@ -1235,7 +1235,18 @@ async function readShadowCiFrictionLedger(stateDir: string) {
   const stepNames = CI_FRICTION_LEDGER_STEPS.map((step) => JSON.stringify(step));
   const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
     keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
-  if (!read.ok) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${read.unread.join(", ")}`);
+  if (!read.ok) {
+    const stillUnreadable = read.unread.filter((path) => existsSync(path));
+    if (stillUnreadable.length === 0) {
+      const retry = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
+        keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
+      if (retry.ok) return parseLedger(retry.rawLines.join("\n"));
+      const remaining = retry.unread.filter((path) => existsSync(path));
+      if (remaining.length === 0) return parseLedger(retry.rawLines.join("\n"));
+      throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${remaining.join(", ")}`);
+    }
+    throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${stillUnreadable.join(", ")}`);
+  }
   return parseLedger(read.rawLines.join("\n"));
 }
 
