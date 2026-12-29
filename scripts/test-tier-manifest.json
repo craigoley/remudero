@@ -2118,8 +2118,6 @@
     "test/clock-signature-census.test.ts": 9300,
     "test/clock-sweep-effect-completeness.test.ts": 1300,
     "test/clock-sweep.test.ts": 31000,
-    "test/clone-reap-wiring.test.ts": 3,
-    "test/clone-reaper.test.ts": 400,
     "test/close-and-escalate-external-prs.test.ts": 9500,
     "test/code-moved-out-of-a-template-literal-is-still-a-relocation.test.ts": 220,
     "test/code-quality-posture-is-read-from-its-runs.test.ts": 340,
