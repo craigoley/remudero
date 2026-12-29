@@ -81,12 +81,32 @@ function declarationsOf(src: string): Array<{ name: string; from: number }> {
   return [...src.matchAll(DECLARATION)].map((m) => ({ name: m[1]!, from: m.index }));
 }
 
+/** A callback with the ledger logger's own signature, `(step, extra) => …`. The step it tests is the row being written now. */
+const LOG_CALLBACK = /\(\s*step\s*(?::\s*string\s*)?,\s*_?(?:extra|fields|detail|details|data)\b[^()]*\)\s*(?::\s*void\s*)?=>/g;
+
+/** The body of each {@link LOG_CALLBACK} of a source, so a test of its bare `step` is no read of the ledger. */
+function logCallbackBodies(src: string): Array<{ from: number; to: number }> {
+  const code = src.replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, (text) => " ".repeat(text.length));
+  return [...code.matchAll(LOG_CALLBACK)].map((m) => {
+    const from = m.index + m[0].length;
+    let to = from;
+    for (let depth = 0; to < code.length; to += 1) {
+      const c = code[to]!;
+      if ("([{".includes(c)) depth += 1;
+      else if (")]}".includes(c)) depth -= 1;
+      if (depth < 0 || (depth === 0 && (c === "}" || c === "," || c === ";"))) break;
+    }
+    return { from, to };
+  });
+}
+
 function stepReadCensus(files: ReadonlyMap<string, string>): Census {
   const resolve = constantResolver(files);
   const reads: StepRead[] = [];
   const unresolved = new Set<string>();
   for (const [file, src] of files) {
     const declared = declarationsOf(src);
+    const inHand = logCallbackBodies(src);
     const readerAt = (at: number) => `${file}:${declared.findLast((d) => d.from <= at)?.name ?? "module"}`;
     const add = (at: number, literal: string | undefined, name: string | undefined) => {
       const line = src.slice(src.lastIndexOf("\n", at) + 1, at);
@@ -98,6 +118,7 @@ function stepReadCensus(files: ReadonlyMap<string, string>): Census {
     for (const m of src.matchAll(READ)) {
       if (/typeof\s+$/.test(src.slice(Math.max(0, m.index - 12), m.index))) continue; // a shape guard names a type
       const literal = m[2] ?? m[3];
+      if (m[1] === "" && inHand.some((body) => body.from <= m.index && m.index < body.to)) continue;
       if (literal !== undefined && m[1]!.endsWith(".")) continue; // `.step === "literal"`: test/ledger-rotation.test.ts owns it
       add(m.index, literal, m[4]);
     }
@@ -149,11 +170,9 @@ const IN_HAND = "the row or event being logged now, seen in memory; nothing read
 const NOT_A_STEP = "a phase name in memory, not a ledger step";
 const ARCHIVED = "its rows are read from the archives as well as the live file";
 const EXEMPTIONS: readonly Exemption[] = [
-  { reader: "cli/commands/daemon.ts:daemonCommand", class: "no_writer", steps: ["daemon.plan_absent"], reason: IN_HAND },
   { reader: "cli/commands/daemon.ts:daemonCommand", class: "union", steps: ["dispatch.ops_catalog_refreshed"], reason: ARCHIVED },
   { reader: "cli/commands/daemon.ts:recentOpsFullRefreshes", class: "union", steps: ["dispatch.ops_catalog_refreshed"], reason: ARCHIVED },
   { reader: "cli/commands/fix.ts:priorFixDispatchHold", class: "union", steps: ["fix.spawn_activity_after_abandon", "fix.spawn_reclaimed"], reason: ARCHIVED },
-  { reader: "cli/commands/run-task-verb.ts:runTaskBody", class: "no_writer", steps: ["worktree.add"], reason: IN_HAND },
   { reader: "cli/commands/sweep.ts:buildSweepHook", class: "no_writer", steps: ["sweep.fix.context_unbound"], reason: IN_HAND },
   { reader: "lib/actions-view.ts:createActionsView", class: "display", steps: ["external_effect.reconciled"], reason: "shadow comparison of the actions view" },
   { reader: "lib/adaptive-wip.ts:fixRoundReaderFor", class: "union", steps: ["sweep.fix.claim_yielded", "worker.assignment"], reason: ARCHIVED },
@@ -162,7 +181,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/auto-triage.ts:failedFireBackoff", class: "union", steps: ["auto_triage.refusal_repeated"], through: "run-task.ts:autoTriageRefusalHistory", reason: ARCHIVED },
   { reader: "lib/backlog-gardener.ts:backlogEvidence", class: "union", steps: ["dispatch.value.calibrated"], reason: ARCHIVED },
   { reader: "lib/bakeoff-trigger.ts:legacyCadenceReplayEvidence", class: "union", steps: ["judge_replay.answered", "judge_replay.finished", "knowledge.measured"], reason: ARCHIVED },
-  { reader: "lib/benchmark-run.ts:benchmarkNonDispatchSpawn", class: "union", steps: ["worker.assignment"], reason: ARCHIVED },
   { reader: "lib/benchmark-run.ts:reportSilentHostLocks", class: "union", steps: ["daemon.inflight_host_lock_silent"], reason: ARCHIVED },
   { reader: "lib/cash-invoice-reconcile.ts:newestCostExport", class: "union", steps: ["cash.invoice.reconcile_failed"], reason: ARCHIVED },
   { reader: "lib/cash-invoice-reconcile.ts:newestCostExportAsync", class: "union", steps: ["cash.invoice.reconcile_failed"], reason: ARCHIVED },
@@ -175,12 +193,10 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/daemon-health.ts:deriveLastPoll", class: "display", steps: ["daemon.idle_starved.pulse"], reason: "newest daemon row's age and cadence for health, panel, now view and rmd doctor; no act follows" },
   { reader: "lib/daemon-memory-census.ts:compareDaemonMemoryGenerations", class: "union", steps: ["daemon.memory"], through: "lib/memory-waste.ts:ledgerRows", reason: ARCHIVED },
   { reader: "lib/daemon.ts:alertInboxRetirementHistory", class: "union", steps: ["ops.alert_inbox_retired"], reason: ARCHIVED },
-  { reader: "lib/daemon.ts:endRunChildForShed", class: "union", steps: ["run_child.abort"], reason: ARCHIVED },
   { reader: "lib/daemon.ts:isOpsPullRequestWatchRow", class: "union", steps: ["ops_pr.red_stalled", "ops_pr.watch_unreadable"], reason: ARCHIVED },
   { reader: "lib/daemon.ts:previousDispatchWasExpedited", class: "union", steps: ["dispatch.expedited"], reason: ARCHIVED },
   { reader: "lib/daemon.ts:recordAlertInboxItems", class: "union", steps: ["ops.alert_inbox_retired"], reason: ARCHIVED },
-  { reader: "lib/daemon.ts:runDaemon", class: "no_writer", steps: ["daemon.cycle_phases", "daemon.freshness_drain.started", "daemon.queue_governor", "daemon.tick"], reason: IN_HAND },
-  { reader: "lib/daemon.ts:runDaemon", class: "union", steps: ["daemon.alive", "run_child.abort", "run_child.spawned"], reason: ARCHIVED },
+  { reader: "lib/daemon.ts:runDaemon", class: "union", steps: ["run_child.abort", "run_child.spawned"], reason: ARCHIVED },
   { reader: "lib/daemon.ts:settledSweepDurations", class: "union", steps: ["daemon.sweep.settled"], reason: ARCHIVED },
   { reader: "lib/delegation-profile.ts:foldDelegationProfiles", class: "union", steps: ["panel.operator_agent_delegation_decision", "panel.operator_agent_delegation_profile"], through: "lib/operator-agent.ts:readOperatorAgentUnion", reason: ARCHIVED },
   { reader: "lib/descendant-memory-bound.ts:descendantBoundPorts", class: "no_writer", steps: ["worker.descendant_memory_killed"], reason: IN_HAND },
@@ -189,7 +205,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/dispatch-frontier-summary.ts:indexFrontierSummaryDays", class: "display", steps: ["dispatch.frontier_summary"], reason: "a restart only writes the day's row again; nothing pages or dispatches on it" },
   { reader: "lib/dispatch-starvation.ts:indexStarvationLedger", class: "display", steps: ["dispatch.starved"], reason: "a restart only writes the day's row again; nothing pages or dispatches on it" },
   { reader: "lib/draft-account.ts:observeDraftAccount", class: "no_writer", steps: ["inbox.draft_autofixed", "inbox.draft_escalated", "inbox.draft_relint"], reason: IN_HAND },
-  { reader: "lib/draft-routing.ts:createDraftStatsSession", class: "no_writer", steps: ["draft.routing.outcome"], reason: IN_HAND },
   { reader: "lib/efficiency-gardener.ts:directReading", class: "union", steps: ["daemon.loop_stall_profile", "garden.lifecycle"], reason: ARCHIVED },
   { reader: "lib/escalation-catalogue.ts:classifyEndedDaemonProcesses", class: "transient", steps: ["cli.uncaught_exception", "daemon.idle_starved.enter"], reason: "needed once, at the boot after a crash, which then records the cause in daemon.crash.abnormal_exit" },
   { reader: "lib/escalation-catalogue.ts:createHostHeadroomPage", class: "union", steps: ["dispatch.host_headroom.cleared", "dispatch.host_headroom.escalated", "dispatch.host_headroom.recovered"], reason: ARCHIVED },
@@ -222,16 +237,13 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/flow-snapshot.ts:startedRound", class: "transient", steps: ["worker.assignment"], reason: "each sweep pass folds new starts into the flow history on disk" },
   { reader: "lib/garden-registry.ts:conflictGardenPass", class: "no_writer", steps: ["conflict_garden.report"], reason: IN_HAND },
   { reader: "lib/gardener-overseer.ts:classifyGardenerStep", class: "union", steps: ["evidence_coverage.pass", "flow.report", "host_resource.failed", "machine_judge.failed", "retro.error", "retro.marker.advanced", "retro.no_op", "retro.preflight_failed", "retro_aborted_integrity", "selector-shadow.report"], reason: ARCHIVED },
-  { reader: "lib/github-app.ts:refreshInstallationToken", class: "display", steps: ["github_app.token_refreshed"], reason: "now-page facts only" },
   { reader: "lib/github-delivery-log.ts:absorb", class: "union", steps: ["github.delivery.redelivered"], reason: ARCHIVED },
   { reader: "lib/github-transport.ts:withGhCadenceLock", class: "no_writer", steps: ["give-up", "locked", "wait"], reason: NOT_A_STEP },
   { reader: "lib/github-transport.ts:withGhCadenceLockAsync", class: "no_writer", steps: ["give-up", "locked", "wait"], reason: NOT_A_STEP },
-  { reader: "lib/heavy-build-reservation.ts:heavyReadyEscalationSink", class: "no_writer", steps: ["heavy_ready.escalated"], reason: IN_HAND },
   { reader: "lib/idle-lane-accounting.ts:idleLaneCauseForStep", class: "no_writer", steps: ["daemon.admission_stood_down", "daemon.boot_gate.deferred", "daemon.cost_governor", "daemon.queue_governor", "dispatch.lane_parked", "dispatch.new_build_held", "dispatch.value.refused", "dispatch.wip_deferred"], reason: IN_HAND },
   { reader: "lib/idle-lane-accounting.ts:idleLaneCauseForStep", class: "transient", steps: ["daemon.pause", "dispatch.lane_refill_held"], reason: "the 10-minute confirmation window needs a recent hold row anyway, so older rows cannot change the verdict" },
   { reader: "lib/idle-lane-accounting.ts:selectionHoldForStep", class: "transient", steps: ["dispatch.lane_refill_held"], reason: "the 10-minute confirmation window needs a recent hold row anyway, so older rows cannot change the verdict" },
   { reader: "lib/inbox-bakeoff.ts:errorClassOf", class: "no_writer", steps: ["inbox.draft_truncated"], reason: IN_HAND },
-  { reader: "lib/inbox-bakeoff.ts:runInboxBakeoff", class: "no_writer", steps: ["inbox.draft_error"], reason: IN_HAND },
   { reader: "lib/inbox-bakeoff.ts:scoreCandidate", class: "no_writer", steps: ["inbox.draft_error", "inbox.draft_synthesized", "inbox.draft_truncated"], reason: IN_HAND },
   { reader: "lib/inbox.ts:threadEventsForRow", class: "union", steps: ["approve.shards_written", "inbox.gardener_outcome", "inbox.gardener_restored", "inbox.gardener_retired", "ratify.approval_retry_scheduled", "ratify.approval_returned"], reason: ARCHIVED },
   { reader: "lib/incident-invariants.ts:RULES", class: "display", steps: ["serve.memory_relieved"], reason: "only a relief count in the headroom finding's message" },
@@ -252,7 +264,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/judge-calibration.ts:judgeCalibrationRow", class: "union", steps: ["verdict_calibration.outcome"], reason: ARCHIVED },
   { reader: "lib/judge-calibration.ts:judgePrimaryAnswerOf", class: "display", steps: ["judge_primary.answered"], reason: "published field-trial figures only, read through the archives" },
   { reader: "lib/judge-calibration.ts:judgeShadowTypedAnswer", class: "display", steps: ["judge_shadow.refused"], reason: "analytics and field-trial figures only, both read through the archives" },
-  { reader: "lib/judge-replay-settled-corpus.ts:recordRiskReplayPair", class: "no_writer", steps: ["shadow_judge.paired"], reason: IN_HAND },
   { reader: "lib/judge-shadow.ts:askPrimaryCandidate", class: "no_writer", steps: ["judge_shadow.compared", "judge_shadow.skipped"], reason: IN_HAND },
   { reader: "lib/knowledge-outcome.ts:newestMeasuredLearningOutcomes", class: "union", steps: ["knowledge.measured"], through: "lib/bakeoff-trigger.ts:runDeploymentBakeoff", reason: ARCHIVED },
   { reader: "lib/ledger-projector.ts:RUN_WORKER_PROJECTION", class: "union", steps: ["worker.activity"], reason: ARCHIVED },
@@ -261,7 +272,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/main-entry.ts:startMainEntryWatch", class: "no_writer", steps: ["daemon.tick_phases"], reason: IN_HAND },
   { reader: "lib/measurement-cadence.ts:mintFixLineageProposals", class: "union", steps: ["fix.lineage_replay.proposal"], reason: ARCHIVED },
   { reader: "lib/measurement-cadence.ts:writeSpendPerMergedDays", class: "union", steps: ["spend.per_merged_daily"], reason: ARCHIVED },
-  { reader: "lib/memory-waste.ts:foldMemoryDays", class: "union", steps: ["daemon.alive", "daemon.heap_profile", "daemon.memory", "host_memory.shared", "run.agent_wait_heap", "run.agent_wait_memory", "run_child.spawned"], reason: ARCHIVED },
+  { reader: "lib/memory-waste.ts:foldMemoryDays", class: "union", steps: ["daemon.alive", "daemon.heap_profile", "daemon.memory", "host_memory.shared", "run.agent_wait_heap", "run.agent_wait_memory", "run_child.spawned", "serve.heap_profile", "serve.memory"], reason: ARCHIVED },
   { reader: "lib/model-adoption-gardener.ts:trialVerdicts", class: "union", steps: ["model_trial.result"], through: "lib/model-trial.ts:recordModelTrialResults", reason: ARCHIVED },
   { reader: "lib/model-trial-reviews.ts:scoreTrialReviews", class: "union", steps: ["verdict_calibration.outcome"], through: "lib/judge-calibration.ts:growPrivateRiskReplayAtMeasurement", reason: ARCHIVED },
   { reader: "lib/model-trial-reviews.ts:scoreTrialReviews", class: "union", steps: ["model_trial.review_pair"], through: "lib/model-trial.ts:recordModelTrialResults", reason: ARCHIVED },
@@ -287,7 +298,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/operator-agent.ts:settingsFromRow", class: "union", steps: ["panel.operator_agent_settings"], reason: ARCHIVED },
   { reader: "lib/operator-interventions.ts:controlCauseClass", class: "union", steps: ["fleet.pause", "fleet.resume", "recycle.invoked"], through: "lib/sre-lane.ts:routeOperatorInterventions", reason: ARCHIVED },
   { reader: "lib/operator-interventions.ts:deriveControlInterventions", class: "union", steps: ["cli.invoked", "recycle.invoked"], through: "lib/sre-lane.ts:routeOperatorInterventions", reason: ARCHIVED },
-  { reader: "lib/opportunity-outcomes.ts:reconcileManagedImprovementEffects", class: "no_writer", steps: ["opportunity_outcome.effect_observed"], reason: IN_HAND },
   { reader: "lib/ops-pending-wait.ts:opsPendingHoldSpans", class: "union", steps: ["dispatch.ops_catalog_held", "dispatch.ops_catalog_hold_cleared"], through: "lib/daemon.ts:readRestartHistoryLines", reason: ARCHIVED },
   { reader: "lib/orientation-cost.ts:foldTrialRows", class: "union", steps: ["implement.scope_needed"], through: "lib/digest.ts:readDigestWindow", reason: ARCHIVED },
   { reader: "lib/papercuts.ts:acceptedFilingKeys", class: "union", steps: ["task_files_landing.opened"], reason: ARCHIVED },
@@ -345,7 +355,8 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/scout-repeats.ts:heldOn", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/scout-repeats.ts:latestDays", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
   { reader: "lib/scout-repeats.ts:repeatReading", class: "union", steps: ["scout.repeats_read"], through: "lib/scout-gardener.ts:scoutGardenSpec", reason: ARCHIVED },
-  { reader: "lib/serve.ts:trackGithubCredentialState", class: "display", steps: ["github_app.token_refresh_failed", "github_app.token_refreshed"], reason: "now-page facts only" },
+  { reader: "lib/selector-shadow-gardener.ts:readSelectorShadowObservations", class: "union", steps: ["selector-shadow.observation"], reason: ARCHIVED },
+  { reader: "lib/spawn-helper.ts:routedStarts", class: "display", steps: ["spawn.routed"], reason: "turns one row into its starts for a log answer, which reads the archives; no act follows" },
   { reader: "lib/spend-per-merged.ts:isSpendPerMergedInput", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
   { reader: "lib/spend-per-merged.ts:latestSpendPerMergedRow", class: "union", steps: ["spend.per_merged_daily"], through: "lib/measurement-cadence.ts:writeSpendPerMergedDays", reason: ARCHIVED },
   { reader: "lib/status-board.ts:boardRowFilter", class: "union", steps: ["daemon.inflight_host_lock_silent"], reason: ARCHIVED },
@@ -369,7 +380,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/sweep.ts:newestReviewRunRow", class: "display", steps: ["test_slot.waiting"], reason: "changes only the waiting-on text; the hold uses the newest row of any step" },
   { reader: "lib/sweep.ts:refreshHeldByFixRound", class: "display", steps: ["sweep.update_branch.skipped_fix_round"], reason: "only dedups its own row; the refresh is held either way" },
   { reader: "lib/sweep.ts:reviewSetupRefusalRecorded", class: "display", steps: ["sweep.review_setup_refused.escalated"], reason: "read only where no parked-pull-request pass is wired, which production always wires" },
-  { reader: "lib/sweep.ts:runAdmittedFixDispatchChild", class: "no_writer", steps: ["sweep.fix.child_refused"], reason: IN_HAND },
   { reader: "lib/sweep.ts:runSweepPinned", class: "display", steps: ["sweep.base_fixed.inherited", "sweep.ci_shard_unowned_red.stood_down", "sweep.review_rerun_contradiction"], reason: "only stops its own note being written twice; the hold or stand-down happens either way" },
   { reader: "lib/sweep.ts:runSweepPinned", class: "transient", steps: ["sweep.owned_conflict.session_push"], reason: "read right after the dispatch that wrote it; only a comment depends on it" },
   { reader: "lib/sweep.ts:terminalUncreditableHeads", class: "union", steps: ["sweep.fix.uncreditable_head", "sweep.fix.uncreditable_head_escalated"], reason: ARCHIVED },
@@ -392,9 +402,6 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/workflow-mining.ts:procedureStepsForRun", class: "union", steps: ["worker.activity"], through: "run-task.ts:retroCommand", reason: ARCHIVED },
   { reader: "run-task.ts:benchmarkRunLedgerLogger", class: "no_writer", steps: ["worker.attempt"], reason: IN_HAND },
   { reader: "run-task.ts:benchmarkRunLedgerLogger", class: "union", steps: ["worker.assignment"], reason: ARCHIVED },
-  { reader: "run-task.ts:createInboxBakeoffReplay", class: "no_writer", steps: ["worktree.add"], reason: IN_HAND },
-  { reader: "run-task.ts:fixLineageProductionInput", class: "no_writer", steps: ["review.reviewer.error"], reason: IN_HAND },
-  { reader: "run-task.ts:gardenFailureObserver", class: "no_writer", steps: ["efficiency.declined", "gardener_overseer.overseer_failed"], reason: IN_HAND },
   { reader: "run-task.ts:pendingReservationReaps", class: "union", steps: ["task_id.reservation_reap_pending"], reason: ARCHIVED },
   { reader: "run-task.ts:readAutoTriageRefusalRowsAsync", class: "union", steps: ["auto_triage.refusal_repeated", "triage.commit_refused", "triage.refusal_cleared"], reason: ARCHIVED },
   { reader: "run-task.ts:splitReviewerCalibrationRows", class: "union", steps: ["review.calibration.case", "review.calibration.result"], reason: ARCHIVED },
@@ -436,6 +443,17 @@ test("W1-T8621: the census names a live decision step read through a constant th
   ]);
 
   assert.deepEqual(censusFaults(census, DECISION_RELEVANT_LEDGER_STEPS, EXEMPTIONS), []);
+});
+
+test("a step tested in a log callback is the row being written, and every other read of it still counts", () => {
+  const of = (src: string) => stepReadCensus(new Map([["lib/x.ts", src]])).reads.map((read) => read.step);
+  assert.deepEqual(of('const log = (step, extra) => { write(step, "}"); if (step === "a.b") seen(); };'), []);
+  assert.deepEqual(of('run({ log: (step: string, extra?: Row) => step === A_STEP && seen(extra) });\nconst A_STEP = "a.b";'), []);
+  assert.deepEqual(of('const log = (step, extra) => { if (rows.some((row) => row.step === A_STEP)) seen(); };\nconst A_STEP = "a.b";'), ["a.b"],
+    "a row read back inside the callback");
+  assert.deepEqual(of('const log = (step, extra) => { write(step); };\nfor (const { step } of rows) if (step === "a.b") act();'), ["a.b"],
+    "a read after the callback");
+  assert.deepEqual(of('function acts(step: string, seen: number) { return step === "a.b"; }'), ["a.b"], "a function handed a step from a row");
 });
 
 test("W1-T8621: an exemption is honoured only when its class holds and a stale one fails", () => {

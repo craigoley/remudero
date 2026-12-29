@@ -1,11 +1,12 @@
 import type { DeployDeps } from "./deployer.js";
-import { firstParentChain, workflowsForPaths, type MainRunGapReader, type WorkflowPushTrigger } from "./main-run-gaps.js";
+import { findMainRunGapDispatch, firstParentChain, workflowsForPaths, type MainRunGapReader, type WorkflowPushTrigger } from "./main-run-gaps.js";
 
 export interface FleetStateRow {
   pipeline: "ci" | "image" | "deploy" | "failure-latch";
   target: string;
   desired: string;
   evidence?: Record<string, unknown>;
+  repairAttempt?: { missingReason?: string };
   observe(): boolean | undefined | Promise<boolean | undefined>;
   inFlight?(): boolean | undefined | Promise<boolean | undefined>;
   repair(): void | Promise<void>;
@@ -32,9 +33,10 @@ export async function reconcileFleetState(
       const observed = await row.observe();
       if (observed !== false) continue;
       if (row.inFlight && await row.inFlight() !== false) continue;
-      if (attempted.has(gap_id)) {
+      if (row.repairAttempt || attempted.has(gap_id)) {
         if (!escalated.has(gap_id)) {
-          const event = { ...fields, step: "reconcile.escalated", observed, reason: "gap persists after its repair attempt" };
+          const reason = row.repairAttempt?.missingReason ?? "gap persists after its repair attempt";
+          const event = { ...fields, step: "reconcile.escalated", observed, reason };
           record(event);
           escalated.add(gap_id);
           onEscalated?.(event);
@@ -80,20 +82,32 @@ export async function mainWorkflowStateRows(
       if (changed !== undefined) {
         for (const workflow of workflowsForPaths(triggers, changed)) {
           const target = `${commit}:${workflow}`;
-          const prior = history.find((e) => e.step === "reconcile.repaired" && e.gap_id === gapId({ pipeline: "ci", target }));
-          const legacy = history.find((e) => e.step === "main.run_gap.dispatched" && e.commit === commit &&
-            Array.isArray(e.workflows) && e.workflows.includes(workflow));
-          const repairedHead = prior?.head ?? legacy?.head;
+          const id = gapId({ pipeline: "ci", target });
+          const prior = history.find((e) => e.step === "reconcile.repaired" && e.gap_id === id);
+          const legacy = findMainRunGapDispatch(history, commit, workflow);
+          const repair = prior ?? legacy ?? history.find((e) => e.step === "reconcile.repair_failed" && e.gap_id === id);
+          const repairedHead = repair?.head ?? legacy?.head;
+          let repairedRunCount: Promise<number | undefined> | undefined;
+          // The workflow run list includes queued, in-progress, and completed runs.
+          const inFlight = async () => {
+            if (typeof repairedHead !== "string") return false;
+            repairedRunCount ??= reader.countWorkflowRuns(repairedHead, workflow);
+            const count = await repairedRunCount;
+            return count === undefined ? undefined : count > 0;
+          };
           rows.push({
             pipeline: "ci", target, desired: `${workflow} run covering main commit ${commit}`,
             evidence: { commit, workflow, head },
+            repairAttempt: repair && {
+              missingReason: typeof repairedHead === "string" ? `no ${workflow} run found on repaired head ${repairedHead}` : undefined,
+            },
             observe: async () => {
+              repairedRunCount = undefined;
               const own = await reader.countWorkflowRuns(commit, workflow);
               if (own === undefined || own > 0) return own === undefined ? undefined : true;
-              if (typeof repairedHead !== "string") return false;
-              const covering = await reader.countWorkflowRuns(repairedHead, workflow);
-              return covering === undefined ? undefined : covering > 0;
+              return inFlight();
             },
+            inFlight,
             repair: async () => {
               if (!dispatched.has(workflow)) {
                 dispatched.set(workflow, Promise.resolve().then(() => reader.dispatch(workflow)));

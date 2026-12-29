@@ -4034,10 +4034,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       if (!held) continue;
       const stale = testSlotHolderStale(held, clock.now(), { hostname: host, bootId, isPidAlive, pidNamespace });
       const record = { name, st, text: text!, held }, ownNs = holderPidProbeable(held, { hostname: host, pidNamespace });
+      const ownAncestor = !slot && ownNs && testSlotHasAncestor(held.pid, pid);
       const ended = !slot && linux && ownNs ? ownNamespaceEnded(held, stale) : undefined;
-      if (ended && !testSlotHasAncestor(held.pid, pid) && removeDead(record, "own-namespace", ended)) continue;
+      if (ended && !ownAncestor && removeDead(record, "own-namespace", ended)) continue;
       if (stale) continue;
-      if (!slot && testSlotHasAncestor(held.pid, pid)) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
+      if (ownAncestor) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
       // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
       // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages
       // that were only waiting too, 27,648 MiB in all on a 32 GiB host, and every passed pull request waited behind it.
