@@ -4,6 +4,7 @@
  * with the one the change started from; each test here drives it with two contracts or with a real git history.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,6 +13,7 @@ import { stringify } from "yaml";
 // @ts-expect-error untyped .mjs script
 import { contractBase, contractLosses, runContractCompatCheck, unexplainedLosses } from "#scripts/contract-compat-check.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Json = Record<string, unknown>;
 
@@ -133,6 +135,8 @@ test("the check reads the contract at the merge base and refuses one it cannot r
   const refused = check("fork");
   assert.equal(refused.code, 1);
   assert.match(refused.said, / {2}- POST \/v1\/things: removed\n[\s\S]*x-retired/);
+  const command = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "contract-compat-check.mjs"), "--base", "fork"], { cwd: root, encoding: "utf8" });
+  assert.deepEqual([command.status, command.stdout.trim()], [1, refused.said], "the command answers as the function does");
 
   // The base moved on after this change left it: what the base added since is not something this change took away.
   write(contract());
