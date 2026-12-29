@@ -54,6 +54,7 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
+  "sweep.repeat_escalated",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */

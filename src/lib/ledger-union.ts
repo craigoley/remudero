@@ -906,6 +906,74 @@ const realLedgerUnionStreamIO: LedgerUnionStreamIO = {
   readFileSync: (path) => nodeReadFileSync(path),
 };
 
+/** The archives one read opens, in order. {@link ArchiveQueue.movedAway} answers for one that could not be read. */
+interface ArchiveQueue {
+  next(): LedgerCorpusEntry | undefined;
+  /** Notes which file was read at a path, so that another one put there later is read as well. */
+  opened(path: string, ino: number | undefined): void;
+  /** Whether `path` is gone and every archive that took its place is now in the queue. False: the file is unread. */
+  movedAway(path: string): boolean;
+}
+
+/**
+ * W1-T19763: a read lists the archives once, and compaction can merge some of them into a new file before the read
+ * reaches them. A listed archive that is gone was merged or renamed, never lost, so the files are listed again and the
+ * ones this read has not opened are queued in name order. Rows it already read come again with a merged archive, as
+ * any replayed row does. `chosen` is the read's own choice of archives; `undefined` means it cannot place a new one.
+ */
+function archiveQueue(entries: readonly LedgerCorpusEntry[], list: () => LedgerCorpusEntry[],
+  chosen: (added: LedgerCorpusEntry[]) => LedgerCorpusEntry[] | undefined,
+  inoAt: (path: string) => number | undefined, newestFirst = false): ArchiveQueue {
+  let queue = [...entries];
+  const known = new Set(entries.map((entry) => entry.path));
+  const inodes = new Map<string, number>();
+  return {
+    next: () => queue.shift(),
+    opened: (path, ino) => { if (ino !== undefined) inodes.set(path, ino); },
+    movedAway: (path) => {
+      const now = list();
+      if (now.some((entry) => entry.path === path)) return false;
+      const replaced = (entry: LedgerCorpusEntry): boolean => {
+        const read = inodes.get(entry.path);
+        return read !== undefined && read !== (inoAt(entry.path) ?? read);
+      };
+      const added = chosen(now.filter((entry) => !known.has(entry.path) || replaced(entry)));
+      if (added === undefined || now.length === 0) return false;
+      for (const entry of added) { known.add(entry.path); inodes.delete(entry.path); }
+      queue = [...queue, ...added].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) * (newestFirst ? -1 : 1));
+      return true;
+    },
+  };
+}
+
+function inodeAt(path: string): number | undefined {
+  return nodeStatSync(path, { throwIfNoEntry: false })?.ino;
+}
+
+/** W1-T19763: the live file as it stood before the archives were listed, held open: a rotation during the read moves
+ *  the file away, and its rows are still read from here. Listed again if a rotation fell between the two steps. */
+function listedWithLive(stateDir: string, list: () => LedgerCorpusSnapshot): { corpus: LedgerCorpusSnapshot; live?: { fd: number; ino: number; size: number } } {
+  const livePath = ledgerLivePath(stateDir);
+  for (;;) {
+    let fd: number | undefined;
+    try {
+      fd = nodeOpenSync(livePath, "r");
+    } catch {
+      // deliberate: with no live file to hold, the read finds it absent or unreadable itself, and reports that.
+      return { corpus: list() };
+    }
+    try {
+      const corpus = list();
+      const { ino, size } = fstatSync(fd);
+      if (inodeAt(livePath) === ino) return { corpus, live: { fd, ino, size } };
+    } catch (error) {
+      nodeCloseSync(fd);
+      throw error;
+    }
+    nodeCloseSync(fd);
+  }
+}
+
 export async function* openLedgerUnion(
   stateDir: string,
   opts: OpenLedgerUnionOptions = {},
@@ -933,13 +1001,16 @@ export async function* openLedgerUnion(
       throw new TypeError("openLedgerUnion: rotationLines cannot serve onMalformedRow, onOversizedRow, exactDedupe or rotationStartOffset");
     }
   }
-  const corpus = opts.corpusSnapshot ?? listedLedgerFiles(stateDir, io, opts.onUnreadDirectory);
+  const list = (): LedgerCorpusSnapshot => opts.corpusSnapshot ?? listedLedgerFiles(stateDir, io, opts.onUnreadDirectory);
+  const { corpus, live: held } = io === realLedgerUnionStreamIO && opts.includeLive !== false ? listedWithLive(stateDir, list) : { corpus: list() };
+  let unusedLiveFd = held?.fd;
+  try {
   const rotations = corpus.rotations;
   const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
   if (coldExcluded !== undefined) opts.onColdExcluded?.(coldExcluded);
   const livePath = ledgerLivePath(stateDir);
-  const liveInitiallyExists = opts.includeLive !== false && io.existsSync(livePath);
-  const liveSnapshotSize = liveInitiallyExists ? io.statSync?.(livePath).size : undefined;
+  const liveInitiallyExists = held !== undefined || (opts.includeLive !== false && io.existsSync(livePath));
+  const liveSnapshotSize = held?.size ?? (liveInitiallyExists ? io.statSync?.(livePath).size : undefined);
   const resumedRotations = opts.afterRotation === undefined
     ? rotations
     : rotations.filter((entry) => basename(entry.path) > opts.afterRotation!);
@@ -947,7 +1018,22 @@ export async function* openLedgerUnion(
     ? resumedRotations
     : resumedRotations.filter((entry) => basename(entry.path) <= opts.throughRotation!);
   const chosenRotations = opts.selectRotation === undefined ? selectedRotations : selectedRotations.filter(opts.selectRotation);
-  const entries = opts.includeLive === false ? chosenRotations : [...chosenRotations, { path: livePath, form: "plain" as const }];
+  // A read that keeps a place in the list of archives, or only a window of each step's rows, cannot take a merged
+  // archive in: such a caller hears that the file is unread and reads again itself.
+  const placesNewArchives = opts.corpusSnapshot === undefined && opts.throughRotation === undefined && opts.stopAfterRotation === undefined &&
+    opts.rotationStartOffset === undefined && opts.dedupeWindowPerStep === undefined;
+  const archives = archiveQueue(chosenRotations, () => listedLedgerFiles(stateDir, io).rotations, (added) => {
+    const after = opts.afterRotation;
+    const wanted = after === undefined ? added : added.filter((entry) => basename(entry.path) > after);
+    return !placesNewArchives || (opts.selectRotation !== undefined && !wanted.every(opts.selectRotation)) ? undefined : wanted;
+  }, inodeAt);
+  let liveLeft = opts.includeLive !== false;
+  const nextEntry = (): LedgerCorpusEntry | undefined => {
+    const archive = archives.next();
+    if (archive !== undefined || !liveLeft) return archive;
+    liveLeft = false;
+    return { path: livePath, form: "plain" };
+  };
   const seen = new Set<string>();
   const kept = opts.keptRows;
   const recentByStep = new Map<string, { order: string[]; next: number; seen: Set<string> }>();
@@ -991,7 +1077,8 @@ export async function* openLedgerUnion(
   const exact = opts.exactDedupe ? opts.exactDedupe.createLedgerExactDedupe(opts.exactDedupe) : undefined;
   const truncations: Array<{ path: string; row: LedgerArchiveTruncation }> = []; // reported once the scan ends
   try {
-  for (const entry of entries) {
+  for (let entry = nextEntry(); entry !== undefined; entry = nextEntry()) {
+    const { path: entryPath } = entry;
     opts.signal?.throwIfAborted();
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
@@ -1015,7 +1102,7 @@ export async function* openLedgerUnion(
     let liveBytes = Math.max(0, opts.liveStartOffset ?? 0);
     let lastLineStartOffset = liveBytes;
     let lastLiveByte: number | undefined;
-    let liveIno: number | undefined;
+    let liveIno = entry.path === livePath ? held?.ino : undefined;
     let zlibCode: string | undefined;
     let compressedBytes = 0;
     let decompressedBytes = 0;
@@ -1033,13 +1120,20 @@ export async function* openLedgerUnion(
         const liveHasSnapshotBytes = entry.path !== livePath || liveSnapshotSize === undefined || liveStart < liveSnapshotSize;
         source = entry.path === livePath && !liveHasSnapshotBytes
           ? Readable.from([])
+          : entry.path === livePath && held !== undefined
+          ? nodeCreateReadStream(livePath, { fd: held.fd, start: liveStart, end: held.size - 1 })
           : io.createReadStream(
             entry.path,
             liveStartOffset === undefined
               ? entry.path === livePath && liveSnapshotSize !== undefined ? { end: liveSnapshotSize - 1 } : undefined
               : { start: liveStartOffset, ...(liveSnapshotSize === undefined ? {} : { end: liveSnapshotSize - 1 }) },
           );
-        if (entry.path === livePath) source.once("open", (fd: number) => { liveIno = fstatSync(fd).ino; });
+        if (entry.path === livePath && liveHasSnapshotBytes) unusedLiveFd = undefined; // The stream closes it.
+        source.once("open", (fd: number) => {
+          const { ino } = fstatSync(fd);
+          if (entryPath === livePath) liveIno = ino;
+          else archives.opened(entryPath, ino);
+        });
         if (entry.path === livePath) source.on("data", (chunk: Buffer | string) => {
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           const newline = bytes.lastIndexOf(0x0a);
@@ -1154,7 +1248,7 @@ export async function* openLedgerUnion(
       // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
-      if (entry.path !== livePath && archiveUnread) opts.onUnreadArchive?.(entry.path);
+      if (entry.path !== livePath && archiveUnread && !archives.movedAway(entry.path)) opts.onUnreadArchive?.(entry.path);
       if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
         truncations.push({ path: entry.path, row: { step: "ledger.archive_truncated", archive: basename(entry.path),
           rows_read: rowOrdinal, decompressed_offset: decompressedBytes, compressed_bytes: compressedBytes, error: zlibCode } });
@@ -1176,6 +1270,9 @@ export async function* openLedgerUnion(
       exact?.close();
       for (const { path, row } of truncations) reportArchiveTruncation(stateDir, path, row);
     }
+  }
+  } finally {
+    if (unusedLiveFd !== undefined) nodeCloseSync(unusedLiveFd);
   }
 }
 
@@ -1353,6 +1450,24 @@ function orderedEntries(rotations: LedgerCorpusEntry[], opts: LedgerUnionRawRead
   return opts.maxRotations === undefined ? windowed : windowed.slice(0, opts.maxRotations);
 }
 
+/** {@link archiveQueue} in {@link orderedEntries}' order. A read of only so many archives cannot take a new one in. */
+function orderedArchiveQueue(stateDir: string, rotations: LedgerCorpusEntry[], opts: LedgerUnionRawReadOptions,
+  fsDeps: LedgerGrepFsDeps, places: (added: LedgerCorpusEntry[]) => boolean = () => true): ArchiveQueue {
+  return archiveQueue(orderedEntries(rotations, opts), () => listedLedgerFiles(stateDir, fsDeps).rotations,
+    (added) => opts.maxRotations === undefined && places(added) ? added : undefined,
+    (path) => inodeOf(path, fsDeps), opts.order === "newest-first");
+}
+
+/** The inode at `path`; undefined with no file there, or for a file system that has none to give. */
+function inodeOf(path: string, fsDeps: LedgerGrepFsDeps): number | undefined {
+  try {
+    return fsDeps.statSync?.(path).ino;
+  } catch {
+    // deliberate: a file that is gone has no inode, which is what the caller compares.
+    return undefined;
+  }
+}
+
 function stampMsOf(entry: LedgerCorpusEntry): number {
   const stamp = rotationStampIso(basename(entry.path));
   return stamp === undefined ? Number.NaN : Date.parse(stamp);
@@ -1438,6 +1553,7 @@ export function readLedgerUnionRawLinesSync(
   fsDeps: LedgerGrepFsDeps = realLedgerFs,
 ): LedgerUnionRawRead {
   const unread: string[] = [];
+  const liveIno = inodeOf(ledgerLivePath(stateDir), fsDeps);
   const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, fsDeps, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
   });
@@ -1448,6 +1564,7 @@ export function readLedgerUnionRawLinesSync(
   const minimumTs = sinceMs(opts);
   const { rawLines, scan } = rawLineCollector(opts, memoCreationSite());
   const readSite = rotationReadSite();
+  const archives = orderedArchiveQueue(stateDir, rotations, opts, fsDeps);
   let filesRead = 0;
 
   const readEntry = (entry: LedgerCorpusEntry): void => {
@@ -1458,8 +1575,11 @@ export function readLedgerUnionRawLinesSync(
       scan(entry.form === "gzip" ? inflateBooked(fsDeps.gunzipSync, buf, readSite) : buf);
     } catch {
       // deliberate: archive read failures are reported through unread rather than thrown.
-      unread.push(entry.path);
+      if (!archives.movedAway(entry.path)) unread.push(entry.path);
     }
+  };
+  const drainArchives = (): void => {
+    for (let entry = archives.next(); entry !== undefined; entry = archives.next()) readEntry(entry);
   };
 
   const readLive = (): void => {
@@ -1477,10 +1597,13 @@ export function readLedgerUnionRawLinesSync(
     return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
-  const rotationsToRead = orderedEntries(rotations, opts);
   if (opts.liveFirst) readLive();
-  for (const entry of rotationsToRead) readEntry(entry);
-  if (!opts.liveFirst) readLive();
+  drainArchives();
+  if (!opts.liveFirst) {
+    if (inodeOf(livePath, fsDeps) !== liveIno) archives.movedAway(livePath);
+    drainArchives();
+    readLive();
+  }
 
   const ok = !(opts.refuseIncomplete && unread.length > 0);
   return {
@@ -1585,13 +1708,16 @@ export async function readLedgerUnionRawLinesAsync(
     throw new TypeError("readLedgerUnionRawLinesAsync: rotationLines cannot serve a pattern");
   }
   const unread: string[] = [];
-  const { rotations, unclassified, auxiliary, cold } = listedLedgerFiles(stateDir, realLedgerFs, (path) => {
+  const { corpus, live: held } = listedWithLive(stateDir, () => listedLedgerFiles(stateDir, realLedgerFs, (path) => {
     if (opts.refuseIncomplete) unread.push(path);
-  });
+  }));
+  let unusedLiveFd = held?.fd;
+  try {
+  const { rotations, unclassified, auxiliary, cold } = corpus;
   const coldExcluded = noteLedgerColdReach(stateDir, cold, sinceMs(opts));
   const archiveFiles = rotations.map((e) => e.path);
   const livePath = ledgerLivePath(stateDir);
-  const liveFileRead = nodeExistsSync(livePath);
+  const liveFileRead = held !== undefined || nodeExistsSync(livePath);
   const minimumTs = sinceMs(opts);
   const maximumTs = opts.untilTs === undefined ? undefined : Date.parse(opts.untilTs);
   // A closed window answers rows inside it and nothing else, whichever file they came from: a row stamped outside
@@ -1612,6 +1738,7 @@ export async function readLedgerUnionRawLinesAsync(
     keep: (line: string) => (keepInWindow?.(line) ?? true) && lineStampedWithin(line, minimumTs, maximumTs),
   }, site);
   let filesRead = 0;
+  const archives = orderedArchiveQueue(stateDir, rotations, opts, realLedgerFs);
 
   const scanInSlices = async (buf: Buffer): Promise<void> => {
     for (let at = 0; at < buf.length; ) {
@@ -1663,6 +1790,7 @@ export async function readLedgerUnionRawLinesAsync(
       if (entry.form === "gzip") filesRead += 1;
       if (entry.form === "gzip") {
         const source = nodeCreateReadStream(entry.path);
+        source.once("open", (fd: number) => { archives.opened(entry.path, fstatSync(fd).ino); });
         let inflated = 0;
         await pipeline(source, createGunzip({ chunkSize: 1 << 16 }),
           (input: AsyncIterable<Buffer>) => scanStream(countedBytes(input, (bytes) => { inflated += bytes; })));
@@ -1674,7 +1802,7 @@ export async function readLedgerUnionRawLinesAsync(
       // deliberate: archive read failures are reported through unread rather than thrown, as the sync read does.
       restore();
       captured = undefined;
-      unread.push(entry.path);
+      if (!archives.movedAway(entry.path)) unread.push(entry.path);
       return;
     }
     if (buf !== undefined) await scanInSlices(buf);
@@ -1687,11 +1815,16 @@ export async function readLedgerUnionRawLinesAsync(
   const readLive = async (): Promise<void> => {
     if (!liveFileRead) return;
     // The live file is append-ordered: one that opens after the window closed holds nothing of it.
-    if (maximumTs !== undefined && liveOpensAfter(livePath, maximumTs)) return;
+    if (maximumTs !== undefined && inodeAt(livePath) === held?.ino && liveOpensAfter(livePath, maximumTs)) return;
     let buf: Buffer;
     try {
       filesRead += 1;
-      buf = await nodeReadFile(livePath);
+      if (held === undefined) buf = await nodeReadFile(livePath);
+      else {
+        const source = nodeCreateReadStream(livePath, { fd: held.fd, start: 0 });
+        unusedLiveFd = undefined; // The stream closes it.
+        buf = Buffer.concat(await source.toArray() as Buffer[]);
+      }
     } catch {
       // Strict authority readers must not accept archived grants when newer live evidence is unreadable.
       if (opts.refuseIncomplete) unread.push(livePath);
@@ -1704,9 +1837,8 @@ export async function readLedgerUnionRawLinesAsync(
     return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rawLines: [], filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
-  const rotationsToRead = orderedEntries(rotations, opts);
   if (opts.liveFirst) await readLive();
-  for (const entry of rotationsToRead) await readEntry(entry);
+  for (let entry = archives.next(); entry !== undefined; entry = archives.next()) await readEntry(entry);
   if (!opts.liveFirst) await readLive();
 
   const ok = !(opts.refuseIncomplete && unread.length > 0);
@@ -1723,6 +1855,9 @@ export async function readLedgerUnionRawLinesAsync(
     filesRead,
     ...(coldExcluded === undefined ? {} : { coldExcluded }),
   };
+  } finally {
+    if (unusedLiveFd !== undefined) nodeCloseSync(unusedLiveFd);
+  }
 }
 
 export interface LedgerUnionRecordReadOptions extends LedgerUnionRawReadOptions {
@@ -2489,6 +2624,7 @@ export function readLedgerUnionRecordsSync(
   fsDeps: LedgerGrepFsDeps = realLedgerFs,
 ): LedgerUnionRecordRead {
   const unread: string[] = [];
+  const liveIno = inodeOf(ledgerLivePath(stateDir), fsDeps);
   const corpus = opts.corpusSnapshot ?? listedLedgerFiles(stateDir, fsDeps, (path) => { if (opts.refuseIncomplete) unread.push(path); });
   const { rotations, unclassified, auxiliary } = corpus;
   const coldExcluded = noteLedgerColdReach(stateDir, corpus.cold, sinceMs(opts));
@@ -2503,6 +2639,8 @@ export function readLedgerUnionRecordsSync(
   let torn = 0;
   let filesRead = 0;
   let scannedBytes = 0;
+  const archives = orderedArchiveQueue(stateDir, rotations, opts, fsDeps,
+    (added) => opts.corpusSnapshot === undefined && (opts.selectRotation === undefined || added.every(opts.selectRotation)));
 
   // A buffer row arrives with its raw line; a live or memoized row arrives parsed, and is serialised only
   // if another row shares its `ts`.
@@ -2580,7 +2718,7 @@ export function readLedgerUnionRecordsSync(
       return opts.satisfied?.(stepsSeen) ?? false;
     } catch {
       // deliberate: archive read failures are surfaced in unread for callers that refuse partial coverage.
-      unread.push(entry.path);
+      if (!archives.movedAway(entry.path)) unread.push(entry.path);
       return false;
     }
   };
@@ -2589,13 +2727,16 @@ export function readLedgerUnionRecordsSync(
     return { stateDir, archiveFiles, archiveCount: 0, liveFileRead, unread, unclassified, auxiliary, ok: false, rows: [], torn, filesRead, ...(coldExcluded === undefined ? {} : { coldExcluded }) };
   }
 
-  const rotationsToRead = orderedEntries(rotations, opts);
   let stopped = opts.liveFirst ? readLive() : false;
-  for (const entry of rotationsToRead) {
-    if (stopped) break;
-    stopped = readEntry(entry);
+  const drainArchives = (): void => {
+    for (let entry = stopped ? undefined : archives.next(); entry !== undefined; entry = stopped ? undefined : archives.next()) stopped = readEntry(entry);
+  };
+  drainArchives();
+  if (!opts.liveFirst && !stopped) {
+    if (inodeOf(livePath, fsDeps) !== liveIno) archives.movedAway(livePath);
+    drainArchives();
+    if (!stopped) readLive();
   }
-  if (!opts.liveFirst && !stopped) readLive();
 
   const ok = !(opts.refuseIncomplete && unread.length > 0);
   return {
@@ -3376,6 +3517,7 @@ export interface LedgerRowsForOptions {
 
 export interface LedgerRowsForSyncOptions extends Pick<LedgerRowsForOptions, "refuseIncomplete"> {
   requireArchives?: boolean;
+  rotationRecords?: LedgerRotationHook;
 }
 
 export interface LedgerRowsForSyncResult extends LedgerRowsForResult {
@@ -3525,6 +3667,7 @@ export function ledgerRowsForSync(
     ...keyedUnionOptions(query),
     corpusSnapshot: corpus,
     refuseIncomplete: opts.refuseIncomplete ?? false,
+    rotationRecords: opts.rotationRecords,
     selectRotation: (entry) => {
       if (!open.has(entry.path)) return false;
       archivesOpened.push(entry.path);

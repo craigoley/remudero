@@ -30,6 +30,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configPath, isWorkerProviderId, loadConfig, providerRoutingOwnsHeadroom, resolveHeadroomEnabled, workerHomeDir, type Config } from "../../lib/config.js";
 import { cashDeploymentTarget } from "../../lib/config-schema.js";
+import { redactAttemptStderr } from "../../lib/benchmark-run.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { daemonCrashSentinel, deliverQuotaExhaustionLate, escalateClaimStall, escalateClaimStallCleared, escalateCrashLoop, escalateDiskHeadroomBreach, escalateHeadroomParkCeiling, escalateHeadroomReserve, escalateQuotaExhaustion, escalateReplayStranded, escalateNoTaskStarted, escalateNoTaskStartedCleared, escalateSreLaneUnresolved, escalateSreLaneUnresolvedCleared, escalateStarvation, escalateStarvationCleared, escalateTargetJobStalled, type SreLaneUnresolvedInfo } from "../../lib/escalation-catalogue.js";
 import { lostWorkerProviders, resolveProviderRoutingPolicy, type EffectiveProviderRoutingPolicy } from "../../lib/provider-routing-policy.js";
@@ -39,13 +40,14 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
+import { watchClaudeSignIn } from "../../lib/claude-sign-in-alarm.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
+import { OPS_PR_WATCH_LEDGER_STEPS, opsPullRequestHistoryRefusal, readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
 import { DEFAULT_POLL_INTERVAL_MS, DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
-import { gardenSchedule } from "../../lib/garden-registry.js";
+import { gardenPaceFields, gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { idleStaysUpWatch } from "../../lib/idle-stays-up.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
@@ -113,7 +115,7 @@ import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
-  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
+  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync, readRunBranchActivity,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
@@ -141,6 +143,7 @@ import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.j
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
 import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { latestViewRetirementReport } from "../../lib/view-retirement-gate.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
@@ -405,6 +408,39 @@ export function cashProbeReplyReadsReachable(reply: { status: number; error?: Ca
     /messages|\binput\b|empty (?:request )?content|content (?:is |must be )?(?:empty|required)/i.test(error?.message ?? "");
 }
 
+async function readCashProbeReply<Payload, ProbeError>(
+  response: Response, readError: (payload: Payload) => ProbeError,
+): Promise<{ status: number; error?: ProbeError; badRequestBody?: string }> {
+  const { status } = response;
+  if (status === 429) return { status };
+  if (status !== 400) return { status, error: readError(await response.json() as Payload) };
+
+  const badRequestBody = await response.text();
+  let payload: Payload | null;
+  try {
+    payload = JSON.parse(badRequestBody) as Payload | null;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // The raw 400 remains unreadable. Only its redacted body can go in the ledger.
+    return { status, badRequestBody };
+  }
+  return { status, error: payload === null ? undefined : readError(payload), badRequestBody };
+}
+
+function cashProbeReplyError(message: string, badRequestBody?: string): Error {
+  return new Error(message, { cause: { badRequestBody } });
+}
+
+function cashProbeFailureReason(error: unknown, key: string): string {
+  const headerKey = key.trim() || key;
+  const quotedKey = JSON.stringify(headerKey).slice(1, -1);
+  const redactKey = (text: string) => text.replaceAll(quotedKey, "<redacted>").replaceAll(headerKey, "<redacted>");
+  const reason = redactKey(String(error));
+  const cause: unknown = error instanceof Error ? error.cause : undefined;
+  const body = cause && typeof cause === "object" && "badRequestBody" in cause ? cause.badRequestBody : undefined;
+  return typeof body !== "string" ? reason : `${reason} | body: ${redactAttemptStderr(redactKey(body)).slice(0, 300)}`;
+}
+
 /** W1-T14016 PRIMARY CONTROL: the start in a row at which a known deployment that answers HTTP 429 pages as lost. */
 export const CASH_RATE_LIMITED_STARTS_BEFORE_LOST = 3;
 
@@ -431,18 +467,17 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
    *  rate limited, and any other answer stays unreadable. */
   type Control = "distinguishes" | "limited" | "cannot-distinguish";
   const controls = new Map<string, Promise<Control>>();
+  const ambiguousAccount = "account cannot distinguish an absent deployment from request validation";
   const probe = async (endpoint: string, key: string, name: string) => {
     const base = endpoint.endsWith("/") ? endpoint : `${endpoint}/`;
     const url = new URL(`openai/deployments/${encodeURIComponent(name)}/chat/completions?api-version=2024-10-21`, base);
     // Missing required inference input: routing/validation only, never a completion request.
     const response = await fetch(url, { method: "POST", headers: { "api-key": key, "Content-Type": "application/json" },
       body: JSON.stringify({ messages: [] }), signal });
-    if (response.status === 429) return { status: response.status, error: undefined };
-    if (response.status !== 400 && response.status !== 404) {
+    if (response.status !== 400 && response.status !== 404 && response.status !== 429) {
       throw new Error(`deployment check returned HTTP ${response.status}`);
     }
-    const payload = await response.json() as CashProbePayload;
-    return { status: response.status, error: cashProbeError(payload) };
+    return readCashProbeReply(response, cashProbeError);
   };
   await Promise.all(candidates.map(async (name) => {
     const target = cashDeploymentTarget(config, name);
@@ -456,8 +491,10 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
       const account = JSON.stringify([target.endpoint, target.keyEnv]);
       let control = controls.get(account);
       if (!control) {
-        control = probe(target.endpoint, target.key, `rmd-absent-${randomUUID()}`).then((reply) =>
-          reply.status === 429 ? "limited" : reply.status === 404 && reply.error?.code === "DeploymentNotFound" ? "distinguishes" : "cannot-distinguish");
+        control = probe(target.endpoint, target.key, `rmd-absent-${randomUUID()}`).then((reply) => {
+          if (reply.status === 400) throw cashProbeReplyError(ambiguousAccount, reply.badRequestBody);
+          return reply.status === 429 ? "limited" : reply.status === 404 && reply.error?.code === "DeploymentNotFound" ? "distinguishes" : "cannot-distinguish";
+        });
         controls.set(account, control);
       }
       const controlled = await control;
@@ -467,7 +504,9 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         errors.add(`cash deployment ${name}: rate limited (HTTP 429)`);
         return;
       }
-      if (!reply || controlled === "limited") throw new Error("account cannot distinguish an absent deployment from request validation");
+      if (!reply || controlled === "limited") {
+        throw cashProbeReplyError(ambiguousAccount, reply?.badRequestBody);
+      }
       if (reply.status === 404 && reply.error?.code === "DeploymentNotFound") {
         confirmedAbsentDeployments.add(name);
         return;
@@ -476,9 +515,10 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         deployments.push(name);
         return;
       }
-      throw new Error(`deployment check returned HTTP ${reply.status} (${reply.error?.code ?? "unknown error"})`);
+      throw cashProbeReplyError(`deployment check returned HTTP ${reply.status} (${reply.error?.code ?? "unknown error"})`,
+        reply.badRequestBody);
     } catch (error) {
-      const reason = String(error);
+      const reason = cashProbeFailureReason(error, target.key);
       unread(name);
       errors.add(`cash deployment ${name}: ${reason}`);
     }
@@ -506,9 +546,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
             body: JSON.stringify({ model, messages: [], max_tokens: 1 }),
             signal,
           });
-          if (response.status === 429) return { status: response.status, error: undefined };
-          const payload = await response.json() as { error?: { code?: string; type?: string; message?: string } };
-          return { status: response.status, error: payload.error };
+          return readCashProbeReply(response, (payload: { error?: { code?: string; type?: string; message?: string } }) => payload.error);
         };
         const control = await probeFoundry(`rmd-absent-${randomUUID()}`);
         const controlConfirmsAbsence = control.status === 404 &&
@@ -523,7 +561,8 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
               continue;
             }
             if (!reply || !controlConfirmsAbsence) {
-              throw new Error("Foundry account cannot distinguish an absent deployment from request validation");
+              throw cashProbeReplyError("Foundry account cannot distinguish an absent deployment from request validation",
+                reply?.badRequestBody ?? control.badRequestBody);
             }
             if (reply.status === 404 && (reply.error?.code === "DeploymentNotFound" || reply.error?.type === "not_found_error")) {
               confirmedAbsentDeployments.add(name);
@@ -533,15 +572,16 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
               deployments.push(name);
               continue;
             }
-            throw new Error(`Foundry deployment check returned HTTP ${reply.status} (${reply.error?.code ?? reply.error?.type ?? "unknown error"})`);
+            throw cashProbeReplyError(`Foundry deployment check returned HTTP ${reply.status} (${reply.error?.code ?? reply.error?.type ?? "unknown error"})`,
+              reply.badRequestBody);
           } catch (error) {
-            const reason = String(error);
+            const reason = cashProbeFailureReason(error, foundryKey);
             unread(name);
             errors.add(`Foundry Claude deployment ${name}: ${reason}`);
           }
         }
       } catch (error) {
-        const reason = String(error);
+        const reason = cashProbeFailureReason(error, foundryKey);
         for (const name of Object.keys(FOUNDRY_CLAUDE_PRICES)) unread(name);
         errors.add(`Foundry Claude endpoint: ${reason}`);
       }
@@ -1206,6 +1246,11 @@ export function daemonHoldRelease(o: {
         return undefined; // unreadable: the hold stays and the next pass asks again
       }
     },
+    branchMovedAtMs: async (task, branch) => {
+      const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
+      return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
+    },
+    viewRetirement: (task) => latestViewRetirementReport(dirname(o.ledgerPath), task),
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
     report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
@@ -1440,8 +1485,8 @@ export function servedOpenPrViews(
     const generation = published();
     const startedAtMs = tickStartedAtMs();
     if (read !== "pass" || !generation || startedAtMs === undefined) return undefined;
-    if (generation.publishedAtMs < startedAtMs || generation.facts.openPrError !== undefined) return undefined;
-    return Object.assign(Promise.resolve(structuredClone(generation.facts.openPrViews)), { servedReadStartedAtMs: generation.publishedAtMs });
+    if (generation.readStartedAtMs < startedAtMs || generation.facts.openPrError !== undefined) return undefined;
+    return Object.assign(Promise.resolve(structuredClone(generation.facts.openPrViews)), { servedReadStartedAtMs: generation.readStartedAtMs });
   };
 }
 
@@ -2215,7 +2260,8 @@ export async function daemonCommand(
     registeredGardenEnabled(name, target.isSelf)
       ? startGardenOffLoop(name, intervalMs, { flight: gardenFlight, spawnPass: gardenPassSpawn, log, observe: (event) => gardenerRuntime.record(event),
         // W1-T16662: a container-recycle PAUSE starts no garden pass; the recycle waits for every pass it lets start.
-        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }) })
+        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }),
+        ...(target.isSelf ? { pace: (startedMs) => gardenPaceFields(join(config.root, "state"), name, startedMs) } : {}) })
       : { stop() {} };
   // W1-T13585: a foreign plan may name unseen dependencies. W1-T14575: a maintain-only target boots on an empty plan.
   let absentPlanReported = false;
@@ -2897,12 +2943,12 @@ export async function daemonCommand(
       log("auto_triage.repair_snapshot_unavailable", {
         reasonCode: tickReadGeneration === undefined ? "unpublished-generation" : !generation ? "stale-generation" : "open-pr-read-error",
         generation: tickReadGeneration?.generation ?? null,
-        read_started_at_ms: tickReadGeneration?.publishedAtMs ?? null,
+        read_started_at_ms: tickReadGeneration?.readStartedAtMs ?? null,
         settled_at_ms: tickReadGeneration?.settledAtMs ?? null,
       });
       return undefined;
     }
-    return { owner: target.owner, repo: target.repo, asOfMs: generation.publishedAtMs, prs: generation.facts.openPrViews };
+    return { owner: target.owner, repo: target.repo, asOfMs: generation.readStartedAtMs, prs: generation.facts.openPrViews };
   } }) : undefined;
   // W1-T1040: posture drift check, self-target only: its baseline lives under this `config.root`.
   const githubPostureHooks = target.isSelf ? buildGithubPostureDaemonHooks({ config }) : undefined;
@@ -3095,9 +3141,9 @@ export async function daemonCommand(
       lastProj = projection;
       boardOpenPrCount.reset();
       lastOpenRows = snapshot.facts.openBranches;
-      lastOpenRowsAtMs = snapshot.publishedAtMs;
+      lastOpenRowsAtMs = snapshot.readStartedAtMs;
       boardOpenPrCount.observe(lastOpenRows);
-      lastPublishedRead = { atMs: snapshot.publishedAtMs,
+      lastPublishedRead = { atMs: snapshot.readStartedAtMs,
         merged: new Set(snapshot.facts.projection.filter(([, value]) => value.merged).map(([id]) => id)) };
     };
     const restorePublicDispatchProjection = (): MergedSet | undefined => {
@@ -3204,7 +3250,7 @@ export async function daemonCommand(
           // Live ledger plus rotations; an unreadable archive refuses the pass rather than forget an escalation.
           ledgerLines: async () => {
             const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
-            if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
+            if (!read.ok) throw new Error(opsPullRequestHistoryRefusal(read, OPS_PR_WATCH_LEDGER_STEPS));
             return read.rawLines;
           },
           escalate: raiseDuplicate,
@@ -3469,9 +3515,12 @@ export async function daemonCommand(
         checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
-          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
-            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
+          async () => {
+            const home = process.env.HOME ?? homedir();
+            const close = deps.raiseEscalation ? undefined : (url: string, comment: string) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment);
+            await watchClaudeSignIn({ realHome: home, log, raise: raiseDuplicate, close, clock: clockFromMillisFn(deps.now) }); // W1-T19822: never throws
+            await watchProviderReadability({ root: config.root, log, home, raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)), close });
+          },
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
@@ -4071,6 +4120,7 @@ export function createDaemonRetirement(log: (step: string, extra?: Record<string
       const retiring = (...args: Parameters<RestartAdmission>): boolean => allows("light_pass_admission") && admit(...args);
       Object.defineProperty(retiring, "heldBy", { get: () => (retired ? `retired: ${RETIRED_DETAIL}` : admit.heldBy) });
       if (admit.recycleWait) Object.defineProperty(retiring, "recycleWait", { value: true });
+      if (admit.decided) Object.defineProperty(retiring, "decided", { value: true });
       return { ...scope, admit: retiring as RestartAdmission };
     },
     admissionHold: (fallback) => (retired ? { control: "STOP", detail: `retired: ${RETIRED_DETAIL}` } : fallback()),

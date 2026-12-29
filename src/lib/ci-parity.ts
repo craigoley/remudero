@@ -3972,6 +3972,8 @@ export interface SandboxFastStep {
 
 export interface FastProfile {
   repository: string;
+  /** The quality checks' scope, reported with every result rather than implying task-linter coverage. */
+  scope: string;
   steps: readonly SandboxFastStep[];
 }
 
@@ -4006,7 +4008,11 @@ const SANDBOX_FAST_STEPS: readonly SandboxFastStep[] = [
 ];
 
 /** The registered fast profiles, keyed by explicit `owner/repo`. The harness and consumers are deliberately absent. */
-export const FAST_PROFILES: readonly FastProfile[] = [{ repository: SANDBOX_REPOSITORY, steps: SANDBOX_FAST_STEPS }];
+export const FAST_PROFILES: readonly FastProfile[] = [{
+  repository: SANDBOX_REPOSITORY,
+  scope: "scoped quality profile — script syntax only; does not satisfy the §5C task pre-flight gate's plan-PR and pre-dispatch task-linter obligations",
+  steps: SANDBOX_FAST_STEPS,
+}];
 
 /** The profile registered for exactly this `owner/repo`, or undefined: the caller then keeps its existing selection. */
 export function fastProfileFor(repository: string | undefined): FastProfile | undefined {
@@ -4014,7 +4020,10 @@ export function fastProfileFor(repository: string | undefined): FastProfile | un
 }
 
 function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn, onPhase?: PreflightPhaseReporter): PreflightFastResult {
-  const steps = profile.steps.map((step) => runStep(step.job, () => observeSynchronousPreflightPhase(step.job, () => step.run(repoRoot, spawn), onPhase)));
+  const steps = profile.steps.map((step) => {
+    const result = runStep(step.job, () => observeSynchronousPreflightPhase(step.job, () => step.run(repoRoot, spawn), onPhase));
+    return { ...result, detail: `${result.detail}\n${profile.scope}` };
+  });
   return { steps, ok: steps.every((s) => s.ok) };
 }
 

@@ -193,22 +193,22 @@ test("real Luna tool turns count both fetches and preserve the existing explicit
   } finally { f.close(); }
 });
 
-test("real Haiku and Sol failed Read attempts count only the fetch before the tool refusal", async () => {
+test("real Haiku and Sol failed Edit attempts count only the fetch before the tool refusal", async () => {
   for (const model of ["claude-haiku-5-5", "gpt-6.1-sol"]) {
     const f = fixture();
     try {
       let sent = 0;
-      const result = await spawnOpenWeightWorker({ cwd: f.root, workerHome: f.root, prompt: "read missing.txt", env,
-        tools: ["Read"], maxTurns: 2, clock: fixedClock(NOW), fetchImpl: async () => {
+      const result = await spawnOpenWeightWorker({ cwd: f.root, workerHome: f.root, prompt: "change missing.txt", env,
+        tools: ["Edit"], maxTurns: 2, clock: fixedClock(NOW), fetchImpl: async () => {
           sent++;
           const response = model.startsWith("claude-") ? { ...reply(model), stop_reason: "tool_use",
-            content: [{ type: "tool_use", id: "read-1", name: "read_file", input: { path: "missing.txt" } }] }
-            : { ...reply(model), output: [{ type: "function_call", call_id: "read-1", name: "read_file",
-              arguments: JSON.stringify({ path: "missing.txt" }) }] };
+            content: [{ type: "tool_use", id: "edit-1", name: "edit_file", input: { path: "missing.txt", old_string: "a", new_string: "b" } }] }
+            : { ...reply(model), output: [{ type: "function_call", call_id: "edit-1", name: "edit_file",
+              arguments: JSON.stringify({ path: "missing.txt", old_string: "a", new_string: "b" }) }] };
           return new Response(JSON.stringify(response), { status: 200 });
         } }, f.config, { model, effort: "high" });
       assert.equal(result.isError, true);
-      assert.match(result.stderr, /tool read_file failed/);
+      assert.match(result.stderr, /tool edit_file failed/);
       assert.equal(sent, 1);
       assert.equal(result.requestEfforts.length, 1);
       assert.equal(result.requestEfforts[0]!.requests, 1);

@@ -541,6 +541,8 @@ jobs:
           # W1-T17701: a passed shard writes its leak search here and reports at once.
           RMD_POOL_LEAK_HANDOFF: ${{ runner.temp }}/pool-leak/record.json
         run: |
+          # This step's own answer, kept from the tests it starts: two of them run this step's text, and took it as theirs.
+          export -n LEFT_OUT
           CLASS="${{ steps.classify.outputs.class }}"
           # W1-T4811: a rename-only pull request (every path an R100 rename between plan/tasks.d shards, blobs
           # unchanged) merges on the plan lint alone; nothing it touches is reachable by a suite. The verdict is

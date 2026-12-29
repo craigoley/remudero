@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
-import { gitRepo } from "#test/helpers/git-repo.js";
 import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
 import { deriveFixMode, FIX_MODE_RULES, renderFixPrompt } from "#src/lib/prompt-render.js";
 import {
@@ -34,6 +34,98 @@ const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextB
 const PROOF: ProofDiscriminationEvidence = {
   proofs: [{ claim: "the capped proof is discriminating", proof: "unit test: test/existing.test.ts", proofExec: "executed_stale" }],
 };
+
+function fixtureGit(dir: string, ...args: string[]): string {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_COMMON_DIR;
+  return execFileSync("git", args, { cwd: dir, env, encoding: "utf8" }).trim();
+}
+
+function throwawayCheckout(): { dir: string; remove(): void } {
+  const root = mkdtempSync(join(tmpdir(), "rmd-capped-checkout-"));
+  const dir = join(root, "checkout");
+  const remove = () => rmSync(root, { recursive: true, force: true });
+  try {
+    mkdirSync(dir);
+    fixtureGit(dir, "init", "-q", "-b", "main");
+    writeFileSync(join(dir, "README.md"), "capped proof fixture\n");
+    fixtureGit(dir, "add", "README.md");
+    fixtureGit(dir, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-qm", "seed fixture");
+    const origin = join(root, "origin.git");
+    fixtureGit(root, "init", "-q", "--bare", "-b", "main", origin);
+    fixtureGit(dir, "remote", "add", "origin", origin);
+    fixtureGit(dir, "push", "-q", "origin", "main");
+    fixtureGit(dir, "checkout", "-qb", "run-W1-T3306");
+    return { dir, remove };
+  } catch (error) {
+    remove();
+    throw error;
+  }
+}
+
+function stalePrRepairArgs(checkout: { dir: string }) {
+  return buildFixRungDispatchArgs({
+    task: { id: TASK, title: "Capped proof fixture" },
+    runId: "W1-T3306-RUN",
+    prUrl: PR_URL,
+    branch: "run-W1-T3306",
+    worktreePath: checkout.dir,
+    mount: MOUNT,
+    settingsFile: "/tmp/rmd-capped-proof-settings.json",
+    config: {} as Config,
+    budgetUsd: 1,
+    strikeCap: 1,
+    evidence: { unmetCriteria: [], proofDiscrimination: PROOF },
+    pr: { headSha: HEAD },
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: checkout.dir, reviewerMount: MOUNT },
+  });
+}
+
+test("a throwaway fixture checkout is its own clean top level", () => {
+  const checkout = throwawayCheckout();
+  try {
+    assert.equal(fixtureGit(checkout.dir, "rev-parse", "--show-toplevel"), checkout.dir);
+    assert.equal(fixtureGit(checkout.dir, "status", "--porcelain"), "");
+    const args = stalePrRepairArgs(checkout);
+    assert.equal(args.worktreePath, checkout.dir);
+    assert.equal(args.reviewBase.headCheckoutDir, checkout.dir);
+  } finally {
+    checkout.remove();
+  }
+});
+
+test("throwaway fixture remove() is idempotent", () => {
+  const checkout = throwawayCheckout();
+  try {
+    assert.doesNotThrow(() => { checkout.remove(); checkout.remove(); });
+    assert.equal(existsSync(checkout.dir), false);
+    assert.equal(existsSync(dirname(checkout.dir)), false);
+  } finally {
+    checkout.remove();
+  }
+});
+
+test("a throwaway fixture ignores an inherited GIT_DIR from a hook", () => {
+  const other = throwawayCheckout();
+  const inheritedGitDir = process.env.GIT_DIR;
+  try {
+    process.env.GIT_DIR = join(other.dir, ".git");
+    const checkout = throwawayCheckout();
+    try {
+      assert.equal(fixtureGit(checkout.dir, "rev-parse", "--show-toplevel"), checkout.dir);
+    } finally {
+      checkout.remove();
+    }
+  } finally {
+    if (inheritedGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = inheritedGitDir;
+    other.remove();
+  }
+});
 
 function ledgerPath(): string {
   return join(mkdtempSync(join(tmpdir(), "rmd-capped-stall-")), "ledger.ndjson");
@@ -171,22 +263,8 @@ test("W1-T3306: a capped green sweep dispatches the existing fix rung, while an 
 });
 
 test("W1-T3306: stale proof repairs use the existing body input and exhaust the shared strike cap", async () => {
-  const fixtureRepo = gitRepo({ kind: "w1-t3306-stale-repair" });
-  const args = buildFixRungDispatchArgs({
-    task: { id: TASK, title: "Capped proof fixture" },
-    runId: "W1-T3306-RUN",
-    prUrl: PR_URL,
-    branch: "run-W1-T3306",
-    worktreePath: fixtureRepo.dir,
-    mount: MOUNT,
-    settingsFile: "/tmp/rmd-capped-proof-settings.json",
-    config: {} as Config,
-    budgetUsd: 1,
-    strikeCap: 1,
-    evidence: { unmetCriteria: [], proofDiscrimination: PROOF },
-    pr: { headSha: HEAD },
-    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: fixtureRepo.dir, reviewerMount: MOUNT },
-  });
+  const checkout = throwawayCheckout();
+  const args = stalePrRepairArgs(checkout);
   assert.equal(args.initialReview.capped, true, "the cold-dispatch adapter retains the capped evidence");
   assert.deepEqual(args.proofDiscrimination, PROOF, "the adapter retains the prompt-mode evidence");
 
@@ -225,7 +303,7 @@ test("W1-T3306: stale proof repairs use the existing body input and exhaust the 
       },
     });
   } finally {
-    fixtureRepo.cleanup();
+    checkout.remove();
   }
   assert.equal(outcome.outcome, "escalated", "a still-stale proof after one repair reaches the existing exhaustion route");
   assert.equal(outcome.strikes, 1, "the shared cap permits exactly one repair");

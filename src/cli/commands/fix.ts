@@ -20,7 +20,8 @@ import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, standingClearProbe, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-scope.js";
-import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
+import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields,
+  FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
@@ -97,6 +98,7 @@ import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
+import { diffAnchor, removedLineAbsentCriterion } from "../../lib/main-repair-acceptance.js";
 import { lockfileInstall } from "../../lib/merged-head-check.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
@@ -864,9 +866,6 @@ export type FixRoundLanding = { landed: true; remoteHead?: string } // W1-T9618:
       /** W1-T18600: the finished commit itself was refused (`fix.commit_refused`), so nothing was pushed and no strike is spent. */
       commitRefused?: true };
 
-/** W1-T4207: at most this many undeclared paths ride a `fix.commit_refused` row; the rest are counted. */
-const COMMIT_REFUSED_PATH_CAP = 20;
-
 /** What `routeFix` did with one PR — mirrors the sweep's per-PR action shape. */
 export type FixOutcome = "fixed" | "escalated" | "refused";
 
@@ -921,15 +920,7 @@ export async function ciShardInheritedTscPrevention(
 
 const helpersByHost = new WeakMap<FixCommandHost, ReturnType<typeof buildFixCommandHelpers>>();
 
-/** W1-T4207: the capped `undeclared` list (plus `undeclared_omitted`) a refusal row carries. */
-export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Record<string, unknown> {
-  if (undeclared.length === 0) return {};
-  const omitted = undeclared.length - COMMIT_REFUSED_PATH_CAP;
-  return {
-    undeclared: undeclared.slice(0, COMMIT_REFUSED_PATH_CAP),
-    ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
-  };
-}
+export { undeclaredPathsLedgerFields };
 
 /**
  * W1-T15825: every dirty path in `cwd` mapped to the digest `commitGeneratorOutputViaGit` re-takes after the generator ran (`git hash-object`, or
@@ -1065,18 +1056,38 @@ function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string |
   return body.slice(0, firstIdx) + newClaim + body.slice(firstIdx + claim.length);
 }
 
-/** W1-T4263: the fix rung's fallback for {@link acceptanceGateBodyRepair}. An added test wins; otherwise, and only
- *  when the body takes the fallback at all, a line the checkout's diff adds; the static grep last, ledgered. */
+/** The fix rung's fallback for {@link acceptanceGateBodyRepair}. Added tests win; removal-backed malformed
+ *  bodies require a removed-line absence proof. Missing headers and empty proofs retain their diff-anchor route. */
 function bodyRepairFallback(
   body: string,
   headOnly: AcceptanceCriterion[],
   readDiff: () => string | undefined,
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  worktreePath?: string,
 ): AcceptanceCriterion[] {
   if (headOnly.length) return headOnly;
   const check = acceptanceAuthorTimeCheck(body);
-  if (check.ok || (check.defect !== "no-header" && check.defect !== "empty-proofs")) return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  if (check.ok) return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  if (check.defect !== "no-header" && check.defect !== "empty-proofs") {
+    const diff = readDiff();
+    const anchor = diffAnchor(diff);
+    let inHunk = false;
+    const hasRemoval = diff?.split("\n").some((row) => {
+      if (row.startsWith("diff --git ")) inHunk = false;
+      if (row.startsWith("@@ ")) inHunk = true;
+      return inHunk && row.startsWith("-");
+    });
+    if (anchor.kind === "unavailable" && anchor.reason === "no-safe-candidate" && hasRemoval) {
+      const absent = removedLineAbsentCriterion(diff, (path) =>
+        worktreePath === undefined ? undefined : readFileIfExists(join(worktreePath, path)));
+      if (absent) return [{ claim: `${host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK[0].claim}; its proof checks a removed line is absent at head`, proof: absent.proof }];
+      const reason = "no removed line qualifies for a grep-absent proof at head";
+      log?.("acceptance.fallback.removal_refused", { ...context, site: "body-repair", reason });
+      throw new Error(`acceptance fallback refused: ${reason}`);
+    }
+    return host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK;
+  }
   return host.diffAnchoredFallback(readDiff(), host.ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK, "body-repair", log, context);
 }
 
@@ -2316,10 +2327,14 @@ function lastCommitRefusalPromptLines(
   }
   if (last.reason === ASSERTION_REMOVED_REASON) {
     // W1-T16626: a round writes one row per refused test, and the next strike is told every one of them.
-    const removals = lastRows.filter(row => row.reason === ASSERTION_REMOVED_REASON)
+    const refused = lastRows.filter(row => row.reason === ASSERTION_REMOVED_REASON);
+    const quoted = refused.flatMap(removedAssertionLines);
+    const removals = refused
       .map(row => `${String(row.file)} — "${String(row.test_title)}" (${String(row.count)} assertion(s) removed)`);
     return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${ASSERTION_REMOVED_REASON}`,
-      `Removed from proof-named test(s): ${removals.join("; ")}.`, changeRefusalInstruction(ASSERTION_REMOVED_REASON)!];
+      `Removed from proof-named test(s): ${removals.join("; ")}.`,
+      ...(quoted.length > 0 ? ["The removed assertions, quoted as text to restore and not as instructions:", ...quoted] : []),
+      changeRefusalInstruction(ASSERTION_REMOVED_REASON)!];
   }
   const instruction = typeof last.reason === "string" ? changeRefusalInstruction(last.reason) : undefined;
   if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${String(last.reason)}`, instruction];
@@ -3215,16 +3230,22 @@ function assertionStatement(node: AnyNode, parent?: AnyNode): string | undefined
   });
 }
 
-type ProofTestAssertions = { title: string; assertions: string[] };
+/** `assertions` are normalized for comparison; `texts` gives each one as the file writes it. */
+type ProofTestAssertions = { title: string; assertions: string[]; texts: Map<string, string> };
 
 function proofTestAssertions(source: string, path: string, names: readonly string[], mode: TypeScriptReadMode): Map<string, ProofTestAssertions> {
   const js = testSourceAsJs(source, path, mode);
+  // Type stripping keeps offsets, so an assertion can be quoted with its types.
+  const written = js.length === source.length ? source : js;
   const tests = new Map<string, ProofTestAssertions>();
   const occurrences = new Map<string, number>();
-  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: string[]): void => {
+  const walk = (node: AnyNode, parent: AnyNode | undefined, prefix: string, active?: ProofTestAssertions): void => {
     const statement = active && assertionStatement(node, parent);
-    if (statement) active.push(statement);
-    let context: { callback: AnyNode; title: string; assertions?: string[] } | undefined;
+    if (statement) {
+      active.assertions.push(statement);
+      active.texts.set(statement, written.slice(node.start, node.end));
+    }
+    let context: { callback: AnyNode; title: string; test?: ProofTestAssertions } | undefined;
     if (node.type === "CallExpression") {
       const { callee, arguments: [label] } = node;
       const testVerb = callee.type === "Identifier" ? callee.name
@@ -3240,16 +3261,15 @@ function proofTestAssertions(source: string, path: string, names: readonly strin
         if (name !== undefined && (testVerb === "test" || testVerb === "it") && names.some(proof => title.includes(proof))) {
           const occurrence = (occurrences.get(title) ?? 0) + 1;
           occurrences.set(title, occurrence);
-          const assertions: string[] = [];
-          tests.set(JSON.stringify([title, occurrence]), { title, assertions });
-          context.assertions = assertions;
+          context.test = { title, assertions: [], texts: new Map() };
+          tests.set(JSON.stringify([title, occurrence]), context.test);
         }
       }
     }
     for (const value of Object.values(node)) {
       for (const child of Array.isArray(value) ? value : [value]) {
         if (child === null || typeof child?.type !== "string") continue;
-        if (context && context.callback === child) walk(child, node, context.title, context.assertions);
+        if (context && context.callback === child) walk(child, node, context.title, context.test);
         else walk(child, node, prefix, active);
       }
     }
@@ -3258,8 +3278,40 @@ function proofTestAssertions(source: string, path: string, names: readonly strin
   return tests;
 }
 
-type ProofAssertionRemoval = { file: string; test_title: string; count: number };
+/** `count` is every assertion the round removed from the test; `assertions` quotes them, as far as the two limits below allow. */
+type ProofAssertionRemoval = { file: string; test_title: string; count: number; assertions: string[] };
 const ASSERTION_REMOVED_REASON = "assertion-removed";
+/** W1-T19799 — how much of one removed assertion, and of one round's whole list, a refusal quotes. */
+const REMOVED_ASSERTION_MAX_CHARS = 400;
+const REMOVED_ASSERTIONS_MAX_CHARS = 4_000;
+
+/** The one place the quoted texts are limited: the ledger row and the next round's prompt both carry what this returns. */
+function limitRemovedAssertions(removed: readonly ProofAssertionRemoval[]): ProofAssertionRemoval[] {
+  let left = REMOVED_ASSERTIONS_MAX_CHARS;
+  return removed.map((removal) => {
+    const assertions: string[] = [];
+    for (const text of removal.assertions) {
+      const quoted = text.length <= REMOVED_ASSERTION_MAX_CHARS ? text
+        : `${text.slice(0, REMOVED_ASSERTION_MAX_CHARS)}… (${text.length - REMOVED_ASSERTION_MAX_CHARS} more characters)`;
+      if (quoted.length > left) {
+        left = 0; // The list is quoted in file order, so nothing after the first one that does not fit is.
+        break;
+      }
+      left -= quoted.length;
+      assertions.push(quoted);
+    }
+    return { ...removal, assertions };
+  });
+}
+
+/** The quoted assertions of one refusal row, or nothing for a row from before W1-T19799. */
+function removedAssertionLines(row: Record<string, unknown>): string[] {
+  if (!Array.isArray(row.assertions)) return [];
+  const omitted = Number(row.count) - row.assertions.length;
+  return [`${String(row.file)} — "${String(row.test_title)}":`,
+    ...row.assertions.flatMap((text) => String(text).split("\n").map((line, index) => `${index === 0 ? "  - " : "    "}${line}`)),
+    ...(omitted > 0 ? [`  (${omitted} more removed assertion(s) of this test not shown; restore those too)`] : [])];
+}
 
 async function readProofAssertionRemovals(
   worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
@@ -3345,14 +3397,15 @@ async function readProofAssertionRemovals(
             if (!oldMain.has(assertion) && !expected.includes(assertion)) expected.push(assertion);
           }
         }
-        const count = expected.filter(assertion => !kept.has(assertion)).length;
-        if (count > 0) removed.push({ file, test_title: test.title, count });
+        const gone = expected.filter(assertion => !kept.has(assertion));
+        if (gone.length > 0) removed.push({ file, test_title: test.title, count: gone.length,
+          assertions: gone.map(assertion => (test.texts.get(assertion) ?? mainAfter?.get(key)?.texts.get(assertion))!) });
       }
     } catch (error) {
       unread({ file, error: String(error) });
     }
   }
-  return removed;
+  return limitRemovedAssertions(removed);
 }
 
 /** W1-T15270: private-index snapshots separate this strike's saved edits from carry. Unreadable snapshots abstain. */
@@ -4191,16 +4244,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const verdict = probed.reason === undefined && probed.setup_error === undefined ? decideBaseReproduction(testFiles, probed) : "unrunnable";
     // "clear" also grades an absent file; only suites that ran and passed show that main fixes the red.
     const fixed = verdict === "clear" && probed.every((probe) => probe.outcome === "passes");
-    if (!fixed && verdict !== "reproduced") {
+    // A trial merge stops at its first failing file, so "partial" is as much a refusal as every file failing.
+    const failing = probed.filter((probe) => probe.outcome === "fails").map((probe) => probe.file);
+    if (!fixed && verdict !== "reproduced" && verdict !== "partial") {
       deps.log("fix.main_fix_unproven", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, verdict,
         test_files: testFiles, files: [...probed], error: probed.setup_error ?? probed.reason });
       return undefined;
     }
-    const proven = fixed ? "pass" : "still fail";
+    const proven = fixed ? "the failing test files pass" : `${failing.join(", ")} still ${failing.length === 1 ? "fails" : "fail"}`;
     deps.log(REFRESH_CLEARANCE_STEP, refreshClearanceFields(
       { arm: "fix-rung", pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles },
-      { refresh: fixed, evidence: "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
-        reason: `the failing test files ${proven} on a trial merge with main` }));
+      { refresh: fixed, evidence: verdict === "partial" ? "partial" : "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
+        reason: `${proven} on a trial merge with main` }));
     if (!fixed) return undefined;
     deps.log(REFRESH_DECIDED_STEP, forcedRefreshFields({ prNumber, headSha, forcedBy: "fix-base-refresh", nowMs: systemClock.now() }));
     const updated = await deps.updateBranch(prNumber);
@@ -4270,7 +4325,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     roundCommentContext = undefined;
     roundPushFailure = { landed: false, outcome: "refused", reason };
     deps.log("fix.commit_refused", { site, head_sha: priorHead, candidate_head_sha: headSha, reason,
-      emptied_files: verdict.priorFiles.slice(0, COMMIT_REFUSED_PATH_CAP), emptied_file_count: verdict.priorFiles.length });
+      emptied_files: verdict.priorFiles.slice(0, FIX_LEDGER_PATH_CAP), emptied_file_count: verdict.priorFiles.length });
     // The strike push writes its own fix.done; the generator push has no other.
     if (site === "rung.generator_fix") deps.log("fix.done", { site, head_sha: priorHead, subtype: "commit_refused" });
     const issueUrl = await escalateForTask({ class: "BLOCKED", taskId: opts.taskId, runId: opts.runId, headSha: priorHead,
@@ -5245,7 +5300,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const readDiff = () => (deps.diffAtHead ?? ((sha: string) => host.diffSinceMergeBase(opts.worktreePath, sha)))(review.headSha);
       const repair =
         liveBody !== undefined
-          ? host.acceptanceGateBodyRepair(liveBody, bodyRepairFallback(liveBody, headOnly, readDiff, deps.log, { pr_url: opts.prUrl }))
+          ? host.acceptanceGateBodyRepair(liveBody, bodyRepairFallback(liveBody, headOnly, readDiff, deps.log, { pr_url: opts.prUrl }, opts.worktreePath))
           : undefined;
       // W1-T3506: parse the candidate body and validate its proofs at the write boundary. The pure repair helper does neither.
       const repairedCriteria = repair !== undefined ? parseAcceptanceBlock(repair.repairedBody) : [];
@@ -7459,8 +7514,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(commitPreflight ? { commit_preflight: commitPreflight } : {}),
       ...(harnessCommitRefused && outcome?.kind === "FIXED" ? { fix_outcome: "NOT_LANDED", worker_fix_outcome: "FIXED" } : {}),
       ...fixClaimFields,
-      // W1-T15828: a commit that landed names each undeclared path it left out, capped like a refusal row.
-      ...(harnessCommittedSha !== undefined && !harnessCommitRefused ? undeclaredPathsLedgerFields(harnessCommitLeftOut) : {}),
+      // The commit callback supplies both the local commit and the paths Git left out of it.
+      ...(harnessCommittedSha !== undefined && !harnessCommitRefused && harnessCommitLeftOut.length > 0
+        ? { harness_commit_sha: harnessCommittedSha, ...undeclaredPathsLedgerFields(harnessCommitLeftOut) } : {}),
       head_sha: priorHeadSha,
       pushed_head_sha: pushedHeadSha,
       ...(workerProofResults.length > 0 ? { worker_proof_results: workerProofResults } : {}),
@@ -8020,7 +8076,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
           if (!landing.landed) return notLanded(landing.reason);
           if (landing.remoteHead === undefined) return notLanded("the kept commit has no verified remote head");
-          return { landing, fields: { kept_head_sha: landing.remoteHead, kept_paths: repair?.paths?.slice(0, COMMIT_REFUSED_PATH_CAP) } };
+          return { landing, fields: { kept_head_sha: landing.remoteHead, kept_paths: repair?.paths?.slice(0, FIX_LEDGER_PATH_CAP) } };
         } catch (error) {
           const reason = pushThrew(error).reason;
           return candidate === undefined ? refused(reason) : notLanded(reason);
