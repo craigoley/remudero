@@ -16,7 +16,7 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
 import { PROOF_SANDBOX_REQUIRED_ENV, grepProofTargetKindAt, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
-import { staleAndUnknownProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
+import { certainStaleProofs, staleAndUnknownProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
 function defaultGit(args, root) {
   return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -133,6 +133,11 @@ export function sharedStaleGreps(root, deps = {}) {
     const { stale, unknown } = staleAndUnknownProofs(criteria, root, mergeBase, deps);
     return [...stale, ...unknown.map((row) => ({ ...row, unknown: true }))];
   };
+}
+
+/** The stale-only shared classifier for callers that still need the legacy return shape. */
+export function sharedCertainStaleGreps(root, deps = {}) {
+  return (criteria, mergeBase) => certainStaleProofs(criteria, root, mergeBase, deps);
 }
 
 /** The criteria this gate runs, in criterion order, and the ones it counts without running.

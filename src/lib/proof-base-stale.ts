@@ -242,7 +242,9 @@ export function certainStaleProofs(
   deps: StaleProofReaders = {},
   readTargetKind: GrepProofTargetReader = (path) => grepProofTargetKindAt(cwd, path),
 ): StaleProofRow[] {
-  return staleAndUnknownProofs(criteria, cwd, baseRev, deps, readTargetKind).stale;
+  const listTree = deps.listTree ?? ((tree: string, rev: string, paths: readonly string[], recursive: boolean) =>
+    lsTreeRows(hostWorktreeGit(tree, lsTreeArgv(rev, paths, recursive), LS_TREE_OPTIONS)));
+  return staleAndUnknownProofs(criteria, cwd, baseRev, { ...deps, listTree }, readTargetKind).stale;
 }
 
 /** The shared grep verdict including targets whose base cannot be judged without a checkout. */
