@@ -6186,6 +6186,11 @@ export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: s
   RunCheck: { name: "run_check", description: "Run ONE permitted repository check by name (unit_test, typecheck). Fixed argv: it takes no paths or flags; unit_test runs only the suites the harness selects from your diff, and refuses a selection too broad to run here. No shell; no network.", required: ["check"] },
 };
 
+/** W1-T19824: the tools that only look at files. */
+const OPENWEIGHT_READING_TOOLS: ReadonlySet<string> = new Set([
+  OPENWEIGHT_FUNCTIONS.Read.name, OPENWEIGHT_FUNCTIONS.Grep.name, OPENWEIGHT_FUNCTIONS.Glob.name,
+]);
+
 /** The `--import` chain package.json's `test`/`test:ci` scripts load before any suite: tsx, then
  *  test/setup/tmp-hygiene.ts, which installs the temp-dir reaper and the no-live-remote guards. A
  *  `node --test` without it runs every fixture unguarded. The path is relative to the check's cwd,
@@ -7300,8 +7305,12 @@ export async function spawnFoundryClaudeWorker(
             { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"), args.writeScope);
         } catch (error) {
           observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: true });
-          // A failed tool invalidates this chain; never turn its error into success.
-          throw new Error(`cash ${label} tool ${call.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+          const reason = error instanceof Error ? error.message : String(error);
+          // W1-T19824: a failed read goes back marked as an error, never as success, so the model can read elsewhere.
+          // A failed write or check ends the run: work that builds on it would be made up.
+          if (!OPENWEIGHT_READING_TOOLS.has(call.name)) throw new Error(`cash ${label} tool ${call.name} failed: ${reason}`);
+          results.push({ type: "tool_result", tool_use_id: call.id, is_error: true, content: JSON.stringify({ error: reason }) });
+          continue;
         }
         observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: false });
         results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
