@@ -1,6 +1,6 @@
 import type { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   budgetLearningSourceChangeNotes,
@@ -20,7 +20,7 @@ import { ledgerLineDigests, readLedgerUnionRecords } from "./ledger-union.js";
 import { readLedgerLines } from "./status.js";
 import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import type { Config } from "./config.js";
 import type { LayeredLearningsHomes, SelectedLearningHandle, LearningsIndex, LearningsSelectionContext, LearningMatchCounts } from "./learnings.js";
 import type { RunResult } from "./run-result.js";
@@ -692,6 +692,7 @@ export interface WipeTestRunTaskOptions {
   maskRecon?: boolean;
   maskRules?: boolean;
   noMerge?: boolean;
+  onArmWorktreeProvisioned?: (worktreePath: string) => void;
   /** W1-T17007: the generated subject's record text, which exists only in this clone. */
   sealedSubjectRecord?: string;
 }
@@ -713,6 +714,7 @@ export interface WipeTestPairRunDeps {
   targetArgs?: string[];
   runTaskFn: WipeTestRunTask;
   execFileSyncFn?: typeof execFileSync;
+  gitStatusFn?: (checkoutPath: string) => { headSha: string; entries: string[] };
   sandboxGitBound?: WipeTestSandboxGitBound;
   ledgerPath?: string;
   runId?: string;
@@ -825,6 +827,36 @@ async function prepareWipeTestSandbox(
 
 /** The ledger step one closed (or unclosable) arm PR writes. */
 export const WIPE_TEST_ARM_PR_CLOSED_STEP = "wipetest.arm_pr_closed";
+const WIPE_TEST_ARM_GIT_STATUS_STEP = "wipetest.arm_git_status";
+
+function readArmGitStatus(checkoutPath: string): { headSha: string; entries: string[] } {
+  const headSha = hostWorktreeGit(checkoutPath, ["--no-optional-locks", "rev-parse", "HEAD"]).trim();
+  const status = hostWorktreeGit(checkoutPath, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"]);
+  return { headSha, entries: status.split("\n").filter((line) => line.length > 0) };
+}
+
+function ledgerArmGitStatus(
+  ledgerPath: string, runId: string, taskId: string, arm: WipeTestArm,
+  phase: "source_before" | "worktree_provisioned" | "arm_finished", checkoutPath: string | undefined,
+  gitStatusFn: NonNullable<WipeTestPairRunDeps["gitStatusFn"]>,
+): void {
+  const row = { step: WIPE_TEST_ARM_GIT_STATUS_STEP, run_id: runId, task_id: taskId, arm, phase,
+    checkout_path: checkoutPath ?? null };
+  let snapshot;
+  try {
+    if (checkoutPath === undefined || !statSync(checkoutPath, { throwIfNoEntry: false })) {
+      appendLedger(ledgerPath, { ...row, head_sha: null, status: "absent",
+        reason: checkoutPath === undefined ? "arm worktree was not provisioned" : `checkout does not exist: ${checkoutPath}` });
+      return;
+    }
+    snapshot = gitStatusFn(checkoutPath);
+  } catch (error) {
+    appendLedger(ledgerPath, { ...row, head_sha: null, status: "unreadable", reason: String(error) });
+    return;
+  }
+  appendLedger(ledgerPath, { ...row, head_sha: snapshot.headSha, status: "read",
+    entries: snapshot.entries.slice(0, 200), total_entries: snapshot.entries.length });
+}
 
 /** The comment a pair leaves on the arm PR it closes. It names the run ids so the pair row can be found. */
 export function wipeTestArmPrCloseComment(subjectId: string, pairRunId: string, armRunId: string): string {
@@ -899,20 +931,32 @@ export async function runWipeTestPair(
   const runId = deps.runId ?? `WIPETEST-${deps.now?.().getTime() ?? Date.now()}`;
 
   const rawResults: Partial<Record<WipeTestArm, RunResult>> = {};
+  const gitStatusFn = deps.gitStatusFn ?? readArmGitStatus;
+  const sourcePath = isSelf ? deps.repoRoot : join(reposDir, repo);
   try {
     for (const arm of dispatchOrder) {
       const label = `${factor}${arm === "A" ? " ON" : " MASKED"}`;
       console.log(`### rmd wipe-test — ${subject.id} on ${deps.owner}/${repo}: arm ${arm} (${label})`);
-      rawResults[arm] = await deps.runTaskFn(subject.id, {
-        planPath,
-        config: deps.config,
-        skipGitSync: true,
-        ...(wipeTestFactorMasksLearnings(factor, arm) ? { maskLearnings: true } : {}),
-        ...(wipeTestFactorMasksRecon(factor, arm) ? { maskRecon: true } : {}),
-        ...(wipeTestFactorMasksRules(factor, arm) ? { maskRules: true } : {}),
-        ...(sealedSubjectRecord === undefined ? {} : { sealedSubjectRecord }),
-        noMerge: true,
-      });
+      ledgerArmGitStatus(ledgerPath, runId, subject.id, arm, "source_before", sourcePath, gitStatusFn);
+      let armWorktreePath: string | undefined;
+      try {
+        rawResults[arm] = await deps.runTaskFn(subject.id, {
+          planPath,
+          config: deps.config,
+          skipGitSync: true,
+          ...(wipeTestFactorMasksLearnings(factor, arm) ? { maskLearnings: true } : {}),
+          ...(wipeTestFactorMasksRecon(factor, arm) ? { maskRecon: true } : {}),
+          ...(wipeTestFactorMasksRules(factor, arm) ? { maskRules: true } : {}),
+          ...(sealedSubjectRecord === undefined ? {} : { sealedSubjectRecord }),
+          noMerge: true,
+          onArmWorktreeProvisioned: (worktreePath) => {
+            armWorktreePath = worktreePath;
+            ledgerArmGitStatus(ledgerPath, runId, subject.id, arm, "worktree_provisioned", worktreePath, gitStatusFn);
+          },
+        });
+      } finally {
+        ledgerArmGitStatus(ledgerPath, runId, subject.id, arm, "arm_finished", armWorktreePath, gitStatusFn);
+      }
     }
   } finally {
     // An arm that threw still has its sibling's PR closed.

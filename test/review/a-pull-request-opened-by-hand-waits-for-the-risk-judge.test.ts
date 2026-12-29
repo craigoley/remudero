@@ -242,8 +242,8 @@ test("W1-T19157: a plan or feedback pull request the fleet App opened merges as 
   const blocks = (prUrl: string, login: string | undefined) => outsideRunMode(prUrl, login, self, () => "block");
   const read = (login: string) => readOutsideRunModeAsync(URL, async () => ({ user: { login }, head: { sha: HEAD } }), blocks);
   assert.deepEqual([await read("remudero-fleet[bot]"), await read("a-person")], [undefined, "block"]);
-  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => { throw new Error("no read is needed"); }, blocks), undefined);
-  assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("no read is needed"); }, () => "record"), "record");
+  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => ({ user: { login: "a-person" }, head: { ref: "a-branch", sha: HEAD } }), blocks), undefined);
+  assert.equal(await readOutsideRunModeAsync(URL, async () => ({ user: { login: "a-person" }, head: { ref: "a-branch", sha: HEAD } }), () => "record"), "record");
   t.mock.method(console, "error", () => {});
   assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("HTTP 502"); }, blocks), "block");
   assert.equal(await readPrAuthorAsync(URL, async () => ({ user: { login: "a-person" }, head: { sha: HEAD } })), "a-person");

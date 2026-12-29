@@ -92,7 +92,12 @@ async function successfulFixRound(root: string, siblings: readonly string[]) {
       account: (result: WorkerResult) => result,
     },
   });
-  return { lines, committed: git(repo, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean) };
+  return {
+    lines,
+    commitSha: git(repo, "rev-parse", "HEAD").trim(),
+    committed: git(repo, "show", "--name-only", "--format=", "HEAD").split("\n").filter(Boolean),
+    untracked: git(repo, "ls-files", "--others", "--exclude-standard", "--", "src").split("\n").filter(Boolean),
+  };
 }
 
 test("W1-T15828 criterion 1: a successful fix commit ledgers the brand-new untracked file it left out", async () => {
@@ -119,6 +124,7 @@ test("W1-T15828 criterion 2: a successful fix commit still stages only the decla
 });
 
 test("W1-T15828 criterion 3: a successful fix commit caps its left-out list like a refusal row", async () => {
+  assert.deepEqual(undeclaredPathsLedgerFields([]), {});
   const many = Array.from({ length: 25 }, (_, i) => `src/spray-${String(i).padStart(2, "0")}.ts`);
   const fields = undeclaredPathsLedgerFields(many);
   assert.equal((fields.undeclared as string[]).length, 20);
@@ -133,4 +139,19 @@ test("W1-T15828 criterion 3: a successful fix commit caps its left-out list like
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T19417 criterion 1: the undeclared-path cap and its fix.done ledger record are identified from the fix commit path", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t19417-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const siblings = Array.from({ length: 25 }, (_, i) => `src/sibling-${String(i).padStart(2, "0")}.ts`);
+  const round = await successfulFixRound(root, siblings);
+  assert.deepEqual(round.committed, [DECLARED]);
+  assert.deepEqual(round.untracked, siblings);
+
+  const done = round.lines.find((line) => line.step === "fix.done" && line.subtype === "success");
+  assert.ok(done, "the successful round recorded fix.done");
+  assert.deepEqual(done.undeclared, siblings.slice(0, 20));
+  assert.equal(done.undeclared_omitted, 5);
+  assert.equal(done.harness_commit_sha, round.commitSha);
 });

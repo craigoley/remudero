@@ -290,8 +290,47 @@ mkdir -p "$(dirname "$LOG")"
 if [ -f "$LOG" ] && [ ! -L "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 16777216 ]; then mv -f "$LOG" "$LOG.1"; fi
 DECISION_LOG="${REMUDERO_JANITOR_DECISION_LOG:-$USER_HOME/.local/state/remudero/janitor-decisions.tsv}"
 mkdir -p "$(dirname "$DECISION_LOG")" && : >> "$DECISION_LOG" || exit 2
+DECISION_LOG_ID=""
+# Append one decision durably, before the removal it authorises: the whole row is written, read back
+# and flushed, and the path must still name the file the earlier decisions went to. Anything less
+# fails. preserve-retire.py journal_decision() is the same boundary for its own removals.
+journal_decision() {
+  local row
+  row=$(rmd_decision_record /dev/stdout "$1" decided removal_decided) && [ -n "$row" ] || return 1
+  DECISION_LOG_ID=$(python3 -I - "$DECISION_LOG" "$DECISION_LOG_ID" "$row" <<'PYTHON'
+import os, stat, sys
+path, pinned, row = sys.argv[1:]
+data = os.fsencode(row) + b'\n'
+try:
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        identity = f'{st.st_dev}:{st.st_ino}'
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid(): raise OSError('not a regular file of this account')
+        if pinned and pinned != identity: raise OSError('replaced during the pass')
+        if st.st_size and os.pread(fd, 1, st.st_size - 1) != b'\n': data = b'\n' + data  # after a torn row
+        if os.write(fd, data) != len(data): raise OSError('partial write')
+        if os.pread(fd, len(data), os.lseek(fd, 0, os.SEEK_CUR) - len(data)) != data: raise OSError('read-back mismatch')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    parent = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+    try: os.fsync(parent)
+    finally: os.close(parent)
+    now = os.lstat(path)
+    if f'{now.st_dev}:{now.st_ino}' != identity: raise OSError('replaced while recording')
+except OSError as error:
+    sys.exit(f'decision journal {path}: {error}')
+print(identity)
+PYTHON
+  )
+}
+# A message starting "DECIDED " announces a removal, so it must be durable before log() returns.
 log() {
-  rmd_decision_record "$DECISION_LOG" "$*" || { printf 'REFUSE: decision log unwritable\n' >&2; exit 2; }
+  case "$*" in
+    'DECIDED '*) journal_decision "$*" ;;
+    *) rmd_decision_record "$DECISION_LOG" "$*" ;;
+  esac || { printf 'REFUSE: decision log unwritable\n' | tee -a "$LOG" >&2; exit 2; }
   printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" | tee -a "$LOG"
 }
 
@@ -460,6 +499,8 @@ if [ "$COVERAGE_AGE_HOURS" -lt "$MINIMUM_AGE_HOURS" ]; then
 fi
 
 log "=== janitor start: apply=$APPLY age>=${AGE_HOURS}h coverage-age>=${COVERAGE_AGE_HOURS}h free=${BEFORE}GiB ==="
+# Prove the journal is durable, and pin which file it is, before any phase can remove something.
+[ "$APPLY" != 1 ] || log "DECIDED apply pass start"
 log "checkout-scan: ${CHECKOUT_SCANNED_ROOTS[*]+${CHECKOUT_SCANNED_ROOTS[*]}}; Git discovery depth<=8"
 for failed_root in "${SCAN_FAILURES[@]+"${SCAN_FAILURES[@]}"}"; do log "SKIP repository scan failed (unknown) $failed_root"; done
 
@@ -645,6 +686,7 @@ clean_artifact() {
     # dependency symlinks; if any directory cannot be made writable, fail
     # closed and leave the artifact in place.
     if [ "$policy" = residual ] && ! residual_cache_safe "$artifact"; then log "SKIP changed residual-cache $artifact"; return; fi
+    log "DECIDED remove ${age}h $((kb/1024))M $artifact"
     if ! find -P "$artifact" -type d -exec chmod u+rwx {} + 2>/dev/null; then
       log "FAILED read-only-or-unverified $artifact"
       return 0
@@ -700,6 +742,7 @@ prune_account_npm() {
     stamp=$(artifact_mtime "$file") || continue
     [ "$(( $(date +%s) - stamp ))" -ge "$((AGE_HOURS*3600))" ] || continue
     if [ "$APPLY" = 1 ]; then
+      log "DECIDED remove npm content $file"
       if rm -f -- "$file"; then
         removed=$((removed+1)); reclaimed_kb=$((reclaimed_kb+kb))
         log "REMOVED npm content $file"
@@ -711,7 +754,9 @@ prune_account_npm() {
     is_live "$root" && return
     is_cwd_in "$root"; [ "$?" = 1 ] || return
     is_open "$root"; [ "$?" = 1 ] || return
-    [ "${root##*/}" != _cacache ] || npm cache verify --cache "$USER_HOME/.npm" >> "$LOG" 2>&1 || log "WARN npm cache verify failed $root"
+    [ "${root##*/}" = _cacache ] || return 0
+    log "DECIDED npm cache verify $root"
+    npm cache verify --cache "$USER_HOME/.npm" >> "$LOG" 2>&1 || log "WARN npm cache verify failed $root"
   fi
 }
 
@@ -941,6 +986,7 @@ clean_scratch_directory() {
     [ "$APPLY" = 1 ] || break
   done
   if [ "$APPLY" = 1 ]; then
+    log "DECIDED remove scratch age>=${AGE_HOURS}h $((kb/1024))M $path"
     if rm -rf -- "$path"; then
       removed=$((removed+1)); reclaimed_kb=$((reclaimed_kb+kb))
       log "REMOVED-SCRATCH age>=${AGE_HOURS}h $((kb/1024))M $path"
@@ -988,6 +1034,7 @@ clean_scratch_file() {
   rmd_decision_known_kib "$kb" "$?"
   kb=${kb:-0}
   if [ "$APPLY" = 1 ]; then
+    log "DECIDED remove scratch-file age>=${AGE_HOURS}h ${kb}K $path"
     if rm -f -- "$path"; then
       removed=$((removed+1)); reclaimed_kb=$((reclaimed_kb+kb))
       log "REMOVED-SCRATCH-FILE age>=${AGE_HOURS}h ${kb}K $path"
@@ -1306,6 +1353,7 @@ for repo in "${RETAINED_CHECKOUTS[@]+"${RETAINED_CHECKOUTS[@]}"}"; do
         if [ "$head_stamp" -eq 0 ] || { [ "$finished" != 1 ] && [ "$(( $(date +%s) - head_stamp ))" -lt "$((WORKTREE_AGE_HOURS * 3600))" ]; }; then
           log "SKIP recent-or-unverified-git-head-before-remove $repo"; continue
         fi
+        log "DECIDED remove worktree ${retire_age} $((kb/1024))M $repo (branch=$branch retained)"
         removed_link_paths=()
         removed_link_targets=()
         for rel in node_modules coverage; do
@@ -1631,6 +1679,7 @@ if [ -f "$tsx_helper" ]; then
     tsx_mode=--dry-run; [ "$APPLY" = 1 ] && tsx_mode=--apply
     tsx_key=$(printf '%s' "$tsx_real" | cksum | awk '{print $1}')
     tsx_report="$USER_HOME/.local/state/remudero/tsx-$tsx_key-kept.txt"
+    [ "$APPLY" != 1 ] || log "DECIDED generated-cache sweep $tsx_real"
     tsx_output=$(RMD_RECLAIM_ROOT="$tsx_real" RMD_RECLAIM_REPORT="$tsx_report" TMPDIR="$tsx_real/" bash "$tsx_helper" --tsx-only "$tsx_mode" 2>&1)
     tsx_status=$?
     while IFS= read -r tsx_line; do [ -z "$tsx_line" ] || log "generated-cache: $tsx_line"; done <<< "$tsx_output"
@@ -1685,6 +1734,7 @@ if [ -f "$SCRIPT_DIR/cache-reclaim.py" ] && command -v python3 >/dev/null 2>&1; 
     esac
   fi
   if [ "$cache_scope_known" = 1 ]; then
+    [ "$APPLY" != 1 ] || log "DECIDED generated-cache helper $USER_HOME"
     # Stream the existing receipt: the reporter bounds JSON parsing and does not
     # inspect any filesystem targets. Retain the full original in the human log.
     "${cache_command[@]}" "$SCRIPT_DIR/cache-reclaim.py" --home "$USER_HOME" "${cache_mode[@]+"${cache_mode[@]}"}" 2>&1 | \
@@ -1706,6 +1756,7 @@ log "decision-report: $DECISION_LOG (six-hour guard; workspace and generated-cac
 # The maintained helper defaults OFF and has no authority to expire history.
 evidence_helper="$USER_HOME/.local/bin/remudero-storage-maintenance"
 if [ "$APPLY" = 1 ] && [ -x "$evidence_helper" ] && [ ! -L "$evidence_helper" ] && [ -O "$evidence_helper" ]; then
+  log "DECIDED bounded-evidence $evidence_helper"
   if evidence_output=$("$evidence_helper" --scheduled 2>&1); then
     log "bounded-evidence: $evidence_output"
   else
@@ -1722,6 +1773,7 @@ seed_tool="$USER_HOME/.local/bin/remudero-dependencies"
 seed_stray="$USER_HOME/Library/Application%20Support/Remudero/dependencies"
 sweep_seeds() { # $1 = label, $2 = seed root ("" for the account's own root)
   local seed_output
+  log "DECIDED $1 sweep ${2:-account root}"
   # --root, not RMD_DEPENDENCY_SEED_ROOT: the tool refuses an encoded root from configuration.
   if seed_output=$(if [ -n "$2" ]; then "$seed_tool" sweep --root "$2" --apply; else "$seed_tool" sweep --apply; fi 2>&1); then
     log "$1: $(printf '%s' "$seed_output" | python3 -I -c 'import json, sys
@@ -1743,7 +1795,7 @@ preserve_retired=unknown; preserve_held=unknown; preserve_planned=unknown
 preserve_confirmed=0; preserve_complete=no
 if [ -f "$SCRIPT_DIR/preserve-retire.py" ] && command -v python3 >/dev/null 2>&1; then
   preserve_mode=()
-  [ "$APPLY" != 1 ] || preserve_mode=(--apply)
+  [ "$APPLY" != 1 ] || preserve_mode=(--apply --journal "$DECISION_LOG" --journal-pass "$RMD_DECISION_PASS_ID")
   preserve_previous=""; preserve_last=""
   while IFS= read -r preserve_line; do
     log "$preserve_line"
@@ -1752,6 +1804,8 @@ if [ -f "$SCRIPT_DIR/preserve-retire.py" ] && command -v python3 >/dev/null 2>&1
     python3 -I "$SCRIPT_DIR/preserve-retire.py" --home "$USER_HOME" "${preserve_mode[@]+"${preserve_mode[@]}"}" 2>&1
     printf 'preserve-retire: exit %s\n' "$?")
   preserve_status=failed
+  # The helper reserves exit 3 for a removal it refused because its decision was not durable.
+  [ "$preserve_last" != 'preserve-retire: exit 3' ] || preserve_status=journal-failed
   if [ "$preserve_last" = 'preserve-retire: exit 0' ]; then
     preserve_status=unverified
     # Only the successful helper's terminal summary contributes; earlier path logs can contain newlines.
@@ -1784,6 +1838,10 @@ fi
 AFTER=$(free_gib)
 removed_total=$((removed+removed_worktrees+preserve_confirmed))
 log "=== done: removed=$removed_total removed-complete=$preserve_complete reclaimed=$((reclaimed_kb/1024))M reclaimed-scope=legacy planned=$planned estimated=$((estimated_kb/1024))M worktrees-removed=$removed_worktrees worktrees-planned=$planned_worktrees worktrees-skipped=$skipped_worktrees preservation-status=$preserve_status preservation-retired=$preserve_retired preservation-held=$preserve_held preservation-planned=$preserve_planned live-skip=$skipped_live cwd-skip=$skipped_cwd owner-skip=$skipped_owner open-skip=$skipped_open young-skip=$skipped_young free=${BEFORE}->${AFTER}GiB ==="
+if [ "$preserve_status" = journal-failed ]; then
+  printf 'REFUSE: preserve-retire decision journal failed; the rest of this pass is skipped\n' | tee -a "$LOG" >&2
+  exit 2
+fi
 
 # Inspect only the selected Core checkout's declared proof runners. Core can
 # use node:test with tsx without declaring Vitest. Prefer an executable install
@@ -1980,6 +2038,7 @@ end_orphaned_ssh_clients() {
     log "INFO orphaned ssh clients: Darwin only"; return
   fi
   local decisions action message
+  [ "$APPLY" != 1 ] || log "DECIDED end orphaned ssh clients"
   if ! decisions=$(python3 - "$USER_HOME" "$APPLY" <<'PYTHON'
 import os, re, shlex, shutil, subprocess, sys, tempfile, time
 

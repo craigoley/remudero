@@ -438,4 +438,31 @@ test("the default repair check re-selects a run's own diff over origin/main, whe
   assert.equal(atMain.record.failures[0]!.narrow, "selected", "today's selector over main's tree selects it");
   assert.equal(workspace.git("rev-parse", "HEAD"), origin.git("rev-parse", "main"), "the checkout was moved to origin/main");
   await assert.rejects(gardener.selectorShadowRepairSelection(workspace.dir, { id: 2, headSha }, ["test/a.test.ts"]), /no base sha/);
+
+  const h = harness();
+  const missed = { ...liveRun(2, [{ file: "test/a.test.ts", floor: "selected", narrow: "missed" }]), headSha };
+  const stored = await gardener.runSelectorShadowGardener(h.deps, () => [missed],
+    () => { throw new Error("changed paths unavailable while storing the miss"); }, () => "W1-T1", () => []);
+  assert.equal(stored.narrow.missed, 1);
+  let disposed = 0;
+  const reads: string[] = [];
+  const report = await gardener.runSelectorShadowGardener({ ...h.deps,
+    openWorkspace: () => ({ root: workspace.dir,
+      land: (): never => { throw new Error("repair selection never files a task"); },
+      dispose: () => { disposed++; } }),
+  }, () => [], () => [], () => "W1-T1", () => [], undefined, undefined, { replay: {
+    owner: "o", repo: "r",
+    readJson: async (args) => {
+      reads.push(args[1]!);
+      if (args[1] === `repos/o/r/commits/${headSha}/pulls`) {
+        return [{ number: 75, state: "closed", merged_at: "2026-10-05T00:00:00Z", base: { sha: baseSha } }];
+      }
+      return { workflow_runs: [] };
+    },
+  } });
+  assert.ok(reads.includes(`repos/o/r/commits/${headSha}/pulls`));
+  assert.equal(report.narrow.missed, 0, "the stored baseless run reaches the real repair selector with its resolved base");
+  assert.equal(report.observations.repaired, 1);
+  assert.deepEqual(h.rows("selector-shadow.repair_unchecked"), []);
+  assert.equal(disposed, 1);
 });
