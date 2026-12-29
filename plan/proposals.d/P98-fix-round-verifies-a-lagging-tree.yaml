@@ -15,6 +15,8 @@
 # Its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R158: W1-T19578 (#25008) asks, across three fix dispatches in one window, that the branch be rebased onto the current
 # base and pendingChecks read before another round is judged.
+# R161: W1-T19700 (#25354) asks that its branch or scope snapshot be refreshed from an already merged ops amendment
+# before review runs again.
 id: P98
 title: 'A fix round verifies on a branch that lags main while CI judges the merged tree, so a census exact over main cannot be fixed in scope'
 status: open

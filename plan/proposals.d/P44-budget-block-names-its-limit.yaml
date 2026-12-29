@@ -2,6 +2,8 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (6) by R161): each `blocked_budget` row carries the limit that fired and the reading it
+# fired at.
 # 254 of 315 tasks carried budget_usd 100.00 exactly. Proposed golden: a synthetic limit trip emits and renders
 # run id, limit id, cap and spend-at-block.
 id: P44
