@@ -49,8 +49,7 @@ import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { isPrMergedNow, mergeTargetFromPrUrl } from "../../lib/arm-auto-merge.js";
-import { ciFailureLedgerEntry } from "../../lib/ci-friction-gardener.js";
-import { conflictedFilePaths } from "../../lib/hot-file-gardener.js";
+import { ciFailureLedgerEntry, conflictedFilePaths } from "../../lib/ci-friction-gardener.js";
 import { SUPERSEDED_RED_STAND_DOWN } from "../../lib/fix-lane-gardener.js";
 import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, ownTscDiagnostics, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
@@ -7455,7 +7454,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         // The ci-friction gardener prices a ci-log round per check and test. W1-T9057: plus titles, a bounded excerpt and
         // tail origin, so drafted filings show the rounds.
         ci_failures: (currentCiFailures ?? []).map(ciFailureLedgerEntry),
-        // W1-T4803: which files conflicted, so the hot-file gardener can rank them by PR minutes.
+        // W1-T4803: which files conflicted, so the ci-friction gardener can price each of them.
         conflicted_files: conflictedFilePaths(currentMergeConflict), ...conflictBaseField(),
       });
       if (!harnessCommitRefused) deps.say(

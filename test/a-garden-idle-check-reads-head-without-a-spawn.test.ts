@@ -14,7 +14,6 @@ import { fixedClock } from "#src/lib/clock.js";
 import { flowGardenSpec, type FlowGardenSources } from "#src/lib/flow-remedy-gardener.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { gateGardenSpec, type GateProbes } from "#src/lib/gate-gardener.js";
-import { hotFileGardenSpec, type HotFileGardenSources } from "#src/lib/hot-file-gardener.js";
 import { startReadPlaneTelemetry } from "#src/lib/read-plane.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
@@ -41,7 +40,6 @@ function idleChecks(repo: GitRepo): Array<{ name: string; cheap: () => string }>
     ciFrictionGardenSpec(deps, { ownerSearch: { filesContaining: () => [], fileExists: () => false } } as unknown as CiFrictionGardenSources),
     flowGardenSpec(deps, {} as FlowGardenSources),
     gateGardenSpec(deps, {} as GateProbes),
-    hotFileGardenSpec(deps, {} as HotFileGardenSources),
   ].map((spec) => ({ name: spec.name, cheap: () => spec.cheapFingerprint() }));
 }
 
@@ -49,7 +47,7 @@ test("unit test: a garden's idle check reads HEAD from the ref files and spawns 
   const repo = gitRepo({ kind: "garden-idle-head" });
   t.after(() => repo.cleanup());
   const checks = idleChecks(repo);
-  assert.deepEqual(checks.map((c) => c.name).sort(), ["ci-friction", "flow-remedy", "gate", "hot-file"]);
+  assert.deepEqual(checks.map((c) => c.name).sort(), ["ci-friction", "flow-remedy", "gate"]);
 
   // Positive control: the sampler sees a synchronous git spawn made through a named import.
   assert.ok(syncSpawnMs(() => execFileSync("git", ["-C", repo.dir, "rev-parse", "HEAD"])) > 0, "the sampler must see a sync spawn");

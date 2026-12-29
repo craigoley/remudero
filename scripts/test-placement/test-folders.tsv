@@ -2029,7 +2029,6 @@ test/host-update-reclaim.test.ts	deploy	integration	medium
 test/host-update-tmp-paths.test.ts	rules	rule	medium
 test/host-view.test.ts	console-api/views	integration	high
 test/host-worker-budget-is-sized-to-the-host.test.ts	review	unit	high
-test/hot-file-gardener.test.ts	gardeners	integration	high
 test/html-comments-are-not-changeset-claims.test.ts	review	unit	high
 test/human-gate-change-management.test.ts	inbox	unit	medium
 test/human-gate-classification.test.ts	console-api	unit	medium

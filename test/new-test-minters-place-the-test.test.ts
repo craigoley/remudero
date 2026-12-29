@@ -8,7 +8,6 @@ import { test } from "node:test";
 import { ciFrictionShardStem, ciFrictionShardYaml, type CiFrictionDraft } from "#src/lib/ci-friction-gardener.js";
 import { flowFollowUpStem, renderFlowFollowUp, type FlowStageStat } from "#src/lib/flow-gardener.js";
 import { draftShard, FLOW_LADDER, type FlowAction } from "#src/lib/flow-remedy-gardener.js";
-import { hotFileShardStem, hotFileShardYaml } from "#src/lib/hot-file-gardener.js";
 import { lintDraftedFragment } from "#src/lib/inbox.js";
 import {
   computedTestFolder, isPlacedTestPath, loadPlanFromYaml, newTestPath, placementImports, placementSubsystemMap,
@@ -118,9 +117,6 @@ test("W1-T9875: the drafting lint refuses a flat or unmapped new test path", () 
 });
 
 test("W1-T9875: each gardener mints its test in the computed folder", () => {
-  const hot = hotFileShardYaml({ file: "scripts/source-size-baseline.json", minutes: 90, recordedMinutes: 90, inferredMinutes: 0, rounds: 4, prs: 3 }, "W1-T99001");
-  assertPlaced(newTestOf(hot), hotFileShardStem("scripts/source-size-baseline.json"), []);
-
   const key = "check:lint-plan";
   const draft: CiFrictionDraft = {
     price: { cause: { kind: "check", name: "lint-plan" }, minutes: 40, rounds: 3, prs: 2 } as CiFrictionDraft["price"],
@@ -149,8 +145,8 @@ test("W1-T9875: each gardener mints its test in the computed folder", () => {
   assertPlaced(structuralTest, "affected-suites-selects-foo", ["src/lib/affected-suites.ts"]);
 
   // The subject fallback: a slug and files that place nothing still land in a mapped folder, never flat.
-  assert.ok(isPlacedTestPath(newTestPath("zzz-qqq", [], "hot-file-gardener")));
-  assert.equal(computedTestFolder("zzz-qqq", [], "hot-file-gardener"), "gardeners");
+  assert.ok(isPlacedTestPath(newTestPath("zzz-qqq", [], "ci-friction-gardener")));
+  assert.equal(computedTestFolder("zzz-qqq", [], "ci-friction-gardener"), "gardeners");
 });
 
 test("W1-T9875: a nested scout test is still recognised as a scout shape", () => {
