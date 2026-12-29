@@ -20,18 +20,25 @@ export const QUIET_FAILURE_MIN_SPAN_MS = 24 * HOUR_MS;
 const TEXT_MAX = 1000;
 const SHOWN_MAX = 300;
 
-const QUIET_WORDS = "unread|unreadable|unavailable|unconfirmed|unchecked|failed";
-/** The raw ledger lines the rule reads: such a step, or a `.pass` row, written inside a gardener's pass. The origin is the last
- *  thing a row gets. */
-export const QUIET_FAILURE_LINE = `"step":"[^"]*([._](${QUIET_WORDS})|\\.pass)".*"gardener_origin":\\{"state":"linked"`;
+const QUIET_WORDS = "unread|unreadable|unavailable|unconfirmed|unchecked|failed|degraded";
+/** The same said in a sentence, which can begin with a capital letter. */
+const SAYS_QUIET = `(?<![A-Za-z])(${[...QUIET_WORDS.split("|"), "incomplete", "could not be read", "cannot read"]
+  .map((words) => `[${words[0]!.toUpperCase()}${words[0]}]${words.slice(1)}`).join("|")})(?![a-z])`;
 const QUIET_STEP = new RegExp(`[._](${QUIET_WORDS})$`);
+const QUIET_REASON = new RegExp(SAYS_QUIET);
+/** The raw ledger lines the rule reads: a step or a reason that says so, a row with an error, or a `.pass` row, written inside a
+ *  gardener's pass. The origin is the last thing a row gets. `quietFailureText` decides on the parsed row. */
+export const QUIET_FAILURE_LINE = `"(step":"[^"]*([._](${QUIET_WORDS})|\\.pass)"|error":"[^"]|reason":"([^"\\\\]|\\\\.)*${SAYS_QUIET}).*"gardener_origin":\\{"state":"linked"`;
 const ENVELOPE: ReadonlySet<string> = new Set(["ts", "step", "run_id", "task_id", "host", "actor", "actor_pid", "lane", "gardener_origin"]);
 
-/** What a row of such a step says, for the comparison (`same`) and for a reader (`shown`). */
+/** What a row that failed quietly says, for the comparison (`same`) and for a reader (`shown`). */
 export interface QuietText { same: string; shown: string }
 
 export function quietFailureText(row: Row): QuietText | undefined {
-  if (typeof row.step !== "string" || !QUIET_STEP.test(row.step)) return undefined;
+  if (typeof row.step !== "string") return undefined;
+  const failed = QUIET_STEP.test(row.step) || (typeof row.error === "string" && row.error !== "") ||
+    (typeof row.reason === "string" && QUIET_REASON.test(row.reason));
+  if (!failed) return undefined;
   const said = JSON.stringify(Object.fromEntries(Object.entries(row).filter(([key]) => !ENVELOPE.has(key))));
   const told = [row.error, row.reason].find((text) => typeof text === "string" && text !== "");
   return { same: said.replace(/\d+/g, "#").slice(0, TEXT_MAX), shown: String(told ?? said).slice(0, SHOWN_MAX) };

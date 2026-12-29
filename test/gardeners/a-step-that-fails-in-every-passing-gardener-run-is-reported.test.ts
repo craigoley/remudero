@@ -64,6 +64,18 @@ test("W1-T19801: a step that fails the same way in every pass for a day is repor
   run(32);
   assert.deepEqual(world.closed, ["https://github.com/o/r/issues/1"]);
   assert.deepEqual(JSON.parse(readFileSync(overseerStatePath(stateDir), "utf8")).quietFailures, {});
+
+  // The step's name says nothing here; its own reason or error does. The first pass where it says something else recovers.
+  for (const said of [{ reason: "ops-merge-credit-unreadable" }, { reason: "Failed to ask" }, { reason: "the catalog could not be read" }, { error: "HTTP 502" }]) {
+    const second = overseer(t);
+    const row = { step: "flow.credit_lookup", ...said };
+    second.world.rows = every(hourly(6, 6), "flow", () => [row]);
+    second.run(31);
+    assert.deepEqual(second.world.raised.map((e) => e.taskId), ["gardener-quiet-failure:flow:flow.credit_lookup"]);
+    second.world.rows.push(...pass("flow", 36, [{ step: "flow.credit_lookup", reason: "nothing to look up", error: null }]));
+    second.run(36);
+    assert.equal(second.world.closed.length, 1);
+  }
 });
 
 test("W1-T19801: other work each time, a short outage and one good pass in between are no finding", () => {
@@ -94,21 +106,27 @@ test("W1-T19801: two different texts of one step are one finding, and a step ano
   const { findings } = readQuietFailures(rows, (step) => step.endsWith(".scorecard"), () => false);
   assert.deepEqual(findings.map((f) => [f.gardener, f.step, f.passes, f.texts]), [["overseer", "improvement_effects.repository_unavailable", 30, ["no state of askthebot", "no state of console"]]]);
   assert.deepEqual(readQuietFailures(rows, (step) => step.endsWith(".scorecard"), (step) => step.startsWith("improvement_effects.")).findings, []);
-  assert.equal(quietFailureText({ step: "config.scorecard" }), undefined);
+  for (const said of [{}, { reason: "unavailability is measured later" }, { reason: "no work", error: "" }, { error: null }]) {
+    assert.equal(quietFailureText({ step: "config.scorecard", ...said }), undefined, JSON.stringify(said));
+  }
+  assert.equal(quietFailureText({ step: "flow.origins_degraded", reason: "destination-absent" })?.shown, "destination-absent");
   assert.equal(quietFailureText({ step: "flow.input_unreadable", files: 3 })?.shown, '{"files":3}', "a row without an error or a reason shows its fields");
 });
 
 test("W1-T19801: the log reader the daemon uses finds the rows in a real log, and drops those written outside a gardener", (t) => {
   const { dir: root } = ownedFixtureDir(t, "quiet-failure-log");
   const effects = every(hourly(26), "overseer", () => [{ step: "improvement_effects.repository_unavailable", error: "no state" }, { step: "improvement_effects.pass" }], () => false);
-  const rows = [...every(hourly(26), "config", (i) => [oom(i)]), ...effects, { ts: at(3), step: "review.head_unreadable", error: "no gardener wrote this" }];
+  const credits = every(hourly(26), "flow", () => [{ step: "flow.credit_lookup", reason: 'the \\"ops\\" lookup is unreadable' }, { step: "flow.stage_kept", reason: "no work" }]);
+  const lookups = every(hourly(26), "gate", () => [{ step: "gate.lookup", error: "HTTP 502" }]);
+  const rows = [...every(hourly(26), "config", (i) => [oom(i)]), ...effects, ...credits, ...lookups, { ts: at(3), step: "review.head_unreadable", error: "no gardener wrote this" }];
   writeLedger(rows, { dir: root, rotations: [{ at: at(25), rows: rows.slice(0, 40) }] });
   const ports = productionGardenerOverseerPorts({ stateDir: root, repoRoot: root, owner: "o", repo: "r", clock: clockFromMillisFn(() => START + 26 * HOUR), log: () => {},
     escalate: () => "", fetch: () => assert.fail("reading the log asks GitHub nothing") });
   const read = ports.readRows();
   assert.equal(read.some((row) => row.step === "review.head_unreadable"), false);
   assert.deepEqual(readQuietFailures(read, (step) => /\.(scorecard|pass)$/.test(step), () => false).findings.map((f) => [f.gardener, f.step, f.passes]),
-    [["config", STEP, 26], ["overseer", "improvement_effects.repository_unavailable", 26]]);
+    [["config", STEP, 26], ["flow", "flow.credit_lookup", 26], ["gate", "gate.lookup", 26], ["overseer", "improvement_effects.repository_unavailable", 26]]);
+  assert.equal(read.some((row) => row.step === "flow.stage_kept"), false, "a reason that names no failure is not read");
   assert.equal(read.filter((row) => row.step === "improvement_effects.pass").length, 26, "a pass without a scorecard is known by its `.pass` row");
 });
 
