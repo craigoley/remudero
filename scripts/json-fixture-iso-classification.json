@@ -20,6 +20,15 @@
     ]
   },
   {
+    "file": "test/fixtures/field-trials/model-guidance-v1.golden.json",
+    "count": 5,
+    "classification": "exempt-by-design",
+    "evidence": [
+      "test/routing/core-generates-model-guidance-for-the-site.test.ts:102",
+      "test/routing/core-generates-model-guidance-for-the-site.test.ts:118"
+    ]
+  },
+  {
     "file": "test/fixtures/onboard/expected-inventory.json",
     "count": 1,
     "classification": "inert",

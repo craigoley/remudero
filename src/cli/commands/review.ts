@@ -71,15 +71,15 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { realRiskJudge, resolveRiskJudgeMount } from "../../lib/risk-judge.js";
-import { riskJudgmentAtHead, riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
-import type { OutsideRunMode } from "../../lib/risk-judge.js";
+import { riskJudgmentAtHead, riskJudgmentHold, type RulingRule } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, keepReviewClaimRenewed, renewReviewClaimOnGitHub, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
-import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
+import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv, SYNTHETIC_TASK_ID_PREFIX } from "../../lib/review.js";
+import { readSyntheticRecord } from "../../lib/synthetic-tasks.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -161,10 +161,12 @@ export function headWriteInFlight(opts: {
   inflightDir: string; owner: string; repo: string; headRefName: string;
   claimKey?: (owner: string, repo: string, branch: string) => string;
   isPidAlive?: (pid: number) => boolean;
+  /** The process whose fix round asked for this review and waits for it. Its own claim is no write in flight. */
+  askedByFixPid?: number;
 }): string | undefined {
   const key = opts.claimKey?.(opts.owner, opts.repo, opts.headRefName);
   const claim = key === undefined ? null : readInflightLock(opts.inflightDir, key);
-  if (claim !== null && !isHolderStale(claim, { isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) {
+  if (claim !== null && claim.pid !== opts.askedByFixPid && !isHolderStale(claim, { isPidAlive: opts.isPidAlive ?? defaultIsPidAlive })) {
     return `fix round ${claim.run_id} (pid ${claim.pid}) holds ${opts.headRefName}`;
   }
   return undefined;
@@ -269,8 +271,10 @@ export function reviewPromptTemplate(): string {
 
 /** W1-T18278 — how a fresh-tree review is told {@link ReviewCommandDeps.noPassWhenChosen}. */
 const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
+/** How a fresh-tree review is told {@link ReviewCommandDeps.askedByFixPid}. */
+const ASKED_BY_FIX_PID_FLAG = "--asked-by-fix-pid";
 
-export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen">): string[] {
+export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   const attemptId = host.acceptedReviewAttemptId(opts.reviewAttemptId);
   return [
     ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
@@ -278,14 +282,16 @@ export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewComm
     ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
     ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
     ...(opts.noPassWhenChosen === true ? [NO_PASS_WHEN_CHOSEN_FLAG] : []),
+    ...(opts.askedByFixPid === undefined ? [] : [ASKED_BY_FIX_PID_FLAG, String(opts.askedByFixPid)]),
   ];
 }
 
-export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead"> {
+export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
   const { JUDGE_AT_OWN_START_FLAG, acceptedReviewAttemptId } = host;
   const mode = flagValue(rest, "--execution-mode");
   const reviewAttemptId = acceptedReviewAttemptId(flagValue(rest, "--review-attempt-id"));
   const planLintRetryHead = flagValue(rest, PLAN_LINT_RETRY_FLAG);
+  const askedByFixPid = flagValue(rest, ASKED_BY_FIX_PID_FLAG);
   const excludeProviders = [...new Set([
     ...repeatedFlagValues(rest, "--exclude-provider"),
     ...(flagValue(rest, "--exclude-providers") ?? "").split(","),
@@ -298,6 +304,7 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
     ...(planLintRetryHead !== undefined && /^[a-f0-9]{40}$/i.test(planLintRetryHead) ? { planLintRetryHead } : {}),
     ...(excludeProviders.length ? { excludeProviders } : {}),
     ...(rest.includes(NO_PASS_WHEN_CHOSEN_FLAG) ? { noPassWhenChosen: true } : {}),
+    ...(askedByFixPid !== undefined && /^[1-9]\d*$/.test(askedByFixPid) ? { askedByFixPid: Number(askedByFixPid) } : {}),
   };
 }
 
@@ -599,7 +606,7 @@ const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated
  *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
  *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
  *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
-type OutsideRunModeRead = (prUrl: string) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+type OutsideRunModeRead = (prUrl: string) => RulingRule | undefined | Promise<RulingRule | undefined>;
 async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
   injected?: () => ReadonlyArray<Record<string, unknown>>, readMode: OutsideRunModeRead = readOutsideRunModeAsync): Promise<string | undefined> {
   const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
@@ -607,7 +614,8 @@ async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmW
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
     lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: RISK_HOLD_STEPS,
-      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
+      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha,
+      onUnreadLive: (path) => { throw new Error(`unread: ${path}`); } });
   } catch (error) {
     const reason = `the ledger could not be read for the risk judge's ruling: ${String((error as Error)?.message ?? error)}`;
     return reason;
@@ -2647,6 +2655,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     .catch((error: unknown): ProofDiscriminationRecordRead =>
       ({ kind: "ineligible", reason: `record unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` }));
   markDecisionStep("prepare-decision");
+  const syntheticRecord = task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? readSyntheticRecord(dirname(args.ledgerPath), task.id) : undefined;
   const preparedDecision = await preparePromisedReviewDecision({
     input: { headSha, diff, report, implementationReport: args.implementationReport, body: inputBody, acceptance: criteria, declaredFiles: task.files, ownership, moverRemoval: args.moverRemoval,
       sharedReviewHistory: initialStatusHistory.kind === "readable" ? {
@@ -2655,6 +2664,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
+    ...(syntheticRecord?.state === "found" ? { synthetic: syntheticRecord.record } : {}),
     runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
@@ -4254,6 +4264,9 @@ export interface ReviewCommandDeps {
   /** W1-T18278: the sweep's reading showed no pass on this head when it chose this review (#23387: that reading was three
    *  minutes old at the start), so any pass found now is newer than the choice and only its trust decides. */
   noPassWhenChosen?: boolean;
+  /** Set when a fix round asked for this review and waits for it: the round's process, whose own branch claim must not
+   *  stand the review down. A claim that any other process holds still does. */
+  askedByFixPid?: number;
   /** The pull request's own commits' `Co-authored-by` values, for the cross-lab reviewer; default {@link readPrCoAuthors}. */
   readCoAuthors?: (repoDir: string, headSha: string) => Promise<string[]>;
   /** W1-T3115: the sweep already proved this from GitHub's complete material file list. Carry
@@ -5012,7 +5025,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     headTaskRepos, reviewerCheckout: repoRoot });
   if (taskId) {
     const resolved = await resolvePlanCriteriaAtHeadAsync(body, subjectRepoDir, "plan/tasks.yaml", view.headRefOid, undefined,
-      keepsUnseenDependency)
+      keepsUnseenDependency, calibrationCase)
       .then(recordHeadSuccess, recordHeadFailure);
     criteria = resolved.criteria;
     if (resolved.source) source = resolved.source;
@@ -5265,10 +5278,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
-    const readHeadWrite = () => headWriteInFlight({
-      inflightDir: join(config.root, "state", "inflight"), owner, repo, headRefName: view.headRefName,
+    // Asked without a pid, by the branch refresh below, it also names the claim of the fix round that asked for this review.
+    const readHeadWrite = (askedByFixPid?: number) => headWriteInFlight({
+      inflightDir: join(config.root, "state", "inflight"), owner, repo, headRefName: view.headRefName, askedByFixPid,
       claimKey: "fixBranchClaimKey" in host ? host.fixBranchClaimKey?.bind(host) : undefined });
-    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : readHeadWrite();
+    const headWrite = shadow || reviewPrNumber(String(view.number)) === undefined ? undefined : readHeadWrite(deps.askedByFixPid);
     if (headWrite !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: HEAD_WRITE_IN_FLIGHT,
         detail: headWrite });

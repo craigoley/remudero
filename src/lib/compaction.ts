@@ -414,6 +414,7 @@ export function renderAnchorBlock(
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
   harnessCommits = false,
   recordDelivery: "pointer" | "inline" = "pointer",
+  inlineContract?: string,
 ): string {
   const goal = (task.prompt ?? task.title).split("${RUN_ID}").join(runId).split("${TASK_ID}").join(task.id);
   const criteria = visibleCriteria(task.acceptance ?? [])
@@ -432,6 +433,7 @@ export function renderAnchorBlock(
     "## ACCEPTANCE CRITERIA",
     criteria || "(none declared)",
     "",
+    ...(recordDelivery === "inline" && inlineContract ? ["## INLINE TASK CONTRACT", inlineContract, ""] : []),
     ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
 }

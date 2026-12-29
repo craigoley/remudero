@@ -1066,6 +1066,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   noMerge?: boolean;
   /** W1-T17007: a generated wipe-test subject's record text; the review reads it in place of the base's copy. */
   sealedSubjectRecord?: string;
+  onArmWorktreeProvisioned?: (worktreePath: string) => void;
   readHeadShaForProvenance?: (prUrl: string) => string;
   /** W1-T4797: test seam for the pre-push diff-coverage precheck; production reads the real ones. */
   coveragePrecheckPorts?: CoveragePrecheckPorts;
@@ -4491,6 +4492,7 @@ export async function runTask(
     noMerge?: boolean;
     /** W1-T17007: see {@link RunTaskBodyOptions.sealedSubjectRecord}. */
     sealedSubjectRecord?: string;
+    onArmWorktreeProvisioned?: RunTaskBodyOptions["onArmWorktreeProvisioned"];
     /** W1-T1268: inject claim reserve/release for contention and cleanup tests. Production uses
      *  {@link dispatchClaimReserverFor} on `repoDir` with `refs/rmd-dispatch/` CAS; release covers refusals and the finally. */
     claimReserver?: DispatchClaimReserverAsync;
@@ -5999,6 +6001,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       refuseSamePackageLockfileMismatch: true,
     });
+    if (opts.onArmWorktreeProvisioned) opts.onArmWorktreeProvisioned(worktreePath);
   } catch (caught) {
     removeRunLock(worktreePath); // W1-T5280: no arm below hands this worktree on
     // W1-T4356: a refusal over a checkout the refresh had to leave behind names why it was left.
@@ -6478,8 +6481,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     log("prompt.manifest", { parts: buildPromptManifest(implementParts), learning_source_changes: sourceChangeSummary, ...ruleListArm.fields });
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
-    // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery)}\n${implementContractTail}${publicationRestriction}`;
+    // Reuse turn zero's rule headlines and task record renderer.
+    const inlineContract = recordDelivery === "inline"
+      ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract, recordAbsent })
+      : undefined;
+    const anchor = `${renderAnchorBlock(
+      task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery, inlineContract,
+    )}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.

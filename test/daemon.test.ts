@@ -669,7 +669,6 @@ test("W1-T316: lifetime pressure is observed by the daemon without removing the 
   const plan = fixturePlan(); // A -> B -> C (chain), D independent, H human-only
   const merged = new Set<string>();
   const ran: string[] = [];
-  const capped: string[] = [];
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const s = await runDaemon(
     plan,
@@ -677,7 +676,6 @@ test("W1-T316: lifetime pressure is observed by the daemon without removing the 
       ...hostIndependentDaemonDeps(),
       refreshMerged: () => (id) => merged.has(id),
       isLifetimeCapExceeded: (id) => id === "A",
-      onLifetimeCapExceeded: (t) => capped.push(t.id),
       runOne: async (id) => { ran.push(id); merged.add(id); return okResult(id); },
       sleep: fakeClock().sleep,
       log: (step, extra = {}) => lines.push({ step, extra }),
@@ -685,7 +683,6 @@ test("W1-T316: lifetime pressure is observed by the daemon without removing the 
     { max: 1 },
   );
   assert.deepEqual(ran, ["A"], "A remains dispatchable after the pressure observation");
-  assert.deepEqual(capped, ["A"], "the daemon's own onLifetimeCapExceeded observed A exactly once");
   assert.equal(s.stopReason, "max_reached");
   const pressureLine = lines.find((l) => l.step === "dispatch.lifetime_pressure");
   assert.ok(pressureLine, "a dispatch.lifetime_pressure ledger line was emitted");
@@ -715,12 +712,10 @@ test("W1-T316 the x10 shape: lifetime pressure does not create an idle spin or r
   const plan = fixturePlan(); // A -> B -> C (chain), D independent, H human-only
   const merged = new Set<string>();
   const ran: string[] = [];
-  const capped: string[] = [];
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => merged.has(id),
     isLifetimeCapExceeded: (id) => id === "A",
-    onLifetimeCapExceeded: (t) => capped.push(t.id),
     runOne: async (id) => {
       ran.push(id);
       merged.add(id);
@@ -730,29 +725,6 @@ test("W1-T316 the x10 shape: lifetime pressure does not create an idle spin or r
   }, { max: 4 });
   assert.equal(s.stopReason, "max_reached");
   assert.deepEqual(ran, ["A", "B", "C", "D"], "the daemon advances through the task graph instead of spinning on the pressure signal");
-  assert.deepEqual(capped, ["A"], "onLifetimeCapExceeded fired once for A");
-});
-
-test("W1-T316: a THROWING onLifetimeCapExceeded hook does not kill the loop", async () => {
-  const plan = fixturePlan();
-  let hookCalls = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-lifetime-cap-throw-"));
-  let ticks = 0;
-  const s = await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => () => false,
-    runOne: async (id) => okResult(id),
-    isLifetimeCapExceeded: () => true,
-    onLifetimeCapExceeded: () => {
-      hookCalls += 1;
-      // FALSIFIER: pre-fix, an unreachable escalation sink here could kill the process mid-selection.
-      throw new Error("gh: could not create issue");
-    },
-    checkStop: () => (++ticks >= 3 ? (requestStop(root, "done"), stopDetail(root)) : undefined),
-    sleep: async () => {},
-  });
-  assert.ok(hookCalls >= 1, "the escalation hook was actually reached");
-  assert.notEqual(s.stopReason, "error", "an undeliverable escalation is not a daemon error");
 });
 
 // ── STOP / PAUSE (W1-T11) ───────────────────────────────────────────────────
@@ -1932,113 +1904,6 @@ test("W1-T46 INDEPENDENT-FAILURE: a block on a task with NO transitive dependent
   assert.ok(!lines.some((l) => l.step === "daemon.blocked"), "an independent failure never triggers a genuine-blocker halt");
 });
 
-// ── W1-T174: drain/sweep PARITY — a FIXABLE genuine blocker dispatches to
-// the fix rung instead of halting; halt narrows to the truly-stuck. ────────
-
-test("W1-T174: a FIXABLE genuine blocker (blocked_ci, the #382 fixture's own verdict) dispatches to deps.dispatchFix — NOT halt+escalate — and the retry succeeds", async () => {
-  const plan = fixturePlan(); // A -> B -> C (chain), D independent, H human-only
-  const merged = new Set<string>();
-  const ran: string[] = [];
-  const dispatches: Array<{ task: Task; result: RunResult; dependents: string[] }> = [];
-  const escalations: unknown[] = [];
-  const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  const clock = fakeClock();
-  let bAttempts = 0;
-  const s = await runDaemon(
-    plan,
-    {
-      ...hostIndependentDaemonDeps(),
-      refreshMerged: () => (id) => merged.has(id),
-      runOne: async (id): Promise<RunResult> => {
-        ran.push(id);
-        if (id === "B") {
-          bAttempts++;
-          if (bAttempts === 1) {
-            return {
-              taskId: id,
-              runId: id + "-run",
-              merged: false,
-              costUsd: 0.2,
-              verdict: "blocked_ci",
-              prUrl: "https://github.com/o/r/pull/382",
-            };
-          }
-        }
-        merged.add(id);
-        return okResult(id);
-      },
-      dispatchFix: async (info) => { dispatches.push(info); },
-      escalateBlock: async (info) => { escalations.push(info); },
-      sleep: clock.sleep,
-      log: (step, extra = {}) => lines.push({ step, extra }),
-    },
-    { max: 5 },
-  );
-  assert.deepEqual(ran, ["A", "B", "B", "C", "D"], "B retries once (fixable) before merging and C proceeds");
-  assert.deepEqual(s.merged, ["A", "B", "C", "D"]);
-  assert.equal(s.stopReason, "max_reached", "a fixable block with the fix rung wired never halts the daemon");
-  assert.equal(dispatches.length, 1, "dispatchFix is called exactly once, for the ONE fixable block");
-  assert.equal(dispatches[0].task.id, "B");
-  assert.deepEqual(dispatches[0].dependents, ["C"]);
-  assert.equal(dispatches[0].result.verdict, "blocked_ci");
-  assert.equal(escalations.length, 0, "a fixable block the rung is wired to handle never escalates");
-  assert.ok(!lines.some((l) => l.step === "daemon.blocked"), "a fixable block dispatched to the rung is never a halt-and-escalate");
-  const dispatchLine = lines.find((l) => l.step === "daemon.block.fixable_dispatch");
-  assert.ok(dispatchLine, "a daemon.block.fixable_dispatch ledger line was emitted");
-  assert.deepEqual(dispatchLine?.extra, { task: "B", verdict: "blocked_ci", dependents: ["C"], strikes: 1 });
-});
-
-test("W1-T174: an UNFIXABLE genuine blocker still halts + escalates immediately, even with dispatchFix wired — halt narrows to the truly-stuck, it is not removed", async () => {
-  const plan = fixturePlan();
-  const merged = new Set<string>();
-  const dispatches: unknown[] = [];
-  const escalations: Array<{ task: Task; result: RunResult; dependents: string[] }> = [];
-  const clock = fakeClock();
-  const s = await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => (id) => merged.has(id),
-    runOne: async (id): Promise<RunResult> => {
-      if (id === "B") {
-        return { taskId: id, runId: id + "-run", merged: false, costUsd: 0.2, verdict: "blocked_budget" };
-      }
-      merged.add(id);
-      return okResult(id);
-    },
-    dispatchFix: async (info) => { dispatches.push(info); },
-    escalateBlock: async (info) => { escalations.push(info); },
-    sleep: clock.sleep,
-  });
-  assert.equal(s.stopReason, "blocked");
-  assert.match(s.stopDetail ?? "", /B → blocked_budget/);
-  assert.equal(dispatches.length, 0, "an unfixable block never reaches the fix rung — no nameable criterion to act on");
-  assert.equal(escalations.length, 1, "an unfixable genuine blocker still escalates exactly as before");
-  assert.equal(escalations[0].task.id, "B");
-});
-
-test("W1-T174: a FIXABLE genuine blocker with NO dispatchFix wired still halts + escalates — never a silent stall on a block it has no rung to act on", async () => {
-  const plan = fixturePlan();
-  const merged = new Set<string>();
-  const escalations: Array<{ task: Task; result: RunResult; dependents: string[] }> = [];
-  const clock = fakeClock();
-  const s = await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => (id) => merged.has(id),
-    runOne: async (id): Promise<RunResult> => {
-      if (id === "B") {
-        return { taskId: id, runId: id + "-run", merged: false, costUsd: 0.2, verdict: "blocked_ci" };
-      }
-      merged.add(id);
-      return okResult(id);
-    },
-    escalateBlock: async (info) => { escalations.push(info); },
-    sleep: clock.sleep,
-  });
-  assert.equal(s.stopReason, "blocked");
-  assert.match(s.stopDetail ?? "", /B → blocked_ci/);
-  assert.equal(escalations.length, 1, "no dispatchFix wired ⇒ the SAME halt+escalate a genuine blocker always got");
-  assert.equal(escalations[0].task.id, "B");
-});
-
 // ── W1-T976: block reasoning must consult the tick's OWN merged projection before ──
 // ── trusting `result.verdict` — a PR that merges gate-side after the run stopped ──
 // ── must not be classed a fixable blocker, spend a strike, or hold dependents.    ──
@@ -2064,7 +1929,6 @@ test("W1-T976: a task whose pull request already merged is not treated as blocke
         merged.add(id);
         return okResult(id);
       },
-      dispatchFix: async () => {},
       escalateBlock: async () => {},
       sleep: clock.sleep,
       log: (step, extra = {}) => lines.push({ step, extra }),
@@ -2095,7 +1959,6 @@ test("W1-T976: an already merged task does not block its dependents", async () =
         merged.add(id);
         return okResult(id);
       },
-      dispatchFix: async () => {},
       escalateBlock: async () => {},
       sleep: clock.sleep,
     },
@@ -2104,35 +1967,6 @@ test("W1-T976: an already merged task does not block its dependents", async () =
   assert.ok(ran.includes("C"), "C — B's transitive dependent — still gets dispatched, never held");
   assert.deepEqual(s.merged, ["A", "B", "C", "D"]);
   assert.equal(s.stopReason, "max_reached");
-});
-
-test("W1-T976: no fix rung is dispatched for a task that already merged", async () => {
-  const plan = fixturePlan();
-  const merged = new Set<string>();
-  const dispatches: unknown[] = [];
-  const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  const clock = fakeClock();
-  await runDaemon(
-    plan,
-    {
-      ...hostIndependentDaemonDeps(),
-      refreshMerged: () => (id) => merged.has(id),
-      runOne: async (id): Promise<RunResult> => {
-        if (id === "B") {
-          merged.add("B");
-          return { taskId: "B", runId: "B-run", merged: false, costUsd: 0.2, verdict: "blocked_ci", prUrl: "https://github.com/o/r/pull/602" };
-        }
-        merged.add(id);
-        return okResult(id);
-      },
-      dispatchFix: async (info) => { dispatches.push(info); },
-      sleep: clock.sleep,
-      log: (step, extra = {}) => lines.push({ step, extra }),
-    },
-    { max: 4 },
-  );
-  assert.equal(dispatches.length, 0, "the fix rung is never reached — the task was already merged, not a fixable blocker");
-  assert.ok(!lines.some((l) => l.step === "daemon.block.fixable_dispatch"), "no strike-spending ledger line for an already-merged task");
 });
 
 test("W1-T976: a task that genuinely did not merge still blocks", async () => {
@@ -2462,48 +2296,6 @@ test("W1-T113: a spawn-infra (blocked_toolchain) failure is NEVER a terminal 'er
   assert.ok(calls >= 3, "the daemon really did back off and re-poll multiple times");
 });
 
-test("W1-T113: repeated spawn-infra failures escalate EXACTLY ONCE per distinct cause, never once per tick", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-dedup-"));
-  const escalations: Array<{ task: string; reason: string }> = [];
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 5) requestStop(root, "test done polling");
-  };
-  await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError("same cause every time"); },
-    onSpawnInfraBlocked: async (info) => { escalations.push({ task: info.task.id, reason: info.reason }); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.ok(calls >= 5, "the daemon polled (and failed to dispatch) repeatedly");
-  assert.equal(escalations.length, 1, "exactly one escalation for the whole run, despite 5+ identical failures");
-  assert.equal(escalations[0].reason, "same cause every time");
-});
-
-test("W1-T113: a DIFFERENT spawn-infra cause escalates again — dedup is content-keyed, not a blanket one-shot", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-dedup2-"));
-  const escalations: string[] = [];
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 2) requestStop(root, "test done polling");
-  };
-  await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError(calls === 0 ? "cause A" : "cause B"); },
-    onSpawnInfraBlocked: async (info) => { escalations.push(info.reason); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.deepEqual(escalations, ["cause A", "cause B"], "a genuinely new cause is not suppressed by the prior cause's dedup entry");
-});
-
 test("W1-T113: dispatch backs off with DOUBLING sleeps while sweep keeps running every tick", async () => {
   const plan = fixturePlan();
   const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-backoff-"));
@@ -2545,25 +2337,6 @@ test("W1-T113: the backoff is capped at maxSpawnInfraBackoffMs, never grows unbo
     { pollIntervalMs: 1000, maxSpawnInfraBackoffMs: 3000 },
   );
   assert.deepEqual(backoffs, [1000, 2000, 3000, 3000, 3000, 3000], "backoff caps at maxSpawnInfraBackoffMs instead of doubling forever");
-});
-
-test("W1-T113: a THROWING onSpawnInfraBlocked hook does not kill the loop", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-escalation-throws-"));
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 2) requestStop(root, "test done polling");
-  };
-  const s = await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError(); },
-    onSpawnInfraBlocked: () => { throw new Error("gh unreachable"); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.notEqual(s.stopReason, "error", "an undeliverable spawn-infra escalation is not a daemon error");
 });
 
 test("W1-T113: an unrelated throw (no reasonClass) still terminates as an 'error' stop — only the named infra class degrades", async () => {
@@ -4484,7 +4257,8 @@ test("W1-T11600 criterion 4: secondary catalog shadow cannot alter dispatch", as
   const summary = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => merged.has(id),
-    secondaryPlanForShadow: secondaryPlan,
+    secondaryCatalogShadowSource: () => ({ outcome: "ok", plan: secondaryPlan, opsCommit: "a".repeat(40) }),
+    primaryPlanCommit: () => "1".repeat(40),
     targetRepo: "remudero",
     runOne: async (id) => { ran.push(id); merged.add(id); return okResult(id); },
     sleep: fakeClock().sleep,
@@ -4512,7 +4286,8 @@ test("W1-T11600 criterion 4: secondary catalog shadow cannot alter dispatch", as
   await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => breakerMerged.has(id),
-    secondaryPlanForShadow: secondaryPlan,
+    secondaryCatalogShadowSource: () => ({ outcome: "ok", plan: secondaryPlan, opsCommit: "a".repeat(40) }),
+    primaryPlanCommit: () => "1".repeat(40),
     isIndeterminate: (id) => {
       if (id === sensitiveTask.id) { secondaryBreakerReads++; return true; }
       return false;

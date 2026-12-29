@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { INITIAL_RETRY_STATE, MAX_STRIKES, MAX_TRANSIENT_RETRIES, type RetryState } from "../src/lib/classify.js";
 import { loadPlanFromYaml, type Plan } from "../src/lib/plan.js";
-import { reasonAboutBlock, verdictFailureClass, verdictIsFixable } from "../src/lib/block-reason.js";
+import * as blockReason from "#src/lib/block-reason.js";
+
+const { reasonAboutBlock } = blockReason;
 
 // A -> B -> C (chain); D independent (no dependents at all, no dependencies).
 const YAML = `
@@ -36,13 +38,20 @@ function plan(): Plan {
   return loadPlanFromYaml(YAML, "fixture");
 }
 
-// ── verdictFailureClass: blocked_transient is the ONLY transient verdict ───
-
-test("verdictFailureClass: blocked_transient classifies transient", () => {
-  assert.equal(verdictFailureClass("blocked_transient"), "transient");
+test("W1-T19657 criterion 1: verdictFailureClass is private to block-reason", () => {
+  assert.equal("verdictFailureClass" in blockReason, false);
 });
 
-test("verdictFailureClass: every failure verdict classifies strike (fail-closed)", () => {
+test("W1-T19657 criterion 2: reasonAboutBlock preserves verdict dispositions", () => {
+  const fixture = plan();
+  assert.deepEqual(reasonAboutBlock(fixture, "A", "blocked_transient", INITIAL_RETRY_STATE), {
+    kind: "retry_transient",
+    state: { ...INITIAL_RETRY_STATE, transientRetries: 1 },
+  });
+  assert.deepEqual(reasonAboutBlock(fixture, "A", "task_already_merged", INITIAL_RETRY_STATE), {
+    kind: "already_merged",
+  });
+
   const verdicts = [
     "blocked",
     "blocked_ci",
@@ -57,11 +66,12 @@ test("verdictFailureClass: every failure verdict classifies strike (fail-closed)
     "pr_attribution_failed",
     "failed",
   ] as const;
-  for (const v of verdicts) assert.equal(verdictFailureClass(v), "strike", v);
-});
-
-test("verdictFailureClass: task_already_merged is done, not a retryable failure", () => {
-  assert.equal(verdictFailureClass("task_already_merged"), "done");
+  for (const verdict of verdicts) {
+    assert.deepEqual(reasonAboutBlock(fixture, "A", verdict, INITIAL_RETRY_STATE), {
+      kind: "genuine_blocker",
+      dependents: ["B", "C"],
+    }, verdict);
+  }
 });
 
 test("reasonAboutBlock: awaiting_merge is a non-failure disposition, not a strike or retry", () => {
@@ -142,58 +152,8 @@ test("reasonAboutBlock: a strike on A (both B and C transitively need it) names 
   assert.deepEqual(d, { kind: "genuine_blocker", dependents: ["B", "C"] });
 });
 
-// ── W1-T174: drain/sweep PARITY — a FIXABLE genuine blocker routes to the
-// fix rung (a bounded, strike-capped attempt), NOT straight to halt+escalate.
-// Halt+escalate NARROWS to the truly-stuck; it is never removed. ───────────
-
-test("verdictIsFixable: blocked_ci and blocked_review are fixable — the SAME signal classes the W1-T77 sweep routes to its fix rung", () => {
-  assert.equal(verdictIsFixable("blocked_ci"), true);
-  assert.equal(verdictIsFixable("blocked_review"), true);
-});
-
-test("verdictIsFixable: every other non-transient verdict is NOT fixable — no nameable criterion the rung could act on", () => {
-  const verdicts = [
-    "blocked",
-    "blocked_budget",
-    "blocked_containment",
-    "blocked_isolation",
-    "blocked_inflight",
-    "blocked_git_fetch",
-    "blocked_illformed",
-    "awaiting_merge",
-    "no_pr",
-    "pr_attribution_failed",
-    "failed",
-  ] as const;
-  for (const v of verdicts) assert.equal(verdictIsFixable(v), false, v);
-});
-
-test("reasonAboutBlock: a FIXABLE genuine blocker (blocked_ci — the #382 fixture's own verdict) routes to fixable_blocker, NOT straight to halt+escalate", () => {
-  const d = reasonAboutBlock(plan(), "B", "blocked_ci", INITIAL_RETRY_STATE);
-  assert.equal(d.kind, "fixable_blocker");
-  if (d.kind === "fixable_blocker") {
-    assert.deepEqual(d.dependents, ["C"]);
-    assert.equal(d.state.strikes, 1, "the fix attempt consumes ONE strike of the bound");
-    assert.equal(d.state.transientRetries, 0, "strikes and transient retries are independent counters");
+test("reasonAboutBlock: a red check or a failed review with dependents is a genuine blocker, whose pull request the sweep repairs", () => {
+  for (const verdict of ["blocked_ci", "blocked_review"] as const) {
+    assert.deepEqual(reasonAboutBlock(plan(), "B", verdict, INITIAL_RETRY_STATE), { kind: "genuine_blocker", dependents: ["C"] });
   }
-});
-
-test("reasonAboutBlock: a FIXABLE genuine blocker (blocked_review — a nameable unmet criterion) ALSO routes to fixable_blocker", () => {
-  const d = reasonAboutBlock(plan(), "B", "blocked_review", INITIAL_RETRY_STATE);
-  assert.equal(d.kind, "fixable_blocker");
-  if (d.kind === "fixable_blocker") assert.deepEqual(d.dependents, ["C"]);
-});
-
-test("reasonAboutBlock: fixable-blocker fix attempts are BOUNDED — exhausting the strike cap falls through to GENUINE BLOCKER (the W1-T168 anti-regression guard: it does not fix-loop forever)", () => {
-  let state: RetryState = INITIAL_RETRY_STATE;
-  for (let i = 0; i < MAX_STRIKES; i++) {
-    const d = reasonAboutBlock(plan(), "B", "blocked_ci", state);
-    assert.equal(d.kind, "fixable_blocker", `attempt ${i + 1}/${MAX_STRIKES}`);
-    if (d.kind === "fixable_blocker") state = d.state;
-  }
-  // One more blocked_ci exhausts the strike bound — no longer safe to keep
-  // attempting a fix; falls through to the SAME halt+escalate an unfixable
-  // block always got, still naming the real dependents.
-  const exhausted = reasonAboutBlock(plan(), "B", "blocked_ci", state);
-  assert.deepEqual(exhausted, { kind: "genuine_blocker", dependents: ["C"] });
 });

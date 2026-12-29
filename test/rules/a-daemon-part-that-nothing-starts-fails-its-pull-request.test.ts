@@ -48,21 +48,7 @@ const HAS_ITS_OWN_DEFAULT: Readonly<Record<string, string>> = {
 };
 
 /** Ports whose code never runs in production today, and the task that connects or removes each. Never add one to pass. */
-const NOT_STARTED: Readonly<Record<string, string>> = {
-  checkPauseHold: "W1-T19775",
-  clearPauseHold: "W1-T19775",
-  dispatchFix: "W1-T19775",
-  observedByTask: "W1-T19775",
-  onFleetAccountDivergence: "W1-T19775",
-  onIndeterminate: "W1-T19775",
-  onLifetimeCapExceeded: "W1-T19775",
-  onPauseNeedsHuman: "W1-T19775",
-  onSpawnInfraBlocked: "W1-T19777",
-  onStaleReviewerNeedsHuman: "W1-T19775",
-  readFleetAccounts: "W1-T19775",
-  runInstall: "W1-T19775",
-  secondaryPlanForShadow: "W1-T19775",
-};
+const NOT_STARTED: Readonly<Record<string, string>> = {};
 
 /** Optional members at the top level of `export interface DaemonDeps`. */
 function optionalPorts(source: string): string[] {

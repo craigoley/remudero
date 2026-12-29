@@ -92,10 +92,10 @@ export function escalatedReviewerTailBound(
   return boundMs >= clockBoundMs ? undefined : boundMs;
 }
 
-/** Whether every withheld attempt at an input was a duration-tail stop: nothing a fix round or another provider can
- *  change, only a longer bound, which the next review of that input arms itself. */
-export function onlyDurationTailStops(attempts: readonly { cause: string }[]): boolean {
-  return attempts.length > 0 && attempts.every((attempt) => attempt.cause === REVIEWER_DURATION_TAIL);
+/** How many withheld attempts at an input were real evaluations: every one but the duration-tail stops. Nothing a fix
+ *  round or another provider can do ends such a stop, only a longer bound, which the next review of that input arms itself. */
+export function withheldBesideTailStops(attempts: readonly { cause: string }[]): number {
+  return attempts.filter((attempt) => attempt.cause !== REVIEWER_DURATION_TAIL).length;
 }
 
 /** The steps a review reads to count its prior duration-tail stops: the posting host's withheld row, a record-only judge's

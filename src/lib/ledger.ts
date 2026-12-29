@@ -830,6 +830,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.pass",
   "sweep.summary",
   "sweep.disposed",
+  "sweep.repeat_escalated",
   "sweep.merge_probe", // W1-T9578: exact head/main conflict evidence selects the regeneration route.
   "sweep.conflict_regenerated", // W1-T9578: retain the once-per-(head, main) attempt receipt.
   "sweep.coverage_ledger_cancel.claimed", // W1-T17017: the sweep's once-per-head coverage-ledger-cancellation remedy claim.
@@ -3023,4 +3024,11 @@ export function queueDispatchRunStarts<T extends Record<string, unknown>>(lines:
   return lines.filter(
     (line) => isQueueDispatchRunStart(line) && !(typeof line.run_id === "string" && refused.has(line.run_id)),
   );
+}
+
+/** W1-T19777: {@link queueDispatchRunStarts} minus the runs whose worker program could not start. The daemon's
+ * `daemon.spawn_infra_blocked` row names such a run in `child_run_id`. For the readers that ask whether tasks start. */
+export function heldDispatchRunStarts<T extends Record<string, unknown>>(lines: readonly T[]): T[] {
+  const failed = new Set(lines.filter((line) => line.step === "daemon.spawn_infra_blocked").map((line) => line.child_run_id));
+  return queueDispatchRunStarts(lines).filter((line) => typeof line.run_id !== "string" || !failed.has(line.run_id));
 }

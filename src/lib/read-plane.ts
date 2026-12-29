@@ -319,8 +319,8 @@ export interface ReadGeneration<T> {
   generation: number;
   source: "worker" | "inline";
   /** When the read that produced `facts` began, from the plane's injected clock (W1-T5762). */
-  publishedAtMs: number;
-  /** W1-T9704: when that read's facts arrived. A served generation is aged from here, so a slow read is not born stale. */
+  readStartedAtMs: number;
+  /** W1-T9704: when that read's facts arrived. The tick-read freshness check uses this stamp when it is present. */
   settledAtMs?: number;
   facts: T;
 }
@@ -345,7 +345,7 @@ export function freshReadGeneration<T>(published: ReadGeneration<T> | undefined,
   ReadGeneration<T> | undefined {
   if (!published) return undefined;
   const maxAgeMs = bound.maxAgeMs ?? TICK_READ_MAX_AGE_MS;
-  const ageMs = (bound.clock ?? systemClock).now() - (published.settledAtMs ?? published.publishedAtMs);
+  const ageMs = (bound.clock ?? systemClock).now() - (published.settledAtMs ?? published.readStartedAtMs);
   if (ageMs <= maxAgeMs) return published;
   if (bound.log) {
     let latest = staleRefusals.get(bound.log);
@@ -354,7 +354,7 @@ export function freshReadGeneration<T>(published: ReadGeneration<T> | undefined,
       latest.set(bound.consumer, published.generation);
       bound.log("tick_read.stale_refused", { consumer: bound.consumer, generation: published.generation,
         age_ms: ageMs, max_age_ms: maxAgeMs,
-        ...(published.settledAtMs === undefined ? {} : { read_ms: published.settledAtMs - published.publishedAtMs }),
+        ...(published.settledAtMs === undefined ? {} : { read_ms: published.settledAtMs - published.readStartedAtMs }),
         ...tickReadStagesOf(published.facts) });
     }
   }
@@ -409,7 +409,7 @@ export function revisionedProducer<P, R, I extends { plan: P }, O extends { plan
 export type TickReadMiss = "consumed" | "stale" | "unpublished" | "no_plane";
 
 /** W1-T12754: how the last full pass got its facts, for its `sweep.full_prelude` row. `waitMs` is the time it
- *  waited for a read that started before its own; `publishedAtMs` dates a joined generation. */
+ *  waited for a read that started before its own; `publishedAtMs` carries the joined generation's read start. */
 export interface FullPassServe {
   source: "served" | "joined" | "own_read" | "none";
   miss?: TickReadMiss;
@@ -497,7 +497,7 @@ export function onePassPerGeneration<I, T>(
       if (joined) {
         consume(joined.generation);
         if ((joined.settledAtMs ?? clock.now()) - flight.requestedAtMs <= (bound.maxAgeMs ?? TICK_READ_MAX_AGE_MS)) {
-          last = { source: "joined", miss, waitMs, publishedAtMs: joined.publishedAtMs };
+          last = { source: "joined", miss, waitMs, publishedAtMs: joined.readStartedAtMs };
           return joined.facts;
         }
         // An over-age joined read is refused; with nothing published the pass's miss stays "unpublished" (#19778 review).
@@ -508,7 +508,7 @@ export function onePassPerGeneration<I, T>(
     const own = read(input());
     taken.add(own);
     const generation = await own;
-    last = { source: "own_read", miss, waitMs: waitMs + Math.max(0, generation.publishedAtMs - requestedAtMs) };
+    last = { source: "own_read", miss, waitMs: waitMs + Math.max(0, generation.readStartedAtMs - requestedAtMs) };
     return generation.facts;
   };
   return Object.assign(serve, { lastServe: () => last });
@@ -575,21 +575,21 @@ export function startReadPlane<I, O>(options: {
       const captured = structuredClone(input);
       const run = async (): Promise<ReadGeneration<O>> => {
         if (stopped) throw new Error("read plane stopped");
-        let publishedAtMs = now();
+        const readStartedAtMs = now();
         try {
           const held = start();
           const facts = await new Promise<O>((resolve, reject) => {
             pending.set(id, { resolve, reject });
             held.postMessage({ generation: id, input: captured });
           });
-          return freezeReadGeneration({ generation: id, source: "worker", publishedAtMs, settledAtMs: now(), facts });
+          return freezeReadGeneration({ generation: id, source: "worker", readStartedAtMs, settledAtMs: now(), facts });
         } catch (error) {
           pending.delete(id);
           if (stopped) throw error;
           options.log("read_plane.inline", { generation: id, reason: String(error) });
-          publishedAtMs = now();
+          const inlineReadStartedAtMs = now();
           const facts = await options.inline(captured);
-          return freezeReadGeneration({ generation: id, source: "inline", publishedAtMs, settledAtMs: now(), facts });
+          return freezeReadGeneration({ generation: id, source: "inline", readStartedAtMs: inlineReadStartedAtMs, settledAtMs: now(), facts });
         }
       };
       const result = tail.then(run);
