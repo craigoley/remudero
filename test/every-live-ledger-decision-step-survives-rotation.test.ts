@@ -272,7 +272,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/main-entry.ts:startMainEntryWatch", class: "no_writer", steps: ["daemon.tick_phases"], reason: IN_HAND },
   { reader: "lib/measurement-cadence.ts:mintFixLineageProposals", class: "union", steps: ["fix.lineage_replay.proposal"], reason: ARCHIVED },
   { reader: "lib/measurement-cadence.ts:writeSpendPerMergedDays", class: "union", steps: ["spend.per_merged_daily"], reason: ARCHIVED },
-  { reader: "lib/memory-waste.ts:foldMemoryDays", class: "union", steps: ["daemon.alive", "daemon.heap_profile", "daemon.memory", "host_memory.shared", "run.agent_wait_heap", "run.agent_wait_memory", "run_child.spawned"], reason: ARCHIVED },
+  { reader: "lib/memory-waste.ts:foldMemoryDays", class: "union", steps: ["daemon.alive", "daemon.heap_profile", "daemon.memory", "host_memory.shared", "run.agent_wait_heap", "run.agent_wait_memory", "run_child.spawned", "serve.heap_profile", "serve.memory"], reason: ARCHIVED },
   { reader: "lib/model-adoption-gardener.ts:trialVerdicts", class: "union", steps: ["model_trial.result"], through: "lib/model-trial.ts:recordModelTrialResults", reason: ARCHIVED },
   { reader: "lib/model-trial-reviews.ts:scoreTrialReviews", class: "union", steps: ["verdict_calibration.outcome"], through: "lib/judge-calibration.ts:growPrivateRiskReplayAtMeasurement", reason: ARCHIVED },
   { reader: "lib/model-trial-reviews.ts:scoreTrialReviews", class: "union", steps: ["model_trial.review_pair"], through: "lib/model-trial.ts:recordModelTrialResults", reason: ARCHIVED },
