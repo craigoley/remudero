@@ -24986,16 +24986,20 @@ async function drainCommand(
   try {
     if (!deps.runDrain && !stopDetail(config.root)) await prepareSharedPause(config.root, realDeps().sharedPauseGit);
     await dispatchFilingPrefetch.refresh(planPath); // W1-T7744: the first selection reads an awaited filing snapshot
+    // Share the plan checkout's answer reader between dispatch and the tier-wait sample.
+    const drainInputAnswer = taskInputAnswerWithLedger(dirname(dirname(planPath)), ledgerPath);
     const summary = await runDrainFn(
       plan,
       {
         refreshMerged,
         // W1-T3412: the full-union read stays in this command layer and runs once for each
         // selection pass. `drain.ts` receives only this immutable context and remains pure.
-        // W1-T14643: the drain's dispatch reads releases and no answer reader, so its censored sample does the same.
         buildDispatchValueContext: (dispatchPlan, merged) =>
-          dispatchValueContextForSelection(dispatchPlan, merged, dirname(ledgerPath), log, planPath, undefined, undefined,
-            { releasedIds: () => resolveReleasedIds(releaseReadersFor(ledgerPathFor(config)), dispatchPlan) }),
+          dispatchValueContextForSelection(dispatchPlan, merged, dirname(ledgerPath), log, planPath, undefined, undefined, {
+            releasedIds: () => resolveReleasedIds(releaseReadersFor(ledgerPathFor(config)), dispatchPlan),
+            inputAnswer: drainInputAnswer,
+          }),
+        inputAnswer: drainInputAnswer,
         isOpenPr,
         isCreditIndeterminate,
         // W1-T3216: THE PRODUCER. `resolveReleasedIds` (drain.ts) turns these lines into the
