@@ -21,6 +21,8 @@ export interface StandingRiskStop extends MergedRiskStop {
   taskId: string;
   /** The model that answered when it was stopped; the second opinion is never asked of the same company. */
   stoppedBy: string;
+  /** The reviewed change that was stopped, kept on the ruling that lifts the stop. */
+  change?: string;
   /** What the second opinion already said of this head. */
   opinion?: SecondOpinion;
   /** The task's drop is already asked for. */
@@ -95,6 +97,7 @@ export async function settleStandingStop(stop: StandingRiskStop, ports: SecondOp
     // The row every merge gate already reads as the judge's later word on this head.
     ports.log("risk_judge.decision", {
       pr_url: stop.prUrl, pr_number: stop.prNumber, head_sha: stop.headSha, verdict: "low", action: "proceed", decided_by: "second_opinion",
+      ...(stop.change === undefined ? {} : { reviewed_change: stop.change }),
       reason: "a second company's model found no real fault behind the stop",
     });
     return "a second company's model found no real fault, so the stop is lifted";

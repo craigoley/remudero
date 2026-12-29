@@ -13414,6 +13414,8 @@ export interface PendingReviewStatusRecord {
   ownerHost?: string;
   /** When this process claimed ownership of the pending review. */
   ownerStartedAt?: string;
+  /** True for a shared head hold, false for a requeue-only announcement. */
+  headHold?: boolean;
 }
 
 function pendingReviewStatusRecord(line: Record<string, unknown>): PendingReviewStatusRecord | undefined {
@@ -13427,6 +13429,7 @@ function pendingReviewStatusRecord(line: Record<string, unknown>): PendingReview
       : {}),
     ...(typeof line.host === "string" && line.host.length > 0 ? { ownerHost: line.host } : {}),
     ...(typeof line.owner_started_at === "string" ? { ownerStartedAt: line.owner_started_at } : {}),
+    ...(typeof line.head_hold === "boolean" ? { headHold: line.head_hold } : {}),
   };
 }
 
@@ -13538,16 +13541,21 @@ function priorReviewClaimTakeovers(
 export type PendingReviewOwnerAssessment = "active" | "dead" | "unknown";
 
 export interface AssessPendingReviewOwnerOpts extends IsHolderStaleOpts {
+  ledgerPath?: string;
+  prUrl?: string;
   /** Test seam proving this path delegates the complete holder identity to the shared primitive. */
   isStale?: typeof isHolderStale;
 }
 
-/** Classify a pending owner via {@link isHolderStale}; only incomplete records are rejected and foreign holders
- * are unprovable. */
+/** A marked claim proves liveness through its shared hold. Process identity can still prove death. */
 export function assessPendingReviewOwner(
   record: PendingReviewStatusRecord,
   opts: AssessPendingReviewOwnerOpts,
 ): PendingReviewOwnerAssessment {
+  if (record.headHold === true && opts.ledgerPath !== undefined && opts.prUrl !== undefined &&
+      liveReviewHeadHolders(opts.ledgerPath, record.headSha, { prUrl: opts.prUrl }).some((hold) => hold.run_id === record.runId)) {
+    return "active";
+  }
   if (
     record.ownerPid === undefined ||
     record.ownerHost === undefined ||
@@ -13558,6 +13566,7 @@ export function assessPendingReviewOwner(
   }
   const holder = { pid: record.ownerPid, host: record.ownerHost, startedAt: record.ownerStartedAt };
   if ((opts.isStale ?? isHolderStale)(holder, opts)) return "dead";
+  if (record.headHold !== undefined) return "unknown";
   const currentHost = (opts.hostname ?? hostname)();
   return record.ownerHost === currentHost ? "active" : "unknown";
 }
@@ -14335,6 +14344,7 @@ async function claimLostRefusal(opts: PostReviewStatusGuardedOpts): Promise<Post
 
 export async function postReviewStatusGuarded(
   opts: PostReviewStatusGuardedOpts,
+  pendingClaimRefusal?: () => Promise<PostReviewPendingResult | undefined>,
 ): Promise<PostReviewStatusGuardedResult> {
   // W1-T15030: even the freshness refusal's early return first refuses a run that lost its claim.
   if (reviewerCodePublicationRefusal(opts.state, opts.reviewerCodeFreshness) !== undefined) return (await claimLostRefusal(opts)) ?? publishReviewStatusLocked(opts);
@@ -14344,6 +14354,10 @@ export async function postReviewStatusGuarded(
     // W1-T15030: a takeover that landed while this run awaited its freshness read is seen here, under the lock.
     const lost = await claimLostRefusal(opts);
     if (lost !== undefined) return lost;
+    if (pendingClaimRefusal !== undefined) {
+      const held = await pendingClaimRefusal();
+      if (held !== undefined) return held;
+    }
     let effectiveVerdict = opts.verdict;
     let historyApplied = false;
     if (opts.state === "success") {
@@ -15430,6 +15444,10 @@ export interface ReviewClaimHeartbeats {
 const REVIEW_CLAIM_HISTORY_STEPS = [REVIEW_HEARTBEAT_STEP, "review.posted", ...REVIEW_CLAIM_SETTLING_STEPS];
 const isReviewClaimHistoryRow = (row: Record<string, unknown>): boolean => REVIEW_CLAIM_HISTORY_STEPS.includes(String(row.step));
 
+function settlesPendingReviewClaim(row: Record<string, unknown>): boolean {
+  return REVIEW_CLAIM_SETTLING_STEPS.has(String(row.step)) || row.step === "review.posted" && postedReviewStatusRecord(row) !== undefined;
+}
+
 /** The heartbeats in `rows` (live and archived, in any order; a row a rotation copied twice counts once), read at `readAtMs`. */
 export function reviewClaimHeartbeats(rows: Iterable<Record<string, unknown>>, readAtMs = Number.POSITIVE_INFINITY): ReviewClaimHeartbeats {
   const beats = new Map<string, Map<number, string>>();
@@ -15566,7 +15584,7 @@ export interface PostReviewPendingOpts {
   standDownOnMovedHead?: boolean;
   /** W1-T17997/W1-T18278: a pass posted by another reviewer since `sinceMs` stays if `trusted` accepts it; asked only for a newer success. */
   keepPassPosted?: { sinceMs: number; trusted: () => Promise<boolean> };
-  /** Combined commit-status reader; the default observes claims from every host. */
+  /** Combined commit-status reader. A second call rechecks publication under the status lock. */
   fetchStatus?: GhApiFetcher;
   /** Injected raw poster (tests) — forwarded to {@link postReviewStatusGuarded} unchanged. */
   post?: PostReviewStatusGuardedOpts["post"];
@@ -15597,6 +15615,8 @@ export interface PostReviewPendingResult {
   passKept?: true;
   /** W1-T14872: the run whose live claim made this post a no-op; the caller's own run when it already holds the claim. */
   heldByRun?: string;
+  /** A competing shared hold could not be checked at publication. */
+  claimUnverified?: true;
 }
 
 /** Posts pending at detection via {@link postReviewStatusGuarded}. Terminal verdicts for the same input
@@ -15656,8 +15676,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       // where a row carries one, it must name this input.
       if (line.review_input_digest !== undefined && line.review_input_digest !== opts.reviewInputDigest) continue;
       if (line.task_id !== undefined && line.task_id !== opts.taskId) continue;
-      if (REVIEW_CLAIM_SETTLING_STEPS.has(String(line.step)) ||
-          line.step === "review.posted" && postedReviewStatusRecord(line) !== undefined) settledRuns.add(line.run_id);
+      if (settlesPendingReviewClaim(line)) settledRuns.add(line.run_id);
       if (line.step !== "review.pending_posted" || line.task_id !== opts.taskId || line.review_input_digest !== opts.reviewInputDigest) continue;
       if (typeof line.run_id === "string" && settledRuns.has(line.run_id)) {
         finishedPriorRunId = line.run_id;
@@ -15676,8 +15695,23 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   let ownerThrew = false;
   let claimHoldsMs = REVIEW_LOCK_TTL_MS;
   let liveStatus: { state?: string; description?: string } = {};
-  const assessOwner = opts.assessPendingOwner ??
-    ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
+  const assessOwner = opts.assessPendingOwner ?? ((record: PendingReviewStatusRecord) =>
+    assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
+  const headHeld = (runId: string, hold = "its shared head hold is live"): PostReviewPendingResult =>
+    ({ posted: false, heldByRun: runId, reason: `remudero-review is already pending (owned by run ${runId}) — ${hold}` });
+  const sharedHoldRefusal = (runId: string, record?: PendingReviewStatusRecord): PostReviewPendingResult | undefined => {
+    if (opts.prUrl === undefined || record?.headHold === false) return undefined;
+    try {
+      const active = record?.headHold === true ? assessPendingReviewOwner(record, {
+        isPidAlive: defaultIsPidAlive, ledgerPath: opts.ledgerPath, prUrl: opts.prUrl,
+      }) === "active"
+        : liveReviewHeadHolders(opts.ledgerPath, opts.sha, { prUrl: opts.prUrl }).some((entry) => entry.run_id === runId);
+      return active ? headHeld(runId) : undefined;
+    } catch (error) {
+      const reason = `its shared head hold could not be verified: ${String(error)}`;
+      return headHeld(runId, reason);
+    }
+  };
   // W1-T14872 (live-claim-waits): another run's claim with a heartbeat is decided by it; history read only when in
   // question.
   let claimHeartbeats: Promise<ReviewClaimHeartbeats | undefined> | undefined;
@@ -15689,14 +15723,21 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     return beat === undefined ? ttlHolds : beat.state === "fresh" && !ownerProvenDead;
   };
   // One read of the head's statuses serves both questions below; a read that failed is made again by the second.
-  let combinedStatus: { statuses?: Array<{ context?: string; state?: string; description?: string; created_at?: string }> } | null | undefined;
-  const readCombinedStatus = (): NonNullable<typeof combinedStatus> | null =>
-    combinedStatus ??= (opts.fetchStatus ?? ghJson)(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as NonNullable<typeof combinedStatus>;
+  let combinedStatus: Array<{ context?: string; state?: string; description?: string; created_at?: string }> | undefined;
+  const readStatuses = async (fetchStatus: GhApiFetcher): Promise<NonNullable<typeof combinedStatus>> => {
+    const raw = await fetchStatus(combinedStatusRestArgs(opts.owner, opts.repo, opts.sha)) as
+      { statuses?: NonNullable<typeof combinedStatus> } | null;
+    if (!raw || !Array.isArray(raw.statuses) || raw.statuses.some(status => !status || typeof status.context !== "string")) {
+      throw new Error("combined commit status has no readable statuses array");
+    }
+    return raw.statuses;
+  };
+  const readCombinedStatus = async () => combinedStatus ??= await readStatuses(opts.fetchStatus ?? ghJson);
   /** W1-T18025: the run the live status says has ended. An unread status is no proof of an end, so the claim then holds and says so. */
   let liveStatusUnread: string | undefined;
-  const liveEndedRun = (): string | undefined => {
+  const liveEndedRun = async (): Promise<string | undefined> => {
     try {
-      const live = readCombinedStatus()?.statuses?.find((status) => status?.context === REVIEW_CONTEXT);
+      const live = (await readCombinedStatus()).find((status) => status.context === REVIEW_CONTEXT);
       return live?.state === "pending" ? reviewStatusEndedRun(live.description) : undefined;
     } catch (error) {
       // Deliberate: the claim holds, and its refusal below carries why the status could not be read.
@@ -15712,6 +15753,10 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T15805: a run that wrote its own ending row (it threw after claiming) is as gone as a dead pid, however young.
     ownerThrew = ageMs !== undefined && priorPending.runId !== opts.runId &&
       reviewRunThrew(lines, priorPending.runId, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
+    if (priorPending.headHold === true && priorPending.runId !== opts.runId && !ownerThrew) {
+      const held = sharedHoldRefusal(priorPending.runId, priorPending);
+      if (held !== undefined && await liveEndedRun() !== priorPending.runId) return held;
+    }
     ownerProvenDead = ageMs !== undefined && (ownerThrew || assessOwner(priorPending) === "dead");
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
@@ -15719,7 +15764,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T18025: nor does one whose live status says its own review ended, asked only about a claim that would hold.
     // Its takeover text comes from the status read below.
     const endedClaim = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned &&
-      priorPending.runId !== opts.runId && liveEndedRun() === priorPending.runId;
+      priorPending.runId !== opts.runId && await liveEndedRun() === priorPending.runId;
     const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !endedClaim);
     if (priorPending.runId === opts.runId ? ttlHolds : await heartbeatHolds(priorPending.runId, ttlHolds)) {
       return {
@@ -15734,11 +15779,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     takenOverFrom = priorPending;
   }
   try {
-    const raw = readCombinedStatus();
-    if (!raw || !Array.isArray(raw.statuses) || raw.statuses.some(status => !status || typeof status.context !== "string")) {
-      throw new Error("combined commit status has no readable statuses array");
-    }
-    const status = raw.statuses.find(status => status.context === REVIEW_CONTEXT);
+    const status = (await readCombinedStatus()).find(status => status.context === REVIEW_CONTEXT);
     if (status && !["pending", "success", "failure", "error"].includes(status.state ?? "")) {
       throw new Error("unrecognized remudero-review state");
     }
@@ -15757,6 +15798,13 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
         const foreignLine = lines.findLast(line => line.step === "review.pending_posted" &&
           line.run_id === foreignRun && line.head_sha === opts.sha);
         const foreignPending = foreignLine && pendingReviewStatusRecord(foreignLine);
+        const newestClaimRow = lines.findLast(line => line.run_id === foreignRun && line.head_sha === opts.sha &&
+          (line.step === "review.pending_posted" || settlesPendingReviewClaim(line)));
+        if (reviewStatusEndedRun(status.description) !== foreignRun &&
+            (newestClaimRow === undefined || newestClaimRow.step === "review.pending_posted")) {
+          const held = sharedHoldRefusal(foreignRun, foreignPending);
+          if (held !== undefined) return held;
+        }
         // W1-T18701: a claim with no row here comes from another machine, which renews it while its review runs.
         claimHoldsMs = reviewClaimUnseenHere(status.description, foreignRun, lines) ? UNSEEN_REVIEW_CLAIM_SILENCE_MS : REVIEW_LOCK_TTL_MS;
         // W1-T15805: the writer's own ending row releases it too, whether or not its claim row is read here.
@@ -15815,6 +15863,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       : `remudero-review: review in progress (owned by run ${opts.runId})`
   ).slice(0, 140);
   const ownerIdentity = opts.ownerIdentity ?? { pid: process.pid, startedAt: new Date().toISOString() };
+  let lateHold: PostReviewPendingResult | undefined;
   opts.signal?.throwIfAborted();
   const result = await postReviewStatusGuarded({
     owner: opts.owner,
@@ -15835,8 +15884,27 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     post: opts.post,
     ...(opts.renewToken === undefined ? {} : { renewToken: opts.renewToken }),
     lockOpts: opts.lockOpts,
+  }, async () => {
+    if (opts.prUrl === undefined) return undefined;
+    // A contender can take its hold before posting. The fresh status under the lock says which run won publication.
+    try {
+      const rivalRuns = liveReviewHeadHolders(opts.ledgerPath, opts.sha, { prUrl: opts.prUrl })
+        .map((hold) => hold.run_id).filter((runId) => runId !== opts.runId);
+      if (rivalRuns.length === 0) return undefined;
+      const fetchFresh: GhApiFetcher = opts.fetchStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }));
+      const current = (await readStatuses(fetchFresh)).find((status) => status.context === REVIEW_CONTEXT);
+      if (current?.state !== "pending" || current.description === liveStatus.description) return undefined;
+      const writer = reviewLiveStatusWriterRun(current.description);
+      if (writer !== undefined && reviewStatusEndedRun(current.description) !== writer && rivalRuns.includes(writer)) {
+        lateHold = sharedHoldRefusal(writer);
+      }
+    } catch (error) {
+      lateHold = { posted: false, claimUnverified: true, reason: `could not verify a competing review head hold: ${String(error)}` };
+    }
+    return lateHold;
   });
   opts.signal?.throwIfAborted();
+  if (lateHold !== undefined) return lateHold;
   if (result.posted) {
     const headHoldAnchored = opts.prUrl !== undefined &&
       sharedReviewHeadHolds.has(reviewHeadHoldPath(opts.prUrl, opts.sha, opts));

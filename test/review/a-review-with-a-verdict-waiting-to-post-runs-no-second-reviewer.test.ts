@@ -4,7 +4,8 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { claimProofRecheck, REVIEW_EXIT_CAUSE_FLAG, REVIEW_INFLIGHT_DIR, reviewCommand, runReview, type ReviewCommandDeps,
@@ -80,7 +81,9 @@ async function command(t: TestContext, given: { kept?: "success" | "failure"; de
   mkdirSync(join(root, "state"), { recursive: true });
   const posts: string[] = [], comments: string[] = [], phases: string[] = [], armed: string[] = [], said: string[] = [];
   let reviewers = 0;
-  const causeFile = join(root, "cause.json");
+  const exitDir = mkdtempSync(join(tmpdir(), "rmd-review-exit-"));
+  t.after(() => rmSync(exitDir, { recursive: true, force: true }));
+  const causeFile = join(exitDir, "cause");
   const before = existsSync(ledgerPath) ? readLedgerLines(ledgerPath).length : 0;
   t.mock.method(console, "log", (line: string) => { said.push(line); });
   const code = await reviewCommand(commandHost, "codex/w12053", ["--repo", "craigoley/remudero", REVIEW_EXIT_CAUSE_FLAG, causeFile], {
