@@ -17,13 +17,14 @@ const probe = `
   console.log(JSON.stringify({
     outcome: lease.outcome, note: lease.note, concurrency: lease.concurrency, logs,
     cacheDir: getCompileCacheDir(), disableCompileCache: process.env.NODE_DISABLE_COMPILE_CACHE,
-    coverageDir: process.env.NODE_V8_COVERAGE, parentPid: process.ppid,
+    coverageDir: process.env.NODE_V8_COVERAGE, pid: process.pid, parentPid: process.ppid,
   }));
 `;
 const probeArgs = ["--import", "tsx", "--input-type=module", "-e", probe];
 
 function probeEnvironment(environment: NodeJS.ProcessEnv) {
-  // Keep Node from passing the suite's coverage session to the fixture processes.
+  // Node propagates its coverage directory when the key is omitted. An empty value
+  // keeps fixture reports out of the suite's coverage merge.
   return { ...process.env, ...environment, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: "" };
 }
 
@@ -60,13 +61,22 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
   assert.equal(result.concurrency, lease.concurrency);
   assert.deepEqual(result.logs, []);
   assert.equal(readFileSync(claim.path, "utf8"), bytes);
-  const { pid: relayPid, parentPid: relayParentPid, admission: grandchildResult } = child(ordinaryChildEnvironment, ["--input-type=module", "-e", `
-    import { execFileSync } from 'node:child_process';
-    const admission = JSON.parse(execFileSync(process.execPath, ${JSON.stringify(probeArgs)}, {encoding:'utf8'}));
-    console.log(JSON.stringify({pid:process.pid,parentPid:process.ppid,admission}));
+  const relay = child(ordinaryChildEnvironment, ["--input-type=module", "-e", `
+    import assert from 'node:assert/strict';
+    import { spawnSync } from 'node:child_process';
+    const grandchild = spawnSync(process.execPath, ${JSON.stringify(probeArgs)}, { encoding: 'utf8' });
+    assert.ifError(grandchild.error);
+    assert.equal(grandchild.status, 0, grandchild.stderr || String(grandchild.signal));
+    console.log(JSON.stringify({
+      pid: process.pid, parentPid: process.ppid, grandchildPid: grandchild.pid,
+      admission: JSON.parse(grandchild.stdout),
+    }));
   `]);
-  assert.equal(relayParentPid, process.pid, "the relay must be a child of the owner");
-  assert.equal(grandchildResult.parentPid, relayPid, "the nested probe must be a child of the relay");
+  const grandchildResult = relay.admission;
+  assert.equal(relay.parentPid, process.pid, "the relay must be a child of the owner");
+  assert.notEqual(grandchildResult.pid, result.pid, "the nested probe must run in a distinct process");
+  assert.equal(grandchildResult.pid, relay.grandchildPid, "the admission must come from the process the relay spawned");
+  assert.equal(grandchildResult.parentPid, relay.pid, "the nested probe must be a child of the relay");
   assert.equal(grandchildResult.outcome, "acquired");
   assert.equal(grandchildResult.disableCompileCache, cacheDisabled ? "1" : undefined);
   assert.match(grandchildResult.note, /inherited live parent test slot/);
@@ -89,18 +99,21 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
   return { child: result, grandchild: grandchildResult };
 }
 
-test("W1-T13384 criterion 1: the real admission probe clears inherited V8 coverage", (t) => {
+test("W1-T13384 criterion 1: the real admission probe emits no report into inherited V8 coverage", (t) => {
   const { dir, lease } = owner(t);
-  const probeCoverage = process.env.NODE_V8_COVERAGE || join(dir, "coverage");
-  const result = child({ ...lease.childEnvironment, NODE_V8_COVERAGE: probeCoverage });
+  const coverageDir = process.env.NODE_V8_COVERAGE || dir;
+  const result = child(process.env.NODE_V8_COVERAGE
+    ? lease.childEnvironment!
+    : { ...lease.childEnvironment, NODE_V8_COVERAGE: coverageDir });
   assert.match(result.note, /inherited live parent test slot/);
+  const reports = existsSync(coverageDir) ? readdirSync(coverageDir) : [];
+  assert.deepEqual(reports.filter((name) => name.startsWith(`coverage-${result.pid}-`)), [],
+    "the fixture must not emit a V8 coverage report");
   assert.equal(result.coverageDir, "", "the fixture must not write into the active coverage session");
 });
 
-test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", async (t) => {
-  await t.test("W1-T13384 criterion 2: real child and grandchild borrow one live owner without releasing it", (t) => {
-    assertNestedAdmission(t, process.env);
-  });
+test("W1-T13384 criterion 2: W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
+  assertNestedAdmission(t, process.env);
 });
 
 test("W1-T14820 pins the cause of the intermittent failure", async (t) => {
