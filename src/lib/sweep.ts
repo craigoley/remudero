@@ -3508,20 +3508,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const daemonTaskReaders = sweepTaskReaders.getStore();
   const reloadPlanForFixImpl = deps.reloadPlanForFixImpl ?? daemonTaskReaders?.reloadPlanForFixImpl;
   const opsCatalogForContract = deps.opsCatalogForContract ?? daemonTaskReaders?.opsCatalogForContract;
-  // W1-T4460 (design ii): the real default reads this repo's OWN plan fresh off disk, swallowing a
-  // read failure (an unreadable plan on this one opportunistic re-read is never this dispatch's
-  // reason to throw — `fixRungTaskWithPlanReload` already degrades to the stale `plan` on `undefined`).
-  const reloadPlanForFix: () => Plan | undefined =
-    reloadPlanForFixImpl ??
-    (() => {
-      try {
-        return loadPlanReusingParses(join(repoDir, "plan", "tasks.yaml"), FIX_PLAN_BLOB_CACHE);
-      } catch {
-        // A torn read, a missing checkout or a duplicate-id refusal on this ONE opportunistic re-read is never this dispatch's problem to raise — the caller degrades to its stale
-        // snapshot on `undefined`, exactly as if no reloader had been wired at all.
-        return undefined;
-      }
-    });
+  const readLocalPlanForFix = (): { plan: Plan } | { error: unknown } => {
+    try {
+      return { plan: loadPlanReusingParses(join(repoDir, "plan", "tasks.yaml"), FIX_PLAN_BLOB_CACHE) };
+    } catch (cause) {
+      return { error: cause };
+    }
+  };
+  // W1-T4460: fix dispatch falls back to its snapshot if the opportunistic disk read fails.
+  const reloadPlanForFix = reloadPlanForFixImpl ?? (() => {
+    const read = readLocalPlanForFix();
+    return "plan" in read ? read.plan : undefined;
+  });
   const repoRoot = entrypointRepoRoot;
   const ciGateSource = deps.ciGateSource ?? resolveCiGateRequiredSource({ owner, repo }, {
     self: { owner, repo: localRepoName }, selfRoot: repoRoot, configRoot: config.root,
@@ -4081,9 +4079,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   // A daemon pass can outlive its tick's plan. Standalone callers keep the opportunistic local re-read.
-  let reloadedForContract: { plan: Plan | undefined } | undefined;
+  let reloadedForContract: { plan: Plan | undefined } | { error: unknown } | undefined;
   const privateContractTasks = new Map<string, Task>();
-  const readContractTask = (taskId: string): Task | undefined => {
+  const readContractTask = (taskId: string, requireReadablePlan = false): Task | undefined => {
     if (opsCatalogForContract !== undefined) {
       const publicTask = (reloadPlanForFixImpl?.() ?? plan).byId.get(taskId);
       if (publicTask !== undefined) return publicTask;
@@ -4091,13 +4089,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     let task = plan.byId.get(taskId) ?? privateContractTasks.get(taskId);
     if (task === undefined) {
-      reloadedForContract ??= { plan: reloadPlanForFix() };
+      reloadedForContract ??= reloadPlanForFixImpl === undefined ? readLocalPlanForFix() : { plan: reloadPlanForFixImpl() };
+      if ("error" in reloadedForContract) {
+        if (requireReadablePlan) throw reloadedForContract.error;
+        return undefined;
+      }
       task = reloadedForContract.plan?.byId.get(taskId);
     }
     return task;
   };
-  const readTaskContractRevision = (taskId: string): string | undefined => {
-    const task = readContractTask(taskId);
+  const readTaskContractRevision = (taskId: string, requireReadablePlan = false): string | undefined => {
+    const task = readContractTask(taskId, requireReadablePlan);
     return task === undefined ? undefined : taskContractRevision(task);
   };
   const readTaskSemanticRevision = (taskId: string): string | undefined => {
@@ -4128,15 +4130,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // Escalations record **Contract:** so openEscalationStandDownReason can admit the fix rung after an amendment.
   // escalate.ts omits the line when the PR has no task revision to report.
-  const contractRevisionFor = (pr: { taskId?: string }): { contractRevision?: string } => {
-    let contractRevision: string | undefined;
+  const contractRevisionFor = ({ taskId }: { taskId?: string }, site?: "escalation_contract_line"): { contractRevision?: string } => {
+    if (!taskId) return {};
     try {
-      contractRevision = pr.taskId ? readTaskContractRevision(pr.taskId) : undefined;
-    } catch {
-      // An unreadable plan leaves the line off; it never stops the escalation from being filed.
-      contractRevision = undefined;
+      const contractRevision = readTaskContractRevision(taskId, site !== undefined);
+      return contractRevision ? { contractRevision } : {};
+    } catch (error) {
+      if (site !== undefined) {
+        try {
+          log("sweep.progress_contract_unreadable", { site, task_id: taskId, error: String(error) });
+        } catch (logError) {
+          console.error(`sweep could not log the unreadable escalation contract for ${taskId} (${String(error)}): ${String(logError)}`);
+        }
+      }
+      return {};
     }
-    return contractRevision ? { contractRevision } : {};
   };
   // W1-T13865: the hold at a head adopted after the sweep decided, read the way runSweep reads it.
   const priorRoundHoldAtHead = async (pr: OpenPrView): Promise<PriorRoundHold | undefined> => {
@@ -4963,7 +4971,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `required check "${check.name}" ${CANCELLED_CHECK_ESCALATION_SUMMARY[kind]} — ${pr.prUrl}`,
           detail: CANCELLED_CHECK_ESCALATION_DETAIL[kind](pr, check, reason),
           options: [
@@ -4994,7 +5002,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `auto-merge disabled again after ${rearms} sweep re-arms at one head — ${pr.prUrl}`,
           detail: (judgedReason ? `${judgedReason}\n\n` : "") +
             `GitHub disabled auto-merge on ${pr.prUrl} at head ${pr.headSha} after a sweep arm, and the ` +
@@ -5018,7 +5026,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `required check "${check.name}" exhausted its bounded infrastructure retry — ${pr.prUrl}`,
           detail:
             `The failed-CI infrastructure classifier identified ${signature} for check "${check.name}" ` +
@@ -5372,7 +5380,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ? { headDedup: "independent" as const }
             : {}),
           cause,
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `PR ${pr.prUrl} needs a clarification — ${stallIdentity ?? stalledStageEscalationSummary(reason)}`,
           ...(question.checks === undefined ? {} : { checks: question.checks }),
           detail:
