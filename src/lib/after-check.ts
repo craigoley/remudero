@@ -102,9 +102,9 @@ const windowsOf = (mergedMs: number): Windows => {
   return { before: [merged - WINDOW_HOURS, merged], after: [live, live + WINDOW_HOURS] };
 };
 
-const sum = (hours: Hours | undefined, [from, to]: readonly [number, number], leftOut?: ReadonlySet<number>): number => {
+const sum = (hours: Hours | undefined, [from, to]: readonly [number, number], leftOut: ReadonlySet<number> = new Set()): number => {
   let total = 0;
-  for (let hour = from; hour < to; hour++) if (!leftOut?.has(hour)) total += hours?.get(hour) ?? 0;
+  for (let hour = from; hour < to; hour++) if (!leftOut.has(hour)) total += hours?.get(hour) ?? 0;
   return total;
 };
 
