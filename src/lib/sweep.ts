@@ -26341,6 +26341,9 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
     admittedAtMs: child.admittedAtMs,
     ...(child.memoryShed ? { memoryShed: true } : {}),
   });
+  if (planLane && registered.prNumber !== undefined && registered.headSha !== undefined) {
+    rememberPlanLaneEvidence(registered.prNumber, registered.headSha);
+  }
   const done = child.settled.then(
     (value) => ({ status: "fulfilled" as const, value }),
     (reason: unknown) => ({ status: "rejected" as const, reason }),
