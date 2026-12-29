@@ -9,13 +9,14 @@ import type { Clock } from "#src/lib/clock.js";
 import { LEDGER_PROJECTOR_SCHEMA_VERSION } from "#src/lib/ledger-projector.js";
 import { openReadModel, type ReadModelDb } from "#src/lib/read-model-db.js";
 import { createReadModelTicker, threadViews, type ReadModelInstanceState, type ReadModelViewFactory, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import { READ_MODEL_STATUS_VIEW } from "#src/lib/views.js";
 import { switchViewsOn } from "#test/helpers/read-model-switches.js";
 
 const proof = "test/a-view-unit-s-measured-cost-survives-a-restart.test.ts";
 const key = (instance: string | null) => `view_cost:${JSON.stringify(["sample", instance])}`;
 type Context = ReadModelFixtureScope;
 
-function fixture(t: Context) {
+function fixture(t: Context, view = "sample") {
   const stateDir = readModelFixtureDir(t, "view-cost-restart");
   const instances = ["core", "site"].map((name) => {
     const ledgerDir = join(stateDir, name);
@@ -23,7 +24,7 @@ function fixture(t: Context) {
     writeFileSync(join(ledgerDir, "ledger.ndjson"), "");
     return { name, ledgerDir };
   });
-  switchViewsOn(stateDir, ["sample"], "shadow");
+  switchViewsOn(stateDir, [view], "shadow");
   let now = Date.parse("2026-10-11T12:00:00Z"), generation = 0;
   const clock: Clock = { now: () => now, date: () => new Date(now), iso: () => new Date(now).toISOString() };
   const advance = (ms: number) => void (now += ms);
@@ -39,7 +40,7 @@ function fixture(t: Context) {
     projector.start();
     const lane = (name: "fast" | "heavy") => {
       const builds: string[] = [], posts: ReadModelWorkerMessage[] = [];
-      const factory: ReadModelViewFactory = { name: "sample", perInstance: true, create: () => ({ name: "sample", perInstance: true, version: 1,
+      const factory: ReadModelViewFactory = { name: view, perInstance: true, create: () => ({ name: view, perInstance: true, version: 1,
         materialize: ({ instances: scoped }) => scoped.map(({ state }) => {
           builds.push(state.instance);
           advance(costs[state.instance] ?? 5);
@@ -324,4 +325,34 @@ test("W1-T18665 criterion 1: a cost store that cannot be read is named once, and
   next.fast.tick();
   assert.equal(next.fast.posts.filter((m) => m.type === "log" && m.step === "read_model.view_cost_read_failed").length, 1);
   assert.ok(next.fast.builds.includes("core") && next.fast.builds.includes("site"));
+});
+
+test("W1-T19839: a slow build of the status page leaves it on the lane that never sleeps, and any other view still moves", (t) => {
+  const costs = { core: 80, site: 5 };
+  for (const [view, moves] of [["sample", 1], [READ_MODEL_STATUS_VIEW, 0]] as const) {
+    const f = fixture(t, view), { fast } = f.start(costs);
+    fast.tick();
+    assert.equal(fast.posts.filter((m) => m.type === "view_lane" && m.heavy).length, moves, `${view} is handed to the lane that sleeps`);
+    for (let pass = 0; pass < 20; pass++) {
+      f.advance(500);
+      fast.tick();
+    }
+    assert.equal(fast.builds.filter((instance) => instance === "core").length > 1, moves === 0, `${view} is built again on the fast lane`);
+  }
+});
+
+test("W1-T19839: a status page remembered as slow is built on the lane that never sleeps after a start", (t) => {
+  const costs = { core: 80, site: 5 };
+  for (const [view, builtFast] of [["sample", false], [READ_MODEL_STATUS_VIEW, true]] as const) {
+    const f = fixture(t, view), first = f.start(costs);
+    first.fast.tick();
+    first.stop();
+    const next = f.start({ core: 5, site: 5 });
+    next.fast.tick();
+    f.advance(500);
+    next.fast.tick();
+    assert.equal(next.fast.builds.includes("core"), builtFast, `${view} on the fast lane`);
+    next.heavy.tick();
+    assert.equal(next.heavy.builds.includes("core"), !builtFast, `${view} on the lane that sleeps`);
+  }
 });
