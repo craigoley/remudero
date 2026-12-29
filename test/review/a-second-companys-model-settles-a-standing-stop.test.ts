@@ -309,3 +309,60 @@ test("W1-T19179: a ruling says how long its head waited for a judge that could b
   await judge(view(1), undefined, { handoff: "pr_open_yield" });
   assert.deepEqual(seen.filter((r) => r.step === "risk_judge.decision").map((r) => r.judge_waited_ms), [90_000, undefined]);
 });
+
+/** A stop that no fix round has seen yet. */
+const fresh = (n: number, over: Row = {}): Row[] => stopped(n, over).slice(0, 3);
+const UNSURE = { verdict: "low", confidence: 0.6, reasons: ["it could not see the caller"] };
+/** The passes of one stopped head, and what each fix round was told. */
+function rounds(h: ReturnType<typeof harness>) {
+  const told: string[][] = [];
+  const dispatchFix = ((_pr: unknown, evidence: { unmetCriteria?: Array<{ reason?: string }> }) => {
+    told.push((evidence.unmetCriteria ?? []).map((c) => String(c.reason)));
+  }) as unknown as SweepDeps["dispatchFix"];
+  let at = AT;
+  return { told, pass: () => h.pass(1, (at += 60_000), view(1), { dispatchFix }) };
+}
+
+test("W1-T19952: a low-risk stop is asked about before any fix round, and a false alarm is lifted without one", async (t) => {
+  const h = harness(t, fresh(1, UNSURE), [WRONG]);
+  const r = rounds(h);
+  assert.match(await r.pass(), /asked whether the fault is real, before a fix round/);
+  assert.deepEqual([labels(h).map(([label]) => label), h.armed], [["false_alarm"], []], "the pass that asks never merges");
+  await r.pass();
+  assert.deepEqual([r.told, h.armed, h.asked.length, h.closed], [[], [1], 1, []]);
+});
+
+test("W1-T19952: a fault that the second model confirms goes to the fix round with its place, and nothing is closed", async (t) => {
+  const h = harness(t, fresh(1, UNSURE), [REAL]);
+  const r = rounds(h);
+  await r.pass();
+  assert.deepEqual([labels(h).map(([label]) => label), h.closed, h.notes], [["confirmed"], [], []]);
+  await r.pass();
+  assert.equal(r.told.length, 1);
+  assert.match(r.told[0]![0]!, /src\/a\.ts:2: it retries for good/);
+  assert.match(r.told[0]![1]!, /it could not see the caller/);
+  assert.deepEqual([h.armed, h.asked.length], [[], 1]);
+});
+
+test("W1-T19952: with no usable answer the fix round starts on the next pass", async (t) => {
+  for (const replies of [[new Error("no room"), new Error("no room"), new Error("no room")], Array.from({ length: 5 }, () => "I can't tell")] as Reply[][]) {
+    const h = harness(t, fresh(1, UNSURE), replies);
+    const r = rounds(h);
+    await r.pass();
+    assert.deepEqual([labels(h).map(([label]) => label), r.told], [["unproven"], []]);
+    await r.pass();
+    assert.deepEqual([r.told.length, h.armed, h.closed], [1, [], []]);
+    assert.match(r.told[0]![0]!, /it could not see the caller/);
+  }
+});
+
+test("W1-T19952: a high-risk stop, and a pass with no second model, still go to the fix round first", async (t) => {
+  const high = harness(t, fresh(1), []);
+  const r = rounds(high);
+  await r.pass();
+  assert.deepEqual([r.told.length, high.asked.length, high.armed], [1, 0, []]);
+  const alone = harness(t, fresh(1, UNSURE), []);
+  const told: unknown[] = [];
+  await alone.pass(1, AT + 60_000, view(1), { settleStandingStop: undefined, dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"] });
+  assert.deepEqual([told.length, alone.armed], [1, []]);
+});
