@@ -51,6 +51,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "onColdExcluded reports unknown when excluded history overlaps the seven-day window or its extent is unreadable" },
   { file: "src/lib/dispatch-claim.ts", site: "ownRunIdsSince", cold: "refuses",
     reason: "onColdExcluded marks the read unread, and it throws" },
+  { file: "src/lib/worker-provider.ts", site: "applyClaudeRefusalHold", cold: "refuses",
+    reason: "an unread archive makes refusal history incomplete, so Claude capacity is unreadable" },
   { file: "src/lib/fix-routing-learner.ts", site: "onAcceptedRecord", cold: "full-history",
     reason: "the dispatch history and evidence reads: every archive, however old the dispatch, with no cold check" },
   { file: "src/lib/host-alarm-rows.ts", site: "readBackupRows", cold: "refuses",

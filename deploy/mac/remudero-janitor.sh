@@ -1061,6 +1061,9 @@ repair_alternates() {
   is_live "$repo" && return
   is_cwd_in "$repo"; [ "$?" = 1 ] || return
   is_open "$repo"; [ "$?" = 1 ] || return
+  # Authorise the attempt durably before the helper can rewrite alternates.
+  # Completion/reversion receipts below describe the outcome, not the decision.
+  if [ "$APPLY" = 1 ]; then log "DECIDED repair alternates: $repo"; fi
   while IFS= read -r line; do
     case "$line" in
       repaired:*|repair-reverted:*)

@@ -11700,6 +11700,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/ci-shard-admission\\.mjs$",
   // W1-T19753: decides that a failed ci-shard is main's failure and passes it.
   "^scripts/main-owns-red\\.mjs$",
+  // W1-T19930: decides whether the fast tests run again just past a date the pull request adds.
+  "^scripts/date-ahead\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
   "^scripts/expiring-fixture-census\\.mjs$",
@@ -14729,6 +14731,14 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
   const freshnessRefusal = reviewerCodePublicationRefusal(opts.state, opts.reviewerCodeFreshness);
   if (freshnessRefusal !== undefined) {
     const freshness = opts.reviewerCodeFreshness!;
+    const releaseClaim = freshness.status === "stale" && opts.retireOnSubjectChange !== undefined;
+    const claimKept = releaseClaim ? await releaseWithheldReviewClaim({
+      owner: opts.owner, repo: opts.repo, sha: opts.sha, taskId: opts.taskId, runId: opts.runId,
+      ledgerPath: opts.ledgerPath, withheld: freshnessRefusal,
+      claimLost: opts.claimLost ?? (async () => undefined), renewToken: opts.renewToken, lockOpts: opts.lockOpts,
+      io: { read: opts.fetchPublisher ? (args) => opts.fetchPublisher!(args) : undefined,
+        post: opts.retireOnSubjectChange?.post },
+    }) : undefined;
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -14737,6 +14747,8 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
       attempted_state: opts.state,
       evidence: opts.evidence,
       reason: freshnessRefusal,
+      ...(releaseClaim ? { claim_released: claimKept === undefined,
+        ...(claimKept === undefined ? {} : { claim_kept: claimKept }) } : {}),
       reviewer_code_freshness: freshness.status,
       ...(freshness.status === "unreadable"
         ? { reviewer_code_reason: freshness.reason,

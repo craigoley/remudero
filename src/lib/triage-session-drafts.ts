@@ -183,8 +183,17 @@ function writePassState(stateDir: string, state: PassState): void {
   renameSync(`${path}.${process.pid}.tmp`, path);
 }
 
+/** Older preflights rejected a failed reservation read; those persisted answers must be tried again. */
+function unreadReservation(reason: string | undefined): boolean {
+  if (reason === undefined) return false;
+  const header = "the plan preflight refused it: [task-id-existence] task-id-existence: FAILED -- the following added id(s) are HELD by a different reservation holder:";
+  if (!reason.startsWith(header) || reason.includes("; [") || reason.split("task-id-existence: FAILED --").length !== 2) return false;
+  const rows = reason.split("\n").filter((line) => /^ {2}[A-Z][A-Z0-9]*-T(?:[0-9]+[A-Za-z]?|<n>) -- /.test(line));
+  return rows.length > 0 && rows.every((line) => /^ {2}([A-Z][A-Z0-9]*-T(?:[0-9]+[A-Za-z]?|<n>)) -- holder unreadable \(could not (?:fetch|read) refs\/rmd-id\/\1\)/.test(line));
+}
+
 const mine = (repo: string) => ({ entry }: SessionDraftEntry): boolean =>
-  entry.status === "new" && (repoOfDraft(entry) ?? repo) === repo;
+  (entry.status === "new" || (entry.status === "rejected" && unreadReservation(entry.draft_outcome))) && (repoOfDraft(entry) ?? repo) === repo;
 
 /** Whether a draft waits that this host has not tried since main last moved, or whose last try is old enough to repeat. */
 export async function sessionDraftsDue(p: Pick<SessionDraftPorts, "stateDir" | "stateRoot" | "repo" | "destination" | "git" | "clock">): Promise<boolean> {
@@ -234,7 +243,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
     if (open.length > 0 || accepted.length > 0) {
       const tasksOf = (text: string): Task[] => parseTasksFromYaml(text, "a waiting task file", undefined, {}, "preserve-external");
       const setAside = setAsideTaskFiles(p.stateRoot, SESSION_DRAFT_ORIGIN);
-      const refusedFor = (id: string) => setAside.find((f) => f.origin === `${SESSION_DRAFT_ORIGIN}${id}`);
+      const refusedFor = (id: string) => setAside.find((f) => f.origin === `${SESSION_DRAFT_ORIGIN}${id}` && !unreadReservation(f.reason));
       const recalled = accepted.filter(({ entry }) => refusedFor(entry.id) !== undefined);
       if (open.length === 0 && recalled.length === 0) return;
       let catalog: Plan;
