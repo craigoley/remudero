@@ -1,6 +1,8 @@
 // OBSERVED 2026-12-29: merge conflicts cost under 1% of all fix time in a week, and the gardener that watched only them filed four
 // tasks in three months, none of which was built. The CI friction gardener prices each conflicted file beside every other cause.
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   ciFrictionCauseKey, ciFrictionLadder, ciFrictionPaybackMinutes, ciFrictionRoundsFromLedger, ciFrictionShardYaml, conflictedFilePaths, gitCiFrictionOwnerSearch,
@@ -9,10 +11,9 @@ import {
 import { conflictRemedyFile, type CiFrictionRemedyTask, type OwnerSearch } from "#src/lib/ci-friction-remedy.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { REGISTERED_GARDEN_NAMES } from "#src/lib/garden-registry.js";
+import { machineShardFilingRefusal } from "#src/lib/machine-filing.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { dirname, join } from "node:path";
-import { mkdirSync, writeFileSync } from "node:fs";
 
 const NOW = Date.parse("2026-12-29T12:00:00Z");
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
@@ -104,6 +105,12 @@ test("W1-T19903: a filed conflict names the scripts that open the file and presc
   assert.match(yaml, /files:\n\s+- scripts\/shared-list\.json\n\s+- scripts\/shared-list-check\.mjs\n\s+- test\//);
   assert.match(yaml, /unit test: W1-T9: two branches that each add an entry merge without a conflict/);
   assert.match(yaml, /NO REMEDY IS PRESCRIBED/);
+  const exists = (path: string) => [DATA, READER, "docs/log.md"].includes(path);
+  assert.equal(machineShardFilingRefusal(yaml, "plan/tasks.d/W1-T9.yaml", { pathExists: exists }), undefined, "the plan's admission takes it");
+  const prose = yaml.replaceAll(DATA, "docs/log.md");
+  assert.equal(machineShardFilingRefusal(prose, "plan/tasks.d/W1-T9.yaml", { pathExists: exists }), undefined, "also for a data file outside the code folders");
+  assert.match(machineShardFilingRefusal(prose.replace("    - docs/log.md\n", "    - docs/log.md\n    - docs/other.md\n"), "plan/tasks.d/W1-T9.yaml",
+    { pathExists: (path) => exists(path) || path === "docs/other.md" }) ?? "", /machine-filing-admission/, "and for no other file there");
 
   const repo = gitRepo({ scope: t });
   for (const [path, text] of [[DATA, "[]\n"], [READER, SEARCH.readSource!(READER)!], ["src/lib/names.ts", SEARCH.readSource!("src/lib/names.ts")!]] as const) {
