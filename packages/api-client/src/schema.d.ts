@@ -9512,10 +9512,20 @@ export interface paths {
   "/v1/i/{instance}/inbox": {
     get: {
       responses: {
-          "200": (InboxResult) & ({
+          "200": ((InboxResult) & ({
             repository: string;
             instance: string;
-          });
+            contract: "read-write" | "read-only";
+          })) | ((InboxSectionResult) & ({
+            repository: string;
+            instance: string;
+            contract: "read-write" | "read-only";
+          }));
+          "400": undefined;
+          "401": Error;
+          "403": Error;
+          "409": undefined;
+          "502": undefined;
           "503": undefined;
         };
     };
@@ -9580,6 +9590,7 @@ export interface paths {
             instance: string;
             contract: "read-write" | "read-only";
           });
+          "409": undefined;
           "503": undefined;
         };
     };

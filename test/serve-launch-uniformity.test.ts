@@ -41,7 +41,7 @@ const CANONICAL_ARGS = '{ args: ["--no-sandbox"] }';
  * newly added suite is covered the day it lands. */
 function browserLaunchingSuites(): string[] {
   const tracked = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "--", "test/*.test.ts"], {
-    encoding: "utf8",
+    encoding: "utf8", maxBuffer: 1 << 28,
   });
   return tracked
     .split("\n")
