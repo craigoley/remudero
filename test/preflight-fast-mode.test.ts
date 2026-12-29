@@ -342,7 +342,7 @@ test("W1-T19619 criterion 1: the sandbox fast profile is distinct from the §5C 
   assert.match(profile.scope, /plan-PR and pre-dispatch task-linter obligations/);
 
   const f = sandboxFastFixture(t);
-  const passed = runPreflightFast(f.dir, { repository: SANDBOX_REPOSITORY });
+  const passed = runPreflightFast(f.dir, { spawn: recordingSpawn().spawn, repository: SANDBOX_REPOSITORY });
   assert.equal(passed.ok, true);
   assert.match(passed.steps[0]!.detail, /PASS — node --check over 2 scripts/);
   assert.ok(passed.steps[0]!.detail.includes(profile.scope));
@@ -357,13 +357,14 @@ test("W1-T19619 criterion 1: the sandbox fast profile is distinct from the §5C 
     "the checkout's origin selects the scoped profile and its scope reaches the command's report");
 
   writeFileSync(join(f.dir, "scripts/lib/argv.mjs"), "export {;\n");
-  const failed = runPreflightFast(f.dir, { repository: SANDBOX_REPOSITORY });
+  const bad = recordingSpawn({ "scripts/lib/argv.mjs": { status: 1, stderr: "SyntaxError" } });
+  const failed = runPreflightFast(f.dir, { spawn: bad.spawn, repository: SANDBOX_REPOSITORY });
   assert.equal(failed.ok, false);
   assert.match(failed.steps[0]!.detail, /1 of 2 scripts failed node --check/);
   assert.ok(failed.steps[0]!.detail.includes(profile.scope));
 
   const empty = gitRepo({ kind: "sandbox-fast-scope-empty", scope: t });
-  const skipped = runPreflightFast(empty.dir, { repository: SANDBOX_REPOSITORY });
+  const skipped = runPreflightFast(empty.dir, { spawn: recordingSpawn().spawn, repository: SANDBOX_REPOSITORY });
   assert.equal(skipped.ok, true);
   assert.match(skipped.steps[0]!.detail, /SKIPPED — no scripts\/ directory/);
   assert.ok(skipped.steps[0]!.detail.includes(profile.scope));
