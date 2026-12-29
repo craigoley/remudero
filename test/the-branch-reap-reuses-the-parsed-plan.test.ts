@@ -42,7 +42,7 @@ test("W1-T6590: a branch reap reuses the parsed plan", async (t) => {
     const code = await reapBranchesCommandAsync([], {
       exec: corpus, root, quiet: true, ledgerPath, ...(plan ? { plan } : {}),
       loadPlan: () => { reads++; return parsed(); },
-      readMergeCreditedTaskIds: () => ({ credited: new Set<string>(), filesRead: 1, complete: true, budgetExhausted: false }),
+      readMergeCreditedTaskIds: async () => ({ credited: new Set<string>(), filesRead: 1, complete: true, budgetExhausted: false }),
     });
     return { code, reasons: reapReasons(ledgerPath) };
   };

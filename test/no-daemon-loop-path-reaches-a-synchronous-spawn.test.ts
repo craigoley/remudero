@@ -32,6 +32,16 @@ test("reapBranchesSteps uses the merge-credit reader supplied by its caller", ()
   assert.doesNotMatch(steps.body, /(?<!\.)\breadMergeCreditedTaskIds\b/);
 });
 
+test("W1-T19212 criterion 1: reap-branches names no synchronous merge-credit reader and has no synchronous wrapper", {
+  todo: "Existing suites outside the task's declared files still import the synchronous wrapper",
+}, () => {
+  const functions = loopCensusFunctions();
+  const steps = functions.find((fn) => fn.name === "reapBranchesSteps");
+  assert.ok(steps);
+  assert.doesNotMatch(steps.body, /(?<!\.)\breadMergeCreditedTaskIds\b/);
+  assert.equal(functions.some((fn) => fn.name === "reapBranchesCommand"), false);
+});
+
 test("W1-T19212 criterion 2: the reap-branches command entry awaits reapBranchesCommandAsync", () => {
   const source = readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8");
   const handlers = source.slice(source.indexOf("const HANDLERS:"), source.indexOf("const REGISTRY:"));

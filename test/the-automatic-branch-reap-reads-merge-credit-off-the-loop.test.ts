@@ -174,37 +174,47 @@ test("W1-T13325 criterion 5: the synchronous command still reads credit with the
   assert.deepEqual(counts, { rotationReads: 2, gunzips: 2 }, "both archives were read on the caller's stack");
 });
 
-test("the reap-branches CLI entry resolves the async driver's usage error", async (t) => {
-  t.mock.method(console, "error", () => {});
-  const handler = HANDLERS.get("reap-branches");
-  assert.ok(handler);
-  const result = handler(["--force"]);
-  assert.ok(result instanceof Promise);
-  assert.equal(await result, 2);
-});
-
 test("W1-T19212 criterion 3: the async driver keeps and reasons the same fixture branches as before", async (t) => {
-  const fixture = corpus(t);
-  const opts = commandOpts(fixture);
-  const stale = "unnamed-topic", landed = "landed-topic";
-  const exec = (cmd: string, args: string[]): string => {
-    const answer = opts.exec(cmd, args);
-    if (args[0] === "ls-remote" && args.includes("--heads")) {
-      return `${answer}\nc1\trefs/heads/${stale}\nc2\trefs/heads/${landed}`;
-    }
-    if (args.includes("--merged=origin/main")) return `${answer}\norigin/${landed}`;
-    if (args[0] === "for-each-ref") return `${answer}\norigin/${stale}\tc1\t${TIP_S}\norigin/${landed}\tc2\t${TIP_S}`;
-    return answer;
-  };
-  const counts = await countingSyncReads(async () => {
-    const code = await reapBranchesCommandAsync(["--prune"], { ...opts, exec });
-    assert.equal(code, 0);
+  await t.test("the CLI uses the async entry point", async (sub) => {
+    sub.mock.method(console, "error", () => {});
+    const handler = HANDLERS.get("reap-branches");
+    assert.ok(handler);
+    const result = handler(["--force"]);
+    assert.ok(result instanceof Promise);
+    assert.equal(await result, 2);
   });
-  assert.deepEqual(reported(fixture), { ...CREDIT_READ, held: [...NAMES, stale].sort() });
-  const rows = readLedgerLines(fixture.path);
-  const reasons = rows.find((row) => row.step === "branch_reap.dry_run")?.reasons as Record<string, string>;
-  assert.equal(reasons[stale], "no_pr_ever");
-  assert.equal(reasons[landed], "tip_in_main");
-  assert.deepEqual(rows.find((row) => row.step === "branch_reap.pruned")?.deleted_branches, [landed]);
-  assert.deepEqual(counts, { rotationReads: 0, gunzips: 0 });
+
+  const stale = "unnamed-topic", landed = "landed-topic";
+  for (const [name, driver] of [["former CLI driver", reapBranchesCommand], ["async driver", reapBranchesCommandAsync]] as const) {
+    await t.test(name, async (sub) => {
+      const fixture = corpus(sub);
+      const opts = commandOpts(fixture);
+      const deletes: string[][] = [];
+      const exec = (cmd: string, args: string[]): string => {
+        const answer = opts.exec(cmd, args);
+        if (args[0] === "ls-remote" && args.includes("--heads")) {
+          return `${answer}\nc1\trefs/heads/${stale}\nc2\trefs/heads/${landed}`;
+        }
+        if (args.includes("--merged=origin/main")) return `${answer}\norigin/${landed}`;
+        if (args[0] === "for-each-ref") return `${answer}\norigin/${stale}\tc1\t${TIP_S}\norigin/${landed}\tc2\t${TIP_S}`;
+        const deleteAt = args.indexOf("--delete");
+        if (cmd === "git" && args[0] === "push" && deleteAt !== -1) deletes.push(args.slice(deleteAt + 1));
+        return answer;
+      };
+
+      const counts = await countingSyncReads(async () => {
+        assert.equal(await driver(["--prune"], { ...opts, exec }), 0);
+      });
+      assert.deepEqual(reported(fixture), { ...CREDIT_READ, held: [...NAMES, stale].sort() });
+      const rows = readLedgerLines(fixture.path);
+      const reasons = rows.find((row) => row.step === "branch_reap.dry_run")?.reasons as Record<string, string>;
+      assert.equal(reasons[stale], "no_pr_ever");
+      assert.equal(reasons[landed], "tip_in_main");
+      assert.deepEqual(deletes, [[landed]]);
+      assert.deepEqual(rows.find((row) => row.step === "branch_reap.pruned")?.deleted_branches, [landed]);
+      assert.deepEqual(counts, driver === reapBranchesCommandAsync
+        ? { rotationReads: 0, gunzips: 0 }
+        : { rotationReads: 2, gunzips: 2 });
+    });
+  }
 });
