@@ -12236,6 +12236,18 @@ export function ciShardRedNamingNoOwnedFile(
   return first;
 }
 
+/** {@link ciShardRedNamingNoOwnedFile}, unless main passed that same check in its newest finished run: main then has no such
+ *  error, so the pull request caused it. Main's own state is not asked alone, because it reads undetermined while its head still
+ *  runs. MEASURED 2026-12-24..29: six pull requests were held on seven heads; #25242 waited over 70 minutes on its own error. */
+export function unownedShardRedMainMayShare(
+  failures: readonly CiFailure[], changedFiles: readonly string[] | undefined, main: MainLatestRun | undefined,
+): { check: string; path: string } | undefined {
+  if (main?.state === "green") return undefined;
+  const red = ciShardRedNamingNoOwnedFile(failures, changedFiles);
+  if (red === undefined || main === undefined) return red;
+  return main.observedChecks?.includes(red.check) === true && !main.failingChecks.includes(red.check) ? undefined : red;
+}
+
 /** The rollup a still-pending PR's evidence is read from: each red required check, plus the matrix
  *  checks of every red aggregator among them, so the failing shard's own log is the one read. */
 export function earlyRedEvidenceRollup<T extends RollupCheckEntry>(
@@ -35589,8 +35601,8 @@ async function runSweepPinned(
               }
               // W1-T15123: a ci-shard tsc red naming only files this PR did not change is not the PR's own red — a fix round cannot touch the
               // named file, so it would spend a strike on nothing. One row per head names the check and the unowned path; no round opens.
-              // While main is green its types check, so this PR broke that file: its own red, which a fix round can repair.
-              const unownedShardRed = isBlockedCi(pr) && mainLatestRun?.state !== "green" ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
+              // Where main's newest finished run passed that same check, this PR broke the file: its own red, which a fix round can repair.
+              const unownedShardRed = isBlockedCi(pr) ? unownedShardRedMainMayShare(ciFailuresForFix, pr.changedFiles, mainLatestRun) : undefined;
               if (unownedShardRed !== undefined) {
                 if (!ledgerLines.some((line) => line.step === CI_SHARD_UNOWNED_RED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
                     line.check_name === unownedShardRed.check)) {
