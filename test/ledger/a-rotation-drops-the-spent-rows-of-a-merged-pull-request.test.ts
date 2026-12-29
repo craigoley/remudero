@@ -58,6 +58,8 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
   row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
   row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
+  row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
+  row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
 ];
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });

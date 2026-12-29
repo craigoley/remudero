@@ -433,8 +433,7 @@ function publishOwner(path: string, owner: AdmissionOwner): boolean {
 
 /**
  * Records one gap per repo, trial and gap kind in the local sidecar, once, even under competing writers.
- * Recording is NOT filing: a task exists only once the opportunity intake's triage has produced one (benchmark-readiness-intake.ts).
- * `repo` is the GitHub identity of the checkout that observed the gap; the reader refuses a record that lacks it or names another.
+ * The sidecar records the observation. `repo` identifies the GitHub checkout that observed the gap.
  *
  * Admission is a chain of exclusively-published owner files (`<hash>.<n>.owner`) beside the sidecar. The writer that publishes the
  * next generation is the only one that may append; a later writer that finds the key already recorded reports `already-recorded`,
