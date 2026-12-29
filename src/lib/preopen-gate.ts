@@ -22,9 +22,10 @@
  * A typecheck blocked by a build-info write can recover when the compiler exits successfully in the same sandbox.
  */
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
@@ -44,7 +45,7 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope } from "./untrusted-envelope.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
-import { RMD_TMP_PREFIX } from "./tmp.js";
+import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
 import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
@@ -301,10 +302,15 @@ const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)
 
 /** A failed assertion as node:assert, vitest and jest print it. Only a product's own step is asked: core's steps never run its tests. */
 const FAILED_ASSERTION = /^\s*AssertionError\b|\bERR_ASSERTION\b/m;
+/** The test runner's own count of failed tests: Vitest's "Tests  2 failed", node:test's "# fail 2". */
+const FAILED_TESTS = /^\s*Tests\s+[1-9]\d* failed\b|^(?:#|\u2139) fail [1-9]\d*\s*$/m;
+/** Vitest's warning that it runs on without its module cache. The tests did run, so the errno in it says nothing about the step. */
+const VITEST_CACHE_WARNING = /\bfsModuleCache is enabled, but its directory\b/;
 
-/** Whether a product's step ran and an assertion in it failed. That is the build's, whatever else the output names. */
-function projectAssertionFailed(name: string, detail: string): boolean {
-  return name.startsWith("project:") && !DID_NOT_RUN.test(detail) && FAILED_ASSERTION.test(detail);
+/** Whether a product's step ran and a test in it failed. That is the build's, whatever else the output names. */
+function projectTestFailed(name: string, output: string): boolean {
+  const detail = stripVTControlCharacters(output);
+  return name.startsWith("project:") && !DID_NOT_RUN.test(detail) && (FAILED_ASSERTION.test(detail) || FAILED_TESTS.test(detail));
 }
 
 /**
@@ -318,11 +324,13 @@ export function gateStepIsEnvironment(detail: string): boolean {
 }
 
 /** The line {@link gateStepIsEnvironment} answers from, or undefined when the step is the build's own. */
-function environmentLineOf(detail: string): string | undefined {
+function environmentLineOf(output: string): string | undefined {
+  const detail = stripVTControlCharacters(output);
   if (TS_DIAGNOSTIC.test(detail)) return undefined;
   const lines = detail.split("\n");
   if (DID_NOT_RUN.test(detail)) return lines[0];
   return lines.find((line) => CLAIMS_NOT_RUN.test(line)) ?? lines.find((line) => SANDBOX_START.test(line)) ?? lines.find((line) => {
+    if (VITEST_CACHE_WARNING.test(line)) return false;
     const paths = line.match(/(?:\/|(?:\.\/)?node_modules\/)[^\s'"`,;:)\]}]+/g) ?? [];
     const sandboxPath = paths.some((path) => within(path, HARNESS_ROOT.replace(/\/$/, "")) || within(path, "/tmp") || SANDBOX_PATH.test(path));
     const runtimeFailure = /(?:failed|failure|error|cannot|unable)/i.test(line) && /\b(?:swc|tsx)\b/i.test(line) && /\b(?:cache|ipc|listen|pipe)\b/i.test(line);
@@ -950,7 +958,7 @@ export function defaultRunGate(
   const deadlineAt = startedAt + backstopMs;
   const harnessRoot = containment.harnessRoot ?? HARNESS_ROOT;
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}preopen-gate-home-`));
-  const cleanup = () => rmSync(home, { recursive: true, force: true });
+  const cleanup = () => dropGateHome(home);
   const run = (sandbox: GateContainment): Promise<GateRun> => {
     if (sandbox.mode !== "sandboxed") return Promise.resolve({ exitCode: null, error: `the gate could not be contained: ${sandbox.reason}`, containment: "unmeasured" });
     const summaryFile = join(home, GATE_SUMMARY_NAME);
@@ -1062,7 +1070,7 @@ export function readGateSummary(
         lintPlanMergeBase = /^rmd lint-plan: \d+ task\(s\) checked \(\d+ new\/changed vs origin\/main at merge-base ([a-f0-9]{12})\)/m.exec(s.detail)?.[1];
       }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (name !== "project:unavailable" && !projectAssertionFailed(name, s.detail)) {
+      else if (name !== "project:unavailable" && !projectTestFailed(name, s.detail)) {
         const line = environmentLineOf(s.detail);
         if (line !== undefined) {
           environmentSteps.push(name);

@@ -7,7 +7,7 @@ import { appendLedger, blockerClearedRow } from "#src/lib/ledger.js";
 import type { ParkedPrHost } from "#src/lib/parked-pr-remedy.js";
 import { postReviewPending, postReviewStatusGuarded, reviewInputDigest, type ReviewVerdict } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY, NOTHING_FAILED_RERUN, nothingFailedAt, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, NOTHING_FAILED_RERUN, nothingFailedAt, runSweep, runSweepLightPass, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 
 // PR 170 of the Word Isles repository, 2026-12-23: every check was green and its review ended capped (no proof could run).
 // The parked-PR lane recorded "the review runs again" and started nothing, and five minutes later the strike ladder asked
@@ -83,9 +83,9 @@ async function fixture(t: TestContext, over: Partial<OpenPrView> = {}) {
       probeFreshness: async () => ({ status: "fresh", codeSha: "fresh-code", originMainSha: "fresh-code", advance: "none" }) },
   } as unknown as SweepDeps;
   const rows = () => readLedgerLines(ledgerPath);
-  const pass = async (view: Partial<OpenPrView> = {}) => {
+  const pass = async (view: Partial<OpenPrView> = {}, sweep: typeof runSweep | typeof runSweepLightPass = runSweep) => {
     clock.now += 45 * MIN;
-    await runSweep([{ ...pr, ...view }], deps, DEFAULT_SWEEP_POLICY);
+    await sweep([{ ...pr, ...view }], deps, DEFAULT_SWEEP_POLICY);
     const row = rows().findLast((line) => line.step === "sweep.disposed" && line.pr_number === pr.prNumber);
     assert.ok(row);
     return row;
@@ -140,4 +140,34 @@ test("W1-T18106 criterion 4: invariant:a-real-failure-is-still-rebuilt — a red
     progressEscalation: { judged: true, reason: "judged" } } as unknown as Partial<OpenPrView>);
   for (let i = 0; i < 2 && red.calls.closed.length === 0; i++) await red.pass();
   assert.ok(red.calls.closed.length > 0, "a red pull request with its rounds spent is still closed for a rebuild");
+});
+
+test("W1-T19876 criterion 1: a light pass starts the one review again that it asked for", async (t) => {
+  const f = await fixture(t);
+  await f.cappedReview("review-first");
+  await f.pass({}, runSweepLightPass);
+  const started = await f.pass({}, runSweepLightPass);
+  assert.equal(started.acted, true, String(started.stand_down_reason));
+  assert.equal(f.calls.reviewed, 1, "the review runs without a full pass");
+});
+
+test("W1-T19876 criterion 2: the review a light pass runs again is still the only one for its head", async (t) => {
+  const f = await fixture(t);
+  await f.cappedReview("review-first");
+  for (let i = 0; i < 6; i++) await f.pass({}, runSweepLightPass);
+  assert.equal(f.calls.reviewed, 1);
+  assert.equal(f.rows().filter((row) => row.step === "sweep.review_requeued").length, 1);
+  assert.deepEqual(f.calls.closed, []);
+});
+
+test("W1-T19876 criterion 3: a light pass starts no such review on a draft, a plan filing, a red check or a conflict", async (t) => {
+  for (const over of [{ isDraft: true }, { isPlanFiling: true }, { checksState: "red", ciFailures: [{ name: "build", logTail: "broken" }] },
+    { mergeable: false, mergeState: "dirty" }] as Partial<OpenPrView>[]) {
+    const f = await fixture(t);
+    await f.cappedReview("review-first");
+    await f.pass({}, runSweepLightPass);
+    assert.equal(f.rows().some((row) => row.step === "sweep.review_requeued"), true, "control: the review was asked for");
+    await f.pass(over, runSweepLightPass);
+    assert.equal(f.calls.reviewed, 0, JSON.stringify(over));
+  }
 });
