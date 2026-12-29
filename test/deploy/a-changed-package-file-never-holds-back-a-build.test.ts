@@ -1,6 +1,7 @@
 // W1-T7813: OBSERVED 2026-12-24. A merge changed one script line in core's package.json. The shared checkout could not be refreshed,
 // because a retrospective still borrowed its packages, so core refused 14 builds in a row while up to 8 were allowed to run.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,8 @@ import { test, type TestContext } from "node:test";
 
 import { hashInstallInputs, installHashMarkerPath, installHoldsLockedPackages, lockedPackagesHash } from "#src/lib/install-hash.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { worktreeAdd, worktreeAddAsync, WorktreeNodeModulesRefusedError } from "#src/lib/worker.js";
+import { ensureEngineTree, listEngines } from "#src/lib/engine-tree.js";
+import { linkWorktreeNodeModules, worktreeAdd, worktreeAddAsync, WorktreeNodeModulesRefusedError } from "#src/lib/worker.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
 
 type Packages = Record<string, Record<string, unknown>>;
@@ -159,4 +161,43 @@ test("W1-T7813: a build that needs other package versions gets its own set, inst
   assert.notEqual(own, f.shared);
   assert.equal(realpathSync(join(own, "@remudero", "client")), join(f.repoDir, "packages", "client"));
   assert.deepEqual(readdirSync(join(own, "@remudero")), ["client"], "a path outside the repository is never linked");
+});
+
+/** A checkout of moved main with no packages of its own, and what linking the shared ones to it answered. */
+function linkedToMovedMain(t: TestContext, main: Main) {
+  const f = movedMain(t, main);
+  const tree = f.tree("bare");
+  execFileSync("git", ["-C", f.repoDir, "worktree", "add", "-q", "--detach", tree, "origin/main"]);
+  const warnings: string[] = [];
+  return { ...f, tree, warnings, link: () => linkWorktreeNodeModules(f.repoDir, tree, { warn: (line) => { warnings.push(line); } }) };
+}
+
+test("a changed script in package.json still links as the same packages", (t) => {
+  const f = linkedToMovedMain(t, { scripts: { "census:new": "true" }, typescript: "7.0.2" });
+  assert.notEqual(hashInstallInputs(f.tree), hashInstallInputs(f.repoDir), "the install inputs do differ");
+  assert.equal(f.link(), "linked");
+  assert.equal(linked(f.tree), f.shared);
+  assert.deepEqual(f.warnings, []);
+});
+
+test("other package versions, and a lock file nobody can read, still link as a mismatch", (t) => {
+  const other = linkedToMovedMain(t, { scripts: {}, typescript: "7.1.2" });
+  assert.equal(other.link(), "linked-lockfile-mismatch");
+  assert.equal(other.warnings.length, 1);
+
+  const torn = linkedToMovedMain(t, { scripts: { "census:new": "true" }, typescript: "7.0.2" });
+  writeFileSync(join(torn.tree, "package-lock.json"), "{ torn");
+  assert.equal(torn.link(), "linked-lockfile-mismatch");
+});
+
+test("an engine is published after a merge that changed only a script in package.json", async (t) => {
+  const f = movedMain(t, { scripts: { "census:new": "true" }, typescript: "7.0.2" });
+  const sha = execFileSync("git", ["-C", f.repoDir, "rev-parse", "origin/main"], { encoding: "utf8" }).trim();
+  const hash = "b".repeat(64);
+  const state = join(f.root, "state");
+  const built = await ensureEngineTree(state, sha, hash, {
+    repoDir: f.repoDir, storeRoot: join(f.root, "store"), materialize: () => ({ outcome: "hit", hash }),
+  });
+  assert.equal(built.kind, "built", JSON.stringify(built));
+  assert.equal(listEngines(state)[0]?.sha, sha);
 });

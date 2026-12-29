@@ -256,7 +256,8 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
-import { importClosureAt } from "./lib/import-closure.js";
+import { createTurnLine } from "./lib/turn-line.js";
+import { IMPORT_GRAPH_WAIT_MS, importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -419,7 +420,7 @@ import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
-import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenOwnPaceHolds, gardenPacingDueAsync, gardenRowIsFinding, lowYieldGardenPass, OWN_PACE_GARDENS, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
@@ -1429,10 +1430,10 @@ import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, observeSe
 import { collectPrOwnerReceipts, matchRecoveryReceipt, readPrOwnerLedgerProjection, type PrOwnerLedgerProjection } from "./lib/pr-owner-ledger.js";
 import {
   decideStaleFixDispatchRecovery,
+  staleFixDispatchCwdCensus,
   staleFixDispatchShadowInputs,
   withStaleFixDispatchShadow,
   type StaleFixDispatchShadow,
-  readStaleFixDispatchCwdCensus,
 } from "./lib/stale-fix-dispatch-recovery.js";
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
@@ -1806,7 +1807,7 @@ import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.j
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
 import { redactProofOutput } from "./lib/proofExecutor.js";
-import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, type DiffAnchorFileReader, diffAnchor, removedLineAbsentCriterion, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
@@ -2615,7 +2616,11 @@ export function readyDraftViaGh(
     });
 }
 
-let baseReproductionQueue: Promise<void> = Promise.resolve();
+/** One test file, its tree's setup included, runs at a time across every probe of this process. A probe asks for a turn per file,
+ *  so a long request goes to the end of the line after each file and a short one waits for one file, never for a whole list. */
+const baseProbeTurn = createTurnLine();
+/** The probe trees in use: two requests on one main may be under way together, each in its own tree. */
+const baseProbeTrees = new Set<string>();
 const baseReproductionHostCache = createSizedMemo<string, BaseProbeFile>();
 
 export function buildBaseReproductionProbe(
@@ -2642,21 +2647,31 @@ export function buildBaseReproductionProbe(
 ): NonNullable<SweepDeps["reproduceFailingTestsOnMain"]> {
   return (pr, candidates, mainSha) => {
     const files = [...new Set(candidates.filter((file) => file.endsWith(".test.ts")))];
-    const pending = baseReproductionQueue.then(async () => {
+    const probe = async () => {
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
       if (!deps.fresh) {
-        const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
+        const cache = await baseProbeTurn(async () =>
+          deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath)));
         for (const file of files) {
           const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
           if (cached) results.set(file, { ...cached, cached: true });
         }
       }
       const missing = files.filter((file) => !results.has(file));
-      if (missing.length === 0) return files.map((file) => results.get(file)!);
-      let worktreePath = join(worktreesDir(config),
+      // One file that still fails on the trial merge already refuses the refresh, so the files after it are not run. Each says
+      // so in its own row and is not cached: it has no outcome to reuse. Main's own probe names every red, so it runs them all.
+      const failedOnMerge = () => deps.merge ? files.find((file) => results.get(file)?.outcome === "fails") : undefined;
+      const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
+        cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
+      if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
+      const plainTree = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
+      let ownTree = plainTree;
+      for (let next = 2; baseProbeTrees.has(ownTree); next += 1) ownTree = `${plainTree}-${next}`;
+      baseProbeTrees.add(ownTree);
+      let worktreePath = ownTree;
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
       let setupError: string | undefined;
@@ -2672,40 +2687,49 @@ export function buildBaseReproductionProbe(
       const unreadable = (file: string, detail: { reason: string }): BaseProbeFile =>
         ({ file, outcome: "unrunnable", duration_ms: clock.now() - started, cached: false, reason: boundedBaseProbeReason(detail.reason) });
       try {
-        timeoutMs = checkProofTimeoutMs(deps.timeout);
-        await mkdirAsync(worktreesDir(config), { recursive: true });
-        if (existsSync(worktreePath)) {
-          await remove(worktreePath, { recursive: true, force: true });
-          await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], timeoutMs);
-        }
-        await buildBaseProofDir([], repoDir, {
-          detachedAsync: { path: worktreePath, revision: mainSha, run: (args) => git(["-C", repoDir, ...args], timeoutMs!) },
-        }).pendingCheckout;
-        created = true;
-        if (deps.merge) {
-          // W1-T8396: the head the trial merge needs — fetched only when this checkout lacks it — merged into
-          // the probe tree through the hardened leaf pinned to that tree.
-          const treeGit = deps.treeGit ?? ((tree: string, args: string[], timeout: number) =>
-            hostWorktreeGitAsync(tree, args, { stdio: "ignore", timeout, killSignal: "SIGKILL", maxBuffer: 1 << 26 }));
-          const present = await treeGit(worktreePath, ["cat-file", "-e", `${pr.headSha}^{commit}`], timeoutMs).then(() => true, () => false);
-          if (!present) await treeGit(worktreePath, ["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`], timeoutMs);
-          await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
-            "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], timeoutMs);
-        }
-        let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
-        if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
-          // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
-          // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
-          const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
-          await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
-          worktreePath = own;
-          await remove(join(worktreePath, "node_modules"), { force: true });
-          if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
-        }
-        if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
+        const limitMs = timeoutMs = checkProofTimeoutMs(deps.timeout);
         const read = deps.readFile ?? readFileAsync;
-        await read(join(worktreePath, "node_modules", "tsx", "package.json"));
-        for (const file of missing) {
+        // Made in the turn of the first file this request runs, so a request that another one answers in full makes no tree.
+        const makeTree = async (): Promise<void> => {
+          await mkdirAsync(worktreesDir(config), { recursive: true });
+          if (existsSync(worktreePath)) {
+            await remove(worktreePath, { recursive: true, force: true });
+            await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], limitMs);
+          }
+          await buildBaseProofDir([], repoDir, {
+            detachedAsync: { path: worktreePath, revision: mainSha, run: (args) => git(["-C", repoDir, ...args], limitMs) },
+          }).pendingCheckout;
+          created = true;
+          if (deps.merge) {
+            // W1-T8396: the head the trial merge needs — fetched only when this checkout lacks it — merged into
+            // the probe tree through the hardened leaf pinned to that tree.
+            const treeGit = deps.treeGit ?? ((tree: string, args: string[], timeout: number) =>
+              hostWorktreeGitAsync(tree, args, { stdio: "ignore", timeout, killSignal: "SIGKILL", maxBuffer: 1 << 26 }));
+            const present = await treeGit(worktreePath, ["cat-file", "-e", `${pr.headSha}^{commit}`], limitMs).then(() => true, () => false);
+            if (!present) await treeGit(worktreePath, ["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`], limitMs);
+            await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
+              "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], limitMs);
+          }
+          let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+          if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
+            // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
+            // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
+            const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
+            await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: limitMs, killSignal: "SIGKILL" });
+            worktreePath = own;
+            await remove(join(worktreePath, "node_modules"), { force: true });
+            if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
+          }
+          if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
+          await read(join(worktreePath, "node_modules", "tsx", "package.json"));
+        };
+        let treeMade = false;
+        const probeFile = async (file: string): Promise<void> => {
+          // Another request on the same commit may have answered this file while this one waited for its turn.
+          const known = deps.fresh ? undefined : baseReproductionHostCache.get(key(file));
+          if (known) return void results.set(file, { ...known, cached: true });
+          if (!treeMade) await makeTree();
+          treeMade = true;
           const fileStarted = clock.now();
           try {
             await read(join(worktreePath, file));
@@ -2713,22 +2737,23 @@ export function buildBaseReproductionProbe(
             results.set(file, (error as NodeJS.ErrnoException)?.code === "ENOENT"
               ? { file, outcome: "absent", duration_ms: clock.now() - fileStarted, cached: false }
               : unreadable(file, { reason: String(error) }));
-            continue;
+            return;
           }
           try {
             const run = async () => {
               const proof = parseWhitelistedProof(`unit test: ${file}`);
               if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
-              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
+              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, limitMs, undefined, {
                 refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
               });
             };
             const first = await run();
-            // CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second run that
-            // gives no answer leaves the first one standing and says why.
+            // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
+            // run that gives no answer leaves the first one standing and says why. W1-T19730: a trial merge carries the pull
+            // request's own diff, so its first failure stands; a pass on a retry would send a red it caused to a refresh.
             let second: Awaited<ReturnType<typeof run>> | undefined;
             let unanswered: string | undefined;
-            if (first === "fail") {
+            if (first === "fail" && !deps.merge) {
               try { second = await run(); }
               catch (error) { unanswered = String(error); /* Kept: it becomes this file's recorded reason below. */ }
             }
@@ -2741,6 +2766,11 @@ export function buildBaseReproductionProbe(
           } catch (error) {
             results.set(file, unreadable(file, { reason: String(error) }));
           }
+        };
+        for (const file of missing) {
+          if (failedOnMerge() !== undefined) break;
+          await baseProbeTurn(() => probeFile(file));
+          baseReproductionHostCache.set(key(file), results.get(file)!);
         }
       } catch (error) {
         const failed = baseProbeSetupFailure(missing, error);
@@ -2752,12 +2782,12 @@ export function buildBaseReproductionProbe(
           await remove(worktreePath, { recursive: true, force: true });
         }
         catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
+        baseProbeTrees.delete(ownTree);
       }
-      if (setupError === undefined) for (const file of missing) baseReproductionHostCache.set(key(file), results.get(file)!);
-      return Object.assign(files.map((file) => results.get(file)!), setupError === undefined ? {} : { setup_error: setupError });
-    });
-    // The caller receives a rejection; settling the queue lets the next probe run (W1-T5528).
-    baseReproductionQueue = pending.then(() => {}, (error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
+      return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
+    };
+    const pending = probe();
+    pending.catch((error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
     return pending;
   };
 }
@@ -2765,13 +2795,13 @@ export function buildBaseReproductionProbe(
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
-export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void): ImportClosureRead {
-  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26 });
+export function buildImportClosureRead(repoDir: string, log: (step: string, extra?: Record<string, unknown>) => void, waitMs?: number): ImportClosureRead {
+  const gitText = (args: string[]) => hostWorktreeGitAsync(repoDir, args, { maxBuffer: 1 << 26, timeout: IMPORT_GRAPH_WAIT_MS });
   return async (pr, testFiles, mainSha) => {
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles, waitMs);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;
@@ -3305,6 +3335,7 @@ import {
   type Steps,
 } from "./lib/git-push.js";
 import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
+import { claudeSignInUsageSinks } from "./lib/claude-sign-in-alarm.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
@@ -3354,6 +3385,7 @@ import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageA
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
 import { resolveOwnerRepoAt, resolveOwnerRepoAtAsync } from "./lib/owner-repo.js";
 import { mintProductTaskId, mintProductTaskIdAsync, planTextsAt, productIdFormat, taskIdNamespace, type ProductTaskIdMint, type TaskIdNamespace } from "./lib/task-id-namespace.js";
+import { routeRecurringProposalSafely } from "./lib/retro-proposal-route.js";
 import { resolveRepoLayout } from "./lib/repo-layout.js";
 export { resolveRepoRoot };
 let composedRealGraph: ComposedRealGraph | undefined;
@@ -4476,7 +4508,11 @@ function prOwnerRecoverCommonPorts(opts: PrOwnerRecoverOptions): Omit<RecoveryPo
     processActor: () => deriveLedgerActor(),
     probeProcess: (holder) => defaultProbeProcess(holder, { hostname }),
     descendants: (pid) => defaultDescendants(pid),
-    cwdCensus: readStaleFixDispatchCwdCensus,
+    cwdCensus: (path) => {
+      let unreadable: UnreadableCwdDetail | undefined;
+      const census = readProcessCwdCensus(path, { onUnreadable: (detail) => { unreadable = detail; } });
+      return staleFixDispatchCwdCensus(census, unreadable);
+    },
     nowIso: () => systemClock.iso(),
     nonce: () => randomUUID().replace(/-/g, ""),
     hostname,
@@ -5039,7 +5075,7 @@ function draftPrCreate(
   const headOnly = added.kind === "read" ? added.files.map(addedTestCriterion) : [];
   const fallback = headOnly.length
     ? headOnly
-    : diffAnchoredFallback(diffSinceMergeBase(worktreePath), PR_OPEN_TIME_ACCEPTANCE_FALLBACK, "pr-open", (step, extra = {}) => diagnostics.push({ step, extra }), { branch });
+    : diffAnchoredFallback(diffSinceMergeBase(worktreePath), PR_OPEN_TIME_ACCEPTANCE_FALLBACK, "pr-open", (step, extra = {}) => diagnostics.push({ step, extra }), { branch }, acceptanceHeadFileReader(worktreePath));
   return { title: resolvedTitle, body: ensureJudgeableBody(draftedBody, fallback), diagnostics };
 }
 
@@ -5821,18 +5857,32 @@ export function diffAnchoredAcceptanceCriterion(
   return anchor.kind === "anchored" ? { claim: `${claim}${DIFF_ANCHOR_CLAIM_SUFFIX}`, proof: anchor.proof } : undefined;
 }
 
-/** The diff-anchored criterion, or `staticFallback` with the diagnostic ledgered — the one decision all three
- *  sites make. */
+/** Prefer an added-line anchor, then a removed-line absence when head text is available. Refuse an
+ *  unprovable removal; other missing anchors retain the static fallback and its diagnostic. */
 export function diffAnchoredFallback(
   diffText: string | undefined,
   staticFallback: AcceptanceCriterion[],
   site: "pr-open" | "body-repair" | "retro-repair",
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  readFile?: DiffAnchorFileReader,
 ): AcceptanceCriterion[] {
   const anchor = diffAnchor(diffText);
   if (anchor.kind === "anchored") return [{ claim: `${staticFallback[0].claim}${DIFF_ANCHOR_CLAIM_SUFFIX}`, proof: anchor.proof }];
   log?.(DIFF_ANCHOR_UNAVAILABLE_STEP, { ...context, site, reason: anchor.reason });
+  let inHunk = false;
+  const hasRemoval = diffText?.split("\n").some((row) => {
+    if (row.startsWith("diff --git ")) inHunk = false;
+    if (row.startsWith("@@ ")) inHunk = true;
+    return inHunk && row.startsWith("-");
+  });
+  if (anchor.reason === "no-safe-candidate" && hasRemoval && readFile) {
+    const absent = removedLineAbsentCriterion(diffText, readFile);
+    if (absent) return [{ claim: `${staticFallback[0].claim}; its proof checks a removed line is absent at head`, proof: absent.proof }];
+    const reason = "no removed line qualifies for a grep-absent proof at head";
+    log?.("acceptance.fallback.removal_refused", { ...context, site, reason });
+    throw new Error(`acceptance fallback refused: ${reason}`);
+  }
   return staticFallback;
 }
 
@@ -5842,8 +5892,20 @@ export function bodyRepairFallback(
   readDiff: () => string | undefined,
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  readFile?: DiffAnchorFileReader,
 ): AcceptanceCriterion[] {
-  return fixCommandHelpers(fixCommandHost()).bodyRepairFallback(body, headOnly, readDiff, log, context);
+  return fixCommandHelpers(fixCommandHost(readFile)).bodyRepairFallback(body, headOnly, readDiff, log, context);
+}
+
+function acceptanceHeadFileReader(cwd: string, head = "HEAD"): DiffAnchorFileReader {
+  return (path) => {
+    try {
+      return hostWorktreeGitAtTopLevel(cwd, ["show", `${head}:${path}`], { maxBuffer: 1 << 26 });
+    } catch (error) {
+      void error; // Missing or unreadable head text cannot certify absence; the fallback refuses it.
+      return undefined;
+    }
+  };
 }
 
 /** The checkout's own diff since its merge base with origin/main, `undefined` when git cannot read it. Three dots,
@@ -8326,7 +8388,22 @@ export function formerBoundStandIn(reached: () => boolean,
 }
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
-  return runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
+  const prepared = asyncFixRungOptions(opts, hostWorktreeGitAsync);
+  return runFixRungFromModule(prepared, fixRungAcceptanceHost(prepared, fixCommandHost()));
+}
+
+function fixRungAcceptanceHost(opts: FixRungOptions, host: FixCommandHost): FixCommandHost {
+  const readDiff = opts.deps.diffAtHead ?? ((sha: string) => diffSinceMergeBase(opts.worktreePath, sha));
+  let readHeadFile: DiffAnchorFileReader | undefined;
+  opts.deps = {
+    ...opts.deps,
+    diffAtHead: (sha) => {
+      readHeadFile = acceptanceHeadFileReader(opts.worktreePath, sha);
+      return readDiff(sha);
+    },
+  };
+  return { ...host, diffAnchoredFallback: (diff, fallback, site, log, context) =>
+    diffAnchoredFallback(diff, fallback, site, log, context, (path) => readHeadFile?.(path)) };
 }
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
@@ -22843,6 +22920,10 @@ async function retroCommand(
     { registryPath: followupRegistryPath, ledgerPath, recordResolves: recordResolvesDependency }, { signal,
       log: (step, detail) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...detail }),
     }));
+  // W1-T19757: a proposal that retrospectives keep adding to goes the way of a follow-up. It never stops the retro.
+  await withRetroPublicationCancellation(signal => routeRecurringProposalSafely(
+    join(resolveRepoLayout(checkoutRoot).planDir, "proposals.d"), dirname(ledgerPath), systemClock.date(),
+    (step, fields) => appendLedger(ledgerPath, { run_id: `RETRO-${retroReadStartedMs}`, task_id: "RETRO", step, ...fields }), { signal }));
 
   // W1-T2559: retro ships no code and supervises no worker, so G-17's Tier Invariant — which
   // exists to keep a supervisor strictly above what it reviews — does not bind it to plan
@@ -23529,7 +23610,7 @@ export async function readUsageSnapshotPreferSdk(
     ledgerUsageProbeFailure(config, stage, reason, shape);
     deps.onUnreadable?.(stage, reason);
   };
-  const viaSdk = deps.viaSdk ?? ((s) => readUsageSnapshotViaSdk(undefined, s, { onCredentialSeed: usageCredentialSink(config) }));
+  const viaSdk = deps.viaSdk ?? ((s) => readUsageSnapshotViaSdk(undefined, s, { onCredentialSeed: usageCredentialSink(config), ...claudeSignInUsageSinks(ledgerPathFor(config)) }));
   // W1-T5719: the CLI fallback is AWAITED off the loop, never an `execFileSync` on it.
   const viaCli = deps.viaCli ?? ((s) => readUsageSnapshotAsync(config, defaultAsyncUsageProbeRunner, s));
   // A SOURCE THAT CANNOT ANSWER MUST NOT BREAK THE CALLER. `readUsageSnapshotViaSdk` already
@@ -27199,13 +27280,14 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     closeIssue: buildEscalationCloserAsync(owner, repo),
   });
   const withDue = (pass: () => void | Promise<void>, due: () => boolean | Promise<boolean>): RegisteredGardenPass => Object.assign(pass, { due });
+  const atOwnPace = (d: GardenerDeps) => ({ ...d, ownPaceHolds: () => ctx.isSelf !== false && gardenOwnPaceHolds(stateDir, name, d.clock) });
   const gardenPass = <C extends string, I, A extends GardenAction<C>>(spec: GardenSpec<C, I, A, GardenCheckout>, d: GardenerDeps): RegisteredGardenPass => withDue(async () => {
     try {
       await runGardenAsync(spec, d);
     } catch (e) {
       log(`${spec.name}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
     }
-  }, () => gardenPassDue(spec, d));
+  }, () => gardenPassDue(spec, atOwnPace(d)));
   const noPass: RegisteredGardenPass = () => {};
   switch (name) {
     case "review-replay": {
@@ -27474,7 +27556,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
             } catch (e) {
               log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
             }
-          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), d));
+          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), atOwnPace(d)));
         },
         (e: unknown) => {
           log("config.gardener_failed", { error: String((e as Error)?.message ?? e) });
@@ -27769,10 +27851,18 @@ export function runRegisteredGardenPass(name: RegisteredGardenName, args: readon
   if (signal.stopped) return Promise.resolve(0);
   return withManagedGardenTokenRefresh(name, ctx.log, async () => {
     const failure = gardenFailureObserver(ctx.log);
-    const observed: GardenBuildContext = { ...ctx, log: failure.log };
+    let found = false;
+    const observed: GardenBuildContext = { ...ctx, log: (step, extra) => {
+      found ||= gardenRowIsFinding(step, extra);
+      failure.log(step, extra);
+    } };
     const run = (pass: RegisteredGardenPass): Promise<number> => Promise.resolve(pass()).then(() => {
       const cause = failure.cause();
-      if (cause === undefined) return 0;
+      if (cause === undefined) {
+        // W1-T19794: a failed pass records nothing, so it is asked again as before.
+        if (ctx.isSelf !== false && OWN_PACE_GARDENS.has(name)) recordGardenPacing(join(ctx.config.root, "state"), name, found);
+        return 0;
+      }
       process.stderr.write(`${cause}\n`);
       return 1;
     });
@@ -44369,7 +44459,9 @@ function runFixSelfCheck(args: FixSelfCheckRunArgs) {
   return runFixSelfCheckWith(ledgeredNonDispatchSpawn("review"), args);
 }
 
-export function fixCommandHost(): FixCommandHost {
+export function fixCommandHost(readFile?: DiffAnchorFileReader): FixCommandHost {
+  if (readFile) return { ...fixCommandHost(), diffAnchoredFallback: (diff, fallback, site, log, context) =>
+    diffAnchoredFallback(diff, fallback, site, log, context, readFile) };
   return cachedFixCommandHost ??= {
     get ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK() { return ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK; },
     get CENSUS_PUSH_CHECK() { return CENSUS_PUSH_CHECK; },

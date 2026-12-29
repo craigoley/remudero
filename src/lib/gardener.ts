@@ -1415,6 +1415,8 @@ export function readGardenPendingWatch(stateDir: string, name: string): GardenPe
   }
 }
 
+const PR_NOT_OPEN = "pr:not-open";
+
 /** What a pending PR waits on, from the board's persisted open-PR snapshot and origin/main's ref: the PR's
  *  head and update stamp while it is open, `not-open` once it leaves the open list, and main's sha. */
 export function gardenPendingSignal(
@@ -1423,7 +1425,7 @@ export function gardenPendingSignal(
   mainSha: string | undefined,
 ): string {
   const row = openRows?.find((r) => r.url === prUrl);
-  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : "pr:not-open";
+  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : PR_NOT_OPEN;
   return `${pr} main:${mainSha ?? "unknown"}`;
 }
 
@@ -1446,6 +1448,18 @@ function pendingPassDue<C extends string>(state: GardenState<C>, name: string, d
   const signal = deps.pendingSignal?.(prUrl);
   if (signal !== undefined && signal !== watch.signal) return true;
   return nowMs - last >= Math.max(0, last - Date.parse(watch.quietSince)) / GARDEN_PENDING_QUIET_DIVISOR;
+}
+
+/** W1-T19794: the part of {@link pendingPassDue} that a garden's own pace never holds: no pass has watched this PR yet, its
+ *  release clock ran out, or it left the open list, so the lane it holds can be given back. */
+function pendingSettleDue<C extends string>(state: GardenState<C>, name: string, deps: Pick<GardenerDeps, "stateDir" | "pendingSignal">, nowMs: number): boolean {
+  const prUrl = state.pending!.prUrl;
+  const watch = readGardenPendingWatch(deps.stateDir, name);
+  if (watch === undefined || watch.prUrl !== prUrl) return true;
+  const releaseAt = pendingReleaseAt(state);
+  if (releaseAt !== undefined && nowMs >= releaseAt && Date.parse(watch.lastPassAt) < releaseAt) return true;
+  const left = (signal: string | undefined): boolean => signal?.startsWith(PR_NOT_OPEN) === true;
+  return left(deps.pendingSignal?.(prUrl)) && !left(watch.signal);
 }
 
 /** After a pass: record what a still-pending PR was seen waiting on, or drop the watch once nothing is pending. */
@@ -1493,16 +1507,21 @@ function gardenFilingEscalation(name: string,failures: NonNullable<GardenState<s
  */
 export function gardenPassDue<C extends string>(
   spec: Pick<GardenSpec<C, unknown, GardenAction<C>, GardenCheckout>, "name" | "classes" | "cheapFingerprint">,
-  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal">,
+  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal"> & {
+    /** W1-T19794: whether the garden's own pace still holds it. It delays a look at changed inputs or at a PR that is still
+     *  open: never a verdict, a PR that closed or merged, a filing in flight, or the fresh look the overseer's heal asks for. */
+    ownPaceHolds?: () => boolean;
+  },
 ): boolean {
   const state = readGardenState(gardenStatePath(deps.stateDir, spec.name), spec.classes);
   if (existsSync(gardenEffectsPath(deps.stateDir, spec.name))) return true;
   if ((gardenFilingRetryAt(state.filingFailures) ?? 0) > (deps.clock ?? systemClock).now()) return false;
-  if (state.pending && pendingPassDue(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
+  const ownPaceHolds = state.lastCheap !== undefined && (deps.ownPaceHolds?.() ?? false);
+  if (state.pending && (ownPaceHolds ? pendingSettleDue : pendingPassDue)(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
   if (state.waiting) return true;
   const cheap = spec.cheapFingerprint();
   if (inventoryFailureHolds(readGardenInventoryFailure(deps.stateDir, spec.name), cheap, (deps.clock ?? systemClock).now())) return false;
-  return state.lastCheap !== cheap;
+  return state.lastCheap !== cheap && !ownPaceHolds;
 }
 
 /**

@@ -839,6 +839,20 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["escalated"],
   },
   {
+    step: "implement.kimi_canary",
+    meaning: "An implement run of a risk:low src task drew its Kimi build canary arm: `kimi` or `control`, or was " +
+      "`held` by the arm's evidence or policy, named in `reason`.",
+    writer: ["runTaskBody"],
+    outcomes: ["kimi", "control", "held"],
+  },
+  {
+    step: "implement.kimi_canary_escalated",
+    meaning: "The first attempt of a Kimi-arm build failed, so its next attempt runs on the mount route. The row names " +
+      "the failed assignment and the model it ran on.",
+    writer: ["runTaskBody"],
+    outcomes: ["escalated"],
+  },
+  {
     step: "fix.learnings_shadow",
     meaning: "At first fix prompt assembly, the round recorded its task's arm and the learning IDs selected by symbol or error evidence. The prompt carries neither arm's learning text.",
     writer: ["runFixRung"],

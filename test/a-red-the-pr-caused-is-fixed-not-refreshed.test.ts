@@ -492,7 +492,7 @@ test("W1-T8396: the trial-merge probe merges the head into main's tip and caches
   const first = await probeMerge({ prNumber: PR, headSha: HEAD } as OpenPrView, [FILE], MAIN);
   assert.deepEqual(first.map(({ file, outcome, cached }) => ({ file, outcome, cached })), [{ file: FILE, outcome: "fails", cached: false }],
     "main's recorded pass is not the merged tree's outcome");
-  assert.deepEqual(executions, [FILE, FILE], "a failure runs once more before it counts");
+  assert.deepEqual(executions, [FILE], "a failure on the merged tree counts the first time");
   const worktree = calls.find((args) => args.includes("worktree") && args.includes("add"))!;
   assert.ok(worktree.includes(MAIN));
   const wt = worktree[worktree.indexOf("--detach") + 1]!;
@@ -505,12 +505,12 @@ test("W1-T8396: the trial-merge probe merges the head into main's tip and caches
 
   const again = await probeMerge({ prNumber: PR, headSha: HEAD } as OpenPrView, [FILE], MAIN);
   assert.equal(again[0]?.cached, true);
-  assert.deepEqual(executions, [FILE, FILE]);
+  assert.deepEqual(executions, [FILE]);
   present = true;
   inTree.length = 0;
   await probeMerge({ prNumber: PR, headSha: "5".repeat(40) } as OpenPrView, [FILE], MAIN);
   assert.equal(inTree.some(({ args }) => args.includes("fetch")), false, "a head the checkout has is not fetched");
-  assert.deepEqual(executions, [FILE, FILE, FILE, FILE]);
+  assert.deepEqual(executions, [FILE, FILE]);
 });
 
 test("W1-T8396: the trial merge really merges the head through the hardened leaf", async (t) => {

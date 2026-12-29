@@ -43,6 +43,16 @@ const REVIEW_PASSED = {
   capped: false,
 };
 
+/** W1-T19747 — the risk judge let this head go, so no arm here has to ask GitHub who opened the pull request. */
+const JUDGE_LET_GO = {
+  step: "risk_judge.decision",
+  pr_number: 10141,
+  head_sha: HEAD,
+  pr_url: PR_URL,
+  availability: "available",
+  action: "proceed",
+};
+
 const PLAN_PR: OpenPrView = {
   prNumber: 10141,
   prUrl: PR_URL,
@@ -63,7 +73,7 @@ function remoteFacts(mergeableState: string, behindBy = 0) {
   const said: string[] = [];
   const seams = {
     headSha: () => HEAD,
-    ledgerLines: () => [REVIEW_PASSED],
+    ledgerLines: () => [REVIEW_PASSED, JUDGE_LET_GO],
     armAuto: () => void calls.push("armAuto"),
     mergeDirect: () => void calls.push("mergeDirect"),
     disableAuto: () => {},

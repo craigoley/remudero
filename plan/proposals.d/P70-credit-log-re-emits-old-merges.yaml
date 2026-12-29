@@ -22,6 +22,8 @@
 # R157: two ledger-credit batches (04:26:38Z, 08:15:41Z) re-credit 58 ships already logged by R154-R156 (R156's 24 and
 # two it found out of band, R155's 23, nine of R154's); the union reads 102 with 44 new, and Merged-since-marker reads 29.
 # The run verdict column reads merged x19 after R156's zero. No writer change is named (DR-18(i)); the falsifier does not match.
+# R160: the 12:06:47Z marker precedes R159's 20:26Z run, so the union re-emits R159's whole 18:05:16Z batch (70 rows) and
+# its 20 gate-side ships: 90 of 103 repeat, all 23 Merged-since-marker rows among them; 13 are new. No writer change (DR-18(i)).
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

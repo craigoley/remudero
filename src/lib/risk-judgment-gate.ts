@@ -9,6 +9,9 @@
  * while policy says `block`. By default those rulings are recorded and hold nothing. The fleet App's own plan and feedback
  * pull requests stay outside.
  *
+ * A pull request the fleet App opened from a filed task's run branch is a run's work whatever rows it left (W1-T19747). With no
+ * row of the judge at all, its head waits like a handed-off one: the sweep asks the judge, then merges or stops it.
+ *
  * A go-ahead holds for a later head that only took main in. Main moves during most waits for a ruling, so asking again at
  * every refresh kept a passed pull request waiting: #24340 was let go three times on 2026-12-26 with one unchanged diff.
  */
@@ -38,8 +41,19 @@ type Row = Readonly<Record<string, unknown>>;
 /** Why a head is due a judgment when no hand-off row says so: the judge ruled on an earlier head of the same pull request. */
 export const JUDGED_AT_ANOTHER_HEAD = "judged_at_another_head";
 
+/** Why a run's head is due a judgment when neither the run nor the judge left a row about it. */
+export const RUN_LEFT_NO_RULING = "run_left_no_ruling";
+
+/** What asks for a ruling on a pull request that no row decides: policy's word on one opened outside a run, or `run` for a
+ *  run's own work. */
+export type RulingRule = OutsideRunMode | "run";
+
 /** The fleet App as REST names it. GitHub allows no brackets in a person's login, so no hand-made pull request carries it. */
 const FLEET_APP_LOGIN = "remudero-fleet[bot]";
+
+/** The branch of a run that builds a filed task. A retro report's (`run-RETRO-…`) and a main repair's (`run-main-repair-…`)
+ *  name no task: the first changes the fleet's own plan, and the repair of a red main waits for no ruling. */
+const FILED_TASK_RUN_BRANCH = /^run-(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+-\d+$/;
 
 let policyRead: { stamp: string; mode: OutsideRunMode | undefined } | undefined;
 
@@ -82,6 +96,13 @@ export function outsideRunMode(
   }
 }
 
+/** W1-T19747 — {@link outsideRunMode}, or `run` for what the fleet App opened from a filed task's run branch, in every
+ *  repository. The branch and the author come from GitHub, so a run that ended before it wrote a row is still known. */
+export function rulingRule(pr: { prUrl: string; authorLogin?: string; headRefName?: string }, modeOf: typeof outsideRunMode = outsideRunMode): RulingRule | undefined {
+  const runs = pr.authorLogin === FLEET_APP_LOGIN && FILED_TASK_RUN_BRANCH.test(pr.headRefName ?? "");
+  return runs ? "run" : modeOf(pr.prUrl, pr.authorLogin);
+}
+
 /** What the reviewer recorded a head to be: the pull request's own diff over main, and the task contract it was held to.
  *  `undefined` when either is unread, which never matches another head. */
 function changeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string | undefined {
@@ -98,18 +119,22 @@ function changeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string 
 /** The judge's newest word on this head. A ruling whose judge was unavailable is no ruling, and a stop whose issue was
  *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. A head with no word of
  *  its own takes the pull request's newest one when that is a go-ahead for the same change; a stop is never taken over.
- *  `outsideRuns` is {@link outsideRunMode}'s answer for this pull request, asked only where no row of a run decides. */
+ *  `outsideRuns` is {@link rulingRule}'s answer for this pull request, asked only where no row of a run decides. A run whose
+ *  judge was asked and could not answer keeps policy's `judgeUnavailableAction`; only a run with no row at all waits here. */
 export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead,
-  outsideRuns?: () => OutsideRunMode | undefined): RiskJudgmentAtHead {
+  outsideRuns?: () => RulingRule | undefined): RiskJudgmentAtHead {
   let handoff: string | undefined;
   let judgedElsewhere: string | undefined;
   let letGoAt: string | undefined;
   let ruling: RiskJudgmentAtHead | undefined;
-  let mode: OutsideRunMode | undefined;
+  let mode: RulingRule | undefined;
+  let askedInVain = false;
   for (const line of lines) {
     if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === head.prUrl) {
       handoff = typeof line.reason === "string" ? line.reason : "handed_off";
     }
+    if (line.step === "risk_judge.decision" && line.availability === "unavailable" && line.pr_number === head.prNumber &&
+      line.head_sha === head.headSha) askedInVain = true;
     const decided = line.step === "risk_judge.decision" && line.availability !== "unavailable";
     if (line.pr_number !== head.prNumber || (!decided && line.step !== "risk_judge.escalated")) continue;
     // A ruling on a PR no run handed off counts only while policy says `block`, so a change to `record` frees every one of them.
@@ -128,13 +153,15 @@ export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead
   if (letGoAt !== undefined && change !== undefined && change === changeAt(lines, head.prUrl, letGoAt)) return { state: "proceed" };
   if (handoff !== undefined) return { state: "unjudged", handoff };
   if (judgedElsewhere !== undefined) return { state: "unjudged", handoff: judgedElsewhere };
-  return outsideRuns?.() === "block" ? { state: "unjudged", handoff: OPENED_OUTSIDE_A_RUN } : { state: "not-covered" };
+  mode ??= outsideRuns?.();
+  if (mode === "run" && !askedInVain) return { state: "unjudged", handoff: RUN_LEFT_NO_RULING };
+  return mode === "block" ? { state: "unjudged", handoff: OPENED_OUTSIDE_A_RUN } : { state: "not-covered" };
 }
 
 /** Why the merge of this head waits for the risk judge or for a person; `undefined` when it does not. `overridden` says
  *  that a person released this exact head by a capped override; their hand arm is read here from its own row. */
 export function riskJudgmentHold(lines: ReadonlyArray<Row>, head: RiskGateHead, overridden: boolean,
-  outsideRuns?: () => OutsideRunMode | undefined): string | undefined {
+  outsideRuns?: () => RulingRule | undefined): string | undefined {
   const judged = riskJudgmentAtHead(lines, head, outsideRuns);
   if (judged.state === "not-covered" || judged.state === "proceed" || overridden) return undefined;
   if (lines.some((line) => line.step === "automerge.risk_override_observed" && line.pr_number === head.prNumber &&

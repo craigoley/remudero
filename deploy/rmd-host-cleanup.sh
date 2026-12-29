@@ -467,7 +467,7 @@ retention_window() {
 }
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
-TALLY_RECORDS=()    # report-only flag, bytes, key; print_tallies groups them once
+TALLY_RECORDS=()    # dry-run flag, report-only flag, bytes, kind, escaped key and path
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
   local class="$1" bytes="$2" path="$3" kind="$4"
@@ -479,24 +479,49 @@ summary_reclaim() {
   RECLAIM_RECORDS+=("$SUMMARY_INDEX"$'\t'"$kind"$'\t'"$bytes"$'\t'"$path")
 }
 tally() {
-  local key="$1" bytes="${2:-0}"
+  local key="$1" bytes="${2:-0}" path="${3:-${summary_path:-}}" kind="${4:-whole}" record field
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
-  [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
-  TALLY_RECORDS+=("$DERIVED_REPORT $bytes $key")
+  [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "$path" "$kind"
+  record="$DRY_RUN $DERIVED_REPORT $bytes $kind"
+  for field in "$key" "$path"; do
+    field="${field//%/%25}"; field="${field//$'\t'/%09}"; field="${field//$'\n'/%0A}"
+    record="$record"$'\t'"$field"
+  done
+  TALLY_RECORDS+=("$record")
 }
-# Sum bytes and entries per key and report-only flag, keeping first-seen order. Bash 3.2 has no
-# associative arrays, so awk groups; % and newlines are escaped to hold one record per line.
+# Keep phase and report-only accounting separate. A dry run can encounter a removed unit again,
+# including its children: index whole removals first, then count each surviving unit once.
+# Walking path components avoids rescanning earlier records, and supports Bash 3.2 without files.
 tally_groups() {
-  local record
-  for record in "${TALLY_RECORDS[@]}"; do
-    record="${record//%/%25}"
-    printf '%s\n' "${record//$'\n'/%0A}"
-  done | LC_ALL=C awk '{
-    group = $1 " " substr($0, length($1) + length($2) + 3)
-    if (!(group in count)) order[++n] = group
-    count[group]++; total[group] += $2
+  printf '%s\n' "${TALLY_RECORDS[@]}" | LC_ALL=C awk -F '\t' '{
+    split($1, meta, " ")
+    dry[NR] = meta[1]; report[NR] = meta[2]; bytes[NR] = meta[3]; kind[NR] = meta[4]
+    key[NR] = $2; path[NR] = $3
+    gsub(/\/+/, "/", path[NR])  # A configured root ending in / produces // when globbed.
+    if (path[NR] != "/") sub(/\/$/, "", path[NR])
+    phase = $2; sub(/ .*/, "", phase)
+    domain[NR] = report[NR] SUBSEP phase SUBSEP
+    if (dry[NR] == 1 && path[NR] != "" && kind[NR] == "whole") whole[domain[NR] path[NR]] = 1
   }
-  END { for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i] }'
+  END {
+    for (i = 1; i <= NR; i++) {
+      if (dry[i] == 1 && path[i] != "") {
+        duplicate = 0; cursor = path[i]
+        while (1) {
+          if ((domain[i] cursor) in whole && (cursor != path[i] || kind[i] != "whole")) { duplicate = 1; break }
+          if (cursor == "/" || !sub(/\/[^/]*$/, "", cursor)) break
+          if (cursor == "") cursor = "/"
+        }
+        unit = domain[i] kind[i] SUBSEP path[i]
+        if (duplicate || unit in seen) continue
+        seen[unit] = 1
+      }
+      group = report[i] " " key[i]
+      if (!(group in count)) order[++n] = group
+      count[group]++; total[group] += bytes[i]
+    }
+    for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i]
+  }'
 }
 print_tallies() {
   local verb="reclaimed" bytes count would key said
@@ -506,7 +531,7 @@ print_tallies() {
     bytes="${key%% *}"; key="${key#* }"; count="${key%% *}"; key="${key#* }"
     would="${key%% *}"; key="${key#* }"; said="$verb"
     [ "$would" = 0 ] || said="would reclaim"
-    key="${key//%0A/$'\n'}"; key="${key//%25/%}"
+    key="${key//%0A/$'\n'}"; key="${key//%09/$'\t'}"; key="${key//%25/%}"
     log "rmd-host-cleanup: reclaim-total $key: $said $(( bytes / 1048576 )) MB ($bytes bytes) in $count entries"
   done < <(tally_groups)
 }
