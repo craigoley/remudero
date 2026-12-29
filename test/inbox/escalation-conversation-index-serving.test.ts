@@ -70,7 +70,9 @@ async function withService<T>(t: { after: (fn: () => void) => void }, fn: (ctx: 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     return await fn({ base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, reads: () => reads, stores,
-      files: () => [core.ledgerPath, site.ledgerPath, stores.core, stores.site].map(p => readFileSync(p, "utf8")) });
+      // Serve's analytics save its own checkpoint whenever a first read ends, and that row is no write of the listing.
+      files: () => [core.ledgerPath, site.ledgerPath, stores.core, stores.site].map(p => readFileSync(p, "utf8")
+        .split("\n").filter(line => !line.includes('"step":"analytics.checkpoint_written"')).join("\n")) });
   } finally {
     stopServeReadModel(server); server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
