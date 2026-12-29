@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
+import { join, posix } from "node:path";
+import { fixedClock } from "./clock.js";
 import { readActorEvidence } from "./actor-evidence.js";
 import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK } from "./base-reproduction.js";
-import { ledgerRowActor, type LedgerLine } from "./ledger.js";
+import { readLedgerUnionRecordsSync, readLedgerUnionRecordsMemoized, createLedgerRotationMemo } from "./ledger-union.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
+import { appendLedger, ledgerRowActor, type LedgerLine } from "./ledger.js";
 
 /**
  * W1-T8264: every hand action on the fleet is a cause-classed intervention.
@@ -456,4 +459,100 @@ export function interventionIncidentEvent(row: OperatorInterventionRow, nowMs: n
     subject: file === undefined ? `cause=${row.cause_class}` : `cause=${row.cause_class} file=${file}`,
     message,
   };
+}
+
+
+export const INTERVENTION_SHARE_STEP = "intervention.share";
+const SHARE_INPUTS = [OPERATOR_INTERVENTION_STEP, "pr.terminal", INTERVENTION_SHARE_STEP];
+const SHARE_PATTERN = /"(?:operator\.intervention|pr\.terminal|intervention\.share)"|^[^{]|[^}]$/;
+const SHARE_DAY_MS = 86_400_000;
+type ShareRow = Record<string, unknown>;
+export interface InterventionShare {
+  count: number;
+  surfaces: Record<InterventionSurface, number>;
+  classes: Record<string, number>;
+  merged: number;
+  touched: number;
+  share: number | null;
+}
+
+/** Actions in the window; the share joins all earlier hand actions to PRs merged in the window. */
+export function measureInterventionShare(rows: readonly ShareRow[], start: number, end: number): InterventionShare {
+  const actions = new Map<string, OperatorInterventionRow>();
+  const merged = new Set<number>();
+  for (const row of rows) {
+    const action = interventionFromLedgerRow(row);
+    if (action && Date.parse(action.at) < end) actions.set(interventionKey(action), action);
+    const at = Date.parse(String(row.merged_at ?? row.ts));
+    const pr = Number(row.pr_number ?? /\/pull\/(\d+)/.exec(String(row.pr_url))?.[1]);
+    if (row.step === "pr.terminal" && row.state === "merged" && at >= start && at < end && pr > 0) merged.add(pr);
+  }
+  const surfaces = { control: 0, pr: 0 };
+  const classes: Record<string, number> = Object.create(null);
+  const touched = new Set<number>();
+  for (const action of actions.values()) {
+    const pr = action.surface === "pr" ? Number(/^pr#(\d+)(?:@|$)/.exec(action.target)?.[1]) : NaN;
+    if (merged.has(pr)) touched.add(pr);
+    if (Date.parse(action.at) < start) continue;
+    surfaces[action.surface]++;
+    classes[action.cause_class] = (classes[action.cause_class] ?? 0) + 1;
+  }
+  return { count: surfaces.control + surfaces.pr, surfaces, classes, merged: merged.size,
+    touched: touched.size, share: merged.size ? touched.size / merged.size : null };
+}
+
+function shareRowsReadable(read: { ok: boolean; torn: number; rows: ShareRow[]; coldExcluded?: unknown }): boolean {
+  return read.ok && read.coldExcluded === undefined && read.torn === 0 && !read.rows.some(row => row.step === OPERATOR_INTERVENTION_STEP &&
+    (!interventionFromLedgerRow(row) || !Number.isFinite(Date.parse(String(row.at)))));
+}
+
+/** Strict union read: missing, torn or incomplete evidence cannot be reported as zero. */
+export function readInterventionShareRows(stateDir: string): ShareRow[] | undefined {
+  // `step` filters parsed records, not source lines. Reject unrelated telemetry before parsing,
+  // but retain damaged framing so a torn ledger still reads unknown (as do unread archives).
+  const read = readLedgerUnionRecordsSync(stateDir, { step: SHARE_INPUTS, pattern: SHARE_PATTERN, refuseIncomplete: true });
+  return shareRowsReadable(read) ? read.rows : undefined;
+}
+
+function priorInterventionMedian(rows: readonly ShareRow[], before: number) {
+  const days = Array.from({ length: 7 }, (_, i) => measureInterventionShare(rows,
+    before - (i + 1) * SHARE_DAY_MS, before - i * SHARE_DAY_MS));
+  const median = (values: number[]) => {
+    values.sort((a, b) => a - b);
+    const mid = Math.floor(values.length / 2);
+    return values.length ? (values[mid] + values[Math.ceil(values.length / 2) - 1]) / 2 : null;
+  };
+  return { count: median(days.map(day => day.count)), control: median(days.map(day => day.surfaces.control)),
+    share: median(days.flatMap(day => day.share === null ? [] : [day.share])) };
+}
+
+export function interventionShareLine(rows: readonly ShareRow[] | undefined, nowMs: number): string {
+  if (!rows) return "interventions : unknown (ledger unreadable)";
+  const current = measureInterventionShare(rows, nowMs - SHARE_DAY_MS, nowMs);
+  const today = Date.parse(fixedClock(nowMs).iso().slice(0, 10));
+  const prior = priorInterventionMedian(rows, today);
+  const percent = (n: number | null) => n === null ? "n/a" : `${(n * 100).toFixed(1)}%`;
+  const leading = Object.entries(current.classes).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
+  return `interventions : ${current.count} last 24 h; hand-touched ${current.touched}/${current.merged} (${percent(current.share)}); ` +
+    `leading ${leading ? `${leading[0]} ${leading[1]}` : "none 0"}; control ${current.surfaces.control}; ` +
+    `7-day median ${prior.count} actions, ${percent(prior.share)}`;
+}
+
+const shareReaders = new Map<string, ReturnType<typeof createLedgerRotationMemo>>();
+/** Called by the SRE pass after intervention routing; completed-day identity survives ledger rotation and restart. */
+export async function publishInterventionShare(stateDir: string, nowMs: number): Promise<void> {
+  let memo = shareReaders.get(stateDir);
+  if (!memo) {
+    memo = createLedgerRotationMemo(rows => rows, { pattern: SHARE_PATTERN });
+    shareReaders.set(stateDir, memo);
+  }
+  const read = await readLedgerUnionRecordsMemoized(stateDir, memo, { step: SHARE_INPUTS, refuseIncomplete: true });
+  if (!shareRowsReadable(read)) return;
+  const end = Date.parse(fixedClock(nowMs).iso().slice(0, 10));
+  const start = end - SHARE_DAY_MS;
+  const day = fixedClock(start).iso().slice(0, 10);
+  if (read.rows.some(row => row.step === INTERVENTION_SHARE_STEP && row.day === day)) return;
+  appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `INTERVENTION-SHARE-${day}`, task_id: "METRIC",
+    step: INTERVENTION_SHARE_STEP, day, ...measureInterventionShare(read.rows, start, end),
+    median7d: priorInterventionMedian(read.rows, start) });
 }
