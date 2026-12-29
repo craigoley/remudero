@@ -5,12 +5,16 @@ import { test, type TestContext } from "node:test";
 import { runMeasurementCadenceReport } from "#src/lib/measurement-cadence.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
+function sourceImport(bindings: string, specifier: string): string {
+  return `import { ${bindings} } from ${JSON.stringify(specifier)};\n`;
+}
+
 function findings(t: TestContext, caller: string, command = false): Set<string> {
   const { dir } = ownedFixtureDir(t, "adoption-scanner");
   const files = {
     "src/lib/target.ts": "export function target() { return 1; }\nexport function uncalled() {}\nexport interface Options {}\n",
     "src/run-task.ts": command
-      ? 'import { run, type Options } from "./cli/commands/run.js";\nrun();\n'
+      ? sourceImport("run, type Options", "./cli/commands/run.js") + 'run();\n'
       : caller,
     ...(command ? { "src/cli/commands/run.ts": caller } : {}),
   };
@@ -29,7 +33,7 @@ function findings(t: TestContext, caller: string, command = false): Set<string> 
     .map((finding) => finding.mechanism));
 }
 
-const imported = 'import { target } from "./lib/target.js";\n';
+const imported = sourceImport("target", "./lib/target.js");
 
 test("W1-T15975 criterion 1: a call after a regular expression that holds a quote is a caller", (t) => {
   for (const expression of ["/[']/", '/["/]/', '/="/']) {
@@ -52,9 +56,9 @@ test("W1-T15975 criterion 2: a call inside a template interpolation is a caller"
 test("W1-T15975 criterion 3: a call reached through a command module with a type import beside it is a caller", (t) => {
   const caller = [
     'const pattern = /["]/;',
-    'import { target, type Options } from "../../lib/target.js";',
+    sourceImport("target, type Options", "../../lib/target.js"),
     'export function run() { return target(); }',
-    'export type { Options } from "../../lib/target.js";',
+    `export type { Options } from ${JSON.stringify("../../lib/target.js")};`,
   ].join("\n");
   assert.deepEqual([...findings(t, caller, true)], ["uncalled"]);
 });
