@@ -2664,12 +2664,16 @@ function queueFeedbackLanding(stateRoot: string, relPath: string, content: strin
   const staging = `${abs}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(abs), { recursive: true });
-    if (basis !== undefined) {
-      writeFileSync(staging, JSON.stringify({ saved: feedbackRecordDigest(content), basis }), "utf8");
-      renameSync(staging, basisPath(abs));
+    try {
+      if (basis !== undefined) {
+        writeFileSync(staging, JSON.stringify({ saved: feedbackRecordDigest(content), basis }), "utf8");
+        renameSync(staging, basisPath(abs));
+      }
+      writeFileSync(staging, content, "utf8");
+      renameSync(staging, abs);
+    } finally {
+      rmSync(staging, { force: true });
     }
-    writeFileSync(staging, content, "utf8");
-    renameSync(staging, abs);
     return { landed: false, files: [], queued: [relPath] };
   } catch (e) {
     return { landed: false, files: [], error: `queueing ${relPath} under ${stateRoot} failed: ${String((e as Error)?.message ?? e)}` };

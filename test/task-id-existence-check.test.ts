@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // ── W1-T1048: TASK-ID EXISTENCE gate ────────────────────────────────────────────────────────
 //
@@ -46,13 +47,8 @@ function mkTmp(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `task-id-existence-${prefix}-`));
 }
 
-/** A bare remote with nothing reserved -- `git ls-remote` against it succeeds and returns
- *  nothing, the "reachable, no reservations" case every non-reservation test uses. */
-function makeEmptyBareRemote(): string {
-  const bare = mkTmp("bare");
-  execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
-  return bare;
-}
+// The "reachable, no reservations" remote is the shared `gitRepo({ bare: true })`: `git ls-remote`
+// against it succeeds and returns nothing.
 
 /** A bare remote holding exactly one `refs/rmd-id/<id>` reservation ref, built the same way the
  *  real allocator does: a seed clone commits once, pushes to the bare, and the ref is created
@@ -102,7 +98,7 @@ function cleanup(...dirs: string[]) {
 
 test("task-id-existence: an id in shipped source with no reservation and no plan record FAILS", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     writeFileSync(join(root, "src", "orphan.ts"), "// cites W1-T88001, never reserved, never filed\n");
     const baseline = writeBaseline(root, []);
@@ -123,7 +119,7 @@ test("task-id-existence: an id in shipped source with no reservation and no plan
 
 test("task-id-existence: a baseline entry with no recorded reason is rejected", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     // Nothing is even cited -- the baseline's own structure must be rejected before any scan.
     const baseline = writeBaseline(root, [{ id: "W1-T88002", reason: "" }]);
@@ -143,7 +139,7 @@ test("task-id-existence: a baseline entry with no recorded reason is rejected", 
 
 test("task-id-existence: the scan reads src and deploy and never the test tree", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     // A real orphan under src/ (must be reported) alongside a DIFFERENT orphan under test/ (must
     // never be reported -- if it were, the check would drown in the fixture-corpus false
@@ -372,7 +368,7 @@ test("W1-T1048: loadBaseline refuses the same id listed twice", () => {
 
 test("task-id-existence: the placeholder form in shipped source does NOT trip the gate", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     // Every placeholder in one file, in the roles an author actually writes them in.
     writeFileSync(
@@ -395,7 +391,7 @@ test("task-id-existence: the placeholder form in shipped source does NOT trip th
 
 test("task-id-existence: the refusal NAMES the placeholder form, so an example author has a way out", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     // The exact shape that burned us: a literal inside a code span, in a comment.
     writeFileSync(join(root, "src", "example.ts"), "// see `dispatchClaimRef(\"W1-T88002\")` for the shape\n");
@@ -628,7 +624,7 @@ test("W1-T2324 FALSIFIER: the pre-fix pattern DROPPED these ids rather than trun
 
 test("W1-T4212: an unresolved id in plan fails the gate", () => {
   const root = mkFixtureRoot();
-  const remote = makeEmptyBareRemote();
+  const remote = gitRepo({ bare: true }).dir;
   try {
     writeFileSync(
       join(root, "plan", "tasks.d", "W1-T88100-a-record.yaml"),
@@ -687,7 +683,7 @@ function quotedFeedback(rawScalar: string, optional = ""): string {
   return `id: ${QUOTED_FEEDBACK_ID}\nts: "2026-10-27T08:05:36.385Z"\nraw: ${rawScalar}\nattachments: []\norigin: issue\nstatus: new\nproposal_pr:\n${optional}`;
 }
 function withQuotedFeedback(fn: (root: string, remote: string) => void) {
-  const root = mkFixtureRoot(), remote = makeEmptyBareRemote();
+  const root = mkFixtureRoot(), remote = gitRepo({ bare: true }).dir;
   try {
     mkdirSync(join(root, "plan", "feedback"));
     writeBaseline(root, []);
@@ -823,7 +819,7 @@ test("task-id-existence: feedback data classification preserves existence guards
 test("task-id-existence: a tree without the yaml package still runs, with the strict feedback scan", () => {
   // The plan-PR preflight runs a detached copy of the tree with no node_modules; a static `yaml` import
   // crashed the gate there with ERR_MODULE_NOT_FOUND instead of producing a verdict.
-  const copy = mkTmp("no-node-modules"), remote = makeEmptyBareRemote();
+  const copy = mkTmp("no-node-modules"), remote = gitRepo({ bare: true }).dir;
   try {
     for (const rel of ["scripts/task-id-existence-check.mjs", "scripts/lib/git.mjs", "scripts/lib/argv.mjs", "src/lib/reservation-chain.mjs"]) {
       mkdirSync(dirname(join(copy, rel)), { recursive: true });

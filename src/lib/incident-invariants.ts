@@ -144,6 +144,11 @@ export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
 const LEDGER_ROTATION_OVER_LIMIT_STEP = "ledger.rotation_over_limit";
 /** The rule id of an error report core refused. No sender sees its reports land, so a refusal is a sender that went silent. */
 export const ERROR_REPORTS_REFUSED_RULE_ID = "error-reports-refused";
+/** W1-T19778: the rule id of a light pass that went on without work that never settled. */
+export const LIGHT_PASS_LEFT_WORK_RULE_ID = "light-pass-left-work";
+/** Written by the daemon for a whole pass, and by a light pass (sweep.ts) for one pull request's walk. */
+const DAEMON_PASS_LEFT_STEP = "daemon.light_pass_left_behind";
+const WALK_LEFT_STEP = "sweep.light_pass.walk_left_behind";
 /** The row incident-events.ts writes for each refused report, under its cap per minute. */
 const REPORT_REFUSED_STEP = "incident.refused";
 /** The supervisor's rows that end a handoff; each carries the lowest free memory it read while two servers ran. */
@@ -424,6 +429,23 @@ const RULES: readonly InvariantRule[] = [
     },
   },
   {
+    id: LIGHT_PASS_LEFT_WORK_RULE_ID,
+    // One is the incident: both limits lie far past any pass that settles. MEASURED 2026-12-28: repairs and safety rulings
+    // stood still for hours behind two walks, and no rule saw it, because reviews and merges went on.
+    longMs: 12 * 60 * 60_000,
+    inputs: [DAEMON_PASS_LEFT_STEP, WALK_LEFT_STEP],
+    bad: (window) => {
+      const last = window.at(-1);
+      const waits = last?.step === WALK_LEFT_STEP ? [{ pr_number: last.pr_number, step: last.waiting_on }]
+        : Array.isArray(last?.unsettled) ? (last.unsettled as Array<{ pr_number?: unknown; step?: unknown }>) : [];
+      const waited = Number(last?.waited_ms ?? last?.age_ms);
+      return {
+        bad: last !== undefined,
+        message: `core went on without ${window.length} piece(s) of light pass work that never settled; last: waited ${Math.round(waited / 60_000)} min on ${waits.map((wait) => `#${String(wait.pr_number)} at ${String(wait.step)}`).join(", ") || String(last?.step)}`,
+      };
+    },
+  },
+  {
     id: ERROR_REPORTS_REFUSED_RULE_ID,
     // One refusal is the incident: a report's template is a literal in its sender, so the same report is refused every time.
     // MEASURED 2026-12-28: every Console report had been refused since 2026-11-22 and only its own server log said so.
@@ -577,6 +599,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
   "model-trial-fault": "invariant.model-trial-fault",
   "ledger-rotation-full": "invariant.ledger-rotation-full",
+  "light-pass-left-work": "invariant.light-pass-left-work",
   "error-reports-refused": "invariant.error-reports-refused",
 };
 

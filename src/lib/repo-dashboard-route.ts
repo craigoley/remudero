@@ -36,7 +36,7 @@ import { readIncidentLifecycleStore } from "./incident-lifecycle.js";
 import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
 import { InstanceRegistryError, parseInstanceRegistry } from "./instance-registry.js";
 import type { Plan } from "./plan.js";
-import { serveBoardCatalogs } from "./serve-plan-reload.js";
+import { serveBoardCatalogs, type BoardCatalogContext } from "./serve-plan-reload.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
 import { assignmentFacts, createRepoLedgerIndex, type RepoLedgerIndex, type RepoLedgerWatermark } from "./repo-ledger-index.js";
 import { DEFAULT_LIVENESS_BOUND_MS, isMergeCreditLine } from "./status.js";
@@ -713,6 +713,8 @@ export interface RepoDashboardOptions {
   readLedger?: LedgerReader;
   readPlan?: (path: string) => Plan;
   readPlanSnapshot?: () => Plan;
+  /** Request-time catalog read, scoped to this route's public plan and instance state. */
+  readCatalog?: () => Promise<BoardCatalogContext | undefined>;
   /** The same process-memoized policy used by the proof executor and daemon dispatch. */
   readSettingsPolicy?: () => Policy;
   /** Test seam: the module a spawned telemetry worker loads. */
@@ -899,19 +901,25 @@ export function buildRepoDashboardRoutes(deps: RepoDashboardOptions): Route[] {
       ? Promise.resolve(computeRepoTelemetrySync(req, { readLedger: deps.readLedger, readPlan: deps.readPlan }))
       : computeRepoTelemetryOffThread(req, deps.workerUrl);
   // ONE entry, keyed on every input's size and mtime, so the cache cannot grow with requests.
-  let cached: { key: string; atMs: number; outcome: RepoTelemetryOutcome } | undefined;
+  let cached: { key: string; taskKey: string; atMs: number; outcome: RepoTelemetryOutcome } | undefined;
   let inflight: { key: string; promise: Promise<{ atMs: number; outcome: RepoTelemetryOutcome }> } | undefined;
   const measure = async (identities: Identity[], ledgerPath: string): Promise<{ atMs: number; outcome: RepoTelemetryOutcome }> => {
+    const publicPlan = deps.readPlanSnapshot?.();
+    const catalog = deps.readCatalog ? await deps.readCatalog()
+      : publicPlan ? serveBoardCatalogs({ plan: publicPlan, ledgerPath }) : undefined;
+    if (catalog?.outcome === "unreadable") throw new RepoTelemetryUnavailableError(`task catalog unavailable: ${catalog.reason}`);
+    const snapshot = catalog?.plan ?? publicPlan;
+    const taskKey = snapshot ? JSON.stringify(snapshot.tasks.map(t => [t.id, t.repo, t.status, t.retirement])) : "disk";
     const repos = identities.map((i) => i.repo);
     const ownIndex = identities.findIndex((i) => i.own);
     const stamps = await Promise.all([ledgerPath, planPath, join(dirname(planPath), "tasks.d")].map(statStamp));
-    const key = [repos.map((r) => `${r.owner}/${r.repo}`).join(","), ownIndex, ...stamps].join("|");
+    const key = [repos.map((r) => `${r.owner}/${r.repo}`).join(","), ownIndex, ...stamps, taskKey].join("|");
     const ageMs = cached ? clock.now() - cached.atMs : Number.POSITIVE_INFINITY;
-    if (cached && (ageMs < REPO_TELEMETRY_MIN_AGE_MS || (cached.key === key && ageMs < REPO_TELEMETRY_CACHE_TTL_MS))) return cached;
+    if (cached && cached.taskKey === taskKey && (ageMs < REPO_TELEMETRY_MIN_AGE_MS || (cached.key === key && ageMs < REPO_TELEMETRY_CACHE_TTL_MS))) return cached;
     if (inflight && inflight.key === key) return inflight.promise;
     const atMs = clock.now();
-    const promise = compute(telemetryRequest(deps, identities, ledgerPath, planPath, `${stamps[1]}|${stamps[2]}`, atMs)).then((outcome) => {
-      cached = { key, atMs, outcome };
+    const promise = compute(telemetryRequest(snapshot ? { ...deps, readPlanSnapshot: () => snapshot } : deps, identities, ledgerPath, planPath, `${stamps[1]}|${stamps[2]}`, atMs)).then((outcome) => {
+      cached = { key, taskKey, atMs, outcome };
       return cached;
     });
     inflight = { key, promise };

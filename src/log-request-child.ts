@@ -15,23 +15,41 @@ const MEMORY_CHECK_MS = 500;
 /** BACKSTOP (W1-T19762): how often one read lists the log again. Each pass opens only files that no earlier pass read. */
 export const LOG_REQUEST_READ_PASSES = 6;
 
-/** The archives beside `stateDir`, by path, each with what tells it from another file later put at the same path. */
+/** What tells the file now at `path` from another one later put there; `undefined` when there is none. */
+function fileAt(path: string): string | undefined {
+  const at = statSync(path, { throwIfNoEntry: false });
+  return at === undefined ? undefined : `${path} ${at.ino} ${at.size}`;
+}
+
+/** The archives beside `stateDir`, by path, each with its {@link fileAt}. */
 function archivesNow(stateDir: string): Map<string, string> {
   return new Map(listedLedgerFiles(stateDir, { readdirSync }).rotations.flatMap(({ path }) => {
-    const at = statSync(path, { throwIfNoEntry: false });
-    return at === undefined ? [] : [[path, `${path} ${at.ino} ${at.size}`] as const];
+    const file = fileAt(path);
+    return file === undefined ? [] : [[path, file] as const];
   }));
 }
 
+/** Every request over the ledger beside `stateDir`, in one pass for all that name their steps. A request that names none (W1-T19735)
+ *  gets a pass of its own, because every row it reads is parsed: with the others it would have them parse days of rows. */
+export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+  const named = requests.filter((r) => r.steps.length > 0);
+  const answers = new Map<LogRequest, LogRequestAnswer>();
+  for (const group of [named, ...requests.filter((r) => r.steps.length === 0).map((r) => [r])]) {
+    if (group.length === 0) continue;
+    (await oneRead(stateDir, group, signal)).forEach((answer, i) => answers.set(group[i]!, answer));
+  }
+  return requests.map((r) => answers.get(r)!);
+}
+
 /**
- * Every request over the ledger beside `stateDir`: archives and the live file, streamed, no row kept.
+ * One read for `requests`: archives and the live file, streamed, no row kept.
  * An archive known to hold no row of any request's window stays closed, so a day long ago isn't read up to now.
  *
  * W1-T19762: the log changes under a long read. Compaction merges archives into a new file and removes them, and rotation moves
  * the live file into a new archive. So the read lists the archives again and opens the new ones, until none that it still had
  * to read has gone. The folds skip a line they have seen and take rows in any order, so a merged archive counts nothing twice.
  */
-export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+async function oneRead(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
   const folds = logRequestFolds(requests);
   const read: string[] = [];
   let unread: string[] = [];
@@ -42,10 +60,18 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
   for (let pass = 1; ; pass++) {
     const before = archivesNow(stateDir);
     for (const file of before.values()) listed.add(file);
+    // W1-T19763: the union takes a merged archive in by itself and asks here before it opens one, so no later pass reads it again.
+    const unsettled = ({ path }: { path: string }): boolean => {
+      const file = before.get(path) ?? fileAt(path);
+      if (file === undefined) return true;
+      before.set(path, file);
+      listed.add(file);
+      return !settled.has(file);
+    };
     const failed: string[] = [];
     for await (const row of openLedgerUnion(stateDir, {
-      step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
-      windows: folds.windows, selectRotation: ({ path }) => !settled.has(before.get(path) ?? ""), includeLive: pass === 1,
+      ...(requests[0]!.steps.length === 0 ? {} : { step: [...new Set(requests.flatMap(logRequestSteps))] }), since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+      windows: folds.windows, selectRotation: unsettled, includeLive: pass === 1,
       ...(requests.some((r) => r.form === "repeats") ? { stepEnds: REPEAT_ERROR_ENDS } : {}),
       ...(signal === undefined ? {} : { signal }),
       onAcceptedRecord: (accepted, line) => folds.add(accepted, line),

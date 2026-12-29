@@ -26,7 +26,6 @@ import {
   ANCHOR_SESSION_RE,
   checkSharedPause,
   classifyPauseReason,
-  evaluatePauseTier,
   PAUSE_DEFAULT_TTL_MS,
   readSharedPauseAnchor,
   requestPause,
@@ -37,12 +36,8 @@ import {
 } from "../src/lib/fleet-control.js";
 import {
   runDaemon,
-  stepPauseHoldGovernor,
   type DaemonDeps,
   type LightPassScope,
-  type PauseHoldGovernorInput,
-  type PauseHoldGovernorState,
-  type PauseHoldOwner,
 } from "../src/lib/daemon.js";
 import { loadPlan, type Plan } from "../src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -144,7 +139,7 @@ test("W1-T4429: an explicit --until wins outright over the reason-class default"
   assert.equal(info.indefinite, false);
 });
 
-test("W1-T4429: --until indefinite records no expiry and never lapses", () => {
+test("W1-T4429: --until indefinite records no expiry", () => {
   const remote = fakeRemote();
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t4429-pause-indef-`));
 
@@ -158,7 +153,8 @@ test("W1-T4429: --until indefinite records no expiry and never lapses", () => {
   assert.equal(anchor!.expiresAt, null);
 
   const detail = checkSharedPause(`/tmp/does-not-exist-${process.pid}-w1t4429c`, remote.deps);
-  assert.match(detail!, /INDEFINITE/);
+  assert.match(detail!, /long-running migration/);
+  assert.doesNotMatch(detail!, /until|expires|lapses/i, "no end is named: every pause stays until someone resumes it");
 });
 
 test("W1-T4429: classifyPauseReason picks the reason class resolvePauseExpiry's default keys off", () => {
@@ -188,133 +184,7 @@ test("W1-T4429: ANCHOR_SESSION_RE/ANCHOR_REASON_RE/ANCHOR_EXPIRES_RE recognise t
   assert.equal(ANCHOR_EXPIRES_RE.test(legacyAnchor), false, "a legacy anchor with no expires line is not misread as one");
 });
 
-// ── 2. an orphaned pause escalates and then lapses (design (ii)) ───────────────────────────────
-
-interface GovernorHarness {
-  rows: Array<{ step: string; extra: Record<string, unknown> }>;
-  counts: { cleared: number; needsHuman: number };
-  deps: Pick<DaemonDeps, "clearPauseHold" | "onPauseNeedsHuman">;
-  log: (step: string, extra?: Record<string, unknown>) => void;
-}
-
-function governorHarness(): GovernorHarness {
-  const rows: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  const counts = { cleared: 0, needsHuman: 0 };
-  const deps: Pick<DaemonDeps, "clearPauseHold" | "onPauseNeedsHuman"> = {
-    clearPauseHold: () => {
-      counts.cleared += 1;
-    },
-    onPauseNeedsHuman: () => {
-      counts.needsHuman += 1;
-    },
-  };
-  const log = (step: string, extra: Record<string, unknown> = {}) => rows.push({ step, extra });
-  return { rows, counts, deps, log };
-}
-
-const OWNER: PauseHoldOwner = {
-  pid: "2770992",
-  host: "daemon-container",
-  sessionId: "daemon-container-2770992",
-  reason: "investigating a red gate",
-};
-
-test("W1-T4429: an orphaned pause escalates and then lapses", async () => {
-  // A process that "then exits": every tick from here on reports the setter as dead — the
-  // falsifier's own scenario ("Set a pause from a process that then exits...").
-  const setAt = "2026-09-24T02:42:32.000Z"; // MEASURED — the exact timestamp the rationale names
-  const expiresAt = "2026-09-24T04:42:32.000Z"; // a 2h ("other") default TTL from setAt
-  const harness = governorHarness();
-  const state: PauseHoldGovernorState = {};
-  const input = (now: string): PauseHoldGovernorInput => ({
-    holdId: "hold-1",
-    setAt,
-    expiresAt,
-    indefinite: false,
-    setterAlive: false,
-    owner: OWNER,
-    now: new Date(now),
-  });
-
-  // Shortly after the setter died: well before either time tier, so it reads `orphaned` — escalated,
-  // never touched.
-  const tier1 = await stepPauseHoldGovernor(input("2026-09-24T02:43:00.000Z"), state, harness.deps, harness.log);
-  assert.equal(tier1, "orphaned");
-  assert.ok(harness.rows.some((r) => r.step === "pause.orphaned"), "the orphan is ledgered");
-  assert.equal(harness.rows.find((r) => r.step === "pause.orphaned")!.extra.reason, OWNER.reason, "the ledger row names the reason");
-  assert.equal(harness.counts.cleared, 0, "an orphaned hold is escalated, never cleared, on its own");
-
-  // A second tick, still orphaned, still before the halfway mark: dedup — never re-ledgered.
-  harness.rows.length = 0;
-  const tier1b = await stepPauseHoldGovernor(input("2026-09-24T02:50:00.000Z"), state, harness.deps, harness.log);
-  assert.equal(tier1b, "orphaned");
-  assert.equal(harness.rows.length, 0, "an unchanged tier is never re-ledgered");
-
-  // Past HALF the window (setAt 02:42:32, expiry 04:42:32 → halfway 03:42:32): needs_human.
-  harness.rows.length = 0;
-  const tier2 = await stepPauseHoldGovernor(input("2026-09-24T03:50:00.000Z"), state, harness.deps, harness.log);
-  assert.equal(tier2, "needs_human");
-  assert.ok(harness.rows.some((r) => r.step === "pause.needs_human"), "the needs-human tier is ledgered");
-  assert.equal(harness.counts.needsHuman, 1, "the needs-human escalation callback fired exactly once");
-  assert.equal(harness.counts.cleared, 0, "still not cleared — a human is being paged, not auto-resolved");
-
-  // Past the FULL expiry: THIS is the falsifier's own condition ("stood past its expiry with no
-  // escalation") — here it both ledgers pause.lapsed AND clears the hold.
-  harness.rows.length = 0;
-  const tier3 = await stepPauseHoldGovernor(input("2026-09-24T04:50:00.000Z"), state, harness.deps, harness.log);
-  assert.equal(tier3, "lapsed");
-  assert.ok(harness.rows.some((r) => r.step === "pause.lapsed"), "the lapse is ledgered");
-  assert.equal(harness.counts.cleared, 1, "the hold is cleared exactly once, at expiry");
-});
-
-test("W1-T4429: an indefinite pause only escalates, never lapses", async () => {
-  const harness = governorHarness();
-  const state: PauseHoldGovernorState = {};
-  const farFuture = new Date("2027-01-01T00:00:00.000Z"); // long past any ordinary TTL
-
-  const tier = await stepPauseHoldGovernor(
-    { holdId: "hold-indef", setAt: "2026-09-24T00:00:00.000Z", expiresAt: null, indefinite: true, setterAlive: false, owner: OWNER, now: farFuture },
-    state,
-    harness.deps,
-    harness.log,
-  );
-  assert.equal(tier, "orphaned", "an indefinite hold can still be orphaned");
-  assert.equal(harness.counts.cleared, 0, "…but it is NEVER cleared — design (ii): only escalates, never lapses");
-
-  // Re-driven arbitrarily far into the future: still never lapses.
-  const tier2 = await stepPauseHoldGovernor(
-    { holdId: "hold-indef", setAt: "2026-09-24T00:00:00.000Z", expiresAt: null, indefinite: true, setterAlive: false, owner: OWNER, now: new Date("2030-01-01T00:00:00.000Z") },
-    state,
-    harness.deps,
-    harness.log,
-  );
-  assert.notEqual(tier2, "lapsed");
-  assert.equal(harness.counts.cleared, 0);
-});
-
-test("W1-T4429: evaluatePauseTier reads a live setter as an ordinary held pause, never orphaned", () => {
-  const tier = evaluatePauseTier({
-    setAt: "2026-09-24T02:42:32.000Z",
-    expiresAt: "2026-09-24T04:42:32.000Z",
-    indefinite: false,
-    setterAlive: true,
-    now: new Date("2026-09-24T02:50:00.000Z"),
-  });
-  assert.equal(tier, "held");
-});
-
-test("W1-T4429: evaluatePauseTier never treats unknown liveness as an orphan", () => {
-  const tier = evaluatePauseTier({
-    setAt: "2026-09-24T02:42:32.000Z",
-    expiresAt: "2026-09-24T04:42:32.000Z",
-    indefinite: false,
-    setterAlive: "unknown",
-    now: new Date("2026-09-24T02:50:00.000Z"),
-  });
-  assert.equal(tier, "held", "an unattributable/unverifiable setter is not evidence of an orphan");
-});
-
-// ── 3. reviews continue while dispatch is paused (design (iii)) ────────────────────────────────
+// ── 2. reviews continue while dispatch is paused (design (iii)) ────────────────────────────────
 
 function fixturePlan(): Plan {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t4429-plan-`));
@@ -387,72 +257,4 @@ test("W1-T4429: a bare STOP still wins outright over a pause's own review clock"
   assert.equal(summary.stopReason, "stopped");
   assert.equal(rows.filter((r) => r.step === "daemon.pause").length, 0, "STOP is checked first — the pause branch never even ran");
   assert.equal(passes.length, 0, "no review-only pass ran either — STOP halts everything, PAUSE halts only dispatch");
-});
-
-test("W1-T4429: a throwing needs-human page is ledgered and never costs the tick", async () => {
-  const rows: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  const tier = await stepPauseHoldGovernor(
-    {
-      holdId: "hold-page-fails",
-      setAt: "2026-09-24T02:42:32.000Z",
-      expiresAt: "2026-09-24T04:42:32.000Z",
-      indefinite: false,
-      setterAlive: "unknown",
-      owner: OWNER,
-      now: new Date("2026-09-24T03:50:00.000Z"),
-    },
-    {},
-    {
-      onPauseNeedsHuman: () => {
-        throw new Error("issue tracker unreachable");
-      },
-    },
-    (step, extra = {}) => rows.push({ step, extra }),
-  );
-  assert.equal(tier, "needs_human", "the tier is still reported — the page's failure does not change it");
-  const failed = rows.find((r) => r.step === "pause.needs_human_failed");
-  assert.ok(failed, `the failed page is ledgered (saw ${JSON.stringify(rows.map((r) => r.step))})`);
-  assert.equal(failed.extra.error, "issue tracker unreachable");
-  assert.equal(failed.extra.reason, OWNER.reason, "the failure row still names the hold's reason");
-});
-
-test("W1-T4429: runDaemon governs a wired pause hold once per transition, clearing it at lapse", async () => {
-  const rows: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  let cleared = 0;
-  const summary = await runDaemon(fixturePlan(), {
-    refreshMerged: () => () => false,
-    runOne: async (id) => {
-      throw new Error(`runOne must never be called for ${id}`);
-    },
-    checkPause: () => "PAUSE held",
-    checkPauseHold: () => ({
-      holdId: "anchor-sha-1",
-      setAt: "2026-09-24T02:42:32.000Z",
-      expiresAt: "2026-09-24T04:42:32.000Z",
-      indefinite: false,
-      setterAlive: false,
-      owner: OWNER,
-      now: new Date("2026-09-24T05:00:00.000Z"),
-    }),
-    clearPauseHold: () => {
-      cleared += 1;
-    },
-    checkStop: () => (rows.filter((r) => r.step === "daemon.pause").length >= 3 ? "test done" : undefined),
-    sleepUntilSweepWake: async () => {
-      await settle();
-      return "wake";
-    },
-    sweepLight: async () => {},
-    sleep: async () => {
-      await settle();
-    },
-    log: (step, extra = {}) => rows.push({ step, extra }),
-  });
-
-  assert.equal(summary.stopReason, "stopped");
-  assert.ok(rows.filter((r) => r.step === "daemon.pause").length >= 3, "the hold spanned several paused ticks");
-  const lapsed = rows.filter((r) => r.step === "pause.lapsed");
-  assert.equal(lapsed.length, 1, "one hold, one lapse row — never one per tick");
-  assert.equal(lapsed[0]!.extra.hold_id, "anchor-sha-1");
-  assert.equal(cleared, 1, "the lapsed hold is cleared exactly once");
 });
