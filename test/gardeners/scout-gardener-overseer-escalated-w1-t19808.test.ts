@@ -23,6 +23,7 @@ function failureEpisode(t: TestContext) {
     escalate: () => ISSUE_URL,
     log: (step, extra) => {
       if (step === STEP) writerFrames.push(new Error().stack?.split("\n")[2] ?? "");
+      // Use the same ledger sink as gardenRunCommand, scoped to this fixture.
       appendLedger(ledger.path, {
         run_id: "GARDEN-overseer-fixture", task_id: "DAEMON", lane: "daemon", step, ...extra,
       }, { clock });
@@ -55,26 +56,30 @@ test("W1-T19808: the writer of gardener_overseer.escalated is located and named"
   fixture.failPass();
   fixture.run();
 
-  assert.equal(fixture.writerFrames.length, 1);
+  assert.equal(fixture.writerFrames.length, 1, "one call to the escalation event logger");
   assert.match(fixture.writerFrames[0]!, /\bat runGardenerOverseer \([^\n]*\/src\/lib\/gardener-overseer\.ts:\d+:\d+\)$/);
 });
 
 test("W1-T19808: the symptom is still recorded when its failure occurs", (t) => {
   const fixture = failureEpisode(t);
-  const escalations = () => fixture.rows().filter(row => row.step === STEP);
+  const escalations = () => fixture.rows()
+    .filter(row => row.step === STEP)
+    .map(({ gardener, kind, issue_url, last_error }) => ({ gardener, kind, issue_url, last_error }));
   fixture.failPass();
   fixture.run();
   fixture.run();
   fixture.run();
-  assert.deepEqual(escalations(), []);
+  assert.ok(fixture.rows().some(row =>
+    row.step === "gardener_overseer.healed" && row.gardener === GARDENER && row.kind === "failure"),
+  "the overseer attempted to heal the failure episode");
+  assert.deepEqual(escalations(), [], "healing without a further failure does not escalate");
 
   fixture.failPass();
   fixture.run();
   const expected = [{ gardener: GARDENER, kind: "failure", issue_url: ISSUE_URL, last_error: "garden.pass exited 1" }];
-  const recorded = () => escalations().map(({ gardener, kind, issue_url, last_error }) => ({ gardener, kind, issue_url, last_error }));
-  assert.deepEqual(recorded(), expected);
+  assert.deepEqual(escalations(), expected, "a failed pass after healing is recorded in the ledger");
 
   fixture.failPass();
   fixture.run();
-  assert.deepEqual(recorded(), expected);
+  assert.deepEqual(escalations(), expected, "the same episode does not create another escalation row");
 });
