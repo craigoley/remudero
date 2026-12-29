@@ -30,7 +30,7 @@ function fixture(t: TestContext, failed = true) {
     github: { prView: () => null }, statusGithub: fakeGitHub(), inboxMainSha: () => "fixture",
     readPlanSnapshot: () => loadPlan(planPath),
     readPlanSource: () => ({ state: "loaded", generation: 1, identity: "ref:fixture", observedAt: new Date().toISOString() }),
-    ratify: { approve: id => { started.push(id); }, queueApproval: id => { started.push(id); }, reframe: () => assert.fail("unexpected reframe") },
+    ratify: { approve: id => { started.push(id); }, queueApproval: id => { started.push(id); return { outcome: "queued" }; }, reframe: () => assert.fail("unexpected reframe") },
   };
   return { root, state, planPath, ledgerPath, deps, started, config: { root, claudeBin: "/bin/true" } };
 }
