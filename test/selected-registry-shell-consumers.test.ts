@@ -468,6 +468,10 @@ test("selected shell shadow reaches real lifecycle and heartbeat consumers acros
 const withoutRetiredPageBound = (call: string) => call.replace(" --max-pages 24 ", " ");
 /** W1-T18273 gave the refresh's hours-long steps a /tmp of their own, which the pinned old revision lacks. */
 const withoutOwnTmp = (call: string) => call.replace(" --mount type=volume,dst=/tmp ", " ");
+/** W1-T19873: the refresh first asks the daemon's container for one copy of its code. This stand-in gives none, so the steps run
+ *  from the installation, exactly as the pinned old revision does: one extra command and the line that says so. */
+const withoutCodeCopy = (calls: string[]) => calls.join("\n").replace(/exec remudero-daemon \/bin\/sh -c umask 077; rm -rf [^]*? code-copy .*\n/, "").split("\n");
+const withoutCodeLine = (stdout: string) => stdout.replace(/^field-trials-refresh: no copy of the code, .*\n/, "");
 
 test("selected shell qualification preserves mixed version legacy effects", t => {
   const f = refreshFixture(t);
@@ -485,12 +489,12 @@ test("selected shell qualification preserves mixed version legacy effects", t =>
   assert.equal(after.stdout, before.stdout);
   assert.deepEqual(after.calls, before.calls, "qualification cannot change Docker arguments or effects");
   assert.equal(old.status, before.status, old.stderr);
-  assert.equal(old.stdout, before.stdout);
+  assert.equal(old.stdout, withoutCodeLine(before.stdout));
   const withoutVersionReceipt = (calls: string[], script: string) => {
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
+    return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   assert.deepEqual(withoutVersionReceipt(old.calls, join(pinned, "deploy/field-trials-refresh.sh")),
     withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")),
@@ -587,12 +591,12 @@ test("bash 3.2 runs the old and maintained shell consumers and launchers with un
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
-    return calls.map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
+    return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   for (const script of [join(pinned, "deploy/field-trials-refresh.sh"), join(REPO_ROOT, "deploy/field-trials-refresh.sh")]) {
     const result = f.run([], script, historical.shell, historical.env);
     assert.equal(result.status, before.status, result.stderr);
-    assert.equal(result.stdout, before.stdout);
+    assert.equal(withoutCodeLine(result.stdout), withoutCodeLine(before.stdout));
     assert.deepEqual(withoutVersionReceipt(result.calls, script),
       withoutVersionReceipt(before.calls, join(REPO_ROOT, "deploy/field-trials-refresh.sh")));
   }
