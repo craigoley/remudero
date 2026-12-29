@@ -237,7 +237,7 @@ import { chmodSync, renameSync } from "node:fs";
 // readPauseAgeMs, refuseUnsupportedArgs, classifyReadFailure, readDiskTotalBytes,
 // classifyWorktreeBase, MemInfo, WorktreeBaseRow, readNvmrcVersion) moved with doctorCommand to src/lib/report-commands.ts
 // (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
-import { loadProposalRecords } from "./lib/plan-proposals.js";
+import { loadProposalRecords, retroProposalParityRefusal } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
@@ -23205,8 +23205,9 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
+    const violations = preflight.ok ? retroProposalParityRefusal(worktreePath, "origin/main") : undefined;
     // A draft that failed its check, or that is about to be published, is never taken up again.
-    dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
+    dropRetroDraft(draftPath, preflight.ok && !violations ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -23235,6 +23236,13 @@ async function retroCommand(
       return 1;
     }
     yieldPhase = undefined;
+
+    if (violations) {
+      log("retro.proposal_parity_refused", { violations });
+      say(`retro proposal parity refused — marker unchanged: ${violations.join("; ")}`);
+      worktreeRemove(repoDir, worktreePath);
+      return 1;
+    }
 
     // Publication begins only after the local gate passes. A premature owned PR is updated in
     // place by pushing this same branch; the normal path publishes the branch for the first time.

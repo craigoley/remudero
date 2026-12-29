@@ -7,7 +7,8 @@
  * re-check read only the ledger, so a takeover GitHub accepted before its ledger append was missed.
  */
 import assert from "node:assert/strict";
-import childProcess, { execFileSync } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os, { hostname, tmpdir } from "node:os";
@@ -15,11 +16,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { reviewCommand, type ReviewCommandDeps, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { sweepCommand } from "#src/cli/commands/sweep.js";
+import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { configPath, type Config } from "#src/lib/config.js";
 import { appendLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { fetchSinglePrRestAsync } from "#src/lib/open-prs-rest.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { postReviewPending, reviewInputDigest } from "#src/lib/review.js";
+import { assessPendingReviewOwner, holdReviewHead, lastPendingReviewStatusFromLedger, postReviewPending,
+  REVIEW_HEARTBEAT_MIN_GAP_SAMPLE, REVIEW_HEARTBEAT_SILENCE_FLOOR_MS, REVIEW_HEARTBEAT_STEP, REVIEW_LOCK_TTL_MS, reviewInputDigest } from "#src/lib/review.js";
 import { DEFAULT_SWEEP_POLICY, deadOwnerProofSuperseded, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -500,16 +503,21 @@ test("W1-T14177 criterion 2: a changed combined status during the single-PR rere
 /** `rmd review` retrying a dead owner's head through the REAL postReviewPending, over a ledger seeded with `rows`, while
  *  GitHub's live status is `live`. Returns the claim it answered and every effect the command reached. */
 async function retryThroughRealClaim(rows: LedgerLine[], live: { description: string; created_at: string },
-  newest: { id?: number; description: string; created_at: string } | Error = { ...live, id: 7001 }) {
+  newest: { id?: number; description: string; created_at: string } | Error = { ...live, id: 7001 },
+  sharedHolder?: { runId: string; publishedAfterBinding?: typeof live | Error }) {
   const root = mkdtempSync(join(tmpdir(), "rmd-t14177-retry-"));
   const effects: string[] = [];
   const claims: Array<{ posted: boolean; reason?: string }> = [];
+  let release: (() => void) | undefined;
   const originalLog = console.log;
   console.log = () => {};
   try {
     const ledgerPath = join(root, "state", "ledger.ndjson");
     for (const row of rows) appendLedger(ledgerPath, row);
+    if (sharedHolder !== undefined) release = holdReviewHead({ prUrl: "https://github.com/craigoley/remudero/pull/20070",
+      headSha: REVIEWED_HEAD }, { ledgerPath, runId: sharedHolder.runId });
     const status = { context: "remudero-review", state: "pending", id: 7001, ...live };
+    let bound = false;
     const code = await reviewCommand(REVIEW_HOST, "run-PR-pending-1795288835761", ["--repo", "craigoley/remudero"], {
       resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }),
       fetchView: () => ({ headRefOid: REVIEWED_HEAD, headRefName: "run-PR-pending-1795288835761", number: 20070,
@@ -519,9 +527,14 @@ async function retryThroughRealClaim(rows: LedgerLine[], live: { description: st
       executionMode: "semantic",
       fetchHead: () => {},
       fetchPendingStatus: (args) => {
-        if (args[1]?.endsWith("/status")) return { statuses: [status] };
+        if (args[1]?.endsWith("/status")) {
+          const later = bound ? sharedHolder?.publishedAfterBinding : undefined;
+          if (later instanceof Error) throw later;
+          return { statuses: [later === undefined ? status : { ...status, ...later, id: 7002 }] };
+        }
         assert.match(args[1] ?? "", /\/statuses\?per_page=100$/);
         if (newest instanceof Error) throw newest;
+        bound = true;
         return [{ ...status, ...newest }];
       },
       postReviewPending: async (opts) => {
@@ -548,6 +561,7 @@ async function retryThroughRealClaim(rows: LedgerLine[], live: { description: st
     return { code, effects, claims, rows: readLedgerLines(ledgerPath) };
   } finally {
     console.log = originalLog;
+    release?.();
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -595,4 +609,166 @@ test("W1-T14177 criterion 2: rmd review checks the newest status id before the r
   const unchanged = await retryThroughRealClaim([claim], combined);
   assert.ok(unchanged.effects.includes("claim-posted"), "the real publisher takes over when both endpoints agree");
   assert.ok(unchanged.effects.includes("review"));
+});
+
+function pendingClaimFixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "rmd-t18621-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledgerPath = join(root, "ledger.ndjson");
+  const input = { owner: "o", repo: "r", sha: SHA, prUrl: PR_URL, ledgerPath,
+    taskId: "W1-T18621", reviewInputDigest: reviewInputDigest(SHA, BODY) };
+  const readClaim = () => lastPendingReviewStatusFromLedger(readLedgerLines(ledgerPath), input.taskId, PR_URL);
+  const attempt = (runId: string, now = Date.now(), post: NonNullable<Parameters<typeof postReviewPending>[0]["post"]> = () => {}) =>
+    postReviewPending({ ...input, runId, clock: fixedClock(now), post,
+      fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }) });
+  return { input, readClaim, attempt };
+}
+
+function recordHeartbeatHistory({ ledgerPath, taskId }: { ledgerPath: string; taskId: string }) {
+  const start = Date.now() - REVIEW_LOCK_TTL_MS;
+  const completed = { run_id: PREDECESSOR, task_id: taskId, step: REVIEW_HEARTBEAT_STEP, head_sha: SHA };
+  for (let i = 0; i <= REVIEW_HEARTBEAT_MIN_GAP_SAMPLE; i++) {
+    appendLedger(ledgerPath, { ...completed, ts: new Date(start + i * 60_000).toISOString() });
+  }
+  appendLedger(ledgerPath, { ...completed, step: "review.stood_down" });
+}
+
+async function foreignHeldClaim(t: TestContext) {
+  const fixture = pendingClaimFixture(t);
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { holdReviewHead, postReviewPending } from "#src/lib/review.js";
+    const input = JSON.parse(process.argv[1]);
+    const runId = process.argv[2];
+    const release = holdReviewHead({ prUrl: input.prUrl, headSha: input.sha }, { ledgerPath: input.ledgerPath, runId });
+    const claim = await postReviewPending({ ...input, runId, post: () => {},
+      fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }) });
+    process.on("message", () => { release(); process.send("released"); });
+    process.send(claim.posted);
+  `, JSON.stringify(fixture.input), OWNER], { cwd: REPO_ROOT, env: { ...process.env, NODE_V8_COVERAGE: "" },
+    stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(child, "exit");
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  };
+  t.after(stop);
+  assert.equal(await Promise.race([once(child, "message").then(([message]) => message),
+    exited.then(([code]) => assert.fail(`claim writer exited with ${code}`))]), true);
+  const claim = fixture.readClaim();
+  assert.ok(claim);
+  assert.equal(claim.ownerPid, child.pid);
+  const release = async () => {
+    const released = once(child, "message");
+    child.send("release");
+    assert.equal((await released)[0], "released");
+  };
+  return { ...fixture, claim, child, release, stop };
+}
+
+test("W1-T18621 criterion 1: a pending status read back keeps its head_hold marker", async (t) => {
+  const fixture = pendingClaimFixture(t);
+  const release = holdReviewHead({ prUrl: PR_URL, headSha: SHA }, { ledgerPath: fixture.input.ledgerPath, runId: OWNER });
+  try {
+    assert.equal((await fixture.attempt(OWNER)).posted, true);
+    assert.equal(fixture.readClaim()?.headHold, true);
+  } finally {
+    release();
+  }
+  const requeue = pendingClaimFixture(t);
+  assert.equal((await postReviewPending({ ...requeue.input, runId: "requeue", requeueOnly: true, post: () => {},
+    fetchLifecycle: () => ({ merged: false, closed: false }), fetchStatus: () => ({ statuses: [] }) })).posted, true);
+  assert.equal(requeue.readClaim()?.headHold, false);
+});
+
+test("W1-T18621 criterion 2: a live shared head hold in another process blocks takeover of its pending claim", async (t) => {
+  const { input, claim, attempt } = await foreignHeldClaim(t);
+  assert.equal(assessPendingReviewOwner(claim, { ...input, isPidAlive: () => false }), "active",
+    "the shared hold proves liveness even without the legacy PID check");
+  const retried = await attempt(LIVE, Date.parse(claim.postedAt) + REVIEW_LOCK_TTL_MS + 1,
+    () => assert.fail("cannot post over a live shared hold"));
+  assert.equal(retried.heldByRun, OWNER);
+  assert.equal(retried.posted, false);
+});
+
+test("W1-T18621 criterion 3: an ended shared head hold defers to heartbeat and TTL instead of process liveness", async (t) => {
+  const { input, claim, attempt, release, child } = await foreignHeldClaim(t);
+  await release();
+  assert.equal(child.exitCode, null);
+  assert.equal(assessPendingReviewOwner(claim, { ...input, isPidAlive: () => true, getProcessStartTime: () => null }), "unknown");
+  const expired = Date.parse(claim.postedAt) + REVIEW_LOCK_TTL_MS + REVIEW_HEARTBEAT_SILENCE_FLOOR_MS;
+  recordHeartbeatHistory(input);
+  appendLedger(input.ledgerPath, { run_id: OWNER, task_id: input.taskId, head_sha: SHA,
+    step: REVIEW_HEARTBEAT_STEP, ts: new Date(expired - 1).toISOString() });
+  t.mock.method(systemClock, "now", () => expired + REVIEW_HEARTBEAT_SILENCE_FLOOR_MS + 1);
+  assert.equal((await attempt(LIVE, expired, () => assert.fail("a fresh heartbeat still holds"))).heldByRun, OWNER);
+  assert.equal((await attempt(LIVE, expired + REVIEW_HEARTBEAT_SILENCE_FLOOR_MS + 1)).posted, true);
+});
+
+test("W1-T18621 criterion 4: a retry stands down for a rival that won publication before its ledger append", async () => {
+  const held = "review-PR20070-rival";
+  const staleAt = new Date(Date.now() - REVIEW_LOCK_TTL_MS - 1).toISOString();
+  const deadClaim: LedgerLine = { run_id: OWNER, task_id: "PR-pending", step: "review.pending_posted", head_sha: REVIEWED_HEAD,
+    pr_url: "https://github.com/craigoley/remudero/pull/20070", ts: staleAt, owner_pid: 41, owner_started_at: staleAt };
+  const live = { description: `pending (owned by run ${held}) — took over run ${OWNER}: owner proven dead`, created_at: staleAt };
+  const predecessor = { description: `pending (owned by run ${OWNER})`, created_at: staleAt };
+  for (const result of [
+    await retryThroughRealClaim([deadClaim], live, { ...live, id: 7001 }, { runId: held }),
+    await retryThroughRealClaim([deadClaim], predecessor, { ...predecessor, id: 7001 }, { runId: held, publishedAfterBinding: live }),
+  ]) {
+    assert.equal(result.code, 2);
+    assert.deepEqual(result.effects, ["pending"]);
+    assert.deepEqual(result.rows.filter((row) => row.step === "review.pending_posted").map((row) => row.run_id), [OWNER]);
+  }
+  const unreadable = await retryThroughRealClaim([deadClaim], predecessor, { ...predecessor, id: 7001 },
+    { runId: held, publishedAfterBinding: new Error("combined status unavailable") });
+  assert.equal(unreadable.code, 2);
+  assert.deepEqual(unreadable.effects, ["pending"]);
+  assert.match(unreadable.claims[0]?.reason ?? "", /could not verify a competing review head hold/);
+});
+
+test("W1-T18621 criterion 5: a settling row clears its ledger candidate and a terminal verdict blocks regression", async (t) => {
+  const fixture = pendingClaimFixture(t);
+  const { ledgerPath, taskId, reviewInputDigest: digest } = fixture.input;
+  const release = holdReviewHead({ prUrl: PR_URL, headSha: SHA }, { ledgerPath, runId: OWNER });
+  try {
+    assert.equal((await fixture.attempt(OWNER)).posted, true);
+    assert.equal(fixture.readClaim()?.headHold, true, "the settling row must clear a shared-hold claim");
+    appendLedger(ledgerPath, { run_id: OWNER, task_id: taskId, pr_url: PR_URL, head_sha: SHA, step: "review.stood_down" });
+    assert.equal((await fixture.attempt(LIVE)).posted, true);
+    const result = readLedgerLines(ledgerPath).findLast((row) => row.step === "review.pending_posted");
+    assert.equal(result?.prior_run_id, OWNER);
+    assert.equal(result?.took_over_run_id, undefined);
+    appendLedger(ledgerPath, { run_id: LIVE, task_id: taskId, pr_url: PR_URL, head_sha: SHA, review_input_digest: digest,
+      step: "review.posted", state: "failure", evidence: "executed" });
+    const refused = await fixture.attempt(NOOP, Date.now(), () => assert.fail("a terminal verdict cannot regress"));
+    assert.equal(refused.posted, false);
+    assert.match(refused.reason ?? "", /terminal failure verdict/);
+  } finally {
+    release();
+  }
+});
+
+test("W1-T18621 criterion 6: a proven-dead owner or an expired heartbeat still permits takeover", async (t) => {
+  const dead = await foreignHeldClaim(t);
+  const claimAt = Date.parse(dead.claim.postedAt);
+  assert.equal((await dead.attempt(LIVE, claimAt + REVIEW_LOCK_TTL_MS + 1)).heldByRun, OWNER,
+    "the shared hold blocks takeover while the process is live");
+  await dead.stop();
+  assert.equal((await dead.attempt(LIVE, claimAt + 1)).posted, true, "death releases a young claim");
+
+  const ended = await foreignHeldClaim(t);
+  await ended.release();
+  const endedAt = Date.parse(ended.claim.postedAt);
+  recordHeartbeatHistory(ended.input);
+  appendLedger(ended.input.ledgerPath, { run_id: OWNER, task_id: ended.input.taskId, head_sha: SHA,
+    step: REVIEW_HEARTBEAT_STEP, ts: ended.claim.postedAt });
+  t.mock.method(systemClock, "now", () => endedAt + REVIEW_HEARTBEAT_SILENCE_FLOOR_MS + 1);
+  assert.equal((await ended.attempt(LIVE, endedAt + REVIEW_HEARTBEAT_SILENCE_FLOOR_MS + 1)).posted, true,
+    "an expired heartbeat releases a young claim");
+
+  const noHeartbeat = await foreignHeldClaim(t);
+  await noHeartbeat.release();
+  const noBeatAt = Date.parse(noHeartbeat.claim.postedAt);
+  assert.equal((await noHeartbeat.attempt(LIVE, noBeatAt + REVIEW_LOCK_TTL_MS + 1)).posted, true,
+    "TTL still releases an ended claim without a heartbeat");
 });
