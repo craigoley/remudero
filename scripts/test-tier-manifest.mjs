@@ -46,7 +46,7 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  POOL_ISOLATION_FLAG, RUN_PAST_DEADLINE, UNREPORTED_FILE_PREFIX,
+  clockShiftArgs, POOL_ISOLATION_FLAG, RUN_PAST_DEADLINE, UNREPORTED_FILE_PREFIX,
   runShardWithPool, spawnJudgedRun, spawnWithinTestDeadline, testFilesInArgv, unfinishedTestFiles,
 } from "./pure-test-pool.mjs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
@@ -1279,7 +1279,7 @@ export function main(argv, { spawn = spawnSync, env = process.env, log = (line) 
   const spawnTestFiles = (files, { pool = false, quiet = false, role = "rest", bounded = false, deadlineMs, onCut, onFailedFiles, failures = false } = {}) => {
     // TAP on stdout always: test-with-retry parses this output, and Node 24 no longer defaults a
     // piped run to TAP. Reporters pair with destinations in order, so the duration reporter follows.
-    const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test-reporter=tap", "--test-reporter-destination=stdout"];
+    const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...clockShiftArgs(env), "--test-reporter=tap", "--test-reporter-destination=stdout"];
     if (pool) testArgs.push(POOL_ISOLATION_FLAG);
     // Every bounded run force-exits, so it carries the exit-freeze flags too: a ci-shard file child froze in
     // process.exit() after its last test had passed and held the shard to its 35-minute cancel (W1-T17702).
