@@ -44,7 +44,7 @@ import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFe
 import { isInPlanScope } from "./plan-scope.js";
 import { recordNotesOnly } from "./record-notes.js";
 import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
-import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, loadPlanAtRefQuarantiningAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { sourceCanHoldTitle } from "./proof-test-titles.js";
@@ -10865,13 +10865,15 @@ export async function resolvePlanCriteriaAtHeadAsync(
   headSha: string,
   runGit?: (args: string[], stdin?: string) => Promise<string>,
   keepsUnseenDependency?: KeepsUnseenDependency,
+  /** The commit has merged already (a calibration case): another task's record that today's rules refuse is left out. */
+  headHasMerged = false,
 ): Promise<PlanCriteriaAtHeadResult> {
   const taskId = extractTaskTrailerId(body ?? "");
   if (taskId === undefined) return { criteria: [] };
   const gitRunner = runGit ?? defaultGitRunnerAsync(repoRoot);
   try {
     // W1-T13794: a satellite's catalog keeps another repository's task whose dependency it cannot hold.
-    const plan = await loadPlanAtRefAsync(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
+    const plan = await (headHasMerged ? loadPlanAtRefQuarantiningAsync : loadPlanAtRefAsync)(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
     const t = plan.byId.get(taskId);
     const criteria = t?.acceptance?.length ? t.acceptance : [];
     const identity = criteria.length ? await formatPlanReadIdentityAtHeadAsync(gitRunner, headSha, planRelPath) : undefined;
