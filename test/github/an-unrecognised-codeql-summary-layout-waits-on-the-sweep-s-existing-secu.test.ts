@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { securityMergePolicyRefusal } from "#src/lib/open-prs-rest.js";
 import { SecurityMergeRefused, securityMergeHead, securityMergeHeadAsync } from "#src/lib/security-merge-admission.js";
 import {
   buildSweepEffects, readLiveLedgerRows, runSweep, type OpenPrView, type SweepDeps,
@@ -30,7 +31,7 @@ const check = (id = 10, completedAt = at(-2), summary = SUMMARY, conclusion = "s
   output: { title: summary === LINK ? "No new alerts in code changed by this pull request" : "2 new alerts", summary },
 });
 const workflow = (over: Record<string, unknown> = {}) => ({
-  id: 700, head_sha: HEAD, run_attempt: 2, status: "completed", updated_at: at(1), ...over,
+  id: 700, head_sha: HEAD, run_attempt: 2, status: "completed", created_at: at(-4), run_started_at: at(1), updated_at: at(3), ...over,
 });
 
 function view(over: Partial<OpenPrView> = {}): OpenPrView {
@@ -38,7 +39,7 @@ function view(over: Partial<OpenPrView> = {}): OpenPrView {
     prNumber: PR, prUrl: URL, taskId: TASK, headSha: HEAD, headRefName: `run-${TASK}-1798505839247`,
     checksState: "red", reviewState: "none", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
     lastActivityAt: at(-5), ciFailures: [{ name: CONTEXT, logTail: "" }],
-    securityMergePolicy: { state: "unknown", reason: UNKNOWN },
+    securityMergePolicy: securityMergePolicyRefusal([{ context: CONTEXT, state: "ERROR", description: `unknown: ${UNKNOWN}` }]),
     ...over,
   };
 }
@@ -160,7 +161,10 @@ test("W1-T19308 criterion 4: a re-judged unrecognised summary escalates its owne
   for (const [taskId, owner] of [[TASK, TASK], [undefined, "security-policy"], ["unfiled", "security-policy"]] as const) {
     const h = harness(t, view({ taskId }));
     await h.pass();
-    h.advance(3, check(11, at(2)), [workflow()]);
+    h.advance(3, check(11, at(2)), [workflow({ status: "in_progress", updated_at: at(2) })]);
+    await h.pass();
+    assert.deepEqual([...h.rows(ESCALATED), ...h.escalations], []);
+    h.advance(4, check(11, at(2)), [workflow()]);
     await Promise.all([h.pass(), h.pass()]);
     h.advance(45, check(12, at(44)), [workflow({ id: 701, updated_at: at(43) })]);
     await h.pass();
@@ -180,7 +184,8 @@ test("W1-T19308 criterion 5: a refreshed or unfinished CodeQL check escalates no
     [check(11, at(44)), [workflow({ status: "in_progress" })]],
     [check(11, at(44)), [workflow({ updated_at: at(-1) })]],
     [check(11, at(44)), [workflow({ head_sha: OTHER })]],
-    [check(11, at(2)), [workflow({ updated_at: at(3) })]],
+    [check(11, at(2)), [workflow({ run_started_at: at(3), updated_at: at(4) })]],
+    [check(), [workflow({ run_started_at: at(-3) })]],
   ] as const) {
     const h = harness(t);
     await h.pass();

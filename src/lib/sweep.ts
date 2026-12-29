@@ -22764,14 +22764,21 @@ function codeqlEvidenceWait(pr: OpenPrView, reason: string): boolean {
   return reds.length > 0 && reds.every((name) => name === SECURITY_MERGE_POLICY_CONTEXT) && !highAtHead;
 }
 
-/** A completed CodeQL workflow run at this head that finished after the first capture and before GitHub's check that
- *  still reads the warning: CodeQL completed again and GitHub re-judged it. Unparseable times never match. */
-function codeqlRunCompletedAgain(body: unknown, headSha: string, since: number, standing: number):
-  { id: number; run_attempt?: number; updated_at: string } | undefined {
+interface CompletedCodeqlRun {
+  id: number;
+  run_attempt?: number;
+  updated_at: string;
+  run_started_at?: string;
+  created_at?: string;
+}
+
+/** A completed CodeQL workflow run at this head that finished after the cutoff and could have produced the fresh check. */
+function codeqlRunCompletedAgain(body: unknown, headSha: string, since: number,
+  rejudged: (run: CompletedCodeqlRun) => boolean): CompletedCodeqlRun | undefined {
   const runs = (body as { workflow_runs?: unknown } | null)?.workflow_runs;
-  if (!Array.isArray(runs) || !Number.isFinite(since) || !Number.isFinite(standing)) return undefined;
+  if (!Array.isArray(runs) || !Number.isFinite(since)) return undefined;
   return runs.find((run) => run?.head_sha === headSha && run.status === "completed" && Number.isSafeInteger(run.id) &&
-    Date.parse(run.updated_at) > since && Date.parse(run.updated_at) <= standing);
+    Date.parse(run.updated_at) > since && rejudged(run));
 }
 
 async function observeCodeqlSummaryWording(deps: SweepDeps, pr: OpenPrView, waitReason: string): Promise<string> {
@@ -22823,8 +22830,12 @@ async function observeCodeqlSummaryWording(deps: SweepDeps, pr: OpenPrView, wait
     });
     if (escalated) return `${note} — already escalated at this head`;
     if (!first || !deps.readCodeqlWorkflowRuns) return note;
-    const run = codeqlRunCompletedAgain(await deps.readCodeqlWorkflowRuns(pr), pr.headSha,
-      Date.parse(String(first.ts)), Date.parse(receipt.completedAt ?? ""));
+    const capturedAt = Date.parse(String(first.ts));
+    const checkCompletedAt = Date.parse(receipt.completedAt ?? "");
+    if (!(checkCompletedAt > capturedAt)) return note;
+    // GitHub can update the check while the workflow is still finishing. Its attempt must have started by the check.
+    const run = codeqlRunCompletedAgain(await deps.readCodeqlWorkflowRuns(pr), pr.headSha, capturedAt,
+      (attempt) => Date.parse(attempt.run_started_at ?? attempt.created_at ?? "") <= checkCompletedAt);
     if (!run) return note;
     const owner = pr.taskId && pr.taskId !== UNFILED_RUN_SENTINEL ? pr.taskId : "security-policy";
     const reason = `CodeQL run ${run.id} completed again at ${pr.headSha.slice(0, 7)} of #${pr.prNumber}, and check ${receipt.checkId} ` +
@@ -23082,7 +23093,8 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
     }
     const standing = Date.parse(String(warning.completedAt));
     const run = codeqlRunCompletedAgain(runs, pr.headSha,
-      Date.parse(String((first.receipt as { completedAt?: unknown } | undefined)?.completedAt)), standing);
+      Date.parse(String((first.receipt as { completedAt?: unknown } | undefined)?.completedAt)),
+      (attempt) => Date.parse(attempt.updated_at) <= standing);
     const owner = pr.taskId ?? "security-policy";
     // One escalation per head, whichever rule finds it; the row is written first so a failed send is not repeated.
     const escalateOnce = async (reason: string, extra: Record<string, unknown>, resolutions: ClarificationQuestion["resolutions"],
