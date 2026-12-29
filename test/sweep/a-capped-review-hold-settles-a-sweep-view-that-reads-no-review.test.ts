@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { rotateLedger } from "#src/lib/ledger.js";
 import { postReviewPending, postReviewStatusGuarded, reviewInputDigest, type ReviewVerdict } from "#src/lib/review.js";
 import {
   DEFAULT_SWEEP_POLICY, REVIEW_REQUEUED_STEP, REVIEWER_IMAGE_CHANGED, deriveDisposition, readLiveLedgerRows, runSweep, runSweepLightPass,
@@ -39,6 +40,13 @@ function fixture(t: TestContext) {
     dispatchFix: view => { fixes.push(view); },
     escalate: view => { escalations.push(view); },
     rereadPrAtAct: view => view,
+    parkedPr: {
+      planFilingTarget: { owner: "acme", repo: "remudero", checkoutDir: ledger.dir },
+      readTaskShard: async () => ({ outcome: "refused", reason: "task-absent" }),
+      reserveTaskId: () => assert.fail("unexpected task reservation"),
+      landTaskFiles: async () => assert.fail("unexpected task filing"),
+      closePr: async () => assert.fail("unexpected parked PR close"),
+    },
   };
   const rows = () => readLiveLedgerRows(ledgerPath);
   const sweep = async (view = pr, run: typeof runSweep | typeof runSweepLightPass = runSweep) => {
@@ -82,6 +90,7 @@ test("W1-T19643 criterion 1: a capped hold settles a view that reads no review",
     const deliveredAt = await f.hold();
     assert.notEqual(older, deliveredAt);
     await f.hold(OTHER_INPUT);
+    await f.hold(DIGEST, "failed");
     const disposed = await f.sweep(f.pr, run);
     assert.equal(disposed.review_view_settled, "capped-hold-without-status");
     assert.equal(disposed.review_view_settled_at, deliveredAt);
@@ -103,6 +112,16 @@ test("W1-T19643 criterion 1: a capped hold settles a view that reads no review",
     assert.equal(Object.hasOwn(disposed, "review_view_settled"), false);
     assert.deepEqual(f.escalations, []);
   }
+
+  const rotated = fixture(t);
+  await rotated.hold(DIGEST, "failed");
+  assert.ok(rotated.rows().some(row => row.step === "review.post_failed"));
+  assert.equal(rotateLedger(rotated.ledger.path, { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
+  assert.ok(rotated.rows().some(row => row.step === "review.capped_pass_held"));
+  assert.equal(rotated.rows().some(row => row.step === "review.post_failed"), false);
+  const disposed = await rotated.sweep(rotated.pr, runSweepLightPass);
+  assert.equal(Object.hasOwn(disposed, "review_view_settled"), false);
+  assert.deepEqual(rotated.escalations, []);
 });
 
 test("W1-T19643 criterion 2: a delivered failure settles a view that reads none only for its exact head and input with unmet criteria and no requeue release", async t => {
