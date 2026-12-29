@@ -22234,6 +22234,8 @@ export function planHealthSweepSectionFor(
         moduleExists: (rel: string) => existsSync(join(repoRoot, rel)),
       }),
       isMerged,
+      undefined,
+      policyPath(repoRoot),
     );
     return `\n\n${renderPlanHealth(report)}`;
   } catch (e) {
