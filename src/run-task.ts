@@ -3312,6 +3312,7 @@ import {
   type Steps,
 } from "./lib/git-push.js";
 import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
+import { claudeSignInUsageSinks } from "./lib/claude-sign-in-alarm.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
@@ -23545,7 +23546,7 @@ export async function readUsageSnapshotPreferSdk(
     ledgerUsageProbeFailure(config, stage, reason, shape);
     deps.onUnreadable?.(stage, reason);
   };
-  const viaSdk = deps.viaSdk ?? ((s) => readUsageSnapshotViaSdk(undefined, s, { onCredentialSeed: usageCredentialSink(config) }));
+  const viaSdk = deps.viaSdk ?? ((s) => readUsageSnapshotViaSdk(undefined, s, { onCredentialSeed: usageCredentialSink(config), ...claudeSignInUsageSinks(ledgerPathFor(config)) }));
   // W1-T5719: the CLI fallback is AWAITED off the loop, never an `execFileSync` on it.
   const viaCli = deps.viaCli ?? ((s) => readUsageSnapshotAsync(config, defaultAsyncUsageProbeRunner, s));
   // A SOURCE THAT CANNOT ANSWER MUST NOT BREAK THE CALLER. `readUsageSnapshotViaSdk` already
