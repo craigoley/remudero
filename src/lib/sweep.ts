@@ -184,7 +184,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
+import { outsideRunMode, reviewedChangeAt, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -8150,11 +8150,12 @@ function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Ope
   if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP" ||
     typeof decision.served_model !== "string" || taskId === undefined || !fixHeadAcceptable(pr.headRefName, taskId, false)) return undefined;
   const since = String(latest!.row.ts);
+  const change = typeof decision.reviewed_change === "string" ? decision.reviewed_change : reviewedChangeAt(lines, pr.prUrl, pr.headSha);
   const said = lines.findLast((line) => line.step === RISK_STOP_CHECKED_STEP && line.decided_by === "second_opinion" &&
     line.pr_number === pr.prNumber && line.head_sha === pr.headSha && String(line.ts) >= since);
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
-    taskId, stoppedBy: decision.served_model,
+    taskId, stoppedBy: decision.served_model, ...(change === undefined ? {} : { change }),
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
     dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
@@ -22199,7 +22200,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
+export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22235,6 +22236,7 @@ export function riskJudgeHandedOffHead(
           // W1-T19778: another walk may be asking for this head's ruling now, so a late one is not written.
           if (step === "risk_judge.decision") refuseIfLeftBehind("a safety ruling");
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
+          if (step === "risk_judge.decision" && asked?.change !== undefined) row.reviewed_change = asked.change;
           if (step === "risk_judge.decision" && pr.checksState === "pending") row.asked_beside_checks = true;
           if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
           if (asked?.record !== true) log(step, row);
@@ -22405,6 +22407,14 @@ function logRiskJudgeUnavailable(
   });
 }
 
+/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head. */
+function judgeOfReviewedChange(judge: SweepDeps["judgeHandedOffHead"], pr: OpenPrView,
+  lines: ReadonlyArray<Record<string, unknown>>): SweepDeps["judgeHandedOffHead"] {
+  const change = reviewedChangeAt(lines, pr.prUrl, pr.headSha);
+  return judge === undefined || change === undefined ? judge
+    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined : { ...asked, change });
+}
+
 /** W1-T5523 — start `judge(pr)` without awaiting it. Its outcome is recorded on the flight and frees
  *  the slot; a throw, a rejection, an `unavailable` answer or an overrun of the pool's bound ledgers
  *  `sweep.risk_judge_unavailable` once. The first outcome wins; an overrun also ABORTS the judge's signal (W1-T5659),
@@ -22538,7 +22548,7 @@ async function askJudgeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<
   const key = `${pr.prNumber}@${pr.headSha}`;
   if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key) || !onlyChecksRemain(pr, lines)) return;
   const handoff = await headAwaitingJudgment(pr, lines, deps.outsideRunMode);
-  if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, deps.judgeHandedOffHead, log, pool);
+  if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, lines)!, log, pool);
 }
 
 /*
@@ -34567,7 +34577,7 @@ async function runSweepPinned(
               }
               if (handoff !== undefined) {
                 const riskHold = await holdHandedOffHeadForRiskJudgment(
-                  pr, handoff, deps.judgeHandedOffHead, log, judgmentPool,
+                  pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, ledgerLines), log, judgmentPool,
                 );
                 if (riskHold !== undefined) {
                   acted = false;
@@ -36804,7 +36814,7 @@ async function runSweepPinned(
               // W1-T19157: this lane is the only one that arms a Dependabot PR, so it asks the risk judge itself.
               const handoff = retryTask === undefined ? undefined : await headAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode);
               const riskHold = handoff === undefined ? undefined
-                : await holdHandedOffHeadForRiskJudgment(pr, handoff, deps.judgeHandedOffHead, log, judgmentPool);
+                : await holdHandedOffHeadForRiskJudgment(pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, ledgerLines), log, judgmentPool);
               if (riskHold !== undefined) {
                 acted = false;
                 standDownReason = riskHold;
