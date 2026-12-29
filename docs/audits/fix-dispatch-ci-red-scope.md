@@ -1,21 +1,21 @@
 # Audit note scoping the fix-dispatch path and its CI-red tests
 
-Source inspection maps fix dispatch, the shared fix rung, and existing CI-red test coverage.
+Source inspection distinguishes the retained fix-dispatch entry-point anchor from live sweep execution and maps the shared rung's CI-red tests.
 
 ## OBSERVED
 
-Inspected checkout HEAD `61f1f4b7631eb19c6c1ce8062954dc707da82b56`.
+Re-inspected checkout HEAD `2c39ef846f31d2249863e62161be96af92b79683`.
 The facts below come from reading code and test assertions at that revision;
 they are architectural grounding, not runtime verification. Citations use symbols
 because line numbers have drifted.
 
 | File and symbol | Fact read at this HEAD |
 | --- | --- |
-| [src/run-task.ts](../../src/run-task.ts), `buildSweepEffects`, retained `dispatchFix` arm | The arm contains an `await runFixRung` call anchor, but is inside a source-text compatibility comment. The surrounding comment says live orchestration moved to `src/lib/sweep.ts`. The executable adapter delegates to `buildSweepEffectsFromModule` with `sweepCommandHost`. |
+| [src/run-task.ts](../../src/run-task.ts), `buildSweepEffects`, retained `dispatchFix` arm | This is the fix-dispatch entry-point anchor: its retained text calls `runFixRung` with `await`. The arm is inside a source-text compatibility comment, which says live orchestration moved to `src/lib/sweep.ts`. The executable adapter delegates to `buildSweepEffectsFromModule` with `sweepCommandHost`. |
 | [src/lib/sweep.ts](../../src/lib/sweep.ts), `buildSweepEffects` / `dispatchFix` | This is the live fix-dispatch implementation. It checks terminal state, review holds and head identity, prepares ownership and checkout context, and calls `runFixRung` with `buildFixRungDispatchArgs` and runtime dependencies. Its `finally` releases the branch claim after checkout cleanup. |
 | [src/cli/commands/sweep.ts](../../src/cli/commands/sweep.ts), `buildSweepEffects` | The production adapter supplies `runFixRungImpl`; its local wrapper calls the implementation imported from `src/cli/commands/fix.ts` with `host.fixCommandHost()`. This supplies the runtime rung used by the sweep library. |
 | [src/run-task.ts](../../src/run-task.ts), `dispatchFixPreflightStandDown` | The W1-T177 terminal-state site reads live state independently. An indeterminate result logs `sweep.fix.indeterminate` and returns no stand-down reason; a positive terminal result logs `sweep.fix.not_open` and returns the reason. The sweep dispatch invokes it before checkout side effects. |
-| [src/cli/commands/fix.ts](../../src/cli/commands/fix.ts), `runFixRung` | Owns the shared rung implementation. The W1-T76 comment describes showing the worker every unmet criterion; the rung's review-mode escalation text names the `blocked_review` fix rung. The implementation also handles CI-log and merge-conflict modes. |
+| [src/cli/commands/fix.ts](../../src/cli/commands/fix.ts), `runFixRung` | Implements the shared rung, including the `blocked_review` fix rung identified by its review-mode escalation text. The W1-T76 comment describes showing the worker every unmet criterion. This same implementation also handles CI-log and merge-conflict modes. |
 | [src/cli/commands/fix.ts](../../src/cli/commands/fix.ts), `fixDispatchResult` | Maps a spent dispatch to `fixed`; a round that did not run or a declined claim becomes `refused` with a reason. Naming dispatch alone does not prove a worker ran. |
 | [src/lib/sweep.ts](../../src/lib/sweep.ts), `fixDispatchSignalDeath`, `fixDispatchErrorClass`, `dispatchFixCatchOutcome` | Error classification considers a structural signal first, then checkout and PR-view command failures. The catch logs `sweep.fix.error`; whether it rethrows depends on whether dispatch started, not on the signal alone. |
 | [src/lib/sweep.ts](../../src/lib/sweep.ts), `recheckFixDispatch` | Rechecks holds, live PR identity and task context. For CI-red evidence with a live-CI reader and no resumed CI wait, an unreadable answer or a qualifying live run refuses the round. |
@@ -53,5 +53,5 @@ The following existing test sources were read, without editing or executing them
   unverified.
 - No live dispatch, worker, GitHub check state, PR merge state or host ledger was
   observed. Local source inspection cannot establish production outcomes.
-- Live remote freshness was not checked. At inspection, HEAD was one commit behind
-  the locally stored `origin/main`; this note is scoped to the explicit HEAD above.
+- Live remote freshness was not checked. The locally stored `origin/main` is not
+  evidence of the live remote state; this note is scoped to the explicit HEAD above.

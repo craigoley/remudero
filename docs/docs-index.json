@@ -130,7 +130,7 @@
     {
       "path": "docs/audits/fix-dispatch-ci-red-scope.md",
       "title": "Audit note scoping the fix-dispatch path and its CI-red tests",
-      "summary": "Source inspection maps fix dispatch, the shared fix rung, and existing CI-red test coverage.",
+      "summary": "Source inspection distinguishes the retained fix-dispatch entry-point anchor from live sweep execution and maps the shared rung's CI-red tests.",
       "grepHint": "Audit note scoping the fix-dispatch path and its CI-red tests"
     },
     {
