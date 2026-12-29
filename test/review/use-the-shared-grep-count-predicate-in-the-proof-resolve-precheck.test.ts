@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { checkProofChildArgv } from "#src/lib/check-proof.js";
 import type { ProofCriterion, StaleProofRow } from "#src/lib/proof-base-stale.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // @ts-expect-error The executable precheck has no declaration file.
 import * as precheck from "#scripts/proof-resolve-precheck.mjs";
@@ -87,10 +91,42 @@ test("the precheck reads count lines from the gate's check-proof child and retai
   assert.match(errors.join("\n"), /spawn ENOENT/);
 });
 
-test("the production count reader runs check-proof over a real head and base", { timeout: 120_000 }, () => {
-  const keptProof = 'grep: "name": "remudero" in package.json';
-  assert.deepEqual(precheck.runCheckProofCountsAtBase(keptProof, REPO_ROOT, "HEAD"), { head: "1", base: "1" });
-  const kept = [{ claim: "package name is kept", proof: keptProof }];
-  const rows = precheck.staleProofsAt(kept, REPO_ROOT, "HEAD", { count: precheck.runCheckProofCountsAtBase });
-  assert.deepEqual(rows.map((found: StaleProofRow) => found.proof), [keptProof]);
+test("the production precheck counts real grep hits and reports only the equal-count proof stale", { timeout: 120_000 }, (t) => {
+  const repo = gitRepo({ scope: t, kind: "w1-t19550" });
+  mkdirSync(join(repo.dir, "src"));
+  mkdirSync(join(repo.dir, "plan"));
+  writeFileSync(join(repo.dir, "plan/tasks.yaml"), JSON.stringify([{
+    id: "W1-T19550", title: "fixture", repo: "remudero", type: "implement", verify: "auto",
+    files: ["src/example.ts"], acceptance: criteria,
+  }]));
+  writeFileSync(join(repo.dir, "src/example.ts"), 'console.log("marker");\n'.repeat(9));
+  repo.git("add", "-A");
+  repo.git("commit", "-qm", "test: base proof hits");
+  const baseRev = repo.git("rev-parse", "HEAD");
+
+  for (const headHits of [10, 9]) {
+    writeFileSync(join(repo.dir, "src/example.ts"),
+      'console.log("marker");\n'.repeat(headHits) + "export const added = true;\n");
+    repo.git("add", "-A");
+    repo.git("commit", "-qm", "test: head proof hits");
+    assert.deepEqual(precheck.runCheckProofCountsAtBase(proof, repo.dir, baseRev), {
+      head: String(headHits), base: "9",
+    });
+    const run = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"),
+      join(REPO_ROOT, "scripts/proof-resolve-precheck.mjs"),
+      "--base", baseRev, "--head-ref", "run-W1-T19550-1"], {
+      cwd: repo.dir, encoding: "utf8", timeout: 60_000,
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(run.status, 0, run.stderr);
+    if (headHits > 9) {
+      assert.match(run.stdout, /OK -- 1 W1-T19550 criteria/);
+      assert.equal(run.stderr, "");
+    } else {
+      assert.match(run.stderr, /1 of W1-T19550's grep proofs ALSO PASS at the merge base/);
+      assert.ok(run.stderr.includes(proof));
+      assert.match(run.stderr, /name this defect in your report and stop/);
+    }
+  }
 });
