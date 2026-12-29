@@ -321,6 +321,8 @@ export interface GardenLandRefusal {
   path: string;
   reason: string;
   task_ids?: string[];
+  /** A timeout is a temporary lack of a verdict; it must remain eligible for a later landing. */
+  timedOut?: true;
 }
 
 /** W1-T14657: a landing that refused some of its paths. `opened` is the PR carrying the paths it did not refuse;
@@ -1831,16 +1833,20 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
             const paths = refusals.map((r) => r.path);
             deps.log(`${spec.name}.garden_landing_preflight_refused`, { paths, task_ids: [...new Set(refusals.flatMap((r) => r.task_ids ?? []))], landed: prUrl ?? waiting?.paths ?? [], refusals });
             // A new shard is named for its reserved id, while the action targets the finding's origin.
-            const refusedShards = paths.filter((p) => landingPaths.includes(p) && isTaskFile(p));
+            const permanentRefusals = refusals.filter((r) => r.timedOut !== true);
+            const refusedPaths = permanentRefusals.map((r) => r.path);
+            const refusedShards = refusedPaths.filter((p) => landingPaths.includes(p) && isTaskFile(p));
             const shardsByFinding = new Map<string, string>();
             for (const [id, finding] of gardenHeldIds.get(ws)?.findings ?? []) {
               const path = gardenActionShard(id, refusedShards);
               if (path !== undefined) shardsByFinding.set(finding, path);
             }
             const before = state;
-            preflightRefused = attribute("not_opened", undefined, { paths, shardsByFinding });
+            if (permanentRefusals.length > 0) {
+              preflightRefused = attribute("not_opened", undefined, { paths: refusedPaths, shardsByFinding });
+            }
             if (state !== before) writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
-            if (prUrl === undefined && waiting === undefined && preflightRefused.length > 0) {
+            if (prUrl === undefined && waiting === undefined && (preflightRefused.length > 0 || permanentRefusals.length === 0)) {
               unfiled = `the plan-PR preflight refused ${paths.join(", ")}`;
               settled = true;
               deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: null, awaiting: state.pending?.prUrl ?? null, landing_refused: true });

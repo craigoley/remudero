@@ -23,6 +23,7 @@ function fixture(t: TestContext) {
   const minted: string[] = [];
   const attempts: GardenLandRefusal[] = [];
   const rows: Record<string, unknown>[] = [];
+  let nextTimedOut = false;
   const deps: GardenerDeps = {
     stateDir, repoRoot: root, seed: 1, clock: clockFromMillisFn(() => now),
     log: (step, fields) => rows.push({ step, ...fields }),
@@ -39,7 +40,8 @@ function fixture(t: TestContext) {
           assert.ok(existsSync(join(checkout, path)));
           // Destination landings remove the shard from the drafting checkout before returning.
           rmSync(join(checkout, path));
-          const refusal = { path, task_ids: [id], reason: `the plan-PR preflight refused ${id}` };
+          const refusal = { path, task_ids: [id], reason: `the plan-PR preflight refused ${id}`, ...(nextTimedOut ? { timedOut: true as const } : {}) };
+          nextTimedOut = false;
           attempts.push(refusal);
           return { refused: [refusal] };
         },
@@ -70,6 +72,7 @@ function fixture(t: TestContext) {
       return runGardenAsync({ ...spec, cheapFingerprint: () => String(now) }, deps);
     },
     changeCause: () => { cause = "census-rename-dodge: hostWorktreeGit → hostWorktreeGitAsync leaves an unchanged reader"; },
+    timeOutNextRefusal: () => { nextTimedOut = true; },
     state: () => readGardenState(gardenStatePath(stateDir, spec.name), spec.classes),
   };
 }
@@ -97,4 +100,14 @@ test("W1-T19932: the symptom is still recorded when its failure occurs", async t
   assert.deepEqual(garden.refusals(), garden.attempts.map(refusal => ({
     step: STEP, paths: [refusal.path], task_ids: refusal.task_ids, landed: [], refusals: [refusal],
   })));
+});
+
+test("W1-T19932: a timed-out preflight stays eligible for a fresh verdict", async t => {
+  const garden = fixture(t);
+  garden.timeOutNextRefusal();
+  await garden.pass();
+  await garden.pass();
+  assert.deepEqual(garden.minted, ["W1-T90001", "W1-T90002"]);
+  assert.equal(garden.attempts.length, 2);
+  assert.equal(garden.refusals().length, 2);
 });
