@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, MAX_RETAINED_LINES_PER_STEP, rotateLedger } from "#src/lib/ledger.js";
 import { securityMergePolicyRefusal } from "#src/lib/open-prs-rest.js";
 import { SecurityMergeRefused, securityMergeHead, securityMergeHeadAsync } from "#src/lib/security-merge-admission.js";
 import {
@@ -140,19 +140,36 @@ test("W1-T19308 criterion 2: the unrecognised summary is captured verbatim once 
 });
 
 test("W1-T19308 criterion 3: a repeat pass at the same head writes no second capture row", async (t) => {
-  const h = harness(t);
+  const { rows, ...sweep } = harness(t);
+  const h = { ...sweep, rows: (step: string) => rows(step).filter((row) => row.head_sha === HEAD) };
   await Promise.all([h.pass(), h.pass()]);
   const first = h.rows(CAPTURED);
   assert.equal(first.length, 1);
+  assert.deepEqual(rows(CAPTURED), first);
   appendLedger(h.deps.ledgerPath, {
     run_id: h.deps.runId, task_id: TASK, step: "test.rotation_padding", pad: "x".repeat(20_000),
   });
   assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 4096 }).rotated, true);
   assert.deepEqual(h.rows(CAPTURED), first, "rotation carries the receipt");
+  assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 512, smoothingWindowMs: 0 }).rotated, true);
+  assert.equal(rows("ledger.rotation_over_limit").at(-1)?.limit_bytes, 512);
+  assert.deepEqual(h.rows(CAPTURED), first, "the receipt survives even over the rotation limit");
+  await h.pass();
+  assert.deepEqual(h.rows(CAPTURED), first, "the repeat pass adds no capture");
+
+  // Newer receipts fill the per-step cap, leaving this head's receipt in the archive.
+  for (let i = 0; i < MAX_RETAINED_LINES_PER_STEP; i++) {
+    appendLedger(h.deps.ledgerPath, {
+      run_id: h.deps.runId, task_id: TASK, step: CAPTURED, pr_number: PR + i + 1,
+      head_sha: OTHER, check_id: 100 + i, ts: at(1),
+    });
+  }
   assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 512 }).rotated, true);
+  assert.equal(rows(CAPTURED).length, MAX_RETAINED_LINES_PER_STEP);
   assert.deepEqual(h.rows(CAPTURED), [], "under pressure the receipt is available through the archive");
   await h.pass();
   assert.deepEqual(h.rows(CAPTURED), []);
+  assert.equal(rows(CAPTURED).length, MAX_RETAINED_LINES_PER_STEP);
   assert.match(h.rows("sweep.disposed").at(-1)?.reason as string, /no fix round and no strike$/);
   assert.deepEqual(h.escalations, []);
 });
