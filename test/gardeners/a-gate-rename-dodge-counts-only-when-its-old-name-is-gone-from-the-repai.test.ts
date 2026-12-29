@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { gateFireRatesPath } from "#src/lib/gate-fire-rate.js";
 import { classifyGateRepair, gateGardenSpec, gateRepairCandidates, loadGateProbes, loadGateRepairObservations,
   type GateRepairClass, type GateRepairPair, type GateRepairRule } from "#src/lib/gate-gardener.js";
-import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const file = "src/lib/repair.ts";
@@ -63,6 +64,7 @@ function repairLoader(files: readonly { filename: string; patch: string }[], rea
   const ghJson = async (args: string[]): Promise<unknown> => {
     const path = args[1] ?? "";
     if (args[0] === "repo") return { nameWithOwner: "o/r" };
+    if (args[0] === "pr" && args[1] === "list") return [];
     if (path.includes("/pulls?")) return [{ number: pair.pr, base: { sha: "base" } }];
     if (path.includes(`/pulls/${pair.pr}/commits?`)) return [{ sha: pair.redSha }, { sha: pair.greenSha }];
     if (path.endsWith("/check-runs?per_page=100")) return { check_runs: [{ id: 7, name: rule.gate, status: "completed",
@@ -77,30 +79,39 @@ function repairLoader(files: readonly { filename: string; patch: string }[], rea
     assert.fail(`unexpected GitHub read: ${args.join(" ")}`);
   };
   const ghText = async (args: string[]) => assert.fail(`unexpected GitHub text read: ${args.join(" ")}`);
-  return { contentReads, events, read: () => loadGateRepairObservations([rule], { ghJson, ghText }, step => events.push(step)) };
+  return { contentReads, events, ghJson, ghText,
+    read: () => loadGateRepairObservations([rule], { ghJson, ghText }, step => events.push(step)) };
 }
 
-test("W1-T19463 criterion 5: the loader reads the green-sha contents of a non-owned file with a gated removed line", async t => {
-  const repairedFile = "src/lib/repair example.ts";
-  const loader = repairLoader([
-    { filename: owned, patch: renamed },
-    { filename: "src/lib/unrelated.ts", patch: "@@ -1 +1 @@\n-other();\n+oldName();" },
-    { filename: repairedFile, patch: `${renamed}\n@@ -5 +5 @@\n-oldName(1);\n+newName(1);` },
-  ], () => contents(retained));
-  const observations = await loader.read();
-  assert.deepEqual(loader.contentReads, [`repos/o/r/contents/src/lib/repair%20example.ts?ref=${pair.greenSha}`]);
-  assert.deepEqual(observations.map(observation => observation.repairSources), [new Map([[repairedFile, retained]])]);
-
+async function repairInventory(t: FixtureScope, loader: ReturnType<typeof repairLoader>) {
   const { dir } = ownedFixtureDir(t, "gate-rename-dodge");
   for (const folder of [".github/workflows", "scripts", "learnings"]) mkdirSync(join(dir, folder), { recursive: true });
   for (const path of ["scripts/source-size-baseline.json", "scripts/learnings-budget-baseline.json"]) writeFileSync(join(dir, path), "{}\n");
   writeFileSync(join(dir, ".github/workflows/ci-gate.yml"), "jobs:\n  ci-gate:\n    env:\n      REQUIRED: '[]'\n      ADVISORY: '[]'\n");
-  for (const kind of ["defuse", "compress"]) writeFileSync(join(dir, `GATE_OFF-${kind}`), "");
+  for (const kind of ["defuse", "compress", "headroom"]) writeFileSync(join(dir, `GATE_OFF-${kind}`), "");
+  writeFileSync(gateFireRatesPath(dir), JSON.stringify({ gates: [{ repaired: 1 }] }));
   const spec = gateGardenSpec({ repoRoot: dir, stateDir: dir, log: step => loader.events.push(step),
     openWorkspace: () => assert.fail("inventory must not open a workspace") }, await loadGateProbes(REPO_ROOT), {
-    repairRules: [rule], repairObservations: () => observations, openOrigins: () => [],
+    repairRules: [rule], ghJson: loader.ghJson, ghText: loader.ghText,
   });
-  const inventory = spec.inventory();
+  assert.ok(spec.inventoryAsync);
+  return { inventory: spec.inventoryAsync, metric: spec.metric };
+}
+
+test("W1-T19463 criterion 5: the loader reads the green-sha contents of a non-owned file with a gated removed line", async t => {
+  const repairedFile = "src/lib/repair example.ts";
+  const repairedSource = `${retained}\n\nnewName(1);\n`;
+  const loader = repairLoader([
+    { filename: owned, patch: renamed },
+    { filename: "src/lib/unrelated.ts", patch: "@@ -1 +1 @@\n-other();\n+oldName();" },
+    { filename: repairedFile, patch: `${renamed}\n@@ -5 +5 @@\n-oldName(1);\n+newName(1);` },
+  ], () => contents(repairedSource));
+  const observations = await loader.read();
+  assert.deepEqual(loader.contentReads, [`repos/o/r/contents/src/lib/repair%20example.ts?ref=${pair.greenSha}`]);
+  assert.deepEqual(observations.map(observation => observation.repairSources), [new Map([[repairedFile, repairedSource]])]);
+
+  const spec = await repairInventory(t, loader);
+  const inventory = await spec.inventory();
   assert.deepEqual(spec.metric?.(inventory, "false-positive"), { trials: 1, successes: 1 });
   assert.deepEqual(inventory.candidates, []);
   assert.deepEqual(loader.events, []);
@@ -115,16 +126,19 @@ test("W1-T19463 criterion 6: a pair whose only repaired file is the gate's own r
   assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "baseline-only");
 });
 
-test("W1-T19463 criterion 7: an unreadable repaired-tree file rejects the pass instead of classifying the pair", async () => {
+test("W1-T19463 criterion 7: an unreadable repaired-tree file rejects the pass instead of classifying the pair", async t => {
   const failure = new Error("gh: upstream object Not Found (HTTP 502)");
   const loader = repairLoader([{ filename: file, patch: renamed }], () => { throw failure; });
-  await assert.rejects(loader.read(), error => error === failure);
+  const spec = await repairInventory(t, loader);
+  await assert.rejects(spec.inventory(), error => error === failure);
+  assert.deepEqual(loader.contentReads, [`repos/o/r/contents/${file}?ref=${pair.greenSha}`]);
   assert.deepEqual(loader.events, []);
 });
 
 test("a green-tree 404 is recorded as an absent file", async () => {
   const loader = repairLoader([{ filename: file, patch: "@@ -1 +0,0 @@\n-oldName();" }], () => {
-    throw new Error("gh: Not Found (HTTP 404)");
+    const stderr = "gh: Not Found (HTTP 404)\n\nA new release of gh is available\n";
+    throw Object.assign(new Error(`Command failed: gh api repos/o/r/contents/${file}?ref=${pair.greenSha}\n${stderr}`), { stderr });
   });
   const [observation] = await loader.read();
   assert.ok(observation);
