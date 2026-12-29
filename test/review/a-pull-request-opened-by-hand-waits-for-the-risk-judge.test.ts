@@ -228,7 +228,7 @@ test("W1-T19157 criterion 6: a stopped pull request that merges is logged once a
   appendFileSync(ledgerPath, [...old, ...late].map((row) => `${JSON.stringify(row)}\n`).join(""));
   assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 60_000, now: () => new Date(NOW + 26 * 3_600_000) }).rotated, true);
   const kept = readLedgerLines(ledgerPath).filter((row) => row.action === "escalate").map((row) => row.pr_number);
-  assert.deepEqual(kept, [8, 9]);
+  assert.deepEqual(kept, [3, 8, 9], "3 is settled and stays for the records' own window; the settled rows of the other step went");
   for (const n of [8, 9]) refs.set(url(n), { number: n, url: url(n), state: "MERGED", headRefOid: HEAD });
   reconcile();
   assert.deepEqual(outcomes().slice(-2), [[8, "unchanged"], [9, "unchanged"]]);
@@ -242,8 +242,8 @@ test("W1-T19157: a plan or feedback pull request the fleet App opened merges as 
   const blocks = (prUrl: string, login: string | undefined) => outsideRunMode(prUrl, login, self, () => "block");
   const read = (login: string) => readOutsideRunModeAsync(URL, async () => ({ user: { login }, head: { sha: HEAD } }), blocks);
   assert.deepEqual([await read("remudero-fleet[bot]"), await read("a-person")], [undefined, "block"]);
-  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => { throw new Error("no read is needed"); }, blocks), undefined);
-  assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("no read is needed"); }, () => "record"), "record");
+  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => ({ user: { login: "a-person" }, head: { ref: "a-branch", sha: HEAD } }), blocks), undefined);
+  assert.equal(await readOutsideRunModeAsync(URL, async () => ({ user: { login: "a-person" }, head: { ref: "a-branch", sha: HEAD } }), () => "record"), "record");
   t.mock.method(console, "error", () => {});
   assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("HTTP 502"); }, blocks), "block");
   assert.equal(await readPrAuthorAsync(URL, async () => ({ user: { login: "a-person" }, head: { sha: HEAD } })), "a-person");

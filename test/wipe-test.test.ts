@@ -8,10 +8,11 @@ import { DEFAULT_KNOWLEDGE_BUDGET_CHARS, renderMatchedLearnings, selectLearnings
 import type { Config } from "#src/lib/config.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import { readLedgerLines } from "#src/lib/status.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { SELF_SYNC_GUARD_ENV } from "#src/lib/self-sync.js";
 import { main, reapBranchesCommandAsync, runTask, wipeTestCommand } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   aggregateWipeTestPairs,
@@ -23,11 +24,14 @@ import {
   ledgerWipeTestPair,
   resolveWipeTestPreflight,
   resolveWipeTestTarget,
+  resolveWipeTestArmOrder,
+  runWipeTestPair,
   WIPE_TEST_PAIR_STEP,
   WIPE_TEST_SANDBOX_DEFAULT,
   type LearningsInjectionDeps,
   type WipeTestPair,
   type WipeTestRunResult,
+  type WipeTestPairRunDeps,
 } from "#src/lib/wipe-test.js";
 
 // W1-T86 — ratifies P12: injected learnings must be shown to help, or pruned. These
@@ -469,6 +473,225 @@ function realRunResult(over: Partial<RunResult>): RunResult {
     ...over,
   };
 }
+
+function armStatusDeps(root: string, source: string, runTaskFn: WipeTestPairRunDeps["runTaskFn"]): WipeTestPairRunDeps {
+  return {
+    config: { root, claudeBin: "/bin/true" }, repoRoot: source, owner: "acme",
+    selfRepo: WIPE_TEST_SANDBOX_DEFAULT, runTaskFn, runId: "WIPETEST-status", pairIndex: 0,
+    ledgerPath: join(root, "ledger.ndjson"), resolveMergedState: () => ({ merged: false }),
+  };
+}
+
+test("W1-T18180 criterion 1: each measured arm ledgers a source-before row and a worktree-provisioned row", async (t) => {
+  const root = tmpLedgerDir();
+  const source = join(root, "repos", WIPE_TEST_SANDBOX_DEFAULT);
+  const { origin, clone } = originWithClone(source);
+  t.after(() => { rmSync(root, { recursive: true, force: true }); origin.cleanup(); });
+  mkdirSync(join(source, "plan"));
+  writeFileSync(join(source, "plan", "tasks.yaml"), "[]\n");
+  clone.git("add", "plan/tasks.yaml");
+  clone.git("commit", "-qm", "seed sandbox plan");
+  clone.git("push", "-q", "origin", "main");
+  const ledgerPath = join(root, "ledger.ndjson");
+  const head = clone.git("rev-parse", "HEAD");
+  const subject = { id: "wt-sbx-18180", files: ["src/a.ts"] };
+  const worktrees: string[] = [];
+  const deps = armStatusDeps(root, REPO_ROOT, async (taskId, opts) => {
+    const arm = opts.maskLearnings ? "B" : "A";
+    const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
+    assert.equal(rows.at(-1)?.phase, "source_before");
+    return runTask(taskId, {
+      ...opts, config: { ...opts.config!, installRoot: REPO_ROOT }, owner: "acme", maskRecon: true,
+      github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
+      containmentExec: async (token) => ({
+        transcript: `touch ../${token}.txt: Operation not permitted`,
+        outsideWriteCreated: false, insideWriteCreated: true,
+      }),
+      isolationExec: async () => ({
+        transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -",
+        aliasCount: 0, functionCount: 0, aliasNames: "-", functionNames: "-",
+      }),
+      spawn: async (args): Promise<WorkerResult> => {
+        const provisioned = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status").at(-1)!;
+        assert.equal(provisioned.phase, "worktree_provisioned", "real worktree add snapshots before the worker spawns");
+        assert.deepEqual(provisioned.entries, []);
+        assert.equal(provisioned.checkout_path, args.cwd);
+        worktrees.push(args.cwd);
+        writeFileSync(join(args.cwd, ".worker-output"), arm);
+        if (arm === "A") writeFileSync(join(source, ".between-arms"), "arm A changed source\n");
+        return {
+          sessionId: `fixture-${arm}`, costUsd: 0, numTurns: 1, text: "REPORT\nno PR opened\n", blocks: [], stderr: "",
+          subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: "sonnet", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        };
+      },
+    });
+  });
+  deps.selfRepo = "remudero";
+  // Sandbox preparation is unrelated to the read; the source and arm trees are real Git checkouts.
+  deps.execFileSyncFn = (() => Buffer.from("")) as unknown as typeof execFileSync;
+  const result = await runWipeTestPair(subject, "learnings", deps);
+  assert.equal(result.status, "measured");
+  assert.equal(worktrees.length, 2);
+  assert.notEqual(worktrees[0], worktrees[1]);
+  const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
+  assert.deepEqual(rows.map((row) => [row.arm, row.phase, row.checkout_path]), [
+    ["A", "source_before", source], ["A", "worktree_provisioned", worktrees[0]], ["A", "arm_finished", worktrees[0]],
+    ["B", "source_before", source], ["B", "worktree_provisioned", worktrees[1]], ["B", "arm_finished", worktrees[1]],
+  ]);
+  for (const row of rows) {
+    assert.equal(row.run_id, "WIPETEST-status");
+    assert.equal(row.task_id, subject.id);
+    if (row.phase === "arm_finished") {
+      assert.equal(row.status, "absent", "runTask retires a no-PR arm before returning");
+      assert.match(String(row.reason), /checkout does not exist/);
+      assert.equal(Object.hasOwn(row, "entries"), false);
+    } else {
+      assert.equal(row.status, "read");
+      assert.equal(row.head_sha, head);
+    }
+  }
+  assert.deepEqual(rows[0].entries, [`?? plan/tasks.d/${subject.id}.yaml`]);
+  assert.deepEqual(rows[3].entries, ["?? .between-arms", `?? plan/tasks.d/${subject.id}.yaml`]);
+});
+
+test("W1-T18180 criterion 2: a failing git status read is ledgered unreadable and never empty", async (t) => {
+  const root = tmpLedgerDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const deps = armStatusDeps(root, root, async (taskId, opts) => {
+    opts.onArmWorktreeProvisioned!(root);
+    return realRunResult({ taskId });
+  });
+  deps.gitStatusFn = () => { throw new Error("git status: permission denied"); };
+  assert.equal((await runWipeTestPair({ id: "wt-status" }, "learnings", deps)).status, "measured");
+  const rows = readLedgerLines(deps.ledgerPath!).filter((row) => row.step === "wipetest.arm_git_status");
+  assert.equal(rows.length, 6);
+  for (const row of rows) {
+    assert.equal(row.status, "unreadable");
+    assert.match(String(row.reason), /git status: permission denied/);
+    assert.equal(Object.hasOwn(row, "entries"), false);
+    assert.equal(Object.hasOwn(row, "total_entries"), false);
+    assert.equal(row.head_sha, null);
+  }
+  // The real default also reports a non-repository as unreadable, rather than clean.
+  delete deps.gitStatusFn;
+  deps.ledgerPath = join(root, "default-ledger.ndjson");
+  await runWipeTestPair({ id: "wt-status" }, "learnings", deps);
+  const actual = readLedgerLines(deps.ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
+  assert.equal(actual.length, 6);
+  for (const row of actual) {
+    assert.equal(row.status, "unreadable");
+    assert.ok(row.reason);
+    assert.equal(Object.hasOwn(row, "entries"), false);
+  }
+});
+
+test("W1-T18180 criterion 3: an untracked dotfile is named individually in the status row", async (t) => {
+  const root = tmpLedgerDir();
+  const source = gitRepo();
+  t.after(() => { rmSync(root, { recursive: true, force: true }); source.cleanup(); });
+  mkdirSync(join(source.dir, "untracked"));
+  writeFileSync(join(source.dir, "untracked", ".dotfile"), "hidden\n");
+  for (let i = 0; i < 201; i++) writeFileSync(join(source.dir, "untracked", `file-${i}`), "entry\n");
+  const indexBefore = readFileSync(join(source.dir, ".git", "index"));
+  const deps = armStatusDeps(root, source.dir, async (taskId, opts) => {
+    opts.onArmWorktreeProvisioned!(source.dir);
+    return realRunResult({ taskId });
+  });
+  await runWipeTestPair({ id: "wt-status" }, "learnings", deps);
+  const rows = readLedgerLines(deps.ledgerPath!).filter((row) => row.step === "wipetest.arm_git_status");
+  assert.equal(rows.length, 6);
+  for (const row of rows) {
+    assert.equal(row.status, "read");
+    assert.equal(row.head_sha, source.git("rev-parse", "HEAD"));
+    assert.equal(row.checkout_path, source.dir, "self target reads deps.repoRoot");
+    assert.equal(row.total_entries, 202);
+    assert.equal((row.entries as string[]).length, 200);
+    assert.equal((row.entries as string[])[0], "?? untracked/.dotfile");
+    assert.equal((row.entries as string[]).includes("?? untracked/"), false);
+  }
+  assert.deepEqual(readFileSync(join(source.dir, ".git", "index")), indexBefore, "status does not refresh the index");
+});
+
+test("W1-T18180 criterion 4: a removed arm worktree is ledgered absent with a reason", async (t) => {
+  const root = tmpLedgerDir();
+  const source = gitRepo();
+  t.after(() => { rmSync(root, { recursive: true, force: true }); source.cleanup(); });
+  const deps = armStatusDeps(root, source.dir, async (taskId, opts) => {
+    const arm = opts.maskLearnings ? "B" : "A";
+    const path = join(root, arm);
+    source.addWorktree(path, `arm-${arm}`);
+    opts.onArmWorktreeProvisioned!(path);
+    source.git("worktree", "remove", path);
+    if (arm === "B") throw new Error("arm failed after retirement");
+    return realRunResult({ taskId });
+  });
+  await assert.rejects(runWipeTestPair({ id: "wt-status" }, "learnings", deps), /arm failed after retirement/);
+  const rows = readLedgerLines(deps.ledgerPath!).filter((row) => row.step === "wipetest.arm_git_status");
+  assert.equal(rows.length, 6);
+  assert.deepEqual(rows.filter((row) => row.phase === "worktree_provisioned").map((row) => row.status), ["read", "read"]);
+  const finished = rows.filter((row) => row.phase === "arm_finished");
+  assert.deepEqual(finished.map((row) => row.checkout_path), [join(root, "A"), join(root, "B")]);
+  for (const row of finished) {
+    assert.equal(row.status, "absent");
+    assert.match(String(row.reason), /checkout does not exist/);
+    assert.equal(Object.hasOwn(row, "entries"), false);
+    assert.equal(Object.hasOwn(row, "total_entries"), false);
+    assert.equal(row.head_sha, null);
+  }
+});
+
+test("W1-T18180 criterion 5: the pair row is unchanged by the added status rows", async (t) => {
+  const root = tmpLedgerDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const raw = [realRunResult({ runId: "A", costUsd: 2 }), realRunResult({ runId: "B", costUsd: 5, verdict: "blocked_ci" })];
+  const deps = armStatusDeps(root, root, async (_taskId, opts) => {
+    const n = opts.maskLearnings ? 1 : 0;
+    opts.onArmWorktreeProvisioned!(root);
+    appendLedger(deps.ledgerPath!, { run_id: raw[n].runId, task_id: raw[n].taskId, step: "implement.done", num_turns: n + 2 });
+    return raw[n];
+  });
+  deps.gitStatusFn = () => ({ headSha: "abc", entries: ["?? .dirty"] });
+  const result = await runWipeTestPair({ id: raw[0].taskId }, "learnings", deps);
+  assert.equal(result.status, "measured");
+  if (result.status !== "measured") return;
+  const lines = readLedgerLines(deps.ledgerPath!);
+  assert.equal(lines.filter((row) => row.step === "wipetest.arm_git_status").length, 6);
+  const metrics = lines.filter((row) => row.step === "implement.done");
+  const pair = { taskId: raw[0].taskId, factor: "learnings" as const,
+    armA: deriveWipeTestRunResult(raw[0], metrics), armB: deriveWipeTestRunResult(raw[1], metrics) };
+  const expectedPath = join(root, "expected.ndjson");
+  const expectedDelta = ledgerWipeTestPair(expectedPath, "WIPETEST-status", pair);
+  const { ts: actualTs, ...actualRow } = lines.find((row) => row.step === WIPE_TEST_PAIR_STEP)!;
+  const { ts: expectedTs, ...expectedRow } = readLedgerLines(expectedPath)[0];
+  assert.deepEqual(result.pair, pair);
+  assert.deepEqual(result.delta, expectedDelta);
+  assert.deepEqual(actualRow, expectedRow);
+});
+
+test("W1-T18180 criterion 6: the dispatch order is unchanged for every pair index", async (t) => {
+  const root = tmpLedgerDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let pairIndex = 0; pairIndex < 8; pairIndex++) {
+    const dispatched: string[] = [];
+    const deps = armStatusDeps(root, root, async (taskId, opts) => {
+      dispatched.push(opts.maskLearnings ? "B" : "A");
+      opts.onArmWorktreeProvisioned!(root);
+      return realRunResult({ taskId });
+    });
+    deps.pairIndex = pairIndex;
+    deps.ledgerPath = join(root, `pair-${pairIndex}.ndjson`);
+    deps.gitStatusFn = () => ({ headSha: "abc", entries: [] });
+    assert.equal((await runWipeTestPair({ id: "wt-status" }, "learnings", deps)).status, "measured");
+    const expected = resolveWipeTestArmOrder(pairIndex);
+    assert.deepEqual(expected, pairIndex % 2 === 0 ? ["A", "B"] : ["B", "A"]);
+    assert.deepEqual(dispatched, expected);
+    const rows = readLedgerLines(deps.ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
+    assert.equal(rows.length, 6);
+    assert.deepEqual(rows.map((row) => row.arm), expected.flatMap((arm) => [arm, arm, arm]));
+  }
+});
 
 test("deriveWipeTestRunResult: sums num_turns over THIS run's own DONE_STEPS ledger lines, ignoring other run_ids", () => {
   const result = realRunResult({ runId: "R-DERIVE" });

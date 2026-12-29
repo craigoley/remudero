@@ -36,7 +36,7 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
   prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, riskOutcomeRowTest, settledLapRow,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
@@ -665,7 +665,9 @@ export function isDispatchPickWait(value: unknown): value is number {
 /** W1-T15362: the once-per-dispatch row saying no task record path resolved; it names the task and the resolver, never a path. */
 export const TASK_RECORD_ABSENT_STEP = "task_record.absent";
 
-export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed"]);
+/** Steps no rotation carries any more. The last one is still written: its readers take the archives too (W1-T19708). */
+export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.started", "pr.rehomed", "hand_run.census_proposed",
+  "selector-shadow.observation"]);
 
 /** Deciding readers' steps: retained through rotation, bounded by MAX_RETAINED_LINES_PER_STEP. Losing them resets
  * breakers and dedup. Display history uses RENDER_RELEVANT_LEDGER_STEPS; daemon.boot/deploy.* also have
@@ -730,7 +732,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "pr.identity_trailer.refused", // W1-T19149: a hold is re-recorded only when its kind changes; rotated away, it repeats.
   "pr.stuck", // W1-T5900: runSweep dedupes a stalled stage across passes and rotation.
   "pr.stuck.resolved", // Retain its resolution so rotation cannot resolve the same stage again.
-  "selector-shadow.observation", // W1-T5925: the shadow verdict folds every row; rotated away, it forgets.
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
@@ -1158,6 +1159,33 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "plan.move.tick_in_flight",
   // buildGather reports why absent-record checks were inactive, including after a retro marker advances.
   "followup.record_check_unavailable",
+  // W1-T8621: steps read back from the live file through a constant. Without its row, each reader named here acts again.
+  "worker.state", // findStalledWorkers: a quiet run's stall is never seen. Kept as each run's newest row (ledger-carry.ts).
+  "worker.stalled", // findStalledWorkers: the same quiet episode is escalated again.
+  "pr.open_stale_proof_amendment", // commentOnlyStaleProofCandidates: a checked proof correction is never proposed.
+  "sre.runbook", // runMatchingRunbook and the SRE governor: a failed runbook runs again and its record is forgotten.
+  "sweep.owned_conflict.ownership_escalated", // runSweep: the same head's unclear branch owner is escalated again.
+  "sweep.owned_conflict.escalated", // runSweep: a conflict that waits on an operator gets another round.
+  "sweep.owned_conflict.round", // runSweep: a failed conflict round is repeated without the fix progress judge.
+  "sweep.fix.seed_orphaned", // fixSeedSettlementAt: a settled fix seed reads as live, so its head gets no fix.
+  "sweep.task_hold_comment", // startTaskHoldReads: a lifted hold's comment stays up.
+  "review.withheld_exhausted", // reviewWithheldExhaustedRecorded: the same head and input is escalated again.
+  "review.status_restored", // restorableDeliveredVerdict: a verdict restored once is restored again.
+  "review.plan_lint_retry", // planLintRetrySpent: a spent retry is chosen again.
+  "dep-review.refused_ask.retired", // runSweep: a retired ask is looked up and closed again.
+  "fix.pin_request", // pinRequestRefusedBefore: a refused request is put to the filing judge again.
+  "verify_human.release_escalated", // releaseEscalatedKeys: a release already sent to a person is judged again.
+  "flake_incident.main_inherited", // mainInheritedHintReader: a hint that main is red is dropped unanswered.
+  // The answers to those hints: a hint kept without its answer would be answered again on every rotation.
+  "main.health.inherited_hint_covered",
+  "main.health.inherited_hint_resolved",
+  "main.health.inherited_hint_confirmed",
+  "daemon.crashloop.updated", // runDaemonCrashSentinel: a status comment that failed to post is never retried.
+  "dispatch.claim_stall.escalated", // the daemon's boot arms the page's close from this row.
+  "escalation.answered_by_link", // presence.ts: replyLatenciesMs learns how long an answer takes.
+  "panel.escalation_replied", // presence.ts: the same reader, for an answer given in the console.
+  "account.credit_state", // lastRecordedCreditState: an unchanged state is recorded as a new change.
+  "wipetest.pair", // runWipeTestPair: the order of a hand-run pair's two arms starts over.
   // KEEP THE W1-T964 TRIO LAST: test/ledger-rotation.test.ts anchors its mutation check on those three lines
   // followed by `]);`, and needs them EXACTLY once.
   // W1-T964: `mineFollowups` (retro.ts) matches harvest marks to source entries. All three land together:
@@ -1165,6 +1193,18 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "report.followups",
   "followup.harvested",
   "followup.deduped",
+]);
+
+/** W1-T19707: the only retained steps a rotation may drop by age once the live file is full, each with why losing a row
+ * loosens nothing. Every other retained step stays, a new one from its first day: a dropped hold, strike or spent limit
+ * reads as permission. OBSERVED 2026-12-27 12:07Z: 3,080 rows of every step went by age alone. */
+export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
+  ["implement.preopen_gate", "its readers take the archives as well as the live file"],
+  ["review.unwired_advisory", "an advisory line a person reads; no code decides from it"],
+  ["daemon.freshness_decision", "restartCycleRow measures a restart from it; the host watchdog reads only the newest one, and without it waits less, never longer"],
+  ["daemon.boot_phases", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
+  ["inbox.draft_account", "the heartbeat counts draft cost from it; it starts and stops no draft"],
+  ["inbox.draft_shortlist_recall", "the heartbeat measures a shadow shortlist from it; it changes no draft"],
 ]);
 
 /** W1-T2244: one operator override of a risk-judge escalation. VERDICT and CONFIDENCE are copied at write
@@ -1216,6 +1256,11 @@ const HEALTH_RELEVANT_LEDGER_STEP_PREFIXES: readonly string[] = ["deploy."];
 /** True for `daemon.boot` and any `deploy.*` step: W1-T244's health-window-bounded steps. */
 function isHealthOrDeployStep(step: string): boolean {
   return step === "daemon.boot" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
+}
+
+/** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
+export function retainedStepEnd(step: string): CarriedStepEnd | undefined {
+  return carriedStepEnd(step, (s) => AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
 }
 
 /** How far back a health-bounded step survives rotation: well beyond deployer.ts's 45s health window, while
@@ -1331,6 +1376,7 @@ function restartCycleQuotaKey(p: { step?: string; json?: Record<string, unknown>
 export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200 x the 70% of rows newest for their task
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
 export const SWEEP_DISPOSED_STANDING_WINDOW_MS = 7 * 24 * 3_600_000; // W1-T5517: dueRepairFilings' default window
+const LEDGER_SHED_TARGET_SHARE = 0.9; // a full file is cut to this share of its limit, so the next append does not refill it
 export const LEDGER_CORE_TARGET_SHARE = 0.9; // W1-T5517: the carried core's declared share of the fixed ceiling
 const SWEEP_REPAIR_DISPOSITIONS: ReadonlySet<unknown> = new Set(["blocked-fixable", "blocked-ambiguous", "stale", "conflicted"]);
 
@@ -1361,7 +1407,7 @@ export function ledgerExceedsRotationCeiling(
     typeof rate === "number" && Number.isFinite(rate) && rate > 0
     ? Math.min(ceilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER, Math.max(ceilingBytes, effective))
     : ceilingBytes;
-  return fsDeps.statSize(path) > limit;
+  return fsDeps.statSize(path) > Math.max(limit, protectedCeilingBytes(carried));
 }
 
 /** Parsed once; every retention pass tracks identity, so file order is recoverable without re-matching. */
@@ -1768,6 +1814,7 @@ interface CarriedPrefix {
   sha256?: unknown;
   rateBytesPerHour?: unknown;
   effectiveCeilingBytes?: unknown;
+  protectedOverLimit?: unknown;
 }
 
 function readCarriedPrefix(ledgerPath: string): CarriedPrefix | null {
@@ -1779,6 +1826,13 @@ function readCarriedPrefix(ledgerPath: string): CarriedPrefix | null {
     }
     return null;
   }
+}
+
+/** W1-T19707: the limit that leaves a tenth of the file free above rows a rotation may not drop; 0 unless such rows alone filled it. */
+function protectedCeilingBytes(carried: CarriedPrefix | null): number {
+  const bytes = carried?.bytes;
+  return carried?.protectedOverLimit === true && typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes > 0
+    ? Math.ceil(bytes / LEDGER_SHED_TARGET_SHARE) : 0;
 }
 
 /** Leading bytes already archived; an unknown prefix duplicates the snapshot, never loses a row. */
@@ -2387,6 +2441,11 @@ function rotateLedgerLocked(
       capped.push(p);
       continue;
     }
+    // W1-T19708: a comparison shadow's call: reviewerDurationTail never counts it, and its other readers take the archives.
+    if (p.step === "shadow.review.reviewer" && p.json !== undefined && p.json.record_only !== true && !recordedRuns.has(String(p.json.run_id))) {
+      archivedLineCount++;
+      continue;
+    }
     const key = restartCycleQuotaKey(p, recordedRuns);
     const group = byStep.get(key) ?? [];
     group.push(p);
@@ -2455,13 +2514,16 @@ function rotateLedgerLocked(
     : fixedCeilingBytes;
 
   // ── THE CONVERGENCE INVARIANT (W1-T244): post-rotation the ledger must be strictly below the ceiling. Shed
-  // the oldest retained lines, never a correction (W1-T5551) or W1-T9938's repeat marker, and leave a pointer
-  // naming the archive. Falsifier: test/ledger-rotation-convergence.test.ts
+  // the oldest rows of AGE_SHED_LEDGER_STEPS and leave a pointer naming the archive. Rows that decide stay: when they
+  // alone fill the file, its limit follows them and ledger.rotation_over_limit says so (W1-T19707). Falsifier: test/ledger-rotation-convergence.test.ts
   // (docs/forensics/ledger.md#rotateledger). ───────────────
   let shedCount = 0;
   let shedPointerBytes = 0;
-  const targetBytes = Math.floor(ceilingBytes * 0.9);
-  if (keptBytes + tailBytes >= ceilingBytes) {
+  let protectedOverLimit = false;
+  const targetBytes = Math.floor(ceilingBytes * LEDGER_SHED_TARGET_SHARE);
+  // W1-T19707: at the backstop no hour of room is left, so the droppable rows go once the target is passed.
+  const atBackstop = ceilingBytes >= fixedCeilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER;
+  if (keptBytes + tailBytes >= (atBackstop ? targetBytes : ceilingBytes)) {
     // Reserve the pointer line, sized for a 6-digit shed_count.
     shedPointerBytes = Buffer.byteLength(
       JSON.stringify({
@@ -2475,10 +2537,7 @@ function rotateLedgerLocked(
       "utf8",
     );
     // Shed to a target below the ceiling, so the next append does not push straight back over.
-    const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
-    const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
-      !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true) &&
-      !(p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json) || outcomeNeeds(p.json)))); // W1-T17015, W1-T19072: never shed for an open PR.
+    const sheddable = keptCandidates.filter((p) => AGE_SHED_LEDGER_STEPS.has(p.step ?? "")); // W1-T19707
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
@@ -2486,20 +2545,16 @@ function rotateLedgerLocked(
       stillKept.delete(victim);
       keptBytes -= Buffer.byteLength(victim.raw + "\n", "utf8");
       shedCount++;
-      // A boot and its hold evidence have the same lifetime, even under the byte ceiling.
-      const opsHold = victim.step === "daemon.boot" ? opsHoldsByBoot.get(victim.json?.run_id) : undefined;
-      if (opsHold !== undefined && stillKept.delete(opsHold)) {
-        keptBytes -= Buffer.byteLength(opsHold.raw + "\n", "utf8");
-        shedCount++;
-      }
     }
+    protectedOverLimit = keptBytes + tailBytes + shedPointerBytes >= targetBytes;
     keptCandidates = keptCandidates.filter((p) => stillKept.has(p));
     keptLines = keptCandidates.map((p) => p.raw);
   }
 
   if (refusedRemedies.length > 0) {
     const survivorsWithRefusals = new Set(keptCandidates);
-    const target = shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
+    const target = protectedOverLimit ? Math.ceil(keptBytes / LEDGER_SHED_TARGET_SHARE)
+      : shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
     let spareBytes = target - keptBytes - tailBytes;
     for (const refusal of refusedRemedies.reverse()) {
       const bytes = Buffer.byteLength(refusal.raw, "utf8") + 1;
@@ -2550,9 +2605,14 @@ function rotateLedgerLocked(
   const coreBytes = Buffer.from(coreContent, "utf8");
   const stepBytes = new Map<string, number>();
   for (const p of keptCandidates) stepBytes.set(p.step ?? "", (stepBytes.get(p.step ?? "") ?? 0) + Buffer.byteLength(p.raw, "utf8") + 1);
+  const endBytes: Partial<Record<CarriedStepEnd | "undeclared", number>> = {};
+  for (const [step, bytes] of stepBytes) {
+    const end = retainedStepEnd(step) ?? "undeclared";
+    endBytes[end] = (endBytes[end] ?? 0) + bytes;
+  }
   const coreShare = Number((coreBytes.length / fixedCeilingBytes).toFixed(4));
   const coreRecord = { core_bytes: coreBytes.length, ceiling_bytes: fixedCeilingBytes, core_share: coreShare, target_share: LEDGER_CORE_TARGET_SHARE,
-    heaviest_steps: [...stepBytes].sort((a, b) => b[1] - a[1]).slice(0, 5) };
+    heaviest_steps: [...stepBytes].sort((a, b) => b[1] - a[1]).slice(0, 5), bytes_by_end: endBytes };
   const recarriedCount = recarry.rows.filter((p) => keptCandidates.includes(p)).length;
   const noteContent =
     (recarriedCount > 0 || recarry.torn.length > 0
@@ -2565,6 +2625,10 @@ function rotateLedgerLocked(
     (retention.unreadable ? rotationRow("ledger.retained_steps_unreadable", { path: ledgerRetainedStepsPath(path) }, nowIso) : "") +
     (rateBytesPerHour > 0
       ? rotationRow("ledger.rotation_headroom", { rate_bytes_per_hour: rateBytesPerHour, ceiling_bytes: ceilingBytes }, nowIso)
+      : "") +
+    (protectedOverLimit
+      ? rotationRow("ledger.rotation_over_limit", { protected_bytes: coreBytes.length, limit_bytes: ceilingBytes,
+        raised_limit_bytes: protectedCeilingBytes({ bytes: coreBytes.length, protectedOverLimit }), heaviest_steps: coreRecord.heaviest_steps }, nowIso)
       : "") +
     (coreShare > LEDGER_CORE_TARGET_SHARE ? rotationRow("ledger.rotation_core_over_target", coreRecord, nowIso) : "");
   const newLiveContent = coreContent + noteContent + pointerContent + tail;
@@ -2589,6 +2653,7 @@ function rotateLedgerLocked(
   }
   writeFileAtomic(ledgerCarriedPrefixPath(path), JSON.stringify({
     bytes: coreBytes.length, sha256: sha256Hex(coreBytes), rateBytesPerHour, effectiveCeilingBytes: ceilingBytes, core: coreRecord,
+    ...(protectedOverLimit ? { protectedOverLimit } : {}),
   }));
 
   return {
@@ -2958,4 +3023,11 @@ export function queueDispatchRunStarts<T extends Record<string, unknown>>(lines:
   return lines.filter(
     (line) => isQueueDispatchRunStart(line) && !(typeof line.run_id === "string" && refused.has(line.run_id)),
   );
+}
+
+/** W1-T19777: {@link queueDispatchRunStarts} minus the runs whose worker program could not start. The daemon's
+ * `daemon.spawn_infra_blocked` row names such a run in `child_run_id`. For the readers that ask whether tasks start. */
+export function heldDispatchRunStarts<T extends Record<string, unknown>>(lines: readonly T[]): T[] {
+  const failed = new Set(lines.filter((line) => line.step === "daemon.spawn_infra_blocked").map((line) => line.child_run_id));
+  return queueDispatchRunStarts(lines).filter((line) => typeof line.run_id !== "string" || !failed.has(line.run_id));
 }

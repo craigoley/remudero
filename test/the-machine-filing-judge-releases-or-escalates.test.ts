@@ -58,6 +58,9 @@ import { approveCommand, daemonCommand, parkedVerifyHumanShards, productionMachi
 import { releaseAutomatedShard } from "../src/lib/verify-human-release.js";
 import { gitRepo } from "./helpers/git-repo.js";
 import { machineJudgeInputsAsync } from "#src/lib/machine-filing-judge.js";
+import { captureGardenerSpendSource, foldGardenerSpend } from "#src/lib/gardener-spend.js";
+import { isProducedSpendRow, spendRoleOf } from "#src/lib/spend-rows.js";
+import type { LedgerLine } from "#src/lib/ledger.js";
 
 const CLOCK = fixedClock(1790700000000);
 
@@ -139,8 +142,103 @@ function telemetryFixture(t: { after(fn: () => void): void },
     spawn: args => benchmark({ ...args, config }),
     log: (step, extra) => { if (failLog) throw new Error("private-log-sentinel");
       appendLedger(path, { run_id: "fixture", task_id: "fixture", step, ...extra }); } });
-  return { ports, requests, rows: () => [...readLedgerLines(path)] as unknown as Record<string, unknown>[] };
+  return { root, path, ports, requests, rows: () => [...readLedgerLines(path)] as unknown as LedgerLine[] };
 }
+
+test("W1-T19306 criterion 1: judgeMachineShard logs its risk_judge.decision row with spend_role restated and no cost field", async t => {
+  const f = telemetryFixture(t, async () => telemetryResult());
+  const task = loadPlanFromYaml(machineShard("W1-T19306"), "decision.yaml").tasks[0]!;
+  const record = { family: "ci-friction", merged: 0, declined: 0, alpha: 1, beta: 1, mean: 0.5 };
+  const result = await judgeMachineShard(task, record, { riskJudge: f.ports.riskJudge,
+    policy: { confidenceThreshold: 0.7, verifyHumanReleaseEnabled: true }, clock: CLOCK,
+    codeRoot: f.root, log: f.ports.log });
+  assert.equal(result.kind, "ruled");
+  const decisions = f.rows().filter(row => row.step === "risk_judge.decision");
+  assert.equal(decisions.length, 1);
+  const row = decisions[0]!;
+  assert.equal(row.spend_role, "restated");
+  assert.equal(spendRoleOf(row), "restated");
+  assert.equal(isProducedSpendRow(row), false);
+  for (const field of ["cost_usd", "total_cost_usd", "notional_cost_usd"]) assert.equal(Object.hasOwn(row, field), false);
+});
+
+test("W1-T19306 criterion 3: the filing decision row keeps every field it writes today and spend_role is the only addition", async t => {
+  const f = telemetryFixture(t, async () => telemetryResult());
+  const task = loadPlanFromYaml(machineShard("W1-T19306"), "decision.yaml").tasks[0]!;
+  const record = { family: "ci-friction", merged: 0, declined: 0, alpha: 1, beta: 1, mean: 0.5 };
+  for (const hasModel of [true, false]) {
+    for (const availability of [undefined, "available", "unavailable"] as const) {
+      const decision: RiskJudgeVerdict = { ...verdict("low", 0.9, "the measured remedy"),
+        ...(availability === undefined ? {} : { availability }) };
+      const logs: { step: string; extra?: Record<string, unknown> }[] = [];
+      await judgeMachineShard(task, record, { riskJudge: async () => decision,
+        policy: { confidenceThreshold: 0.7, verifyHumanReleaseEnabled: true }, clock: CLOCK,
+        codeRoot: hasModel ? f.root : join(f.root, "no-checkout"),
+        log: (step, extra) => { logs.push({ step, extra }); } });
+      assert.deepEqual(logs, [{ step: "risk_judge.decision", extra: {
+        task_id: task.id, run_id: `machine-judge:${task.id}:${taskRulingPin(task)}:${CLOCK.iso()}`,
+        verdict: "low", confidence: 0.9, reasons: ["the measured remedy"], action: "proceed",
+        ...(availability === undefined ? {} : { availability }),
+        ...(hasModel ? { model: "sonnet" } : { model_reason: "the judged record has no checkout with a mounts file" }),
+        evidence_tier: "filing", family: record.family, spend_role: "restated",
+      } }]);
+    }
+  }
+});
+
+for (const [title, control] of [
+  ["W1-T19306 criterion 2: a default gardener capture over a real judgeMachineShard decision row and its attempt receipt has counts priced 1 unpriced 0 unlinked 0 and totalUsd equal to the receipt price", "priced"],
+  ["W1-T19306 criterion 4: an unlabelled cost-free decision row linked to a completed pass still counts unpriced and leaves totalUsd null", "legacy"],
+  ["W1-T19306 criterion 5: a linked machine attempt receipt with an unknown price still counts unpriced and leaves totalUsd null", "unknown"],
+] as const) test(title, async t => {
+  const at = new Date().toISOString(), repository = "fixture/repo";
+  const passId = "12345678-1234-4123-8123-123456789abc";
+  const prior = process.env[GARDENER_ORIGIN_ENV];
+  process.env[GARDENER_ORIGIN_ENV] = JSON.stringify({ version: 1, name: "config", passId });
+  t.after(() => { if (prior === undefined) delete process.env[GARDENER_ORIGIN_ENV]; else process.env[GARDENER_ORIGIN_ENV] = prior; });
+  const f = telemetryFixture(t, async () => telemetryResult(control === "unknown"
+    ? { provider: "codex", costUsd: 0, childEnvKeys: [] } : { costUsd: 0.25 }));
+  const task = loadPlanFromYaml(machineShard("W1-T19306"), "decision.yaml").tasks[0]!;
+  const record = { family: "ci-friction", merged: 0, declined: 0, alpha: 1, beta: 1, mean: 0.5 };
+  const result = await judgeMachineShard(task, record, { riskJudge: f.ports.riskJudge,
+    policy: { confidenceThreshold: 0.7, verifyHumanReleaseEnabled: true }, clock: CLOCK,
+    codeRoot: f.root, log: f.ports.log });
+  assert.equal(result.kind, "ruled");
+  const rows = f.rows(), receipts = rows.filter(row => row.step === "machine_judge.attempt_spend");
+  assert.equal(receipts.length, 1);
+  const receipt = receipts[0]!, decision = rows.find(row => row.step === "risk_judge.decision")!;
+  assert.ok(decision);
+  assert.equal(decision.spend_role, "restated");
+  assert.ok(rows.indexOf(receipt) < rows.indexOf(decision));
+  assert.equal((receipt.gardener_origin as { passId: string }).passId, passId);
+  assert.deepEqual(decision.gardener_origin, receipt.gardener_origin);
+  const dir = dirname(f.path);
+  writeFileSync(join(dir, "gardener-runtime.json"), JSON.stringify({ version: 1, repository,
+    daemonRunId: "daemon-1", codeSha: null, configuredAt: at, observedAt: at,
+    gardens: [{ name: "config", enabled: true, scope: "repository", cadenceMs: 1000, phase: "scheduled", observedAt: at,
+      passId: null, nextDueAt: null, queueMs: null, executionMs: null, exit: null, reason: null,
+      attempts: 1, completions: 1, failures: 0, lastCompletedAt: null, lastSuccessAt: null, lastFailureAt: null }] }));
+  appendLedger(f.path, { run_id: "garden-parent", task_id: "MACHINE-JUDGE", step: "garden.lifecycle",
+    name: "config", passId, repository, daemon_run_id: "daemon-1", phase: "completed", exit: 0 });
+  if (control === "legacy") {
+    const { spend_role, ...unlabelled } = decision;
+    assert.equal(spend_role, "restated");
+    appendLedger(f.path, unlabelled);
+  }
+  const spend = foldGardenerSpend(await captureGardenerSpendSource(dir), repository, new Date().toISOString());
+  assert.equal(spend.workerCalls?.counts.matched, 1, "the default capture saw the real attempt and its parent");
+  if (control === "unknown") {
+    assert.equal(receipt.price_state, "unknown");
+    assert.equal(Object.hasOwn(receipt, "total_cost_usd"), false);
+    assert.deepEqual(spend.counts, { priced: 0, unpriced: 1, unlinked: 0 });
+    assert.equal(spend.totalUsd, null);
+  } else {
+    assert.equal(receipt.total_cost_usd, 0.25);
+    assert.deepEqual(spend.counts, { priced: 1, unpriced: control === "legacy" ? 1 : 0, unlinked: 0 });
+    assert.equal(spend.totalUsd, control === "legacy" ? null : receipt.total_cost_usd);
+    assert.equal(spend.pricedSubtotalUsd, receipt.total_cost_usd);
+  }
+});
 
 test("W1-T10160: default machine-filing judge emits one owned producer per real attempt", async t => {
   const f = telemetryFixture(t, async (_args, call) => telemetryResult({ costUsd: call / 4 }));

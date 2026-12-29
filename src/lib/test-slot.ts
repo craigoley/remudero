@@ -953,8 +953,8 @@ export interface ReservedTreeEvidence {
   complete?: boolean;
   reservation?: TestSlotReservationIdentity;
   /** W1-T14253: this ONE scan was complete and quiescent: no process started since the owner carried its marker and
-   *  none was unreadable. A fact about one scan, never an end on its own ({@link quiescentScanEvidence}). */
-  quiescentScan?: { scanned: number };
+   *  none was unreadable, or (`endedSession`, W1-T19776) each unreadable one is unrelated. A fact about one scan, never an end on its own ({@link quiescentScanEvidence}). */
+  quiescentScan?: { scanned: number; endedSession?: { unrelated: number } };
   /** W1-T14253: the kept first quiescent scan a `proc-scan-quiescent` release still waits on. */
   firstScanAt?: string;
   /** W1-T14253: how many complete scans, and how far apart, a `proc-scan-quiescent` release rests on. */
@@ -1037,7 +1037,9 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const keptPath = quiescentScanPath(slotPath);
   const nowMs = clock.now();
   const identity = testSlotReservationIdentity(held);
-  const cadence = held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive);
+  const endedSession = evidence.quiescentScan?.endedSession;
+  const cadence = endedSession === undefined ? held.heartbeatIntervalMs ?? withdrawnScanSpacing(held, nowMs, isPidAlive)
+    : endedSessionScanSpacing(held, nowMs);
   if (evidence.state !== "unknown" || evidence.quiescentScan === undefined || held.cgroupScope?.dedicated === true ||
       identity === undefined || cadence === undefined || !Number.isSafeInteger(cadence) || cadence < 1) {
     clearQuiescentScan(keptPath);
@@ -1047,12 +1049,15 @@ function quiescentScanEvidence(slotPath: string, held: TestSlotHolder, evidence:
   const firstAt = Date.parse(kept?.firstScanAt ?? "");
   const sameReservation = kept !== undefined && Object.entries(identity).every(([key, value]) =>
     kept.reservation?.[key as keyof TestSlotReservationIdentity] === value);
-  const interval = held.heartbeatIntervalMs === undefined ? "poll interval" : "recorded heartbeat";
+  const interval = held.heartbeatIntervalMs === undefined || endedSession !== undefined ? "poll interval" : "recorded heartbeat";
   const pending = (firstScanAt: string): ReservedTreeEvidence => ({ ...evidence, firstScanAt,
     reason: `first quiescent scan at ${firstScanAt}; a second complete scan one ${interval} (${cadence}ms) later releases` });
   if (sameReservation && firstAt >= Date.parse(held.heartbeatAt) && firstAt <= nowMs) {
     const spacingMs = nowMs - firstAt;
     if (spacingMs < cadence) return pending(kept.firstScanAt);
+    if (endedSession !== undefined) return { state: "ended", complete: true, coverage: "login-session-ended", reservation: identity, scans: 2, spacingMs,
+      reason: `the owner's login session scope is gone, and two scans ${spacingMs}ms apart found no process carrying the reservation marker ` +
+        `(${evidence.quiescentScan.scanned} read, ${endedSession.unrelated} unreadable and unrelated to that session)` };
     return { state: "ended", complete: true, coverage: "proc-scan-quiescent", reservation: identity, scans: 2, spacingMs,
       reason: `two complete scans ${spacingMs}ms apart, at least one ${interval} (${cadence}ms), found no process ` +
         `carrying the reservation marker and none unreadable (${kept.scanned} then ${evidence.quiescentScan.scanned} scanned)` };
@@ -1073,6 +1078,13 @@ function withdrawnScanSpacing(held: TestSlotHolder, nowMs: number, isPidAlive: (
       !(nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat)) return undefined;
   // PID reuse can satisfy the general stale-holder predicate. This fallback still requires a dead recorded PID.
   return isPidAlive(held.pid) ? undefined : TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS;
+}
+/** W1-T19776: the scan spacing once the owner's login session ended and its last beat is stale. The scan compared the kernel
+ *  start of the process that now has the recorded pid, so a reused number is no reason to keep the slot. */
+function endedSessionScanSpacing(held: TestSlotHolder, nowMs: number): number | undefined {
+  const heartbeat = held.heartbeatIntervalMs ?? held.withdrawnHeartbeatIntervalMs ?? TEST_SLOT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(heartbeat) || heartbeat < 1) return undefined;
+  return nowMs - Date.parse(held.heartbeatAt) > TEST_SLOT_SILENT_BEATS * heartbeat ? TEST_SLOT_WITHDRAWN_SCAN_SPACING_MS : undefined;
 }
 
 /** Seams for {@link probeReservedTree}; every field defaults to this host. */
@@ -1605,6 +1617,35 @@ const dedicatedScopePath = (path: unknown): path is string => typeof path === "s
 /** A systemd-logind login scope: sshd, the shell and the agent CLI are the owner's ancestors yet outlive it (W1-T10870). */
 const loginSessionScopePath = (path: string): boolean => /\/user-[0-9]+\.slice\/session-[A-Za-z0-9]+\.scope$/.test(path);
 
+/**
+ * W1-T19776 — did the login session that held the owner end? The kernel removes a cgroup only when it holds no process, and
+ * logind does not use a session number twice in one boot. The answer needs the host's own cgroup view: in a container's
+ * view the path is missing while the session lives, and there /proc/1/cgroup does not name init.scope.
+ */
+function ownerLoginSessionEnded(held: TestSlotHolder, read: (path: string) => string, readCgroup: (path: string) => string): boolean {
+  const scope = held.cgroupScope;
+  if (held.workIdentity !== "reservation-marker-v1" || scope?.dedicated !== false || !dedicatedScopePath(scope.path) ||
+      !loginSessionScopePath(scope.path)) return false;
+  try {
+    if (read("/proc/1/cgroup").trim() !== "0::/init.scope") return false;
+    readCgroup("/sys/fs/cgroup/init.scope/cgroup.events");
+  } catch {
+    // Collapses "cannot read" into "no proof of the host's own view": the slot is kept, never freed.
+    return false;
+  }
+  try { readCgroup(`/sys/fs/cgroup${scope.path}/cgroup.events`); return false; }
+  catch (error) {
+    // Only an absent scope ended; any other failure (EACCES, EIO) proves nothing and keeps the slot.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** W1-T19776: groups that a user may not move a session's process into: the kernel's root group, init.scope, a system
+ *  service, a container and another login session. A systemd-run job lands in another group, so it is not unrelated. */
+const unrelatedToLoginSession = (cgroup: string): boolean =>
+  /^0::\/(?:init\.scope|system\.slice\/(?:[^/\n]+\.service(?:\/[^\n]*)?|docker-[0-9a-f]{64}\.scope(?:\/[^\n]*)?))?$/.test(cgroup) ||
+  (cgroup.startsWith("0::") && loginSessionScopePath(cgroup.slice(3)));
+
 /** Keep the directory descriptor open while its identity and cgroup.events are observed. */
 function withCgroupDirectory<T>(path: string, host: ReservedTreeProbeHost,
   use: (pinnedPath: string, identity: { dev: number; ino: number }) => T): T {
@@ -1764,7 +1805,8 @@ function probeCgroupScope(held: TestSlotHolder, ownerStart: number, read: (path:
  * replace an environment, and a process can fork during a scan. Without an independent complete run
  * monitor this probe returns `unknown` when it sees no live work. A recorded dedicated cgroup scope
  * supplies complete coverage once the owner is gone and the scope is absent or unpopulated. A complete scan
- * that sees no live work and no unreadable process says so in `quiescentScan` (W1-T14253): still `unknown`.
+ * that sees no live work and no unreadable process says so in `quiescentScan` (W1-T14253): still `unknown`. Once the owner's
+ * login session ended, an unreadable process that cannot come from it does not make the scan incomplete (W1-T19776).
  */
 export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const platform = host.platform ?? process.platform;
@@ -1792,6 +1834,7 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   catch (error) { return unknown(`process table unreadable: ${String(error)}`); }
   const markerPrefix = `${TEST_SLOT_RUN_ENV}=`;
   const unreadable: string[] = [];
+  const endedSession = ownerLoginSessionEnded(held, read, host.readCgroup ?? read) ? { unrelated: 0 } : undefined;
   const deadline = performance.now() + 2_000;
   let scanned = 0;
   for (const pid of pids) {
@@ -1815,6 +1858,15 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
     catch (error) {
       if (!goneProcess(error)) {
         const reason = `${pid}: environment unreadable (${String(error)})`;
+        if (endedSession !== undefined) {
+          try {
+            if (unrelatedToLoginSession(read(`/proc/${pid}/cgroup`).trim())) { endedSession.unrelated += 1; continue; }
+          } catch (cgroupError) {
+            // No proof that it is unrelated: the process stays unreadable, which keeps the slot.
+            unreadable.push(`${reason}; cgroup unreadable (${String(cgroupError)})`);
+            continue;
+          }
+        }
         unreadable.push(reason);
       }
       continue;
@@ -1835,7 +1887,7 @@ export function probeReservedTree(held: TestSlotHolder, host: ReservedTreeProbeH
   }
   if (unreadable.length > 0) return unknown(`incomplete: ${unreadable.length} process(es) started since the owner could not be read (pid ${unreadable.slice(0, 5).join(",")})`, "proc-environ (incomplete)");
   return { ...unknown(`none of ${scanned} process(es) carries the marker; marker absence does not prove complete process-tree quiescence`, "proc-environ (incomplete)"),
-    quiescentScan: { scanned } };
+    quiescentScan: { scanned, ...(endedSession === undefined ? {} : { endedSession }) } };
 }
 
 /** What a beating process needs to rewrite exactly one reservation; the lease's own identity, never a new one. */
@@ -3219,6 +3271,20 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
     giveCpuPlaceBack();
     opts.proofCpu?.leave();
   }
+  /**
+   * W1-T19776: the loop below judges the holder of a slot only when the other holders leave room for this run. Two dead
+   * holders on a full host each close the other's slot, so neither was ever judged. A silent holder with a marker is
+   * judged here in that case, by the owner release and its unchanged evidence rules.
+   */
+  function releaseEndedPeer(path: string, slot: number, held: TestSlotHolder): void {
+    if (parentPolicy || held.workIdentity !== "reservation-marker-v1" || !holderPidProbeable(held, { hostname: host, pidNamespace }) ||
+        endedSessionScanSpacing(held, clock.now()) === undefined || !held.ownerNonce || !held.processStart ||
+        (cpuShort(slot) ?? memoryShort(slot)) === undefined) return;
+    const result = releaseTestSlotForOwner(path, { ownerNonce: held.ownerNonce, pid: held.pid, processStart: held.processStart },
+      { treeProbe, isPidAlive, hostname: host, bootId, pidNamespace, log, clock });
+    if (result.outcome === "refused") observeOnce(`peer:${slot}:${held.ownerNonce}:${result.reason}`, { step: "test_slot.reclaim_withheld", label, slot,
+      pid: held.pid, holder: held.label, ownerNonce: held.ownerNonce, processStart: held.processStart, reason: result.reason }, { path, ownerPid: held.pid });
+  }
   function* waitForSlot(): Generator<number, TestSlotLease> {
     /** Time spent waiting for CPU while a slot stood open: the slot's wait bound does not run meanwhile. */
     let cpuWaitedMs = 0;
@@ -3253,6 +3319,7 @@ function* testSlotPolls(label: string, opts: TestSlotOptions, maximum: number,
           else if (st.isFile()) {
             const held = readTestSlotHolder(path, st);
             if (held?.heartbeatIntervalMs !== undefined || held?.workIdentity !== undefined) reservedWorkUnproven = true;
+            if (held) releaseEndedPeer(path, i, held);
           }
           if (!privateWriter) continue;
           const mutation = takeMutation(path);
@@ -4034,10 +4101,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       if (!held) continue;
       const stale = testSlotHolderStale(held, clock.now(), { hostname: host, bootId, isPidAlive, pidNamespace });
       const record = { name, st, text: text!, held }, ownNs = holderPidProbeable(held, { hostname: host, pidNamespace });
+      const ownAncestor = !slot && ownNs && testSlotHasAncestor(held.pid, pid);
       const ended = !slot && linux && ownNs ? ownNamespaceEnded(held, stale) : undefined;
-      if (ended && !testSlotHasAncestor(held.pid, pid) && removeDead(record, "own-namespace", ended)) continue;
+      if (ended && !ownAncestor && removeDead(record, "own-namespace", ended)) continue;
       if (stale) continue;
-      if (!slot && testSlotHasAncestor(held.pid, pid)) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
+      if (ownAncestor) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
       // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
       // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages
       // that were only waiting too, 27,648 MiB in all on a 32 GiB host, and every passed pull request waited behind it.

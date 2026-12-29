@@ -126,7 +126,7 @@ test("CONVERGENCE — when the retained core alone would exceed the ceiling, the
     const newBase = Date.now() - 1_000;
 
     const oldLines: string[] = [];
-    for (let i = 0; i < 300; i++) oldLines.push(rawLine("run.start", `W1-OLD-${i}`, oldBase + i));
+    for (let i = 0; i < 300; i++) oldLines.push(rawLine("inbox.draft_account", `W1-OLD-${i}`, oldBase + i));
     const newLines: string[] = [];
     for (let i = 0; i < 5; i++) newLines.push(rawLine("verdict.merged", `W1-NEW-${i}`, newBase + i, { pr_url: `https://x/${i}` }));
 

@@ -19,12 +19,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
-import { loadCiGateLists } from "../src/lib/ci-control-plane.js";
-import { checkJobId } from "../src/lib/sweep.js";
-import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { ghShim } from "./helpers/gh-shim.js";
+import { loadCiGateLists } from "#src/lib/ci-control-plane.js";
+import { checkJobId } from "#src/lib/sweep.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
+import { REPO_ROOT as __testREPO_ROOT } from "#test/helpers/repo-root.js";
 
-const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const ROOT = (__testREPO_ROOT + "/");
 const WORKFLOWS = join(ROOT, ".github", "workflows");
 
 type Step = { id?: string; name?: string; env?: Record<string, string>; run?: string };

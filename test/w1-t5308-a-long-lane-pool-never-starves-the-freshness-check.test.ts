@@ -14,7 +14,6 @@ const ADVANCE: Extract<DaemonFreshness, { stale: true }> = {
   stale: true,
   oldSha: "a".repeat(40),
   newSha: "b".repeat(40),
-  installNeeded: true,
   // W1-T9089: the daemon's own code is no longer full weight, so a material advance is a threshold's worth of source.
   changes: Array.from({ length: 18 }, (_, n) => ({ sha: n.toString(16).padStart(40, "b"), files: [`src/lib/module-${n}.ts`] })),
 };
@@ -61,7 +60,6 @@ function harness(externalWait = false, lightPass = false, max?: number, backgrou
     },
     ...(lightPass ? { sweepLight: async () => {} } : {}),
     ...(backgroundSweep ? { sweep: () => sweep.promise } : {}),
-    runInstall: () => logs.push({ step: "install" }),
     log: (step, extra) => logs.push({ step, extra }),
     runOne: async (id, options) => {
       started.push(id);
@@ -135,7 +133,7 @@ test("W1-T5308: a code advance seen while lanes are in flight is acted on withou
     await releaseQuietWindow(h);
     assert.deepEqual(h.finished, [], "the freshness read cannot depend on a lane settling");
     assert.ok(h.logs.some((row) => row.step === "daemon.freshness_decision" && row.extra?.action === "restart" && row.extra.busy === true));
-    assert.equal(h.logs.some((row) => row.step === "install"), false, "install waits for the admitted pool");
+    assert.equal(h.logs.some((row) => row.step === "daemon_selfrestart_for_freshness"), false, "the restart waits for the admitted pool");
     h.advance({ stale: false }); // the decision must survive a later non-stale read and --max
     h.release("B");
     await flush();
@@ -144,7 +142,7 @@ test("W1-T5308: a code advance seen while lanes are in flight is acted on withou
     const summary = await h.run;
     assert.equal(summary.stopReason, "stale");
     assert.equal(summary.costUsd, 1, "settled lanes are accounted before restart");
-    assert.ok(h.logs.findIndex((row) => row.step === "dispatch.settled_set") < h.logs.findIndex((row) => row.step === "install"));
+    assert.ok(h.logs.findIndex((row) => row.step === "dispatch.settled_set") < h.logs.findIndex((row) => row.step === "daemon_selfrestart_for_freshness"));
     assert.equal(h.logs.filter((row) => row.step === "daemon_selfrestart_for_freshness").length, 1);
   } finally { await h.cleanup(); }
 });

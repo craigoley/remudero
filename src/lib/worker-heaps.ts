@@ -19,7 +19,7 @@ import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getHeapStatistics } from "node:v8";
-import type { Worker } from "node:worker_threads";
+import { Worker } from "node:worker_threads";
 import { systemClock, type Clock } from "./clock.js";
 import { rawCallSites } from "./raw-call-sites.js";
 
@@ -73,6 +73,10 @@ export interface WorkerHeapPart {
   unattributed_used_bytes?: number;
   unattributed_used_reason?: string;
   unattributed_used_basis?: string;
+  /** Cumulative native CPU time for this thread in microseconds. */
+  cpu_user_us?: number;
+  cpu_system_us?: number;
+  cpu_unmeasured_reason?: string;
 }
 
 /** One `worker-heap:<kind>` line in the `serve.memory` row, with a part per thread; `error` names a thread left unsized. */
@@ -119,8 +123,8 @@ export interface ChildProcessMemory {
 /** The name of a child's own main thread among its `heaps`. */
 export const MAIN_THREAD_HEAP = "worker-heap:main";
 
-/** The slice of a `node:worker_threads` Worker a heap read needs. */
-export type WorkerThread = Pick<Worker, "threadId" | "getHeapStatistics" | "once">;
+/** The slice of a `node:worker_threads` Worker the sampler needs. */
+export type WorkerThread = Pick<Worker, "threadId" | "getHeapStatistics" | "once"> & Partial<Pick<Worker, "cpuUsage">>;
 /** A live thread, and where it was spawned: `<module>:<function>` of the frame that called `new Worker`. */
 export interface TrackedWorker {
   kind: string;
@@ -256,6 +260,43 @@ async function threadHeap(thread: WorkerThread, timeoutMs: number): Promise<Thre
   }
 }
 
+type ThreadCpu = { cpu_user_us: number; cpu_system_us: number } | { cpu_unmeasured_reason: string };
+const threadCpuRequests = new WeakMap<WorkerThread, { exited: boolean; pending: boolean }>();
+
+async function threadCpu(thread: WorkerThread, timeoutMs: number): Promise<ThreadCpu | undefined> {
+  // Heap-only adapters need no CPU observation. A real Worker can lack the API on older runtimes.
+  if (!(thread instanceof Worker) && !("cpuUsage" in thread)) return undefined;
+  const exited = { cpu_unmeasured_reason: "worker exited" };
+  if (thread.threadId < 0) return exited;
+  const measure = thread.cpuUsage;
+  if (typeof measure !== "function") return { cpu_unmeasured_reason: "this runtime has no worker.cpuUsage()" };
+  let request = threadCpuRequests.get(thread);
+  if (!request) {
+    const created = { exited: false, pending: false };
+    thread.once("exit", () => { created.exited = true; });
+    threadCpuRequests.set(thread, created);
+    request = created;
+  }
+  if (request.exited) return exited;
+  // A deadline releases the sample. Later samples neither restart the native read nor wait on it.
+  if (request.pending) return { cpu_unmeasured_reason: "CPU request still pending" };
+  request.pending = true;
+  const cpu = await within(async (): Promise<ThreadCpu> => {
+    try {
+      const { user, system } = await measure.call(thread);
+      if (!Number.isSafeInteger(user) || user < 0 || !Number.isSafeInteger(system) || system < 0) {
+        return { cpu_unmeasured_reason: "invalid CPU counters" };
+      }
+      return { cpu_user_us: user, cpu_system_us: system };
+    } catch (error) {
+      return { cpu_unmeasured_reason: `worker.cpuUsage() failed: ${String((error as Error)?.message ?? error)}` };
+    } finally {
+      request.pending = false;
+    }
+  }, timeoutMs, { cpu_unmeasured_reason: `no CPU counters within ${timeoutMs}ms` });
+  return request.exited || thread.threadId < 0 ? exited : cpu;
+}
+
 /** Each thread that answers for the threads it spawned, keyed by its Worker: dropped with it. */
 const nestedHeapReaders = new WeakMap<WorkerThread, (timeoutMs: number, unanswered: WorkerHeapReading[]) => Promise<WorkerHeapReading[]>>();
 
@@ -387,7 +428,11 @@ export async function readWorkerHeaps(
   clock: Clock = systemClock,
 ): Promise<WorkerHeapReading[]> {
   const [heaps, nested] = await Promise.all([
-    Promise.all(workers.map(async ({ kind, thread }) => ({ kind, threadId: thread.threadId, ...(await threadHeap(thread, timeoutMs)) }))),
+    Promise.all(workers.map(async ({ kind, thread }) => {
+      const threadId = thread.threadId;
+      const [heap, cpu] = await Promise.all([threadHeap(thread, timeoutMs), threadCpu(thread, timeoutMs)]);
+      return { kind, threadId, cpu, ...heap };
+    })),
     Promise.all(workers.map((worker) => nestedHeaps(worker, timeoutMs))),
   ]);
   const own = heaps.map((heap): WorkerHeapReading => {
@@ -413,7 +458,7 @@ export async function readWorkerHeaps(
     }
     return {
       name: `${WORKER_HEAP_PREFIX}${heap.kind}`, kind: "worker-heap", entries: 1, bytes, ...used,
-      parts: { [`thread-${heap.threadId}`]: { entries: 1, bytes, ...used, ...attribution } }, ...("error" in heap ? { error: heap.error } : {}),
+      parts: { [`thread-${heap.threadId}`]: { entries: 1, bytes, ...used, ...attribution, ...heap.cpu } }, ...("error" in heap ? { error: heap.error } : {}),
     };
   });
   const readings = new Map<string, WorkerHeapReading & { parts: Record<string, WorkerHeapPart> }>();

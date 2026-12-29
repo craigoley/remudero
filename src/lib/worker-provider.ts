@@ -1,4 +1,5 @@
 import { threadName } from "./thread-names.js";
+import { leftBehindReason } from "./left-behind-work.js";
 import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
@@ -123,6 +124,8 @@ interface CodexSpawnArgs {
   cashTools?: readonly string[];
   /** The task's own `files:`. A commit made here never takes one of them for a file the sandbox left (W1-T18810). */
   declaredFiles?: readonly string[];
+  /** W1-T19748: the prompt says where the rules are, so Codex loads no project file and gets no prelude that sends it to read one. */
+  rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   runId?: string;
@@ -4120,7 +4123,7 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
-    "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
+    "-c", `project_doc_max_bytes=${args.rulesByPointer ? 0 : CODEX_PROJECT_DOC_MAX_BYTES}`, // 0 loads none (measured on 0.179.0)
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
@@ -4310,7 +4313,7 @@ export function currentWorkerSpawnScope(): WorkerSpawnScope | undefined {
   return workerSpawnScope.getStore();
 }
 export function workerSpawnRetiredBy(): string | undefined {
-  return workerSpawnScope.getStore()?.retiredBy;
+  return workerSpawnScope.getStore()?.retiredBy ?? leftBehindReason(); // W1-T19778: work left behind starts no worker
 }
 
 export class WorkerSpawnRetiredError extends RmdError {
@@ -5484,6 +5487,22 @@ export function openWeightReservationUsd(
   return (inputTokenCeiling * (rate.reservationInputUsdPerMillion ?? price.reservationInputUsdPerMillion ?? rate.inputUsdPerMillion) + outputTokenCeiling * rate.outputUsdPerMillion) / 1_000_000;
 }
 
+/** One worker's previous cash request: the body it sent and the usage the provider reported for it. */
+interface CashTurnPredecessor { body: string; inputTokens: number; outputTokens: number }
+
+/** W1-T10385: a later turn's input ceiling in tokens: what the provider measured for the previous turn, plus one token
+ *  per byte this body adds to it. Undefined, so the whole body is priced, unless this body is the previous one with
+ *  messages appended: a trimmed or rewritten history was never measured. */
+function cashLaterTurnInputTokens(body: string, previous: CashTurnPredecessor | undefined): number | undefined {
+  // A zero input count for a request that had a body measures nothing.
+  if (previous === undefined || previous.inputTokens === 0 || body.length < previous.body.length) return undefined;
+  let shared = 0;
+  while (shared < previous.body.length && body[shared] === previous.body[shared]) shared++;
+  // An append first differs where the previous message list closed (`]`) and this one goes on (`,`).
+  if (previous.body[shared] !== "]" || body[shared] !== "," || !body.endsWith(previous.body.slice(shared))) return undefined;
+  return previous.inputTokens + previous.outputTokens + Buffer.byteLength(body, "utf8") - Buffer.byteLength(previous.body, "utf8");
+}
+
 /** Raised INSTEAD of sending a paid request. It is thrown before the transport, never after, so a
  *  caller that sees it knows no money was spent on the refused REQUEST; earlier turns of the same
  *  attempt may already have been paid and settled (W1-T13672: 2026-11-18 08:03Z, gpt-6-luna settled
@@ -5814,6 +5833,9 @@ export function reserveOpenWeightBudget(
     identity?: CashRequestIdentity;
     deployment: string;
     requestBodyBytes: number;
+    /** W1-T10385: a later turn's tighter input ceiling, {@link cashLaterTurnInputTokens}. It can only lower the
+     *  whole-body bound; omitted keeps that bound. */
+    inputTokenBound?: number;
     atIso: string;
     beforeCommit?: () => void;
     /** true when this request reached cash only because no subscription had readable
@@ -5840,7 +5862,8 @@ export function reserveOpenWeightBudget(
   const invocationNonce = randomUUID();
   const caps = configuredCashCaps(config, input.squeezed);
   const utcDay = openWeightUtcDay(input.atIso);
-  const wantUsd = openWeightReservationUsd(input.deployment, input.requestBodyBytes, input.extraInputTokens ?? 0,
+  const inputBound = Math.min(input.requestBodyBytes, input.inputTokenBound ?? input.requestBodyBytes);
+  const wantUsd = openWeightReservationUsd(input.deployment, inputBound, input.extraInputTokens ?? 0,
     input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
   const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
@@ -6162,6 +6185,11 @@ export const OPENWEIGHT_FUNCTIONS: Record<string, { name: string; description: s
   Glob: { name: "glob_files", description: "List files under the worker cwd, or under `path` when given, by a suffix-like pattern. Returns at most 100 paths.", required: ["pattern"], optional: ["path"] },
   RunCheck: { name: "run_check", description: "Run ONE permitted repository check by name (unit_test, typecheck). Fixed argv: it takes no paths or flags; unit_test runs only the suites the harness selects from your diff, and refuses a selection too broad to run here. No shell; no network.", required: ["check"] },
 };
+
+/** W1-T19824: the tools that only look at files. */
+const OPENWEIGHT_READING_TOOLS: ReadonlySet<string> = new Set([
+  OPENWEIGHT_FUNCTIONS.Read.name, OPENWEIGHT_FUNCTIONS.Grep.name, OPENWEIGHT_FUNCTIONS.Glob.name,
+]);
 
 /** The `--import` chain package.json's `test`/`test:ci` scripts load before any suite: tsx, then
  *  test/setup/tmp-hygiene.ts, which installs the temp-dir reaper and the no-live-remote guards. A
@@ -7131,6 +7159,7 @@ export async function spawnFoundryClaudeWorker(
   const servedModels: Array<string | undefined> = [];
   const requestEfforts: CashRequestEffortCount[] = [];
   let pending: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   const requestPrefix = `${args.runId ?? args.taskId ?? "foundry-claude"}-${startedAt}-${randomUUID()}`;
   let launched = false;
   try {
@@ -7204,7 +7233,9 @@ export async function spawnFoundryClaudeWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: requestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes: Buffer.byteLength(body, "utf8"), atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes: Buffer.byteLength(body, "utf8"), inputTokenBound: cashLaterTurnInputTokens(body, previousTurn),
+            atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pending = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, "foundry-messages");
@@ -7231,6 +7262,8 @@ export async function spawnFoundryClaudeWorker(
         cacheCreationTokens += measured.cache_creation_input_tokens;
         const chargedUsd = pending!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pending!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, outputTokens: measured.output_tokens,
+          inputTokens: measured.input_tokens + measured.cache_read_input_tokens + measured.cache_creation_input_tokens };
         spentUsd += chargedUsd;
         budgetSettledUsd += chargedUsd;
       }
@@ -7272,8 +7305,12 @@ export async function spawnFoundryClaudeWorker(
             { config, runId: args.runId, taskId: args.taskId, clock }, !(args.tools ?? []).includes("Write"), args.writeScope);
         } catch (error) {
           observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: true });
-          // A failed tool invalidates this chain; never turn its error into success.
-          throw new Error(`cash ${label} tool ${call.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+          const reason = error instanceof Error ? error.message : String(error);
+          // W1-T19824: a failed read goes back marked as an error, never as success, so the model can read elsewhere.
+          // A failed write or check ends the run: work that builds on it would be made up.
+          if (!OPENWEIGHT_READING_TOOLS.has(call.name)) throw new Error(`cash ${label} tool ${call.name} failed: ${reason}`);
+          results.push({ type: "tool_result", tool_use_id: call.id, is_error: true, content: JSON.stringify({ error: reason }) });
+          continue;
         }
         observeWorkerToolLineage(toolLineage, { type: "tool_result", turnId: requestId, tool_use_id: call.id, is_error: false });
         results.push({ type: "tool_result", tool_use_id: call.id, content: JSON.stringify(result) });
@@ -7377,6 +7414,7 @@ export async function spawnOpenWeightWorker(
   let budgetSettledUsd = 0;
   let budgetHeldUsd = 0;
   let pendingReservation: CashBudgetAttempt | undefined;
+  let previousTurn: CashTurnPredecessor | undefined;
   let azureOpenAi429Unbilled = false;
   // W1-T3558: web searches share the Azure day cap but report costs and refusals separately.
   let webSearchAttempted = 0;
@@ -7474,7 +7512,8 @@ export async function spawnOpenWeightWorker(
           const identity: CashRequestIdentity = { requestId, attemptId: runRequestPrefix, provider: "cash", deployment: selection.model, endpoint: cashEndpointIdentity(endpoint) };
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
-            requestBodyBytes, atIso, squeezed: args.cashSqueezed === true });
+            requestBodyBytes, inputTokenBound: cashLaterTurnInputTokens(body, previousTurn), atIso, squeezed: args.cashSqueezed === true });
+          previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pendingReservation = { requestId, identity, atIso, reservation };
           recordCashRequestEffort(requestEfforts, body, usesResponses ? "responses" : "chat-completions");
@@ -7507,6 +7546,7 @@ export async function spawnOpenWeightWorker(
       if (actualUsd !== undefined) {
         budgetSettledUsd += pendingReservation!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pendingReservation!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
+        else previousTurn = { body, inputTokens: turnPromptTokens, outputTokens: turnCompletionTokens };
       } else {
         settleOpenWeightBudget(config, { requestId, identity: pendingReservation!.identity, atIso: pendingReservation!.atIso, reason: "usage unavailable" });
         budgetHeldUsd += reservation.reservedUsd;
@@ -7891,7 +7931,7 @@ async function spawnCodexWorkerInPrivateTemp(
   });
   armClockBound();
   const harnessCommits = codexHarnessCommits(args);
-  const prompt = CODEX_DOCTRINE_PRELUDE + codexGitPart(args) + args.prompt;
+  const prompt = (args.rulesByPointer ? "" : CODEX_DOCTRINE_PRELUDE) + codexGitPart(args) + args.prompt;
   process.stdin.on("error", () => { /* Reason: EPIPE from a Codex that exited unread; its exit reports it. */ });
   process.stdin.write(`${prompt}\n`);
   process.stdin.end();

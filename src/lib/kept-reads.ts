@@ -63,7 +63,8 @@ const READERS: ReadonlySet<string> = new Set([
   "readLedgerUnionRecordsSync", "readLedgerUnionRecordsMemoized", "readLedgerUnionMemoPass",
   "readLedgerUnionBounded", "readLedgerUnionMemoized", "readPass",
   "validatedPlan", "validate", "readMergedPlan", "readMergedPlanReusingParses", "quarantineDuplicates",
-  "mergePlanBlobs", "mergePlanBlobsReusingParses", "mergePlanBlobsQuarantiningDuplicates", "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanReusingParses",
+  "mergePlanBlobs", "mergePlanBlobsReusingParses", "mergePlanBlobsQuarantiningDuplicates", "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanAtRefQuarantiningAsync",
+  "loadPlanReusingParses",
   "loadPlanQuarantiningDuplicates", "loadPlanKeepingUnseenDependencies", "reloadPlanKeepingUnseenDependencies",
   "mergeParsedPlanBlobs", "mergeQuarantining", "loadPlanFromYaml", "loadPlanForLayout",
   // Loaders in other modules that hand the plan on as they got it.

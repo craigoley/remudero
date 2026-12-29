@@ -22,6 +22,10 @@
 # after the harness commits, because the new test exists on disk but is not yet tracked.
 # R158: W1-T18944 (#25063) asks for a fixture-copy census rerun because the new test is untracked, and W1-T18948 (#25069)
 # for a plan-cleanliness rerun after the harness commit.
+# R159: W1-T10374 (#25138), W1-T10735 (#25161), W1-T19330 (#25173) and W1-T19284 (#25184) each ask for a fixture-copy
+# census rerun after the harness commits, because its tracked-file population check excludes the new test.
+# R160: W1-T19359 (#25187) asks for a fixture-copy census rerun after the harness commits the new test, and W1-T19686
+# (#25237) for the 136-file census on the harness host, because its sandbox run produced no final result.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
 status: open

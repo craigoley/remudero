@@ -36,7 +36,8 @@ const execFileAsync = promisify(execFile);
  * person declares `review`: such a class is judged by its PR's outcome alone — merged credits, closed
  * debits ({@link judgeGardenDecision}) — not by a metric. EVERY garden PR, reviewed class or not, opens
  * ready for review and flows through the fleet's review and auto-merge; none is ever a draft or held
- * (operator ruling, 2026-09-24: a draft sits like a stuck PR).
+ * (operator ruling, 2026-09-24: a draft sits like a stuck PR). A class whose PR only files work declares `measuredLater`
+ * (W1-T19759): the merge says that the filing was well formed, not that it helped, so the class waits for the overseer's verdict.
  */
 
 /** Successes out of trials: the evidence a class is judged on. */
@@ -98,6 +99,18 @@ export interface GardenEffect {
 }
 
 const GARDEN_FOLDED_EFFECTS_KEPT = 200;
+
+/**
+ * How many outcomes a class's record weighs when a measured effect arrives (W1-T19759). An older record is scaled down to this
+ * many with its mean unchanged, so no class loses its place on the day of the change, and new measurements can still move a
+ * record that hundreds of merges built.
+ */
+export const GARDEN_RECORD_WEIGHT = 20;
+function withRecentWeight(c: ClassRecord): ClassRecord {
+  const total = c.alpha + c.beta;
+  if (total <= GARDEN_RECORD_WEIGHT) return c;
+  return { ...c, alpha: (c.alpha * GARDEN_RECORD_WEIGHT) / total, beta: (c.beta * GARDEN_RECORD_WEIGHT) / total };
+}
 
 /** One entry a garden PR acts on; `into` is a merge's survivor. */
 export interface GardenTarget<C extends string> {
@@ -228,8 +241,9 @@ export function writeGardenEffects(path: string, effects: readonly GardenEffect[
   writeAtomic(path, JSON.stringify({ effects }, null, 2) + "\n");
 }
 
-/** Fold an ordered producer prefix, stopping before a class this consumer cannot acknowledge. */
-export function foldGardenEffects<C extends string>(state: GardenState<C>, effects: readonly GardenEffect[]): { state: GardenState<C>; applied: GardenEffect[]; remaining: GardenEffect[] } {
+/** Fold an ordered producer prefix, stopping before a class this consumer cannot acknowledge. A `measuredLater` class learns with
+ *  {@link GARDEN_RECORD_WEIGHT}. */
+export function foldGardenEffects<C extends string>(state: GardenState<C>, effects: readonly GardenEffect[], measuredLater: readonly C[] = []): { state: GardenState<C>; applied: GardenEffect[]; remaining: GardenEffect[] } {
   const seen = new Set(state.foldedEffects ?? []);
   const legacy = new Set(state.foldedLegacyEffects ?? ((state.foldedEffectThrough ?? 0) === 0 ? state.foldedEffects ?? [] : []));
   let foldedEffectThrough = state.foldedEffectThrough ?? 0;
@@ -257,8 +271,9 @@ export function foldGardenEffects<C extends string>(state: GardenState<C>, effec
       else legacy.add(e.id);
       continue;
     }
-    const c = classes[e.actionClass as C];
     if (!Object.hasOwn(classes, e.actionClass)) { remaining = effects.slice(i); break; }
+    const held = classes[e.actionClass as C];
+    const c = e.kind === "effect" && measuredLater.includes(e.actionClass as C) ? withRecentWeight(held) : held;
     classes[e.actionClass as C] = e.verdict === "credit" ? { ...c, alpha: c.alpha + 1 } : { ...c, beta: c.beta + 1 };
     applied.push(e);
     seen.add(e.id);
@@ -982,6 +997,9 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   /** Classes the metric does not measure, judged by their PR's decision like `review` but not a
    *  person's call, so their PR carries no review note (W1-T5825: the gate tally never sees a defuse). */
   decision?: readonly C[];
+  /** W1-T19759: classes whose PR only files work. Closing it is a debit. Merging it settles the PR and credits nothing: the
+   *  overseer credits or debits the class once it has measured the filed fix ({@link GardenEffect}). */
+  measuredLater?: readonly C[];
   cheapFingerprint: () => string;
   inventory: () => I;
   /** Daemon-only inventory work that needs network or another awaited read; sync callers remain fail-closed. */
@@ -1150,7 +1168,8 @@ export function judgeGardenPending<C extends string>(state: GardenState<C>, now:
 }
 
 /** Merges credit and closes debit; with a clock, an overdue open decision PR releases unjudged. */
-export function judgeGardenDecision<C extends string>(state: GardenState<C>, prState: PrState, clock?: Clock): { state: GardenState<C>; verdict: PendingVerdict } {
+/** `measuredLater`: a merge settles the PR and credits nothing. */
+export function judgeGardenDecision<C extends string>(state: GardenState<C>, prState: PrState, clock?: Clock, measuredLater = false): { state: GardenState<C>; verdict: PendingVerdict } {
   const pending = state.pending;
   if (!pending) return { state, verdict: "none" };
   if (prState === "open" && clock && state.pendingRecordedAt && clock.now() - Date.parse(state.pendingRecordedAt) >= GARDEN_DECISION_PENDING_RELEASE_MS) {
@@ -1159,13 +1178,14 @@ export function judgeGardenDecision<C extends string>(state: GardenState<C>, prS
   if (prState !== "merged" && prState !== "closed") return { state, verdict: "waiting" };
   const c = state.classes[pending.actionClass];
   const credit = prState === "merged";
+  if (credit && measuredLater) return { state: { ...state, pending: undefined, pendingRecordedAt: undefined }, verdict: "released" };
   const classes = { ...state.classes, [pending.actionClass]: credit ? { ...c, alpha: c.alpha + 1 } : { ...c, beta: c.beta + 1 } };
   return { state: { ...state, classes, pending: undefined, pendingRecordedAt: undefined }, verdict: credit ? "credit" : "debit" };
 }
 
 /** Whether `c` is judged by its PR's decision (merged credits, closed debits) rather than a metric. */
-function judgedByDecision<C extends string>(spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "review" | "decision">, c: C): boolean {
-  return Boolean(spec.review?.[c]) || spec.decision?.includes(c) === true;
+function judgedByDecision<C extends string>(spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "review" | "decision" | "measuredLater">, c: C): boolean {
+  return Boolean(spec.review?.[c]) || spec.decision?.includes(c) === true || spec.measuredLater?.includes(c) === true;
 }
 
 /** The evidence a metric-judged class is read on; a spec that leaves a class unreviewed must say how. */
@@ -1209,7 +1229,10 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
 
 /** The note a reviewed class's PR opens with: why its outcome is the verdict. It is never held — it
  *  is reviewed and auto-merges like every fleet PR, and closing it is how a person declines it. */
-export function judgedByOutcomeNote(name: string, actionClass: string, why: string): string {
+export function judgedByOutcomeNote(name: string, actionClass: string, why: string, measuredLater = false): string {
+  if (measuredLater) {
+    return `**Judged by its effect.** The ${name} gardener's \`${actionClass}\` changes are judged by whether the filed work helps, once that is measured: ${why} This PR is reviewed and auto-merges like every fleet PR; close it to decline, which debits the class. A merge alone credits nothing.\n\n`;
+  }
   return `**Judged by its outcome.** The ${name} gardener's \`${actionClass}\` changes are judged by whether this PR merges: ${why} It is reviewed and auto-merges like every fleet PR; close it to decline — a merge credits the class, a close debits it.\n\n`;
 }
 
@@ -1392,6 +1415,8 @@ export function readGardenPendingWatch(stateDir: string, name: string): GardenPe
   }
 }
 
+const PR_NOT_OPEN = "pr:not-open";
+
 /** What a pending PR waits on, from the board's persisted open-PR snapshot and origin/main's ref: the PR's
  *  head and update stamp while it is open, `not-open` once it leaves the open list, and main's sha. */
 export function gardenPendingSignal(
@@ -1400,7 +1425,7 @@ export function gardenPendingSignal(
   mainSha: string | undefined,
 ): string {
   const row = openRows?.find((r) => r.url === prUrl);
-  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : "pr:not-open";
+  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : PR_NOT_OPEN;
   return `${pr} main:${mainSha ?? "unknown"}`;
 }
 
@@ -1423,6 +1448,18 @@ function pendingPassDue<C extends string>(state: GardenState<C>, name: string, d
   const signal = deps.pendingSignal?.(prUrl);
   if (signal !== undefined && signal !== watch.signal) return true;
   return nowMs - last >= Math.max(0, last - Date.parse(watch.quietSince)) / GARDEN_PENDING_QUIET_DIVISOR;
+}
+
+/** W1-T19794: the part of {@link pendingPassDue} that a garden's own pace never holds: no pass has watched this PR yet, its
+ *  release clock ran out, or it left the open list, so the lane it holds can be given back. */
+function pendingSettleDue<C extends string>(state: GardenState<C>, name: string, deps: Pick<GardenerDeps, "stateDir" | "pendingSignal">, nowMs: number): boolean {
+  const prUrl = state.pending!.prUrl;
+  const watch = readGardenPendingWatch(deps.stateDir, name);
+  if (watch === undefined || watch.prUrl !== prUrl) return true;
+  const releaseAt = pendingReleaseAt(state);
+  if (releaseAt !== undefined && nowMs >= releaseAt && Date.parse(watch.lastPassAt) < releaseAt) return true;
+  const left = (signal: string | undefined): boolean => signal?.startsWith(PR_NOT_OPEN) === true;
+  return left(deps.pendingSignal?.(prUrl)) && !left(watch.signal);
 }
 
 /** After a pass: record what a still-pending PR was seen waiting on, or drop the watch once nothing is pending. */
@@ -1470,16 +1507,21 @@ function gardenFilingEscalation(name: string,failures: NonNullable<GardenState<s
  */
 export function gardenPassDue<C extends string>(
   spec: Pick<GardenSpec<C, unknown, GardenAction<C>, GardenCheckout>, "name" | "classes" | "cheapFingerprint">,
-  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal">,
+  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal"> & {
+    /** W1-T19794: whether the garden's own pace still holds it. It delays a look at changed inputs or at a PR that is still
+     *  open: never a verdict, a PR that closed or merged, a filing in flight, or the fresh look the overseer's heal asks for. */
+    ownPaceHolds?: () => boolean;
+  },
 ): boolean {
   const state = readGardenState(gardenStatePath(deps.stateDir, spec.name), spec.classes);
   if (existsSync(gardenEffectsPath(deps.stateDir, spec.name))) return true;
   if ((gardenFilingRetryAt(state.filingFailures) ?? 0) > (deps.clock ?? systemClock).now()) return false;
-  if (state.pending && pendingPassDue(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
+  const ownPaceHolds = state.lastCheap !== undefined && (deps.ownPaceHolds?.() ?? false);
+  if (state.pending && (ownPaceHolds ? pendingSettleDue : pendingPassDue)(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
   if (state.waiting) return true;
   const cheap = spec.cheapFingerprint();
   if (inventoryFailureHolds(readGardenInventoryFailure(deps.stateDir, spec.name), cheap, (deps.clock ?? systemClock).now())) return false;
-  return state.lastCheap !== cheap;
+  return state.lastCheap !== cheap && !ownPaceHolds;
 }
 
 /**
@@ -1567,7 +1609,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const effectsPath = gardenEffectsPath(deps.stateDir, spec.name);
   const pendingEffects = readGardenEffects(effectsPath);
   if (pendingEffects.length > 0) {
-    const folded = foldGardenEffects(state, pendingEffects);
+    const folded = foldGardenEffects(state, pendingEffects, spec.measuredLater);
     state = folded.state;
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
     if (folded.remaining.length > 0) writeGardenEffects(effectsPath, folded.remaining);
@@ -1590,10 +1632,11 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   // Closing any PR is a debit and declines its targets; a reviewed class credits its merge; neither reads the corpus.
   if (pendingBefore && (prState === "closed" || (judgedByDecision(spec, pendingBefore.actionClass) && prState === "merged"))) {
-    const judged = judgeGardenDecision(state, prState);
+    const judged = judgeGardenDecision(state, prState, undefined, spec.measuredLater?.includes(pendingBefore.actionClass));
     state = heldPassForgotten(prState === "closed" ? rememberDeclined(judged.state, pendingBefore, clock.iso()) : judged.state);
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
-    deps.log(`${spec.name}.gardener_judged`, { verdict: judged.verdict, classes: state.classes });
+    if (judged.verdict === "released") deps.log(`${spec.name}.pending_released`, { pr_url: pendingBefore.prUrl, action_class: pendingBefore.actionClass, reason: "merged; the filed work is measured later" });
+    else deps.log(`${spec.name}.gardener_judged`, { verdict: judged.verdict, classes: state.classes });
     if (state.lastCheap === cheap) return { ran: false };
   }
   // A metric class needs one inventory at merge to pin its baseline. Later observations follow
@@ -1770,7 +1813,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
             return { ran: true, plan: drafted, scorecard };
           }
           const why = spec.review?.[acting];
-          const landed: GardenLandResult = yield* step(() => ws.land(why ? { ...landing, body: judgedByOutcomeNote(spec.name, acting, why) + landing.body } : landing));
+          const landed: GardenLandResult = yield* step(() => ws.land(why ? { ...landing, body: judgedByOutcomeNote(spec.name, acting, why, spec.measuredLater?.includes(acting)) + landing.body } : landing));
           // W1-T12221: a wait is a filing in flight, not a failure: no streak, no refused draft, no id released.
           if (isGardenLandWaiting(landed)) waiting = landed.waiting;
           else prUrl = isGardenLandRefused(landed) ? landed.opened : landed;

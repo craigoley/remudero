@@ -2702,6 +2702,28 @@ if [ -z "$CLEANUP_PATH" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ] && { [ -z "
 fi
 if [ -n "$CLEANUP_PATH" ]; then
   require_abs_path "RMD_CLEANUP_PATH" "$CLEANUP_PATH"
+  DEPENDENCY_TOOL_HOME="${RMD_DEPENDENCY_TOOL_HOME-}"
+  if [ -z "${RMD_DEPENDENCY_TOOL_HOME+x}" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ] && { [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; }; then
+    DEPENDENCY_TOOL_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
+  fi
+  if [ -n "$DEPENDENCY_TOOL_HOME" ]; then
+    require_abs_path "RMD_DEPENDENCY_TOOL_HOME" "$DEPENDENCY_TOOL_HOME"
+    seed_node="${RMD_HOST_NODE_PATH:-/usr/bin/node}"
+    if [ "$MODE" = check ]; then
+      tool_versions=$(HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --check)
+      read -r tool_state repo_version installed_version <<< "$tool_versions"
+      case "$tool_state" in
+        MISSING) echo "install-host-units: MISSING $DEPENDENCY_TOOL_HOME/.local/bin/remudero-dependencies"; drift=$(( drift + 1 )) ;;
+        DRIFTED) echo "install-host-units: DRIFTED dependency seed tool (installed $installed_version != repo $repo_version)"; drift=$(( drift + 1 )) ;;
+        ok) echo "install-host-units: ok      dependency seed tool $repo_version" ;;
+        *) echo "install-host-units: FATAL -- dependency seed tool check returned $tool_versions" >&2; exit 2 ;;
+      esac
+    else
+      # A refused tool install must not stop the units below; the next check still prints DRIFTED or MISSING for it.
+      as_service_user env HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --install \
+        || echo "install-host-units: WARN dependency seed tool not installed (see the error above)" >&2
+    fi
+  fi
   TMP_SWEEP_SRC="${SCRIPT_DIR}/rmd-tmp-sweep.sh"
   TMP_SWEEP_PATH="${RMD_TMP_SWEEP_PATH-$(dirname "$CLEANUP_PATH")/rmd-tmp-sweep.sh}"
   TMP_SWEEP_CRON_PATH="${RMD_TMP_SWEEP_CRON_PATH-}"

@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { IssueGateway } from "#src/lib/escalate.js";
 import { parseRefreshSteps, recordFieldTrialsRefresh } from "#src/lib/field-trials-refresh.js";
 import { planSiteAggregateRefresh, runSiteAggregateRefresh, runSiteAggregateRefreshMain } from "#src/lib/field-trials-site-aggregates.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
@@ -389,6 +390,54 @@ test("W1-T17709 criterion 2: a row the site refuses is left out by itself, with 
   assert.deepEqual(await runSiteAggregateRefresh(f.input, f.deps), { state: "unchanged", week, reason: "no-changes" });
 });
 
+test("W1-T19761 criterion 1: the next pass rebuilds only the weekly file that was missed, and the pass after that has nothing left", async (t) => {
+  const f = fixture(t);
+  f.write(callsPath, { derivation: callsDerivation });
+  const pass = { asOf: now, outDir: f.root, ledgerPath: join(f.input.ledgers.core, "ledger.ndjson"), scriptBlob: "a".repeat(40),
+    snapshotAsOf: now, steps: parseRefreshSteps(["routing-review=0", "case-files=0"], false) };
+  const first = await runSiteAggregateRefresh(f.input, f.deps);
+  const missed = recordFieldTrialsRefresh(pass, { paths: f.paths, run: ({ only }) => (assert.equal(only, undefined), first) });
+  assert.deepEqual([missed.siteAggregatesCompletedWeek, missed.siteAggregatesMissed], [week, ["model-call-reliability"]]);
+
+  // The cause is gone, but the week's own PR is still open: a second write to its branch would take its files away.
+  const retry = { ...f.input, completedWeek: week, missed: ["model-call-reliability"] };
+  assert.deepEqual(planSiteAggregateRefresh(retry)?.only, ["model-call-reliability"]);
+  f.write(callsPath, { asOf: "2026-12-14T04:30:00.000Z", derivation: callsDerivation, consent, rows: [] });
+  const waiting = await runSiteAggregateRefresh(retry, f.deps);
+  assert.deepEqual(waiting, { state: "unchanged", week, reason: "earlier-pr-open" });
+  assert.deepEqual(recordFieldTrialsRefresh(pass, { paths: f.paths, run: () => waiting }).siteAggregatesMissed, ["model-call-reliability"]);
+
+  f.state.open = false;
+  f.state.closedBody = f.state.body;
+  const second = await runSiteAggregateRefresh(retry, f.deps);
+  assert.deepEqual([second.state, f.state.files.map(file => file.path)], ["staged", [callsPath]], JSON.stringify(second));
+  let asked: readonly string[] | undefined;
+  const done = recordFieldTrialsRefresh(pass, { paths: f.paths, run: ({ only }) => (asked = only, second) });
+  assert.deepEqual([asked, done.siteAggregatesMissed], [["model-call-reliability"], undefined]);
+  recordFieldTrialsRefresh(pass, { paths: f.paths, run: () => assert.fail("no file is missing any more") });
+  assert.equal(planSiteAggregateRefresh({ ...retry, nowIso: "2026-12-28T04:30:00.000Z" })?.only, undefined, "a new week rebuilds every file");
+});
+
+test("W1-T19761 criterion 2: a missed weekly file that fails again on two passes in a row raises the weekly alert", async (t) => {
+  const f = fixture(t);
+  const pass = { asOf: now, outDir: f.root, ledgerPath: join(f.input.ledgers.core, "ledger.ndjson"), scriptBlob: "a".repeat(40),
+    snapshotAsOf: now, steps: parseRefreshSteps(["routing-review=0", "case-files=0"], false) };
+  const run = (outcome: Awaited<ReturnType<typeof runSiteAggregateRefresh>>) => {
+    const raised: string[] = [];
+    const issues: IssueGateway = { create: (title) => { raised.push(title); return prUrl; }, listOpen: () => [], closeWithComment: () => {} };
+    const result = recordFieldTrialsRefresh({ ...pass, issues }, { paths: f.paths, run: () => outcome });
+    return { raised: raised.length, missed: result.siteAggregatesMissed };
+  };
+  f.write(callsPath, { derivation: callsDerivation });
+  const missed = ["model-call-reliability"];
+  assert.deepEqual(run(await runSiteAggregateRefresh(f.input, f.deps)), { raised: 0, missed });
+  f.state.open = false;
+  const again = await runSiteAggregateRefresh({ ...f.input, completedWeek: week, missed }, f.deps);
+  assert.deepEqual(again, { state: "refused", week, reason: "model-call-reliability: missing consent stamp" });
+  assert.deepEqual(run(again), { raised: 0, missed });
+  assert.deepEqual(run(again), { raised: 1, missed });
+});
+
 test("W1-T17742 criterion 1: a model with 1 to 9 failed calls is published with that count hidden", async (t) => {
   const f = fixture(t);
   withSiteScript(f);
@@ -601,6 +650,8 @@ test("the weekly child entry exits 1 on an invalid invocation and 0 with the out
   assert.equal(lines.length, 1);
   assert.ok(lines[0]!.endsWith("\n"));
   assert.deepEqual(JSON.parse(lines[0]!), { state: "write-failed", week, reason: "site read token: app not configured" });
+  assert.equal(await runSiteAggregateRefreshMain([...argv, "fleet-activity"], {}, line => lines.push(line)), 0);
+  assert.equal(lines[1], lines[0], "a pass for one missed file is a pass of the same week");
 });
 
 test("the host wrapper supplies the weekly checkout and both peer ledgers to the real refresh recorder", (t) => {

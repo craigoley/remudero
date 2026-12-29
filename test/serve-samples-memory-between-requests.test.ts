@@ -36,9 +36,10 @@ test("W1-T13684: invariant:same-reading — the sliced sample reports every hold
   const holders = [snapshotHolder("board", () => big(2_000)), viewBodiesHolder(() => bodies), fixed, broken,
     snapshotHolder("empty", () => undefined)];
   const workerHeaps = [{ name: "worker-heap:w", kind: "worker-heap" as const, entries: 1, bytes: 50 }];
+  const options = { usage, headroom, workerHeaps, readStatus: () => "VmSwap:\t123 kB\n" };
   let turns = 0;
-  const sliced = await sampleServeMemorySliced(holders, { usage, headroom, workerHeaps, turn: async () => { turns += 1; } });
-  assert.deepEqual(sliced, sampleServeMemory(holders, { usage, headroom, workerHeaps }));
+  const sliced = await sampleServeMemorySliced(holders, { ...options, turn: async () => { turns += 1; } });
+  assert.deepEqual(sliced, sampleServeMemory(holders, options));
   assert.ok(turns > holders.length, `each holder took its own turn, and the large one several (${turns})`);
   assert.equal(sliced.holders.find((reading) => reading.name === "broken")?.error, "gone");
 });

@@ -44,7 +44,7 @@ import { combinedStatusRestArgs, prStateFromRest, singlePrRestArgs, type GhApiFe
 import { isInPlanScope } from "./plan-scope.js";
 import { recordNotesOnly } from "./record-notes.js";
 import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
-import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
+import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, loadPlanAtRefQuarantiningAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
 import { scanUnreachedExports } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { sourceCanHoldTitle } from "./proof-test-titles.js";
@@ -6335,6 +6335,8 @@ export function reviewScopeContext(
 const opsPromiseSourcePath = (path: string | undefined): path is string =>
   typeof path === "string" && /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
 
+export const SYNTHETIC_TASK_ID_PREFIX = "synthetic-";
+
 /** Read the configured ops snapshot, never a similarly named path in the public checkout. */
 export async function readOpsPromiseSource(task: { id: string }, stateDir: string | undefined,
   readSnapshot: typeof readOpsCatalogSnapshotAsync = readOpsCatalogSnapshotAsync) {
@@ -6370,6 +6372,9 @@ export async function observePromisedFollowUps(args: {
     }
     if (args.synthetic.promises === undefined) return { state: "unknown", reason: "sealed synthetic record pins no promises" };
     return { state: "complete", promised: args.synthetic.promises.map(promise => ({ path: promise.path, text: promise.text, taskId: args.task.id })), planRecords: [] };
+  }
+  if (args.task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX)) {
+    return { state: "unknown", reason: `no readable sealed synthetic record for ${args.task.id}` };
   }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
   const opsSource = args.task.catalog === "ops" && opsPromiseSourcePath(args.task.sourcePath);
@@ -6593,7 +6598,7 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
-  /** W1-T16575: a synthetic task's sealed record, forwarded unchanged to {@link observePromisedFollowUps}. */
+  /** The sealed promise source for a synthetic task. Plan tasks use their usual sources even if this is supplied. */
   synthetic?: Parameters<typeof observePromisedFollowUps>[0]["synthetic"];
   /** W1-T18395: this review's run, which its proofs' rows carry. */
   runId?: string;
@@ -6606,7 +6611,8 @@ export async function preparePromisedReviewDecision(args: {
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
   args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
-    diff: input.diff, headSha: input.headSha, headCheckoutDir, task, synthetic: args.synthetic,
+    diff: input.diff, headSha: input.headSha, headCheckoutDir, task,
+    synthetic: task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? args.synthetic : undefined,
     stateDir: dirname(ledgerPath),
   });
   args.onStep?.("follow-up-recover");
@@ -10865,13 +10871,15 @@ export async function resolvePlanCriteriaAtHeadAsync(
   headSha: string,
   runGit?: (args: string[], stdin?: string) => Promise<string>,
   keepsUnseenDependency?: KeepsUnseenDependency,
+  /** The commit has merged already (a calibration case): another task's record that today's rules refuse is left out. */
+  headHasMerged = false,
 ): Promise<PlanCriteriaAtHeadResult> {
   const taskId = extractTaskTrailerId(body ?? "");
   if (taskId === undefined) return { criteria: [] };
   const gitRunner = runGit ?? defaultGitRunnerAsync(repoRoot);
   try {
     // W1-T13794: a satellite's catalog keeps another repository's task whose dependency it cannot hold.
-    const plan = await loadPlanAtRefAsync(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
+    const plan = await (headHasMerged ? loadPlanAtRefQuarantiningAsync : loadPlanAtRefAsync)(repoRoot, planRelPath, headSha, gitRunner, keepsUnseenDependency);
     const t = plan.byId.get(taskId);
     const criteria = t?.acceptance?.length ? t.acceptance : [];
     const identity = criteria.length ? await formatPlanReadIdentityAtHeadAsync(gitRunner, headSha, planRelPath) : undefined;
@@ -11919,6 +11927,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/select-affected-suites\\.mjs$",
   "^scripts/select-executed-suites\\.mjs$",
   "^scripts/ci-shard-admission\\.mjs$",
+  // W1-T19753: decides that a failed ci-shard is main's failure and passes it.
+  "^scripts/main-owns-red\\.mjs$",
   // 2026-10-10: the flake screen fails ci-shard 1 when a test file the PR adds fails one rerun.
   "^scripts/flake-screen\\.mjs$",
   "^scripts/expiring-fixture-census\\.mjs$",
@@ -12112,6 +12122,7 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "package.json": "defines every `npm run <script>` a gate job invokes — widening deferred, see above",
   "scripts/claims-check.mjs": "the claims gate script — widening deferred, see above",
   "scripts/generate-api-client.mjs": "api-client-drift's regeneration + comparison logic — widening deferred, see above",
+  "scripts/contract-compat-check.mjs": "api-client-drift's check that a contract takes nothing from a caller — widening deferred, see above",
   "scripts/learnings-assert-check.mjs": "the learnings-assert gate script — widening deferred, see above",
   "scripts/mutation-nightly-scope.json": "mutation-nightly's sampling scope config — widening deferred, see above",
   "scripts/no-hand-rolled-fetch-check.mjs": "the no-hand-rolled-fetch gate script — widening deferred, see above",

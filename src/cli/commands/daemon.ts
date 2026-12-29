@@ -39,13 +39,14 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
+import { watchClaudeSignIn } from "../../lib/claude-sign-in-alarm.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
+import { OPS_PR_WATCH_LEDGER_STEPS, opsPullRequestHistoryRefusal, readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
 import { DEFAULT_POLL_INTERVAL_MS, DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
-import { gardenSchedule } from "../../lib/garden-registry.js";
+import { gardenPaceFields, gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { idleStaysUpWatch } from "../../lib/idle-stays-up.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
@@ -113,7 +114,7 @@ import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
-  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
+  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync, readRunBranchActivity,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
@@ -1206,6 +1207,10 @@ export function daemonHoldRelease(o: {
         return undefined; // unreadable: the hold stays and the next pass asks again
       }
     },
+    branchMovedAtMs: async (task, branch) => {
+      const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
+      return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
+    },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
     report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
@@ -2215,7 +2220,8 @@ export async function daemonCommand(
     registeredGardenEnabled(name, target.isSelf)
       ? startGardenOffLoop(name, intervalMs, { flight: gardenFlight, spawnPass: gardenPassSpawn, log, observe: (event) => gardenerRuntime.record(event),
         // W1-T16662: a container-recycle PAUSE starts no garden pass; the recycle waits for every pass it lets start.
-        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }) })
+        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }),
+        ...(target.isSelf ? { pace: (startedMs) => gardenPaceFields(join(config.root, "state"), name, startedMs) } : {}) })
       : { stop() {} };
   // W1-T13585: a foreign plan may name unseen dependencies. W1-T14575: a maintain-only target boots on an empty plan.
   let absentPlanReported = false;
@@ -2931,6 +2937,7 @@ export async function daemonCommand(
     stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+    taskIds: { repoRoot, entry: fileURLToPath(new URL(`../../run-task${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)) },
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
   }));
   // W1-T2277: digest cadence, self-target only (config.root). Without it the rung is dead code (#1066).
@@ -3203,7 +3210,7 @@ export async function daemonCommand(
           // Live ledger plus rotations; an unreadable archive refuses the pass rather than forget an escalation.
           ledgerLines: async () => {
             const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
-            if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
+            if (!read.ok) throw new Error(opsPullRequestHistoryRefusal(read, OPS_PR_WATCH_LEDGER_STEPS));
             return read.rawLines;
           },
           escalate: raiseDuplicate,
@@ -3468,9 +3475,12 @@ export async function daemonCommand(
         checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
-          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
-            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
+          async () => {
+            const home = process.env.HOME ?? homedir();
+            const close = deps.raiseEscalation ? undefined : (url: string, comment: string) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment);
+            await watchClaudeSignIn({ realHome: home, log, raise: raiseDuplicate, close, clock: clockFromMillisFn(deps.now) }); // W1-T19822: never throws
+            await watchProviderReadability({ root: config.root, log, home, raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)), close });
+          },
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
@@ -4070,6 +4080,7 @@ export function createDaemonRetirement(log: (step: string, extra?: Record<string
       const retiring = (...args: Parameters<RestartAdmission>): boolean => allows("light_pass_admission") && admit(...args);
       Object.defineProperty(retiring, "heldBy", { get: () => (retired ? `retired: ${RETIRED_DETAIL}` : admit.heldBy) });
       if (admit.recycleWait) Object.defineProperty(retiring, "recycleWait", { value: true });
+      if (admit.decided) Object.defineProperty(retiring, "decided", { value: true });
       return { ...scope, admit: retiring as RestartAdmission };
     },
     admissionHold: (fallback) => (retired ? { control: "STOP", detail: `retired: ${RETIRED_DETAIL}` } : fallback()),

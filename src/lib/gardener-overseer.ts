@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { measuredRemedies, type MeasuredRemedy } from "./after-check.js";
 import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { relative } from "node:path";
@@ -17,6 +18,7 @@ import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.
 import { measurementRunEscalation, measurementRunFault, readMeasurementRunHistory, type MeasurementRunReading } from "./measurement-run-health.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { loadPolicy, policyPath } from "./policy.js";
+import type { ScoutClass } from "./scout-gardener.js";
 import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
@@ -54,6 +56,9 @@ const MIN_GAPS = 3;
 /** Two merges of near-identical changes are churn while they land within this many cadences. */
 const CHURN_CADENCES = 2;
 const KEEP_MS = 30 * DAY_MS;
+/** Shorter than {@link KEEP_MS}, so a verdict is no longer offered when its receipt is dropped, and none counts twice. */
+const REMEDY_VERDICT_DAYS = 14;
+const SCOUT_FILING: ScoutClass = "file-uncovered-symptom";
 /** How far back the production reader looks: the weekly scorecard plus a cadence's worth of history. */
 export const OVERSEER_LEDGER_WINDOW_MS = 14 * DAY_MS;
 export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
@@ -253,6 +258,8 @@ export interface GardenerOverseerPorts {
   prInfo?: (prUrl: string) => GardenerPrInfo | undefined;
   /** What a merged PR did to the cost it targeted; `undefined` when it cannot yet be measured. */
   effectReading?: (pr: TrackedGardenerPr & { mergedAt: string }, rows: readonly Row[]) => EffectReading | undefined;
+  /** W1-T19758: a gardener's merged filings that the after-check measured, each with the gardener and class that filed it. */
+  measuredRemedies?: () => readonly (MeasuredRemedy & { gardener: string; actionClass: string })[];
   /** W1-T17949: the retro's saved attempt record; `undefined` when none is readable. */
   retroAttempt?: () => Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined;
   /** W1-T19132: how the measurement runs ended; `undefined` when their state file is absent or unreadable. */
@@ -483,6 +490,10 @@ function failedPassCount(failures: readonly GardenerEvent[]): number {
   return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
 }
 
+function plannedWaitMs(row: Row): number {
+  return row.step === "garden.pass" && typeof row.wait_ms === "number" && row.wait_ms > 0 ? row.wait_ms : 0;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -502,7 +513,8 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
     return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
-    const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
+    // W1-T19794: a garden that keeps its own pace said on its last pass how long it waits; the silence starts after that.
+    const lastActivity = events.reduce((m, e) => Math.max(m, e.at + plannedWaitMs(e.row)), mtimeMs ?? Number.NEGATIVE_INFINITY);
     const silenceMs = nowMs - lastActivity;
     if (silenceMs > SILENCE_CADENCES * cadence) return { cadence, health: { kind: "silence", failures: 0, owned: false, silenceMs } };
   }
@@ -1103,6 +1115,15 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, ...(reading.taskId ? { task_id: reading.taskId } : {}), verdict, before: reading.before, after: reading.after, se: reading.se, ...(reading.reason ? { reason: reading.reason } : {}), ...(reading.opportunityMeasurement ? { opportunity_measurement: reading.opportunityMeasurement } : {}) });
   }
 
+  // W1-T19758: a filing the after-check measured against untouched steps. One landing PR can hold many, so each task has its own verdict.
+  for (const { taskId, gardener, actionClass, verdict, before, after, compared, fellAsFar } of deps.measuredRemedies?.() ?? []) {
+    const id = `effect:v3:${taskId}`;
+    if (hasVerdict(id)) continue;
+    issue({ id, gardener, actionClass, verdict, kind: "effect" });
+    recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener, class: actionClass, task_id: taskId, verdict, before, after,
+      reason: `${fellAsFar} of ${compared} steps of a similar size that nobody fixed fell as far` });
+  }
+
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
   for (const run of churnRuns(state, cadences)) {
@@ -1348,6 +1369,8 @@ export function productionGardenerOverseerPorts(opts: {
       }
     },
     effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now()),
+    measuredRemedies: () => measuredRemedies(opts.stateDir, fixedClock(clock.now() - REMEDY_VERDICT_DAYS * DAY_MS).iso().slice(0, 10))
+      .flatMap((remedy) => (remedy.origin.startsWith("scout:") ? [{ ...remedy, gardener: "scout", actionClass: SCOUT_FILING }] : [])),
     closeIssue: opts.closeIssue ?? ((url, comment) => {
       const gateway = ghIssueGateway(opts.owner, opts.repo);
       if (!gateway.closeWithComment) throw new Error("issue gateway cannot close issues");
