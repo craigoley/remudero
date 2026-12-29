@@ -90,13 +90,13 @@ import { ACCEPTANCE_BULLET_RE, type ProofSpan, type ReadCriterion } from "./body
 /** After green CI, a fresh read-only session judges proofs and posts `remudero-review` (MASTER-PLAN §12 rules 4/3B).
  * Semantics may only downgrade the pure {@link judgeReview} floor. See docs/forensics/review.md#second-pass-2026-09-06. */
 
-/** The commit-status context string the merge gate keys on. Never change casually. */
+/** Merge-gate status context; change only deliberately. */
 export const REVIEW_CONTEXT = "remudero-review";
 
 /** A judged success/failure or a load/harvest hold, posted as pending until review can complete. */
 export type ReviewState = "success" | "failure" | "pending";
 
-/** States the commit-status poster accepts. */
+/** Accepted posting states. */
 export type PostableReviewState = ReviewState;
 
 /** The sweep treats `error` as unreviewed. Only {@link retireSupersededReview} and {@link releaseWithheldReviewClaim} use it to end their own pending claims. */
@@ -194,7 +194,7 @@ export function reviewTaskNarrative(task: ReviewTaskNarrativeInput): { design?: 
   };
 }
 
-/** Stable identity of the reviewer contract, independent of a PR head, diff, or prose report. Reuse may only carry a verdict across a base move when this identity is unchanged. */
+/** Head-, diff- and report-independent contract identity. Base-move verdict reuse requires an unchanged identity. */
 export interface ReviewContractDigestInput extends ReviewTaskNarrativeInput {
   taskId: string;
   acceptance: readonly AcceptanceCriterion[];
@@ -229,7 +229,7 @@ export function reviewContractDigest(input: ReviewContractDigestInput): string {
   return `contract-v1:${createHash("sha256").update(encoded, "utf8").digest("hex")}`;
 }
 
-/** W1-T5714: recompute an untasked PR's review contract (deterministic and semantic forms) from its body; keep the semantic form only when it equals the recorded digest, so an unchanged contract reuses. */
+/** W1-T5714: recompute untasked body contracts; reuse the semantic form only if its digest matches the recorded one. */
 export function bodyReviewContractDigest(input: {
   reviewLedgerKey: string;
   body: string;
@@ -312,7 +312,7 @@ function readLiveLedgerRecords(ledgerPath: string): Array<Record<string, unknown
   return readLedgerUnionRecordsSync(dirname(ledgerPath), { maxRotations: 0, dedupe: false }).rows;
 }
 
-/** W1-T16241: the decision locks each in-process review lane holds, so the sweep that gives a stuck review up can free them.  Only the review's own settlement freed one before, and a review that never settles held its decision for good. */
+/** W1-T16241: track lane decision locks for sweep release; previously, a never-settling review held its lock forever. */
 const laneDecisionLocks = new WeakMap<AbortSignal, Set<ReviewStatusLockHandle>>();
 
 function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
@@ -325,7 +325,7 @@ function heldByLane(handle: ReviewStatusLockHandle): ReviewStatusLockHandle {
   return held;
 }
 
-/** Release every decision lock `lane`'s review holds and say how many. Each handle releases once, so the given-up review's  own late release never removes the lock of the review that re-runs. */
+/** Release and count `lane`'s decision locks once; late settlement cannot release a replacement review's lock. */
 export function releaseLaneDecisionLocks(lane: AbortSignal | undefined): number {
   const held = [...(lane === undefined ? [] : laneDecisionLocks.get(lane) ?? [])];
   for (const lock of held) lock.release();
@@ -1060,7 +1060,7 @@ function tokenize(s: string): string[] {
     .filter(Boolean);
 }
 
-/** Distinctive keywords of a proof: tokens ≥4 chars, not stopwords, not bare numbers. Placeholders  like `<sha>` reduce to `sha` (len 3) and drop out, so template noise does not pollute the responsiveness check. */
+/** Proof keywords exclude stopwords, numbers and tokens under four characters, including placeholder noise such as `<sha>`. */
 function proofKeywords(proof: string): string[] {
   return [
     ...new Set(
@@ -1192,17 +1192,15 @@ export interface WhitelistedProof {
   /** True only for the legacy fenced grep (W1-T2294), whose author picks the flags; the dialect form's argv is fixed BRE. */
   authorSelectedArgv?: boolean;
   minMatches?: number;
-  /** W1-T15604: true for a `grep-absent: <pattern> in <path>` proof — compiled to the SAME `["-arn", "--", pattern, path]`
-   *  argv as `grep:`, but {@link execWhitelistedProof} passes it only when the pattern occurs ZERO times in the file. */
+  /** W1-T15604: `grep-absent:` uses `grep:` argv `["-arn", "--", pattern, path]`; {@link execWhitelistedProof} requires zero matches. */
   absent?: boolean;
-  /** The default executor's actual `grep -arn` match lines for a house-dialect `grep:` proof, after any  reviewer-owned filtering. Injected executors may omit it, keeping their pass/fail contract unchanged. */
+  /** Default executor's filtered house-dialect `grep -arn` matches; optional for injected executors without changing pass/fail semantics. */
   matchedLines?: string[];
   /** A runner resolved against the checkout being proved (Vitest is pinned there); node needs no entry. */
   runner?: "vitest";
   /** (W1-T10675) How the last owned Vitest cache for this proof was released; absent when none was made. */
   proofCacheRelease?: ProofCacheRelease;
-  /** W1-T18663: every test folder a bare title is searched in, set only when the target registers more than one; the
-   *  argv then ends with exactly these. Read through {@link proofTestRoots}. */
+  /** W1-T18663: multiple registered search roots, appended exactly to argv; read via {@link proofTestRoots}. */
   testRoots?: readonly string[];
   /** Test files named by the PR diff; used to focus a bare title when its source is known. */
   diffTestFiles?: readonly string[];
@@ -1212,8 +1210,7 @@ export interface WhitelistedProof {
   failureOutput?: string;
   /** Just the output tail of a run graded `"fail"` (no argv/exit header) — {@link recordFailureTail} writes it. */
   failureTail?: string;
-  /** W1-T15302: true when a node:test run graded `"fail"` printed a complete summary naming no failing test and at
-   *  least one cancelled one (a timeout or abort), read from its full output by {@link classifyPreflightOutput}. */
+  /** W1-T15302: failed node:test run with a complete summary, zero failures and ≥1 cancellation (timeout/abort); {@link classifyPreflightOutput} reads full output. */
   cancellationOnly?: boolean;
   /** Actual executor readings, retained when its result or error is replayed. */
   executionLoad?: ProofLoadRecord;
@@ -1245,7 +1242,7 @@ function isDefaultSuite(roots: readonly SuiteRoot[]): boolean {
   return rest.length === 0 && only?.root === "test/" && only.runner === "node" && only.configPath === undefined;
 }
 
-/** W1-T14915 — the registered target carrying this repository name, read from the registry itself and never from a  checkout's origin; `undefined` when no entry, or more than one, carries the name. */
+/** W1-T14915: registry target with this repository name, never checkout origin; missing or ambiguous names yield `undefined`. */
 export function registeredSuiteTarget(repo: string): SuiteRegistryTarget | undefined {
   const hits = targetProfiles().filter((e) => e.repo === repo);
   return hits.length === 1 ? { owner: hits[0]!.owner, repo: hits[0]!.repo } : undefined;
@@ -1265,7 +1262,7 @@ function suiteRootsFor(target: SuiteRegistryTarget | undefined): readonly SuiteR
   return targetProfileFor(target.owner, target.repo)?.suiteRoots;
 }
 
-/** The suite root a declared path sits under, or `undefined` when it sits under none — within the  ALREADY-RESOLVED `roots` list, never re-resolving the target. */
+/** Containing root from resolved `roots`, or `undefined`; never re-resolve the target. */
 function suiteRootFor(path: string, roots: readonly SuiteRoot[]): SuiteRoot | undefined {
   return roots.find((r) => path.startsWith(r.root));
 }
@@ -1276,7 +1273,7 @@ function suitePathExactRe(roots: readonly SuiteRoot[]): RegExp {
   return new RegExp(`^(?:${alt})/[\\w./-]+\\.(?:test|spec)\\.[cm]?[jt]sx?$`);
 }
 
-/** The exact-path matcher for a resolved root set — the module-level literal for the default  (remudero) roots, a freshly built one otherwise, so the hot path never allocates a new RegExp. */
+/** Resolved-root exact-path matcher; default remudero roots reuse the module literal to avoid hot-path RegExp allocation. */
 function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
   return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
@@ -1291,7 +1288,7 @@ export function pinnedVitestCli(cwd: string): string {
 const TEST_PATH_TITLE_SEPARATOR_RE = /^(test\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)::([\s\S]*)$/;
 const GREP_FENCE_RE = /`(grep\s+[^`]+)`/;
 const UNSAFE_FENCE_CHARS_RE = /[;&`$<>\n]/;
-/** The house-dialect PREFIXES a proof is WRITTEN in when it is meant to be mechanically checked (W1-T72). Matched  against the proof's leading text only: a dialect label is how a proof STARTS, never a mid-sentence mention. */
+/** Mechanical proof prefixes (W1-T72): match leading text only, never mid-sentence dialect mentions. */
 const DIALECT_GREP_RE = /^grep:\s*(.+)$/i;
 /** `grep-absent: <pattern> in <path>` (W1-T15604): `grep:`'s parse, inverted verdict — it passes only on ZERO matches. */
 function matchGrepAbsent(text: string): RegExpMatchArray | null {
@@ -1303,26 +1300,26 @@ const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
  * parseWhitelistedProof} always refuses it; task-linter.ts owns its `verify:human` legality. */
 const DIALECT_DEMO_RE = /^demonstration:\s*(.+)$/i;
 
-/** A code span wrapping the whole string: matched backtick runs at both ends only (`\1`); interior backticks untouched. */
+/** Whole-string code span with matching end backtick runs (`\1`); preserve interior backticks. */
 const WRAPPING_CODE_SPAN_RE = /^(`+)\s*([\s\S]*?)\s*\1$/;
 
-/** Unwrap a whole-string code span, once. Returns the input unchanged when it is not wrapped. */
+/** Unwrap one whole-string code span; otherwise preserve input. */
 function stripCodeSpan(s: string): string {
   const m = s.match(WRAPPING_CODE_SPAN_RE);
   return m ? m[2].trim() : s;
 }
 
-/** The proof labels used by worker-authored repair bodies before tracked-file proof support. */
+/** Legacy worker-repair proof labels, before tracked-file support. */
 export function isLegacyDialectPrefixed(proof: string): boolean {
   const text = proof.trim();
   return DIALECT_TEST_RE.test(text) || DIALECT_GREP_RE.test(text) || matchGrepAbsent(text) !== null || DIALECT_DEMO_RE.test(text);
 }
 
-/** Does this text already lead with a dialect label? Used to keep the bare form on its fast path. */
+/** Leading dialect label; keeps bare proofs on their fast path. */
 function matchesDialectPrefix(s: string): boolean {
   return isLegacyDialectPrefixed(s) || DIALECT_TEST_FILE_RE.test(s) || BYTE_GREP_DIALECT.test(s) || FILE_STATE_DIALECT.test(s);
 }
-/** The project's own `test` script glob (package.json) — reused verbatim so a name-filtered run scopes to exactly the suite `npm test` would run. */
+/** Reuse package.json's test glob verbatim: filtered runs must search the same suite as `npm test`. */
 const TEST_GLOB = "test/**/*.test.ts";
 /** Per-process temp-dir reaper (W1-T131) on every `node --test` spawn; must follow `--import tsx`. TRAP: omitted, leaks ENOSPC-crash-looped the daemon (fb-1785807201821-e4c9dc). */
 const TMP_HYGIENE_IMPORT = "./test/setup/tmp-hygiene.ts";
@@ -1334,8 +1331,7 @@ export function isDialectPrefixed(proof: string): boolean {
   return matchesDialectPrefix(proof.trim());
 }
 
-/** True when a proof's TEXT is written in the `demonstration:` dialect (W1-T277) — the single source of truth
- *  task-linter.ts imports rather than redeclaring {@link DIALECT_DEMO_RE}, so its legality check cannot drift. */
+/** W1-T277: shared `demonstration:` classifier; task-linter.ts imports it to avoid dialect-check drift. */
 export function isDemonstrationProof(proof: string): boolean {
   return DIALECT_DEMO_RE.test(proof.trim());
 }
@@ -1358,7 +1354,7 @@ function bareDialectProof(item: string): string {
 
 /** Sentence-level punctuation a bare test-name title would not carry: comma, colon, semicolon, parenthetical aside, em/en dash, ellipsis. Any one marks a body as PROSE, not a plain title. */
 const PROSE_PUNCTUATION_RE = /[,;:()]|--|—|–|\.\.\./;
-/** Above this length a body reads as a description, not a plausible bare test title, regardless of punctuation (a title this long is prose). */
+/** Longer bodies are prose regardless of punctuation. */
 const BARE_TEST_NAME_MAX_LEN = 60;
 
 /** Does a name-filtered body read as long prose (W1-T161, #349)? {@link certainHeadRefusals} skips such. TRAP:
@@ -2889,7 +2885,7 @@ export function recordProofCpuWait(step: string, fields: Record<string, unknown>
   }
 }
 
-/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` when the wait  starts, with the slot's holders. W1-T18395: the row that ends it, with `waitedMs`: this one, or the printed `acquired`.  A proof that got a slot at once writes none. */
+/** The rows of a proof's wait for a test slot that the acquisition hands to its ledger. W1-T18016: `waiting` records initial holders. W1-T18395: this row or printed `acquired` ends the wait with `waitedMs`. Immediate acquisition writes none. */
 const PROOF_SLOT_WAIT_STEPS: ReadonlySet<unknown> = new Set(["test_slot.waiting", "test_slot.wait_bound_exceeded"]);
 
 /** The pull request a proof runs for: its review's, else its lane's. */
