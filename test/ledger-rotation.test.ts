@@ -1117,11 +1117,6 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     reason: "The view or report can lose the row; no decision changes.",
     membershipDecision: "confirm display-only exemption or render retention",
   },
-  "sweep.repeat_escalated": {
-    readers: ["src/lib/digest.ts"],
-    reason: "The view or report can lose the row; no decision changes.",
-    membershipDecision: "confirm display-only exemption or render retention",
-  },
   "sweep.resequence_close.dropped": {
     readers: ["src/lib/fix-round-economics.ts"],
     reason: "A dropped close stays counted as closed.",

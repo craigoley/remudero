@@ -335,6 +335,41 @@ test("W1-T15966 criterion 2: the sandbox quality profile omits checks unavailabl
   assert.match(none.steps[0]!.detail, /SKIPPED — no scripts\/ directory/);
 });
 
+test("W1-T19619 criterion 1: the sandbox fast profile is distinct from the §5C task pre-flight gate", async (t) => {
+  const profile = fastProfileFor(SANDBOX_REPOSITORY)!;
+  assert.match(profile.scope, /scoped quality profile/);
+  assert.match(profile.scope, /does not satisfy the §5C task pre-flight gate/);
+  assert.match(profile.scope, /plan-PR and pre-dispatch task-linter obligations/);
+
+  const f = sandboxFastFixture(t);
+  const passed = runPreflightFast(f.dir, { spawn: recordingSpawn().spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(passed.ok, true);
+  assert.match(passed.steps[0]!.detail, /PASS — node --check over 2 scripts/);
+  assert.ok(passed.steps[0]!.detail.includes(profile.scope));
+
+  const lines: string[] = [];
+  t.mock.method(console, "log", (...args: unknown[]) => { lines.push(args.join(" ")); });
+  const code = await preflightCommand(["--summary-file", join(f.dir, "summary.json")], {
+    projectRoot: f.dir, spawn: recordingSpawn().spawn, projectTestSlot: { memoryHeadroom: () => undefined },
+  });
+  assert.equal(code, 0);
+  assert.ok(lines.some((line) => line.startsWith("sandbox-scripts-syntax: PASS") && line.includes(profile.scope)),
+    "the checkout's origin selects the scoped profile and its scope reaches the command's report");
+
+  writeFileSync(join(f.dir, "scripts/lib/argv.mjs"), "export {;\n");
+  const bad = recordingSpawn({ "scripts/lib/argv.mjs": { status: 1, stderr: "SyntaxError" } });
+  const failed = runPreflightFast(f.dir, { spawn: bad.spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(failed.ok, false);
+  assert.match(failed.steps[0]!.detail, /1 of 2 scripts failed node --check/);
+  assert.ok(failed.steps[0]!.detail.includes(profile.scope));
+
+  const empty = gitRepo({ kind: "sandbox-fast-scope-empty", scope: t });
+  const skipped = runPreflightFast(empty.dir, { spawn: recordingSpawn().spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(skipped.ok, true);
+  assert.match(skipped.steps[0]!.detail, /SKIPPED — no scripts\/ directory/);
+  assert.ok(skipped.steps[0]!.detail.includes(profile.scope));
+});
+
 test("W1-T15966 criterion 3: registering the sandbox quality profile preserves existing harness and consumer selections", () => {
   assert.deepEqual(FAST_PROFILES.map((p) => p.repository), [SANDBOX_REPOSITORY]);
   for (const repository of ["craigoley/remudero", "craigoley/remudero-ops", "craigoley/remudero-console", "craigoley/wreckterra", "someone/remudero-sandbox", undefined]) {
