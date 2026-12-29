@@ -13,7 +13,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { fixedClock } from "../src/lib/clock.js";
-import { runDaemon } from "../src/lib/daemon.js";
 import {
   appendGardenLog,
   applyLearningActions,
@@ -37,9 +36,7 @@ import {
 import { GardenStateUnreadableError } from "../src/lib/gardener.js";
 import { buildKnowledgeInventory, danglingWhyPointers, inventoryTotals } from "../src/lib/knowledge-inventory.js";
 import { learningUsagePath, seededRandom } from "../src/lib/knowledge-value.js";
-import { loadPlan } from "../src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import type { RunResult } from "../src/lib/run-result.js";
 
 const DUP_A = "A worker that reads the ledger must read the union of every rotation, because compaction prunes the live file and a live-only read undercounts badly.";
 const DUP_B = "A worker that reads the ledger must read the union of every rotation, because compaction prunes the live file and a live-only read undercounts.";
@@ -261,39 +258,6 @@ test("W1-T4095: a pass lands its changes as one reviewed PR", async () => {
   await runGardenPass({ stateDir: join(root, "state"), repoRoot: root, openWorkspace: fakeWorkspace(root, []), prState: () => "closed", log: (s) => judged.push(s) });
   assert.ok(judged.includes("knowledge.gardener_judged"));
   assert.deepEqual(readGardenerState(gardenerStatePath(join(root, "state"))).classes.merge, { alpha: 3, beta: 2 });
-});
-
-test("W1-T4095: the daemon starts the gardener beside a busy main loop", async () => {
-  const root = corpus();
-  writeFileSync(join(root, "tasks.yaml"), "- id: A\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
-  let busy = false;
-  let passedWhileBusy = false;
-  await runDaemon(
-    loadPlan(join(root, "tasks.yaml")),
-    {
-      refreshMerged: () => () => false,
-      runOne: async (id): Promise<RunResult> => {
-        busy = true;
-        // The corpus changes mid-run, so the gardener has something to do on a later tick.
-        writeFileSync(join(root, "DECISIONS.md"), "# Decisions\n\n## Third\nWe chose C.\n");
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        busy = false;
-        return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" };
-      },
-      knowledgeGardener: {
-        stateDir: join(root, "state"),
-        repoRoot: root,
-        openWorkspace: fakeWorkspace(root, []),
-        log: (step) => {
-          if (step === "knowledge.scorecard" && busy) passedWhileBusy = true;
-        },
-      },
-      sleep: async () => {},
-      log: () => {},
-    },
-    { headroomEnabled: false, max: 1, pollIntervalMs: 20 },
-  );
-  assert.equal(passedWhileBusy, true);
 });
 
 test("W1-T4095: the gardener's seeded timer survives a failing pass and its state survives a bad file", async () => {

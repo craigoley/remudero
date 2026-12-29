@@ -264,7 +264,7 @@ import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapp
 import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
@@ -27048,7 +27048,7 @@ export async function readFixLanePrOpenings(
 export function filterFixLaneInterventions(result: InterventionRead, openings: FixLanePrOpenings): InterventionRead {
   if (!result.ok) return result;
   if (!openings.ok) return openings;
-  return { ok: true, interventions: result.interventions.filter(i => {
+  return { ...result, interventions: result.interventions.filter(i => {
     if (i.kind !== "push" && i.kind !== "update-branch") return true;
     const openedAt = openings.times.get(i.pr);
     return openedAt === undefined || Date.parse(i.at) >= openedAt;
@@ -27407,8 +27407,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // measurements. The ratchets are ES modules, so the garden starts once they have loaded.
     case "gate": {
       const d = deps("gate");
+      const ports: Parameters<typeof gateGardenSpec>[2] = {
+        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
+      };
+      ports.ghJson = (args) => retryPollRead(() => ghJsonAsync(args), { log });
+      ports.ghText = (args) => retryPollRead(() => ghTextAsync(args), { log });
       return loadGateProbes(repoRoot).then(
-        (probes) => gardenPass(gateGardenSpec(d, probes, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d),
+        (probes) => gardenPass(gateGardenSpec(d, probes, ports), d),
         (e: unknown) => {
           log("gate.gardener_failed", { error: String((e as Error)?.message ?? e) });
           return noPass;
@@ -29054,6 +29059,7 @@ export async function serveCommand(
     return 2;
   }
 
+  await requireGhVersion();
   const config = loadConfig();
   let port: number;
   let hosts: string[];

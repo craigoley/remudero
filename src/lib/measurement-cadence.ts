@@ -92,6 +92,7 @@ import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { isHandRepairKey } from "./hand-repairs.js";
 import { interventionFromLedgerRow, interventionKey, mostChangedFile, OPERATOR_INTERVENTION_STEP, type OperatorInterventionRow } from "./operator-interventions.js";
 import { foldKnowledgeGaps, KNOWLEDGE_MEASURED_STEP, type KnowledgeGapReport } from "./knowledge-gaps.js";
 import { foldLearningOutcomes, type LearningOutcomeReport } from "./knowledge-outcome.js";
@@ -4081,6 +4082,7 @@ export function qualifyingHandFixClasses(input: HandFixInput, alreadyFiledFindin
     if (key !== undefined) retiredCount.set(key, Math.max(retiredCount.get(key) ?? 0, handFixCountOfOrigin(origin)));
   }
   return collectHandFixClasses(input).filter((c) => {
+    if (isHandRepairKey(c.cause)) return false; // W1-T19795: the fix-lane gardener files one remedy for this whole class
     if (c.count < HAND_FIX_MIN_COUNT || held.has(c.key)) return false;
     const was = retiredCount.get(c.key);
     return was === undefined || c.count >= was * HAND_FIX_RETIRED_REDRAFT_FACTOR;
