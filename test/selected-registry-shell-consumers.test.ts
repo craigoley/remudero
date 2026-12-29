@@ -907,6 +907,12 @@ test("W1-T19909: no case pattern inside a command substitution of the safety hoo
   assert.deepEqual(bareCasePatternsInSubstitutions(bare.join("\n").replace("*/b*)", "(*/b*)").replace("c|d)", "(c|d)").replace("e)", "(e)")), []);
 });
 
+test("W1-T19909: the safety hook writes no regex with a parenthesis inline, which bash 3.2.0 cannot read", () => {
+  const inline = (source: string) => source.split("\n").filter((line) => /=~\s+(?!["']?\$)[^\]]*\(/.test(line) && !/^\s*#/.test(line));
+  assert.deepEqual(inline(readFileSync(join(REPO_ROOT, "hooks", "deny-floor.sh"), "utf8")), []);
+  assert.deepEqual(inline('[[ "$a" =~ (^|b)c ]]\n[[ "$a" =~ $re ]] && f=$(x)'), ['[[ "$a" =~ (^|b)c ]]']);
+});
+
 test("W1-T19909: the safety hook allows and refuses the same commands under a real bash 3.2", async (t) => {
   const old = bash32();
   const cases: [string, 0 | 2, string][] = [
@@ -921,7 +927,7 @@ test("W1-T19909: the safety hook allows and refuses the same commands under a re
     t.after(() => rmSync(home, { recursive: true, force: true }));
     const r = spawnSync(shell, [join(REPO_ROOT, "hooks", "deny-floor.sh")], {
       input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }), encoding: "utf8",
-      env: { PATH: process.env.PATH, HOME: home, RMD_GH_CACHE_HOME: home, XDG_CACHE_HOME: home },
+      env: { ...deadHostSwitchEnv(), PATH: process.env.PATH, HOME: home, RMD_GH_CACHE_HOME: home, XDG_CACHE_HOME: home },
     });
     return { status: r.status, stderr: r.stderr };
   };

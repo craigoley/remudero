@@ -1575,6 +1575,7 @@ hr_stdin_code() {  # scan calls without running the program or expanding its arg
   local node_write='(^|[^[:alnum:]_$])((writeFile|appendFile|unlink|rm|rmdir|rename|mkdir|copyFile|cp|createWriteStream)(Sync)?)[[:space:]]*\('
   local node_fs_write='(^|[^[:alnum:]_$])(fs([[:space:]]*\.[[:space:]]*promises)?[[:space:]]*\.[[:space:]]*(write|writev)(Sync)?)[[:space:]]*\('
   local node_child='(^|[^[:alnum:]_$])(exec|execSync|spawn|spawnSync)[[:space:]]*\('
+  local node_kill='(^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\('
   local python_call='(^|[^[:alnum:]_])(os[[:space:]]*\.[[:space:]]*(remove|unlink|rmdir|kill|rename)|shutil[[:space:]]*\.[[:space:]]*(rmtree|move)|subprocess[[:space:]]*\.[[:space:]]*[[:alpha:]_][[:alnum:]_]*)[[:space:]]*\('
   local python_open="(^|[^[:alnum:]_])(open)[[:space:]]*\([^;]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?(['\"])([wax][bt+]*|r[bt]?\+|r\+[bt]?)['\"]"
   local string_arg="^[[:space:]]*('([^']*)'|\"([^\"]*)\"|\`([^\`]*)\`)"
@@ -1582,7 +1583,7 @@ hr_stdin_code() {  # scan calls without running the program or expanding its arg
     node)
       if [[ "$body" =~ $node_write || "$body" =~ $node_fs_write ]]; then
         call="${BASH_REMATCH[2]}"
-      elif [[ "$body" =~ (^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\( ]]; then
+      elif [[ "$body" =~ $node_kill ]]; then
         call="${BASH_REMATCH[2]}"
       elif [[ "$body" = *child_process* && "$body" =~ $node_child ]]; then
         call="child_process.${BASH_REMATCH[2]}"
