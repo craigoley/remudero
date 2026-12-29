@@ -377,13 +377,13 @@ export function codexCreditsSpendable(credits: CodexCredits | undefined): boolea
 export type CodexModelTier = "economy" | "balanced" | "frontier";
 export type CodexModelIneligibleReason =
   | "unmapped"
+  | "divergence-incident"
   | "unsupported-effort"
   | "quota-unreadable"
   | "below-reserve";
 export type CodexModelPreferenceBypassReason = CodexModelIneligibleReason | "not-visible";
 
-/** W1-T16314: a ladder model dropped for an open divergence incident. Kept out of {@link CodexModelIneligibleReason}:
- *  the routing status parser accepts a closed list of reasons and drops a whole snapshot naming another. */
+/** A ladder model refused for an open divergence incident, including its incident identity. */
 export interface CodexModelRefusal {
   reason: typeof DIVERGENCE_INCIDENT_REFUSAL;
   incidentId: string;
@@ -406,7 +406,7 @@ export interface CodexModelDecisionOption {
   windows: ProviderCapacityWindow[];
   reason?: CodexModelIneligibleReason;
   balancedTrialEligible?: true;
-  /** W1-T16314: why a ladder model reads `unmapped` here. */
+  /** The open divergence incident that refused this ladder model. */
   refusal?: CodexModelRefusal;
   /** W1-T10382: eligible only because its credits carry it past the reserve. */
   lane?: ProviderLane;
@@ -1734,16 +1734,18 @@ export function selectCodexModel(
     // Classify the measured subscription before checking whether credits can admit this model.
     const quota = providerEligibility(exhausted ? { ...capacity, readable: false, exhausted: true } : capacity, reserve,
       policy.headroomTiming);
-    const reason: CodexModelIneligibleReason | undefined = !mapped
-      ? "unmapped"
-      : !effortSupported
-        ? "unsupported-effort"
-        : !capacity.readable
-          ? "quota-unreadable"
-          : !quota.eligible
-            ? "below-reserve"
-            : undefined;
     const refused = refusedModels.find((entry) => entry.model === model.id || entry.model === model.model);
+    const reason: CodexModelIneligibleReason | undefined = refused
+      ? "divergence-incident"
+      : !mapped
+        ? "unmapped"
+        : !effortSupported
+          ? "unsupported-effort"
+          : !capacity.readable
+            ? "quota-unreadable"
+            : !quota.eligible
+              ? "below-reserve"
+              : undefined;
     return {
       id: canonicalCodexModelId(model)!,
       ...(refused ? { refusal: { reason: refused.reason, incidentId: refused.incidentId } } : {}),

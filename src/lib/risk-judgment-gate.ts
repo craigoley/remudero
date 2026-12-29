@@ -105,7 +105,7 @@ export function rulingRule(pr: { prUrl: string; authorLogin?: string; headRefNam
 
 /** What the reviewer recorded a head to be: the pull request's own diff over main, and the task contract it was held to.
  *  `undefined` when either is unread, which never matches another head. */
-function changeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string | undefined {
+export function reviewedChangeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string | undefined {
   let change: string | undefined;
   for (const line of lines) {
     if (line.step !== "review.posted" || line.pr_url !== prUrl || line.head_sha !== headSha) continue;
@@ -125,7 +125,7 @@ export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead
   outsideRuns?: () => RulingRule | undefined): RiskJudgmentAtHead {
   let handoff: string | undefined;
   let judgedElsewhere: string | undefined;
-  let letGoAt: string | undefined;
+  let letGo: Row | undefined;
   let ruling: RiskJudgmentAtHead | undefined;
   let mode: RulingRule | undefined;
   let askedInVain = false;
@@ -141,7 +141,7 @@ export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead
     if (line.handoff === OPENED_OUTSIDE_A_RUN && (mode ??= outsideRuns?.()) !== "block") continue;
     if (line.head_sha !== head.headSha) {
       judgedElsewhere = line.handoff === OPENED_OUTSIDE_A_RUN ? OPENED_OUTSIDE_A_RUN : JUDGED_AT_ANOTHER_HEAD;
-      letGoAt = decided && line.action === "proceed" && typeof line.head_sha === "string" ? line.head_sha : undefined;
+      letGo = decided && line.action === "proceed" && typeof line.head_sha === "string" ? line : undefined;
     } else if (!decided) {
       ruling = { state: "stopped", ...(typeof line.issue_url === "string" ? { issueUrl: line.issue_url } : {}) };
     } else {
@@ -149,8 +149,10 @@ export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead
     }
   }
   if (ruling !== undefined) return ruling;
-  const change = letGoAt === undefined ? undefined : changeAt(lines, head.prUrl, head.headSha);
-  if (letGoAt !== undefined && change !== undefined && change === changeAt(lines, head.prUrl, letGoAt)) return { state: "proceed" };
+  const change = letGo === undefined ? undefined : reviewedChangeAt(lines, head.prUrl, head.headSha);
+  // The go-ahead names its own change: rotation drops the judged head's review once a newer head passes.
+  if (letGo !== undefined && change !== undefined &&
+    change === (letGo.reviewed_change ?? reviewedChangeAt(lines, head.prUrl, String(letGo.head_sha)))) return { state: "proceed" };
   if (handoff !== undefined) return { state: "unjudged", handoff };
   if (judgedElsewhere !== undefined) return { state: "unjudged", handoff: judgedElsewhere };
   mode ??= outsideRuns?.();

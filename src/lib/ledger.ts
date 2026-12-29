@@ -1466,7 +1466,7 @@ function drainReplacedInode(fd: number, from: number, path: string, nowIso: stri
     console.error(`ledger: rotation drained a torn ${rows.length}-byte tail into ${path}; kept, newline-terminated`);
     rows = Buffer.concat([rows, Buffer.from("\n")]);
   }
-  if (rows.length > 0) appendFileSync(path, rows);
+  if (rows.length > 0) reappendBehindSeal(path, [rows]);
 }
 
 /** W1-T5514: `rows` this appender wrote AFTER a rotation's seal on an inode it already replaced
@@ -1482,8 +1482,10 @@ function rowsBehindRotationSeal(fd: number, rows: Buffer[]): Buffer[] {
 
 function reappendBehindSeal(path: string, rows: Buffer[]): void {
   for (let behind: Buffer[] = [Buffer.concat(rows)]; behind.length > 0; ) {
-    const fd = openSync(path, "a+");
+    const fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
+      const live = fstatSync(fd);
+      if (!live.isFile() || live.nlink > 1) throw new Error("ledger rotation reappend requires a private regular file");
       writeSync(fd, behind[0]!, 0, behind[0]!.length);
       behind = rowsBehindRotationSeal(fd, behind);
     } finally {
@@ -2644,7 +2646,7 @@ function rotateLedgerLocked(
   try {
     const swapped = writeFileAtomic(path, newLiveContent, () => {
       beforeRename?.();
-      replaced = openSync(path, "a+");
+      replaced = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const st = fstatSync(replaced);
       return st.dev === snapshotIdentity.dev && st.ino === snapshotIdentity.ino;
     });
