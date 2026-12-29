@@ -33,7 +33,8 @@ export function rebuildCreditOutcome(argv: readonly string[], deps: Pick<DeriveD
       allowPositionals: true,
     });
   } catch (error) {
-    return refusal(2, (error as Error).message);
+    const reason = (error as Error).message;
+    return refusal(2, reason);
   }
   const [original] = args.positionals;
   const { pr: prUrl, by } = args.values;
@@ -93,7 +94,8 @@ export function rebuildCreditOutcome(argv: readonly string[], deps: Pick<DeriveD
       return refusal(1, `the appended manual completion for ${original} could not be read back`);
     }
   } catch (error) {
-    return refusal(1, `could not append or verify the ledger row for ${original}: ${(error as Error).message}`);
+    const reason = `could not append or verify the ledger row for ${original}: ${String(error)}`;
+    return refusal(1, reason);
   }
   return { code: 0, out: `Recorded rebuild credit for ${original} from ${prUrl}`, error: "" };
 }
