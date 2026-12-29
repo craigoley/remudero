@@ -31,7 +31,8 @@ async function review(id: string, options: {
   catalog?: "absent" | "found" | "unreadable";
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "rmd-branch-id-review-"));
-  const exitCausePath = join(root, "exit-cause");
+  const exitDir = mkdtempSync(join(tmpdir(), "rmd-review-exit-"));
+  const exitCausePath = join(exitDir, "cause");
   let captured: Parameters<NonNullable<ReviewCommandDeps["runReview"]>>[0] | undefined;
   const holds: Parameters<NonNullable<ReviewCommandDeps["publishUnreadHold"]>>[0][] = [];
   let pending = 0;
@@ -72,6 +73,7 @@ async function review(id: string, options: {
     return { code, captured, holds, pending, rows, exitCause };
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(exitDir, { recursive: true, force: true });
   }
 }
 
