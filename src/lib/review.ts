@@ -6335,6 +6335,8 @@ export function reviewScopeContext(
 const opsPromiseSourcePath = (path: string | undefined): path is string =>
   typeof path === "string" && /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
 
+export const SYNTHETIC_TASK_ID_PREFIX = "synthetic-";
+
 /** Read the configured ops snapshot, never a similarly named path in the public checkout. */
 export async function readOpsPromiseSource(task: { id: string }, stateDir: string | undefined,
   readSnapshot: typeof readOpsCatalogSnapshotAsync = readOpsCatalogSnapshotAsync) {
@@ -6370,6 +6372,9 @@ export async function observePromisedFollowUps(args: {
     }
     if (args.synthetic.promises === undefined) return { state: "unknown", reason: "sealed synthetic record pins no promises" };
     return { state: "complete", promised: args.synthetic.promises.map(promise => ({ path: promise.path, text: promise.text, taskId: args.task.id })), planRecords: [] };
+  }
+  if (args.task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX)) {
+    return { state: "unknown", reason: `no readable sealed synthetic record for ${args.task.id}` };
   }
   const paths = changedFiles(walkDiff(args.diff)).filter(path => /^docs\/adr\/[^/]+\.md$/.test(path));
   const opsSource = args.task.catalog === "ops" && opsPromiseSourcePath(args.task.sourcePath);
@@ -6606,7 +6611,8 @@ export async function preparePromisedReviewDecision(args: {
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
   args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
-    diff: input.diff, headSha: input.headSha, headCheckoutDir, task, synthetic: args.synthetic,
+    diff: input.diff, headSha: input.headSha, headCheckoutDir, task,
+    synthetic: task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? args.synthetic : undefined,
     stateDir: dirname(ledgerPath),
   });
   args.onStep?.("follow-up-recover");
