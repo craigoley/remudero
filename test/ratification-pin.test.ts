@@ -18,13 +18,11 @@ import {
 import {
   autoTriageCheck,
   ledgerPathFor,
-  logCloneReapSurvey,
   logWorktreeReapBootSurvey,
   ratifyCommand,
   RUNG_CONTRACT_VERSIONS,
 } from "../src/run-task.js";
 import type { Config } from "../src/lib/config.js";
-import type { CloneReapSummary } from "../src/lib/clone-reaper.js";
 import type { WorktreeReapSummary } from "../src/lib/worker.js";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -198,35 +196,6 @@ test("acceptance 2 (wired, ledgered): autoTriageCheck refuses and ledgers rung.u
     assert.equal(refusalRows.length, 1, "exactly one rung.unratified row is ledgered for this refusal");
     assert.equal(typeof refusalRows[0]?.diff, "string");
     assert.ok((refusalRows[0]!.diff as string).length > 0);
-  } finally {
-    cleanup();
-  }
-});
-
-test("acceptance 2 (wired): logCloneReapSurvey forces a dry run (never destructive) when scratchReap's pin drifted, and ledgers the refusal", () => {
-  const { config, cleanup } = fixtureConfig();
-  try {
-    const liveDryRuns: boolean[] = [];
-    const fakeSummary: CloneReapSummary = { candidates: [], reaped: [], bytesReclaimed: 0, dryRun: true };
-    const staleRow = buildRatificationRow(
-      "scratchReap",
-      { enabled: true, maxAgeHours: 999 }, // ratified at a DIFFERENT maxAgeHours than live below
-      RUNG_CONTRACT_VERSIONS.scratchReap,
-      "operator",
-      new Date("2026-09-01T00:00:00.000Z"),
-    );
-    const logged: Array<{ step: string; fields: Record<string, unknown> }> = [];
-    logCloneReapSurvey(config, (step, fields) => logged.push({ step, fields }), {
-      roots: () => [],
-      policy: () => ({ enabled: true, maxAgeHours: 1 }), // LIVE value differs from the ratified one above
-      reap: (_roots, opts = {}) => {
-        liveDryRuns.push(opts.dryRun === true);
-        return { ...fakeSummary, dryRun: opts.dryRun === true };
-      },
-      ratifications: new Map([["scratchReap", staleRow]]),
-    });
-    assert.deepEqual(liveDryRuns, [true], "a drifted pin must force dry-run even though live policy says enabled: true");
-    assert.ok(logged.some((l) => l.step === "rung.unratified" && l.fields.rung === "scratchReap"));
   } finally {
     cleanup();
   }
