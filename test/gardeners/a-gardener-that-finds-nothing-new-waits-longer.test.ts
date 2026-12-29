@@ -121,7 +121,7 @@ test("W1-T19794: a scorecard alone is no finding, and a row nobody listed is one
   for (const row of [{ pr_url: PR }, { pr_url: null, waiting: ["plan/x.yaml"] }, { pr_url: null, filing_failed: 1 }, { pr_url: null, landing_refused: true }]) {
     assert.equal(gardenRowIsFinding("hot-file.scorecard", row), true, JSON.stringify(row));
   }
-  for (const step of ["github_app.token_refreshed", "ci-friction.pass", "config.mount_recommendations_unread", "scout.repeats_read"]) assert.equal(gardenRowIsFinding(step), false, step);
+  for (const step of ["github_app.token_refreshed", "ci-friction.pass", "config.randomised_recommendations_unread", "scout.repeats_read"]) assert.equal(gardenRowIsFinding(step), false, step);
   for (const step of ["hot-file.gardener_judged", "hot-file.pending_released", "ci-friction.a_row_added_later"]) assert.equal(gardenRowIsFinding(step), true, step);
 });
 
