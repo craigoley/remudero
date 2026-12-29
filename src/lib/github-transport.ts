@@ -34,44 +34,45 @@ export const DEFAULT_GH_CALL_TIMEOUT_MS = 60_000;
 // gh api --slurp first shipped in https://github.com/cli/cli/releases/tag/v2.48.0.
 export const GH_MINIMUM_VERSION = { version: "2.48.0", flag: "--slurp" } as const;
 
-// Read synchronously once so CommonJS consumers can load this module and every transport entry
-// point has the result before doing work. Async module initialization is unsupported by tsx's CJS
-// transform, and deferring this read would let a runner spend work before checking the CLI.
-const ghVersionReading = ((): { version: string; reason: string } => {
-  if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
-    return { version: "unknown", reason: "offline test sentinel" };
-  }
-  try {
-    const output = execFileSync("gh", ["--version"], {
-      encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4096,
-    });
-    return { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(output)?.[1] ?? "unknown", reason: "unreadable version string" };
-  } catch (error) {
-    const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "no exit code";
-    return { version: "unknown", reason: `version read failed (${code})` };
-  }
-})();
-const ghVersionParts = ghVersionReading.version.split(".").map(Number);
-const ghMinimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
-const ghVersionDifference = ghVersionParts.findIndex((part, index) => part !== ghMinimumParts[index]);
-const ghVersionOld = ghVersionReading.version !== "unknown" && ghVersionDifference >= 0 &&
-  ghVersionParts[ghVersionDifference] < ghMinimumParts[ghVersionDifference];
+// Defer the one version read until the first real transport call. Importing this module from a
+// daemon or serve route must not synchronously spawn a child process.
+let ghVersionReading: { version: string; reason: string } | undefined;
 let ghVersionUnknownReported = false;
 
 class GhVersionRefusal extends RmdError {
   constructor() {
     super("github", 1,
-      `gh ${ghVersionReading.version} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
+      `gh ${ghVersionReading?.version ?? "unknown"} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
     this.name = "GhVersionRefusal";
   }
 }
 
 /** Unknown is recorded once and never treated as old; a known old version always refuses. */
 function requireGhVersion(): void {
+  if (ghVersionReading === undefined) {
+    if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
+      ghVersionReading = { version: "unknown", reason: "offline test sentinel" };
+    } else {
+      try {
+        const output = execFileSync("gh", ["--version"], {
+          encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4096,
+        });
+        ghVersionReading = { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(output)?.[1] ?? "unknown", reason: "unreadable version string" };
+      } catch (error) {
+        const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "no exit code";
+        ghVersionReading = { version: "unknown", reason: `version read failed (${code})` };
+      }
+    }
+  }
   if (ghVersionReading.version === "unknown" && !ghVersionUnknownReported) {
     ghVersionUnknownReported = true;
     process.stderr.write(`gh version unknown: ${ghVersionReading.reason}; continuing without a version refusal\n`);
   }
+  const versionParts = ghVersionReading.version.split(".").map(Number);
+  const minimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
+  const difference = versionParts.findIndex((part, index) => part !== minimumParts[index]);
+  const ghVersionOld = ghVersionReading.version !== "unknown" && difference >= 0 &&
+    versionParts[difference] < minimumParts[difference];
   if (ghVersionOld) {
     throw new GhVersionRefusal();
   }
