@@ -2,8 +2,11 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (1) by R161): `plan/mast-mapping.yaml`, untouched since #1270, needs `incomplete`,
+# `blocked_transient` and `failed` rows, its merge-state join must exclude ledger-credit rescues, and
+# `blocked_inflight` must map to no failure category.
 # Also its converse (R91): `blocked_inflight` is mapped to `inter-agent` though it is a scheduling deferral, not a
-# failure. Remedy is DEBT line (1).
+# failure.
 # R134: one `blocked_external_data` verdict, a class never mined before, and MAST's first coded `verification` member;
 # no gather section names either run, task or reason, so no cause is published (P48).
 # R135: MAST's +3 `inter-agent` is all `blocked_inflight` -- the dedup guard refusing a second claim, coded FM-2.5;

@@ -2,10 +2,14 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
-# Opportunity intake reads the standing DEBT line and loads plan/proposals.d records; no rung yet records an
-# adopt-or-refuse disposition per record. Rule 27 permits automatic filing.
+# Adopted by R161. W1-T19757 (#25211) routes an open record into the inbox registry once three of the twelve newest
+# retros added an `R<N>:` line to it, and tells the drafted task to set the record to adopted, refuted or superseded.
+# The retro calls it from src/run-task.ts. W1-T19766 (#25281) removed the opportunity ranking this record's earlier
+# done-check named, so the done-check now names the shipped caller.
+# Not covered: a record that recurs in fewer than three of the newest twelve retros still has no path. No
+# `retro_proposal.routed` row has been read, so this records a merged and wired remedy, not an observed filing.
 id: P71
 title: 'A retro proposal has no governed path to a task or a named refusal'
-status: open
-falsifier: 'grep: proposalDisposition in src/lib/opportunity-intake.ts'
-source: 'R48 mint'
+status: adopted
+falsifier: 'grep: routeRecurringProposalSafely in src/run-task.ts'
+source: 'R48 mint; shipped W1-T19757 #25211'

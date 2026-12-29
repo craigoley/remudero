@@ -28,6 +28,9 @@
 # outside the task's declared files.
 # R160: W1-T11820 (#25225), W1-T16939 (#25242) and W1-T19307 each ask the harness to admit test or helper files outside
 # their declared files so a verified change can be committed.
+# R161: W1-T19643 needs its sweep flow test, W1-T19800 (#25379) the CLI help source its change made stale, W1-T11977
+# (#25353) src/lib/producer-identity.ts, and W1-T10955 (#25385) seven suites and a src/lib/ledger.ts edit, each
+# outside declared files.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open
