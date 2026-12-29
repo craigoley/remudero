@@ -22,6 +22,7 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { loadPolicy } from "./policy.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { collectCiFailureCorpus, rollupAtSha, type CiFailurePair, type CorpusCommit } from "./ci-failure-corpus.js";
+import { ghIncludedStatus } from "./field-trials-github.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { checkRunListingAsync, combinedStatusRestArgs, contentRestArgs, rollupFromRest } from "./open-prs-rest.js";
 import { checkJobId, rollupProducerKey } from "./sweep.js";
@@ -412,12 +413,12 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
         const readAt = async (sha: string, path: string): Promise<string | null> => {
           let value: { content?: string; encoding?: string };
           try {
-            value = await readJsonAsync(contentRestArgs(owner, name, path, sha)) as { content?: string; encoding?: string };
+            value = await readJsonAsync([...contentRestArgs(owner, name, path, sha), "-i"]) as { content?: string; encoding?: string };
           } catch (error) {
-            const failure = error as { stderr?: string | Buffer; message?: string } | null;
+            const failure = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string } | null;
             const diagnostic = String(failure?.stderr ?? "").trim() || String(failure?.message ?? error);
-            const status = /^gh: [^\r\n]*\bHTTP (\d{3})\)?[ \t]*\r?$/m.exec(diagnostic)?.[1];
-            if (status === "404") return null;
+            const status = ghIncludedStatus(failure?.stdout) ?? Number(/^gh: [^\r\n]*\bHTTP (\d{3})\)?[ \t]*\r?$/m.exec(diagnostic)?.[1]);
+            if (status === 404) return null;
             throw error;
           }
           if (value.encoding !== "base64" || typeof value.content !== "string") throw new Error(`gate trigger content unreadable: ${path}@${sha}`);

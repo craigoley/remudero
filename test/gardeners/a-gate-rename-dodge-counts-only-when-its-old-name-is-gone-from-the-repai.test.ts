@@ -59,7 +59,7 @@ function contents(source: string) {
   return { encoding: "base64", content: Buffer.from(source).toString("base64") };
 }
 
-function repairLoader(files: readonly { filename: string; patch: string }[], readContents: () => unknown) {
+function repairLoader(files: readonly { filename: string; patch: string }[], readContents: (args: string[]) => unknown) {
   const contentReads: string[] = [], events: string[] = [];
   const ghJson = async (args: string[]): Promise<unknown> => {
     const path = args[1] ?? "";
@@ -74,7 +74,7 @@ function repairLoader(files: readonly { filename: string; patch: string }[], rea
     if (path.endsWith(`/compare/base...${pair.redSha}`)) return { merge_base_commit: { sha: "base" }, files: [] };
     if (path.includes("/contents/")) {
       contentReads.push(path);
-      return readContents();
+      return readContents(args);
     }
     assert.fail(`unexpected GitHub read: ${args.join(" ")}`);
   };
@@ -127,12 +127,16 @@ test("W1-T19463 criterion 6: a pair whose only repaired file is the gate's own r
 });
 
 test("W1-T19463 criterion 7: an unreadable repaired-tree file rejects the pass instead of classifying the pair", async t => {
-  const failure = new Error("gh: upstream object Not Found (HTTP 502)");
-  const loader = repairLoader([{ filename: file, patch: renamed }], () => { throw failure; });
-  const spec = await repairInventory(t, loader);
-  await assert.rejects(spec.inventory(), error => error === failure);
-  assert.deepEqual(loader.contentReads, [`repos/o/r/contents/${file}?ref=${pair.greenSha}`]);
-  assert.deepEqual(loader.events, []);
+  const plainFailure = new Error("gh: upstream object Not Found (HTTP 502)");
+  const stderr = "gh: Upstream object Not Found (HTTP 404)\nGateway unavailable (HTTP 502)\n";
+  const responseFailure = Object.assign(new Error(stderr), { stderr, stdout: "HTTP/2.0 502 Bad Gateway\r\n\r\n{}" });
+  for (const failure of [plainFailure, responseFailure]) {
+    const loader = repairLoader([{ filename: file, patch: renamed }], () => { throw failure; });
+    const spec = await repairInventory(t, loader);
+    await assert.rejects(spec.inventory(), error => error === failure);
+    assert.deepEqual(loader.contentReads, [`repos/o/r/contents/${file}?ref=${pair.greenSha}`]);
+    assert.deepEqual(loader.events, []);
+  }
 });
 
 test("a green-tree 404 is recorded as an absent file", async () => {
@@ -144,4 +148,14 @@ test("a green-tree 404 is recorded as an absent file", async () => {
   assert.ok(observation);
   assert.deepEqual(observation.repairSources, new Map([[file, null]]));
   assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "genuine");
+});
+
+test("the green-tree HTTP response status identifies a missing file with a multiline diagnostic", async () => {
+  const loader = repairLoader([{ filename: file, patch: "@@ -1 +0,0 @@\n-oldName();" }], args => {
+    const stderr = "gh: Not Found\nThe file is absent at this ref (HTTP 404)\n";
+    const stdout = args.includes("-i") ? "HTTP/2.0 404 Not Found\r\n\r\n{}" : "{}";
+    throw Object.assign(new Error(stderr), { stderr, stdout });
+  });
+  const [observation] = await loader.read();
+  assert.deepEqual(observation?.repairSources, new Map([[file, null]]));
 });
