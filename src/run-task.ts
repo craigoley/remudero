@@ -27407,12 +27407,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // measurements. The ratchets are ES modules, so the garden starts once they have loaded.
     case "gate": {
       const d = deps("gate");
+      const ports: Parameters<typeof gateGardenSpec>[2] = {
+        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
+      };
+      ports.ghJson = (args) => retryPollRead(() => ghJsonAsync(args), { log });
+      ports.ghText = (args) => retryPollRead(() => ghTextAsync(args), { log });
       return loadGateProbes(repoRoot).then(
-        (probes) => gardenPass(gateGardenSpec(d, probes, {
-          mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-          ghJson: (args) => retryPollRead(() => ghJsonAsync(args), { log }),
-          ghText: (args) => retryPollRead(() => ghTextAsync(args), { log }),
-        }), d),
+        (probes) => gardenPass(gateGardenSpec(d, probes, ports), d),
         (e: unknown) => {
           log("gate.gardener_failed", { error: String((e as Error)?.message ?? e) });
           return noPass;
