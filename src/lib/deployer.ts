@@ -1674,8 +1674,11 @@ export function startedContainerFrom(inspected: string, sinceMs: number): Starte
 }
 
 export interface HealthInputs {
-  /** A `daemon.boot` heartbeat was observed AFTER the kickstart instant. */
+  /** A completed boot or a held boot of the target head was observed AFTER the kickstart instant. */
   bootObserved: boolean;
+  /** The latest qualifying boot is held; its fleet control accompanies deploy.ok. */
+  held?: true;
+  control?: string;
   /** Distinct non-zero daemon exits seen in the window (KeepAlive restart-storm). */
   crashCount: number;
   /** Boot-progress rows seen after the kickstart, for the verdict row. Omitted ⇒ none seen. */
@@ -1710,10 +1713,10 @@ export function countLedgerBootsAfter(ledgerPath: string, sinceMs: number): numb
   return n;
 }
 
-/** Boot-progress rows ({@link BOOT_PROGRESS_STEPS}) strictly after `sinceMs`: the `daemon.boot` count and
- *  which steps appeared. Matches `step` exactly, so `daemon.boot_held` is never a boot. */
-export function readBootProgressAfter(ledgerPath: string, sinceMs: number): { boots: number; seen: BootProgressStep[] } {
+/** Boot-progress rows strictly after `sinceMs`; held boots count only when they name the target head. */
+export function readBootProgressAfter(ledgerPath: string, sinceMs: number, toHead?: string): { boots: number; seen: BootProgressStep[]; held?: true; control?: string } {
   let boots = 0;
+  let held: { held: true; control?: string } | undefined;
   const seen = new Set<BootProgressStep>();
   try {
     for (const line of readFileSync(ledgerPath, "utf8").split("\n")) {
@@ -1721,21 +1724,27 @@ export function readBootProgressAfter(ledgerPath: string, sinceMs: number): { bo
       const ts = step ? /"ts":"([^"]+)"/.exec(line)?.[1] : undefined;
       if (!step || !ts || !(Date.parse(ts) > sinceMs)) continue;
       seen.add(step);
-      if (step === "daemon.boot") boots++;
+      if (step === "daemon.boot") {
+        boots++;
+        held = undefined;
+      } else if (step === "daemon.boot_held" && sameCommit(/"head_sha":"([0-9a-fA-F]{7,40})"/.exec(line)?.[1], toHead)) {
+        boots++;
+        held = { held: true, control: /"control":"([^"]+)"/.exec(line)?.[1] };
+      }
     }
   } catch {
     /* no ledger yet — nothing observed, the same reading as countLedgerBootsAfter */
   }
-  return { boots, seen: BOOT_PROGRESS_STEPS.filter((s) => seen.has(s)) };
+  return { boots, seen: BOOT_PROGRESS_STEPS.filter((s) => seen.has(s)), ...held };
 }
 
-/** The `head_sha` on the MOST RECENT `daemon.boot` line, the sha the running daemon loaded. `undefined`
+/** The `head_sha` on the most recent completed or sha-bearing held boot, the code the daemon loaded. `undefined`
  *  when no boot line carries one, which {@link decideDeployTrigger} treats as stale. */
 export function readLatestBootSha(ledgerPath: string): string | undefined {
   let sha: string | undefined;
   try {
     for (const line of readFileSync(ledgerPath, "utf8").split("\n")) {
-      if (!line.includes('"daemon.boot"') && !line.includes('"step":"daemon.boot"')) continue;
+      if (!/"step":"daemon\.(?:boot|boot_held)"/.test(line)) continue;
       const m = line.match(/"head_sha":"([0-9a-fA-F]{7,40})"/);
       if (m) sha = m[1];
     }
@@ -1986,7 +1995,7 @@ export interface DeployDeps {
    *  always-available backend wrapping `kickstart`. Covers the DAEMON restart only, not the console. */
   restartBackends?: () => readonly RestartBackend[];
   /** Poll for boot health for the configured window; returns what was observed. */
-  waitBootHealth: (sinceMs: number) => HealthInputs;
+  waitBootHealth: (sinceMs: number, toHead?: string) => HealthInputs;
   /** Record a failure for the operator (state/DEPLOY_FAILED) + the failed HEAD. */
   alert: (message: string, failedHead: string, kind: DeployFailureKind) => void;
   /** Consume the operator marker after a terminal outcome (success or rollback). */
@@ -2610,7 +2619,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   }
   deps.log("deploy.kickstart", { to: short(toHead), backend: selection.backend.name });
 
-  const healthInputs = deps.waitBootHealth(kickstartAt);
+  const healthInputs = deps.waitBootHealth(kickstartAt, toHead);
   const health = assessBootHealth(healthInputs, opts.health);
   // W1-T5722: the verdict row names which boot-progress rows the window saw.
   const observedRows = healthInputs.rowsSeen ?? [];
@@ -2618,7 +2627,8 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     deps.clearMarker();
     deps.clearFailure?.(toHead);
     retractRefusal(deps, toHead, lastFailedHead);
-    deps.log("deploy.ok", { to: short(toHead), reason: health.reason, observed_rows: observedRows });
+    deps.log("deploy.ok", { to: short(toHead), reason: health.reason, observed_rows: observedRows,
+      ...(healthInputs.held ? { held: true, control: healthInputs.control } : {}) });
     selection.backend.keepBootedImage?.();
     deps.setRestartPressureState?.(
       resetDeployRestartPressure(deps.restartPressureState?.() ?? { total: 0, scoredShas: [] }, deps.now()),
@@ -3657,10 +3667,12 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
     },
     kickstart: kickstartDaemon,
     restartBackends: () => [launchctlBackend, recycleContainerBackend],
-    waitBootHealth: (sinceMs) => {
+    waitBootHealth: (sinceMs, toHead) => {
       let waited = 0;
       let boots = 0;
       let seen: BootProgressStep[] = [];
+      let held: true | undefined;
+      let control: string | undefined;
       // W1-T5722: a boot in progress with no boot yet earns the backstop; else the ordinary window.
       const limit = (): number =>
         boots === 0 && seen.length > 0 ? Math.max(windowMs, BOOT_IN_PROGRESS_WINDOW_MS) : windowMs;
@@ -3681,10 +3693,11 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       while (waited < limit() || stillStarting()) {
         sleep(pollMs);
         waited += pollMs;
-        ({ boots, seen } = readBootProgressAfter(ledgerPath, sinceMs));
+        ({ boots, seen, held, control } = readBootProgressAfter(ledgerPath, sinceMs, toHead));
         // Watch the whole window for a restart storm; one boot is confirmed only when it ends with boots === 1.
       }
-      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen, ...(container === undefined ? {} : { container }) };
+      return { bootObserved: boots >= 1, crashCount: Math.max(0, boots - 1), rowsSeen: seen,
+        ...(held ? { held, control } : {}), ...(container === undefined ? {} : { container }) };
     },
     alert: (message, failedHead, kind) => {
       // `kind` is persisted so the next poll's skip line states the real cause (a dirty-tree stall was once

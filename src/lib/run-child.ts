@@ -1234,6 +1234,10 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     detach: () => { input.signal?.removeEventListener("abort", onAbort); detach?.(); } };
 }
 
+/** The run ids this process has sent a stop to and still awaits. A child hears a stop only once its modules have loaded, so one
+ *  stopped earlier leaves no status, and only the sender can say that it was not lost. */
+const stopsSent = new Set<string>();
+
 interface AwaitRunChild {
   taskId: string;
   runId: string;
@@ -1268,11 +1272,13 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
       watcher?.close();
       a.onEnd();
       settle();
+      stopsSent.delete(basename(a.dir));
     };
     const lost = (detail: string): void => {
       if (done) return;
       let settlementError: string | undefined;
       const started = existsSync(join(a.dir, RUN_CHILD_STATUS_FILE)); // read before the parent writes that file itself
+      const stoppedBeforeStart = !started && stopsSent.has(basename(a.dir)) ? { stopped_before_start: true } : {};
       try {
         recordParentSettlement(a.dir, detail, a.child?.pid, a.entryKind, a.probe);
       } catch (error) {
@@ -1283,10 +1289,10 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
         const stderrTail = readFileTail(stderrPath);
         a.log(RUN_CHILD_LOST_STEP, {
           task_id: a.taskId, run_id: a.runId, detail, exit_code: exit?.code ?? null, exit_signal: exit?.signal ?? null,
-          stderr_tail: stderrTail,
+          stderr_tail: stderrTail, ...stoppedBeforeStart,
           ...(settlementError === undefined ? {} : { settlement_error: settlementError }),
         });
-        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail });
+        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail, ...stoppedBeforeStart });
         // W1-T9854: a child that could not load its modules never started. Its engine failed it, so the daemon waits and tries
         // again; the row above still counts it as lost. The message names no run: the daemon reports each cause once.
         const unloadable = started ? undefined : moduleLoadLoss(stderrTail);
@@ -1385,6 +1391,7 @@ export async function abortRunChild(dir: string, ports: AbortRunChildPorts = {})
   const live = (): boolean => (ports.knownPid ? ports.knownPid() !== undefined : classifyRunDir(dir, ports.probe).kind === "live");
   const budgetMs = ports.teardownMs?.();
   kill(pid, "SIGTERM");
+  stopsSent.add(basename(dir));
   const startedAt = clock(); // the teardown allowance runs from the signal, never from before it
   ports.log?.(RUN_CHILD_ABORT_STEP, { run_id: basename(dir), child_pid: pid, signal: "SIGTERM", teardown_ms: budgetMs ?? null });
   let killed = false;
@@ -2023,8 +2030,11 @@ export function detachedWorkModeNow(
       return createRunChildModeTracker(runChildModeWindow(union.rows), undefined, union.unread).evidence();
     })();
     const decision = runChildModeFor("auto", evidence);
-    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss.
-    if (decision.decision && (decision.decision.evidence.lost > 0 || decision.decision.evidence.misidentified > 0)) return "shadow";
+    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss, until
+    // a later child or probe round-trips the contract. 2026-12-29: one lost review child at 17:40Z kept every repair inside the
+    // daemon for the rest of that boot and the whole next one, and a restart waited to its limit for two of them.
+    const seen = decision.decision?.evidence;
+    if (seen && ((seen.lost > 0 && evidence.lossUnanswered !== false) || seen.misidentified > 0)) return "shadow";
     return decision.mode;
   } catch (error) {
     void error; // An evidence read that throws decides nothing: the work stays in process, as under mode off.

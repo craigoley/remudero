@@ -9,7 +9,7 @@ import { type WorkerStateSensor, type ReviewRunResult, type MaterializationError
 import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevelAsync, type BaseProofDir } from "../../lib/check-proof.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading, type ProofExecOutcome } from "../../lib/review.js";
 // @ts-expect-error executable gate module has no declaration file.
@@ -22,8 +22,8 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -159,9 +159,8 @@ export interface ReviewCommandHost {
 /** W1-T15389: the stand-down reason when a write to this PR's head is in flight as the review takes its hold. */
 export const HEAD_WRITE_IN_FLIGHT = "head-write-in-flight";
 
-/** W1-T15389: take the head hold before checking the fix claim. The push leaf checks after
- * taking its claim too, so at least one side sees a race. isHolderStale judges the holder.
- * standDownOnMovedHead catches an already-moved head during claim publication. */
+/** W1-T15389: the review takes its head hold before checking the fix claim, and the push leaf checks after taking its claim. isHolderStale checks
+ * the holder, and standDownOnMovedHead catches movement at publication. */
 export function headWriteInFlight(opts: {
   inflightDir: string; owner: string; repo: string; headRefName: string;
   claimKey?: (owner: string, repo: string, branch: string) => string;
@@ -180,8 +179,7 @@ export function headWriteInFlight(opts: {
 /** W1-T17021: the stand-down reason when main had already changed the PR's files, so the branch was refreshed, not reviewed. */
 export const REFRESHED_BEFORE_REVIEW = "refreshed-before-review";
 
-/** W1-T17021: why a head due a refresh is reviewed as it stands: a red check means a fix round is about to replace it, and
- *  another reviewer's claim is settled by the claim step. One rollup read, made only for a head already due a refresh. */
+/** W1-T17021: one rollup read for a head due a refresh. A red check leaves it to the fix round, and the claim step handles another reviewer's claim. */
 async function refreshHeldAtHead(owner: string, repo: string, sha: string, runId: string,
   ledger: ReadonlyArray<Record<string, unknown>>, read: GhApiFetcher): Promise<string | undefined> {
   const rollup = await rollupForAsync(owner, repo, sha, (args) => read(args));
@@ -193,11 +191,8 @@ async function refreshHeldAtHead(owner: string, repo: string, sha: string, runId
 /** W1-T17608: what the refresh-before-review ask (W1-T17021/W1-T17037) is asked about one head. */
 export type BeforeReviewRefreshContext = Parameters<typeof refreshHeadBeforeReview>[0];
 
-/** W1-T17608 (invariant same-ruling): THE ONE context the refresh-before-review ask runs on. `rmd review` builds it once its
- *  slot opens, and the sweep builds it through {@link refreshHeadAtEligibility} when it first records the head
- *  review-eligible, so both put the same question to the same rule. Neither holds a review claim when it asks, so the last
- *  word before an update is the same: a red check or another reviewer's pending claim at this head (refreshHeldAtHead),
- *  then a fix round writing the head (headWriteInFlight). */
+/** W1-T17608 (invariant same-ruling): slot admission and sweep eligibility share these refresh guards before either claims the head: red checks,
+ * pending review claims and in-flight fix writes. */
 export function beforeReviewRefreshContext(at: {
   owner: string; repo: string; prUrl: string; reviewKey: string; headSha: string; headRefName: string; isDraft: boolean;
   ledgerPath: string; log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string;
@@ -211,11 +206,8 @@ export function beforeReviewRefreshContext(at: {
       at.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }))) ?? at.readHeadWrite() };
 }
 
-/** W1-T17608 — the refresh-before-review ask, put when the sweep first records a head review-eligible rather than when a
- *  reviewer slot opens: a head main must refresh is updated while it would have queued for a slot anyway, and its new CI
- *  runs meanwhile. Same context ({@link beforeReviewRefreshContext}), same rule, same rows (`automerge.direct_merge_updated`
- *  with before_review), and `rmd review` still asks at its own start as the backstop. Like `rmd review`, it asks only for
- *  a head that names a task in a catalog it can read. Any failed read answers `unread`, and the head is reviewed as it stands. */
+/** W1-T17608: the sweep refreshes eligible tasked heads while they queue for slots. It shares the rule and before_review rows with rmd review, which
+ * asks again at startup. Unreadable evidence leaves the head as it stands. */
 export async function refreshHeadAtEligibility(host: Pick<ReviewCommandHost, "fixBranchClaimKey">, pr: {
   prUrl: string; prNumber: number; headSha: string; headRefName: string; isDraft?: boolean; taskId: string;
 }, at: { owner: string; repo: string; ledgerPath: string; runId: string; configRoot: string;
@@ -264,9 +256,7 @@ function repeatedFlagValues(rest: string[], flag: string): string[] {
   return values;
 }
 
-/** W1-T12152: the review lane's prompt template — {@link buildReviewPrompt} and {@link reviewerVerdictContract} over a
- *  placeholder task with one criterion, every task, PR and evidence slot a named marker. It is rendered before any task
- *  text is filled in, so two PRs reviewed under one contract record one prompt revision. */
+/** W1-T12152: render the prompt and verdict contract on placeholders so the revision is stable across PRs. */
 export function reviewPromptTemplate(): string {
   return buildReviewPrompt({ task: { id: "${TASK_ID}", acceptance: [{ claim: "${CLAIM}", proof: "${PROOF}" }] },
     prUrl: "${PR_URL}", owner: "${OWNER}", repo: "${REPO}", headSha: "${HEAD_SHA}", evidencePath: "${EVIDENCE_PATH}",
@@ -315,20 +305,18 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
 
 /** The run-id shape of a reviewer's own claim (`rmd review`'s `review-PR<n>-<ms>`, and the dependency reviewer's). */
 const REVIEWER_RUN_ID = /^(?:dep-)?review-PR\d+-/;
-/** The rows a record-only judge marks `record_only: true` under their shadow names: its withhold, which PR-21708 counts at
- *  the input, and its reviewer calls and duration-tail stops, which train the duration tail. */
+/** A record-only judge marks shadow-named withholds, calls and duration-tail stops with `record_only: true` for retry and duration accounting. */
 const RECORD_ONLY_MARKED_STEPS = new Set(["review.semantic_incomplete", "review.reviewer", REVIEWER_TAIL_STOPPED_STEP, "review.stood_down"]);
 
-/** W1-T14177 (INVARIANT one-live-review-owner) — postReviewPending's refusal because ANOTHER live REVIEWER holds this
- * head's claim. The run's latest claim or {@link REVIEW_RUN_SETTLED_STEPS} row decides whether it settled.
- * A claim without a row can be a takeover GitHub accepted before append. Handoff claims,
- * idempotent no-ops, lifecycle and outbox refusals follow their own paths. */
+/** W1-T14177 (INVARIANT one-live-review-owner): the latest claim or {@link REVIEW_RUN_SETTLED_STEPS} decides ownership. A claim without a row can be
+ * a takeover accepted before append. Other refusals follow their own paths. */
 export function pendingClaimHeldByAnotherRun(
-  result: { posted: boolean; reason?: string; lifecycle?: unknown; outbox?: unknown }, runId: string,
+  result: { posted: boolean; reason?: string; lifecycle?: unknown; outbox?: unknown; heldByRun?: string; claimUnverified?: true }, runId: string,
   ledger: ReadonlyArray<Record<string, unknown>>, headSha: string,
 ): string | undefined {
   if (result.posted || result.lifecycle !== undefined || result.outbox !== undefined) return undefined;
-  const holder = /\(owned by run ([^)]+)\)/.exec(result.reason ?? "")?.[1];
+  if (result.claimUnverified === true) return result.reason;
+  const holder = result.heldByRun ?? /\(owned by run ([^)]+)\)/.exec(result.reason ?? "")?.[1];
   if (holder === undefined || holder === runId || !REVIEWER_RUN_ID.test(holder)) return undefined;
   const newest = ledger.findLast((line) => line.run_id === holder && line.head_sha === headSha &&
     (line.step === "review.pending_posted" || (typeof line.step === "string" && REVIEW_RUN_SETTLED_STEPS.has(line.step))));
@@ -361,13 +349,8 @@ export type ProofRecheckClaim =
       release: (why: string) => Promise<void>;
     };
 
-/**
- * W1-T17997 (INVARIANT one-live-review-owner): a proof re-check claims its head on GitHub, as a full review does. On 2026-12-22 the re-check of #23254 ran for 44 minutes
- * with nothing on GitHub to show it; a review by hand saw a free head, started beside it, and the two posted opposite verdicts.
- *
- * Only another live REVIEWER's claim, or a head that moved, stands the re-check down. A claim that could not be posted changes nothing: the re-check runs as it did
- * before, and its own verdict post keeps every guard it has.
- */
+/** W1-T17997 (INVARIANT one-live-review-owner): proof re-checks claim the head so a concurrent full review cannot publish a competing verdict
+ * (#23254). Another live reviewer or a moved head stops the re-check. A failed claim post leaves verdict guards in force. */
 export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRecheckClaim> {
   const { owner, repo, prUrl, headSha, taskId, runId, ledgerPath, reviewInputDigest } = at;
   const log = (step: string, fields: Record<string, unknown>): void =>
@@ -379,11 +362,18 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
   let claimed = false;
   let underDaemonsClaim = false;
   try {
-    // Read off the event loop: the default reader inside postReviewPending is synchronous, and the daemon runs this.
-    const status = await ghJsonAsync(combinedStatusRestArgs(owner, repo, headSha), undefined, undefined, { fresh: true });
+    // Read off the event loop, and first: a status that cannot be read ends the claim here, before anything is posted.
+    const readFresh: GhApiFetcher = (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true });
+    let firstRead: { status: unknown } | undefined = { status: await readFresh(combinedStatusRestArgs(owner, repo, headSha)) };
     const claim = await postReviewPending({
       owner, repo, sha: headSha, taskId, runId, ledgerPath, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
-      fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), fetchStatus: () => status, standDownOnMovedHead: true,
+      // A later question is asked of GitHub again: it is whether a rival has published since.
+      fetchStatus: (args) => {
+        const bound = firstRead;
+        firstRead = undefined;
+        return bound === undefined ? readFresh(args) : bound.status;
+      },
+      fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), standDownOnMovedHead: true,
     });
     claimed = claim.posted;
     // W1-T12053: a kept verdict was posted or is still held, so nothing is left to re-check.
@@ -421,8 +411,7 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
   };
 }
 
-/** W1-T17997: did a reviewer the fleet trusts record a pass for this exact head and input? It is the read the sweep adopts a
- *  posted verdict by. A read that fails trusts nobody, so this review goes on. */
+/** W1-T17997: use the sweep's trust check for a pass at this head and input. A failed read allows review to proceed. */
 async function passRecordedOnGitHub(prUrl: string, headSha: string, reviewInputDigest: string,
   read: typeof readReviewEvidenceRecord = readReviewEvidenceRecord): Promise<boolean> {
   try {
@@ -468,13 +457,27 @@ export const REVIEW_EXIT_CAUSE_FLAG = "--exit-cause-file";
 /** W1-T17843: the file beside the exit cause where a fresh-tree review child writes its current phase, one whole line at a time. */
 export const reviewPhaseFileFor = (exitCauseFile: string): string => `${exitCauseFile}.phase`;
 
+function writeReviewSidecar(directory: string, name: "cause" | "cause.phase", content: string): void {
+  if (!lstatSync(resolve(directory)).isDirectory()) throw new Error("review sidecar directory is not a real directory");
+  const fd = openSync(join(directory, name), constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.nlink !== 1) throw new Error("review sidecar must be a private regular file");
+    ftruncateSync(fd, 0);
+    writeFileSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** W1-T17843: a fresh-tree child has no observer in its own process, so its phases go to its parent's file. No flag, no writer. */
 function reviewPhaseFileWriter(rest: string[]): ((phase: string) => void) | undefined {
-  const exitCauseFile = flagValue(rest, REVIEW_EXIT_CAUSE_FLAG);
+  const exitCauseFile = flagValue(rest.slice(rest.lastIndexOf(REVIEW_EXIT_CAUSE_FLAG)), REVIEW_EXIT_CAUSE_FLAG);
   if (exitCauseFile === undefined) return undefined;
   return (phase) => {
     try {
-      writeFileSync(reviewPhaseFileFor(exitCauseFile), `${phase}\n`);
+      if (basename(exitCauseFile) !== "cause") throw new Error("invalid review exit filename");
+      writeReviewSidecar(dirname(exitCauseFile), "cause.phase", `${phase}\n`);
     } catch (e) {
       // The parent keeps the last phase it read, which holds the slot until this process ends, as before.
       console.error(`rmd review: phase ${phase} was not written: ${String((e as Error)?.message ?? e)}`);
@@ -496,11 +499,16 @@ export type ReviewExitCause = (typeof REVIEW_EXIT_CAUSES)[number];
 type ReviewExit = { step: (typeof REVIEW_EXIT_STEPS)[number]; as: (cause: ReviewExitCause) => void; release?: () => void };
 
 function writeReviewExitCause(rest: string[], cause: ReviewExitCause, error?: unknown): void {
-  const path = flagValue(rest, REVIEW_EXIT_CAUSE_FLAG);
+  const path = flagValue(rest.slice(rest.lastIndexOf(REVIEW_EXIT_CAUSE_FLAG)), REVIEW_EXIT_CAUSE_FLAG);
   if (path === undefined) return;
   const errorClass = error === undefined ? "" : `\t${error instanceof Error ? error.constructor.name : typeof error}`;
   try {
-    writeFileSync(path, `${cause}${errorClass}\n`);
+    const directory = dirname(path);
+    if (basename(path) !== "cause" || !/^rmd-review-exit-[a-zA-Z0-9]+$/.test(basename(directory))
+      || realpathSync(dirname(directory)) !== realpathSync(tmpdir())) {
+      throw new Error("invalid fresh-tree review exit destination");
+    }
+    writeReviewSidecar(directory, "cause", `${cause}${errorClass}\n`);
   } catch (e) {
     console.error(`rmd review: exit cause ${cause} was not written: ${String((e as Error)?.message ?? e)}`);
   }
@@ -518,9 +526,7 @@ async function reportingReviewExit(rest: string[], run: (exit: ReviewExit) => Pr
   }
 }
 
-/** Publication uses reviewer freshness at start (2026-10-06 ruling, W1-T3337).
- * A mid-run merge can otherwise withhold a fairly judged verdict. Absent or unreadable
- * start evidence falls back to a publication-time read. */
+/** W1-T3337: use startup freshness so a mid-run merge cannot withhold a fairly judged verdict. Missing or unreadable evidence falls back to a publication-time read. */
 export function reviewerFreshnessForPublication(
   atStart: ReviewerCodeFreshness | undefined,
   justInTime: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>,
@@ -540,9 +546,7 @@ export async function ownStartFreshness(
   }
 }
 
-/** Preserve the watchdog's measured abandonment evidence when the advisory reviewer fails.
- * The catch arm must publish the values captured by the worker, rather than re-reading policy
- * after the fact: policy may change between the worker trip and the ledger write. */
+/** Publish the watchdog's measured abandonment evidence. Policy may change between the trip and the ledger write. */
 export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError, "reasonClass" | "evidence">): Record<string, unknown> {
   return {
     reason_class: error.reasonClass,
@@ -553,9 +557,7 @@ export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError
   };
 }
 
-/** W1-T16050: the bound that ended a reviewer run, as a closed label on its `review.reviewer` row. Recording only: the run
- * still stops at the clock, turn and budget bounds it always did. A clock-bound stop never returns a result envelope, so it
- * comes from the abandonment path ({@link reviewerAbandonmentLedgerFields}), not from a subtype. */
+/** W1-T16050: label the bound that ended the run. Clock stops have no envelope and use {@link reviewerAbandonmentLedgerFields}. */
 export type ReviewerStoppedBy = "clock-bound" | "turn-cap" | "budget-cap" | "completed" | "other";
 
 export function reviewerStoppedBy(subtype: string | undefined): ReviewerStoppedBy {
@@ -564,10 +566,8 @@ export function reviewerStoppedBy(subtype: string | undefined): ReviewerStoppedB
   return subtype === "success" ? "completed" : "other";
 }
 
-/** impl-BF: withdraw an arm before posting a verdict that refuses to arm. #831 blocked new
- * arms, but #969 merged on a capped success because the {@link armAutoMergeAtOpen} arm was live.
- * Reuse {@link decideAutoMergeArm} to retain W1-T205's plan-only carve-out.
- * {@link disarmAutoMerge} tolerates an unarmed PR, saving a pre-read. */
+/** impl-BF: withdraw the arm taken at open before posting an ineligible verdict (#831, #969). {@link decideAutoMergeArm} preserves the W1-T205
+ * plan-only carve-out. Disarming an unarmed PR is safe. */
 /** W1-T1085 / W1-T14241: the command that releases a capped code pass, printed where a CAPPED verdict was judged. */
 function cappedOverrideHint(prNumber: number): string {
   return `NOTE: a CAPPED verdict cannot arm auto-merge without executed proof or an operator override: ` +
@@ -607,10 +607,8 @@ function armWithdrawalReason(verdict: Pick<ReviewVerdict, "state" | "capped" | "
 const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed",
   "automerge.capped_override_granted"];
 
-/** W1-T19072: GitHub keeps an auto-merge through a push, so an arm taken at an earlier head merges a new head the moment
- *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
- *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
- *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
+/** W1-T19072: GitHub carries an arm across pushes. Withdraw before posting PASS unless the risk judge cleared this head. Unreadable ledger evidence
+ * also withdraws, and an unarmed PR tolerates withdrawal. */
 type OutsideRunModeRead = (prUrl: string) => RulingRule | undefined | Promise<RulingRule | undefined>;
 async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
   injected?: () => ReadonlyArray<Record<string, unknown>>, readMode: OutsideRunModeRead = readOutsideRunModeAsync): Promise<string | undefined> {
@@ -640,9 +638,7 @@ function logArmWithdrawal(ctx: ArmWithdrawalCtx, refusal: string, outcome: Disar
   });
 }
 
-/** W1-T15030 — {@link withdrawArmIfVerdictRefuses} with the disarm awaited, so a disarm GitHub refuses with HTTP 401
- *  renews the token once and retries once. The same decision and the same rows; `token_unrenewable` is returned for the
- *  caller to stop on. */
+/** W1-T15030: await disarm and renew once after a 401. A second refusal returns `token_unrenewable` to stop the caller. */
 export async function withdrawArmIfVerdictRefusesAsync(
   verdict: Pick<ReviewVerdict, "state" | "capped" | "planOnly">,
   ctx: Parameters<typeof withdrawArmIfVerdictRefuses>[1],
@@ -675,15 +671,13 @@ export async function reviewClaimLost(ledgerPath: string, runId: string, headSha
   }
 }
 
-/** W1-T15030: an escalation's issue gateway whose every GitHub write and read renews a refused token once and retries
- *  once, as the status posts and disarms do. A second 401 records `review.post_refused` reason `token_unrenewable`
- *  (phase `escalation`) and fails the call as before, so tryEscalateAsync ledgers it and nothing is filed. */
+/** W1-T15030: renew once on a 401 in escalation reads or writes. A second refusal records `review.post_refused` with `token_unrenewable` in phase
+ * `escalation`, then fails the call. */
 export function renewingIssueGateway(gateway: AsyncIssueGateway | ReviewIssueGateway, ctx: {
   log: (step: string, extra?: Record<string, unknown>) => void; prUrl?: string; headSha?: string;
   renewToken?: () => Promise<unknown>;
 }): AsyncIssueGateway {
-  // Every own key, symbols included: escalate.ts marks a gateway's route (and why it files nowhere) on symbol
-  // properties, and a wrapper that drops them turns an unfiled escalation's ledger row into a thrown create.
+  // Preserve symbol keys: escalate.ts uses them to route gateways and record unfiled escalations.
   const wrapped: Record<PropertyKey, unknown> = {};
   for (const name of Reflect.ownKeys(gateway)) {
     const member: unknown = (gateway as Record<PropertyKey, unknown>)[name];
@@ -710,8 +704,7 @@ export function renewingIssueGateway(gateway: AsyncIssueGateway | ReviewIssueGat
   return wrapped as AsyncIssueGateway;
 }
 
-/** W1-T15030: an awaited withdrawal once this run may already have published. The claim is re-read first (a run that
- *  lost it disarms nothing), and a disarm GitHub refused twice is recorded `token_unrenewable`, never discarded. */
+/** W1-T15030: re-read claim ownership before disarming after possible publication and record a second 401 as `token_unrenewable`. */
 export async function withdrawAfterPublication(
   verdict: Pick<ReviewVerdict, "state" | "capped" | "planOnly">,
   ctx: ArmWithdrawalCtx & { runId: string },
@@ -731,8 +724,7 @@ export async function withdrawAfterPublication(
   return "token_unrenewable";
 }
 
-/** W1-T2205: join once with {@link workerTranscript} to avoid duplicating the final message
- * before {@link parseReviewerVerdicts}. The reviewerQueryFn seam in worker.test.ts drives this path. */
+/** W1-T2205: join with {@link workerTranscript} once to avoid duplicating the final message before {@link parseReviewerVerdicts}. See worker.test.ts. */
 function reviewerSemanticVerdicts(
   reviewer: Pick<WorkerResult, "text" | "blocks">,
   criteriaCount: number,
@@ -792,14 +784,11 @@ export async function assertShadowSnapshotIntegrity(
   }
 }
 
-/** W1-T17012: where the dependency folder a reviewer's checkout links came from. `denied`: a managed Codex rule covers it and
- *  no readable install matches, so a Claude reviewer reads it as before and a Codex one starts without it. */
+/** W1-T17012: `denied` leaves Claude on the existing install and starts Codex without it. */
 export type ReviewerDependencySource = "checkout" | "install-root" | "deps" | "engine" | "denied" | "none";
 
-/** W1-T17012: the dependency folder a reviewer's checkout links. A slot daemon's own install sits under the state folder, which
- *  the managed Codex rules deny, so a checkout with no install of its own takes an EXISTING install of the same package.json
- *  and package-lock.json outside every deny: the lockfile-keyed tree, else the one a published engine links. Never installs:
- *  this runs on the daemon's event loop. */
+/** W1-T17012: if Codex cannot read the daemon's install, look for matching manifests outside deny paths in the lockfile cache, then in published
+ * engines. This daemon-loop path uses existing installs only. */
 export function reviewerDependencyFolder(
   sourceDir: string, stateDir: string | undefined, denies: readonly string[], installRoot?: string,
 ): { root: string | undefined; source: ReviewerDependencySource } {
@@ -840,9 +829,18 @@ export function reviewerDependencyFolder(
   return { root, source: "denied" };
 }
 
-/** Clone the exact proof checkout with independent Git metadata and shared immutable objects.
- * The caller's withTempDir owns cleanup on every exit. Every git step is awaited: the daemon runs reviews in-process,
- * and the synchronous clone, checkout and reads held its loop for each review (about 18 s an hour on 2026-12-15). */
+export function writeMaterializedReviewEvidence(checkout: string, kind: "input" | "proofs", payload: unknown): string {
+  const root = realpathSync(checkout);
+  const gitDir = join(root, ".git");
+  if (!lstatSync(resolve(checkout)).isDirectory() || !lstatSync(gitDir).isDirectory()) {
+    throw new Error("review evidence requires a real checkout and Git directory");
+  }
+  const filename = kind === "input" ? "rmd-review-input.json" : "rmd-review-proofs.json";
+  writeFileSync(join(gitDir, filename), JSON.stringify(payload), { flag: "wx", mode: 0o600 });
+  return join(checkout, ".git", filename);
+}
+
+/** Clone the exact proof checkout with independent Git metadata and shared immutable objects. withTempDir owns cleanup, and awaited Git keeps the daemon loop free. */
 export async function materializeReviewerSnapshot(
   reviewRoot: string,
   sourceDir: string | undefined,
@@ -858,8 +856,7 @@ export async function materializeReviewerSnapshot(
     );
   }
 
-  // `rev-parse` ascends to the enclosing work tree but `git clone <dir>` does not, so a `sourceDir` below its top level (a Stryker sandbox under `.stryker-tmp-*/`)
-  // passed the HEAD check and then failed the clone. Both steps now name the same repository: the top level.
+  // Use the repository root for HEAD and clone: rev-parse ascends from a nested sandbox but clone does not.
   let sourceHead: string;
   let sourceRepo: string;
   try {
@@ -925,8 +922,7 @@ export async function materializeReviewerSnapshot(
   return { cwd, nodeModules, dependencySource, dependencyReadRoots, originMain };
 }
 
-/** W1-T14946: passed by a review that watches its reviewer, so a checkout the reviewer deleted is named as removed, with the
- *  last command call the reviewer made. Without it a missing checkout reads as unreadable, as before. */
+/** W1-T14946: the watcher identifies a removed checkout and its last command. Without a watcher, a missing checkout is unreadable. */
 export interface ReviewerRemovalContext { lastCall: ReviewerCommandCall | undefined }
 
 /** A semantic result is usable only while the disposable checkout remains exact and clean. */
@@ -963,17 +959,14 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
   }
 }
 
-/** What {@link reappendLostReviewPosted} found: THIS run's `review.posted` row in the ledger the arm
- *  gate reads, a row it had to re-append, or a ledger it could not re-read (nothing appended). */
+/** Whether the arm gate's ledger has this run's post, needed a re-append, or was unreadable. */
 export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
 
 /** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
 export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
 
-/** W1-T15940: run `write` (one or more ledger appends) and, if it throws, put the ledger back to the exact bytes it held
- *  before — a partial write (ENOSPC mid-row) must not leave a torn tail for the next row to be swallowed by. The restore
- *  only truncates the SAME file (inode) at or past the recorded size; a replaced or shrunk ledger is left alone and
- *  reported as `restored: false`. `truncate` is a seam for the restore's own failure arm. */
+/** W1-T15940: roll back a torn append only on the same inode at or above its original size. A replacement or shrink reports `restored: false`. Tests
+ * can inject truncate failure. */
 export function tailSafeAppend(ledgerPath: string, write: () => void,
   truncate: (path: string, size: number) => void = truncateSync): TailSafeAppendResult {
   let before: { size: number; ino: number } | undefined;
@@ -1007,9 +1000,7 @@ export function tailSafeAppend(ledgerPath: string, write: () => void,
   }
 }
 
-/** W1-T5516 — re-read the ledger for THIS run's `review.posted` (run, head, decision digest) and
- *  re-append `row` plus a `review.posted_reappended` row when it is gone, so a row lost by any cause
- *  costs one re-read, not a second review. It never consults GitHub's status (W1-T230). */
+/** W1-T5516: restore a missing post and record `review.posted_reappended` by run, head and digest without another review or GitHub status read. */
 export function reappendLostReviewPosted(
   ctx: {
     ledgerPath: string;
@@ -1059,8 +1050,7 @@ export function reappendLostReviewPosted(
   return "reappended";
 }
 
-/** W1-T13849: an earlier downgrade-unclassified hold at this head and input digest (else decision digest). History
- *  that cannot be read counts as held, so the FAIL folds as origin/main does and is never withheld again blindly. */
+/** W1-T13849: unreadable history counts as a prior unclassified hold, so the FAIL cannot be withheld again blindly. */
 export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, headSha: string,
   inputDigest: string | undefined, decisionDigest: string, shadow = false): Promise<boolean> {
   if (!ledgerPath) return true;
@@ -1075,8 +1065,7 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
       return row.reason === DOWNGRADE_UNCLASSIFIED && row.head_sha === headSha && (inputDigest !== undefined
         ? row.review_input_digest === inputDigest : row.review_decision_digest === decisionDigest);
     })) return true;
-    // Rotation publishes its archive before replacing the live file. A second listing after a miss
-    // detects an archive that landed between the first listing and the live read.
+    // Rotation archives before replacing the live file. Relist after a miss to catch that race.
     let listed = true;
     const { rotations } = listedLedgerFiles(stateDir, { readdirSync }, () => { listed = false; });
     if (!listed) return true;
@@ -1085,20 +1074,15 @@ export async function unclassifiedHoldRecorded(ledgerPath: string | undefined, h
   return true; // Repeated rotation leaves history uncertain, just like an unreadable ledger.
 }
 
-/** W1-T1C/W1-T1D: publish the authoritative head verdict before the caller arms auto-merge. A missing
- * required status deadlocks merges. {@link judgeReview} sets the deterministic floor (rules 2/4/12).
- * A fresh read-only worker in a disposable checkout may downgrade via {@link parseReviewerVerdicts}.
- * Spawn failures, including the Field Finding 12 self-updater race, leave the floor in force. */
+/** W1-T1C/W1-T1D: post before arming to avoid deadlocking merges. A disposable read-only reviewer can downgrade {@link judgeReview}'s floor. Spawn failures leave it in force. */
 
-/** W1-T16994: the {@link armIfVerdictPermitsAsync} context of one reviewed head, the same for a fresh verdict and a replayed one.
- *  The arm itself reads this head's `review.posted` row, refuses a capped or non-success verdict, and re-reads the live head. */
+/** W1-T16994: fresh and replayed verdicts share this arm context. The arm re-reads the post and live head, refusing capped or non-success verdicts. */
 export function reviewedHeadArmContext({ owner, repo, runId, reviewAttemptId, ...head }: {
   owner: string; repo: string; prUrl: string; taskId: string; headSha: string; ledgerPath: string; headRefName?: string;
   log: (step: string, extra?: Record<string, unknown>) => void; runId: string; reviewAttemptId?: string; repoMode?: "shadow" | "live";
 }): Parameters<typeof armIfVerdictPermitsAsync>[1] {
   return { ...head,
-    // W1-T13698: a shadow instance reviews and posts exactly as live does, but arms and merges nothing —
-    // the arm refuses it (`automerge.shadow_refused`), as the sweep's does.
+    // W1-T13698: shadow instances post normally but reject arms as `automerge.shadow_refused`.
     repoMode: head.repoMode ?? instanceMode(`${owner}/${repo}`, readInstanceRegistryText(repoRoot)),
     readChecksGreenReviewed: (_url: string, sha: string) => readChecksGreenReviewedAtHead(owner, repo, sha),
     ownReviewRunIds: reviewOwnRunIds(runId, reviewAttemptId) };
@@ -1118,9 +1102,7 @@ export async function readChecksGreenReviewedAtHead(
   return checksStateFromRollup(rollup, required.contexts) === "green" && reviewStateFromRollup(rollup) === "success";
 }
 
-/** W1-T11151: the raw status poster, recording whether a publication threw. That is the one non-terminal outcome (the
- *  guarded post ledgers `review.post_failed`), so it alone keeps the review's slot until it settles; a posted, refused,
- *  withheld or replayed verdict is terminal and reports `posted`. */
+/** W1-T11151: a thrown post alone keeps the slot until settlement (`review.post_failed`). Every terminal outcome reports `posted`. */
 export { readReviewStatusHistory, type ReviewStatusHistoryReader } from "../../lib/review.js";
 
 /** W1-T14179: the writer a review comment names, hidden in the rendered text, so another host can tell its runs apart. */
@@ -1199,9 +1181,8 @@ async function readSharedReviewStatusHistory(owner: string, repo: string, prUrl:
   }
 }
 
-/** W1-T14179 (invariant no-silent-override): why a PASS may not replace another run's standing FAIL on this head,
- *  input and reviewer code (an unknown code on either side counts as the same). A criterion is answered when its own proof executed and passed where the FAIL's proof did not, or when the
- *  reproduced-failure rule recorded it addressed. A FAIL whose criteria are unreadable is never answered. */
+/** W1-T14179 (invariant no-silent-override): a PASS on the same head, input and code (including unknown code) needs a newly passing proof or
+ * recorded reproduction for each prior unmet criterion. Unreadable criteria cannot be answered. */
 export function passDisputesStandingFailure(verdict: Pick<ReviewVerdict, "state" | "criteria">, headSha: string, writer: ReviewWriter,
   history: ReviewStatusHistory, answeredClaims: ReadonlySet<string> = new Set()): ReviewPassDispute | undefined {
   if (verdict.state !== "success" || history.kind !== "readable") return undefined;
@@ -1224,8 +1205,7 @@ export function passDisputesStandingFailure(verdict: Pick<ReviewVerdict, "state"
     unanswered, standing };
 }
 
-/** W1-T14179: the publish path's history read, refusing a disputed PASS. The reproduced-failure rule and the semantic
- *  rule decide first; a plan-only pass has no semantic judgement to dispute. */
+/** W1-T14179: check disputed PASS after reproduction and semantic guards. Plan-only passes make no semantic judgment. */
 function disputeGuardedHistoryReader(read: ReviewStatusHistoryReader, verdict: ReviewVerdict, writer: ReviewWriter,
   judgement: { planOnly?: unknown; reviewerOutcome?: unknown }, onDispute: (dispute: ReviewPassDispute) => void,
   evidence?: Parameters<typeof applyReviewStatusHistoryGuard>[3], presentedFailureIds: readonly string[] = []): ReviewStatusHistoryReader {
@@ -1406,8 +1386,7 @@ interface ProofRecordIo {
 
 const WORKFLOW_PATH: string = PROOF_DISCRIMINATION_WORKFLOW;
 
-/** The record for `headSha`: the latest successful pull_request run of the workflow at that head, its successful
- *  proof-discrimination job, and the one record line in that job's log. Three App-gateway reads. */
+/** Three App reads authenticate the record: the latest successful pull_request run at this head, its successful proof-discrimination job and the record line in its log. */
 export async function readProofDiscriminationRecord(
   target: { owner: string; repo: string; headSha: string },
   io: ProofRecordIo = { json: ghJsonAsync, lines: ghLinesAsync },
@@ -1722,8 +1701,7 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
     for (const criterion of result.criteria) {
       const proof = criterion.proof.trim();
       if (!audited.has(proof)) continue;
-      // W1-T18403: a run that ended without a result contradicts nothing and confirms nothing. The criterion stays
-      // unproven, and the shadow row names it, but it neither resets the audit share nor counts as an agreement.
+      // W1-T18403: an inconclusive run leaves the criterion unproven and adds neither an agreement nor an audit-share reset.
       if (proofConcludedNothing(criterion.proof_exec)) inconclusive.add(proof);
       else if (criterion.proof_exec !== "executed_pass" && !reported.has(proof)) {
         byProof.set(proof, criterion);
@@ -1782,8 +1760,7 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
   };
 }
 
-/** W1-T17193: the pending a run whose review ended with no verdict posts over its own claim. It opens as a claim does, so
- *  the sweep reads whose status it is, proves that run ended and re-admits the head. `why` is for a public task only. */
+/** W1-T17193: a verdictless run leaves a claim-shaped pending so the sweep can identify the owner and re-admit the head. `why` is public-task only. */
 export const noReviewRunningDescription = (runId: string, why?: string): string =>
   `pending (owned by run ${runId}) — no review running${why === undefined ? "; re-review due" : `: ${why}`}`;
 
@@ -1811,10 +1788,7 @@ export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post:
   };
 }
 
-/** W1-T14581: the ops-task review comment. Publication permits only acceptance text (W1-T12207), so each visible
- *  claim carries its verdict mark — PASS, FAIL, or UNDETERMINED for a proof that reached no conclusion — and no reason,
- *  proof output, path or measurement. A reader of the PR can see WHICH claim failed. W1-T14859: a FAIL mark is followed
- *  by one nested line, its public reason built only from fixed category strings ({@link opsPublicUnmetReason}). */
+/** W1-T14581/W1-T14859: ops comments show acceptance text and marks, with fixed-category reasons for FAIL only. Detailed evidence stays private. */
 export function opsReviewCommentBody(state: string, acceptance: readonly AcceptanceCriterion[],
   criteria: ReadonlyArray<Pick<CriterionVerdict, "claim" | "met" | "proof_exec"> &
     Partial<Pick<CriterionVerdict, "floorMet" | "downgrade_class" | "proof_skip" | "reviewerUnmet">>>): string {
@@ -1828,10 +1802,7 @@ export function opsReviewCommentBody(state: string, acceptance: readonly Accepta
   return `**remudero-review=${state}** — detailed evidence retained on host\n\n${marks.join("\n")}`;
 }
 
-/** W1-T14581: the host-side review record of one reviewed head of an ops-catalog task — the full criterion reasons
- *  and every reviewer finding (mechanism, remedy, anchor) its PR may not show. Console's PR view and the fix lane
- *  read it through the `review_record_path` its `review.posted` row carries. Holdout criteria (W1-T166) and their
- *  findings never enter it: the fix lane is worker-readable. */
+/** W1-T14581: Console and the fix lane read private reasons and findings via `review_record_path`. Holdout evidence stays out of this worker-readable record (W1-T166). */
 export interface OpsReviewRecord {
   version: 1;
   task_id: string;
@@ -1866,8 +1837,7 @@ export function opsReviewRecord(input: { taskId: string; prUrl: string; headSha:
   };
 }
 
-/** W1-T15077: the private page of a failed or capped ops-task review: each criterion's reason, and each finding's
- *  file:line, mechanism, remedy and status. It lands only in the plan destination, never on the public PR. */
+/** W1-T15077: detailed failed or capped ops findings land only in the private plan destination. */
 export function opsReviewFindingsMarkdown(record: OpsReviewRecord): string {
   const one = (text: string | null): string => (text ?? "none").replace(/\s+/g, " ").trim();
   return [`# Review of ${record.pr_url} at ${record.head_sha}`, "", `Task: ${record.task_id}. State: ${record.state}.`, "",
@@ -1879,23 +1849,19 @@ export function opsReviewFindingsMarkdown(record: OpsReviewRecord): string {
     ...(record.reasons.length === 0 ? [] : ["", "## Reasons", ...record.reasons.map(r => `- ${one(r)}`)]), ""].join("\n");
 }
 
-/** W1-T15077: a failed or capped ops-task verdict lands its findings in remudero-ops. A refused landing changes no
- *  status: its cause is ledgered as review.record_write_failed beside the host record, and nothing else. */
+/** W1-T15077: a refused landing records `review.record_write_failed` without changing the verdict. */
 /** W1-T15491: files one review's follow-ups; see {@link fileReviewFollowUps}. */
 export type ReviewFollowUpFiler = (input: ReviewFollowUpFilingInput) => Promise<ReviewFollowUpFilingResult>;
 
-/** W1-T15491: the live filer, into this checkout's plan/feedback through the landing queue beside the ledger's state
- *  dir. Under test (deriveLedgerActor() === "test") it is `null`, so a test that injects no filer files nothing. */
+/** W1-T15491: queue feedback beside the ledger's state directory. Tests file nothing by default. */
 export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFiler | null {
   if (deriveLedgerActor() === "test") return null;
   const ports = liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath)));
   return (input) => fileReviewFollowUps(input, ports);
 }
 
-/** W1-T15995: why an ops-catalog task's follow-ups would not stay private on this host, or undefined when they would.
- *  It asks the landing sweep's own rule (sweepWithPlanDestination, queuedRecordHome), so the two cannot disagree:
- *  feedback routes to the destination only while it is named, takes the feedback kind and has a checkout, and an
- *  entry the public checkout or its origin/main already holds keeps landing there. */
+/** W1-T15995: share the sweep's routing rule. Private feedback needs a named destination that accepts feedback and has a checkout. Entries already
+ * in the public tree continue landing there. */
 export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
   const destination = planDestinationRepository(stateDir);
   if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
@@ -1913,8 +1879,7 @@ export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: s
   return undefined;
 }
 
-/** W1-T15491: runs after the status and comment post, so it can change no verdict. A review without follow-ups, or
- *  without a pull request number, files nothing; a failure is one row, never thrown. */
+/** W1-T15491: file after publication, only with follow-ups and a PR number. Record filing failure without throwing. */
 export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, input: Omit<ReviewFollowUpFilingInput, "prNumber"> & {
   prNumber: number | undefined;
   /** W1-T15995: an ops-catalog task's follow-ups file only where `opsWithheld` finds a private destination. */
@@ -1954,11 +1919,8 @@ export function defaultReviewNotePorts(owner: string, repo: string, prNumber: nu
   return liveInlineNotePorts(owner, repo, prNumber, ghMirrorApi((args) => ghJsonAsync(args)));
 }
 
-/** W1-T15992 (Craig's 2026-12-03 ruling, R2): after the post, a review's notes (verified, changed-line, low or medium
- *  REVIEW_FINDING records) reach the author as inline comments on the PR. An ops-catalog task's review text stays off
- *  the public PR (W1-T12207), so its notes are never posted or filed: they stay in the private review.finding rows this
- *  review already wrote, and one row says so. Runs after the status and comment post, so it changes no verdict; a
- *  failure is one row, never thrown. */
+/** W1-T15992: post verified low/medium changed-line notes after publication. Ops notes stay in private `review.finding` rows, and failures are
+ * ledgered without changing the verdict. */
 export async function deliverReviewNotesAfterPost(input: {
   catalog: "public" | "ops" | undefined; prNumber: number | undefined; owner: string; repo: string; headSha: string;
   notes: ReturnType<typeof reviewNoteFindings>; ports: InlineNotePorts | null | undefined;
@@ -1990,8 +1952,7 @@ export const REVIEW_NOTES_FAILED_STEP = "review.notes_failed";
 export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
 export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_failed";
 
-/** W1-T18309: undefined when the destination's origin/main holds exactly this page, else why that was not shown. A
- *  re-review that renders a landed page again leaves the landing nothing to push, which is not a failed write. */
+/** W1-T18309: an identical page on destination main counts as landed when the queue has nothing to push. */
 async function destinationPageUnproven(stateDir: string, relPath: string, content: string): Promise<string | undefined> {
   const named = planDestinationRepository(stateDir);
   if (named.outcome !== "named") return "no private plan destination is named";
@@ -2041,8 +2002,7 @@ export function opsReviewRecordPath(stateDir: string, target: { owner: string; r
   return join(stateDir, "review-records", target.owner, target.repo, `pr-${pr}`, `${target.headSha}.json`);
 }
 
-/** W1-T14581: write a head's record atomically. A failure is returned, never thrown: the verdict is already decided,
- *  and the caller ledgers why the row carries no record path. */
+/** W1-T14581: write atomically and return errors so the caller can explain the missing path without disturbing the verdict. */
 export function writeOpsReviewRecord(stateDir: string, target: Parameters<typeof opsReviewRecordPath>[1], record: OpsReviewRecord):
   { path: string } | { error: string } {
   const path = opsReviewRecordPath(stateDir, target);
@@ -2060,8 +2020,7 @@ export function writeOpsReviewRecord(stateDir: string, target: Parameters<typeof
 
 export type OpsReviewRecordRead = { status: "found"; record: OpsReviewRecord } | { status: "absent" } | { status: "unreadable"; reason: string };
 
-/** W1-T14581: the fix lane's and Console's read of a head's record. Absent (no record was linked, or its file is gone)
- *  and unreadable (a record exists but cannot be trusted) are different answers: only the second is a defect. */
+/** W1-T14581: for Console and the fix lane, a missing record is absent. An untrustworthy record is unreadable. */
 export function readOpsReviewRecord(path: string, read: (path: string) => string = p => readFileSync(p, "utf8")): OpsReviewRecordRead {
   let text: string;
   try {
@@ -2082,9 +2041,7 @@ export function readOpsReviewRecord(path: string, read: (path: string) => string
   }
 }
 
-/** W1-T14581: the record the NEWEST `review.posted` row for this PR head links. A newer row without a link (a public
- *  review, or a record that failed to write) answers absent: an older head's or older verdict's record never stands
- *  in for the current one. */
+/** W1-T14581: read the newest post's record at this head. A newer post without a link supersedes older records. */
 export function opsReviewRecordForHead(rows: ReadonlyArray<Record<string, unknown>>, prUrl: string, headSha: string,
   read?: (path: string) => string): OpsReviewRecordRead {
   const posted = rows.filter(row => row.step === "review.posted" && row.pr_url === prUrl && row.head_sha === headSha).at(-1);
@@ -2094,9 +2051,7 @@ export function opsReviewRecordForHead(rows: ReadonlyArray<Record<string, unknow
     ? { status: "unreadable", reason: "review record names another pull request head" } : found;
 }
 
-/** W1-T14146: what the reviewer's assignment receipt records of the reviewed work — the class of the PR's plan task,
- *  `deriveTaskClass` of its files as its implement run records it — and nothing when the review has no plan task
- *  (untasked, or its task unresolved at head), so the receipt names no class rather than the default one. */
+/** W1-T14146: derive the receipt's work class from the resolved task's files. An unresolved or untasked review has no class. */
 export function reviewedTaskWork(task: { files?: string[] }, setup: Pick<ReviewReplayInput, "untasked" | "head_task_resolved">): { taskClass?: string } {
   return setup.untasked || !setup.head_task_resolved ? {} : { taskClass: deriveTaskClass({ files: task.files }) };
 }
@@ -2110,8 +2065,7 @@ export function reviewerRowIdentity(prUrl: string, headSha: string): { pr_url: s
 /** W1-T14974: the gate's CanonicalTaskScope as the merge-base read answers it. */
 export type OpsMergeBaseScope = { outcome: "found"; files: readonly string[] | undefined } | { outcome: "absent" | "unreadable" };
 
-/** W1-T14974: the gate's merge-base ops reader with the catalog modules this file links statically. `rmd review` runs
- *  from the run-task bundle under plain node, where the gate's own runtime load of those .ts modules finds no loader. */
+/** W1-T14974: statically link the catalog modules for the plain-Node bundle, which cannot load the gate's runtime .ts imports. */
 export function readOpsScopeForReview(taskId: string, mergeBase: string, root: string, stateDir: string,
   api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
   return readOpsScopeAtMergeBase(taskId, mergeBase, root, stateDir, api,
@@ -2123,10 +2077,7 @@ export const UNSANDBOXED_PROOF_FAIL_REFUSAL = "unsandboxed-proof-fail-off-linux"
 /** W1-T16992: the replay class's refusal for a lint-unrun FAIL {@link lintUnrunFailYieldsToStandingVerdict} keeps off GitHub. */
 export const LINT_UNRUN_FAIL_YIELDED = "lint-unrun-fail-yielded-to-standing-verdict";
 
-/** W1-T16871: why a review on a non-Linux host withholds `verdict`, or undefined when it publishes as before. Off Linux
- *  a proof runs outside the bwrap sandbox ({@link ReviewVerdict.proofSandboxDegraded}), where a host difference such as
- *  a GNU-only tool can fail it; so a FAIL with any unmet criterion whose proof executed and failed is left to the Linux
- *  review. A PASS, a FAIL over passing or unexecuted proofs, a sandboxed verdict and every Linux verdict are unchanged. */
+/** W1-T16871: defer a non-Linux FAIL to Linux when an unmet proof ran unsandboxed and failed. Host tool differences can cause those failures. */
 export function unsandboxedProofFailWithheld(
   verdict: Pick<ReviewVerdict, "state" | "criteria" | "proofSandboxDegraded">, platform: NodeJS.Platform,
 ): string | undefined {
@@ -2140,12 +2091,8 @@ export function unsandboxedProofFailWithheld(
 /** W1-T16992: the newest terminal `remudero-review` status at a head, with the run and input its writer marker names. */
 export interface StandingReviewTerminal { state: "success" | "failure"; runId?: string; inputDigest?: string }
 
-/** W1-T16992 — A LINT THAT COULD NOT RUN IS NOT A JUDGEMENT. Site #350 (12-13): a plan run reviewing its own PR could not
- *  start its lint child and posted "lint-plan could not run" 56 s after another run's PASS on the same head and input, and
- *  the PR sat on that FAIL; on #377 the same post hid a real lint FAIL's reason. Why this run withholds `verdict`, or
- *  undefined when it posts as before: only a plan-only FAIL whose every criterion is met and whose own lint did not run
- *  (and was not aborted) yields, and only to another run's terminal verdict on this head and input. With no such
- *  verdict, or one this run cannot read, the FAIL posts: the lint gate stays closed. */
+/** W1-T16992: a plan-only FAIL with all criteria met and lint unrun (not aborted) yields only to another run's terminal verdict at the same head and
+ * input. Without readable standing evidence, it still posts to keep the lint gate closed (#350, #377). */
 export function lintUnrunFailYieldsToStandingVerdict(
   verdict: Pick<ReviewVerdict, "state" | "planOnly" | "criteria">, planLint: PlanLintOutcome | undefined,
   writer: { runId: string; inputDigest?: string }, standing: StandingReviewTerminal | undefined,
@@ -2164,8 +2111,7 @@ export function lintUnrunFailMayYield(verdict: Pick<ReviewVerdict, "state" | "pl
     verdict.criteria.every((criterion) => criterion.met);
 }
 
-/** W1-T16992: {@link StandingReviewTerminal} from GitHub; undefined when there is none or any read fails. The writer is
- *  the newest review at the head carrying a writer marker ({@link reviewWriterMarker}). */
+/** W1-T16992: use the newest marked writer at this head. A missing verdict or failed read returns undefined. */
 export async function readStandingReviewTerminal(owner: string, repo: string, prUrl: string, headSha: string,
   readJson: (args: string[], options: { fresh: true }) => unknown | Promise<unknown> =
     (args, options) => ghJsonAsync(args, undefined, undefined, options)): Promise<StandingReviewTerminal | undefined> {
@@ -2189,8 +2135,7 @@ export async function readStandingReviewTerminal(owner: string, repo: string, pr
   }
 }
 
-/** W1-T17779: the scope from the task's own record at the merge base's time, in seven reads. The whole catalog of
- *  that time costs one read for every record amended since. Undefined when the one record cannot settle it. */
+/** W1-T17779: seven reads of one task record can settle scope at merge-base time without reconstructing the whole catalog. */
 async function oneOpsRecordScope(taskId: string, mergeBase: string, root: string, stateDir: string,
   api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope | undefined> {
   const destination = planDestinationRepository(stateDir);
@@ -2201,10 +2146,7 @@ async function oneOpsRecordScope(taskId: string, mergeBase: string, root: string
   return record.outcome === "absent" ? { outcome: "absent" } : undefined;
 }
 
-/** W1-T14974: an ops task's files: at the PR merge base, from its one record ({@link oneOpsRecordScope}) or, when that
- *  cannot settle it, through the gate's shared catalog reader ({@link readOpsScopeAtMergeBase}: ops main as of the merge
- *  base's commit time). Any read it cannot make answers `unreadable`, which the caller names as an unenforced scope and
- *  never refuses on. */
+/** W1-T14974: try one task record, then the shared catalog reader as of the merge-base commit time. An unreadable scope is unenforced. */
 export async function opsScopeAtPrMergeBase(taskId: string, headSha: string, headCheckoutDir: string | undefined,
   configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<OpsMergeBaseScope> {
   if (headCheckoutDir === undefined || configRoot === undefined) return { outcome: "unreadable" };
@@ -2216,8 +2158,7 @@ export async function opsScopeAtPrMergeBase(taskId: string, headSha: string, hea
     .catch(() => /* git and catalog errors can carry private catalog details; unreadable is named by the caller */ ({ outcome: "unreadable" as const }));
 }
 
-/** W1-T17470: the paths of this diff outside the record's plain files: whose edit a merged judge admits, read in the
- *  head checkout against its merge base with main. An unread merge base admits nothing and says so. */
+/** W1-T17470: find out-of-scope paths admitted by a merged judge from the merge-base diff. An unreadable base admits nothing. */
 async function opsScopeAdmission(files: readonly string[], diffPaths: readonly string[], headSha: string,
   headCheckoutDir: string | undefined, diff: string, criteria: readonly AcceptanceCriterion[]): Promise<{ paths: Set<string>; notes: string[] }> {
   if (headCheckoutDir === undefined || !diffPaths.some((path) => !files.includes(path))) return { paths: new Set(), notes: [] };
@@ -2238,9 +2179,7 @@ function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, d
   return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
 }
 
-/** W1-T18401: the record that bounds an ops task's diff. The merge-base record does, unless it refuses a path and the
- *  record as ops main holds it now declares every changed path: then that one does, at once. A branch cannot supply it,
- *  since ops is another repository, and merging main in only to move the merge base's date brought the same record. */
+/** W1-T18401: use the merge-base record unless it refuses a path and the current ops main record admits the whole diff. The PR branch cannot supply the ops record. */
 function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
   diffPaths: readonly string[]): { scope: OpsMergeBaseScope | undefined; corrected: string[] } {
   const asFiled = { scope: atMergeBase, corrected: [] };
@@ -2270,18 +2209,15 @@ export async function runReview(host: ReviewCommandHost, args: {
   reviewReplaySetupInput?: ReviewReplayInput;
   /** W1-T9970 test seam: the reviewer's image; `null` is off-container. Default {@link readRuntimeImageSha}. */
   runtimeImageSha?: string | null;
-  /** `files` (W1-T322): the task's declared scope — see {@link "../../lib/review.js".ReviewEvidence.taskDeclaredFiles}'s
-   *  doc. Every real caller already passes the full plan `Task`, so this widens for free. */
+  /** W1-T322: the declared scope comes from the plan Task passed by callers. */
   task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string;
-    /** W1-T16860: the risk and budget_usd the record itself declares, when `risk`/`budget_usd` carry the defaults the
-     *  reviewer runs with. The contract digest hashes these, as the sweep does; absent, it hashes `risk`/`budget_usd`. */
+    /** W1-T16860: hash declared risk and budget, matching the sweep. Fall back to runtime values when absent. */
     declaredContract?: { risk?: TaskRisk; budget_usd?: number } } & ReviewTaskNarrativeInput;
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
   /** Whether the command resolved the acceptance criteria from the task record at this head. */
   criteriaFromTaskRecord?: boolean;
-  /** W1-T3704: produce the review.posted reuse pair via a best-effort compare against main.
-   * Tests can inject a stub. Undefined means unreadable and forces full review. */
+  /** W1-T3704: compare against main for the reuse pair. An unreadable comparison requires full review. */
   readReviewReuseFacts?: () => ReviewReuseFacts | undefined;
   /** Shared GitHub status/review history; injected so review tests never contact the network. */
   readReviewStatusHistory?: ReviewStatusHistoryReader;
@@ -2290,20 +2226,13 @@ export async function runReview(host: ReviewCommandHost, args: {
   /** Creation time from the PR view, when the caller already has it. */
   prCreatedAt?: string;
   report: string;
-  /** The implementation worker's complete final report. Kept separate from `report`, which must
-   * remain the PR body for body/diff integrity. `judgeReview` reads this only for the strict,
-   * criterion-indexed `REFUSED:` channel. */
+  /** Read the worker's final report only for criterion-indexed `REFUSED:` entries. The PR body stays in `report` for integrity. */
   implementationReport?: string;
-  /** W1-T1100: true for a worker transcript substituted after a failed PR-body fetch.
-   * See {@link "../../lib/review.js".ReviewEvidence.reportIsSubstitute}. Absent trusts the report as the PR body. */
+  /** W1-T1100: marks a worker transcript substituted after a failed PR-body fetch. */
   reportIsSubstitute?: boolean;
-  /** Actual PR body snapshot used to key retry/backoff and bind published evidence. This stays separate from
-   * `report`: several fix modes intentionally review a worker transcript, but that substitute is
-   * not a material PR input. When omitted, a non-substitute report remains the body-compatible
-   * fallback for existing callers. */
+  /** The real PR body keys retry and binds evidence when `report` is a worker transcript. If omitted, a genuine PR-body report can supply it. */
   reviewInputBody?: string;
-  /** (2026-08-25) WHY it is a substitute, threaded into `judgeReview`'s evidence so the refusal
-   *  can name the never-fetched case instead of asserting a fetch failure that did not happen. */
+  /** Let judgeReview distinguish a never-fetched PR body from a failed fetch. */
   reportSubstituteCause?: import("../../lib/review.js").ReportSubstituteCause;
   settingsFile: string;
   config: Config;
@@ -2315,8 +2244,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   spawnReviewer?: boolean;
   /** Explicit semantic mode must complete before the deterministic floor can publish or arm. */
   requireSemanticReview?: boolean;
-  /** W1-T2205: override the SDK query to exercise the reviewer without a live spawn.
-   * The default SDK query invokes the guard in {@link SpawnWorkerArgs.queryFn}. See worker.test.ts. */
+  /** W1-T2205: inject the SDK query for offline review. The default invokes {@link SpawnWorkerArgs.queryFn}'s guard. */
   reviewerQueryFn?: SpawnWorkerArgs["queryFn"];
   /** W1-T2829: replace the shared provider router to inspect spawn arguments and drive the Codex adapter offline. */
   reviewerSpawnWorker?: typeof spawnWorker;
@@ -2324,16 +2252,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
   /** W1-T16623: `excludeProviders` is the cross-lab reviewer preference, which Codex credits may honour. */
   crossLabExclusion?: SpawnWorkerArgs["crossLabExclusion"];
-  /** Reuses the parent run's bounded sensor so advisory review workers are visible in the same
-   *  task lane instead of disappearing behind the final `review.reviewer` ledger row. */
+  /** Use the parent run's bounded sensor to expose reviewer activity in the same task lane. */
   workerTelemetry?: WorkerStateSensor;
-  /** The (task_type="reviewer" × the under-review task's risk) mount (§9,
-   * W1-T63) — MOUNT-GOVERNED, never a hardcoded literal. Only consulted when a
-   * reviewer is actually spawned (spawnReviewer!==false && criteria.length>0). */
+  /** Resolve the reviewer mount by task risk (§9, W1-T63). Only semantic spawns use it. */
   reviewerMount?: Mount;
-  /** Resolved worker-abandon bound for the advisory reviewer. Production callers that already
-   *  resolved the run policy pass it through; the fallback keeps direct review invocations on
-   *  the same policy row without inventing a second timeout. */
+  /** Use the caller's abandon bound when available. Direct reviews resolve it from the same policy row. */
   reviewerClockBoundMs?: number;
   /** W1-T14872 test seam: how often the reviewer checkout is polled while the judge runs. Default once a minute. */
   reviewerCheckoutPollMs?: number;
@@ -2350,8 +2273,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   baseIsGrepTree?: boolean;
   /** (W1-T3190) see {@link BaseProofDir.addedTestFiles}. */
   addedTestFiles?: ReadonlySet<string>;
-  /** W1-T233: failed materialization's named cause in the capped description and review.posted
-   * degraded_reason/degraded_reason_class. Absent when materialization was never attempted. */
+  /** W1-T233: a failed materialization's cause feeds the capped description and degraded reason fields. */
   materializationFailure?: MaterializationFailure;
   /** W1-T11162: how long the caller's head and base trees took, for a plan-only review's phase row. */
   materializeMs?: number;
@@ -2359,8 +2281,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   disarm?: (prUrl: string) => DisarmOutcome | void;
   /** W1-T15030: renews this run's GitHub token before it publishes, and after a 401. Default {@link renewReviewPublisherToken}. */
   renewToken?: (opts?: { force?: boolean }) => Promise<ReviewTokenRenewal>;
-  /** Head ref of the PR under review — used ONLY to exclude `dependabot/` heads from the
-   *  post-verdict arm, which the dep-review lane owns. Absent ⇒ not a dependabot PR. */
+  /** The dep-review lane owns post-verdict arms for `dependabot/` heads. An absent ref uses the regular path. */
   headRefName?: string;
   /** W1-T14195: the verified-or-refused mover removal this head is, when it is mover-shaped and carries no criteria. */
   moverRemoval?: MoverRemovalVerdict;
@@ -2376,9 +2297,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   reviewNotePorts?: InlineNotePorts | null;
   /** W1-T13698: the repository's instance mode. Absent ⇒ read from the instance registry (unknown ⇒ live). */
   repoMode?: "shadow" | "live";
-  /** W1-T178: {@link applyVerdictStability} reads the last verdict for semantic downgrades on an
-   * unchanged head with a passing floor. W1-T228: {@link postReviewStatusGuarded} reads prior
-   * evidence here and takes its per-task lock in the sibling review-status-locks directory. */
+  /** W1-T178/W1-T228: verdict stability and guarded publication read evidence here. Per-task publication locks live beside it. */
   ledgerPath: string;
   /** W1-T228: attribute review.post_refused to this run via {@link postReviewStatusGuarded}. */
   runId: string;
@@ -2393,9 +2312,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   planLintCodeRoot?: string;
   /** W1-T322: open task IDs. Undefined makes SHIPS-UNWIRED markers ineligible. See {@link "../../lib/review.js".ReviewEvidence.openTaskIds}. */
   openTaskIds?: ReadonlySet<string>;
-  /** Freshly observes the module graph that will publish this run's terminal verdict. Production
-   * call sites supply it immediately before posting; test-only direct calls retain their existing
-   * isolated status-poster contract. */
+  /** Production observes the publishing module graph immediately before a terminal post. Direct test posters can omit this read. */
   reviewerCodeFreshness?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
   /** W1-T12227: the path that admitted this review, named on `review.refused_after_finished_review`. */
   admission?: ReviewAdmission;
@@ -2403,8 +2320,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   retireSupersededReview?: PostReviewStatusGuardedOpts["retireOnSubjectChange"];
   /** W1-T17032 test seam: the GitHub reads and the post that give a withheld review's claim back. Default: live GitHub. */
   releaseWithheldClaim?: ReleaseReviewClaimIo;
-  /** W1-T15439: a decision another host judged (`--record-only`). This run posts it in place of its own proofs and
-   *  reviewer, after the same claims, stability and history guards, and only for the recorded head and reviewer code. */
+  /** W1-T15439: post a recorded decision for the same head and reviewer code, subject to the usual claim, stability and history guards. */
   recordedDecision?: ReviewDecisionRecord;
   /** W1-T15439 test seam: the paths changed between the recording host's reviewer code and this host's. Default: git. */
   recordedCodeChangedPaths?: (from: string, to: string) => Promise<readonly string[] | undefined>;
@@ -2415,8 +2331,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy. */
   opsRecordIsCurrent?: boolean;
 }): Promise<ReviewRunResult> {
-  // W1-T15030: the run is held live in this process for its whole claimed span, whichever caller runs it (reviewCommand,
-  // runTask, the fix lane), so the orphan judge never reads a running review's silence as a dead owner.
+  // W1-T15030: mark this process as live throughout the claimed span so a quiet run is not reclaimed.
   const releaseLive = holdReviewRunLive(args.runId);
   try {
     return await countingProofWaits(claimedReviewSpan);
@@ -2425,8 +2340,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   async function claimedReviewSpan(): Promise<ReviewRunResult> {
   const phases: Record<string, number> = { started: systemClock.now() };
-  // W1-T16875: each awaited step from the claim to the decision claim writes one row as it starts, so a review that stops
-  // making progress names the step it sits in (#22209 sat 3 h 28 min with no row after its pending claim).
+  // W1-T16875: ledger each awaited phase before it starts so a stalled claimed review names its current step.
   const markDecisionStep = (name: string): void => {
     log(REVIEW_DECISION_STEP, { head_sha: headSha, decision_step: name, since_start_ms: systemClock.now() - phases.started! });
   };
@@ -2445,8 +2359,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const laneSignal = currentReviewSignal();
   const signal = args.signal && laneSignal ? AbortSignal.any([args.signal, laneSignal]) : args.signal ?? laneSignal;
   const headSha = args.shadow && args.comparedHeadSha !== undefined ? args.comparedHeadSha : await readHeadShaRest(prUrl);
-  // W1-T15782: every review.reviewer row this review writes names its pull request and head, whichever site writes it;
-  // the duration-tail stop's row was the one the per-site spreads missed (32 of 887 rows, 2026-12-03..05).
+  // W1-T15782: share PR and head fields across every reviewer row, including duration-tail stops.
   const log: typeof writeRow = (step, extra) =>
     writeRow(step, step === "review.reviewer" ? { ...reviewerRowIdentity(prUrl, headSha), ...extra } : extra);
   const recorded = args.recordedDecision;
@@ -2477,22 +2390,17 @@ export async function runReview(host: ReviewCommandHost, args: {
       headSha, reviewerOutcome: "not_attempted_task_narrative_unavailable", verdictWithheld: reason,
     };
   }
-  // A substituted worker transcript is not a material PR input. Production fix-rung callers supply the independently fetched body. Without either body snapshot, leave
-  // this input eligible for retry and withhold terminal publication.
+  // Without a real PR-body snapshot, withhold terminal publication and leave the input eligible for retry.
   const inputBody = args.reviewInputBody ?? (args.reportIsSubstitute ? undefined : report);
   const inputDigest = inputBody === undefined ? undefined : reviewInputDigest(headSha, inputBody);
-  // W1-T15005: daemon task reviews call runReview directly, without reviewCommand's claim hook, and their pending claim names this process's pid, which the sweep sharing
-  // this process cannot judge. Hold the exact head from before that claim until every return or throw from this attempt has settled. Holds are counted, so the hold an
-  // enclosing reviewCommand already took on this head stays in place for its own outer finally.
+  // W1-T15005: direct daemon reviews hold the exact head through settlement so their own pending PID can be recognized. Counted holds preserve any outer reviewCommand hold.
   const releaseHeadClaim = args.shadow ? undefined : holdReviewOfHead({ prUrl, headSha }, { ledgerPath: args.ledgerPath, runId: args.runId });
   // W1-T15804: set once THIS run's own claim posted, so a throw after it ends the claim with a row (never before a claim).
   let ownClaimPosted = false;
   try {
-  // W1-T913 (fb-1784901239119-1be356, #707): post pending before review setup so GitHub shows
-  // active review. postReviewPending uses the guarded post. A closed lifecycle stops early.
+  // W1-T913: publish guarded pending before setup so GitHub shows active review. A closed PR stops early.
   let prCreatedAt = args.prCreatedAt;
-  // W1-T14916: a review in a retired daemon's scope (its drain lock released) claims nothing and records no withheld
-  // attempt; the successor reviews this head. The stand-down settles any claim this run already posted.
+  // W1-T14916: a retired daemon leaves the head to its successor and settles any existing claim without recording a withheld attempt.
   const retiredStandDown = (retiredBy: string): ReviewRunResult => {
     const reason = `retired: ${retiredBy}`;
     log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
@@ -2540,8 +2448,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     });
     ownClaimPosted = pending.posted === true;
     if (pending.outbox !== undefined) keptVerdict = pending;
-    // W1-T14872: this run holds the claim when it posted it, or when its own reviewCommand already had (a same-run no-op).
-    // W1-T18807: it also beats under the claim of the daemon that started it. reviewCommand has stood down for another reviewer's.
+    // W1-T14872/W1-T18807: beat under this run's claim, including a same-run no-op or the initiating daemon's claim.
     if (pending.posted || pending.heldByRun !== undefined) {
       // Each beat is one review.heartbeat row naming this run, its pull request, its head and the phase.
       heartbeat = reviewHeartbeat(({ step: _step, ...fields }) => log("review.heartbeat", fields), () => systemClock.now(),
@@ -2561,8 +2468,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       };
     }
   } catch (e) {
-    // An aborted lane posted no pending (postReviewPending refused it) and is not thrown here: the proof phase, the reviewer start and the plan lint each read the same
-    // signal, and the first of them returns the lane-aborted result (W1-T13151 keeps its review.lane_aborted row; W1-T16176 starts no proof or reviewer).
+    // W1-T13151/W1-T16176: an aborted claim falls through to the first proof, reviewer or lint abort guard, which records the outcome without starting work.
     log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
   }
   // W1-T12053: the pending step posted a kept verdict, or its post failed again. Either way no second reviewer starts.
@@ -2607,8 +2513,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (diffOutcome.kind === "refused") {
     replayInput = { ...replayInput, publication_refusal: "diff-unreadable" };
     recordReplay(classifyReviewOutcome(replayInput));
-    // The pending status remains unsatisfied. Record a named refusal and return a withheld
-    // result so both the CLI and sweep can retry or escalate without losing this attempt.
+    // Keep pending unsatisfied and record the refusal so CLI and sweep can retry or escalate.
     log("review.diff_unreadable", { pr_url: prUrl, head_sha: headSha, reason: diffOutcome.reason });
     log("review.stood_down", { pr_url: prUrl, head_sha: headSha, reason: diffOutcome.reason });
     say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${diffOutcome.reason}`);
@@ -2621,8 +2526,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   if (diffOutcome.source === "local") log("review.diff_local_fallback", { pr_url: prUrl, head_sha: headSha });
   const diff = diffOutcome.diff;
-  // W1-T12419: one shadow triage request about THIS pull request, started before the reviewer spawns and
-  // never awaited. The review neither waits for nor reads it; its decision.answered row is the whole record.
+  // W1-T12419: start advisory triage before spawn without awaiting it. Its decision.answered row is the record.
   if (!args.shadow && host.triagePullRequest) {
     void host.triagePullRequest(args.config, { prUrl, headSha, title: task.title ?? task.id, diff }).catch((error: unknown) => {
       process.stderr.write(`review triage unavailable: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -2634,16 +2538,13 @@ export async function runReview(host: ReviewCommandHost, args: {
       .then((row) => log(CI_RISK_SCORED_STEP, row));
   }
   const scopeContext = reviewScopeContext(diff, task.files, reviewPlacementAdmitted(diff, args.headCheckoutDir, task.files, task.acceptance ?? []));
-  // W1-T14974: the hosted gate bounds a public task's diff by its files: but cannot read the ops catalog, and this lane can. An ops-catalog task's diff takes the gate's
-  // own refusal, on the same path list and plan-only rule, against the ops record AT THE PR MERGE BASE read through the gate's shared catalog reader. W1-T18401: a later
-  // correction counts only when the record on ops main now declares every changed path (boundingOpsScope). Only a declared scope and a readable path list are judged; an
-  // unread or absent record is named as an unenforced scope, never a refusal of its own (invariant public-scope-unchanged).
+  // W1-T14974/W1-T18401: apply the hosted scope gate to ops tasks using their merge-base record, or a current record that admits the whole diff.
+  // Only a readable path list and declared scope can cause a refusal (invariant public-scope-unchanged).
   const decisionStep = <T>(name: string, work: () => Promise<T>): Promise<T> => { markDecisionStep(name); return work(); };
   const diffPaths = changedFilesInDiff(diff);
   const opsScopeAtMergeBase = task.catalog !== "ops" || diffPaths.length === 0 || isPlanOnlyDiff(diffPaths) ? undefined
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
-  // A record filed after the PR's merge base (a hand-built task, cut before its filing merged) has no merge-base scope to judge, yet this review already judges the
-  // record it read from ops main: that record's files: bound the diff. An unreadable read stays unenforced.
+  // If the task was filed after the merge base, its current ops record supplies scope. An unreadable read remains unenforced.
   const absentAtMergeBase = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0;
   const { scope: opsScope, corrected } = absentAtMergeBase ? { scope: { outcome: "found" as const, files: task.files }, corrected: [] }
     : boundingOpsScope(task.id, opsScopeAtMergeBase, args.opsRecordIsCurrent === true ? task.files : undefined, diffPaths);
@@ -2756,8 +2657,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       });
     }
   }
-  // A shadow measures a fresh verdict for the same inputs without joining live adjudication: it owns a claim it never
-  // took, so it neither replays nor waits on the live decision and releases nothing.
+  // The comparison shadow judges fresh without claiming, replaying, waiting on or releasing a live decision.
   const decisionClaim: Awaited<ReturnType<typeof claimReviewDecision>> = args.shadow ? { kind: "owned", release: () => {} } : await decisionStep("decision-claim", () => claimReviewDecision({
     ledgerPath: args.ledgerPath, taskId: task.id, prUrl, digest: decisionDigest, headCheckoutDir: args.headCheckoutDir,
     ...(planLintRetry === undefined ? {} : { planLintRetry }),
@@ -2822,8 +2722,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   let semantic: (boolean | undefined)[] | undefined;
   let semanticClauses: (string | undefined)[] | undefined;
   let reviewerUnable: (string | undefined)[] | undefined;
-  // W1-T2472: planOnlyDiff skips the semantic spawn. judgeReview snapshots floorMet before
-  // semantic downgrades, so the plan verdict still comes from the floor, lint and plan emitter.
+  // W1-T2472: plan-only reviews skip the reviewer and bind on the floor, lint and plan emitter.
   const planOnlySkip = planOnlyDiff(diff);
   if (planOnlySkip) {
     planPhase = true;
@@ -2848,9 +2747,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       reviewDecisionDigest: decisionDigest,
     };
   };
-  // Snapshot the optional mount before entering the async temp-dir callback. Besides making the optional semantic-sweep path type-safe, this keeps the spawn's three
-  // controls visibly sourced from the resolved reviewer mount — the mount-wiring ratchet intentionally checks these exact assignments so a future edit cannot smuggle
-  // hardcoded model/effort/turn values back in.
+  // Capture the mount before the async callback so model, effort and turns stay tied to resolved policy and the mount-wiring assertions.
   const reviewerSpawnMount = args.reviewerMount === undefined ? undefined : {
     model: args.reviewerMount.model,
     effort: args.reviewerMount.effort,
@@ -2939,8 +2836,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     return tryFetchReviewReuseFacts(owner, repo, "main", headSha, compare);
   }))();
   if (planOnlySkip) {
-    // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
-    // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
+    // Record skips explicitly so a ledger query can distinguish them without relying on a missing reviewer row.
     log("review.reviewer.skipped", { reason: "plan-only", criteria: criteria.length });
   }
   if (recordNotesSkip) log("review.reviewer.skipped", { reason: "record-notes", criteria: criteria.length });
@@ -2965,13 +2861,11 @@ export async function runReview(host: ReviewCommandHost, args: {
           node_modules_source: snapshot.dependencySource,
           origin_main: snapshot.originMain,
         });
-        const evidencePath = join(snapshot.cwd, ".git", "rmd-review-input.json");
-        writeFileSync(evidencePath, JSON.stringify({
+        const evidencePath = writeMaterializedReviewEvidence(snapshot.cwd, "input", {
           headSha, diff, report, reportIsSubstitute: args.reportIsSubstitute === true,
           ...(args.implementationReport === undefined ? {} : { implementationReport: args.implementationReport }),
-        }), { mode: 0o600 });
-        const proofEvidencePath = join(snapshot.cwd, ".git", "rmd-review-proofs.json");
-        writeFileSync(proofEvidencePath, JSON.stringify({
+        });
+        const proofEvidencePath = writeMaterializedReviewEvidence(snapshot.cwd, "proofs", {
           headSha, phase: "pre-semantic", mergeVerdict: false,
           baseProvided: args.baseCheckoutDir !== undefined, baseIsCheckout: args.baseIsCheckout === true,
           executions: proofExecutions().map(({ cwd, ...execution }) => ({ ...execution,
@@ -2979,9 +2873,8 @@ export async function runReview(host: ReviewCommandHost, args: {
           capped: preliminaryProofs!.capped, floorDegraded: preliminaryProofs!.floorDegraded,
           criteria: preliminaryProofs!.criteria.map((criterion, index) => ({ index: index + 1,
             proof: criterion.proof, proof_exec: criterion.proof_exec, floorMet: criterion.floorMet, reason: criterion.reason })),
-        }), { mode: 0o600 });
-        // W1-T15816: a config that declares a preview surface gets base/head screenshots of the touched routes, stored
-        // beside the review input; any other config yields undefined and the prompt is unchanged. Never throws.
+        });
+        // W1-T15816: a configured preview supplies touched-route base/head screenshots. Without a preview the prompt stays unchanged.
         const visualEvidence = await reviewVisualEvidence({
           diff, config: args.config, outDir: join(snapshot.cwd, ".git", "rmd-review-visual"),
           headCheckoutDir: args.headCheckoutDir, baseCheckoutDir: args.baseCheckoutDir,
@@ -3014,8 +2907,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerClockBoundMs =
           host.reviewerClockBoundMs(args.reviewerClockBoundMs);
         const reviewerClockBound = { clockBound: { boundMs: reviewerClockBoundMs } };
-        // PR-21708: each duration-tail stop already withheld at this PR, head and input doubles the tail bound (none is armed
-        // once it reaches the clock bound), so a large change's repeat review gets room to finish instead of holding.
+        // PR-21708: double the tail bound for each prior stop on this PR, head and input. Disable the tail before it competes with the clock bound.
         const shadowIncomplete = reviewerShadowStep("review.semantic_incomplete", true);
         const tailHistory = await reviewerTailHistory(args.ledgerPath, reviewerHistory, prUrl,
           reviewerTailHistorySteps(shadowIncomplete, REVIEW_RECORDED_STEP), { prCreatedAt, signal });
@@ -5469,12 +5361,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         onUnreadLive: () => { claimHeld = "the action-time review ledger could not be read"; },
       });
       const hasClaim = claimLedger.some(row => row.step === "review.pending_posted");
-      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+      const readFresh: GhApiFetcher = deps.fetchPendingStatus ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }));
       // W1-T18515: a claim made on another machine leaves no row here, so the status is read fresh without one too.
       const checkedStatus = hasClaim ? await readBoundPendingClaimStatus(owner, repo, view.headRefOid, readFresh)
         : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
         : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
+      let initialStatus = checkedStatus;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,
         repo,
@@ -5490,7 +5383,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         standDownOnMovedHead: true,
         // The command's own start: a pass that arrives while the first GitHub read waits its turn is a fresh one.
         keepPassPosted: { sinceMs: noPassWhenChosen === true ? 0 : commandStartedAt, trusted: () => passRecordedOnGitHub(view.url, view.headRefOid, inputDigest, deps.readReviewEvidenceRecord) },
-        fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
+        fetchStatus: checkedStatus === undefined ? undefined : (args) => {
+          const bound = initialStatus;
+          initialStatus = undefined;
+          return bound === undefined ? readFresh(args) : bound.combined;
+        },
       });
       claimPosted = claim?.posted === true;
       if (claim?.outbox !== undefined) keptVerdict = claim;

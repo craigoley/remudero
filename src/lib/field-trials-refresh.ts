@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendLedger } from "./ledger.js";
 import { ghIssueGateway, tryEscalate, type IssueGateway } from "./escalate.js";
@@ -131,7 +131,11 @@ function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: s
 export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: string; asOf: string; scriptBlob: string;
   steps: readonly RefreshStep[]; snapshotAsOf: string | null; priorSnapshotAsOf?: string | null; issues?: IssueGateway;
   caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome; incompleteSources?: readonly IncompleteSource[] }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
-  const path = join(input.outDir, "field-trials-refresh-v1.json");
+  const configuredDir = resolve(input.outDir);
+  const directory = lstatSync(configuredDir);
+  if (!directory.isDirectory()) throw new Error("field trials snapshot directory must be a real directory");
+  const snapshotDir = realpathSync(configuredDir);
+  const path = join(snapshotDir, "field-trials-refresh-v1.json");
   const { prior, error } = previousRefresh(path);
   const lastGood = prior.lastGoodSnapshotAsOf === undefined ? input.priorSnapshotAsOf ?? null : prior.lastGoodSnapshotAsOf;
   const result = refreshSection(input.steps, input.scriptBlob, input.snapshotAsOf, lastGood);
@@ -215,9 +219,14 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
   // none of that work.
   const cost = input.snapshotAsOf === null ? {} : { ...processCpu(), elapsedMs: Math.round(process.uptime() * 1_000) };
   appendLedger(input.ledgerPath, { run_id: runId, task_id: "field-trials-refresh", step: FIELD_TRIALS_REFRESH_STEP, asOf: input.asOf, ...result, ...cost });
-  const temp = `${path}.${randomUUID()}.tmp`;
+  const current = lstatSync(snapshotDir);
+  if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino) {
+    throw new Error("field trials snapshot directory changed");
+  }
+  const temp = join(snapshotDir, `.field-trials-refresh-${randomUUID()}.tmp`);
+  const fd = openSync(temp, "wx", 0o600);
   try {
-    writeFileSync(temp, JSON.stringify(result) + "\n", { mode: 0o600 });
+    try { writeFileSync(fd, JSON.stringify(result) + "\n"); } finally { closeSync(fd); }
     renameSync(temp, path);
   } finally { rmSync(temp, { force: true }); }
   return result;

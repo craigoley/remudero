@@ -8,7 +8,8 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -99,7 +100,8 @@ test("W1-T12227 criterion 2: the run child's detached review on a stale reading 
 async function childReview(own: () => ReviewerCodeFreshness, extra: string[] = []) {
   const root = makeTempDir("t12227-child");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-  const exitFile = join(root, "cause");
+  const exitDir = mkdtempSync(join(tmpdir(), "rmd-review-exit-"));
+  const exitFile = join(exitDir, "cause");
   const seen = { pending: 0, reviewed: 0, admission: undefined as unknown };
   const originalLog = console.log;
   console.log = () => {};
@@ -124,6 +126,7 @@ async function childReview(own: () => ReviewerCodeFreshness, extra: string[] = [
   } finally {
     console.log = originalLog;
     rmSync(root, { recursive: true, force: true });
+    rmSync(exitDir, { recursive: true, force: true });
   }
 }
 
