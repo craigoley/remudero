@@ -21,6 +21,8 @@
 # by message, proposal and run before naming a failure.
 # R159: W1-T19560 asks to group ten rows by error, phase, view and timestamp to separate initialization events from
 # persistent failures before one cause is named.
+# R161: W1-T19883 (#25381) says its six rows do not share one mechanism and asks that the timeout and archive-read
+# cohorts be investigated separately.
 id: P103
 title: 'The scout keys a symptom by step name alone, so a merged fix for one cause covers every cause sharing that step'
 status: open

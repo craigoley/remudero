@@ -299,7 +299,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
   const staged = deps.staged();
   const refusals: Array<{ escalation: Escalation; text: string }> = [];
-  const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => void }> = [];
+  const ready: Array<{ input: TaskFileInput; settle: (landed: TaskFilesLandingResult) => Promise<void> }> = [];
   let from: HoldConditionSources = deps;
   for (const { path, shard } of heldQueuedShards([...files].map(([path, file]) => ({ path, text: file.text })))) {
     const conditions = holdConditions(shard);
@@ -355,9 +355,23 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     ready.push({
       input: { relPath: path, content: edited.text, claim: `The hold on ${task} ends because every condition it names is met`,
         proof: `grep: hold_released: "${day} in ${path}` },
-      settle: (landed) => {
+      settle: async (landed) => {
         const refusal = [...landed.refused, ...landed.setAside].find((entry) => entry.path === path);
         const accepted = landed.landed.includes(path) || landed.waiting.includes(path);
+        if (refusal !== undefined && refusal.mainRed !== true) {
+          let current;
+          try {
+            current = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [path] }, (args) => git(at.checkoutDir, args, { maxBuffer: 1 << 26 }));
+          } catch (error) {
+            answer("refused", { reason: refusal.reason, conditions: read, main_read_error: String(error) });
+            reportRefusal(refusal.reason);
+            return;
+          }
+          if (current.files.get(path)?.text !== text) {
+            answer("moved", { reason: refusal.reason, conditions: read });
+            return;
+          }
+        }
         if (refusal !== undefined || !accepted) answer("refused", { reason: refusal?.reason ?? landed.error ?? "the landing staged nothing", conditions: read });
         // A red that main causes, or a failed push, can clear by itself; only the record's own refusal needs its owner.
         if (refusal !== undefined && refusal.mainRed !== true) reportRefusal(refusal.reason);
@@ -368,7 +382,7 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   pass.ready = ready.length;
   if (ready.length > 0) {
     const landed = await deps.land(at, ready.map(({ input }) => input), sha);
-    for (const { settle } of ready) settle(landed);
+    for (const { settle } of ready) await settle(landed);
   }
   for (const { escalation, text } of refusals) await deps.report(escalation, text);
   return pass;

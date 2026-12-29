@@ -9667,6 +9667,8 @@ export const ADDITIVE_REGISTRATION_SURFACES = Object.freeze([
   { path: "src/lib/config-schema.ts", literal: "ENV_REGISTRY" },
   { path: "src/lib/authority.ts", literal: "AUTHORITY_TABLE" },
   { path: "scripts/bound-kind-baseline.json", literal: "grandfathered", format: "json", shrinkOnly: true },
+  // A new ledger reader must be declared here, and no task that adds one listed this file. Review admits the same new rows.
+  { path: "src/lib/ledger-cold-readers.ts", literal: "LEDGER_COLD_READER_REGISTRY", newRowsOnly: "whole new { file, site, cold, reason } rows with plain string values; no declare(...) list gains a name" },
   // W1-T13378: rows added only for the COMMANDS verbs the pull request's own diff adds (prAddedVerbs).
   { path: "scripts/console-parity-ratchet.mjs", literal: "CLI_ONLY", prVerbsOnly: true },
   { path: "scripts/console-parity-baseline.json", literal: "uncoveredVerbs", format: "json", prVerbsOnly: true },
@@ -9682,6 +9684,10 @@ export const VERB_REGISTRATION_PATHS: readonly string[] = ADDITIVE_REGISTRATION_
 /** The lists of old exceptions a pull request may take rows out of, and never add to or edit ({@link isAdditiveRegistrationChange}). */
 export const SHRINKING_LIST_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
   .filter((row) => "shrinkOnly" in row).map((row) => row.path);
+
+/** The registries whose new rows a review also admits outside a task's files: (`review-scope-admission.ts`). */
+export const REVIEW_ADMITTED_ROW_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
+  .filter((row) => "newRowsOnly" in row).map((row) => row.path);
 
 /** `prAddedVerbs` is set only by {@link withPrAddedVerbs} from git, never from a worker's report. */
 export type RegistrationChange = { path: string; before?: string; after?: string; error?: string; prAddedVerbs?: readonly string[] };
@@ -9803,6 +9809,32 @@ function addsOnlyPrVerbs(added: readonly string[], kept: readonly string[], lite
     keys.every((key) => key !== undefined && verbs.includes(key) && !existing.has(key));
 }
 
+/** `file site` of a row that is exactly { file, site, cold, reason }, each a plain string and none blank but `site`; else undefined. */
+function coldReaderRowKey(row: string): string | undefined {
+  const scanner = createScanner(true, undefined, row);
+  if (scanner.scan() !== SyntaxKind.OpenBraceToken) return undefined;
+  const fields = new Map<string, string>();
+  let token = scanner.scan();
+  while (token === SyntaxKind.Identifier) {
+    const name = scanner.getTokenValue();
+    if (fields.has(name) || scanner.scan() !== SyntaxKind.ColonToken || scanner.scan() !== SyntaxKind.StringLiteral) return undefined;
+    fields.set(name, scanner.getTokenValue().trim());
+    token = scanner.scan();
+    if (token === SyntaxKind.CommaToken) token = scanner.scan();
+    else if (token !== SyntaxKind.CloseBraceToken) return undefined;
+  }
+  if (token !== SyntaxKind.CloseBraceToken || scanner.scan() !== SyntaxKind.EndOfFile || fields.size !== 4) return undefined;
+  if (!["file", "cold", "reason"].every((name) => fields.get(name)) || !fields.has("site")) return undefined;
+  return `${fields.get("file")} ${fields.get("site")}`;
+}
+
+/** Every added row is a whole new declaration, and none repeats another or a kept one. The kept rows may have any shape. */
+function addsOnlyNewReaders(added: readonly string[], kept: readonly string[]): boolean {
+  const existing = new Set(kept.map(coldReaderRowKey));
+  const keys = added.map(coldReaderRowKey);
+  return new Set(keys).size === keys.length && keys.every((key) => key !== undefined && !existing.has(key));
+}
+
 /** W1-T5691: preserve every existing row and every byte outside the named literal. */
 export function isAdditiveRegistrationChange(change: RegistrationChange): boolean {
   const surface = ADDITIVE_REGISTRATION_SURFACES.find((row) => row.path === change.path);
@@ -9816,6 +9848,7 @@ export function isAdditiveRegistrationChange(change: RegistrationChange): boolea
   const [smallText, largeText] = shrink ? [change.after, change.before] : [change.before, change.after];
   const added = registrationAdditions(small.rows, large.rows);
   if (added === undefined || added.length === 0 || !registrationSubsequence(smallText.split("\n"), largeText.split("\n"))) return false;
+  if ("newRowsOnly" in surface) return addsOnlyNewReaders(added, small.rows);
   if ("prVerbsOnly" in surface) return addsOnlyPrVerbs(added, small.rows, surface.literal, change.prAddedVerbs);
   const keys = large.rows.map((row) => registrationKey(row, surface.literal));
   return keys.every((key) => key !== undefined) && new Set(keys).size === keys.length;
@@ -14001,12 +14034,9 @@ function judgeLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState"
   return readLiveHeadSha === undefined ? {} : { readLiveHead: async () => readLiveHeadSha(pr) };
 }
 
-/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
-function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
-  { readLiveHead?: () => Promise<string | undefined> } {
-  const read = postRefreshHeadReader(deps);
-  return read === undefined ? {} : { readLiveHead: () => read(pr) };
-}
+/** W1-T16834 — the live head reads a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired.
+ *  W1-T19925: each asks for a fresh answer. A saved one is up to a minute old, and #25351 was closed 24 s after its push. */
+const parkedPrLiveHead = judgeLiveHead;
 
 export interface RefreshAdmissionCandidate {
   pr: OpenPrView;
@@ -14184,7 +14214,7 @@ export const PLAN_REPAIR_STEP = "sweep.plan_repair";
  *  A session's head (`run-unfiled-*`, `run-W1-T*`, `codex/*`) never matches, whoever pushed it.
  *  Exported so a fixture drives its refusing arm directly (W1-T2317's negative-reachability ratchet). */
 export const MACHINE_LANE_HEAD_RE = new RegExp(
-  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\\d+" +
+  "^(?:(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\\d+" +
     "|(?:feedback|decisions|plan-reconcile|ci-learning)-landing(?:-[a-z0-9-]+)?" +
     "|run-(?:TRIAGE|APPROVE)-.+|run-RETRO(?:-.+)?)$",
 );
@@ -14427,7 +14457,7 @@ export function prChangeAlreadyOnMain(prDiff: string, mainText: string): boolean
     (add.length === 0 || carries(add)) && (del.length === 0 || !carries(del)));
 }
 
-const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|hot-file|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\d+$/;
+const GARDEN_PLAN_HEAD_RE = /^(?:knowledge|plan|backlog|gate|test|config|export|ci-friction|selector-shadow|machine-judge|host-resource|flow|flow-remedy|fix-lane|scout|review-replay|queue-judge|redesign|model-adoption)-garden-\d+$/;
 
 function gardenRecordRefusalCandidate(pr: OpenPrView): boolean {
   const names = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
@@ -16501,7 +16531,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     when: (pr) => isCappedArmEscalation(pr),
     blocker: "plan-proof-unrunnable",
     reason: (pr) =>
-      `every required check is green and remudero-review reports ${pr.reviewState === "pending" ? "a capped pending hold" : "success"}, but the verdict ledgered ` +
+      `every required check is green and remudero-review reports ${pr.reviewState === "success" ? "success" : "a capped pending hold"}, but the verdict ledgered ` +
       "for this head is CAPPED (zero proofs executed) with no operator override — so auto-merge " +
       "refuses and no future pass at this head can decide differently. Escalating once rather than " +
       "standing down silently forever: this PR looks mergeable on GitHub and is not. Resolve it by " +
@@ -19200,7 +19230,7 @@ export interface CappedRoutingDiagnosis {
 export function isCappedArmEscalation(pr: Pick<OpenPrView, "checksState" | "reviewState" | "armRefusalIsTerminal"> &
   { reviewCappedPassHeld?: true }): boolean {
   return pr.checksState === "green" && ((pr.reviewState === "success" && pr.armRefusalIsTerminal === true) ||
-    (pr.reviewState === "pending" && pr.reviewCappedPassHeld === true));
+    ((pr.reviewState === "pending" || pr.reviewState === "none") && pr.reviewCappedPassHeld === true));
 }
 
 export function cappedRouteReadsDisposition(
@@ -21798,8 +21828,7 @@ function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
   now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
-  const cappedHeld = cappedPassHeldForInput(view, lines);
-  if (cappedHeld) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
+  if (cappedPassHoldForInput(view, lines) !== undefined) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
     reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined, reviewPendingOwnerPidProven: undefined };
   if (view.reviewCappedPassHeld !== undefined) view = { ...view, reviewCappedPassHeld: undefined };
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
@@ -21832,19 +21861,29 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
- *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
-function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
-  if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
+/** The run's exact-input status receipt supplies the digest omitted by the capped hold. */
+function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, allowMissingStatus = false): Record<string, unknown> | undefined {
+  const missingStatus = pr.reviewState === "none" && pr.rollupUnreadable !== true && allowMissingStatus;
+  const awaitingChecks = pr.reviewState === "none" && pr.checksState === "pending";
+  if (pr.reviewInputDigest === undefined || !(pr.reviewState === "pending" || missingStatus || awaitingChecks)) return undefined;
   const key = reviewOutcomeTaskIdFor(pr);
-  if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
-  const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
-    reviewRowNamesPr(row, key, pr.prUrl) && row.head_sha === pr.headSha && row.review_input_digest === pr.reviewInputDigest);
-  if (newest === undefined || typeof newest.run_id !== "string" ||
-      (newest.step === "review.posted" && newest.state !== "pending")) return false;
-  return lines.some(row => row.step === "review.capped_pass_held" && row.run_id === newest.run_id &&
-    row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
+  if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return undefined;
+  const namesHead = (row: Record<string, unknown>) => row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const post = lines[i]!;
+    if ((post.step !== "review.posted" && post.step !== "review.pending_posted") ||
+        !namesHead(post) || post.review_input_digest !== pr.reviewInputDigest) continue;
+    if (typeof post.run_id !== "string" || (post.step === "review.posted" && post.state !== "pending")) return undefined;
+    const holdIndex = lines.findLastIndex(row => row.step === "review.capped_pass_held" && row.run_id === post.run_id && namesHead(row));
+    const hold = lines[holdIndex];
+    if (hold === undefined || !missingStatus) return hold;
+    if (typeof hold.ts !== "string") return undefined;
+    const matchesAttempt = (row: Record<string, unknown>) => row.run_id === post.run_id && namesHead(row) &&
+      row.attempted_state === "pending" && (row.review_input_digest === undefined || row.review_input_digest === pr.reviewInputDigest);
+    if (lines.slice(holdIndex + 1).some(row => (row.step === "review.post_refused" || row.step === "review.post_failed") && matchesAttempt(row))) continue;
+    return hold;
+  }
+  return undefined;
 }
 
 function completedRefusalRetryView(pr: SweepPrView, prior: PriorActions): SweepPrView {
@@ -24654,7 +24693,7 @@ function nothingFailedRerun(pr: OpenPrView, lines: ReadonlyArray<Record<string, 
   const asked = lines.findIndex((row) => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN && row.review_key === reviewKey);
   if (asked < 0) return "none";
   const after = lines.slice(asked + 1);
-  return cappedPassHeldForInput(pr, after) || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
+  return cappedPassHoldForInput(pr, after) !== undefined || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
 }
 
 /** A refusal blocks only the exact attempted head and red set, never a newly observed defect.
@@ -27583,7 +27622,9 @@ export function createSweepFixAdmissionController(input: {
       // W1-T13879: With no reservation, admit one fix at its typical peak beside live fixes if the host reads calm.
       // Charge each live fix's measured resident memory again to reserve that much growth. Check host calm last.
       const liveFixMib = live.fix.reduce((sum, mib) => sum + mib, 0);
-      if (charge.headroomMib - charge.reviewChargeMib - liveFixMib - charge.fixTypicalMib >= 0 && fixMemoryCalm(live)) {
+      // The child's RSS is already in host pressure; swapped pages still need room to return.
+      const typicalRemainingMib = Math.max(0, charge.fixTypicalMib - ownResidentMib) + ownSwapMib;
+      if (charge.headroomMib - charge.reviewChargeMib - liveFixMib - typicalRemainingMib >= 0 && fixMemoryCalm(live)) {
         charge.admissionRung = "typical-beside-live";
         charge.liveFixResidentMib = liveFixMib;
       }
@@ -32225,9 +32266,13 @@ async function runSweepPinned(
     if (pr.planResequenceHeld !== undefined) {
       log("sweep.plan_resequence_close.held", { pr_number: pr.prNumber, task_id: pr.taskId, reason: pr.planResequenceHeld });
     }
-    // W1-T12994/W1-T13706: a delivered failure settles a view that reads pending or none, before anything reads the review state.
-    const settledView = reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
-      ledgerLines, reviewOutcomeKeyForPr(pr));
+    // Settle a stale review reading before deriving its disposition.
+    const cappedHold = pr.reviewState === "none" && pr.rollupUnreadable !== true
+      ? cappedPassHoldForInput(pr, ledgerLines, true) : undefined;
+    const settledView = typeof cappedHold?.ts === "string"
+      ? { view: { ...pr, reviewState: "pending" as const }, basis: "capped-hold-without-status", deliveredAt: cappedHold.ts }
+      : reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
+        ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
     pr = reviewAttemptsSettledFromDeliveredSuccess(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)), ledgerLines) ?? pr;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
@@ -32796,7 +32841,8 @@ async function runSweepPinned(
     const refreshOnly = sloRungDecision?.rung === "refresh" && !refreshRefused;
     const sloLadderDue = sloRungDue && (!nothingFailed || refreshOnly);
     // The remedy that runs the PR's review again takes it instead: at once when its review ran no proof, else when a rung is due.
-    const noFailureRemedyDue = nothingFailed && !sloLadderDue && (isCappedArmEscalation(pr) || sloRungDue);
+    const cappedHoldSettled = derived.blocker === "plan-proof-unrunnable" && settledView?.basis === "capped-hold-without-status";
+    const noFailureRemedyDue = nothingFailed && !cappedHoldSettled && !sloLadderDue && (isCappedArmEscalation(pr) || sloRungDue);
     if (inheritedMergeState) {
       reason =
         `${reason} — mergeability unread this pass; inherited last known "${inheritedMergeState.state}" ` +
@@ -36743,7 +36789,7 @@ async function runSweepPinned(
                     headSha: pr.headSha, currentRed: redCheckNames(pr), ledger: ledgerLines });
                   ({ reason, question } = renderFixProgressEscalation(pr, reason, input));
                 }
-                const remedied = await remedyInsteadOfEscalation("clarification");
+                const remedied = cappedHoldSettled ? undefined : await remedyInsteadOfEscalation("clarification");
                 if (remedied !== undefined) {
                   acted = false;
                   standDownReason = remedied;
@@ -41810,7 +41856,7 @@ function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: numb
       pr.requiredContextsUnreadable !== true && pr.isPlanFiling !== true && pr.isDraft !== true &&
       (pr.unmetCriteria?.length ?? 0) === 0) return true;
   // The one re-run W1-T18106 asked for: a light pass picks its reviews before that remedy names one, as above.
-  if (disposition === "blocked-ambiguous" && isCappedArmEscalation(pr) && nothingFailedAt(pr) && pr.isPlanFiling !== true && pr.isDraft !== true) {
+  if (disposition === "blocked-ambiguous" && pr.reviewState !== "none" && isCappedArmEscalation(pr) && nothingFailedAt(pr) && pr.isPlanFiling !== true && pr.isDraft !== true) {
     return nothingFailedRerun(pr, lines, reviewOutcomeKeyForPr(pr)) === "asked";
   }
   if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;

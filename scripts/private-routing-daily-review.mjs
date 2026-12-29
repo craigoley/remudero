@@ -67,7 +67,7 @@ function sameCorpus(before, after, liveBefore, stateDir) {
 
 function reportReads(row, time, windowStart) {
   const step = String(row.step);
-  return ["worker.assignment", "verdict.merged", "fix.dispatch"].includes(step)
+  return ["worker.assignment", "verdict.merged", "fix.dispatch", "fix.remedy_path_execution"].includes(step)
     || row.selection_assignment_id && (step === "worker.attempt" || step === "verdict" || step.endsWith(".done"))
     || time >= windowStart && (REVIEW_FLOW_STEPS.includes(step) || step === "ci_learning_cadence.ran"
       || step === "ci_learning_cadence.run_failed" || step === "sweep.update_branch.pending_guard"
@@ -277,12 +277,13 @@ export async function dailyRoutingReview({ sources, outDir, asOf = systemClock.i
           tasks: report.arms.map((arm) => ({ arm: arm.arm, added: arm.tasks - (prior.arms.find((item) => item.arm === arm.arm)?.tasks ?? 0) })) } : null };
     });
     const windowStart = fixedClock(Date.parse(asOf) - DAY).iso();
-    const reviewFlow = observeReviewFlow(rows, asOf, windowStart);
+    const reviewFlow = observeReviewFlow(rows, asOf, windowStart, quality.state === "observed");
     const learningRows = rows.filter(row => Date.parse(row.ts) >= Date.parse(windowStart));
     const lastCiLearning = learningRows.filter(row => row.step === "ci_learning_cadence.ran")
       .sort((a, b) => a.ts.localeCompare(b.ts)).at(-1);
     const validCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
     const selfImprovement = { windowStart, sourceComplete: false, efficacyClaim: "none",
+      componentExecution: reviewFlow.componentExecution,
       ciRefreshDeferrals: observeCiRefreshDeferrals(learningRows, asOf, windowStart),
       ciLearning: lastCiLearning ? { at: lastCiLearning.ts, status: lastCiLearning.status ?? null,
         filed: validCount(lastCiLearning.filed), refused: validCount(lastCiLearning.refused),

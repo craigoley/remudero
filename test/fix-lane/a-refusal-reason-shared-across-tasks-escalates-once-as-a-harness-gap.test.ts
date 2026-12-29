@@ -256,6 +256,54 @@ test("the pass watermark excludes already measured reports while retaining new r
   assert.equal(f.prompts.length, 1);
 });
 
+test("a pass whose judge failed leaves its reports for the next pass", async t => {
+  const f = fixture();
+  const answer = f.ports.judge;
+  f.ports.judge = async () => { throw new Error("judge mount unavailable"); };
+  const failed = await f.run();
+  assert.equal(failed.status, "refused");
+  f.rows.push({ step: "measurement_cadence.ran", ts: iso(-100), refusal_clusters: failed });
+  f.ports.judge = answer;
+  const next = await f.run();
+  assert.equal(next.taskCount, 3, "the reports the failed pass never grouped are judged");
+  assert.deepEqual(f.opened.map(e => e.summary), ["shared refusal harness gap: the worker tool is unavailable"]);
+  // Once a pass has judged them, a later failure does not bring them back.
+  f.rows.push({ step: "measurement_cadence.ran", ts: iso(-90), refusal_clusters: next },
+    { step: "measurement_cadence.ran", ts: iso(-80), refusal_clusters: failed });
+  assert.equal((await f.run()).taskCount, 0);
+
+  // The shipped reader folds every pass into one row: stamped with the newest measured pass, holding every pass's hold ids.
+  const stateDir = join(scratch(t), "state");
+  mkdirSync(stateDir);
+  const passes = async (...rows: Row[]) => {
+    writeFileSync(join(stateDir, "ledger.ndjson"), rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+    return (await refusalClusterPorts(stateDir, stateDir, now.getTime() - windowMs).rows()).filter(r => r.step === "measurement_cadence.ran");
+  };
+  const pass = (offset: number, status: string, id: string): Row =>
+    ({ step: "measurement_cadence.ran", ts: iso(offset), refusal_clusters: { status, holdEscalatedIds: [id] } });
+  assert.deepEqual(await passes(pass(-200, "measured", "held-before"), pass(-100, "refused", "held-now")),
+    [{ step: "measurement_cadence.ran", ts: iso(-200), refusal_clusters: { holdEscalatedIds: ["held-before", "held-now"] } }]);
+  assert.deepEqual(await passes(pass(-200, "refused", "held-before"), pass(-100, "refused", "held-now")),
+    [{ step: "measurement_cadence.ran", ts: iso(-100), refusal_clusters: { status: "refused", holdEscalatedIds: ["held-before", "held-now"] } }]);
+});
+
+test("hold ids a failed pass escalated are not asked for again", async () => {
+  const held = holdHistory();
+  const f = fixture(held.rows, [], held.shards);
+  const escalate = f.ports.escalate;
+  let asked = 0;
+  f.ports.escalate = async e => { if (++asked === 2) throw new Error("issue write failed"); return escalate(e); };
+  const failed = await f.run();
+  assert.equal(failed.status, "refused");
+  assert.ok(failed.holdEscalatedIds.length > 0, "the first escalation was filed before the pass failed");
+  f.rows.push({ step: "measurement_cadence.ran", ts: iso(-100), refusal_clusters: failed });
+  f.ports.escalate = escalate;
+  f.opened.length = 0;
+  await f.run();
+  assert.ok(f.opened.length > 0, "the holds the failed pass did not reach are asked for");
+  for (const id of failed.holdEscalatedIds) assert.equal(f.opened.some(e => e.detail.includes(`<!-- hold-age:${id} -->`)), false);
+});
+
 const holdRows: Row[] = [
   { step: "dispatch.circuit_broken", task_id: "W1-T7", run_id: "r-1", ts: iso(-9000) },
   { step: "run.start", task_id: "W1-T7", run_id: "r-2", ts: iso(-8000) },

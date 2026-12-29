@@ -13,6 +13,8 @@
 # Its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R156: W1-T18640's fix round on #24936 asks that the assertion-removed refusal quote the removed assertions, because a worker
 # without a shell cannot restore them from counts alone, and that the test be restored from the pushed head first.
+# R161: W1-T8266's fix round (#25389) rebuilt a helper line without git access and asks that
+# test/the-sre-lane-evaluates-fleet-flow-detectors.test.ts be compared with origin/main.
 id: P99
 title: 'A shell-less fix round rewrites a test whose base text it cannot read, so an assertion it drops is invisible to it'
 status: open

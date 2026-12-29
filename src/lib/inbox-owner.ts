@@ -115,7 +115,6 @@ const SENDER_NAMES: Readonly<Record<string, string>> = {
   flow: "Flow gardener",
   "flow-remedy": "Flow-remedy gardener",
   "selector-shadow": "Selector-shadow gardener",
-  "hot-file": "Hot-file gardener",
   "host-resource": "Host-resource gardener",
   "evidence-coverage": "Evidence-coverage gardener",
   plan: "Plan gardener",

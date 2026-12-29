@@ -2,6 +2,8 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (18) by R161): prescribe only verbs the worker environment can run, or have the harness run
+# them and inject the result.
 # R123: W1-T15816, W1-T16242, W1-T16238, W1-T16299, W1-T16295 and W1-T15495 report tsx IPC EPERM or no shell.
 # R125: W1-T15795's fix rounds report no shell, no git and `rmd` absent across five rounds; W1-T16629, W1-T13375,
 # W1-T16050 and W1-T13558 report tsx IPC refused; W1-T16388 ended no_pr behind the shared `gh` cooldown.
@@ -26,6 +28,8 @@
 # asks for a localhost regression with network permission. The falsifier does not match; no discharge is claimed.
 # R159: W1-T10053 (#25131) could not run git, comment-load-signal or source-size-ratchet (NOT MEASURED); W1-T16434 (#25132)
 # could not run the census precheck or either ratchet; W1-T10374 and W1-T10735 could not finish typecheck or loopback suites.
+# R161: W1-T11977 (#25353) twice could not run a suite that needs localhost, and W1-T18480 (#25393) had no harness
+# census checks.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open
