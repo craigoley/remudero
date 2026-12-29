@@ -89,6 +89,7 @@ import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowRead
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
+import { startSpawnHelper, type SpawnHelper } from "./spawn-helper.js";
 import { forkWorkerEntry, startWorker, type WorkerEntryFork } from "./child-entry-argv.js";
 import { createThreadProfileResponder, READ_MODEL_THREAD_PROFILE_MESSAGE } from "./serve-thread-profile.js";
 const READ_MODEL_WORKER_KIND = "remudero-read-model" as const;
@@ -1006,6 +1007,8 @@ export function childOracle(opts: {
   log: (step: string, extra: Record<string, unknown>) => void;
   clock?: Clock;
   fork?: typeof forkWorkerEntry;
+  spawnHelper?: SpawnHelper;
+  helperReason?: string;
   /** W1-T10290: the node flags each child starts with beside its heap ceiling; absent, V8's default growth factor. */
   heapArgs?: readonly string[];
 }): ReadModelOracle {
@@ -1022,7 +1025,7 @@ export function childOracle(opts: {
       try {
         launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_ORACLE_CHILD_ARG, opts.escalationRepository ?? ""],
           { execArgv, serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] },
-          { override: opts.workerUrl });
+          { override: opts.workerUrl, helper: opts.spawnHelper });
       } catch (error) {
         const message = String((error as Error)?.message ?? error);
         opts.log("read_model.oracle_failed", { error: message });
@@ -1044,6 +1047,7 @@ export function childOracle(opts: {
           instance: request.instance, outcome: !answer ? "died" : answer.result?.ok ? "ok" : "failed", code, signal, entry: launched.kind,
           spawn_sync_ms: Math.round(launched.spawnSyncMs * 10) / 10, ready_ms: readyMs ?? null, wall_ms: clock.now() - started,
           child_max_rss_bytes: answer?.maxRssBytes ?? null, node_args: execArgv,
+          via: launched.via ?? "direct", ...(launched.reason || opts.helperReason ? { reason: launched.reason ?? opts.helperReason } : {}),
         });
       };
       child.on("message", (msg: OracleChildMessage) => {
@@ -3508,6 +3512,13 @@ export function runReadModelWorker(
   let dailyOwnershipIdentity: string | undefined;
   let readHomeLeaseIdentity: (() => string | undefined) | undefined;
   const log = readModelWorkerLog((message) => port.postMessage(message), false);
+  // Oracle routing is opt-in pending the operator's measurements; this helper belongs to this worker generation.
+  let spawnHelper: SpawnHelper | undefined;
+  let helperReason = "helper_not_enabled";
+  if (process.env.RMD_SPAWN_HELPER === "on") {
+    try { spawnHelper = startSpawnHelper({ log: (step, extra) => log(step, extra ?? {}) }); }
+    catch (error) { /* Reason: startup failure keeps oracle slices direct and names the failure on their rows. */ helperReason = `helper_start_failed: ${String((error as Error)?.message ?? error)}`; }
+  }
   setLedgerMemoRetentionContext({ thread: "projector", log, instances: data.instances });
   const holder = randomUUID();
   const views = threadViews({
@@ -3561,7 +3572,7 @@ export function runReadModelWorker(
     catch (error) { log("read_model.daily_publication_refused", { reason: String((error as Error).message).slice(0, 2048) }); }
   } });
   // C5: one short-lived child per slice, so a slice's memory leaves serve when it is done.
-  const oracleRunner = childOracle({ ...(data.escalationRepository ? { escalationRepository: data.escalationRepository } : {}), ...(data.childHeapArgs ? { heapArgs: data.childHeapArgs } : {}), log });
+  const oracleRunner = childOracle({ spawnHelper, ...(spawnHelper ? {} : { helperReason }), ...(data.escalationRepository ? { escalationRepository: data.escalationRepository } : {}), ...(data.childHeapArgs ? { heapArgs: data.childHeapArgs } : {}), log });
   const ticker = createReadModelTicker({
     stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, clock, holder, stopRequested, post, views: [], oracleRunner,
     integrityCheck: threadIntegrityCheck(), ...(escalation ? { escalation } : {}),
@@ -3577,6 +3588,7 @@ export function runReadModelWorker(
     slowLane?.close();
     views.close();
     const released = ticker.release();
+    spawnHelper?.stop();
     port.postMessage({ type: "log", step: "read_model.stopped", extra: { released } } satisfies ReadModelWorkerMessage);
     Atomics.store(signal, 1, 1);
     Atomics.notify(signal, 1);
@@ -3780,6 +3792,8 @@ export interface ReadModelWorkerOptions {
   stopWaitMs?: number;
   /** W1-T13205: forks the child entry; defaults to {@link forkWorkerEntry}. */
   fork?: typeof forkWorkerEntry;
+  spawnHelper?: SpawnHelper;
+  helperReason?: string;
   workerUrl?: URL;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   escalationRepository?: string;

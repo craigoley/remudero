@@ -97,7 +97,7 @@ import { holdReviewOfHead, isDispatchedRunBranch } from "../../lib/sweep.js";
 import { headLacksOwnTaskRecord, OWN_TASK_RECORD_MISSING_CAUSE } from "../../lib/sweep.js";
 import { readRuntimeImageSha, REVIEW_REQUEUED_STEP, reviewerImageDecisionDigest } from "../../lib/sweep.js";
 import { REVIEW_RUN_SETTLED_STEPS, REVIEWER_START_FAILED_OUTCOME, withheldEvaluatorsForInput } from "../../lib/sweep.js";
-import { ghJson, renderWorkerSettings, cashDivertSpawnFields, readClaudeProviderCapacity, spawnWorker, workerHeadroomTiming, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
+import { ghJson, renderWorkerSettings, cashDivertSpawnFields, cashPinSpawnFields, readClaudeProviderCapacity, spawnWorker, workerHeadroomTiming, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
 import { codexManagedDenyReadPaths, underManagedDenyRead } from "../../lib/codex-prompt-only-cwd.js";
 import { engineModules, listEngines, workerWritableRoots } from "../../lib/engine-tree.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
@@ -3150,6 +3150,7 @@ export async function runReview(host: ReviewCommandHost, args: {
               tools: SPECIALIST_TOOLS, sandboxIntent: "disposable-review", sandboxReadRoots: snapshot.dependencyReadRoots,
               // REVIEW-CASH-DIVERT: cashDivertSpawnFields supplies the tool surface the auction needs.
               ...cashDivertSpawnFields("review"),
+              ...cashPinSpawnFields("review", args.shadow === true ? reviewerSpawnMount! : {}),
               runId: args.runId,
               taskId: task.id,
               // Reviews are admission-gating work. Give the advisory worker the same idle-activity watchdog as dispatch workers so a provider/SDK stall cannot hold the

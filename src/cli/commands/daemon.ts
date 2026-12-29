@@ -18,7 +18,7 @@ import { maintenanceRetryDueAt, repositoryMaintenanceRunning } from "../../lib/o
 import { startedProcessStillRunning } from "../../lib/started-processes.js";
 import { GATEWAY_FETCH_TIMEOUT_MS, setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { productionDispatchBreakJudge, productionFixProgressJudge } from "../../lib/sweep.js";
-import { ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
+import { requireGhVersion, ghExec, ghJsonAsync, ghTextAsync, githubInstallationBudget, takeGithubBudgetThrottles } from "../../lib/github-transport.js";
 import type { InstallationBudgetThreadInput } from "../../lib/github-installation-budget.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "../../lib/installation-budget-start.js";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -2087,6 +2087,7 @@ export async function daemonCommand(
     writeSyncLine(2, "rmd daemon: --shadow-ops-catalog takes <owner>/<name>\n" + USAGE);
     return 2;
   }
+  await requireGhVersion();
   const allowStale = rest.includes("--allow-stale");
   const maxIdx = rest.indexOf("--max");
   const pollIdx = rest.indexOf("--poll-ms");

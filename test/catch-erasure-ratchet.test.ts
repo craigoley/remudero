@@ -57,7 +57,7 @@ const GIT_ENV = {
 const SRC_TS_RE = /^src\/.*\.ts$/;
 
 function trackedSrcFiles(root: string): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 });
   return listing
     .split("\n")
     .filter(Boolean)

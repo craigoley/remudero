@@ -1458,12 +1458,23 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       keepTrialRow(trials, row, nowIso);
       if (String(row.ts) < sinceIso) return false;
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
-      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskWeekRow(row);
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || row.step === "gardener_overseer.effect_verdict" || isRiskWeekRow(row);
     },
   });
+  const gardenerFixCounts = new Map<string, { helped: number; didNot: number }>();
+  for (const row of read.lines) {
+    if (row.step !== "gardener_overseer.effect_verdict" || typeof row.gardener !== "string") continue;
+    const counts = gardenerFixCounts.get(row.gardener) ?? { helped: 0, didNot: 0 };
+    if (row.verdict === "credit") counts.helped += 1;
+    else if (row.verdict === "debit") counts.didNot += 1;
+    gardenerFixCounts.set(row.gardener, counts);
+  }
+  const gardenerFixLine = gardenerFixCounts.size === 0
+    ? "gardener fixes measured this week: none"
+    : `gardener fixes measured this week: ${[...gardenerFixCounts].sort(([a], [b]) => a.localeCompare(b)).map(([gardener, counts]) => `${gardener} ${counts.helped} helped, ${counts.didNot} did not`).join("; ")}`;
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
+    if (row.step === "gardener_overseer.effect_verdict" || isRiskWeekRow(row) || typeof row.run_id !== "string") continue;
     const runId = row.run_id;
     if (row.step === "fix.done") {
       const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
@@ -1494,7 +1505,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   });
   // A week without a run or a session still says what the safety judge did.
   if (runs.size === 0 && sessionIds.size === 0) {
-    const lines = [...riskLines, ...trialLines()];
+    const lines = [...riskLines, ...(gardenerFixCounts.size > 0 ? [gardenerFixLine] : []), ...trialLines()];
     return { lines, measured: lines.length > 0 };
   }
   const tracked = trials.flatMap(({ state }) => state?.builds ?? []); // a build may be in two trials
@@ -1517,6 +1528,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
       ...riskLines,
+      gardenerFixLine,
       ...trialLines(),
     ],
     measured: true,

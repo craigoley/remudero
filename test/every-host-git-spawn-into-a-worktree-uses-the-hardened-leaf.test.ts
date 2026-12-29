@@ -190,7 +190,7 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/onboard/inventory.ts": { count: 1, reason: "CHECKOUT: parseOwnerRepoFromRemoteUrl reads an onboarded repo (-C targetDir)" },
   "src/lib/onboard/synthesize.ts": { count: 1, reason: "CHECKOUT: draftPlanUntilClean runs git in the onboarded checkout (cwd)" },
   "src/lib/operator-sync.ts": { count: 1, reason: "CHECKOUT: defaultGit runs in the operator checkout (-C repoDir)" },
-  "src/lib/opportunity-intake.ts": { count: 1, reason: "CHECKOUT: opportunityIntakePortsOver reads the workspace root (-C ws.root)" },
+  "src/lib/opportunity-intake.ts": { count: 1, reason: "CHECKOUT: githubRepoSlugOfCheckout reads origin in the managed checkout (-C root)" },
   "src/lib/owner-repo.ts": { count: 3, reason: "CHECKOUT: resolveOwnerRepoAt(Async)/gitFailureReason read a checkout's origin (-C root)" },
   "src/lib/panel-graph.ts": { count: 1, reason: "CHECKOUT: replyRefusal reads the repo root (-C root)" },
   "src/lib/plan-gardener.ts": { count: 4, reason: "CHECKOUT: the plan gardener's origin/main reads at the repo root" },
