@@ -5029,6 +5029,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     body,
     view.headRefName,
     reviewPlanOnlyFiling,
+    view.number,
   );
   let reviewKey = reviewLedgerKeyFor(taskId, view.number);
   // W1-T10269: a shadow review publishes nothing and its rows are renamed; every terminal row names the judging code's sha.
