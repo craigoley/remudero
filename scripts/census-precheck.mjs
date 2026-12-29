@@ -1611,6 +1611,34 @@ function stepTrigger(input) {
     addsLiteral(input, STEP_LITERAL_RE, 2);
 }
 
+/** W1-T19926: what test/every-live-ledger-decision-step-survives-rotation.test.ts reads of one source: each ledger step
+ *  read, and each reader that opens the archives, with its top-level declaration. A quoted `row.step === "x"` is stepTrigger's. */
+const STEP_CENSUS = "test/every-live-ledger-decision-step-survives-rotation.test.ts";
+const TOP_LEVEL_RE = /^(?:export\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([\w$]+)/gm;
+const STEP_READ_RE = new RegExp([
+  /(?<![\w$.]|typeof\s)step\s*[!=]==\s*["'][^"']+["']/, /\bstep\s*[!=]==\s*(?:[\w$]+\.)?[A-Z][A-Z0-9_]{2,}\b/,
+  /\bcase\s+(?:"[^"]+"|[A-Z][A-Z0-9_]{2,})\s*:/,
+  /\b(?:\w*LedgerUnion\w*|ledgerRowsFor(?:Sync)?|createFixRoundUnionReader|createEscalationTriageHistoryReader|ledgerRotationEntries)(?=\s*[(),;])/,
+].map((re) => re.source).join("|"), "g");
+
+function stepReads(text) {
+  const source = String(text ?? "").replace(/^import [\s\S]*?;$|^\s*(?:\*|\/\*|\/\/).*$/gm, "");
+  const owners = [...source.matchAll(TOP_LEVEL_RE)];
+  const switches = /switch\s*\([^)\n]*\bstep\s*\)/.test(source);
+  return new Set([...source.matchAll(STEP_READ_RE)].filter(([read]) => switches || !read.startsWith("case"))
+    .map((m) => `${owners.findLast((d) => d.index <= m.index)?.[1]}: ${m[0]}`));
+}
+
+/** Both sides matter: a read that goes, or moves to a new name, leaves an entry of the suite that is no longer true. */
+function stepReadTrigger({ changed, readHead, readBase }) {
+  if (typeof readHead !== "function" || typeof readBase !== "function") return false;
+  return changed.some((path) => {
+    if (path === STEP_CENSUS || path === "src/lib/ledger.ts") return true;
+    if (!/^src\/.+\.ts$/.test(path)) return false;
+    return stepReads(readHead(path)).symmetricDifference(stepReads(readBase(path))).size > 0;
+  }) && readHead(STEP_CENSUS) != null; // A fixture tree that never had the suite starts no child.
+}
+
 /** W1-T5882: a changed src/, scripts/ or bin/ file that adds a nested `node --test` argv or hands a Worker
  *  process.execArgv — the two Node 24 behaviours test/node-24-runtime-compatibility.test.ts guards. */
 const NODE24_RUNTIME_RE = /(["'])--test\1|execArgv:\s*process\.execArgv/g;
@@ -1860,6 +1888,10 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T19926: three pull requests in one week read a ledger step that rotation does not retain, and heard it from CI.
+  { testFile: "test/every-live-ledger-decision-step-survives-rotation.test.ts", trigger: stepReadTrigger,
+    remedy: "name the step in DECISION_RELEVANT_LEDGER_STEPS (src/lib/ledger.ts) when a decision reads it from the live file, " +
+      "else give its reader an EXEMPTIONS entry with its class and reason; remove an entry whose read is gone" },
   { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
     trigger: ({ changed, readHead, readBase }) => {
       // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
