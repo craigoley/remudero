@@ -3,7 +3,7 @@ import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from ".
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope as wrapUntrusted } from "./untrusted-envelope.js";
-import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
+import { withheldBesideTailStops } from "./reviewer-duration-tail.js";
 import { closeRepairTurn, openRepeatReviewHold, repeatReviewEndedRow, repeatReviewHeldRow, repeatReviewHold,
   type RepairLaneView } from "./repeat-review-hold.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
@@ -21525,9 +21525,10 @@ export function reviewWithheldLadder(
   const exhausted = withheld.exclusionUnhonoured ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => evaluated.has(provider)));
   if (!exhausted && tried.length === 0) return undefined;
-  // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
-  // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
-  if (exhausted && onlyDurationTailStops(withheld.attempts)) return undefined;
+  // PR-21708: a duration-tail stop is no evaluation. The next review of the same input doubles its own tail bound (and arms
+  // none at the clock bound), so re-admitting it converges on a verdict. A hold needs two withheld verdicts beside those
+  // stops: W1-T19818, #25228 was held for good after three such stops and its first finished review.
+  if (exhausted && withheldBesideTailStops(withheld.attempts) < 2) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");
   return {
     rung: exhausted ? 4 : 2, attempts: withheld.attempts, excludeProviders: tried,
