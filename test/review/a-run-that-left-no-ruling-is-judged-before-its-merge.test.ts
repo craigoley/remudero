@@ -95,7 +95,7 @@ test("W1-T19747: a judge that was asked and could not answer leaves policy's cho
 
 test("W1-T19747: invariant:only-a-run-branch-of-the-app — hand-made, Dependabot, plan and garden pull requests merge as before", async (t: TestContext) => {
   for (const [authorLogin, headRefName] of [["a-person", BRANCH], ["dependabot[bot]", "dependabot/npm/left-pad"], [APP, "run-unfiled-1798000000000"],
-    [APP, "plan-garden-1798000000000"], [APP, undefined], [undefined, BRANCH]] as const) {
+    [APP, "plan-garden-1798000000000"], [APP, "run-RETRO-1798454851268"], [APP, "run-main-repair-9744a62e5981-1798457983496"], [APP, undefined], [undefined, BRANCH]] as const) {
     const pr = { ...RUN_PR, authorLogin, headRefName } as OpenPrView;
     assert.equal(rulingRule(pr, record), "record");
     const f = fleet(t, HIGH);

@@ -9,14 +9,13 @@
  * while policy says `block`. By default those rulings are recorded and hold nothing. The fleet App's own plan and feedback
  * pull requests stay outside.
  *
- * A pull request the fleet App opened from a task's run branch is a run's work whatever rows it left (W1-T19747). With no
+ * A pull request the fleet App opened from a filed task's run branch is a run's work whatever rows it left (W1-T19747). With no
  * row of the judge at all, its head waits like a handed-off one: the sweep asks the judge, then merges or stops it.
  *
  * A go-ahead holds for a later head that only took main in. Main moves during most waits for a ruling, so asking again at
  * every refresh kept a passed pull request waiting: #24340 was let go three times on 2026-12-26 with one unchanged diff.
  */
 import { statSync } from "node:fs";
-import { isDispatchedRunBranch, RUN_BRANCH_UNFILED_RE } from "./head-shapes.js";
 import { OPENED_OUTSIDE_A_RUN, prUrlKey } from "./ledger-carry.js";
 import { codeRepository } from "./plan.js";
 import { installPolicyPath } from "./policy.js";
@@ -51,6 +50,10 @@ export type RulingRule = OutsideRunMode | "run";
 
 /** The fleet App as REST names it. GitHub allows no brackets in a person's login, so no hand-made pull request carries it. */
 const FLEET_APP_LOGIN = "remudero-fleet[bot]";
+
+/** The branch of a run that builds a filed task. A retro report's (`run-RETRO-…`) and a main repair's (`run-main-repair-…`)
+ *  name no task: the first changes the fleet's own plan, and the repair of a red main waits for no ruling. */
+const FILED_TASK_RUN_BRANCH = /^run-(?:W\d+|[A-Z][A-Z0-9_]*)-T\d+-\d+$/;
 
 let policyRead: { stamp: string; mode: OutsideRunMode | undefined } | undefined;
 
@@ -96,7 +99,7 @@ export function outsideRunMode(
 /** W1-T19747 — {@link outsideRunMode}, or `run` for what the fleet App opened from a filed task's run branch, in every
  *  repository. The branch and the author come from GitHub, so a run that ended before it wrote a row is still known. */
 export function rulingRule(pr: { prUrl: string; authorLogin?: string; headRefName?: string }, modeOf: typeof outsideRunMode = outsideRunMode): RulingRule | undefined {
-  const runs = pr.authorLogin === FLEET_APP_LOGIN && isDispatchedRunBranch(pr.headRefName) && !RUN_BRANCH_UNFILED_RE.test(pr.headRefName ?? "");
+  const runs = pr.authorLogin === FLEET_APP_LOGIN && FILED_TASK_RUN_BRANCH.test(pr.headRefName ?? "");
   return runs ? "run" : modeOf(pr.prUrl, pr.authorLogin);
 }
 
