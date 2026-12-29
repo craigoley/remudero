@@ -52,3 +52,15 @@ test("compare-base rejects a recorded tree object as a base commit", (t) => {
   assert.equal(result.status, 128, result.stderr);
   assert.equal(result.stdout, "");
 });
+
+test("compare-base reports an invalid recorded base and exits with status 1", (t) => {
+  const repo = gitRepo({ scope: t });
+  const worktree = repo.addWorktree(join(repo.dir, "worker"), "worker");
+  const root = worktree.git("rev-parse", "--show-toplevel");
+  recordWorktreeBase(root, "invalid-base");
+
+  const result = compareBase(worktree.dir);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trimEnd(), `compare-base: no valid recorded base at ${root}.base`);
+});
