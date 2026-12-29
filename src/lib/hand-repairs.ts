@@ -172,8 +172,9 @@ export const FEWEST_UNTOUCHED_BEFORE = 5;
  * The effect of a remedy merged at `mergedMs` on the class `key`. It holds only when hand repairs of the class became rarer
  * per merged fleet pull request AND fell by more than those of the classes in no `touched`: a week in which nobody had time
  * to repair by hand makes every class rarer, and is no remedy's work. Windows are whole UTC days of equal length on both
- * sides, seven at least, since weekdays differ; the day of the merge and today are in neither. With too few untouched repairs before, the rate alone decides, and
- * the reason says so.
+ * sides, seven at least, since weekdays differ; the day of the merge and today are in neither. A fall that the comparison
+ * does not bear out is never credited. With too few untouched repairs before to tell, it is `unmeasurable`: the ladder goes
+ * on measuring, and asks a person once the window is full.
  */
 export function judgeHandRepairRemedy(book: HandRepairBook, key: string, touched: ReadonlySet<string>, mergedMs: number, nowMs: number): RemedyEffect {
   const midnight = (ms: number) => Math.floor(ms / DAY) * DAY;
@@ -190,14 +191,14 @@ export function judgeHandRepairRemedy(book: HandRepairBook, key: string, touched
   const rate = judgeShareWindows(of(mineBefore!), of(mineAfter!), days, key,
     { noun: "hand repair", share: "hand repairs per merged fleet pull request", sampleUnit: "count" });
   if (rate.verdict !== "credit") return rate;
-  if (othersBefore!.repaired < FEWEST_UNTOUCHED_BEFORE) {
-    return { ...rate, reason: `${rate.reason}; only ${othersBefore!.repaired} hand repair(s) of untouched classes before, too few to compare with` };
-  }
   const beside = (mine: { repaired: number }, others: { repaired: number }): ShareWindow => ({ k: mine.repaired, n: mine.repaired + others.repaired });
   const against = judgeShareWindows(beside(mineBefore!, othersBefore!), beside(mineAfter!, othersAfter!), days, key,
     { noun: "hand repair", share: "share beside the untouched classes", sampleUnit: "count" });
   const line = `${rate.reason}; ${against.reason}`;
-  return against.verdict === "credit" ? { ...rate, reason: line } : { ...rate, verdict: "pending", reason: `measuring, the untouched classes fell too: ${line}` };
+  if (against.verdict === "credit") return { ...rate, reason: line };
+  return othersBefore!.repaired < FEWEST_UNTOUCHED_BEFORE
+    ? { ...rate, verdict: "unmeasurable", reason: `only ${othersBefore!.repaired} hand repair(s) of untouched classes before, too few to compare with: ${line}` }
+    : { ...rate, verdict: "pending", reason: `measuring, the untouched classes fell too: ${line}` };
 }
 
 /** A remedy of a hand-repair class, as the plan holds it. */

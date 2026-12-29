@@ -190,8 +190,13 @@ test("W1-T19795: a remedy holds only when its class became rarer per merged pull
   assert.equal(quiet.verdict, "pending", "a week without anyone at the keyboard makes every class rarer");
   assert.match(quiet.reason, /the untouched classes fell too/);
   const alone = judged({ [OLDER]: 1, [CODE]: 1 }, NOW, new Set([CODE]));
-  assert.equal(alone.verdict, "credit");
+  assert.equal(alone.verdict, "unmeasurable", "without a comparison a fall is no proof");
   assert.match(alone.reason, /too few to compare with/);
+  const few = (othersAfter: number) => judgeHandRepairRemedy(bookOf(ago => ({ merged: 100, repaired: ago > 15
+    ? { [OLDER]: 6, ...(ago > 25 && ago <= 29 ? { [CODE]: 1 } : {}) } : { [OLDER]: 1, [CODE]: othersAfter } })), OLDER, none, merge, NOW);
+  assert.match(few(0).reason, /^only 4 hand repair/);
+  assert.equal(few(0).verdict, "unmeasurable", "four untouched repairs that fell to zero fell further");
+  assert.equal(few(6).verdict, "credit", "the untouched classes rose, however few they were before");
   assert.equal(judged({ [OLDER]: 60, [CODE]: 6 }, merge + 6 * DAY).verdict, "pending", "no verdict before seven whole days");
   assert.equal(judged({ [OLDER]: 0, [CODE]: 6 }, merge).verdict, "pending");
 });
