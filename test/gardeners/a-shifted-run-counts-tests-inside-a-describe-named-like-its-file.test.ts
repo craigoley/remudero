@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
-import { runSuiteShifted } from "#src/lib/gate-gardener.js";
+import { runSuiteShifted, runSuitesShifted } from "#src/lib/gate-gardener.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function fixture(t: TestContext, source: (file: string) => string): string {
@@ -23,9 +23,15 @@ describe(${JSON.stringify(path)}, () => {
   assert.deepEqual(runSuiteShifted(REPO_ROOT, file, 2, { measure: true }), {
     passed: true, pass: 1, tests: 1, failing: [],
   });
+  assert.deepEqual(runSuitesShifted(REPO_ROOT, [file], 2).get(file), {
+    passed: true, pass: 1, tests: 1, failing: [],
+  });
 });
 
 test("W1-T19803: a file that reports only its own wrapper still reaches no verdict", (t) => {
   const file = fixture(t, () => "export {};\n");
   assert.throws(() => runSuiteShifted(REPO_ROOT, file, 2), /no named tests in TAP verdict/);
+  const result = runSuitesShifted(REPO_ROOT, [file], 2).get(file);
+  assert.ok(result && "error" in result);
+  assert.match(result.error.message, /no named tests in TAP verdict/);
 });
