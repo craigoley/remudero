@@ -57,7 +57,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { gitOrThrow } from "./lib/git.mjs";
 import { assertPinnedNodeVersion, newTestCoverage, renderCoverageSummary } from "./coverage-merge-ratchet.mjs";
 import { topLevelTapFailures } from "../src/lib/base-reproduction.ts";
-import { closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedRun, testFilesInArgv, unfinishedTestFiles, unreportedFilesIn } from "./pure-test-pool.mjs";
+import { clockShiftArgs, closeJudgedRun, judgedNodeTestArgs, POOL_ISOLATION_FLAG, prepareJudgedRun, testFilesInArgv, unfinishedTestFiles, unreportedFilesIn } from "./pure-test-pool.mjs";
 import { signalGroup } from "./run-with-deadline.mjs";
 import {
   boundedNodeTestArgs, COVERAGE_HANG_MANIFEST_ENV, NODE_EXIT_DEADLOCK_WORKAROUND_ARGS,
@@ -245,13 +245,13 @@ function isTestFileSelector(arg) {
 /** Builds pass two. Known Node test invocations are narrowed to the exact failed files; unknown
  * commands retain the old whole-command retry as a fail-safe. A shard selector is removed because
  * exact files have already been attributed to this shard and Node could otherwise hash them out. */
-export function retryInvocationForFailedFiles(cmd, args, failedFiles) {
+export function retryInvocationForFailedFiles(cmd, args, failedFiles, env = {}) {
   if (failedFiles.length === 0 || !isNodeCommand(cmd)) return { cmd, args: [...args], scoped: false };
 
   if (args[0]?.endsWith("scripts/test-tier-manifest.mjs")) {
     return {
       cmd,
-      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...failedFiles],
+      args: ["--test", "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...clockShiftArgs(env), ...failedFiles],
       scoped: true,
     };
   }
@@ -1017,7 +1017,7 @@ async function runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir, deadli
     return packed ? code : code || 1;
   }
 
-  const retry = retryInvocationForFailedFiles(cmd, args, failedFiles);
+  const retry = retryInvocationForFailedFiles(cmd, args, failedFiles, process.env);
   if (retry.scoped) {
     console.log(`FLAKE-RETRY-FILES: retrying ${failedFiles.length} failed file(s) — ${failedFiles.join(", ")}`);
   }

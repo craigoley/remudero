@@ -1,6 +1,6 @@
 import { logText } from "./lib/log-text.js";
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
-import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
+import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, loadPublicPlanWithDeferredDependencies, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import { copySourceIntoLane } from "./lib/architect-source-copy.js";
 import { copyPlayReportIntoLane } from "./lib/play-reports.js";
 import { defaultOpsCatalogApi, readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
@@ -445,7 +445,6 @@ import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
-import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, recordScopeVoidedApproval, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
@@ -1418,7 +1417,7 @@ import { codexBalancedTrialCommand, registerCodexBalancedTrial } from "./lib/cod
 import { evaluateStagedSkillDraft, skillEvalCommand, skillEvalProductionInput, skillEvalStack } from "./lib/skill-eval-command.js";
 import { autoEvaluateSkillDrafts, reportSkillEvalAuto } from "./lib/skill-eval-auto.js";
 import { proceduresCommand, proceduresProductionInput } from "./lib/procedures-command.js";
-import { readOnlyInspectionCommand } from "./lib/read-only-inspection.js";
+import { dispatchReadOnlyInspection, isTaskRecordInspection } from "./lib/read-only-inspection.js";
 import { GhReadBroker, ghBrokerCommand, ghBrokerLoginStatus, ghCommand, serveGhReadBroker } from "./lib/gh-read-broker.js";
 import { githubRepoSlugOfCheckout } from "./lib/opportunity-intake.js";
 import { benchmarkAaReadinessCommand, deriveRuntimePins, registryInstanceRoots, runBenchmarkAaReadiness } from "./lib/benchmark-aa-readiness.js";
@@ -1617,14 +1616,7 @@ import {
   emissionsReport,
   EMISSIONS_ALLOWLIST,
 } from "./lib/emissions.js";
-import {
-  cloneReapRoots,
-  reapStaleClones,
-  reapStaleClonesAsync,
-  tallyDispositions,
-  type CloneReapSummary,
-} from "./lib/clone-reaper.js";
-import { runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
+import { reapGitObjectsAsync, runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
 
 /** W1-T3092: bumped when the object reap OPERATION changes shape, so a stale ratification refuses
  *  rather than authorising something the operator never read. "2" (operator ruling 2026-10-06):
@@ -4561,6 +4553,7 @@ export async function prOwnerRecoverCommand(
  *  validation — so a command whose own allow-list doesn't mention `--repo-root`
  *  (nearly all of them) never rejects it as an unexpected argument. */
 export function stripRepoRootFlag(argv: string[]): string[] {
+  if (argv[0] === "inspect" && isTaskRecordInspection(argv.slice(1))) return argv;
   const i = argv.indexOf("--repo-root");
   if (i < 0) return argv;
   return [...argv.slice(0, i), ...argv.slice(i + 2)];
@@ -15127,19 +15120,6 @@ function gardenPlanOrigins(repoRoot: string, stateRoot: string, opsSnapshot: () 
   ];
 }
 
-/** W1-T14833: a garden pass that reads the ops snapshot once per firing, before its synchronous `planOrigins` port runs. */
-function withOpsSnapshot(
-  stateDir: string,
-  build: (opsSnapshot: () => OpsCatalogSnapshot | undefined) => { pass: () => void | Promise<void>; due: () => boolean | Promise<boolean> },
-): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
-  let snapshot: OpsCatalogSnapshot | undefined;
-  const inner = build(() => snapshot);
-  return Object.assign(async () => {
-    snapshot = await readOpsSnapshotForDedupe(stateDir);
-    await inner.pass();
-  }, { due: inner.due });
-}
-
 /** Prepare the plan destination's id population before a garden calls its synchronous minter. */
 export async function prepareGardenTaskIdMinter(
   root: string,
@@ -20505,7 +20485,6 @@ export const BOARD_REVIEW_CONTRACT_VERSION = "v1";
 export const CI_LEARNING_CADENCE_CONTRACT_VERSION = "v1";
 export const WIPE_TEST_CADENCE_CONTRACT_VERSION = "v1";
 export const HEADROOM_CONTRACT_VERSION = "v1";
-export const SCRATCH_REAP_CONTRACT_VERSION = "v1";
 export const WORKTREE_REAP_BOOT_CONTRACT_VERSION = "v1";
 // W1-T2761: `workerRuleHeadlines` joins GATED_RUNGS the moment its `.enabled` origin entry
 // lands in policy.ts, exactly as wipeTestCadence's own comment above describes. Its constant is
@@ -20534,7 +20513,6 @@ export const RUNG_CONTRACT_VERSIONS: Readonly<Record<string, string>> = {
   // unpinnable, which is that guard working. v1 because it ships here for the first time.
   wipeTestCadence: WIPE_TEST_CADENCE_CONTRACT_VERSION,
   headroom: HEADROOM_CONTRACT_VERSION,
-  scratchReap: SCRATCH_REAP_CONTRACT_VERSION,
   worktreeReapBoot: WORKTREE_REAP_BOOT_CONTRACT_VERSION,
   workerRuleHeadlines: WORKER_RULE_HEADLINES_CONTRACT_VERSION,
   // W1-T3092: GATED_RUNGS is DERIVED from EXPECTED_ORIGIN_KIND, so adding `objectReap.enabled`
@@ -25150,81 +25128,6 @@ async function drainCommand(
  * same way. */
 export { headroomPolicyFromCurve };
 
-/** The boot rung for {@link reapStaleClones} (impl-EK): survey the scratch roots for abandoned review clones and ledger the outcome. `scratchReap.enabled`
- * gates whether anything is actually removed — while false this is a pure survey, which is the state it ships in. A LEDGER LINE, NOT A DECISION INPUT.
- * `daemon.clone_reap` is deliberately NOT added to `DECISION_RELEVANT_LEDGER_STEPS`: nothing reads it to decide anything, so a rotation archiving it
- * changes no behaviour. Adding it there would make the fleet carry a line forever for no consumer — the inverse of the `sweep.absent_repush` case, where
- * the count IS the bound and rotation resets it. EMITS UNCONDITIONALLY whenever the survey completes, actionable or not (W1-T1086 re-ruling of the prior
- * `if (actionable.length)` gate): a survey landing entirely on non-actionable dispositions (e.g. `not-a-fleet-clone`) is otherwise indistinguishable in the
- * ledger from an empty root, a wrong root, or a survey that threw. `dispositions` (via {@link tallyDispositions}, already the full tally) names WHY nothing
- * was actionable, and `roots_surveyed` — the count of roots THIS survey itself passed to the reaper — separates "surveyed nothing because there was
- * nothing" from "surveyed nothing because the roots resolved to nowhere". `candidate_bytes` stays summed over `actionable` only, unchanged. A survey that
- * THREW still writes nothing (see the try/catch below) — this makes a COMPLETED survey always speak, not a failed one. Deps are injectable and appended
- * LAST so no positional caller shifts; the default path reads the real policy and the real roots. */
-export function logCloneReapSurvey(
-  config: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[0],
-  log: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[1],
-  deps: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2] = {},
-): ReturnType<RunTaskCommandHost["logCloneReapSurvey"]> {
-  try {
-    const plan = cloneReapPlan(config, log, deps);
-    const summary = (deps.reap ?? reapStaleClones)(plan.roots, plan.opts);
-    return logCloneReapRow(log, summary, plan.roots.length);
-  } catch {
-    return null; // best-effort, exactly like the sibling boot sweeps — never blocks boot
-  }
-}
-
-/** {@link logCloneReapSurvey} OFF THE EVENT LOOP: the same policy read, ratification pin, roots and
- *  ledger line, with the survey and reap awaited ({@link reapStaleClonesAsync}). */
-export async function logCloneReapSurveyAsync(
-  config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<typeof logCloneReapSurvey>[2]>, "reap"> & { reap?: typeof reapStaleClonesAsync } = {},
-): Promise<CloneReapSummary | null> {
-  return runTaskCommandHelpers(runTaskCommandHost()).logCloneReapSurveyAsync(config, log, deps);
-}
-
-/** The policy read and roots both clone-reap surveys share, so they cannot drift. */
-function cloneReapPlan(
-  config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<typeof logCloneReapSurvey>[2]>, "reap">,
-): { roots: string[]; opts: { dryRun: boolean; maxAgeMs: number } } {
-  const readPolicy =
-    deps.policy ?? (() => loadPolicy(policyPath(config.root)).values.scratchReap);
-  const policyBlock = readPolicy();
-  // W1-T2694 (design (ii)): after the `enabled` read above, before this rung's own reap call
-  // below. A refusal forces `enabled: false` (dry-run only) rather than skipping the survey
-  // outright — the SAFE direction for a rung whose armed state DELETES, per design (v)'s "can only refuse, never widen".
-  const pins = deps.ratifications ?? loadRatifications(ratificationsPath(config.root));
-  const pin = ratificationPinCheck("scratchReap", policyBlock, SCRATCH_REAP_CONTRACT_VERSION, pins);
-  if (!pin.fire) log("rung.unratified", { rung: "scratchReap", diff: pin.diff });
-  const enabled = pin.fire && policyBlock.enabled;
-  const roots = (deps.roots ?? cloneReapRoots)();
-  return { roots, opts: { dryRun: !enabled, maxAgeMs: policyBlock.maxAgeHours * 60 * 60 * 1000 } };
-}
-
-/** The one `daemon.clone_reap` line both surveys write. */
-function logCloneReapRow(
-  log: (step: string, fields: Record<string, unknown>) => void,
-  summary: CloneReapSummary,
-  rootsSurveyed: number,
-): CloneReapSummary {
-  const actionable = summary.candidates.filter(
-    (c) => c.disposition === "reaped" || c.disposition === "would-reap" || c.disposition === "in-use",
-  );
-  log("daemon.clone_reap", {
-    dry_run: summary.dryRun,
-    reaped: summary.reaped.length,
-    bytes_reclaimed: summary.bytesReclaimed,
-    candidate_bytes: actionable.reduce((n, c) => n + c.bytes, 0),
-    dispositions: tallyDispositions(summary.candidates),
-    roots_surveyed: rootsSurveyed,
-  });
-  return summary;
-}
-
 /** W1-T406: Survey stale worktrees on one-shot boot, alongside the narrower `pruneStaleRuns`.
  * Default to a dry survey unless `worktreeReapBoot.enabled` is set. Use {@link worktreeLockIsPidAlive}
  * because a reused container PID can belong to a process that started after the lock was written.
@@ -25241,9 +25144,12 @@ export function logWorktreeReapBootSurvey(
  *  walks a tree or reads a ledger on the daemon loop. Exported so a test pins the identity. */
 export const DISK_RECLAIM_DEFAULT_SWEEPS = {
   sweepTempDirs: sweepStaleTempDirsAsync,
-  reapClonesSurvey: logCloneReapSurveyAsync,
   sweepWorkerHomes: sweepStaleWorkerHomesAsync,
 } as const;
+
+function readObjectReapPolicy(policy?: ReturnType<typeof loadDefaultPolicy>["values"]["objectReap"]) {
+  return policy ?? loadDefaultPolicy().values.objectReap;
+}
 
 /** One cadence over the canonical and managed object stores; policy is injectable. */
 export async function runRepositoryMaintenanceRung(
@@ -25253,7 +25159,7 @@ export async function runRepositoryMaintenanceRung(
   policy?: ReturnType<typeof loadDefaultPolicy>["values"]["objectReap"],
   issues?: AsyncIssueGateway,
 ): Promise<void> {
-  const limits = policy ?? loadDefaultPolicy().values.objectReap;
+  const limits = readObjectReapPolicy(policy);
   // W1-T10750: the gateway is resolved at first use, so a store that never escalates never reads the repo identity.
   const operator = {
     open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
@@ -25278,9 +25184,9 @@ export async function runRepositoryMaintenanceRung(
   }
 }
 
-/** W1-T411: Run the temp, review clone and worker-home reapers on one-shot boot. Each sweep
+/** W1-T411: Run the temp, worker-home and managed object reapers on one-shot boot. Each sweep
  * owns its roots and reclaim checks, and a failure in one leaves the others running.
- * Emit one `run.disk_reclaim` summary only when a sweep reclaimed something. */
+ * Emit one `run.disk_reclaim` row for reclaim counts, a survey estimate or an object sweep error. */
 export async function logDiskReclaimRung(
   config: Parameters<ReturnType<typeof runTaskCommandHelpers>["logDiskReclaimRung"]>[0],
   log: Parameters<ReturnType<typeof runTaskCommandHelpers>["logDiskReclaimRung"]>[1],
@@ -26995,7 +26901,7 @@ export function gardenTaskDestination(stateRoot: string, repoDir: string, owner:
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -27628,24 +27534,6 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           log("gardener_overseer.overseer_failed", { error: String((e as Error)?.message ?? e) });
         }
       };
-    // W1-T4803: the files merge conflicts strand pull requests on, ranked by PR minutes; the
-    // costliest one no task restructures is filed as one plan-only proposal.
-    case "hot-file": {
-      const d = deps("hot-file", raiseDuplicate);
-      // W1-T14833: a finding already filed in the ops catalog is held too; the snapshot is read once per firing.
-      return withOpsSnapshot(stateDir, (opsSnapshot) => {
-        const sources: HotFileGardenSources = {
-          ledgerRecords: () => readCiFrictionLedgerRecords(stateDir),
-          mainHistory: (sinceIso) => readMainHistory(repoRoot, sinceIso),
-          // W1-T12222: a file that waits for the landing holds its finding, so its origin counts as filed.
-          planOrigins: () => gardenPlanOrigins(repoRoot, config.root, opsSnapshot),
-          mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-          fileExists: (file) => existsSync(join(repoRoot, file)),
-        };
-        const pass = gardenPass(hotFileGardenSpec(d, sources), d);
-        return { pass, due: pass.due! };
-      });
-    }
     // Operator ruling 2026-09-29: the LLM judge in the middle of machine-filed work. W1-T5361 moved it off
     // the daemon loop; a pass that throws is still ledgered as machine_judge.failed.
     // Paced (gardenPacingDue): a pass that judged nothing new widens the wait, and a changed plan tree or operator release is due at once.
@@ -28202,7 +28090,6 @@ export function daemonCommandHost(): DaemonCommandHost {
     inboxThreadDecider,
     liveEditLadderWiring,
     loadDaemonPlan,
-    logCloneReapSurvey,
     mainRepairLaneFor,
     makeLandingReviewRequest,
     memoiseBoardSnapshotByRepo,
@@ -42214,9 +42101,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "inspect",
-    syntax: "rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name>",
-    summary: "Read an explicit state directory without CLI housekeeping, audit writes, credentials or self-sync.",
-    detail: "Explicit read-only entry point for ledger-grep and skill effectiveness only. Requires an existing absolute --state-dir; never provisions HOME config or state. Runs before CLI invocation logging, temp cleanup, credential refresh and source freshness. Unknown verbs, lifecycle writes and unsupported flags are refused before dispatch. Reads the complete archive-plus-live union and refuses incomplete history. Ordinary command behavior is unchanged.",
+    syntax: "rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name> | --repo-root <absolute-dir> task-record <task-id>",
+    summary: "Inspect ledger history, skill effectiveness or task identity without writing state.",
+    detail: "Explicit read-only entry point for ledger-grep, skill effectiveness and task-record. Task-record reads the public plan from an existing absolute --repo-root and reports only catalog identity. Requires an existing absolute --state-dir; never provisions HOME config or state. Runs before CLI invocation logging, temp cleanup, credential refresh and source freshness. Unknown verbs, lifecycle writes and unsupported flags are refused before dispatch. Ledger diagnostics read the complete archive-plus-live union and refuse incomplete history. Ordinary command behavior is unchanged.",
   },
   {
     name: "progress-watchdog",
@@ -43344,6 +43231,8 @@ export function benchmarkAaReadinessRuntime(stateDir: string, workerAbandonMs?: 
  * exact gate inline — same fallthrough result as before, `USAGE` printed and exit 2, since a missing `cmd === "x"` match and a present-but-argless "x" both
  * used to land on the SAME bottom-of-ladder fallback. None of these closures runs at module load — building this Map only captures references to the
  * functions it calls (`runTask`, `reviewCommand`, ...), so it is safe regardless of where in this file each referenced function is itself declared. */
+const inspectionTaskPlan = { monolith: "tasks.yaml", readPublic: loadPublicPlanWithDeferredDependencies };
+
 const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHandler>([
   [
     "note",
@@ -43384,6 +43273,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
       const result = await runTask(arg, {
         allowStale: rest.includes("--allow-stale"),
         rerun: rest.includes("--rerun"),
+        reapStartupObjects: reapGitObjectsAsync,
       });
       console.log("\n" + JSON.stringify(result, null, 2));
       // c8 ignore next
@@ -43454,7 +43344,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
-    ? selectedRegistryShadowMain(rest.slice(1)) : readOnlyInspectionCommand(rest)],
+    ? selectedRegistryShadowMain(rest.slice(1)) : dispatchReadOnlyInspection(rest, inspectionTaskPlan)],
   ["gh", async (rest) => await ghCommand(rest)],
   ["gh-broker", async (rest) => await ghBrokerCommand(
     rest,
@@ -43701,8 +43591,15 @@ async function main(
     }
     return await flushThenExit(await dispatchCommand(previewArgv[0], previewArgv.slice(1), REGISTRY, USAGE));
   }
+  const inspectionArgv = previewArgv;
+  if (inspectionArgv[0] === "inspect" && inspectionArgv[1] !== "selected-registry-shadow") {
+    if (inspectionArgv.includes("--help") || inspectionArgv.includes("-h")) {
+      console.log(commandHelp(commandSpec("inspect")));
+      return await flushThenExit(0);
+    }
+    return await flushThenExit(await dispatchReadOnlyInspection(inspectionArgv.slice(1), inspectionTaskPlan));
+  }
   installGithubCredentialMissingSink((row) => appendLedger(ledgerPathFor(loadConfig()), row));
-  const inspectionArgv = stripRepoRootFlag(process.argv.slice(2));
   if (inspectionArgv[0] === "inspect" && inspectionArgv[1] === "selected-registry-shadow") {
     return await flushThenExit(await dispatchCommand(inspectionArgv[0], inspectionArgv.slice(1), REGISTRY, USAGE));
   }
@@ -43712,13 +43609,6 @@ async function main(
       return await flushThenExit(0);
     }
     return await flushThenExit(await prStateCommand(inspectionArgv.slice(1), { repository: resolveOwnerRepo }));
-  }
-  if (inspectionArgv[0] === "inspect") {
-    if (inspectionArgv.includes("--help") || inspectionArgv.includes("-h")) {
-      console.log(commandHelp(commandSpec("inspect")));
-      return await flushThenExit(0);
-    }
-    return await flushThenExit(readOnlyInspectionCommand(inspectionArgv.slice(1)));
   }
   if (inspectionArgv[0] === "gh" && inspectionArgv[1] !== "--help" && inspectionArgv[1] !== "-h") {
     return await flushThenExit(await ghCommand(inspectionArgv.slice(1)));
@@ -44319,10 +44209,9 @@ function runTaskCommandHost(): RunTaskCommandHost {
     hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor,
     WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey,
-    cloneReapPlan,
-    logCloneReapRow,
+    OBJECT_REAP_CONTRACT_VERSION,
     DISK_RECLAIM_DEFAULT_SWEEPS,
+    readObjectReapPolicy,
     createDaemonGatewayFactory,
     readRegistrationChanges,
     commitWorkerEdits,

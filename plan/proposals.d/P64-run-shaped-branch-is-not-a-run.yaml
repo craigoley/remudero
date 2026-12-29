@@ -3,6 +3,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Ten of R40's eighteen uncredited merges had no run behind them. DR-24 is its rule.
+# R161: W1-T19910's trailer is refused against #25392, merged from run-W1-T19910-1798551974000; the suffix ends in
+# whole seconds and no gathered run carries it.
 id: P64
 title: 'A run-<id>-<epochMs> branch is not evidence that a run existed'
 status: open

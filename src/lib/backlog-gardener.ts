@@ -10,7 +10,7 @@ import { openDependentFanout } from "./dispatch-value.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import type { TaskFileInput } from "./feedback-landing.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
-import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
+import { readMainHistory, type MainCommit } from "./main-history.js";
 import { gardenLedgerDigests } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";

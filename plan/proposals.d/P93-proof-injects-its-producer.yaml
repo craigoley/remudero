@@ -19,6 +19,8 @@
 # R146: wiring recurs on three tasks. W1-T15970's proof feeds only an ok catalog and misses the second ops snapshot read
 # (PRODUCER src/lib/serve-plan-reload.ts:composeBoardCatalog). W1-T15962's fix round finds the review's named producer
 # (src/lib/status.ts:readCatalogStatusContext) holds no lint logic; the logic is in src/run-task.ts.
+# R161: W1-T8262 (#25349) asks hosted CI to confirm the production callback's ledger row shape, because its local
+# tests exercise the injected callback path.
 id: P93
 title: 'A proof that injects its producer''s output passes on a path the production producer never feeds'
 status: open

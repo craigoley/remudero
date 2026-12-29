@@ -35,7 +35,7 @@ function canStartRegex(previousSignificant) {
 }
 
 /** Replace comments with whitespace while keeping source-text census tokens in strings/templates. */
-function maskComments(source) {
+export function maskComments(source) {
   const chars = [...source];
 
   function skipQuoted(start, quote) {

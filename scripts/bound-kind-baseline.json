@@ -9,7 +9,6 @@
     "src/lib/capability-grant.ts:CAPABILITY_GRANT_SCHEMA_VERSION",
     "src/lib/classify.ts:MAX_STRIKES",
     "src/lib/classify.ts:MAX_TRANSIENT_RETRIES",
-    "src/lib/clone-reaper.ts:DEFAULT_CLONE_REAP_MAX_AGE_MS",
     "src/lib/commit-message.ts:CONVENTIONAL_LIMITS",
     "src/lib/containment.ts:EGRESS_TIMEOUT_SECONDS",
     "src/lib/daemon.ts:DEFAULT_MAX_SPAWN_INFRA_BACKOFF_MS",

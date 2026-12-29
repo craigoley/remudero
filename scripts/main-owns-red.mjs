@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isMainModule, parseArgv } from "./lib/argv.mjs";
+import { clockShiftArgs } from "./pure-test-pool.mjs";
 import { parseFailingTestEntries } from "./test-with-retry.mjs";
 
 /** BACKSTOP: more failing files than this is no inherited break. Main's worst red in 2026-12-14..28 had 4. */
@@ -45,7 +46,7 @@ export function retryFailures(output, root) {
 }
 
 /** `{ mains: boolean, reason, files? }` */
-export function judge({ output, root = process.cwd(), run = spawnSync, log = console.log }) {
+export function judge({ output, root = process.cwd(), run = spawnSync, log = console.log, env = {} }) {
   const git = (...args) => {
     const r = run("git", args, { cwd: root, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
     if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${(r.stderr ?? "").trim().slice(0, 200)}`);
@@ -67,7 +68,7 @@ export function judge({ output, root = process.cwd(), run = spawnSync, log = con
     git("checkout", "--quiet", "--detach", base);
     try {
       for (let attempt = 1; attempt <= RUNS_ON_MAIN; attempt += 1) {
-        const r = run(process.execPath, ["--test", "--test-reporter=tap", "--test-force-exit", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...failed.files],
+        const r = run(process.execPath, ["--test", "--test-reporter=tap", "--test-force-exit", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", ...clockShiftArgs(env), ...failed.files],
           { cwd: root, encoding: "utf8", timeout: RUN_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 });
         if (r.error) return no(`the run on main did not finish: ${r.error.message}`);
         const onMain = failingNames(r.stdout, root);
@@ -93,7 +94,7 @@ export function main(argv, { run = spawnSync, log = console.log } = {}) {
     log(`main-owns-red: no — the shard's output is unreadable (${error.message})`);
     return 1;
   }
-  const verdict = judge({ output, root: resolve("."), run, log });
+  const verdict = judge({ output, root: resolve("."), run, log, env: process.env });
   log(`main-owns-red: ${verdict.mains ? "yes" : "no"} — ${verdict.reason}${verdict.files ? `: ${verdict.files.join(", ")}` : ""}`);
   return verdict.mains ? 0 : 1;
 }

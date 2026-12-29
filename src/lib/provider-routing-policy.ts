@@ -107,7 +107,7 @@ export interface ProviderRoutingPolicyReadDeps {
 }
 
 /** W1-T17796: `excluded` means the caller left the provider out on purpose, so its capacity was never judged. */
-export type ProviderPreferenceBypassReason = "unreadable" | "below-reserve" | "excluded";
+export type ProviderPreferenceBypassReason = "unreadable" | "below-reserve" | "refused-until-reset" | "excluded";
 
 export interface ProviderRoutingPolicySelection {
   selection: ProviderSelection;

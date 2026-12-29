@@ -103,10 +103,10 @@ import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
 import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount } from "../../lib/mounts.js";
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
-import { loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
+import { installPolicyPath, loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
 import { loadRatifications, ratificationPinCheck, ratificationsPath, type Ratifications } from "../../lib/ratification.js";
-import { reapStaleClones, reapStaleClonesAsync, type CloneReapSummary } from "../../lib/clone-reaper.js";
-import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
+import { activeWorkerProbes, type reapGitObjectsAsync, type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
+import { defaultOpenFileCountAsync } from "../../lib/clone-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
 import { decideKimiBuildCanary, kimiBuildCanarySpawnFields } from "../../lib/kimi-build-canary.js";
@@ -642,16 +642,9 @@ export interface RunTaskCommandHost {
   readonly hostWorktreeGitResult: (worktreePath: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
   readonly dispatchClaimReserverAsyncFor: (repoDir: string) => DispatchClaimReserverAsync;
   readonly WORKTREE_REAP_BOOT_CONTRACT_VERSION: string;
-  readonly logCloneReapSurvey: (config: Config, log: (step: string, fields: Record<string, unknown>) => void, deps?: {
-    roots?: () => string[];
-    reap?: typeof reapStaleClones;
-    policy?: () => { enabled: boolean; maxAgeHours: number };
-    
-    ratifications?: Ratifications;
-  }) => CloneReapSummary | null;
-  readonly cloneReapPlan: (config: Config, log: (step: string, fields: Record<string, unknown>) => void, deps: Omit<NonNullable<Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2]>, "reap">) => { roots: string[]; opts: { dryRun: boolean; maxAgeMs: number } };
-  readonly logCloneReapRow: (log: (step: string, fields: Record<string, unknown>) => void, summary: CloneReapSummary, rootsSurveyed: number) => CloneReapSummary;
-  readonly DISK_RECLAIM_DEFAULT_SWEEPS: { readonly sweepTempDirs: typeof sweepStaleTempDirsAsync; readonly reapClonesSurvey: RunTaskCommandHelpers["logCloneReapSurveyAsync"]; readonly sweepWorkerHomes: typeof sweepStaleWorkerHomesAsync };
+  readonly OBJECT_REAP_CONTRACT_VERSION: string;
+  readonly DISK_RECLAIM_DEFAULT_SWEEPS: { readonly sweepTempDirs: typeof sweepStaleTempDirsAsync; readonly sweepWorkerHomes: typeof sweepStaleWorkerHomesAsync };
+  readonly readObjectReapPolicy: () => { enabled: boolean };
   readonly createDaemonGatewayFactory: (root: string, log: (event: string, extra?: Record<string, unknown>) => void, opts?: {
     snapshotFor?: (owner: string, repo: string) => BoardSnapshotCache;
     trailerIndexFor?: (owner: string, repo: string) => (() => Map<string, PrRef[]> | null) | undefined;
@@ -1064,6 +1057,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   maskRecon?: boolean;
   maskRules?: boolean;
   noMerge?: boolean;
+  reapStartupObjects?: typeof reapGitObjectsAsync;
   /** W1-T17007: a generated wipe-test subject's record text; the review reads it in place of the base's copy. */
   sealedSubjectRecord?: string;
   onArmWorktreeProvisioned?: (worktreePath: string) => void;
@@ -1450,10 +1444,9 @@ type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "hostWorktreeGitResult" |
   "dispatchClaimReserverAsyncFor" |
   "WORKTREE_REAP_BOOT_CONTRACT_VERSION" |
-  "logCloneReapSurvey" |
-  "cloneReapPlan" |
-  "logCloneReapRow" |
+  "OBJECT_REAP_CONTRACT_VERSION" |
   "DISK_RECLAIM_DEFAULT_SWEEPS" |
+  "readObjectReapPolicy" |
   "createDaemonGatewayFactory" |
   "readRegistrationChanges" |
   "commitWorkerEdits" |
@@ -3736,21 +3729,6 @@ function refusedBranchChangedFiles(helperHost: Pick<RunTaskHelperHost, "hostWork
   return diff.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
 }
 
-async function logCloneReapSurveyAsync(
-  helperHost: Pick<RunTaskHelperHost, "cloneReapPlan" | "logCloneReapRow">, config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2]>, "reap"> & { reap?: typeof reapStaleClonesAsync } = {},
-): Promise<CloneReapSummary | null> {
-  const { cloneReapPlan, logCloneReapRow } = helperHost;
-  try {
-    const plan = cloneReapPlan(config, log, deps);
-    const summary = await (deps.reap ?? reapStaleClonesAsync)(plan.roots, plan.opts);
-    return logCloneReapRow(log, summary, plan.roots.length);
-  } catch {
-    return null; // best-effort, exactly like the sync survey — never blocks the dispatch
-  }
-}
-
 function logWorktreeReapBootSurvey(
   helperHost: Pick<RunTaskHelperHost, "WORKTREE_REAP_BOOT_CONTRACT_VERSION">, config: Config,
   log: (step: string, fields: Record<string, unknown>) => void,
@@ -3768,7 +3746,7 @@ function logWorktreeReapBootSurvey(
     const readPolicy =
       deps.policy ?? (() => loadPolicy(policyPath(config.root)).values.worktreeReapBoot);
     const policyBlock = readPolicy();
-    // W1-T2694 design (ii): refusal forces dry-run, as in {@link logCloneReapSurvey}. Arming can destroy uncommitted worktrees.
+    // W1-T2694 design (ii): refusal forces dry-run. Arming can destroy uncommitted worktrees.
     const pins = deps.ratifications ?? loadRatifications(ratificationsPath(config.root));
     const pin = ratificationPinCheck("worktreeReapBoot", policyBlock, WORKTREE_REAP_BOOT_CONTRACT_VERSION, pins);
     if (!pin.fire) log("rung.unratified", { rung: "worktreeReapBoot", diff: pin.diff });
@@ -3799,63 +3777,38 @@ function logWorktreeReapBootSurvey(
 }
 
 async function logDiskReclaimRung(
-  helperHost: Pick<RunTaskHelperHost, "DISK_RECLAIM_DEFAULT_SWEEPS">, config: Config,
+  helperHost: Pick<RunTaskHelperHost, "DISK_RECLAIM_DEFAULT_SWEEPS" | "OBJECT_REAP_CONTRACT_VERSION" | "readObjectReapPolicy">, config: Config,
   log: (step: string, fields: Record<string, unknown>) => void,
   deps: {
     sweepTempDirs?: (opts?: TempSweepOpts) => TempSweepSummary | Promise<TempSweepSummary>;
-    reapClonesSurvey?: (
-      ...a: Parameters<BoundRunTaskHelper<typeof logCloneReapSurveyAsync>>
-    ) => CloneReapSummary | null | Promise<CloneReapSummary | null>;
-    cloneReapDeps?: Parameters<BoundRunTaskHelper<typeof logCloneReapSurveyAsync>>[2];
     sweepWorkerHomes?: (
       ...a: Parameters<typeof sweepStaleWorkerHomes>
     ) => ReturnType<typeof sweepStaleWorkerHomes> | Promise<ReturnType<typeof sweepStaleWorkerHomes>>;
     workerHomeRoot?: () => string;
-    /** W1-T3092: append object-reaper seams to keep positional callers stable. Policy and pins follow logWorktreeReapBootSurvey. */
-    reapObjects?: (repoDir: string, inflightDir: string, deps: ObjectReapDeps) => ObjectReapResult | Promise<ObjectReapResult>;
-    objectRepoDir?: () => string;
-    objectInflightDir?: () => string;
+    /** The managed checkout for a one-shot run. Daemon runs use the maintenance cadence. */
+    objectSweep?: {
+      repoDir: string;
+      ownInflightLock?: string;
+      reap: (repoDir: string, inflightDir: string, deps: ObjectReapDeps) => ObjectReapResult | Promise<ObjectReapResult>;
+    };
     objectPolicy?: () => { enabled: boolean };
     ratifications?: Ratifications;
-    /** W1-T4022: the real `lsof` probe (src/lib/clone-reaper.ts). Tests may inject one; production gets the awaited, bounded
-     *  {@link defaultOpenFileCountAsync}, never object-reaper.ts's fail-closed `() => 1`. */
-    objectOpenFileCount?: (dir: string) => number;
-    /** W1-T4022: where the consecutive-refusal streak persists across daemon restarts. */
-    objectStreakPath?: () => string;
-    objectOwnInflightLock?: string;
-    /** 2026-10-06: the daemon's own checkout, reaped as a second repo with its own streak. */
-    objectDaemonCheckoutDir?: () => string;
   } = {},
 ): Promise<{
   tempDirsRemoved: number;
-  clonesReaped: number;
-  cloneBytesReclaimed: number;
   workerHomesRemoved: number;
   objectsPruned: number;
   objectsWouldPrune: number;
 }> {
-  const { DISK_RECLAIM_DEFAULT_SWEEPS } = helperHost;
-  // AWAITED (2026-10-06): every sweep's default is the off-loop twin of the sync sweep it replaced.
+  const { DISK_RECLAIM_DEFAULT_SWEEPS, OBJECT_REAP_CONTRACT_VERSION } = helperHost;
   const sweepTempDirs = deps.sweepTempDirs ?? DISK_RECLAIM_DEFAULT_SWEEPS.sweepTempDirs;
-  const reapClonesSurvey = deps.reapClonesSurvey ?? DISK_RECLAIM_DEFAULT_SWEEPS.reapClonesSurvey;
   const sweepWorkerHomes = deps.sweepWorkerHomes ?? DISK_RECLAIM_DEFAULT_SWEEPS.sweepWorkerHomes;
 
   let tempDirsRemoved = 0;
   try {
     tempDirsRemoved = (await sweepTempDirs()).removed.length;
   } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
-  }
-
-  let clonesReaped = 0;
-  let cloneBytesReclaimed = 0;
-  try {
-    // Suppressed logger: logCloneReapSurvey already catches internally, but an injected `reapClonesSurvey` could still throw.
-    const summary = await reapClonesSurvey(config, () => {}, deps.cloneReapDeps);
-    clonesReaped = summary?.reaped.length ?? 0;
-    cloneBytesReclaimed = summary?.bytesReclaimed ?? 0;
-  } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
+    // best-effort — a throw here must never block the dispatch or the other sweep
   }
 
   let workerHomesRemoved = 0;
@@ -3863,25 +3816,46 @@ async function logDiskReclaimRung(
     const root = (deps.workerHomeRoot ?? (() => workerHomeDir(config)))();
     workerHomesRemoved = (await sweepWorkerHomes(root, { stateRoot: config.root })).removed.length;
   } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
+    // best-effort — a throw here must never block the dispatch or the other sweep
   }
 
-  const objectsPruned = 0;
-  const objectsWouldPrune = 0;
+  let objectsPruned = 0;
+  let objectsWouldPrune = 0;
+  let objectReapError: string | undefined;
+  if (deps.objectSweep !== undefined) {
+    try {
+      const policy = (deps.objectPolicy ?? helperHost.readObjectReapPolicy)();
+      const pins = deps.ratifications ?? loadRatifications(ratificationsPath(dirname(dirname(installPolicyPath()))));
+      const pin = ratificationPinCheck("objectReap", policy, OBJECT_REAP_CONTRACT_VERSION, pins);
+      if (!pin.fire) log("rung.unratified", { rung: "objectReap", diff: pin.diff });
+      const inflightDir = join(config.root, "state", "inflight");
+      const { repoDir, ownInflightLock, reap } = deps.objectSweep;
+      const result = await reap(repoDir, inflightDir, {
+        dryRun: !policy.enabled || !pin.fire,
+        ownInflightLock,
+        openFileCountAsync: defaultOpenFileCountAsync,
+        ...activeWorkerProbes(inflightDir),
+      });
+      objectsPruned = typeof result.pruned === "number" ? result.pruned : 0;
+      objectsWouldPrune = result.wouldPrune ?? 0;
+    } catch (error) {
+      const reason = String(error);
+      objectReapError = reason;
+    }
+  }
 
-  if (tempDirsRemoved || clonesReaped || workerHomesRemoved || objectsPruned || objectsWouldPrune) {
+  if (tempDirsRemoved || workerHomesRemoved || objectsPruned || objectsWouldPrune || objectReapError !== undefined) {
     log("run.disk_reclaim", {
       tmp_dirs_removed: tempDirsRemoved,
-      clones_reaped: clonesReaped,
-      clone_bytes_reclaimed: cloneBytesReclaimed,
       worker_homes_removed: workerHomesRemoved,
       objects_pruned: objectsPruned,
       // SURVEY ESTIMATE, at survey time — the armed pass runs later against a repo that has moved.
       objects_would_prune: objectsWouldPrune,
+      ...(objectReapError === undefined ? {} : { object_reap_error: objectReapError }),
     });
   }
 
-  return { tempDirsRemoved, clonesReaped, cloneBytesReclaimed, workerHomesRemoved, objectsPruned, objectsWouldPrune };
+  return { tempDirsRemoved, workerHomesRemoved, objectsPruned, objectsWouldPrune };
 }
 
 function logLearningsUsed(
@@ -4269,10 +4243,9 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     hostWorktreeGitResult: host.hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor: host.dispatchClaimReserverAsyncFor,
     WORKTREE_REAP_BOOT_CONTRACT_VERSION: host.WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey: host.logCloneReapSurvey,
-    cloneReapPlan: host.cloneReapPlan,
-    logCloneReapRow: host.logCloneReapRow,
+    OBJECT_REAP_CONTRACT_VERSION: host.OBJECT_REAP_CONTRACT_VERSION,
     DISK_RECLAIM_DEFAULT_SWEEPS: host.DISK_RECLAIM_DEFAULT_SWEEPS,
+    readObjectReapPolicy: host.readObjectReapPolicy,
     createDaemonGatewayFactory: host.createDaemonGatewayFactory,
     readRegistrationChanges: host.readRegistrationChanges,
     commitWorkerEdits: host.commitWorkerEdits,
@@ -4370,7 +4343,6 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     normalizeRunPrAcceptanceFromPlan: normalizeRunPrAcceptanceFromPlan.bind(undefined, helperHost),
     recordBakedClosureCatalog: recordBakedClosureCatalog.bind(undefined, helperHost),
     refusedBranchChangedFiles: refusedBranchChangedFiles.bind(undefined, helperHost),
-    logCloneReapSurveyAsync: logCloneReapSurveyAsync.bind(undefined, helperHost),
     logWorktreeReapBootSurvey: logWorktreeReapBootSurvey.bind(undefined, helperHost),
     logDiskReclaimRung: logDiskReclaimRung.bind(undefined, helperHost),
     logLearningsUsed: logLearningsUsed.bind(undefined),
@@ -4518,6 +4490,7 @@ export async function runTask(
     selectedRegistryIntent?: SelectedRegistryIntent;
     pairedTrial?: Partial<PairedTrialInput>;
     pairedTrialHost?: "daemon";
+    reapStartupObjects?: RunTaskBodyOptions["reapStartupObjects"];
     /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
     comparisonHold?: string;
     /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
@@ -4815,21 +4788,13 @@ export async function runTask(
           ],
           recommendation: "restructure-task",
         };
-        const issueUrl = escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
-        log("dispatch.repair.escalated", { ...input, issue_url: issueUrl });
+        return escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
       };
       const violations: RefusalViolation[] = e.violations.map((v) => ({ check: v.check, message: v.message }));
-      const refusalStateRoot = join(config.root, "state");
-      const repairAction = repairRefusedTask(
-        taskId,
-        violations,
-        (id) => readPriorRefusal(refusalStateRoot, id),
-        (id, prior) => writePriorRefusal(refusalStateRoot, id, prior),
-        dispatchRepairLaneDefault,
-        escalateDefault,
-        preDispatchContractRevision(task),
+      const repairAction = handleDispatchRefusal(
+        task, violations, join(config.root, "state"), dispatchRepairLaneDefault, escalateDefault, log,
       );
-      if (repairAction.kind === "held") {
+      if (repairAction?.kind === "held") {
         log("dispatch.repair.held", {
           reason: "unchanged pre-dispatch verdict was already escalated",
           verdict: repairAction.verdict,
@@ -4960,6 +4925,29 @@ export function claimRunTaskFixBranch(input: {
       return reason;
     }
   });
+}
+
+export function handleDispatchRefusal(
+  task: Task,
+  violations: readonly RefusalViolation[],
+  stateRoot: string,
+  dispatchRepair: Parameters<typeof repairRefusedTask>[4],
+  openEscalation: (input: { taskId: string; verdict: string; attempts: number }) => string | null,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): ReturnType<typeof repairRefusedTask> | undefined {
+  const revision = preDispatchContractRevision(task);
+  if (violations.length > 0 && violations.every(({ check }) => check === "proof-grep-already-true")) {
+    // A stale filed proof cannot be repaired by a build, but it still gets one repair lane
+    // before the matching repeat escalates through the shared refusal state machine.
+  }
+  return repairRefusedTask(
+    task.id, violations,
+    (id) => readPriorRefusal(stateRoot, id),
+    (id, prior) => writePriorRefusal(stateRoot, id, prior),
+    dispatchRepair,
+    (input) => log("dispatch.repair.escalated", { ...input, issue_url: openEscalation(input) }),
+    revision,
+  );
 }
 
 /** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever
@@ -5953,9 +5941,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T2847: sweep the ad-hoc root too. Those siblings escaped runWorktreeReapRung (2026-09-04).
   // Default to survey. Only policy can arm reaping, still bounded by live pid, upstream, probe and age checks.
   runAdhocLaneReapRung(config, log, { repoDir, enabled: () => opts.armAdhocLaneReap ?? loadDefaultPolicy().values.sweep.armAdhocLaneReap });
-  // W1-T411: three daemon-only sweeps (stale rmd temp dirs, abandoned review clones, per-spawn worker homes) get the same
-  // start-of-run rung. All already run ARMED, so no dry-run flag; see logDiskReclaimRung.
-  await logDiskReclaimRung(config, log, { objectOwnInflightLock: basename(inflightLockPath(join(config.root, "state", "inflight"), taskId)) });
+  // The one-shot verb supplies the object sweep. Daemon lanes use their maintenance cadence.
+  const objectSweep = opts.reapStartupObjects === undefined ? undefined : {
+    repoDir,
+    ownInflightLock: basename(inflightLockPath(join(config.root, "state", "inflight"), taskId)),
+    reap: opts.reapStartupObjects,
+  };
+  await logDiskReclaimRung(config, log, { objectSweep });
 
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesDir(config), branch);

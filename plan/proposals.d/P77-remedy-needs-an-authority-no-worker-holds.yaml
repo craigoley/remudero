@@ -12,6 +12,8 @@
 # R142: both W1-T17715 fix rounds ask a later reader to correct that PR's own body wording (overseer classification; successor pricing).
 # R159: W1-T10385 (#25152) asks whether risk-judge remarks that name no defect should become unmet criteria, 'because no
 # commit can remove them': a remedy no worker commit can reach (rule 23).
+# R161: W1-T18187 (#25372) asks for a ruling on whether the machine filing judge may act on ops-held records;
+# W1-T18235 (#25367) and W1-T8266 (#25389) each ask someone else to correct a sentence in their own PR body.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open

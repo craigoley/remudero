@@ -267,6 +267,11 @@ function verbRowsSentence(): string {
     `A row for any other verb, an edited or removed row, or any other edit in those files is refused as an instrument path. `;
 }
 
+/** What the newRowsOnly surfaces take. */
+function newRowsSentence(): string {
+  return ADDITIVE_REGISTRATION_SURFACES.flatMap((row) => "newRowsOnly" in row ? [`${row.path} takes only ${row.newRowsOnly}. `] : []).join("");
+}
+
 function renderUnmetCriteria(review: NonNullable<FixEvidence["review"]>): string {
   return review.unmetCriteria
     .map((c, i) => {
@@ -635,7 +640,7 @@ export function renderFixPrompt(opts: {
                 ADDITIVE_REGISTRATION_SURFACES.map((row) => `${row.path} (${row.literal}${"shrinkOnly" in row ? "; removed rows only" : ""}${"prVerbsOnly" in row ? `; ${verbRowClause(row)}` : ""})`).join(", ") +
                 `. You MAY save these bounded registrations outside files:. An edited or deleted existing row ` +
                 `in a registry, changes outside its literal, or baseline growth remain out of scope. ` +
-                verbRowsSentence() +
+                verbRowsSentence() + newRowsSentence() +
                 `The harness validates the diff and records admitted registrations on its commit row.`]
             : []),
           ...(inheritedOutOfScope.length > 0
