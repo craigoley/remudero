@@ -80,7 +80,7 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
-import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
+import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -145,7 +145,7 @@ import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/ad
 import { enrichWorkerStreamEvent } from "../../lib/worker-telemetry.js";
 import { toolStepSignature } from "../../lib/tool-step-signature.js";
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/cost-anomaly.js";
-import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../../lib/left-out-files.js";
+import { leftOutFilesAProofNeeds, leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../../lib/left-out-files.js";
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
@@ -4107,14 +4107,17 @@ async function askScopeForLeftOutImports(input: {
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T19217: the broken older tests to ask for in place of the left-out imports (build-test-scope.ts). */
   olderTests?: readonly string[];
+  /** The left-out files a refused proof passes with and fails without, to ask for in their place. */
+  neededByProof?: readonly string[];
 }): Promise<{ companions: RequiredCompanion[]; amendment: ScopeAmendmentOutcome } | undefined> {
   if (!input.commit) return undefined;
   const { sha, undeclared } = input.commit;
-  const companions = input.olderTests?.map((path) => ({ path, importers: [] })) ?? requiredCompanions(sha, undeclared, input.git);
+  const companions = (input.olderTests ?? input.neededByProof)?.map((path) => ({ path, importers: [] })) ?? requiredCompanions(sha, undeclared, input.git);
   if (companions.length === 0) return undefined;
   const paths = companions.map((c) => c.path);
   const importers = Object.fromEntries(companions.map((c) => [c.path, c.importers]));
-  input.log("implement.scope_needed", { task_id: input.taskId, paths, importers, head_sha: sha, ...(input.olderTests ? { older_tests: true } : {}) });
+  input.log("implement.scope_needed", { task_id: input.taskId, paths, importers, head_sha: sha, ...(input.olderTests ? { older_tests: true } : {}),
+    ...(input.neededByProof ? { needed_by_proof: true } : {}) });
   let amendment: ScopeAmendmentOutcome;
   try {
     amendment = await input.amend({ taskId: input.taskId, kind: "build", importers: [...new Set(companions.flatMap((c) => c.importers))], prNumber: 0, prUrl: "", headSha: sha, headRef: input.branch,
@@ -4124,7 +4127,7 @@ async function askScopeForLeftOutImports(input: {
     amendment = { kind: "refused", reason: "scope-amendment-error", detail: String(error) };
   }
   input.log("implement.scope_amendment", { ...amendment, outcome: amendment.kind, task_id: input.taskId, paths, head_sha: sha,
-    ...(input.olderTests ? { older_tests: true } : {}) });
+    ...(input.olderTests ? { older_tests: true } : {}), ...(input.neededByProof ? { needed_by_proof: true } : {}) });
   return { companions, amendment };
 }
 
@@ -7362,9 +7365,37 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         lookupIdentity: ports.lookupIdentity, recordIdentity: ports.recordIdentity,
       });
     });
-    const askScope = (commit: { sha: string; undeclared: readonly string[] }, olderTests?: readonly string[]) => askScopeForLeftOutImports({
-      taskId, branch, commit, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options), amend: amendBuildScope, olderTests,
+    const askScope = (commit: { sha: string; undeclared: readonly string[] }, olderTests?: readonly string[], neededByProof?: readonly string[]) => askScopeForLeftOutImports({
+      taskId, branch, commit, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options), amend: amendBuildScope, olderTests, neededByProof,
     });
+    /** Save this build's work and stop until its record names the files it asked for. */
+    const stopForScope = async (
+      { companions, amendment }: NonNullable<Awaited<ReturnType<typeof askScopeForLeftOutImports>>>, headSha: string, why: string,
+    ): Promise<RunResult> => {
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      const paths = companions.map((c) => c.path);
+      const amendmentUrl = "amendmentUrl" in amendment ? amendment.amendmentUrl : "";
+      const recoveryPath = await saveBuildScopeRecovery({ root: config.root, taskId, branch, worktreePath,
+        headSha, amendmentUrl, companions: paths, git: (args) => hostWorktreeGit(worktreePath, args),
+        ...(amendment.kind === "refused" ? { refusal: amendment.reason } : {}) });
+      log("implement.scope_needed", { recovery_path: recoveryPath, paths, head_sha: headSha, amendment_url: amendmentUrl });
+      reclaimRunWorktree(repoDir, worktreePath, "implement.scope_needed", log, retireQualifiedWorktree);
+      log("verdict", {
+        verdict: "no_pr",
+        reason: "scope_needed",
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
+        paths,
+        head_sha: headSha,
+        amendment_outcome: amendment.kind,
+        ...(amendment.kind === "refused" ? { amendment_reason: amendment.reason, amendment_detail: amendment.detail } : {}),
+        ...("amendmentUrl" in amendment ? { amendment_url: amendment.amendmentUrl } : {}),
+        cost_usd: costUsd,
+        ...terminalVerdictFields(impl),
+      });
+      say(`verdict: no_pr — ${why} ${paths.join(", ")}; ` +
+        `scope amendment ${amendment.kind}${amendment.kind === "refused" ? ` (${amendment.reason})` : ""}`);
+      return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
+    };
     // W1-T10026: a commit whose own files import a path it left out never opens bare; it asks for that scope.
     // W1-T9741: each harness commit is asked, newest first, with what the newest left out; the first that needs scope asks.
     let scopeNeeded: Awaited<ReturnType<typeof askScopeForLeftOutImports>>;
@@ -7387,30 +7418,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
     if (scopeNeeded) {
-      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
-      const { amendment } = scopeNeeded;
-      const recoveryPath = await saveBuildScopeRecovery({ root: config.root, taskId, branch, worktreePath,
-        headSha: harnessCommitted!.sha, amendmentUrl: "amendmentUrl" in amendment ? amendment.amendmentUrl : "",
-        companions: scopeNeeded.companions.map((c) => c.path), git: (args) => hostWorktreeGit(worktreePath, args),
-        ...(amendment.kind === "refused" ? { refusal: amendment.reason } : {}) });
-      log("implement.scope_needed", { recovery_path: recoveryPath, paths: scopeNeeded.companions.map((c) => c.path),
-        head_sha: harnessCommitted!.sha, amendment_url: "amendmentUrl" in amendment ? amendment.amendmentUrl : "" });
-      reclaimRunWorktree(repoDir, worktreePath, "implement.scope_needed", log, retireQualifiedWorktree);
-      log("verdict", {
-        verdict: "no_pr",
-        reason: "scope_needed",
-        pre_dispatch_contract_revision: preDispatchContractRevision(task),
-        paths: scopeNeeded.companions.map((c) => c.path),
-        head_sha: harnessCommitted?.sha,
-        amendment_outcome: amendment.kind,
-        ...(amendment.kind === "refused" ? { amendment_reason: amendment.reason, amendment_detail: amendment.detail } : {}),
-        ...("amendmentUrl" in amendment ? { amendment_url: amendment.amendmentUrl } : {}),
-        cost_usd: costUsd,
-        ...terminalVerdictFields(impl),
-      });
-      say(`verdict: no_pr — ${olderTestsAsked ? "the change outdates the older tests" : "committed files import left-out"} ${scopeNeeded.companions.map((c) => c.path).join(", ")}; ` +
-        `scope amendment ${amendment.kind}${amendment.kind === "refused" ? ` (${amendment.reason})` : ""}`);
-      return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
+      return stopForScope(scopeNeeded, harnessCommitted!.sha, olderTestsAsked ? "the change outdates the older tests" : "committed files import left-out");
     }
 
     if (!prUrl && commitCount === 0) {
@@ -7696,11 +7704,22 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const unproven = err.refusalClass === "stale-proof" ? undefined : err.refusedProof?.proof;
         const besideThem = leftOut.paths.length === 0 || unproven === undefined ? undefined
           : await runFiledProof(unproven, undefined, worktreePath, { owner, repo: task.repo });
+        // OBSERVED 2026-12-28: a task filed before its function moved to another file does not name that file. Each of its builds
+        // was finished, proven beside the file, refused here and thrown away. So it asks for the file, as for one it imports.
+        const neededByProof = unproven === undefined || besideThem?.status !== 0 ? undefined
+          : await leftOutFilesAProofNeeds(worktreePath, (args) => hostWorktreeGitAsync(worktreePath, args), leftOut.paths,
+            (path) => !path.startsWith("test/") && !path.startsWith("plan/") && !isUngrantableInstrumentPath(path),
+            async () => (await runFiledProof(unproven, undefined, worktreePath, { owner, repo: task.repo })).status === 0);
+        const asked = neededByProof === undefined ? undefined
+          : await askScope({ sha: headSha, undeclared: leftOut.paths }, undefined, neededByProof);
+        const granting = asked?.amendment.kind === "refused" ? undefined : asked;
         const contractRevision = preDispatchContractRevision(task);
-        const previousRefusal = await previousRefusedOpen(ledgerPath, taskId);
+        // A build that waits for its file repeats nothing, so an earlier refusal pages nobody.
+        const previousRefusal = granting ? undefined : await previousRefusedOpen(ledgerPath, taskId);
         const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection,
           contractRevision, previousRefusal, leftOut: { fields: leftOutLedgerFields(leftOut),
             ...(besideThem === undefined ? {} : { proofPassesWithThem: besideThem.status === 0 }) } }, log, { issues, ledgerPath, runId });
+        if (granting) return await stopForScope(granting, headSha, "a filed proof passes only beside");
         // W1-T10919: the runner's scope refused this, so hold the task (W1-T3959's own record) until main moves that
         // scope or the task is amended; a rebuild on the same tree would be refused identically.
         if (err.refusalClass === "proof-collected-nothing" && err.runnerConfigDigest !== undefined) {
