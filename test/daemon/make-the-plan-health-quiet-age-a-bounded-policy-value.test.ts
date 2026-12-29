@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse, stringify } from "yaml";
@@ -8,9 +7,10 @@ import { parse, stringify } from "yaml";
 import { installPolicyPath } from "#src/lib/policy.js";
 import { planHealthSweep } from "#src/lib/retro.js";
 import type { Task } from "#src/lib/plan.js";
+import { makeTempDir } from "#src/lib/tmp.js";
 
 test("W1-T19854 criterion 1: the plan-health quiet age comes from policy", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "plan-health-policy-"));
+  const dir = makeTempDir("plan-health-policy");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const policyFile = join(dir, "policy.yaml");
   const policy = parse(readFileSync(installPolicyPath(), "utf8"));
