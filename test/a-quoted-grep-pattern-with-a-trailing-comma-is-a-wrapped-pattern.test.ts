@@ -3,9 +3,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { evaluateGate } from "#scripts/acceptance-author-gate.mjs";
 import { acceptanceAuthorTimeCheck, wrappedGrepPattern } from "#src/lib/review.js";
 import { checkAcceptanceCommand, wrappedGrepBodyRepair } from "#test/helpers/run-task-test.js";
+
+// @ts-expect-error The JavaScript gate has no declaration file.
+const { evaluateGate } = await import("#scripts/acceptance-author-gate.mjs") as {
+  evaluateGate: (input: { body: string }) => { ok: boolean; defect?: string; message: string };
+};
 
 const bareProof = "grep: wrappedGrepPattern in src/lib/review.ts";
 const wrappedProof = 'grep: "wrappedGrepPattern", in src/lib/review.ts';
