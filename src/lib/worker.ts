@@ -206,6 +206,7 @@ import {
   claudeCapacityFromUsageCase,
   finishProviderWindowMeasurement,
   providerEligibility,
+  applyClaudeRefusalHold,
   readCodexCapacity,
   selectionPropensity,
   type ProviderHeadroomTiming,
@@ -2312,13 +2313,18 @@ export function readClaudeAccountLabel(
   return readClaudeAccountLabelDetailed(path, readFile).label;
 }
 
+export const REFUSAL_HOLD_FALLBACK_MS = 15 * 60_000;
+
 export async function readClaudeProviderCapacity(
   config: Config,
   deps: ClaudeCapacityDeps = {},
 ): Promise<ProviderCapacity> {
   const now = deps.now ?? Date.now;
+  const held = (value: ProviderCapacity): Promise<ProviderCapacity> => {
+    return applyClaudeRefusalHold(value, join(config.root, "state"), now());
+  };
   const cacheMs = config.workerProviders?.capacityCacheMs ?? 60_000;
-  if (!deps.forceRefresh && claudeCapacityCache && now() - claudeCapacityCache.at < cacheMs) return claudeCapacityCache.value;
+  if (!deps.forceRefresh && claudeCapacityCache && now() - claudeCapacityCache.at < cacheMs) return held(claudeCapacityCache.value);
   let session: UsageProbeSession;
   try {
     session = (deps.openSession ?? openUsageProbeSession)();
@@ -2327,14 +2333,14 @@ export async function readClaudeProviderCapacity(
     const value: ProviderCapacity = { provider: "claude", readable: false, windows: [],
       detail: `capacity credential unavailable: ${error.reasonClass}` };
     claudeCapacityCache = { at: now(), value };
-    return value;
+    return held(value);
   }
   try {
     const method = session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
     if (typeof method !== "function") {
       const value = claudeCapacityFromUsage(undefined);
       claudeCapacityCache = { at: now(), value };
-      return value;
+      return held(value);
     }
     try {
       const value = claudeCapacityFromUsageCase(
@@ -2342,7 +2348,7 @@ export async function readClaudeProviderCapacity(
         (deps.accountLabel ?? readClaudeAccountLabel)(),
       );
       claudeCapacityCache = { at: now(), value };
-      return value;
+      return held(value);
     } catch (error) {
       const value: ProviderCapacity = {
         provider: "claude",
@@ -2351,7 +2357,7 @@ export async function readClaudeProviderCapacity(
         detail: `capacity read failed: ${String((error as Error)?.message ?? error)}`,
       };
       claudeCapacityCache = { at: now(), value };
-      return value;
+      return held(value);
     }
   } finally {
     try {
@@ -5308,6 +5314,14 @@ export async function collectWorkerResult(
       billingProvenance: sdkReportedUsageRatedUsd === undefined ? "unknown" : "supported",
     } : undefined,
   });
+  if (result.usageRefusal && billingMode(result.childEnvKeys) === "subscription" && opts.root && opts.runId) {
+    appendLedger(join(opts.root, "state", LEDGER_FILENAME), {
+      run_id: opts.runId, task_id: opts.taskId ?? "unattributed", step: "provider.refusal_hold",
+      provider: "claude", source_run_id: opts.runId,
+      reset_at_ms: result.usageRefusal.resetsAtMs ?? Date.now() + REFUSAL_HOLD_FALLBACK_MS,
+      reset_known: result.usageRefusal.resetsAtMs !== undefined,
+    });
+  }
   return result;
 }
 
