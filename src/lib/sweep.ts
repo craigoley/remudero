@@ -22709,6 +22709,7 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_STEP = "security.codeql_configu
 export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.codeql_configuration_warning_escalated";
 const CODEQL_SUMMARY_WORDING_CAPTURED_STEP = "security.codeql_summary_wording_captured";
 const CODEQL_SUMMARY_WORDING_ESCALATED_STEP = "security.codeql_summary_wording_escalated";
+let codeqlSummaryHistoryReader: EscalationTriageHistoryReader | undefined;
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
@@ -22775,17 +22776,22 @@ function codeqlRunCompletedAgain(body: unknown, headSha: string, since: number, 
 
 async function observeCodeqlSummaryWording(deps: SweepDeps, pr: OpenPrView, waitReason: string): Promise<string> {
   if (!deps.readSecurityMergeObservation) return waitReason;
-  const steps = [CODEQL_SUMMARY_WORDING_CAPTURED_STEP, CODEQL_SUMMARY_WORDING_ESCALATED_STEP];
   const atHead = (line: Record<string, unknown>) => line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
   const withReceipts = async <T>(decide: (rows: ReadonlyArray<Record<string, unknown>>) => T): Promise<T> => {
-    mkdirSync(dirname(deps.ledgerPath), { recursive: true });
+    const stateDir = dirname(deps.ledgerPath);
+    mkdirSync(stateDir, { recursive: true });
     const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
     try {
       // Like the producer dispatch, make the receipt lookup and append one claim across sweep processes.
       lock.exec("BEGIN IMMEDIATE");
       if (deps.readLedger) return decide(deps.readLedger(deps.ledgerPath).filter(atHead));
-      const history = await ledgerRowsFor(dirname(deps.ledgerPath), { steps, prNumbers: [pr.prNumber] }, { refuseIncomplete: true });
-      if (!history.ok) throw new Error("CodeQL summary receipt history is unreadable");
+      const readHistory = codeqlSummaryHistoryReader ??= createEscalationTriageHistoryReader({ slice: {
+        holder: "sweep.codeql-summary-history",
+        steps: [CODEQL_SUMMARY_WORDING_CAPTURED_STEP, CODEQL_SUMMARY_WORDING_ESCALATED_STEP],
+        project: ({ step, pr_number, head_sha, check_id, ts }) => ({ step, pr_number, head_sha, check_id, ts }),
+      } });
+      const history = await readHistory(stateDir);
+      if (!history.ok || history.coldExcluded !== undefined) throw new Error("CodeQL summary receipt history is incomplete");
       return decide(history.rows.filter(atHead));
     } finally {
       lock.close();
