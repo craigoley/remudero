@@ -1,11 +1,9 @@
 import { threadName } from "./thread-names.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { pathToFileURL } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { tsImport } from "tsx/esm/api";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -34,17 +32,12 @@ import { openWeightCandidatesForCapability, openWeightCapabilityForRequestedMode
 import { gardenNeedsInventory, gardenPassDue, landedPrUrl, gardenStatePath, judgeGardenDecision, readGardenState, runGardenAsync, type GardenAction, type GardenCheckout, type GardenPassResult, type GardenSpec, type GardenerDeps, type PrState } from "./gardener.js";
 import { buildEntryWeightIndex, DEFAULT_KNOWLEDGE_BUDGET_CHARS, loadLearningsCorpus } from "./learnings.js";
 import type { LedgerLine } from "./ledger.js";
-import { ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
-import { LEDGER_FILENAME } from "./ledger-path.js";
-import type { BillingMode } from "./env.js";
+import { ledgerRotationDigests, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook } from "./ledger-union.js";
 import {
   RANDOMISED_ESTIMATE_STEP,
   RANDOMISED_EXPERIMENT_STEP,
   randomisedMountRecommendations,
-  recommendMounts,
   type AdoptMountRecommendation,
-  type MountHeadroomCell,
-  type MountRecommendation,
   type RandomisedFinding,
   type RandomisedMountRecommendation,
   type RandomisedRow,
@@ -594,10 +587,8 @@ interface InventoryMeasurement {
   recommendations: AdoptMountRecommendation[];
 }
 
-type ConfigMeasurement = InventoryMeasurement | { kind: "mount"; stateDir: string; sweepScript: string } |
-  { kind: "randomised"; stateDir: string; sinceTs: string };
-type MeasurementReply = { ok: true; value: ConfigInventory | MountSweep | Array<Record<string, unknown>> } | { ok: false; reason: string };
-type MountSweep = { cells: MountHeadroomCell[]; corpus?: { unread: string[] } };
+type ConfigMeasurement = InventoryMeasurement | { kind: "randomised"; stateDir: string; sinceTs: string };
+type MeasurementReply = { ok: true; value: ConfigInventory | Array<Record<string, unknown>> } | { ok: false; reason: string };
 const CONFIG_MEASUREMENT_WORKER_KIND = "remudero-config-measurement";
 
 const HEAP_FLAG = /^--max[-_]old[-_]space[-_]size(?:=(.*))?$/;
@@ -642,25 +633,12 @@ export function configMeasurementOffLoop<T>(input: ConfigMeasurement, workerUrl:
 /** Named worker body so tests can also exercise the read and error replies in the instrumented thread. */
 export async function serveConfigMeasurement(input: ConfigMeasurement, port: { postMessage(reply: MeasurementReply): void }): Promise<void> {
   try {
-    let value: ConfigInventory | MountSweep | Array<Record<string, unknown>>;
-    if (input.kind === "inventory") value = await buildConfigInventory(input);
-    else if (input.kind === "randomised") value = readRandomisedEvidenceRows(input.stateDir, input.sinceTs);
-    else {
-      const m = await tsImport(pathToFileURL(input.sweepScript).href, import.meta.url) as {
-        buildMountHeadroomSweep: (stateDir: string, fsDeps?: unknown, opts?: { rotationDigests?: unknown }) => MountSweep;
-        mountSweepRotationDigests?: (stateDir: string) => unknown;
-      };
-      // W1-T15627: a rebuild reads archived rotations from durable digests, so a new rotation costs only its own parse.
-      const rotationDigests = m.mountSweepRotationDigests?.(input.stateDir);
-      value = await cachedMountHeadroomSweep(input.stateDir, input.sweepScript, (stateDir) =>
-        m.buildMountHeadroomSweep(stateDir, undefined, rotationDigests === undefined ? {} : { rotationDigests }));
-    }
+    const value = input.kind === "inventory" ? await buildConfigInventory(input) : readRandomisedEvidenceRows(input.stateDir, input.sinceTs);
     port.postMessage({ ok: true, value });
   } catch (e) {
     port.postMessage({ ok: false, reason: String((e as Error)?.message ?? e) });
   }
 }
-
 
 /** Each run with the `mount_class` of its first `run.start`, the row `gatherRuns` reads its task class from. */
 function withMountClass(runs: RunSummary[], rows: readonly Record<string, unknown>[]): ConfigRun[] {
@@ -695,64 +673,6 @@ async function buildConfigInventory(input: InventoryMeasurement): Promise<Config
   };
 }
 
-/** Archive metadata, covering both rotation forms. Live appends wait for the next rotation; before
- *  the first rotation, live metadata prevents a first-boot sweep from being cached forever. */
-function mountSweepKey(stateDir: string, sweepScript: string): string {
-  const rotations = ledgerRotationEntries(readdirSync(stateDir), stateDir).map((entry) => entry.path);
-  const paths = [sweepScript, ...(rotations.length ? rotations : [join(stateDir, LEDGER_FILENAME)])];
-  return JSON.stringify(paths.map((path) => {
-    const stat = existsSync(path) ? statSync(path) : undefined;
-    return [path, stat?.size, stat?.mtimeMs, stat?.ctimeMs];
-  }));
-}
-
-export const configMountSweepCachePath = (stateDir: string): string => join(stateDir, "config-mount-headroom-sweep.json");
-
-/** Persist cells, not recommendations: mounts and billing mode are re-evaluated on every pass. A
- *  missing, malformed or obsolete disposable cache is rebuilt, and incomplete sweeps are never saved. */
-export async function cachedMountHeadroomSweep(stateDir: string, sweepScript: string, build: (stateDir: string) => MountSweep | Promise<MountSweep>): Promise<MountSweep> {
-  const key = mountSweepKey(stateDir, sweepScript);
-  const path = configMountSweepCachePath(stateDir);
-  const raw = readFileIfExists(path);
-  if (raw !== undefined) {
-    let cached: { version?: number; key?: string; cells?: MountHeadroomCell[] } | undefined;
-    try { cached = JSON.parse(raw); } catch { /* Disposable JSON corruption requires a new sweep. */ }
-    if (cached?.version === 1 && cached.key === key && Array.isArray(cached.cells) && cached.cells.every((c) =>
-      c && typeof c.cellKey === "string" && Array.isArray(c.arms) && Array.isArray(c.comparisons))) return { cells: cached.cells };
-  }
-  const sweep = await build(stateDir);
-  const corpusIsReadable = sweep.corpus === undefined || sweep.corpus.unread.length === 0;
-  if (corpusIsReadable && mountSweepKey(stateDir, sweepScript) === key) {
-    writeAtomic(path, JSON.stringify({ version: 1, key, cells: sweep.cells }) + "\n");
-  }
-  return { cells: sweep.cells };
-}
-
-/** Mount recommendations as the gardener reads them: the recommender's own gates over the headroom
- *  sweep, kept to the recommendations. A sweep that cannot be built (no runs yet) is logged and reads as
- *  none, so the other classes still act. */
-export function mountRecommendationSource(opts: {
-  build?: (stateDir: string) => { cells: MountHeadroomCell[] } | Promise<{ cells: MountHeadroomCell[] }>;
-  sweepScript: string;
-  stateDir: string;
-  mountsFile: string;
-  billingMode: BillingMode;
-  log: GardenerDeps["log"];
-}): () => Promise<MountRecommendation[]> {
-  return async () => {
-    try {
-      const sweep = opts.build
-        ? await cachedMountHeadroomSweep(opts.stateDir, opts.sweepScript, opts.build)
-        : await configMeasurementOffLoop<{ cells: MountHeadroomCell[] }>({ kind: "mount", stateDir: opts.stateDir, sweepScript: opts.sweepScript });
-      const outcomes = recommendMounts(sweep.cells, loadMounts(opts.mountsFile), { billingMode: opts.billingMode });
-      return outcomes.filter((o): o is MountRecommendation => o.kind === "recommendation");
-    } catch (e) {
-      opts.log(`${CONFIG_GARDEN_NAME}.mount_recommendations_unread`, { error: String((e as Error)?.message ?? e) });
-      return [];
-    }
-  };
-}
-
 /** W1-T12143: the ledger row a randomised winner the mounts table cannot express is reported as, once per evidence day. */
 export const RANDOMISED_FINDING_STEP = `${CONFIG_GARDEN_NAME}.randomised_finding`;
 /** Both producers write one row per experiment or cell per UTC day, a terminal result unchanged on each later day,
@@ -780,7 +700,7 @@ export function readRandomisedEvidenceRows(stateDir: string, sinceTs: string,
 const findingKey = (step: unknown, id: unknown, day: unknown, setting: unknown): string => JSON.stringify([step, id, day, setting]);
 
 /**
- * W1-T12143: the second source of adopt-mount candidates, beside {@link mountRecommendationSource}: the newest
+ * W1-T12143: the source of adopt-mount candidates: the newest
  * `routing.experiment.result` row of each experiment and `routing.policy.estimate` row of each cell, streamed from
  * the ledger union as routing-policy-estimate.ts's recorder streams it, and mapped by
  * `randomisedMountRecommendations` (mount-recommender.ts). A winner the table cannot express is logged as

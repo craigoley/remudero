@@ -83,7 +83,8 @@ function changes(diff: string): FileChange[] {
 function mapKeys(source: string): Set<string> {
   const keys = new Set<string>();
   if (!exemptionName.test(source)) return keys;
-  const tree = parse(stripTypeScriptTypes(source, { mode: "strip" }), { ecmaVersion: "latest", sourceType: "module" });
+  // Strip mode refuses a constructor parameter property. Only key names are read here, so no offset has to survive.
+  const tree = parse(stripTypeScriptTypes(source, { mode: "transform" }), { ecmaVersion: "latest", sourceType: "module" });
   const literalKey = (node: AnyNode): string | undefined => node.type === "Identifier" ? node.name
     : node.type === "Literal" && (typeof node.value === "string" || typeof node.value === "number") ? String(node.value) : undefined;
   const walk = (node: AnyNode) => {

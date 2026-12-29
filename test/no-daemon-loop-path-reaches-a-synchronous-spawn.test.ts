@@ -18,7 +18,14 @@
 // @source-text-subject: src/**/*.ts — the claim is a property of EVERY function the loop can reach,
 // including paths no single execution drives; the same shape as test/gh-transport-census.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+
+import type { Task } from "#src/lib/plan.js";
+import { readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
+import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 
 import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
 
@@ -168,7 +175,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   mergedTriageSubjects: 1,
   openPrFileScopes: 1,
   openPrMintTexts: 1,
-  opportunityIntakePortsOver: 1,
   originUrlAtCut: 1,
   pinnedConfigValue: 1,
   planPrPreflightAtCommit: 1,
@@ -323,7 +329,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   productionIssueRevalidationPorts: 1,
   productionMachineFilingJudgePorts: 2,
   productionMechanicalPort: 2,
-  productionOpportunityOutcomePorts: 1,
   projectPlan: 1,
   readBacklogLedgerRecords: 1,
   readCiFrictionLedgerRecords: 1,
@@ -458,10 +463,8 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   measurementCadenceDigestUnion: 1,
   mirrorReviewReasons: 1,
   observeAdmissionFlow: 1,
-  openOpportunityOutcomePorts: 1,
   pairLiveReview: 1,
   primaryShadowOperatorChannel: 1,
-  productionOpportunityOutcomePorts: 2,
   randomisedRecommendationSource: 1,
   readActionRows: 1,
   readDelegationProfiles: 1,
@@ -484,7 +487,6 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readTestGardenFlakeRows: 1,
   recentRows: 1,
   reclaimSilentDispatchClaim: 1,
-  reconcileManagedImprovementEffects: 1,
   recordWorkerProvidersAtStart: 1,
   resolveLedgerUnion: 1,
   retroTriggerCheck: 1,
@@ -1430,7 +1432,10 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   // W1-T18962: the queue governor takes the sweep's incremental rows and scans no whole ledger either.
   // W1-T18978: the open pull request views and the arm step take those rows too, and so does one read of buildSweepEffects.
   // An escalation's class tier comes from kept rows as well: one repair spent 8 min 41 s on that scan (2026-12-28).
-  const scansNow: Readonly<Record<string, number>> = { buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0 };
+  const scansNow: Readonly<Record<string, number>> = {
+    buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, productionOpportunityOutcomePorts: 0,
+    queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0,
+  };
   const awaited = Object.keys(scansNow);
   assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes fewer synchronous scans now");
   const measured = population(fns, syncScanCalls);
@@ -1439,4 +1444,80 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first, ...awaited], "a lowered old row fails");
   const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
   assert.deepEqual(loweredRows(previous, without), [first, ...awaited], "a removed old row fails");
+});
+
+test("W1-T19211 criterion 1: openPrViewSteps names no synchronous merge-credit reader", () => {
+  const views = loopCensusFunctions().find((fn) => fn.name === "openPrViewSteps");
+  assert.ok(views);
+  assert.doesNotMatch(codeOnly(views.body), /\breadMergeCreditedTaskIds\b/);
+});
+
+function openPrCreditFixture() {
+  const task = (id: string, depends_on: string[] = [], status: Task["status"] = "queued"): Task => ({
+    id, title: id, repo: "r", depends_on, status, type: "implement", verify: "auto", risk: "medium", attempts: 0,
+  });
+  const subjects = [
+    task("W1-T192111", ["W1-T192115", "W1-T192116"]),
+    task("W1-T192112", ["W1-T192115", "W1-T192117"]),
+    task("W1-T192113", ["W1-T192118"], "blocked"),
+    task("W1-T192114", ["W1-T192116"]),
+  ];
+  const tasks = [...subjects, ...[5, 6, 7, 8].map((n) => task(`W1-T19211${n}`)),
+    task("W1-T192119", ["W1-T192120"])];
+  const openPrRows = subjects.map(({ id }, i) => ({
+    number: i + 1, url: `https://github.com/o/r/pull/${i + 1}`,
+    headRefName: `run-${id}-1790522000000`, headRefOid: String(i + 1).repeat(40),
+    updatedAt: new Date().toISOString(), body: `Remudero-Task: ${id}`, autoMergeRequest: null,
+  }));
+  return {
+    openPrRows,
+    heldPlan: () => ({ tasks, byId: new Map(tasks.map((t) => [t.id, t])) }),
+    isMerged: (t: Task) => t.id === "W1-T192116",
+    fetchAsync: async () => [],
+    requiredContexts: () => ["ci-gate"],
+    readCiGateRequired: () => [],
+  };
+}
+
+test("W1-T19211 criterion 2: the batched credit read names only ids a subject's corroboration asks for", async () => {
+  const ledgerPath = join(tmpdir(), "unused-w1-t19211-ledger.ndjson");
+  const fixture = openPrCreditFixture();
+  const reads: string[][] = [];
+  const readCredited = async (path: string, { candidates }: { candidates: ReadonlySet<string> }) => {
+    assert.equal(path, ledgerPath);
+    reads.push([...candidates].sort());
+    return { credited: new Set<string>() };
+  };
+  const views = await buildOpenPrViewsAsync("o", "r", ledgerPath, { ...fixture, readCredited });
+  assert.equal(views.length, 4);
+  assert.deepEqual(reads, [["W1-T192115", "W1-T192117"]]);
+  await buildOpenPrViewsAsync("o", "r", ledgerPath, { ...fixture, isMerged: () => true, readCredited });
+  assert.equal(reads.length, 1, "an empty union skips the reader");
+});
+
+test("W1-T19211 criterion 3: a credited unmet dependency clears the resequence reason as before", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t19211-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  writeFileSync(ledgerPath, JSON.stringify({ step: "verdict.merged", task_id: "W1-T192115" }) + "\n");
+  const fixture = openPrCreditFixture();
+  const expected = [
+    [undefined, undefined],
+    ["unmet dependency in the current plan: W1-T192117", ["W1-T192117"]],
+    ["blocked in the current plan", undefined],
+    [undefined, undefined],
+  ];
+  const reasons = (views: Awaited<ReturnType<typeof buildOpenPrViewsAsync>>) =>
+    views.map((view) => [view.planResequenceIneligible, view.planResequenceUnmetDependencies]);
+  assert.deepEqual(reasons(await buildOpenPrViewsAsync("o", "r", ledgerPath, fixture)), expected);
+  let reads = 0;
+  const views = await buildOpenPrViewsAsync("o", "r", ledgerPath, {
+    ...fixture,
+    readCredited: async (path, opts) => {
+      reads += 1;
+      return await readMergeCreditedTaskIdsAsync(path, opts);
+    },
+  });
+  assert.equal(reads, 1);
+  assert.deepEqual(reasons(views), expected);
 });

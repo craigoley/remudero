@@ -83,7 +83,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   }),
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
-    "src/lib/config-gardener.ts": "mountSweepKey",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
     "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),
@@ -167,7 +166,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/now-view.ts": "ledgerRowsOver createNowView",
     "src/lib/onboarding-golive.ts": "shadowRows",
     "src/lib/operator-agent.ts": "readOperatorAgentUnion readOperatorAgentUnionAsync",
-    "src/lib/opportunity-outcomes.ts": "readSources",
     "src/lib/ops-pr-watch.ts": "readOpsPullRequestWatchLines",
     "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState newestActivityRows",
     "src/lib/papercuts.ts": "readPapercutInventory",
