@@ -411,6 +411,14 @@ export async function replaceClaudeFleetCredential(opts: {
 /** W1-T15578: renew the fleet credential this long before it expires. Claude Code 2.1.330 refreshes only once
  *  `now + 300000 >= expiresAt` (its `DR`), so a store renewed an hour early never enters any worker's window. */
 export const CLAUDE_FLEET_EARLY_REFRESH_MARGIN_MS = 60 * 60 * 1000;
+/** The calm window opens this long before expiry. The CLI's token request ends after 30 s and no setting lengthens it: when
+ *  the host stalls that long the server has already rotated the token, the answer is lost, and the next renewal is refused.
+ *  A renewal is therefore made while the host is calm, with hours of reads to find such a moment. */
+export const CLAUDE_FLEET_CALM_REFRESH_MARGIN_MS = 3 * 60 * 60 * 1000;
+/** Past this point a renewal goes ahead on a stalled host too: from five minutes on, every worker would try it instead. */
+export const CLAUDE_FLEET_LAST_REFRESH_MARGIN_MS = 20 * 60 * 1000;
+/** Calm: the share of the last ten seconds, in percent, in which every task waited for memory, at most. */
+export const CLAUDE_FLEET_CALM_MEMORY_STALL_PCT = 2;
 /** W1-T15578: the CLI takes over a refresh lock whose mtime stood still for 7.5 s (its `aC`); touch it faster. */
 const CLAUDE_REFRESH_LOCK_HEARTBEAT_MS = 2_000;
 
@@ -418,6 +426,8 @@ const CLAUDE_REFRESH_LOCK_HEARTBEAT_MS = 2_000;
 export type ClaudeFleetEarlyRefresh =
   | { kind: "fresh"; expiresAtMs: number }
   | { kind: "busy" }
+  /** A renewal is due, but the host is stalled: the next usage read looks again. */
+  | { kind: "waiting-for-calm"; expiresAtMs: number; stallPct: number }
   | { kind: "refreshed"; expiresAtMs: number }
   /** The store gained a newer usable credential during the renewal; the rotated copy is kept at `retainedCopy`. */
   | { kind: "kept-newer-store"; expiresAtMs: number; retainedCopy: string }
@@ -450,8 +460,9 @@ function readStoreCredential(file: string): StoreCredentialRead {
 /** W1-T15578: the fleet's ONE Claude OAuth refresher. Workers refresh the shared store only inside the CLI's
  * five-minute window, so renewing an hour early leaves them nothing to refresh. Under BOTH CLI refresh locks,
  * touched every 2 s so no CLI waiter takes them over, `renew` runs the CLI's own refresh on a private copy whose
- * expiry reads as now, in a directory beside the store. A copy the CLI rotated is renamed over the store unless the
- * store meanwhile gained a newer usable credential; a rotated copy is never deleted, only published or retained.
+ * expiry reads as now, in a directory beside the store. `hostStallPct` holds a renewal for a calm moment. A copy the CLI
+ * rotated is renamed over the store unless the store meanwhile gained a newer usable credential; a rotated copy is
+ * never deleted, only published or retained.
  * Never writes an unusable credential, never logs one, and returns `busy` when a peer holds a lock. */
 export async function refreshClaudeFleetCredentialEarly(opts: {
   realHome: string;
@@ -459,6 +470,8 @@ export async function refreshClaudeFleetCredentialEarly(opts: {
   clock?: Clock;
   marginMs?: number;
   heartbeatMs?: number;
+  /** The host's memory stall in percent. Omitted or unreadable, the renewal keeps to `marginMs` alone. */
+  hostStallPct?: () => number | undefined;
 }): Promise<ClaudeFleetEarlyRefresh> {
   const clock = opts.clock ?? systemClock;
   const marginMs = opts.marginMs ?? CLAUDE_FLEET_EARLY_REFRESH_MARGIN_MS;
@@ -468,7 +481,16 @@ export async function refreshClaudeFleetCredentialEarly(opts: {
     if (read.kind !== "usable") return { kind: "refused", reasonClass: read.reasonClass };
     if (!read.refreshable) return { kind: "refused", reasonClass: "no-refresh-credential" };
     if (read.expiresAtMs === undefined) return { kind: "refused", reasonClass: "no-recorded-expiry" };
-    return read.expiresAtMs > clock.now() + marginMs ? { kind: "fresh", expiresAtMs: read.expiresAtMs } : undefined;
+    const leftMs = read.expiresAtMs - clock.now();
+    if (leftMs > Math.max(marginMs, CLAUDE_FLEET_CALM_REFRESH_MARGIN_MS)) return { kind: "fresh", expiresAtMs: read.expiresAtMs };
+    const stallPct = opts.hostStallPct?.();
+    if (stallPct === undefined) return leftMs > marginMs ? { kind: "fresh", expiresAtMs: read.expiresAtMs } : undefined;
+    // Before `marginMs`, only a sign-in past the middle of its life renews, so a short-lived one isn't renewed at every read.
+    if (leftMs > marginMs && clock.now() - statSync(file).mtimeMs < leftMs) return { kind: "fresh", expiresAtMs: read.expiresAtMs };
+    if (stallPct > CLAUDE_FLEET_CALM_MEMORY_STALL_PCT && leftMs > CLAUDE_FLEET_LAST_REFRESH_MARGIN_MS) {
+      return { kind: "waiting-for-calm", expiresAtMs: read.expiresAtMs, stallPct };
+    }
+    return undefined;
   };
   if (!existsSync(store)) return { kind: "refused", reasonClass: "fleet-store-absent" };
   const early = due(readStoreCredential(file));

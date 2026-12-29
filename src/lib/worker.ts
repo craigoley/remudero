@@ -184,7 +184,7 @@ import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
 import { recordAbandonedOutput } from "./abandoned-output-record.js";
-import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
+import { hostMemoryStallPct, recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
   messagesUntilAbandoned,
@@ -4462,6 +4462,7 @@ export function openUsageProbeSession(
       earlyRefresh = () => refreshClaudeFleetCredentialEarly({
         realHome,
         renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, undefined, { claudeExecutable: context.claudeExecutable }),
+        hostStallPct: () => hostMemoryStallPct(),
       });
     }
     if (!usageHasEnvironmentAuthentication(options.env)) {

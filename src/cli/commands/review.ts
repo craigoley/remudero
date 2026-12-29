@@ -71,8 +71,7 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { realRiskJudge, resolveRiskJudgeMount } from "../../lib/risk-judge.js";
-import { riskJudgmentAtHead, riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
-import type { OutsideRunMode } from "../../lib/risk-judge.js";
+import { riskJudgmentAtHead, riskJudgmentHold, type RulingRule } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
@@ -600,7 +599,7 @@ const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated
  *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
  *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
  *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
-type OutsideRunModeRead = (prUrl: string) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+type OutsideRunModeRead = (prUrl: string) => RulingRule | undefined | Promise<RulingRule | undefined>;
 async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
   injected?: () => ReadonlyArray<Record<string, unknown>>, readMode: OutsideRunModeRead = readOutsideRunModeAsync): Promise<string | undefined> {
   const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
@@ -608,7 +607,8 @@ async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmW
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
     lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: RISK_HOLD_STEPS,
-      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
+      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha,
+      onUnreadLive: (path) => { throw new Error(`unread: ${path}`); } });
   } catch (error) {
     const reason = `the ledger could not be read for the risk judge's ruling: ${String((error as Error)?.message ?? error)}`;
     return reason;
