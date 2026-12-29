@@ -53,7 +53,7 @@ for (const flag of DRY_FLAGS) {
     const roots = everything(fx);
     const bytes = Number(execFileSync("du", ["-sk", "--", join(fx.scratch, "rmd-idle")], { encoding: "utf8" }).split("\t")[0]) * 1024;
     const before = treeSnapshot(fx.root);
-    const r = run(fx, { ...env(fx, roots), ...flag, RMD_CLEANUP_TMP_ROOTS: `${fx.scratch}:${fx.scratch}` });
+    const r = run(fx, { ...env(fx, roots), ...flag, RMD_CLEANUP_TMP_ROOTS: `${fx.scratch}:${fx.scratch}/` });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.deepEqual(treeSnapshot(fx.root), before, `a dry run changed the tree:\n${r.stdout}`);
     for (const p of [fx.env.RMD_CLEANUP_LOCK_FILE, join(fx.home, ".local"), fx.preserved]) {
@@ -63,7 +63,9 @@ for (const flag of DRY_FLAGS) {
     for (const phase of ["preserve-retire", "dumps-gzip", "dumps-expire", "retention", "archive-expire", "sweep"]) {
       assert.ok(totals.some(l => l.includes(`reclaim-total ${phase} `)), `no ${phase} total in:\n${totals.join("\n")}\n${r.stdout}`);
     }
-    assert.ok(totals.includes(`rmd-host-cleanup: reclaim-total sweep ${fx.scratch}: would reclaim ${Math.floor(bytes / 1048576)} MB (${bytes} bytes) in 1 entries`), r.stdout);
+    assert.deepEqual(totals.filter(line => line.includes("reclaim-total sweep ")), [
+      `rmd-host-cleanup: reclaim-total sweep ${fx.scratch}: would reclaim ${Math.floor(bytes / 1048576)} MB (${bytes} bytes) in 1 entries`,
+    ]);
     assert.match(r.stdout, /DRYRUN would: preserve /);
     assert.match(r.stdout, /DRYRUN would: gzip /);
     assert.match(r.stdout, /DRY_RUN=1 — nothing was changed/);

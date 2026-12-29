@@ -73,12 +73,14 @@ test("W1-T19426 criterion 2: distinct units in overlapping roots contribute inde
   const sizes = units.map(unit => Number(execFileSync("du", ["-sk", "--", unit], { encoding: "utf8" }).split("\t")[0]) * 1024);
   const result = run(fx, {
     DRY_RUN: "1", RMD_CLEANUP_ONLY_TMP: "1", RMD_CLEANUP_BIG_MB: "1",
-    RMD_CLEANUP_TMP_ROOTS: `${fx.scratch}:${nested}:${fx.scratch}:${nested}`,
+    // Configured roots may end in /; joining a glob then reaches the same unit via //.
+    RMD_CLEANUP_TMP_ROOTS: `${fx.scratch}:${nested}:${fx.scratch}/:${nested}/`,
   });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const lines = result.stdout.split("\n");
   for (const unit of units) {
-    assert.ok(lines.filter(line => line === `REMOVE ${unit}`).length >= 2, result.stdout);
+    assert.ok(lines.includes(`REMOVE ${unit}`), result.stdout);
+    assert.ok(lines.includes(`REMOVE ${unit.replace(/\/([^/]+)$/, "//$1")}`), result.stdout);
     assert.equal(existsSync(join(unit, "payload")), true);
   }
   const firstRootBytes = sizes[0]! + sizes[1]!;

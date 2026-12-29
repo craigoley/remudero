@@ -497,7 +497,8 @@ tally_groups() {
     split($1, meta, " ")
     dry[NR] = meta[1]; report[NR] = meta[2]; bytes[NR] = meta[3]; kind[NR] = meta[4]
     key[NR] = $2; path[NR] = $3
-    sub(/\/+$/, "", path[NR]); if ($3 == "/") path[NR] = "/"
+    gsub(/\/+/, "/", path[NR])  # A configured root ending in / produces // when globbed.
+    if (path[NR] != "/") sub(/\/$/, "", path[NR])
     phase = $2; sub(/ .*/, "", phase)
     domain[NR] = report[NR] SUBSEP phase SUBSEP
     if (dry[NR] == 1 && path[NR] != "" && kind[NR] == "whole") whole[domain[NR] path[NR]] = 1
