@@ -27,7 +27,7 @@ function fixture(t: TestContext) {
   command("find", `args=(); for arg; do
   if [ "$arg" = -cmin ]; then args+=(-mmin); else args+=("$arg"); fi
 done
-exec /usr/bin/find "\${args[@]}"`);
+command -p find "\${args[@]}"`);
   return { ...fx, env, journal, command };
 }
 
