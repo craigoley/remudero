@@ -4,7 +4,7 @@ import {
   ACTIONS_APP_ID, dependabotEcosystems, judgeRepository, REVIEW_APP_ID, REVIEW_CHECK, SKIP_BUILD_FILE, SKIP_BUILD_SCRIPT, STANDARD_SETTINGS,
   VERCEL_JSON, workflowFacts, type StandardVerdict,
 } from "./fleet-standard.js";
-import { targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
 
 /**
  * `rmd project init <repo>` — the fleet-inheritance onboarding primitive (MASTER-PLAN §5A "the
@@ -1058,7 +1058,8 @@ export function buildProjectInit(input: ProjectInitInput): ProjectInitPayload {
     workflows: Object.entries(workflows).map(([name, text]) => workflowFacts(name, text)),
     ecosystems: dependabotEcosystems(configs["dependabot.yml"]!),
     vercelJson: configs["vercel.json"], skipBuildScript: configs[SKIP_BUILD_FILE],
-    hasAgentRules: false, hasPlan: false, hasTestFolders: targetProfileFor(input.owner, input.repo) !== undefined, exceptions: {},
+    hasAgentRules: false, hasPlan: false,
+    hasTestFolders: targetProfileFor(input.owner, input.repo) !== undefined || targetDeclaredEmpty(input.owner, input.repo), exceptions: {},
   });
 
   return {
