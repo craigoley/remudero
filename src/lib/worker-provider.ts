@@ -8305,7 +8305,11 @@ export function renderRepairLadderReport(state: RepairLadderState, rungs: readon
 
 /** Overlay live refusal evidence without caching the hold with the usage probe. */
 export async function applyClaudeRefusalHold(value: ProviderCapacity, stateDir: string, nowMs: number): Promise<ProviderCapacity> {
-  const rows = (await ledgerRowsFor(stateDir, { steps: ["provider.refusal_hold"] })).rows;
+  const read = await ledgerRowsFor(stateDir, { steps: ["provider.refusal_hold"] }, { refuseIncomplete: true });
+  if (!read.ok && read.unread.some((path) => existsSync(path))) {
+    return { ...value, readable: false, windows: [], detail: "Claude refusal history unreadable" };
+  }
+  const rows = read.rows;
   const hold = rows.filter((row) => row.step === "provider.refusal_hold" && row.provider === "claude"
     && typeof row.reset_at_ms === "number" && row.reset_at_ms > nowMs).at(-1);
   return hold ? { ...value, refusedUntilMs: hold.reset_at_ms as number } : value;

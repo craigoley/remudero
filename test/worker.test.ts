@@ -2304,7 +2304,7 @@ test("W1-T11791 criterion 2: Claude-only spawn observes the preceding run's refu
       launches += 1;
       yield { type: "result", subtype: "error_during_execution", is_error: true, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 };
       throw new Error("You've hit your session limit · resets 11:50am (UTC)");
-    })()) as Parameters<typeof spawnWorker>[0]["queryFn"];
+    })()) as unknown as Parameters<typeof spawnWorker>[0]["queryFn"];
     const args = { ...e2eSpawnWorkerArgs(root), runId: "refusal-spawn", queryFn };
     await spawnWorker(args);
     await assert.rejects(() => spawnWorker(args), { name: "ProviderCapacityBlockedError" });
