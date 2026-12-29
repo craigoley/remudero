@@ -4071,6 +4071,7 @@ export function createDaemonRetirement(log: (step: string, extra?: Record<string
       const retiring = (...args: Parameters<RestartAdmission>): boolean => allows("light_pass_admission") && admit(...args);
       Object.defineProperty(retiring, "heldBy", { get: () => (retired ? `retired: ${RETIRED_DETAIL}` : admit.heldBy) });
       if (admit.recycleWait) Object.defineProperty(retiring, "recycleWait", { value: true });
+      if (admit.decided) Object.defineProperty(retiring, "decided", { value: true });
       return { ...scope, admit: retiring as RestartAdmission };
     },
     admissionHold: (fallback) => (retired ? { control: "STOP", detail: `retired: ${RETIRED_DETAIL}` } : fallback()),
