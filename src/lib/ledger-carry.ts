@@ -52,6 +52,7 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
   "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
   "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
+  "security.codeql_summary_wording_captured", // a closed PR can reopen at a head whose wording was already captured
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -124,6 +125,8 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   // ownFilesRefreshCounts (OWN_FILES_REFRESH_BOUND) and own-files-hold.ts: a PR's own-file refreshes.
   ["automerge.direct_merge_updated", isOwnFileRefreshRow],
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
+  // W1-T19307: captureCodeqlSummaryWording dedups each head from the live file throughout its PR's open life.
+  ["security.codeql_summary_wording_captured", () => true],
 ]);
 
 /** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time

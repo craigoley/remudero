@@ -1206,7 +1206,6 @@ export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
   ["daemon.boot_phases", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
   ["inbox.draft_account", "the heartbeat counts draft cost from it; it starts and stops no draft"],
   ["inbox.draft_shortlist_recall", "the heartbeat measures a shadow shortlist from it; it changes no draft"],
-  ["security.codeql_summary_wording_captured", "an operator reads the wording the parser does not know; it changes no decision"],
 ]);
 
 /** W1-T2244: one operator override of a risk-judge escalation. VERDICT and CONFIDENCE are copied at write
