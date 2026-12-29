@@ -669,7 +669,7 @@ import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
-import { REBUILD_CREDIT_SYNTAX, rebuildCreditOutcome } from "./lib/rebuild-credit.js";
+import { rebuildCreditOutcome } from "./lib/rebuild-credit.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
 import { selectedRegistryShadowMain } from "./selected-registry-shadow-main.js";
 import { recordEscalationIntakeOutcome } from "./lib/escalation-correspondence.js";
@@ -42260,7 +42260,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "rebuild-credit",
-    syntax: REBUILD_CREDIT_SYNTAX,
+    syntax: "rmd rebuild-credit <original-id> --pr <url> --by <actor>",
     summary: "Credit an original task from its merged rebuild PR.",
     detail: "Use the canonical GitHub pull request URL in the checkout's repository. The merged pull request body must contain a line reading `rebuilds <original-id>`. The command appends one manual completion to the instance ledger with the actor named by --by and confirms the row can be read back. Exits 2 on invalid usage or 1 if the credit is refused.",
   },
