@@ -46,7 +46,7 @@ import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
 import { DEFAULT_POLL_INTERVAL_MS, DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
-import { gardenSchedule } from "../../lib/garden-registry.js";
+import { gardenPaceFields, gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { idleStaysUpWatch } from "../../lib/idle-stays-up.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
@@ -2220,7 +2220,8 @@ export async function daemonCommand(
     registeredGardenEnabled(name, target.isSelf)
       ? startGardenOffLoop(name, intervalMs, { flight: gardenFlight, spawnPass: gardenPassSpawn, log, observe: (event) => gardenerRuntime.record(event),
         // W1-T16662: a container-recycle PAUSE starts no garden pass; the recycle waits for every pass it lets start.
-        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }) })
+        recyclePaused: () => isRecyclePauseDetail(pauseDetail(config.root)), ...(injectedPassSpawn ? {} : { due: registeredGardenDueProbe(name, gardenContextFor(name)) }),
+        ...(target.isSelf ? { pace: (startedMs) => gardenPaceFields(join(config.root, "state"), name, startedMs) } : {}) })
       : { stop() {} };
   // W1-T13585: a foreign plan may name unseen dependencies. W1-T14575: a maintain-only target boots on an empty plan.
   let absentPlanReported = false;
