@@ -20,7 +20,8 @@ import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, standingClearProbe, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-scope.js";
-import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE } from "../../lib/fix-outcome.js";
+import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields,
+  FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
@@ -864,9 +865,6 @@ export type FixRoundLanding = { landed: true; remoteHead?: string } // W1-T9618:
       /** W1-T18600: the finished commit itself was refused (`fix.commit_refused`), so nothing was pushed and no strike is spent. */
       commitRefused?: true };
 
-/** W1-T4207: at most this many undeclared paths ride a `fix.commit_refused` row; the rest are counted. */
-const COMMIT_REFUSED_PATH_CAP = 20;
-
 /** What `routeFix` did with one PR — mirrors the sweep's per-PR action shape. */
 export type FixOutcome = "fixed" | "escalated" | "refused";
 
@@ -921,15 +919,7 @@ export async function ciShardInheritedTscPrevention(
 
 const helpersByHost = new WeakMap<FixCommandHost, ReturnType<typeof buildFixCommandHelpers>>();
 
-/** W1-T4207: the capped `undeclared` list (plus `undeclared_omitted`) a refusal row carries. */
-export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Record<string, unknown> {
-  if (undeclared.length === 0) return {};
-  const omitted = undeclared.length - COMMIT_REFUSED_PATH_CAP;
-  return {
-    undeclared: undeclared.slice(0, COMMIT_REFUSED_PATH_CAP),
-    ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
-  };
-}
+export { undeclaredPathsLedgerFields };
 
 /**
  * W1-T15825: every dirty path in `cwd` mapped to the digest `commitGeneratorOutputViaGit` re-takes after the generator ran (`git hash-object`, or
@@ -4270,7 +4260,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     roundCommentContext = undefined;
     roundPushFailure = { landed: false, outcome: "refused", reason };
     deps.log("fix.commit_refused", { site, head_sha: priorHead, candidate_head_sha: headSha, reason,
-      emptied_files: verdict.priorFiles.slice(0, COMMIT_REFUSED_PATH_CAP), emptied_file_count: verdict.priorFiles.length });
+      emptied_files: verdict.priorFiles.slice(0, FIX_LEDGER_PATH_CAP), emptied_file_count: verdict.priorFiles.length });
     // The strike push writes its own fix.done; the generator push has no other.
     if (site === "rung.generator_fix") deps.log("fix.done", { site, head_sha: priorHead, subtype: "commit_refused" });
     const issueUrl = await escalateForTask({ class: "BLOCKED", taskId: opts.taskId, runId: opts.runId, headSha: priorHead,
@@ -7459,8 +7449,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(commitPreflight ? { commit_preflight: commitPreflight } : {}),
       ...(harnessCommitRefused && outcome?.kind === "FIXED" ? { fix_outcome: "NOT_LANDED", worker_fix_outcome: "FIXED" } : {}),
       ...fixClaimFields,
-      // W1-T15828: a commit that landed names each undeclared path it left out, capped like a refusal row.
-      ...(harnessCommittedSha !== undefined && !harnessCommitRefused ? undeclaredPathsLedgerFields(harnessCommitLeftOut) : {}),
+      // The commit callback supplies both the local commit and the paths Git left out of it.
+      ...(harnessCommittedSha !== undefined && !harnessCommitRefused && harnessCommitLeftOut.length > 0
+        ? { harness_commit_sha: harnessCommittedSha, ...undeclaredPathsLedgerFields(harnessCommitLeftOut) } : {}),
       head_sha: priorHeadSha,
       pushed_head_sha: pushedHeadSha,
       ...(workerProofResults.length > 0 ? { worker_proof_results: workerProofResults } : {}),
@@ -8020,7 +8011,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (pushed !== undefined && pushed !== "refused") return notLanded(pushed.standDownReason ?? pushed.reason);
           if (!landing.landed) return notLanded(landing.reason);
           if (landing.remoteHead === undefined) return notLanded("the kept commit has no verified remote head");
-          return { landing, fields: { kept_head_sha: landing.remoteHead, kept_paths: repair?.paths?.slice(0, COMMIT_REFUSED_PATH_CAP) } };
+          return { landing, fields: { kept_head_sha: landing.remoteHead, kept_paths: repair?.paths?.slice(0, FIX_LEDGER_PATH_CAP) } };
         } catch (error) {
           const reason = pushThrew(error).reason;
           return candidate === undefined ? refused(reason) : notLanded(reason);
