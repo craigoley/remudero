@@ -123,12 +123,13 @@ test("W1-T18998 criterion 3: only a fresh met report ends the hold", async (t) =
   } finally { w.close(); }
 });
 
-test("W1-T18998 criterion 4: the gate is malformed on a task that serve's table does not hold", async (t) => {
-  const w = world(t, "W1-T5060");
+test("W1-T18998 criterion 4: the gate is malformed only on a task that serve's table does not hold", async (t) => {
+  const w = world(t, "W1-T5060", TASK);
   try {
     await w.report(NOW - 60_000);
     await w.pass(NOW);
-    assert.deepEqual(w.rows.map((row) => [row.hold_task, row.outcome, row.entry]), [["W1-T5060", "malformed", "gate:view-retirement"]]);
-    assert.deepEqual(w.landed, []);
+    assert.deepEqual(w.rows.map((row) => [row.hold_task, row.outcome, row.entry]).sort(), [
+      ["W1-T5060", "malformed", "gate:view-retirement"], [TASK, "released", undefined]]);
+    assert.deepEqual(w.landed.map(({ relPath }) => relPath), [`plan/tasks.d/${TASK}-remove.yaml`], "the uncovered task stays held");
   } finally { w.close(); }
 });
