@@ -7,6 +7,7 @@
  * them for an empty appended listing. Historical extraction detail: W1-T2888 review record.
  */
 
+import { resolveReviewTaskId } from "./untasked-review.js";
 import { execFileSync } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, hostname as osHostname } from "node:os";
@@ -1548,7 +1549,9 @@ export async function receiptCommand(prArg: string, rest: string[] = [], deps: R
     number: number;
   };
   const body = view.body ?? "";
-  const taskId = reviewTaskIdFromBody(body);
+  // W1-T10345: another pull request's trailer names nothing here, so the receipt reads the key this one's review wrote.
+  const taskId = reviewTaskIdFromBody(body) === undefined ? undefined
+    : resolveReviewTaskId(body, view.headRefName ?? "", false, view.number) ?? `PR-${view.number}`;
   if (!taskId) {
     console.error(
       `rmd receipt: no Remudero-Task trailer resolvable from ${view.url ?? prArg}'s body — nothing to build a receipt for`,
