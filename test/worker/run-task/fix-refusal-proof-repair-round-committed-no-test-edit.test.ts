@@ -27,13 +27,13 @@ test("W1-T11334: fix_refusal:proof-repair-round-committed-no-test-edit is preven
 });
 
 // The rung uses the production host in run-task.ts; only review and worker execution are substituted.
-import { runFixRung } from "#test/helpers/run-task-test.js";
+import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { join } from "node:path";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { Config } from "#src/lib/config.js";
 
-async function replay(t: import("node:test").TestContext, fresh: "green" | "red" | "unreadable") {
+async function replay(t: import("node:test").TestContext, fresh: "green" | "red" | "unreadable" | "different-head" | "withheld") {
   const repo = gitRepo({ scope: t });
   const headSha = repo.git("rev-parse", "HEAD");
   const proof = "unit test: repaired proof";
@@ -45,22 +45,25 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
     headSha, reviewerOutcome: "sweep-reconstructed",
   } satisfies ReviewVerdict & { headSha: string; reviewerOutcome: string };
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
-  const rows: Record<string, unknown>[] = [
-    { step: "fix.dispatch", task_id: "W1-T19717", head_sha: headSha },
-    { step: "fix.commit_refused", task_id: "W1-T19717", head_sha: headSha,
-      reason: "proof-repair round committed no test edit — nothing was pushed" },
-  ];
+  const rows: Record<string, unknown>[] = [];
   let workers = 0;
   let reviews = 0;
   const dispatched = new Error("worker dispatched");
-  const run = () => runFixRung({
-    taskId: "W1-T19717", runId: "proof-replay", task: { id: "W1-T19717", title: "repair",
-      files: ["test/proof.test.ts"], acceptance: [{ claim: "repair", proof }] },
+  const dispatch = buildFixRungDispatchArgs({
+    task: { id: "W1-T19717", title: "repair", acceptance: [{ claim: "repair", proof }] },
+    runId: "proof-replay",
     prUrl: "https://github.com/craigoley/remudero/pull/24884", branch: "run-W1-T19717-1",
-    worktreePath: repo.dir, initialSessionId: "", mount, settingsFile: join(repo.dir, "settings.json"),
-    config: { root: repo.dir } as Config, budgetUsd: 5, strikeCap: 1, initialReview: review,
-    proofDiscrimination: { source: "gate-log", proofs: [{ claim: "repair", proof, proofExec: "executed_stale" }] },
+    worktreePath: repo.dir, mount, settingsFile: join(repo.dir, "settings.json"),
+    config: { root: repo.dir } as Config, budgetUsd: 5, strikeCap: 1,
+    evidence: { unmetCriteria: [], proofDiscrimination: {
+      source: "gate-log", proofs: [{ claim: "", proof, proofExec: "executed_stale" }],
+    } },
+    pr: { headSha },
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: mount },
+  });
+  assert.deepEqual(dispatch.initialReview.criteria, review.criteria);
+  const run = () => runFixRung({
+    ...dispatch,
     deps: {
       spawn: async () => { workers++; throw dispatched; },
       fetchPrBody: async () => "Remudero-Task: W1-T19717",
@@ -68,6 +71,8 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
         reviews++;
         if (fresh === "unreadable") throw new Error("review unavailable");
         return fresh === "red" ? review : { ...review, state: "success", capped: false,
+          headSha: fresh === "different-head" ? "another-head" : headSha,
+          verdictWithheld: fresh === "withheld",
           criteria: [{ ...review.criteria[0], proof_exec: "executed_pass" }] };
       },
       push: () => assert.fail("no push before a worker"), waitForCiGreen: async () => "red",
@@ -81,8 +86,8 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
     assert.equal(outcome.outcome, "fixed");
     assert.equal(outcome.strikes, 0);
     assert.equal(workers, 0);
-    assert.equal(rows.filter(row => row.step === "fix.dispatch").length, 1);
-    assert.equal(rows.filter(row => row.step === "fix.commit_refused").length, 1);
+    assert.equal(rows.filter(row => row.step === "fix.dispatch").length, 0);
+    assert.equal(rows.filter(row => row.step === "fix.commit_refused").length, 0);
   } else {
     await assert.rejects(run, error => error === dispatched);
     assert.equal(workers, 1);
@@ -97,4 +102,6 @@ test("W1-T19717: fix_refusal:proof-repair-round-committed-no-test-edit is preven
 test("W1-T19717: a failure the remedy does not heal still gets its fix round", async t => {
   await t.test("proof still stale", sub => replay(sub, "red"));
   await t.test("review unavailable", sub => replay(sub, "unreadable"));
+  await t.test("review is for another head", sub => replay(sub, "different-head"));
+  await t.test("review verdict withheld", sub => replay(sub, "withheld"));
 });

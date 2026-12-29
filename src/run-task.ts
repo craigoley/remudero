@@ -8357,6 +8357,8 @@ export function formerBoundStandIn(reached: () => boolean,
 }
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
+  // Gate-log evidence can outlive the proof failure. Re-review the claimed head before
+  // asking a worker to edit tests; any unresolved or unreadable verdict falls through.
   const review = opts.initialReview;
   if (opts.proofDiscrimination?.source === "gate-log" && review?.capped === true &&
     review.criteria.length > 0 && review.criteria.every(criterion => criterion.met) &&
