@@ -39672,13 +39672,14 @@ async function runSweepLightPassPinned(
   for (const live of liveLightPassBatches.values()) live.peak = Math.max(live.peak, liveLightPassBatches.size - 1);
   const stageTiming = new LightPassStageTiming();
   let result: SweepSummary[];
+  let stages: Record<string, unknown>;
   try {
     result = await stageTiming.run("pass", () =>
       runSweepLightPassCore(openPrs, measuredDeps, policy, passId, passScope, planMergeReport, memoryPass, stageTiming));
   } finally {
     liveLightPassBatches.delete(passId);
+    stages = stageTiming.finish(); // W1-T18222: here, so a pass that throws also turns its process-wide hook off
   }
-  const stages = stageTiming.finish();
   const elapsedMs = performance.now() - startedAtMs;
   if (passRecorded && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
     const aggregate: Record<string, unknown> = {};
