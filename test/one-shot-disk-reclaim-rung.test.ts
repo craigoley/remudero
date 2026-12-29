@@ -192,18 +192,27 @@ describe("ledger safety — real sweeps, real fixtures, none reach state/ledger.
 // ── 5. ONE LEDGER LINE, and it is not decision-relevant ─────────────────────────────────────
 
 describe("one ledger line, summarising the whole rung, and it is not decision-relevant", () => {
-  it("W1-T18235: the pre-run disk step reports temp and worker-home cleanup without surveying clones", async () => {
+  it("W1-T18235: the disk step runs the three remaining cleanups and surveys no clone", async () => {
+    // The pre-run step owns temp directories and worker homes. W1-T3116 moved object cleanup to the daemon cadence.
     const lines: Array<[string, Record<string, unknown>]> = [];
+    const calls: string[] = [];
     let cloneSurveys = 0;
     const sweeps = {
-      sweepTempDirs: () => tempSummary({ removed: ["rmd-a", "rmd-b"] }),
-      sweepWorkerHomes: () => homeSummary({ removed: ["worker-home-1"] }),
+      sweepTempDirs: () => {
+        calls.push("temp directories");
+        return tempSummary({ removed: ["rmd-a", "rmd-b"] });
+      },
+      sweepWorkerHomes: () => {
+        calls.push("worker homes");
+        return homeSummary({ removed: ["worker-home-1"] });
+      },
       reapClonesSurvey: () => {
         cloneSurveys += 1;
         return null;
       },
     };
     const result = await logDiskReclaimRung(CONFIG, (s, f) => lines.push([s, f]), sweeps);
+    assert.deepEqual(calls, ["temp directories", "worker homes"]);
     assert.equal(cloneSurveys, 0);
     assert.deepEqual(result, {
       tempDirsRemoved: 2,
