@@ -21025,8 +21025,8 @@ export interface SweepDeps {
    *  `undefined` means the PR is no longer open. A THROW is a failed read: the guard stands down naming
    *  the error, and never falls back to the stale snapshot. Omitted, the guard stands down as before. */
   rereadPrAtAct?: (pr: OpenPrView) => OpenPrView | undefined | Promise<OpenPrView | undefined>;
-  /** W1-T7734 — when the read generation this pass acts on was PUBLISHED (the read plane's
-   *  `publishedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
+  /** W1-T7734 — when the read for the generation this pass acts on started (the read plane's
+   *  `readStartedAtMs`). `sweep.disposed` rows record `snapshot_age_ms` against it at the moment a PR is
    *  acted on. Omitted, the age is measured from the pass's own start. */
   snapshotPublishedAtMs?: number;
   /** W1-T15341 — when the read of the open-PR list this pass decides from STARTED. `sweep.disposed` rows
@@ -31277,7 +31277,6 @@ async function runSweepPinned(
     }
     // Release this pass's claim (its capacity too), then let the registry hold the same key at once: no await between the two.
     claim.release();
-    detachedFixes.push(hosted.settled);
     void adoptChildWork({
       runId: hosted.runId, taskId: escalationTaskIdFor(pr),
       work: { kind: "fix-dispatch", prNumber: pr.prNumber, headSha: pr.headSha, fixKey: claim.fixKey,
@@ -36902,7 +36901,8 @@ async function runSweepPinned(
     }
   }
   if (walkEndedAt === undefined && endsForRestart("walk", 0)) walkEndedAt = walkOrder.length;
-  // W1-T12237: finish this pass's begun fixes before its early settlement, including detached CI waits.
+  // W1-T12237: finish the fixes this pass runs in the daemon before its early settlement, including detached CI waits.
+  // A fix in its own process is not among them: it outlives the restart, and the next daemon adopts it (W1-T9114).
   if (walkEndedAt !== undefined) await Promise.allSettled(detachedFixes);
   await refreshAdmission.run((row) => appendLine(deps.ledgerPath, row), deps.runId);
   for (const finalize of admissionFinalizations) await finalize();
@@ -39844,9 +39844,13 @@ async function runSweepLightPassCore(
   for (const prNumber of heldForBuild) memoryPass.heldPrs.add(prNumber);
   const planBound = planLaneBoundForPass(deps, policy, selectReviewAdmissions(unreserved, policy, now, outcomes, 0, unreserved.length,
     undefined, queuedAt, yieldsToBuild, selectionLedgerLines).planFilings.length, "light");
-  const selected = selectReviewAdmissions(unreserved, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
+  // The daemon's mergeOnlyAdmission closes both review lanes for the whole pass. A live recycle wait can still admit a review.
+  const mergeOnlyRecycle = passScope === "pause" && deps.restartAdmission?.recycleWait === true &&
+    deps.restartAdmission.heldBy === "recycle pause, and no review would end before the first run the wait waits for";
+  const selectable = mergeOnlyRecycle ? [] : unreserved;
+  const selected = selectReviewAdmissions(selectable, policy, now, outcomes, semanticBound, planBound.available, needsPerson,
     queuedAt, yieldsToBuild, selectionLedgerLines, reviewIsExpedited, expediteShare - expeditedInFlight);
-  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(unreserved, policy, now, outcomes, selectionLedgerLines),
+  recordReviewOrderShadow(deps, selectionLedgerLines, reviewAdmissionCandidates(selectable, policy, now, outcomes, selectionLedgerLines),
     selected.spawning, now, semanticBound);
   const latchHeld = new Set<number>();
   const latchHoldReason = (): string => reviewIntakeHeldBy() !== undefined ? `not admitted this pass: ${reviewIntakeHeldBy()}`
@@ -39884,7 +39888,7 @@ async function runSweepLightPassCore(
     [pr.prNumber, openReviewStartTimer(() => (deps.now ? deps.now() : systemClock.now()))]));
   // The eligible spawning-lane PRs this pass could not admit, in review order. A lane this pass frees
   // admits the next of them at once (`refillFreedLanes` below) instead of idling until another pass.
-  const refillTail = selectReviewAdmissions(
+  const refillTail = mergeOnlyRecycle ? [] : selectReviewAdmissions(
     openPrs.filter((pr) => !spawningHeads.has(pr.prNumber) && !lightPassReservedHeads.has(lightPassHeadKey(pr)) &&
       eligibilityRefreshWait(pr) === undefined),
     policy, now, outcomes, openPrs.length, undefined, needsPerson, queuedAt, yieldsToBuild, selectionLedgerLines,
@@ -40196,6 +40200,8 @@ async function runSweepLightPassCore(
                       ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
                       : planLaneEvidencePending(pr)
                       ? PLAN_LANE_EVIDENCE_WAIT
+                      : mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)
+                      ? latchHoldReason()
                       : reviewsInPlanLane(pr)
                       ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
                       // W1-T17054: held for a waiting build, not by the bound, which may still have had room.

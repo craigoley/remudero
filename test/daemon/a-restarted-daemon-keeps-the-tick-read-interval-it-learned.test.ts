@@ -55,7 +55,7 @@ function daemonRoot(t: TestContext) {
       // Read n credits task R<n>, so the merged set a refill returns names the read it came from.
       read: async ({ plan }: { plan: unknown }) => {
         const id = `R${++reads}`;
-        return { generation: reads, source: "inline", publishedAtMs: clock.ms, settledAtMs: clock.ms, facts: { plan, openBranches: [],
+        return { generation: reads, source: "inline", readStartedAtMs: clock.ms, settledAtMs: clock.ms, facts: { plan, openBranches: [],
           projection: [[id, { taskId: id, merged: true, status: "merged", source: "credit" }]], creditUpdates: [], openPrViews: [] } };
       },
       stop: async () => {},

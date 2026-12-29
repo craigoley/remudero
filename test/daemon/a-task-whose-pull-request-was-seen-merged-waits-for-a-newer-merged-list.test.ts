@@ -55,9 +55,9 @@ function daemon(t: TestContext) {
     startGitCredentialSocket: async () => undefined, startMemoryCensus: () => () => {},
     startReadPlane: (() => ({ stop: async () => {}, read: async () => {
       const generation = ++reads;
-      const publishedAtMs = clock.ms;
+      const readStartedAtMs = clock.ms;
       clock.ms += 20_000;
-      return { generation, source: "worker", publishedAtMs, settledAtMs: clock.ms, facts: { openBranches: [], creditUpdates: [], openPrViews: [],
+      return { generation, source: "worker", readStartedAtMs, settledAtMs: clock.ms, facts: { openBranches: [], creditUpdates: [], openPrViews: [],
         projection: ["A", "L", "M", "N"].map((id) => [id, { merged: false, ...listed[id] }]) } };
     } })) as never,
   };
