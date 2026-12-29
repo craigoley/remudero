@@ -60,7 +60,7 @@ const saved = (stateDir: string): Record<string, number> => {
 
 /** What starts at once when four gardens ask on a loaded host. */
 async function startedTogether(lane: ReturnType<typeof daemon>): Promise<string[]> {
-  const passes = (["ci-friction", "selector-shadow", "plan", "hot-file"] as const).map((name) => lane.run(name, [], { stopped: false }));
+  const passes = (["ci-friction", "selector-shadow", "plan", "config"] as const).map((name) => lane.run(name, [], { stopped: false }));
   await delay(20);
   const first = [...lane.started];
   while (lane.started.length < 4) { lane.release(); await delay(5); }
@@ -72,14 +72,14 @@ async function startedTogether(lane: ReturnType<typeof daemon>): Promise<string[
 test("a restarted daemon charges each garden the CPU share the last one measured", async (t) => {
   const stateDir = stateDirectory(t);
   const before = daemon(stateDir, 0.05);
-  for (const name of ["ci-friction", "selector-shadow", "plan", "hot-file"] as const) {
+  for (const name of ["ci-friction", "selector-shadow", "plan", "config"] as const) {
     await before.run(name, [], { stopped: false });
     // One save at a time, so none is still writing when the directory is removed.
     await until(() => saved(stateDir)[name] !== undefined);
   }
-  assert.deepEqual(saved(stateDir), { "ci-friction": 0.05, "selector-shadow": 0.05, plan: 0.05, "hot-file": 0.05 });
+  assert.deepEqual(saved(stateDir), { "ci-friction": 0.05, "selector-shadow": 0.05, plan: 0.05, "config": 0.05 });
 
-  assert.deepEqual(await startedTogether(daemon(stateDir)), ["ci-friction", "selector-shadow", "plan", "hot-file"], "0.2 of a core runs at once");
+  assert.deepEqual(await startedTogether(daemon(stateDir)), ["ci-friction", "selector-shadow", "plan", "config"], "0.2 of a core runs at once");
   assert.deepEqual(before.rows, []);
 });
 

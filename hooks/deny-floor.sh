@@ -547,9 +547,9 @@ if [ "$gh_argv_ready" -eq 1 ]; then
     while IFS= read -r gh_seg; do
       gh_argv_scan "$gh_seg"
       # Only these texts can satisfy the endpoint/mutation predicates; avoid rereading unrelated query files.
-      case "$gh_seg" in */statuses*) if gh_status_forge "$gh_seg"; then gh_av_status=1; fi ;; esac
+      case "$gh_seg" in (*/statuses*) if gh_status_forge "$gh_seg"; then gh_av_status=1; fi ;; esac
       case "$gh_seg" in
-        *mergePullRequest*|*enablePullRequestAutoMerge*)
+        (*mergePullRequest*|*enablePullRequestAutoMerge*)
           if gh_segment_api_is_write "$gh_seg" && printf '%s' "$gh_seg" | tr '\037' ' ' | grep -Eq '(mergePullRequest|enablePullRequestAutoMerge)[[:space:]]*\('; then
             gh_av_graphql=1
           fi ;;
@@ -1575,6 +1575,7 @@ hr_stdin_code() {  # scan calls without running the program or expanding its arg
   local node_write='(^|[^[:alnum:]_$])((writeFile|appendFile|unlink|rm|rmdir|rename|mkdir|copyFile|cp|createWriteStream)(Sync)?)[[:space:]]*\('
   local node_fs_write='(^|[^[:alnum:]_$])(fs([[:space:]]*\.[[:space:]]*promises)?[[:space:]]*\.[[:space:]]*(write|writev)(Sync)?)[[:space:]]*\('
   local node_child='(^|[^[:alnum:]_$])(exec|execSync|spawn|spawnSync)[[:space:]]*\('
+  local node_kill='(^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\('
   local python_call='(^|[^[:alnum:]_])(os[[:space:]]*\.[[:space:]]*(remove|unlink|rmdir|kill|rename)|shutil[[:space:]]*\.[[:space:]]*(rmtree|move)|subprocess[[:space:]]*\.[[:space:]]*[[:alpha:]_][[:alnum:]_]*)[[:space:]]*\('
   local python_open="(^|[^[:alnum:]_])(open)[[:space:]]*\([^;]*,[[:space:]]*(mode[[:space:]]*=[[:space:]]*)?(['\"])([wax][bt+]*|r[bt]?\+|r\+[bt]?)['\"]"
   local string_arg="^[[:space:]]*('([^']*)'|\"([^\"]*)\"|\`([^\`]*)\`)"
@@ -1582,7 +1583,7 @@ hr_stdin_code() {  # scan calls without running the program or expanding its arg
     node)
       if [[ "$body" =~ $node_write || "$body" =~ $node_fs_write ]]; then
         call="${BASH_REMATCH[2]}"
-      elif [[ "$body" =~ (^|[^[:alnum:]_])(process[[:space:]]*\.[[:space:]]*kill)[[:space:]]*\( ]]; then
+      elif [[ "$body" =~ $node_kill ]]; then
         call="${BASH_REMATCH[2]}"
       elif [[ "$body" = *child_process* && "$body" =~ $node_child ]]; then
         call="child_process.${BASH_REMATCH[2]}"
