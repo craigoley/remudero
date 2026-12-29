@@ -57,7 +57,7 @@ type BoundDeclaration = { path: string; name: string; line: number; declaresKind
 /** Every bound-shaped exported constant declared under `src/` in the tracked tree at `root`,
  *  in `git ls-files` order, each paired with whether its declaration site names its kind. */
 function findBoundDeclarations(root: string): BoundDeclaration[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--", "src"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--", "src"], { encoding: "utf8", maxBuffer: 1 << 28 });
   const files = listing.split("\0").filter((f) => f.endsWith(".ts"));
   const found: BoundDeclaration[] = [];
   for (const path of files) {

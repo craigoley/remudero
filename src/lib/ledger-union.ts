@@ -758,7 +758,26 @@ function scanLedgerBuffer(
   return { bad, next: start };
 }
 
+export const RETRO_LEDGER_READ_STEP = "retro.ledger_read";
+export const RETRO_LEDGER_TRUNCATED_STEP = "retro.ledger_read.truncated";
+
+/** Project the latest available scan measurement from the already loaded retro window. */
+export function latestRetroLedgerRead(records: readonly Record<string, unknown>[]): Record<string, unknown> | undefined {
+  return records.findLast((row) => row.step === RETRO_LEDGER_READ_STEP);
+}
+
+/** Source boundaries for a bounded suffix read. Rows within a source still stream in file order. */
+interface LedgerSuffixTraversal {
+  onOrder(fallbackRotation: string | undefined): void;
+  onSourceEnd(source: { rotation: boolean; rows: number; bytes: number }): void;
+  stopBeforeRotation(): boolean;
+  onSkippedRotation(size: number | undefined): void;
+  onOrderLost(rotation: string): void;
+  forceOldestFirst?: boolean;
+}
+
 export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
+  suffixTraversal?: LedgerSuffixTraversal;
   /** Reuse one directory listing when a keyed reader selects archives from that same snapshot. */
   corpusSnapshot?: LedgerCorpusSnapshot;
   /** W1-T11423: false skips a ROTATION unopened (the live file is never skipped). {@link ledgerRowsFor} passes
@@ -1022,15 +1041,21 @@ export async function* openLedgerUnion(
   // archive in: such a caller hears that the file is unread and reads again itself.
   const placesNewArchives = opts.corpusSnapshot === undefined && opts.throughRotation === undefined && opts.stopAfterRotation === undefined &&
     opts.rotationStartOffset === undefined && opts.dedupeWindowPerStep === undefined;
-  const archives = archiveQueue(chosenRotations, () => listedLedgerFiles(stateDir, io).rotations, (added) => {
+  const suffix = opts.suffixTraversal;
+  const unorderable = suffix && chosenRotations.find((entry) => !Number.isFinite(stampMsOf(entry)));
+  const newestFirst = suffix !== undefined && !suffix.forceOldestFirst && unorderable === undefined;
+  suffix?.onOrder(unorderable && basename(unorderable.path));
+  const archives = archiveQueue(newestFirst ? [...chosenRotations].reverse() : chosenRotations, () => listedLedgerFiles(stateDir, io).rotations, (added) => {
     const after = opts.afterRotation;
     const wanted = after === undefined ? added : added.filter((entry) => basename(entry.path) > after);
     return !placesNewArchives || (opts.selectRotation !== undefined && !wanted.every(opts.selectRotation)) ? undefined : wanted;
-  }, inodeAt);
+  }, inodeAt, newestFirst);
   let liveLeft = opts.includeLive !== false;
   const nextEntry = (): LedgerCorpusEntry | undefined => {
-    const archive = archives.next();
-    if (archive !== undefined || !liveLeft) return archive;
+    if (!newestFirst || !liveLeft) {
+      const archive = archives.next();
+      if (archive !== undefined || !liveLeft) return archive;
+    }
     liveLeft = false;
     return { path: livePath, form: "plain" };
   };
@@ -1082,6 +1107,16 @@ export async function* openLedgerUnion(
     opts.signal?.throwIfAborted();
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
+    if (newestFirst && entryPath !== livePath && suffix!.stopBeforeRotation()) {
+      let size: number | undefined;
+      try {
+        size = io.statSync?.(entryPath).size;
+      } catch {
+        // A rotation can move after enumeration. Its size is unknown, but it was still skipped.
+      }
+      suffix!.onSkippedRotation(size);
+      continue;
+    }
     if (opts.windows !== undefined && entry.path !== livePath && await coveredOutside(stateDir, entry, opts.windows)) continue;
     const already = kept?.archives.get(entry.path);
     if (already !== undefined) {
@@ -1097,6 +1132,7 @@ export async function* openLedgerUnion(
     let gunzip: ReturnType<typeof createGunzip> | undefined;
     let input: Readable | undefined;
     let archiveUnread = false;
+    let orderLost = false;
     let rowOrdinal = 0;
     let pendingLiveBad: LedgerMalformedRowFinding | undefined;
     let liveBytes = Math.max(0, opts.liveStartOffset ?? 0);
@@ -1160,7 +1196,7 @@ export async function* openLedgerUnion(
           if (gunzip) addAbortSignal(opts.signal, gunzip);
         }
         const skip = opts.rotationStartOffset?.name === basename(entry.path) ? opts.rotationStartOffset.offset : 0;
-        const decoded: AsyncIterable<Buffer> = gunzip
+        const decoded: AsyncIterable<Buffer> = gunzip || suffix
           ? countedBytes(input as AsyncIterable<Buffer>, (bytes) => { decompressedBytes += bytes; })
           : input as AsyncIterable<Buffer>;
         const bytes = skip > 0 ? skipBytes(decoded, skip) : decoded;
@@ -1248,7 +1284,11 @@ export async function* openLedgerUnion(
       // deliberate: an unreadable file costs that file, not the stream; resolveLedgerUnion refuses for audits.
       archiveUnread = true;
     } finally {
-      if (entry.path !== livePath && archiveUnread && !archives.movedAway(entry.path)) opts.onUnreadArchive?.(entry.path);
+      if (entry.path !== livePath && archiveUnread) {
+        const moved = archives.movedAway(entry.path);
+        if (!moved) opts.onUnreadArchive?.(entry.path);
+        orderLost = moved && newestFirst;
+      }
       if (zlibCode !== undefined && (opts.signal === undefined || !opts.signal.aborted)) {
         truncations.push({ path: entry.path, row: { step: "ledger.archive_truncated", archive: basename(entry.path),
           rows_read: rowOrdinal, decompressed_offset: decompressedBytes, compressed_bytes: compressedBytes, error: zlibCode } });
@@ -1261,6 +1301,11 @@ export async function* openLedgerUnion(
       input?.destroy();
       gunzip?.destroy();
       source?.destroy();
+    }
+    suffix?.onSourceEnd({ rotation: entry.path !== livePath, rows: rowOrdinal, bytes: decompressedBytes });
+    if (orderLost) {
+      suffix!.onOrderLost(basename(entry.path));
+      return;
     }
     if (entry.path !== livePath && opts.stopAfterRotation?.(entry.path)) return;
   }
@@ -1399,7 +1444,7 @@ function mergedAwaySinceListed(stateDir: string, unreadArchives: readonly string
 }
 
 const UNREPEATABLE_READ_OPTIONS = ["corpusSnapshot", "onAcceptedRecord", "onSourceRead", "onLiveRead", "onMalformedRow", "onOversizedRow",
-  "onColdExcluded", "exactDedupe", "stopAfterRotation"] as const satisfies ReadonlyArray<keyof OpenLedgerUnionOptions>;
+  "onColdExcluded", "exactDedupe", "stopAfterRotation", "suffixTraversal"] as const satisfies ReadonlyArray<keyof OpenLedgerUnionOptions>;
 
 async function collectLedgerUnion(stateDir: string, opts: OpenLedgerUnionOptions): Promise<Array<Record<string, unknown>>> {
   const rows: Array<Record<string, unknown>> = [];

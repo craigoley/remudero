@@ -940,17 +940,13 @@ function withReadMeta(out: Array<Record<string, unknown>>, torn: number, present
   return out as LedgerLines;
 }
 
-/** PRIMARY CONTROL: how far back {@link readLedgerUnionBounded} reads, as rotations stamped within this long of
- *  the newest. It replaced a 24-FILE cap, which covered about a week only because every rotation re-copied the
- *  same week-long retained core (adjacent archives shared 99.3% of rows, 2026-09-23); archives holding only new
- *  rows would shrink 24 files to about an hour. A week is what those 24 files held: their oldest row was 6-8
- *  days back. */
+/** PRIMARY CONTROL: read rotations within a week of the newest ({@link readLedgerUnionBounded}).
+ * The former 24-file cap covered 6–8 days only because adjacent archives repeated 99.3% of rows
+ * (2026-09-23); with new rows alone, it would cover about an hour. */
 export const STATUS_BOARD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** BACKSTOP, AND A FLOOR RATHER THAN A CAP: the newest this-many rotations are read even when stamped before
- *  {@link STATUS_BOARD_WINDOW_MS}. It only ever ADDS files, so it cannot shrink what the window covers; it
- *  binds only on a host that rotates slowly, where 24 files reach back months (this Mac: last cycle 3 weeks
- *  before its newest rotation) and a week alone would blank a board the old cap filled. */
+/** BACKSTOP floor: always read at least 24 rotations, even before {@link STATUS_BOARD_WINDOW_MS}.
+ * It only adds files: slow rotation can otherwise blank a board the old cap filled. */
 export const STATUS_BOARD_MIN_ROTATIONS = 24;
 
 /**
@@ -2298,15 +2294,11 @@ export interface BranchReapPlan {
   reasons: Record<string, BranchReapReason>;
 }
 
-/**
- * Classify remote branches for a DRY-RUN reap. PURE: no git, no network, no deletion.
- *
- * PROTECTION IS EVALUATED FIRST AND WINS OUTRIGHT — the whole safety argument: a landing branch can be both a
- * MERGED PR head and a live code constant, so the other order would delete a branch its own source names.
- * DELETABLE IS THREE DISJUNCTS and the third needs no trust: a merged head, a closed-unmerged head, or no PR
- * with a tip already in main. `"unknown"` NEVER SATISFIES ONE. `undeclaredGuards` IS AN ALARM, NOT A RESULT.
- * Why: `heartbeat` and the ephemeral landing branches — docs/forensics/status.md
- */
+/** Pure dry-run branch classification: no git, network or deletion.
+ * Protection wins first: a merged landing head may still be a live code constant.
+ * Delete only merged heads, closed-unmerged heads, or PR-less tips already in main; never "unknown".
+ * `undeclaredGuards` is an alarm, not a result. Trap: `heartbeat` and ephemeral landing branches;
+ * docs/forensics/status.md. */
 export function planBranchReap(
   facts: readonly BranchFacts[],
   declaredGuards: readonly string[],
@@ -2433,22 +2425,15 @@ function isBareRunBranch(head: string, taskId: string): boolean {
   return head === `run-${taskId}`;
 }
 
-/**
- * The SLUG run-branch form — the task's own branch under a descriptive name rather than a timestamp. Third accepted claim form: the old
- * rule refused merged, correctly-trailered PRs whose branches "lacked only the `-<epochMs>` suffix", so such a PR vetoed its own credit
- * permanently, a merged PR's head never changing. THE TRAILING `-` IS THE ENTIRE PREFIX-COLLISION GUARD (TRAP 1), KEPT OUT OF `ownsBranch`:
- * widening that would reach the corroboration rungs and grant credit the ruling deliberately refused.
- */
+/** Accept descriptive `run-<taskId>-` heads for trailer claims: missing timestamps once vetoed
+ * merged, correctly-trailered PRs forever. The trailing hyphen prevents prefix collisions (TRAP 1).
+ * Keep this out of `ownsBranch`: corroboration rungs must remain strict. */
 function isOwnedSlugBranch(head: string, taskId: string): boolean {
   return head.startsWith(`run-${taskId}-`);
 }
 
-/**
- * RUNG (c) FOREIGN-BRANCH VETO (operator ruling 2026-07-30). `true` iff `head` is a run-branch claiming a
- * DIFFERENT task — that, and ONLY that, still vetoes a trailer credit, a branch carrying no task claim vetoing
- * nothing. PREFIX COLLISION (TRAP 1) is held off by the BOUNDARY CHARACTER, not by avoiding prefix matching:
- * {@link isOwnedSlugBranch} does prefix-match, and the required hyphen is what makes it safe.
- */
+/** Rung (c): only a run-branch claiming another task vetoes trailer credit (operator ruling 2026-07-30).
+ * TRAP 1: {@link isOwnedSlugBranch}'s required hyphen prevents prefix collisions. */
 function branchClaimsOtherTask(head: string | undefined, taskId: string): boolean {
   if (!head) return false; // unresolved head ref carries no claim — cannot veto
   if (!head.startsWith("run-")) return false; // no task claim encoded at all
@@ -2458,12 +2443,9 @@ function branchClaimsOtherTask(head: string | undefined, taskId: string): boolea
   return !ownsBranch(head, taskId) && !isBareRunBranch(head, taskId) && !isOwnedSlugBranch(head, taskId);
 }
 
-/**
- * RUNG (c) ACCEPT TEST — the operator's 2026-07-30 ruling, implemented verbatim: an exactly-anchored trailer on a MERGED PR is sufficient
- * evidence and the head-branch NAME may no longer veto it, WITH a guard that a branch clearly belonging to a different task can never
- * credit. TRAP 2 — NO NON-MERGED CREDIT PATH: `state` is asserted MERGED **here**, from the PrRef, not trusted from a method name a fixture
- * may implement with any state. Why: the old assert refused seven merged, correctly-trailered PRs — docs/forensics/status.md
- */
+/** Rung (c): an anchored trailer suffices for a merged PR unless its branch claims another task
+ * (operator ruling 2026-07-30). TRAP 2: check PrRef state here, never trust a gateway method's name.
+ * The old check refused seven merged, correctly-trailered PRs; docs/forensics/status.md. */
 export function creditsByAnchoredTrailer(
   state: string,
   head: string | undefined,
@@ -2498,12 +2480,9 @@ export function isBookkeepingOnlyChangeset(files: readonly string[]): boolean {
   return files.length > 0 && files.every((f) => isInPlanScope(f) || f === "DECISIONS.md");
 }
 
-/**
- * Prefer the merged PR that IMPLEMENTED `taskId` over a later bookkeeping close (W1-T441). ONE LAYER, AND NEWEST-WINS SURVIVES AS THE
- * FALLBACK, so this can only NARROW. A candidate whose files cannot be read is KEPT: unreadable is missing information, not evidence. A
- * SECOND LAYER (prefer a candidate touching `src/`) WAS BUILT, MEASURED AND REMOVED — it changed the chosen PR in ZERO of the 16 multi-hit
- * ids. Why: this isolates 8 of the 16, including 5/5 generators
- */
+/** W1-T441: prefer implementing PRs over bookkeeping closes; retain unreadable file lists and
+ * newest-wins fallback. A removed `src/` preference changed none of 16 multi-hit ids;
+ * bookkeeping refusal isolates eight, including all five generators. */
 export function preferImplementingPr(
   candidates: readonly PrRef[],
   changedFiles: (prUrl: string) => readonly string[] | undefined,
@@ -2516,10 +2495,8 @@ export function preferImplementingPr(
   return (notBookkeeping.length > 0 ? notBookkeeping : candidates)[0];
 }
 
-/** RUNG (c) PLAN-ONLY REFUSAL (W1-T413): true iff `files` is non-empty and EVERY path is in plan scope ({@link
- *  isInPlanScope}, CALLED rather than re-derived) — such a PR filed or closed a task, it did not build one.
- *  EMPTY IS FALSE, deliberately: an empty list is what an unreadable read looks like, and "every element of
- *  nothing is in plan scope" is the vacuous pass this repo keeps re-learning. DELETIONS COUNT (#1465). */
+/** Rung (c), W1-T413: refuse non-empty, all-plan changesets using {@link isInPlanScope}.
+ * Empty means unreadable, never vacuous proof of plan-only work. Deletions count (#1465). */
 export function isPlanOnlyChangeset(files: readonly string[]): boolean {
   return files.length > 0 && files.every((f) => isInPlanScope(f));
 }
@@ -2538,12 +2515,9 @@ export function refusesAsPlanOnly(task: Pick<Task, "id" | "files">, files: reado
   return isPlanOnlyChangeset(files) && !isPlanTextDeliverable(task, files);
 }
 
-/**
- * Persist a VERIFIED already_satisfied credit where deriveStatus reads first (the durable store's `trailer` entry), applying rung (c)'s
- * plan-only refusal first. Without it the worker's verified verdict credited only its own run, the dispatcher's projection disagreed, and
- * the task looped: W1-T3990 re-dispatched four times for $526 against #6492 (measured 2026-09-22). An unreadable file list records nothing,
- * never a guess.
- */
+/** Persist verified already_satisfied credit in the durable `trailer` entry, after rung (c)'s
+ * plan-only refusal. Unreadable files record nothing. Without this, dispatcher and worker disagreed:
+ * W1-T3990 re-dispatched four times for $526 against #6492 (2026-09-22). */
 export function persistVerifiedCredit(
   ledgerPath: string,
   task: Pick<Task, "id" | "files"> | string,
@@ -2558,17 +2532,14 @@ export function persistVerifiedCredit(
   return "recorded";
 }
 
-/** Is `head` this task's OWN run branch, in any of the three accepted forms? A free, in-hand test that lets rung
- *  (c) credit a worker's own PR without reading its file list — the pre-filter that keeps {@link
- *  isPlanOnlyChangeset}'s read off the hot path. */
+/** Accept all three own-run-branch forms so rung (c) skips {@link isPlanOnlyChangeset}'s file read. */
 function ownsOwnRunBranch(head: string | undefined, taskId: string): boolean {
   if (!head) return false;
   return ownsBranch(head, taskId) || isBareRunBranch(head, taskId) || isOwnedSlugBranch(head, taskId);
 }
 
-/** RUNG (c) ANCHORED-TRAILER VERIFY (P16 / W1-T69): the merged-trailer search is a fuzzy full-text body search,
- *  capable of matching a PR whose trailer names a DIFFERENT, prefix-sharing id — the "W1-T20c false-credit"
- *  class this rung ratifies. That hit is a first pass; this is the authoritative check. */
+/** Rung (c), P16 / W1-T69: verify fuzzy merged-body search hits with an exact trailer.
+ * Otherwise prefix-sharing ids get W1-T20c false credit. */
 function hasAnchoredTrailer(body: string | undefined, taskId: string): boolean {
   if (!body) return false;
   return new RegExp(`^Remudero-Task:\\s*${escapeRegExp(taskId)}\\s*$`, "m").test(body);

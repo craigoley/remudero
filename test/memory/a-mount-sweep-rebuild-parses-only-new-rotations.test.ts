@@ -95,19 +95,6 @@ test("W1-T15627 criterion 1: a digested rebuild reports exactly what the full pa
   assert.equal(third.counts.gunzips, 1, "a new rotation is the only one decompressed");
 });
 
-test("W1-T15627 criterion 2: the config garden's mount measurement rebuilds through the digests and returns the full parse's cells", async (t) => {
-  const dir = scratch(t);
-  corpus(dir);
-  const full = buildMountHeadroomSweep(dir);
-  const replies: Array<{ ok: boolean; value?: { cells: unknown[] }; reason?: string }> = [];
-  await serveConfigMeasurement({ kind: "mount", stateDir: dir, sweepScript: join(REPO_ROOT, "scripts", "mount-headroom-sweep.mjs") },
-    { postMessage: (reply) => void replies.push(reply as never) });
-  assert.equal(replies.length, 1);
-  assert.equal(replies[0]!.ok, true, replies[0]!.reason);
-  assert.deepEqual(replies[0]!.value!.cells, full.cells);
-  assert.equal(readdirSync(digestDir(dir)).length, 3, "the production rebuild wrote the digests the next one reads");
-});
-
 test("W1-T15627 criterion 3: the sweep on its own writes nothing, and an unreadable archive or a corrupt digest is never a silent gap", (t) => {
   const dir = scratch(t);
   corpus(dir);

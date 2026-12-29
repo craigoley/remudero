@@ -81,6 +81,8 @@ import {
 export const FIXTURE_COPY_BASELINE = "scripts/fixture-copy-baseline.json";
 const FIXTURE_BUILDER_FORMS_SUITE = "test/rules/a-generic-or-async-fixture-builder-is-counted-by-the-fixture-copy-census.test.ts";
 export const CENSUS_SNAPSHOT_ENV = "RMD_CENSUS_SNAPSHOT";
+/** W1-T19878: the facts file the harness hands over ({@link readFacts}). Harness code sets it on every start, empty where it has none. */
+export const LEDGER_STEP_FACTS_ENV = "RMD_LEDGER_STEP_FACTS";
 export const CENSUS_SNAPSHOT_ROOTS = [...MEASURED_ROOTS, "test", "plan"];
 
 export function readCensusSnapshot(path = process.env[CENSUS_SNAPSHOT_ENV]) {
@@ -1878,6 +1880,12 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
       && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
     remedy: "move the await above the file's first test" },
+  // W1-T19901: a changed file that reads git's file list can read it without an output limit.
+  { testFile: "test/rules/a-wide-file-list-names-its-output-limit.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => /^(?:src|scripts|test)\/.*\.(?:ts|mts|mjs)$/.test(p) && /["']ls-(?:files|tree)["']/.test(readHead?.(p) ?? ""))
+      && readHead?.("test/rules/a-wide-file-list-names-its-output-limit.test.ts") != null,
+    remedy: "add `maxBuffer: 1 << 28` to the read it names" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2650,18 +2658,19 @@ export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet })
 }
 
 /** The real child: the ratchet's own CLI over `root` against `mergeBase`, bounded by the backstop above. */
-export function runWriteOnlyLedgerStepChild({ root, mergeBase, run = spawnSync }) {
-  const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase],
+export function runWriteOnlyLedgerStepChild({ root, mergeBase, facts, run = spawnSync }) {
+  const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase, ...(facts ? ["--facts", facts] : [])],
     { encoding: "utf8", timeout: WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS });
   return { status: res.status, stdout: `${res.stdout ?? ""}${res.error ? `\n${res.error.message}` : ""}` };
 }
 
 // Loaded on use: the ratchet brings two parsers, which only a snapshot that can move it needs.
-function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }) {
-  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps } =
+function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }, facts) {
+  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, readFacts, scanLedgerSteps } =
     require("./write-only-ledger-step-ratchet.mjs");
+  const known = facts ? readFacts(facts) : null;
   const scanSources = (paths, read) => scanLedgerSteps(paths.filter((path) => WRITE_ONLY_LEDGER_SOURCE.test(path))
-    .map((path) => ({ path, text: read(path) })));
+    .map((path) => ({ path, text: read(path) })), known);
   const scan = scanSources(headPaths, readHead);
   if (scan.emitted.size === 0) throw new Error(`${GATE}: the snapshot scan found no emitted ledger step in src/`);
   const baseline = parseBaseline(readHead(WRITE_ONLY_LEDGER_STEP_BASELINE), WRITE_ONLY_LEDGER_STEP_BASELINE);
@@ -3349,8 +3358,8 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         : gitOut(root, ["ls-files", "-z", "--", "src", "test"]).split("\0").filter(Boolean),
       testFiles: listFixtureCopyFiles(root),
       srcFiles: listHouseLayoutSrcFiles(root),
-      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers)
-        : () => runWriteOnlyLedgerStepChild({ root, mergeBase }),
+      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers, process.env[LEDGER_STEP_FACTS_ENV])
+        : () => runWriteOnlyLedgerStepChild({ root, mergeBase, facts: process.env[LEDGER_STEP_FACTS_ENV] }),
     });
     if (!snapshot) {
       violations = [...violations, ...censusParityViolations({ changed, ...readers, countsOnly: values["counts-only"],

@@ -49,7 +49,7 @@ import { buildEvalCard, protocolHash, type EvalCard, type EvalCardTrial } from "
 import { replayIdleGate, type ReplayIdleSignal } from "./golden-corpus.js";
 import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
-import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { isFoundryClaudeDeployment, providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
 import { settledVerdict, unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
@@ -238,6 +238,10 @@ export function evaluatorModel(row: Record<string, unknown>): CalibrationModel |
   return isWorkerProviderId(provider) && model !== undefined ? { provider, model } : undefined;
 }
 
+/** Whether a case can run on this model at will. A Claude model on the cash route starts only while both subscriptions are
+ *  blocked, so a case on it would spend an hour of review and end without a verdict: it is not a model under test. */
+export const canBePinned = (m: CalibrationModel): boolean => billingOf(m) === "subscription" || !isFoundryClaudeDeployment(m.model);
+
 /** What the pass reads off the ledger: the outcome rows, the passing review of each head, and the models under test. */
 export interface CalibrationInputs {
   outcomes: CalibrationOutcomeInput[];
@@ -267,7 +271,7 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
     }
     if (row.step !== "review.posted") continue;
     const model = evaluatorModel(row);
-    if (model !== undefined && typeof row.ts === "string" && Date.parse(row.ts) >= since) models.set(modelKey(model), model);
+    if (model !== undefined && canBePinned(model) && typeof row.ts === "string" && Date.parse(row.ts) >= since) models.set(modelKey(model), model);
     if (row.state !== "success" || typeof row.head_sha !== "string" || typeof row.pr_url !== "string") continue;
     const risk = typeof row.run_id === "string" ? riskByRun.get(row.run_id) : undefined;
     reviewed.set(row.head_sha, { prUrl: row.pr_url, ...(risk === undefined ? {} : { risk }), ...(model === undefined ? {} : { incumbent: model }) });

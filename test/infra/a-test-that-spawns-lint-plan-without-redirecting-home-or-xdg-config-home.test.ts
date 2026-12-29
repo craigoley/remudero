@@ -203,7 +203,7 @@ test("a fixture that seeds a wrong-shaped config.json and spawns no lint-plan ch
 });
 
 test("the spawn rule reads the tracked test tree and reports the lint-plan spawns it names", (t) => {
-  const files = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test"], { encoding: "utf8" })
+  const files = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((path) => path.endsWith(".ts"))
     .map((path) => ({ path, content: readFileSync(join(REPO_ROOT, path), "utf8") }));

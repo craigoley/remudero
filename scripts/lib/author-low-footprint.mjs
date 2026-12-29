@@ -97,7 +97,7 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, co
     const options = lowFootprintOptions(argv);
     if (options.help) return 0;
     if (platform !== 'darwin') throw new Error('low-footprint containment is Mac-only; use ordinary author validation on this platform');
-    const git = args => command('git', args, {cwd: root});
+    const git = args => command('git', args, {cwd: root, maxBuffer: 1 << 28});
     if (process.versions.node !== readFileSync(join(root, '.nvmrc'), 'utf8').trim().replace(/^v/, ''))
       throw new Error('pinned Node version required');
     if (git(['status', '--porcelain']).trim()) throw new Error('commit the author tree first');
