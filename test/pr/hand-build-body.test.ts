@@ -58,6 +58,18 @@ test("W1-T19782 criterion 2: a plan-only text carries no guard mark and no task 
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /hand-build-body: unknown mode "other"/);
   assert.equal(bad.stdout, "");
+  const macros = join(dir, "macros.yaml");
+  writeFileSync(macros, "macros:\n  - name: example\n");
+  const nonTask = run(why, "filing", macros);
+  assert.equal(nonTask.status, 1);
+  assert.match(nonTask.stderr, /hand-build-body: .*expected a valid task id/);
+  assert.equal(nonTask.stdout, "");
+  const malformedAcceptance = join(dir, "W1-T900002-malformed.yaml");
+  writeFileSync(malformedAcceptance, "- id: W1-T900002\n  title: malformed\n  acceptance: broken\n");
+  const malformed = run(why, "code", malformedAcceptance);
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /expected non-empty acceptance criteria/);
+  assert.equal(malformed.stdout, "");
 });
 
 test("W1-T19782 criterion 3: the hand-build procedure names the script in this repository", () => {

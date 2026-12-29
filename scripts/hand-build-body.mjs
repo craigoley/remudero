@@ -36,7 +36,14 @@ export function renderHandBuildBody(prose, mode, files) {
   if (mode === "code" && files.length > 1) throw new Error("a code pull request carries one task; name one task file");
   const tasks = files.map(({ path, text }) => {
     const document = parse(text);
-    return { path, task: Array.isArray(document) ? document[0] : document };
+    const task = Array.isArray(document) ? document[0] : document;
+    if (!task || typeof task !== "object" || Array.isArray(task)) throw new Error(`${path}: expected one task record`);
+    if (typeof task.id !== "string" || !/^W1-T[0-9]+[a-z]?$/.test(task.id)) throw new Error(`${path}: expected a valid task id`);
+    if (typeof task.title !== "string" || !task.title.trim()) throw new Error(`${task.id}: expected a task title in ${path}`);
+    if (mode === "code" && (!Array.isArray(task.acceptance) || task.acceptance.length === 0 || task.acceptance.some((criterion) => !criterion || typeof criterion.claim !== "string" || !criterion.claim.trim() || typeof criterion.proof !== "string" || !criterion.proof.trim()))) {
+      throw new Error(`${task.id}: expected non-empty acceptance criteria with claims and proofs in ${path}`);
+    }
+    return { path, task };
   });
   const [head, ...decisions] = prose.trimEnd().split(/\n(?=## Decisions)/);
   const block = renderAcceptanceBlock(tasks.flatMap(({ path, task }) => criteriaOf(mode, task, path)));
