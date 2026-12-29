@@ -51,19 +51,7 @@ const NOT_STARTED: Readonly<Record<string, string>> = {
   knowledgeGardener: "W1-T19766",
   opportunityIntake: "W1-T19766",
   opportunityOutcomes: "W1-T19766",
-  checkPauseHold: "W1-T19775",
-  clearPauseHold: "W1-T19775",
-  dispatchFix: "W1-T19775",
-  observedByTask: "W1-T19775",
-  onFleetAccountDivergence: "W1-T19775",
-  onIndeterminate: "W1-T19775",
-  onLifetimeCapExceeded: "W1-T19775",
-  onPauseNeedsHuman: "W1-T19775",
   onSpawnInfraBlocked: "W1-T19777",
-  onStaleReviewerNeedsHuman: "W1-T19775",
-  readFleetAccounts: "W1-T19775",
-  runInstall: "W1-T19775",
-  secondaryPlanForShadow: "W1-T19775",
 };
 
 /** Optional members at the top level of `export interface DaemonDeps`. */

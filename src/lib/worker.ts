@@ -163,6 +163,7 @@ import {
   refreshClaudeFleetCredentialEarly,
   seedClaudeFleetCredentials,
   type ClaudeFleetEarlyRefresh,
+  type ClaudeCredentialHealRefusal,
   type ClaudeCredentialSeedEvent,
   workerCredentialFilePath,
   workerClaudeCredentialDir,
@@ -4412,6 +4413,8 @@ export function openUsageProbeSession(
     refresh?: UsageCredentialRefreshWait;
     /** W1-T6252: told when this probe provisioned or healed the shared credential store; run-task.ts ledgers it. */
     onCredentialSeed?: (event: ClaudeCredentialSeedEvent) => void;
+    /** W1-T19822: told when that heal was refused; stderr by default. */
+    onHealRefused?: (refusal: ClaudeCredentialHealRefusal) => void;
     /** The same toolchain-resolution seam as {@link SpawnWorkerArgs.claudeExecutable}: omitted means the shared per-process
      * `claudeExecutableCache` and live fs/PATH/subprocess (W1-T9362). */
     claudeExecutable?: SpawnWorkerArgs["claudeExecutable"];
@@ -4445,7 +4448,7 @@ export function openUsageProbeSession(
   if ((context.platform ?? process.platform) !== "darwin") {
     // The probe resolves the same shared store a spawn does, so it provisions or heals it the same way first.
     if (runQuery === undefined) {
-      seedClaudeFleetCredentials({ realHome: context.realHome ?? homedir(), onEvent: context.onCredentialSeed });
+      seedClaudeFleetCredentials({ realHome: context.realHome ?? homedir(), onEvent: context.onCredentialSeed, onHealRefused: context.onHealRefused });
     }
     options.env = {
       ...process.env,

@@ -53,7 +53,6 @@ async function daemon(lanes: number, tasks: number) {
     now: () => new Date(nowMs),
     sleep: () => (stop ? Promise.resolve() : new Promise<void>((wake) => sleeps.push(wake))),
     handoff: { enabled: () => false, headroom: () => ({ ok: false, reason: "no standby here" }) } as unknown as DaemonDeps["handoff"],
-    runInstall: () => {},
     log: (step, extra) => { rows.push({ step, ...extra }); },
     runOne: (id, options) => new Promise<RunResult>((done) => {
       asks.set(id, options!.restartAwaitsRun!);
