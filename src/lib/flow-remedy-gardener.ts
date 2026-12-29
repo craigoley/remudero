@@ -958,7 +958,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
   };
   const logSkips = (inv: Inventory): Inventory => {
     for (const rung of inv.ladder) {
-      if (rung.state === "skipped") deps.log(`${kind.name}.cause_skipped`, { cause: rung.cause, rung: rung.rung, reason: rung.reason });
+      // The row names its cause once. Quoted in the reason, a cause such as "a check failed" reads as a failed step.
+      if (rung.state === "skipped") deps.log(`${kind.name}.cause_skipped`, { cause: rung.cause, rung: rung.rung, reason: rung.reason?.replaceAll(rung.cause, "it") });
     }
     return inv;
   };
