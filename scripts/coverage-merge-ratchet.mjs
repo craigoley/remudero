@@ -344,18 +344,40 @@ export function childSuitesIn(directory) {
 }
 
 /** The identity a raw report at `file` carries: the suite that spawned it, when a record names
- *  one, else the suite its own scripts name. */
+ *  one, else the suite its own scripts name, else its process's (W1-T19927). */
 function rawReportIdentity(file, result, childSuites, cwd = process.cwd()) {
-  const spawnedBy = childSuites(dirname(file)).get(file);
+  const { recorded, mainReportOf } = childSuites(dirname(file));
+  const spawnedBy = recorded.get(file);
   if (spawnedBy !== undefined) return { test: spawnedBy, root: pathToFileURL(cwd + sep).href, child: true };
-  return reportSuiteIdentity(result, cwd);
+  const own = reportSuiteIdentity(result, cwd);
+  const main = own.test === undefined ? mainReportOf(file) : undefined;
+  if (main === undefined) return own;
+  const raw = JSON.parse(readCoverageSource(main));
+  return Array.isArray(raw?.result) ? rawReportIdentity(main, raw.result, childSuites, cwd) : own;
 }
 
-/** `childSuitesIn`, read once per directory. */
+/**
+ * W1-T19927: a thread that a suite never ends writes its report after every exit handler, so no record names it, and its
+ * scripts name no suite. Its process does: V8 names a report `coverage-<pid>-<time>-<thread>.json`, and thread 0 is the
+ * main one. A pid used twice is told apart by the time nearest. A main report has no other to ask, so it gets undefined.
+ */
+export function mainReportsIn(directory) {
+  const parts = (name) => /^coverage-(\d+)-(\d{13})-(\d+)\.json$/.exec(name)?.slice(1).map(Number);
+  const mains = readdirSync(directory).filter((name) => parts(name)?.[2] === 0);
+  return (file) => {
+    const [pid, time, thread] = parts(basename(file)) ?? [];
+    if (!thread) return undefined;
+    const distance = (name) => Math.abs(parts(name)[1] - time);
+    const nearest = mains.filter((name) => parts(name)[0] === pid).sort((a, b) => distance(a) - distance(b))[0];
+    return nearest === undefined ? undefined : join(directory, nearest);
+  };
+}
+
+/** `childSuitesIn` and `mainReportsIn`, read once per directory. */
 function childSuiteCache() {
   const cache = new Map();
   return (directory) => {
-    if (!cache.has(directory)) cache.set(directory, childSuitesIn(directory));
+    if (!cache.has(directory)) cache.set(directory, { recorded: childSuitesIn(directory), mainReportOf: mainReportsIn(directory) });
     return cache.get(directory);
   };
 }
@@ -886,7 +908,7 @@ function* coverageReports(directories, bytes, onReport = () => {}, chosen = unde
         const spawnedBy = Array.isArray(parsed?.result) ? rawReportIdentity(file, parsed.result, childSuites) : {};
         if (Array.isArray(parsed?.result)) parsed.result = retainDescribedScripts(parsed.result, parsed['source-map-cache'], bytes);
         onReport(parsed, spawnedBy);
-        yield spawnedBy.child ? { ...parsed, ...spawnedBy } : parsed;
+        yield spawnedBy.test ? { ...parsed, ...spawnedBy } : parsed;
         continue;
       }
       if (parsed?.format !== COMPACT_FORMAT || !Array.isArray(parsed.sourceMaps) || !Array.isArray(parsed.reports)) {

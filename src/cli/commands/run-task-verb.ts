@@ -4815,21 +4815,13 @@ export async function runTask(
           ],
           recommendation: "restructure-task",
         };
-        const issueUrl = escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
-        log("dispatch.repair.escalated", { ...input, issue_url: issueUrl });
+        return escalate(escalation, { issues: ghIssueGateway(owner, task.repo), ledgerPath, runId });
       };
       const violations: RefusalViolation[] = e.violations.map((v) => ({ check: v.check, message: v.message }));
-      const refusalStateRoot = join(config.root, "state");
-      const repairAction = repairRefusedTask(
-        taskId,
-        violations,
-        (id) => readPriorRefusal(refusalStateRoot, id),
-        (id, prior) => writePriorRefusal(refusalStateRoot, id, prior),
-        dispatchRepairLaneDefault,
-        escalateDefault,
-        preDispatchContractRevision(task),
+      const repairAction = handleDispatchRefusal(
+        task, violations, join(config.root, "state"), dispatchRepairLaneDefault, escalateDefault, log,
       );
-      if (repairAction.kind === "held") {
+      if (repairAction?.kind === "held") {
         log("dispatch.repair.held", {
           reason: "unchanged pre-dispatch verdict was already escalated",
           verdict: repairAction.verdict,
@@ -4960,6 +4952,29 @@ export function claimRunTaskFixBranch(input: {
       return reason;
     }
   });
+}
+
+export function handleDispatchRefusal(
+  task: Task,
+  violations: readonly RefusalViolation[],
+  stateRoot: string,
+  dispatchRepair: Parameters<typeof repairRefusedTask>[4],
+  openEscalation: (input: { taskId: string; verdict: string; attempts: number }) => string | null,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+): ReturnType<typeof repairRefusedTask> | undefined {
+  const revision = preDispatchContractRevision(task);
+  if (violations.length > 0 && violations.every(({ check }) => check === "proof-grep-already-true")) {
+    // A stale filed proof cannot be repaired by a build, but it still gets one repair lane
+    // before the matching repeat escalates through the shared refusal state machine.
+  }
+  return repairRefusedTask(
+    task.id, violations,
+    (id) => readPriorRefusal(stateRoot, id),
+    (id, prior) => writePriorRefusal(stateRoot, id, prior),
+    dispatchRepair,
+    (input) => log("dispatch.repair.escalated", { ...input, issue_url: openEscalation(input) }),
+    revision,
+  );
 }
 
 /** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever

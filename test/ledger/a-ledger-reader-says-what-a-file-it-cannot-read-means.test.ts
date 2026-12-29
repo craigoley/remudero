@@ -40,7 +40,6 @@ const SILENT_READERS: Readonly<Record<string, string>> = {
   "src/lib/fleet-lane.ts": "noteOnlyQuestion triageFleetLane",
   "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
   "src/lib/follow-up-policy.ts": "readFollowUpHistory createFollowUpHistoryReader",
-  "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   "src/lib/impossible-canary.ts": "run",
   "src/lib/inbox-replay.ts": "classificationStates",
   "src/lib/incidents-view.ts": "legacy",

@@ -84,7 +84,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
-    "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),
   ...declare("full-history", UNION_READ, {
     "scripts/core-boot-causes.mts": "main",

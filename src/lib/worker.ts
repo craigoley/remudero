@@ -1355,6 +1355,9 @@ export interface SpawnWorkerArgs {
   /** W1-T13672: set only on the auction re-entry of a cash-mount spawn whose expected cost missed its allowance share.
    *  A blocked auction then hands the spawn back to its own cash route instead of a squeeze fallback. */
   cashDeferred?: CashAdmissionDecision;
+  /** A known-answer review measures this one cash deployment: no deferral to a subscription, no other rung of the ladder.
+   *  The fleet's daily cash limit still holds. */
+  cashPinnedDeployment?: string;
   /** The cash-simple trial's decision for this run; the cash arm also restricts the cash ladder. */
   routingTrial?: { id: string; arm: string; reason: string; models?: readonly string[] };
   /** Reasoning effort (mount-resolved, §9): 'low'|'medium'|'high'|'xhigh'|'max'. */
@@ -1783,6 +1786,14 @@ export function cashDivertSpawnFields(lane: string): { cashTools?: readonly stri
   return tools === undefined ? {} : { cashTools: tools };
 }
 
+/** What a spawn pinned to one cash deployment adds: that deployment, and the lane's cash tools, because no blocked auction
+ *  swaps them in for it. A mount on any other provider adds nothing. */
+export function cashPinSpawnFields(lane: string, mount: { provider?: WorkerProviderId; model?: string }): Pick<SpawnWorkerArgs, "cashPinnedDeployment" | "tools"> {
+  const tools = cashDivertToolsForLane(lane);
+  return mount.provider !== "cash" || mount.model === undefined || tools === undefined ? {}
+    : { cashPinnedDeployment: mount.model, tools: [...tools] };
+}
+
 /** W1-T3692: cash eligibility must check actual tools, not lane names: openWeightTools throws
  * on unsupported tools, turning a guessed fallback into a crash. Undefined inherits unrestricted
  * Bash (git write/forge), which the check-runner lacks, so an absent bound is never eligible. */
@@ -1831,7 +1842,7 @@ export function cashFallbackRefusal(
 /** W1-T13672: trial pins, emergency spawns, routing fallbacks and a lane with no subscription to defer to keep cash first. */
 function cashAdmissionApplies(args: SpawnWorkerArgs, routable: readonly WorkerProviderId[]): boolean {
   return args.routingTrial === undefined && args.routingFallback === undefined && args.cashOpusEmergency !== true &&
-    args.cashSonnetEmergency !== true && args.cashDeferred === undefined && routable.some((provider) => provider !== "cash");
+    args.cashSonnetEmergency !== true && args.cashDeferred === undefined && args.cashPinnedDeployment === undefined && routable.some((provider) => provider !== "cash");
 }
 
 /** The deferral when this cash-mount spawn's cheapest holding candidate misses its share; an unreadable allowance keeps
@@ -3625,6 +3636,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           (args.routingTrial?.id === KIMI_BUILD_CANARY_ID && args.routingTrial.models?.[0] === KIMI_BUILD_CANARY_MODEL)) &&
           args.routingTrial.arm === "cash" && args.routingTrial.models?.length === 1
           ? { bakeoffDeployment: args.routingTrial.models[0] } : {}),
+        ...(args.cashPinnedDeployment === undefined ? {} : { bakeoffDeployment: args.cashPinnedDeployment }),
         ...(args.routingTrial?.arm === "cash" && args.routingTrial.models ? { only: args.routingTrial.models } : {}),
       },
     );

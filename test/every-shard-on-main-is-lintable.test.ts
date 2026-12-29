@@ -58,7 +58,7 @@ interface ShardLintReport {
 function trackedShardFiles(root: string): string[] {
   return execFileSync("git", ["ls-files", "plan/tasks.d/*.yaml", "plan/tasks.d/*.yml"], {
     cwd: root,
-    encoding: "utf8",
+    encoding: "utf8", maxBuffer: 1 << 28,
   })
     .split("\n")
     .filter(Boolean)

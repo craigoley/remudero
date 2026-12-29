@@ -1,3 +1,4 @@
+// @census-reads: src/ test/every-live-ledger-decision-step-survives-rotation.test.ts — every ledger step read under src, the retained steps, itself.
 import assert from "node:assert/strict";
 import { globSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -268,6 +269,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/judge-shadow.ts:askPrimaryCandidate", class: "no_writer", steps: ["judge_shadow.compared", "judge_shadow.skipped"], reason: IN_HAND },
   { reader: "lib/knowledge-outcome.ts:newestMeasuredLearningOutcomes", class: "union", steps: ["knowledge.measured"], through: "lib/bakeoff-trigger.ts:runDeploymentBakeoff", reason: ARCHIVED },
   { reader: "lib/ledger-projector.ts:RUN_WORKER_PROJECTION", class: "union", steps: ["worker.activity"], reason: ARCHIVED },
+  { reader: "lib/ledger-union.ts:latestRetroLedgerRead", class: "union", steps: ["retro.ledger_read"], through: "lib/retro.ts:readRetroLedgerNdjson", reason: ARCHIVED },
   { reader: "lib/ledger.ts:rotateLedgerLocked", class: "union", steps: ["dispatch.ops_catalog_held"], through: "lib/daemon.ts:readRestartHistoryLines", reason: ARCHIVED },
   { reader: "lib/log-request.ts:serveHeapFold", class: "display", steps: ["serve.heap_profile_failed"], reason: "counts failed readings for a log-request answer" },
   { reader: "lib/main-entry.ts:startMainEntryWatch", class: "no_writer", steps: ["daemon.tick_phases"], reason: IN_HAND },
