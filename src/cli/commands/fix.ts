@@ -4233,16 +4233,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const verdict = probed.reason === undefined && probed.setup_error === undefined ? decideBaseReproduction(testFiles, probed) : "unrunnable";
     // "clear" also grades an absent file; only suites that ran and passed show that main fixes the red.
     const fixed = verdict === "clear" && probed.every((probe) => probe.outcome === "passes");
-    if (!fixed && verdict !== "reproduced") {
+    // A trial merge stops at its first failing file, so "partial" is as much a refusal as every file failing.
+    const failing = probed.filter((probe) => probe.outcome === "fails").map((probe) => probe.file);
+    if (!fixed && verdict !== "reproduced" && verdict !== "partial") {
       deps.log("fix.main_fix_unproven", { pr_number: prNumber, head_sha: headSha, main_sha: mainSha, verdict,
         test_files: testFiles, files: [...probed], error: probed.setup_error ?? probed.reason });
       return undefined;
     }
-    const proven = fixed ? "pass" : "still fail";
+    const proven = fixed ? "the failing test files pass" : `${failing.join(", ")} still ${failing.length === 1 ? "fails" : "fail"}`;
     deps.log(REFRESH_CLEARANCE_STEP, refreshClearanceFields(
       { arm: "fix-rung", pr_number: prNumber, head_sha: headSha, main_sha: mainSha, checks, test_files: testFiles },
-      { refresh: fixed, evidence: "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
-        reason: `the failing test files ${proven} on a trial merge with main` }));
+      { refresh: fixed, evidence: verdict === "partial" ? "partial" : "merged-probe", mergedVerdict: verdict, mergedFiles: [...probed],
+        reason: `${proven} on a trial merge with main` }));
     if (!fixed) return undefined;
     deps.log(REFRESH_DECIDED_STEP, forcedRefreshFields({ prNumber, headSha, forcedBy: "fix-base-refresh", nowMs: systemClock.now() }));
     const updated = await deps.updateBranch(prNumber);
