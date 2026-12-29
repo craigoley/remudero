@@ -24,6 +24,8 @@ export interface CarriedRow {
  * `plan.move.stand_down` row (W1-T14448 keeps the live file showing why the mover last stood down): newest per reason.
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
+  // A held provider is not launched, so its newest hold is the one that counts.
+  ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
   ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
@@ -52,7 +54,7 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
   "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
   "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
-  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory", "review.post_failed",
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",
