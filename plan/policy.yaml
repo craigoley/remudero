@@ -1927,6 +1927,12 @@ pausePolicy:
   core:
     automationSetters: [daemon, host-recycle]
     origin: "operator ruling 2026-10-11: serve work never pauses core; only the daemon's drain and the host recycle do"
+    forbiddenHolds:
+      - match:
+          reasonScope: '^(?:maintenance:\s*)?(?:supervised\s+)?serve\s+restoration\b'
+        origin:
+          date: "2026-10-11"
+          text: "serve work never pauses core"
 
 # W1-T12228: the four constants of the daemon's freshness restart, as bounded rows. OPTIONAL: an absent block gives
 # today's four values (src/lib/policy.ts `DEFAULT_FRESHNESS_RESTART`). A running daemon reads them at its start, so an

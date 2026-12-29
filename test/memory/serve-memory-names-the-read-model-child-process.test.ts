@@ -97,7 +97,8 @@ test("W1-T18664 criterion 1: the serve.memory row names the read-model child pro
     ((r.child_processes as ChildProcessMemory[] | undefined)?.[0]?.heaps ?? []).some((heap) => heap.name !== MAIN_THREAD_HEAP && heap.bytes > 0));
   const row = rows.at(-1)!;
   assertMeasured((row.child_processes as ChildProcessMemory[])[0]!);
-  assert.equal(row.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external, "a child's memory is never taken from serve's own remainder");
+  assert.ok(Number.isSafeInteger(row.swap_bytes), "serve's own swap reading must be a safe integer");
+  assert.equal(row.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external + (row.swap_bytes as number), "a child's memory is never taken from serve's own remainder");
 });
 
 test("W1-T18664 criterion 2: a child that answers no heap request keeps its resident size, and a child whose status is unreadable keeps its heaps, each naming what is missing", async () => {
