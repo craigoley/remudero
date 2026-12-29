@@ -108,7 +108,7 @@ async function readViewRetirement(task: string, from: HoldConditionSources): Pro
   const age = (from.clock ?? systemClock).now() - Date.parse(report.asOf);
   if (report.answer !== "met" || !(age >= 0 && age <= VIEW_RETIREMENT_MAX_AGE_MS)) return { reading: "waiting" };
   const { views, paths } = VIEW_RETIREMENTS.find((entry) => entry.task === task)!;
-  return { reading: "met", measured: `reported ${report.asOf}: since ${report.windowStart} serve answered ${views.join(", ")} without a break, the Console read each of them, and it read none of ${paths.join(", ")}` };
+  return { reading: "met", measured: `reported ${report.asOf}: since ${report.windowStart} serve answered ${views.join(", ")} without a break, the Console read each of them, and it read none of ${paths.join(", ")}. Still to check by the builder, after the removal: serve's memory and loop lag over 24 hours are no worse` };
 }
 
 export async function readHoldCondition(condition: HoldCondition, from: HoldConditionSources): Promise<HoldConditionAnswer> {

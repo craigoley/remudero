@@ -92,7 +92,7 @@ test("W1-T18998 criterion 2: the release reason gives the time of the report and
     await w.pass(NOW);
     const reason = String(w.rows.at(-1)!.reason);
     assert.ok(w.landed[0]!.content.includes(`  hold_released: ${JSON.stringify(reason)}\n`));
-    for (const part of [`gate:view-retirement reported ${iso(at)}`, `since ${iso(at - 7 * DAY)}`, ...views, ...paths]) assert.ok(reason.includes(part), part);
+    for (const part of ["Still to check by the builder, after the removal: serve's memory and loop lag", `gate:view-retirement reported ${iso(at)}`, `since ${iso(at - 7 * DAY)}`, ...views, ...paths]) assert.ok(reason.includes(part), part);
   } finally { w.close(); }
 });
 
