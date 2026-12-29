@@ -12,6 +12,10 @@
 # scope, so CI census parity fails; W1-T16370's review refuses its edit to src/lib/producer-identity.ts as out of scope.
 # R150: harvest asks scope amendments for census remedies outside the task's files across independent tasks: W1-T19231 and W1-T17172
 # (ledger registration and cold-reader census), W1-T15859 (cold-reader census) and W1-T16931 (mkdtemp callsite census fixtures).
+# R161: W1-T8266 (#25389) needs `intervention.share` in ledger rotation retention and the cold-reader registry before
+# its censuses pass; W1-T11791 (#25387) needs a retention ending for `provider.refusal_hold` in src/lib/ledger.ts;
+# W1-T19702 (#25351) needs the broker source list and the acr-build.yml trigger paths; W1-T19798 (#25371) needs a
+# placement count in a test outside its scope.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

@@ -2,6 +2,7 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (4) by R161): give the retro lane a per-run key.
 # R123: RETRO-1796846393296 refused on #18670; R122's plan-sync #20644 is in neither ship list; TRIAGE-evidence-
 # coverage-inbox-draft-served-model refused on #10932 24 times.
 # R129: R128's plan-sync #22829 merged under `chore(plan): regenerate docs/ORIENTATION.md` and is in neither ship
@@ -23,6 +24,8 @@
 # TRIAGE-evidence-coverage-review-cost is refused against #11574 (branch run-TRIAGE-evidence-coverage-review-cost-1791951528040).
 # R160: R159's plan-sync #25196 merged 2026-12-28T21:18Z under `chore(plan): regenerate docs/ORIENTATION.md`, in neither
 # ship list; three RETRO runs are refused against #18670 and two TRIAGE runs against #11574 again.
+# R161: R160's plan-sync #25252 merged 2026-12-29T00:52Z in no ship list, and RETRO-1798542763223 is refused against
+# #18670.
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

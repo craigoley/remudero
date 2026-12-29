@@ -5,6 +5,8 @@
 # Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze, and it has not shipped.
 # R160: 22 task-trailered merges (#25192-#25241) are credited in neither ship list, and two more (W1-T19744 #25199,
 # W1-T19756 #25224) carry trailers the resolver refuses against a sibling run's branch; the classifier has not shipped.
+# R161: 57 task-trailered merges since R160's sweep (#25211 through #25400) are credited in no gather, beside 24
+# gathered ships and the 57 of P104's four windows. The classifier has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open

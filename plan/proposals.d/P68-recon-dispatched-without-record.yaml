@@ -61,6 +61,8 @@
 # R157: recon-without-spec reads 2 runs (W1-T18905, W1-T19578; R156: 27), and W1-T18905 shipped #25005. Scout-task
 # harvest items (W1-T19554, W1-T19557, W1-T19560, W1-T19561) still ask for an authorized ledger export or private catalog
 # citation. No discharge is claimed (DR-18(i)); the falsifier does not match.
+# R161: recon-without-spec reads 19 of 40 runs over 19 tasks, every one started 12:53Z or later on 2026-12-29; four of
+# those tasks shipped (W1-T19884, W1-T19892, W1-T19912, W1-T19916). No discharge is claimed (DR-18(i)).
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

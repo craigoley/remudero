@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -22,6 +23,8 @@ import {
   appendQuestionAnswer,
   cacheTokenLedgerFields,
   collectWorkerResult,
+  clearClaudeCapacityCache,
+  readClaudeProviderCapacity,
   createClaudeExecutableCache,
   evaluateDenyFloor,
   parseDecisionRequest,
@@ -2232,4 +2235,152 @@ test("W1-T480: a POPULATED tools list reaches the SDK unchanged", async () => {
 
   assert.ok("tools" in options, "a populated tool list must be passed through");
   assert.deepEqual(options.tools, ["Bash", "Read"], "the list must arrive byte-identical — neither reordered nor augmented");
+});
+
+test("W1-T11791 criterion 1: launched subscription refusal records its reset and source run", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+  try {
+    const stream = (async function* () { yield { type: "result", subtype: "success", is_error: false, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 }; throw new Error("Claude Code returned an error result: You've hit your session limit · resets 11:50am (UTC)"); })();
+    const result = await collectWorkerResult(stream, { childEnvKeys: [], root, runId: "source", taskId: "task" });
+    const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const holds = rows.filter((row) => row.step === "provider.refusal_hold");
+    assert.equal(holds.length, 1);
+    assert.equal(holds[0].provider, "claude");
+    assert.equal(holds[0].source_run_id, "source");
+    assert.equal(holds[0].reset_known, true);
+    assert.equal(holds[0].reset_at_ms, result.usageRefusal!.resetsAtMs);
+    const { applyClaudeRefusalHold, providerEligibility } = await import("#src/lib/worker-provider.js");
+    const capacity = { provider: "claude" as const, readable: true, windows: [{ name: "session", usedPercent: 0 }] };
+    assert.equal(providerEligibility(await applyClaudeRefusalHold(capacity, join(root, "state"), holds[0].reset_at_ms - 1), 10,
+      { nowMs: holds[0].reset_at_ms - 1, policy: [] }).reason, "refused-until-reset");
+    assert.equal(providerEligibility(await applyClaudeRefusalHold(capacity, join(root, "state"), holds[0].reset_at_ms), 10).eligible, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T11791 criterion 2: a launched refusal excludes Claude even with cached readable capacity", async () => {
+  const { providerEligibility, selectWorkerProvider } = await import("#src/lib/worker-provider.js");
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+  clearClaudeCapacityCache();
+  try {
+    const config = { root, claudeBin: "/unused", workerProviders: { capacityCacheMs: 86_400_000 } };
+    const now = Date.now();
+    let opens = 0;
+    const deps = { now: () => now, accountLabel: () => undefined, openSession: () => {
+      opens += 1;
+      return {
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
+          rate_limits_available: true, rate_limits: { five_hour: { utilization: 0 } },
+        }),
+        return: async () => {},
+      };
+    } };
+    const before = await readClaudeProviderCapacity(config, deps);
+    assert.equal(providerEligibility(before, 10).eligible, true);
+    const stream = (async function* () {
+      yield { type: "result", subtype: "error_during_execution", is_error: true, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 };
+      throw new Error("You've hit your session limit · resets 11:50am (UTC)");
+    })();
+    const result = await collectWorkerResult(stream, { childEnvKeys: [], root, runId: "cached-refusal" });
+    const held = await readClaudeProviderCapacity(config, deps);
+    assert.equal(opens, 1, "the hold must be re-read without probing cached usage again");
+    assert.equal(held.refusedUntilMs, result.usageRefusal!.resetsAtMs);
+    assert.equal(providerEligibility(held, 10).reason, "refused-until-reset");
+    assert.equal(providerEligibility(held, 10).eligible, false);
+    assert.equal(selectWorkerProvider([held, { provider: "codex", readable: true, windows: [{ name: "session", usedPercent: 0 }] }], 10).provider, "codex");
+    const expired = await readClaudeProviderCapacity(config, { ...deps, now: () => result.usageRefusal!.resetsAtMs! });
+    assert.equal(expired.refusedUntilMs, undefined);
+    assert.equal(providerEligibility(expired, 10, { nowMs: result.usageRefusal!.resetsAtMs!, policy: [] }).eligible, true);
+  } finally {
+    clearClaudeCapacityCache();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T11791 criterion 2: Claude-only spawn observes the preceding run's refusal", async () => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hold-spawn-`));
+  try {
+    let launches = 0;
+    const queryFn = (() => (async function* () {
+      launches += 1;
+      yield { type: "result", subtype: "error_during_execution", is_error: true, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 };
+      throw new Error("You've hit your session limit · resets 11:50am (UTC)");
+    })()) as unknown as Parameters<typeof spawnWorker>[0]["queryFn"];
+    const args = { ...e2eSpawnWorkerArgs(root), runId: "refusal-spawn", queryFn };
+    await spawnWorker(args);
+    await assert.rejects(() => spawnWorker(args), { name: "ProviderCapacityBlockedError" });
+    assert.equal(launches, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T11791 criterion 3: reset expires and unknown reset has bounded fallback", async () => {
+  const { applyClaudeRefusalHold, providerEligibility } = await import("#src/lib/worker-provider.js");
+  const capacity = { provider: "claude" as const, readable: true, windows: [{ name: "session", usedPercent: 0 }] };
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+  try {
+    const start = Date.now();
+    const stream = (async function* () { yield { type: "result", subtype: "error_during_execution", is_error: true, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 }; throw new Error("You've hit your session limit"); })();
+    await collectWorkerResult(stream, { childEnvKeys: [], root, runId: "unknown" });
+    const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const hold = rows.find((row) => row.step === "provider.refusal_hold");
+    assert.equal(hold.reset_known, false);
+    const { REFUSAL_HOLD_FALLBACK_MS } = await import("#src/lib/worker.js");
+    assert.equal(REFUSAL_HOLD_FALLBACK_MS, 15 * 60_000);
+    assert.ok(hold.reset_at_ms >= start + REFUSAL_HOLD_FALLBACK_MS && hold.reset_at_ms <= Date.now() + REFUSAL_HOLD_FALLBACK_MS);
+    const beforeReset = hold.reset_at_ms - 1;
+    assert.equal(providerEligibility(await applyClaudeRefusalHold(capacity, join(root, "state"), beforeReset), 10,
+      { nowMs: beforeReset, policy: [] }).reason, "refused-until-reset");
+    assert.equal(providerEligibility(await applyClaudeRefusalHold(capacity, join(root, "state"), hold.reset_at_ms), 10,
+      { nowMs: hold.reset_at_ms, policy: [] }).eligible, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T11791 criterion 4: API and Codex refusals and ordinary failure write no hold", async () => {
+  for (const [message, childEnvKeys] of [["You've hit your session limit", ["ANTHROPIC_API_KEY"]], ["ordinary failure", []]] as const) {
+    const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+    try {
+      const stream = (async function* () { yield { type: "result", subtype: "success", is_error: false, result: "", session_id: "hold", total_cost_usd: 0, num_turns: 0 }; throw new Error(message); })();
+      await collectWorkerResult(stream, { childEnvKeys: [...childEnvKeys], root, runId: "excluded" });
+      const path = join(root, "state", "ledger.ndjson");
+      assert.equal(fs.existsSync(path) && readFileSync(path, "utf8").includes("provider.refusal_hold"), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-codex-`));
+  try {
+    const script = join(root, "codex-refusal.mjs");
+    const bin = join(root, "codex-fixture");
+    const message = "You've hit your usage limit. Your window resets 5:00 (UTC).";
+    const report = [
+      { type: "thread.started", thread_id: "codex-refused" },
+      { type: "turn.started" },
+      { type: "error", error: { message } },
+      { type: "turn.failed", error: { message } },
+    ].map(event => JSON.stringify(event)).join("\n") + "\n";
+    writeFileSync(script, `process.stdin.resume(); await new Promise(r => process.stdin.once("end", r));
+      process.stdout.write(${JSON.stringify(report)}); process.exitCode = 1;`);
+    writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}'\n`);
+    chmodSync(bin, 0o700);
+    const result = await spawnCodexWorker({ workerHome: join(root, "codex-home"), cwd: root,
+      prompt: "synthetic refusal", tools: ["Read"], runId: "codex-excluded",
+      settingsFile: join(repoRoot(), "settings/worker.json") },
+    { claudeBin: "/unused", root, workerProviders: { codexBin: bin, codexModel: "gpt-6.1-sol", codexHome: join(root, "codex-auth") } });
+    assert.equal(result.provider, "codex");
+    assert.ok(result.usageRefusal, "the exclusion must exercise a classified non-Claude refusal");
+    const path = join(root, "state", "ledger.ndjson");
+    assert.equal(fs.existsSync(path) && readFileSync(path, "utf8").includes("provider.refusal_hold"), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T11791: an unreadable refusal history makes Claude's capacity unreadable, and no history leaves it alone", async () => {
+  const { applyClaudeRefusalHold, providerEligibility } = await import("#src/lib/worker-provider.js");
+  const capacity = { provider: "claude" as const, readable: true, windows: [{ name: "session", usedPercent: 0 }] };
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}refusal-hold-`));
+  try {
+    const now = Date.now();
+    assert.deepEqual(await applyClaudeRefusalHold(capacity, join(root, "absent"), now), capacity);
+    writeFileSync(join(root, "ledger.ndjson"), "");
+    writeFileSync(join(root, `ledger.${new Date(now).toISOString().replace(/[:.]/g, "-")}.ndjson.gz`), "not gzip");
+    const unread = await applyClaudeRefusalHold(capacity, root, now);
+    assert.equal(unread.detail, "Claude refusal history unreadable");
+    assert.deepEqual(providerEligibility(unread, 10).reason, "unreadable");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

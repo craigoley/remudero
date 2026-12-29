@@ -19,6 +19,9 @@
 # cause; G-17's window moved to 12-25T22:14Z -> 12-28T00:28Z and its retro lane reappears at 1 row ($2.86, R154's own run).
 # R156: D-10's lifetime returns to 21 runs (6,384 killed / 819 survived) from R155's 20 (6,080 / 780): R151's figure again,
 # so the lifetime total has read 21, 20, 21. G-17's retro lane now prints R155's own run ($1.74), one cycle late.
+# R161: ratification's dropped-row count reads 40,555 against R160's 3,456,946 with no change stamped beside it.
+# W1-T10275 (#25369) made the read stop at its cap, so 48 older rotations are unopened and their rows are not counted
+# as dropped.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open

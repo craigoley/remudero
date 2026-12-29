@@ -2,6 +2,7 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (5) by R161): resolve the ownership assert across all runs of a task id.
 # R123: 38 sibling-run refusals across 14 ids (24 on one TRIAGE id); 27 of 29 ships are credited only through
 # ledger-credit rows.
 # R132: three runs each of W1-T18111 (#23625) and W1-T18127 (#23655) are refused for the PR a fourth sibling owns, and
