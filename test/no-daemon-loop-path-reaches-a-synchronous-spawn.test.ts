@@ -85,8 +85,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   defaultListProcesses: 1,
   defaultMeasurementCadenceGitLog: 2,
   defaultMergeEvidenceLog: 2,
-  defaultOpenFileCount: 1,
-  defaultOriginOf: 1,
   defaultPlanRepairGit: 1,
   defaultPreflightSpawn: 1,
   defaultProbeLiveGitProcess: 1,
