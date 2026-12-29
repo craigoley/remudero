@@ -44,6 +44,7 @@ async function sweepHeldConflict(t: TestContext, hold: { site: string; reason: s
     },
     rereadPrAtAct: async () => live,
     regenerateConflict: async (target, base, mode, owner) => {
+      assert.equal(mode, "clean-merge");
       attempts.push(mode);
       assert.equal(target.headSha, HEAD);
       assert.equal(base, MAIN);
