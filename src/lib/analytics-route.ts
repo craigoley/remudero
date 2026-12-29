@@ -49,13 +49,14 @@ import { goalObservationFromRow, type GoalObservation } from "./goals.js";
  * once W1-T433's second cell exists — this shard deliberately does not build that consumer.
  */
 
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import { SHARE_ENV, Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { performance } from "node:perf_hooks";
+import { SHARE_ENV, Worker, isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 import { threadName } from "./thread-names.js";
-import { isQueueDispatchRunStart, MAX_RETAINED_LINES_PER_STEP } from "./ledger.js";
+import { appendLedger, isQueueDispatchRunStart, MAX_RETAINED_LINES_PER_STEP } from "./ledger.js";
 import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME } from "./ledger-path.js";
 import { LEDGER_COLD_STORE_DIRNAME } from "./ledger-compact.js";
 import { readLedgerColdSupersededNames } from "./ledger-cold-index.js";
@@ -2386,6 +2387,7 @@ function writeJsonInParts(path: string, value: unknown): void {
       gathered = "";
     }
     writeFileSync(file, gathered);
+    fsyncSync(file);
   } finally {
     closeSync(file);
   }
@@ -2404,12 +2406,32 @@ function writeJsonAtomic(target: string, value: unknown): boolean {
   }
 }
 
+function checkpointCollectionCounts(value: unknown, path = "", counts: Record<string, number> = {}): Record<string, number> {
+  if (Array.isArray(value)) counts[path] = value.length;
+  else if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value);
+    counts[path || "checkpoint"] = entries.length;
+    for (const [key, field] of entries) checkpointCollectionCounts(field, path ? `${path}.${key}` : key, counts);
+  }
+  return counts;
+}
+
 export function writeAnalyticsCheckpoint(stateDir: string, checkpoint: AnalyticsCheckpoint): void {
+  const started = performance.now();
   const snapshotHidden: HiddenSnapshotFields = {
     top: hiddenFields(checkpoint.snapshot),
     routingTelemetry: hiddenFields(checkpoint.snapshot.routingTelemetry),
   };
-  if (writeJsonAtomic(checkpointPath(stateDir), { ...checkpoint, snapshotHidden })) writeBootSnapshot(stateDir, checkpoint);
+  const saved = { ...checkpoint, snapshotHidden };
+  const collections = checkpointCollectionCounts(saved);
+  if (!writeJsonAtomic(checkpointPath(stateDir), saved)) return;
+  const bytes = statSync(checkpointPath(stateDir)).size;
+  const durationMs = performance.now() - started;
+  appendLedger(join(stateDir, LEDGER_FILENAME), {
+    run_id: "analytics", task_id: "ANALYTICS", step: "analytics.checkpoint_written",
+    bytes, duration_ms: durationMs, collections, thread_id: threadId,
+  });
+  writeBootSnapshot(stateDir, checkpoint);
 }
 
 interface SavedBootSnapshot {
