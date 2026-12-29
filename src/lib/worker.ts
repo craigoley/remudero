@@ -6342,7 +6342,8 @@ function samePackageNodeModulesSource(repoDir: string, worktreePath: string, dep
 function holdsLockedPackages(worktreePath: string, modules: string): boolean {
   try {
     return installHoldsLockedPackages(worktreePath, modules);
-  } catch {
+  } catch (error) {
+    void error; // unread or torn: the caller's answer stays the mismatch the hashes gave it
     return false;
   }
 }
