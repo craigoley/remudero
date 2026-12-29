@@ -350,10 +350,13 @@ const RULES: readonly InvariantRule[] = [
       const best = readings.length > 0 ? Math.max(...readings) : 1;
       const reliefs = window.filter((row) => row.step === SERVE_MEMORY_RELIEVED_STEP).length;
       const last = window.filter((row) => row.step === SERVE_MEMORY_STEP).at(-1) ?? {};
+      const bytes = last.unattributed_bytes;
+      const unattributed = typeof bytes === "number" && Number.isFinite(bytes)
+        ? bytes : `omitted (${stringField(last, "unattributed_omitted") || "no reason recorded"})`;
       return {
         bad: readings.length > 0 && best < LEGACY_RELIEF_HEADROOM,
         // W1-T14647: one source line, so incident-templates.ts quotes it whole.
-        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${numberField(last, "unattributed_bytes")}`,
+        message: `headroom at most ${Math.round(best * 100)}% over ${readings.length} sample(s), below ${LEGACY_RELIEF_HEADROOM * 100}%; reliefs=${reliefs}; last rss=${numberField(last, "rss_bytes")} unattributed=${unattributed}`,
       };
     },
   },
