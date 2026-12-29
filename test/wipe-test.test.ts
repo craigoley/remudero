@@ -487,42 +487,73 @@ test("W1-T18180 criterion 1: each measured arm ledgers a source-before row and a
   const source = join(root, "repos", WIPE_TEST_SANDBOX_DEFAULT);
   const { origin, clone } = originWithClone(source);
   t.after(() => { rmSync(root, { recursive: true, force: true }); origin.cleanup(); });
+  mkdirSync(join(source, "plan"));
+  writeFileSync(join(source, "plan", "tasks.yaml"), "[]\n");
+  clone.git("add", "plan/tasks.yaml");
+  clone.git("commit", "-qm", "seed sandbox plan");
+  clone.git("push", "-q", "origin", "main");
   const ledgerPath = join(root, "ledger.ndjson");
   const head = clone.git("rev-parse", "HEAD");
   const subject = { id: "wt-sbx-18180", files: ["src/a.ts"] };
+  const worktrees: string[] = [];
   const deps = armStatusDeps(root, REPO_ROOT, async (taskId, opts) => {
     const arm = opts.maskLearnings ? "B" : "A";
-    const worktree = clone.addWorktree(join(root, arm), `arm-${arm}`, "origin/main");
     const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
     assert.equal(rows.at(-1)?.phase, "source_before");
-    opts.onArmWorktreeProvisioned!(worktree.dir);
-    const provisioned = readLedgerLines(ledgerPath).at(-1)!;
-    assert.equal(provisioned.phase, "worktree_provisioned", "snapshot precedes any worker edits");
-    assert.deepEqual(provisioned.entries, []);
-    writeFileSync(join(worktree.dir, ".worker-output"), arm);
-    if (arm === "A") writeFileSync(join(source, ".between-arms"), "arm A changed source\n");
-    return realRunResult({ taskId, runId: arm });
+    return runTask(taskId, {
+      ...opts, config: { ...opts.config!, installRoot: REPO_ROOT }, owner: "acme", maskRecon: true,
+      github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
+      containmentExec: async (token) => ({
+        transcript: `touch ../${token}.txt: Operation not permitted`,
+        outsideWriteCreated: false, insideWriteCreated: true,
+      }),
+      isolationExec: async () => ({
+        transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -",
+        aliasCount: 0, functionCount: 0, aliasNames: "-", functionNames: "-",
+      }),
+      spawn: async (args): Promise<WorkerResult> => {
+        const provisioned = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status").at(-1)!;
+        assert.equal(provisioned.phase, "worktree_provisioned", "real worktree add snapshots before the worker spawns");
+        assert.deepEqual(provisioned.entries, []);
+        assert.equal(provisioned.checkout_path, args.cwd);
+        worktrees.push(args.cwd);
+        writeFileSync(join(args.cwd, ".worker-output"), arm);
+        if (arm === "A") writeFileSync(join(source, ".between-arms"), "arm A changed source\n");
+        return {
+          sessionId: `fixture-${arm}`, costUsd: 0, numTurns: 1, text: "REPORT\nno PR opened\n", blocks: [], stderr: "",
+          subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+          model: "sonnet", effort: "default", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+          modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        };
+      },
+    });
   });
   deps.selfRepo = "remudero";
   // Sandbox preparation is unrelated to the read; the source and arm trees are real Git checkouts.
   deps.execFileSyncFn = (() => Buffer.from("")) as unknown as typeof execFileSync;
   const result = await runWipeTestPair(subject, "learnings", deps);
   assert.equal(result.status, "measured");
+  assert.equal(worktrees.length, 2);
+  assert.notEqual(worktrees[0], worktrees[1]);
   const rows = readLedgerLines(ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
   assert.deepEqual(rows.map((row) => [row.arm, row.phase, row.checkout_path]), [
-    ["A", "source_before", source], ["A", "worktree_provisioned", join(root, "A")], ["A", "arm_finished", join(root, "A")],
-    ["B", "source_before", source], ["B", "worktree_provisioned", join(root, "B")], ["B", "arm_finished", join(root, "B")],
+    ["A", "source_before", source], ["A", "worktree_provisioned", worktrees[0]], ["A", "arm_finished", worktrees[0]],
+    ["B", "source_before", source], ["B", "worktree_provisioned", worktrees[1]], ["B", "arm_finished", worktrees[1]],
   ]);
   for (const row of rows) {
-    assert.equal(row.status, "read");
-    assert.equal(row.head_sha, head);
     assert.equal(row.run_id, "WIPETEST-status");
     assert.equal(row.task_id, subject.id);
+    if (row.phase === "arm_finished") {
+      assert.equal(row.status, "absent", "runTask retires a no-PR arm before returning");
+      assert.match(String(row.reason), /checkout does not exist/);
+      assert.equal(Object.hasOwn(row, "entries"), false);
+    } else {
+      assert.equal(row.status, "read");
+      assert.equal(row.head_sha, head);
+    }
   }
   assert.deepEqual(rows[0].entries, [`?? plan/tasks.d/${subject.id}.yaml`]);
   assert.deepEqual(rows[3].entries, ["?? .between-arms", `?? plan/tasks.d/${subject.id}.yaml`]);
-  assert.deepEqual(rows[2].entries, ["?? .worker-output"]);
-  assert.deepEqual(rows[5].entries, ["?? .worker-output"]);
 });
 
 test("W1-T18180 criterion 2: a failing git status read is ledgered unreadable and never empty", async (t) => {
