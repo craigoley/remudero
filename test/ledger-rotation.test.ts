@@ -81,6 +81,27 @@ function noiseLine(n: number): string {
   return JSON.stringify({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) });
 }
 
+/** Pad with enough noise to force a real rotation. The count comes from `ceiling` and the noise line's own size, never a fixed
+ *  number: a core line carries the machine's name and the process id, so its size differs between machines (W1-T2697). */
+function padPastCeiling(ledgerPath: string, ceiling: number): void {
+  const paddingIterations = Math.ceil(ceiling / (noiseLine(0).length + 1)) + 50;
+  writeFileSync(ledgerPath, Array.from({ length: paddingIterations }, (_, n) => noiseLine(n) + "\n").join(""), { flag: "a" });
+}
+
+test("the padding passes a ceiling measured on a machine with a long name", (t) => {
+  const ledgerPath = join(ownedFixtureDir(t, "long-machine-name").dir, "ledger.ndjson");
+  for (let i = 0; i < 60; i++) {
+    appendLedger(ledgerPath, { run_id: `p${i}`, task_id: "W1-LONG-NAME", step: "run.start", marker: i } as LedgerLine,
+      { ceilingBytes: Number.MAX_SAFE_INTEGER, identity: () => "h".repeat(63) });
+  }
+  const ceiling = statSync(ledgerPath).size * 4;
+  assert.equal(ledgerExceedsRotationCeiling(ledgerPath, ceiling), false);
+  padPastCeiling(ledgerPath, ceiling);
+  assert.equal(ledgerExceedsRotationCeiling(ledgerPath, ceiling), true);
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: ceiling }).rotated, true);
+  assert.equal(readLedgerLines(ledgerPath).filter((line) => line.step === "run.start").length, 60);
+});
+
 test("rotation keeps the newest dispatch.claim_unrenewed row for a held sha", (t) => {
   const dir = ownedFixtureDir(t, "claim-unrenewed-retained").dir;
   const ledgerPath = join(dir, "ledger.ndjson");
@@ -1607,9 +1628,7 @@ test("W1-T1017: previously decision relevant steps keep their retention unchange
     // convergence invariant shedding any of this core's own (well-under-cap) rows.
     const coreBytes = statSync(ledgerPath).size;
     const ceiling = coreBytes * 4;
-    for (let n = 0; n < 250; n++) {
-      writeFileSync(ledgerPath, noiseLine(n) + "\n", { flag: "a" });
-    }
+    padPastCeiling(ledgerPath, ceiling);
 
     assert.ok(ledgerExceedsRotationCeiling(ledgerPath, ceiling), "test setup sanity: padded past the ceiling");
     const result = rotateLedger(ledgerPath, { ceilingBytes: ceiling });
@@ -1707,17 +1726,7 @@ test("rotateLedger: every decision-relevant step survives into the live view, de
     const coreBytes = statSync(ledgerPath).size;
     const ceiling = coreBytes * 4;
 
-    // Pad with enough noise to force a real rotation. DERIVED from `ceiling` and the noise
-    // line's own measured size, not a fixed iteration count (W1-T2697: appendLedger grew every
-    // core line by its own `actor`/`actor_pid` stamp, and a hardcoded padding count sized for
-    // the smaller pre-stamp core silently stopped clearing a now-larger ceiling — the exact
-    // "stale hardcoded list" trap the ceiling comment above already warns against, just one
-    // level down). Comfortably past the ceiling, never merely at it.
-    const oneNoiseLine = noiseLine(0) + "\n";
-    const paddingIterations = Math.ceil(ceiling / oneNoiseLine.length) + 50;
-    for (let n = 0; n < paddingIterations; n++) {
-      writeFileSync(ledgerPath, noiseLine(n) + "\n", { flag: "a" });
-    }
+    padPastCeiling(ledgerPath, ceiling);
 
     assert.ok(ledgerExceedsRotationCeiling(ledgerPath, ceiling), "test setup sanity: padded past the ceiling");
     const result = rotateLedger(ledgerPath, { ceilingBytes: ceiling });
