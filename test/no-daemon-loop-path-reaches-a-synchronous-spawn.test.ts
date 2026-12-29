@@ -18,9 +18,25 @@
 // @source-text-subject: src/**/*.ts — the claim is a property of EVERY function the loop can reach,
 // including paths no single execution drives; the same shape as test/gh-transport-census.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
+
+test("reapBranchesSteps uses the merge-credit reader supplied by its caller", () => {
+  const steps = loopCensusFunctions().find((fn) => fn.name === "reapBranchesSteps");
+  assert.ok(steps);
+  assert.match(steps.body, /\bopts\.readMergeCreditedTaskIds\(/);
+  assert.doesNotMatch(steps.body, /(?<!\.)\breadMergeCreditedTaskIds\b/);
+});
+
+test("W1-T19212 criterion 2: the reap-branches command entry awaits reapBranchesCommandAsync", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8");
+  const handlers = source.slice(source.indexOf("const HANDLERS:"), source.indexOf("const REGISTRY:"));
+  assert.match(handlers, /\["reap-branches", async \(rest\) => await reapBranchesCommandAsync\(rest\)\]/);
+});
 
 /** Loop-reachable functions that still call a synchronous spawn primitive or hand one over as a value,
  *  with the count recorded at build time (2026-10-10, f49ee17d3; re-recorded the same day on e91d490f1

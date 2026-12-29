@@ -6,7 +6,7 @@ import type { Config } from "../src/lib/config.js";
 import type { Plan } from "../src/lib/plan.js";
 import { readLedgerLines } from "../src/lib/status.js";
 import { makeTempDir } from "../src/lib/tmp.js";
-import { buildSweepHook, DECLARED_BRANCH_GUARDS, reapBranchesCommand, runAutomaticBranchReapRung } from "../src/run-task.js";
+import { buildSweepHook, DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync, runAutomaticBranchReapRung } from "#src/run-task.js";
 import { ghShim } from "./helpers/gh-shim.js";
 
 const SLUG = "w1t1060-instrument-declare";
@@ -33,22 +33,22 @@ function scratch(t: TestContext): string {
 const reapReasons = (ledger: string): Record<string, string> | undefined =>
   readLedgerLines(ledger).filter((r) => r.step === "branch_reap.dry_run").at(-1)?.reasons as Record<string, string> | undefined;
 
-test("W1-T6590: a branch reap reuses the parsed plan", (t) => {
+test("W1-T6590: a branch reap reuses the parsed plan", async (t) => {
   const root = scratch(t);
   let reads = 0;
-  const pass = (plan?: () => Plan) => {
+  const pass = async (plan?: () => Plan) => {
     const ledgerPath = join(root, `ledger-${plan ? "tick" : "disk"}.ndjson`);
     writeFileSync(ledgerPath, "");
-    const code = reapBranchesCommand([], {
+    const code = await reapBranchesCommandAsync([], {
       exec: corpus, root, quiet: true, ledgerPath, ...(plan ? { plan } : {}),
       loadPlan: () => { reads++; return parsed(); },
       readMergeCreditedTaskIds: () => ({ credited: new Set<string>(), filesRead: 1, complete: true, budgetExhausted: false }),
     });
     return { code, reasons: reapReasons(ledgerPath) };
   };
-  const fromDisk = pass();
+  const fromDisk = await pass();
   assert.equal(reads, 1, "positive control: the seam counts a synchronous plan read");
-  const fromTick = pass(parsed);
+  const fromTick = await pass(parsed);
   assert.equal(reads, 1, "a pass with this tick's parsed plan does no synchronous plan read");
   assert.equal(fromTick.reasons?.[SLUG], "named_task_open");
   assert.deepEqual(fromTick, fromDisk, "reap decisions are unchanged");

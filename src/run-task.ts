@@ -13519,7 +13519,7 @@ export type ReapBranchesOpts = {
   /** W1-T6590: the plan this tick already parsed for `root`; when it answers, `loadPlan` is never called. */
   plan?: () => Plan | undefined;
   loadPlan?: (path: string) => Plan;
-  /** W1-T13325: may answer with a promise, which only an async driver awaits; the sync command keeps the sync default. */
+  /** Overrides the driver's merge-credit reader. */
   readMergeCreditedTaskIds?: (path: string, opts: { candidates: string[] }) => MergeCreditRead | Promise<MergeCreditRead>;
   /** Overrides the merge-credit and handoff-receipt source. `ledgerPath` remains the optional report sink. */
   creditLedgerPath?: string;
@@ -13548,8 +13548,7 @@ export type ReapBranchesOpts = {
   clock?: Pick<Clock, "now">;
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
-  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
-   *  promise, which only the async driver awaits; the CLI's sync command reads them itself, so both write one row. */
+  /** W1-T15571: overrides the `wipetest.pair` rows read for the wipe-test attempt shadow. */
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
@@ -13563,9 +13562,11 @@ function readBranchReapArm(checkoutRoot: string,
   }
 }
 
+/** Synchronous entry retained for tests that consume the result immediately. */
 export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {}): number {
   return runStepsSync(reapBranchesSteps(rest, {
     ...opts,
+    readMergeCreditedTaskIds: opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIds,
     readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
   }, hostWorktreeGit));
 }
@@ -13573,6 +13574,7 @@ export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {})
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
+    readMergeCreditedTaskIds: opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIdsAsync,
     readWipeTestPairRows: opts.readWipeTestPairRows ?? readWipeTestPairRowsAsync,
   }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
@@ -13585,7 +13587,7 @@ function branchReapExec(root: string): BranchReapExec {
 
 function* reapBranchesSteps(
   rest: string[],
-  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>,
+  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readMergeCreditedTaskIds" | "readWipeTestPairRows">>,
   gitLeaf: typeof hostWorktreeGit | typeof hostWorktreeGitAsync,
   asyncExec?: BranchReapExec,
 ): Steps<number> {
@@ -13653,8 +13655,8 @@ function* reapBranchesSteps(
       }
       if (creditPath !== undefined) {
         try {
-          const readCredit = opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIds, readFrom = creditPath;
-          const creditRead = yield* step(() => readCredit(readFrom, { candidates }));
+          const readFrom = creditPath;
+          const creditRead = yield* step(() => opts.readMergeCreditedTaskIds(readFrom, { candidates }));
           creditedTaskIds = creditRead.credited;
           creditReadSucceeded = true;
         } catch (err) {
@@ -43491,7 +43493,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
   // W1-T15792: host memory admits it before that reservation opens.
   ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, usageOf("check-proof")))],
-  ["reap-branches", (rest) => reapBranchesCommand(rest)],
+  ["reap-branches", async (rest) => await reapBranchesCommandAsync(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : readOnlyInspectionCommand(rest)],

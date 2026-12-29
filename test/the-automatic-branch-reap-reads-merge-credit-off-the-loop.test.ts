@@ -13,7 +13,7 @@ import type { Plan } from "#src/lib/plan.js";
 import { createCreditScanMemo, readLedgerLines, readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
 import { writeLedger, type LedgerFixture } from "#test/helpers/ledger-fixture.js";
 import {
-  DECLARED_BRANCH_GUARDS, reapBranchesCommand, reapBranchesCommandAsync, runAutomaticBranchReapRung,
+  DECLARED_BRANCH_GUARDS, HANDLERS, reapBranchesCommand, reapBranchesCommandAsync, runAutomaticBranchReapRung,
 } from "#test/helpers/run-task-test.js";
 
 const NOW = Date.parse("2026-11-17T12:00:00Z");
@@ -135,10 +135,6 @@ test("W1-T13325 criterion 2: a credit read that throws or rejects leaves slug an
       assert.deepEqual(reported(fixture), NO_ANSWER);
     });
   }
-  // The synchronous driver over a throwing reader, the only form origin/main had, reports the same.
-  const fixture = corpus(t);
-  reapBranchesCommand([], { ...commandOpts(fixture), readMergeCreditedTaskIds: failures[0]![1] });
-  assert.deepEqual(reported(fixture), NO_ANSWER);
 });
 
 test("W1-T13325 criterion 3: a restarted process reads the credit from the digests the automatic pass left", async (t) => {
@@ -176,4 +172,39 @@ test("W1-T13325 criterion 5: the synchronous command still reads credit with the
   assert.equal(typeof code, "number", "the synchronous driver returns its exit code, not a promise");
   assert.deepEqual(reported(fixture), CREDIT_READ);
   assert.deepEqual(counts, { rotationReads: 2, gunzips: 2 }, "both archives were read on the caller's stack");
+});
+
+test("the reap-branches CLI entry resolves the async driver's usage error", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const handler = HANDLERS.get("reap-branches");
+  assert.ok(handler);
+  const result = handler(["--force"]);
+  assert.ok(result instanceof Promise);
+  assert.equal(await result, 2);
+});
+
+test("W1-T19212 criterion 3: the async driver keeps and reasons the same fixture branches as before", async (t) => {
+  const fixture = corpus(t);
+  const opts = commandOpts(fixture);
+  const stale = "unnamed-topic", landed = "landed-topic";
+  const exec = (cmd: string, args: string[]): string => {
+    const answer = opts.exec(cmd, args);
+    if (args[0] === "ls-remote" && args.includes("--heads")) {
+      return `${answer}\nc1\trefs/heads/${stale}\nc2\trefs/heads/${landed}`;
+    }
+    if (args.includes("--merged=origin/main")) return `${answer}\norigin/${landed}`;
+    if (args[0] === "for-each-ref") return `${answer}\norigin/${stale}\tc1\t${TIP_S}\norigin/${landed}\tc2\t${TIP_S}`;
+    return answer;
+  };
+  const counts = await countingSyncReads(async () => {
+    const code = await reapBranchesCommandAsync(["--prune"], { ...opts, exec });
+    assert.equal(code, 0);
+  });
+  assert.deepEqual(reported(fixture), { ...CREDIT_READ, held: [...NAMES, stale].sort() });
+  const rows = readLedgerLines(fixture.path);
+  const reasons = rows.find((row) => row.step === "branch_reap.dry_run")?.reasons as Record<string, string>;
+  assert.equal(reasons[stale], "no_pr_ever");
+  assert.equal(reasons[landed], "tip_in_main");
+  assert.deepEqual(rows.find((row) => row.step === "branch_reap.pruned")?.deleted_branches, [landed]);
+  assert.deepEqual(counts, { rotationReads: 0, gunzips: 0 });
 });

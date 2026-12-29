@@ -23,7 +23,7 @@ import {
   type BranchFacts,
   type BranchReapPlan,
 } from "#src/lib/status.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
   name,
@@ -221,7 +221,7 @@ function slugCorpusExec(cmd: string, args: string[]): string {
   return "";
 }
 
-test("W1-T2720: reapBranchesCommand loads one merged plan and reads credit once for every slug branch", () => {
+test("W1-T2720: reapBranchesCommand loads one merged plan and reads credit once for every slug branch", async () => {
   let planReads = 0;
   let creditReads = 0;
   let readCandidates: string[] = [];
@@ -230,7 +230,7 @@ test("W1-T2720: reapBranchesCommand loads one merged plan and reads credit once 
   console.log = (...args: unknown[]) => void logs.push(args.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], {
+    code = await reapBranchesCommandAsync([], {
       exec: slugCorpusExec,
       creditLedgerPath: "/fixture/state/ledger.ndjson",
       loadPlan: () => {
@@ -259,7 +259,7 @@ test("W1-T2720: reapBranchesCommand loads one merged plan and reads credit once 
 
 test("W1-T2720: production maps resolver and credit outputs into BranchFacts before classification", () => {
   const source = readFileSync(new URL("../src/run-task.ts", import.meta.url), "utf8");
-  const start = source.indexOf("export function reapBranchesCommand(");
+  const start = source.indexOf("function* reapBranchesSteps(");
   const end = source.indexOf("export function loadCiFailureWindow(", start);
   assert.ok(start >= 0 && end > start, "production command source must be locatable");
   const body = source.slice(start, end);
@@ -273,14 +273,14 @@ test("W1-T2720: production maps resolver and credit outputs into BranchFacts bef
   assert.equal(body.match(/planBranchReap\(facts/g)?.length, 1);
 });
 
-test("W1-T2720: an unreadable credit corpus reports degradation and never marks credit as measured", () => {
+test("W1-T2720: an unreadable credit corpus reports degradation and never marks credit as measured", async () => {
   const errors: string[] = [];
   const realError = console.error;
   const realLog = console.log;
   console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
   console.log = () => {};
   try {
-    const code = reapBranchesCommand([], {
+    const code = await reapBranchesCommandAsync([], {
       exec: slugCorpusExec,
       creditLedgerPath: "/fixture/state/ledger.ndjson",
       loadPlan: () => ({
