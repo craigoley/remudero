@@ -111,9 +111,10 @@ const sum = (hours: Hours | undefined, [from, to]: readonly [number, number], le
 /** W1-T19792: one record's `outside_cause`, in milliseconds. */
 export interface OutsideCause { id: string; affects: string; fromMs: number; toMs: number }
 
-/** The spans to leave out when `judged`'s remedy of `cause` is measured. A record never excuses its own remedy. */
-export function spansLeftOut(causes: readonly OutsideCause[], cause: string, judged: string): OutsideCause[] {
-  return causes.filter((o) => o.affects === cause && o.id !== judged);
+/** The spans to leave out when `judged`'s remedy is measured. A record never excuses its own remedy. `names` says whether an
+ *  `affects` is the measured cause: each gardener reads it as it reads the origin of a filing, so every spelling it files under counts. */
+export function spansLeftOut(causes: readonly OutsideCause[], names: (affects: string) => boolean, judged: string): OutsideCause[] {
+  return causes.filter((o) => o.id !== judged && names(o.affects));
 }
 
 /** `spans` without their overlaps, so that a time two records name counts once. */
@@ -212,7 +213,7 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
   const shared_with = sharedWith(record, near);
   const windows = windowsOf(mergedMs);
   const counted = hoursOf(check, hours);
-  const spans = spansLeftOut(outside, check.step, record.id).filter((s) => [windows.before, windows.after].some(([from, to]) => s.fromMs < to * HOUR_MS && s.toMs > from * HOUR_MS));
+  const spans = spansLeftOut(outside, (affects) => affects === check.step || affects === `scout:${check.step}`, record.id).filter((s) => [windows.before, windows.after].some(([from, to]) => s.fromMs < to * HOUR_MS && s.toMs > from * HOUR_MS));
   const leftOut = new Set<number>();
   for (const s of spans) for (let hour = Math.floor(s.fromMs / HOUR_MS); hour * HOUR_MS < s.toMs; hour++) leftOut.add(hour);
   const count = (step: Hours | undefined, window: readonly [number, number]): number => sum(step, window, leftOut);

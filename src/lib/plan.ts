@@ -203,7 +203,7 @@ function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
 }
 
 /** W1-T19792: hours in which something else than the failure itself made it occur, named on the record that repaired or caused
- *  that. `affects` is a ledger step, or the origin a gardener files the cause under (`fix-lane:<cause>`). */
+ *  that. `affects` is a ledger step, or the origin of any filing for the cause (`fix-lane:<cause>`, `scout:<step>`, with or without `#r2`). */
 export interface OutsideCauseSpec { affects: string; from: string; to: string }
 
 const UTC_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z$/;

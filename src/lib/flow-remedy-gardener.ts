@@ -220,6 +220,16 @@ export function recordAdmissionFlowProposal(deps: GardenerDeps, action: FlowActi
 const originOf = (kind: LadderKind, key: string, rung: number) => `${kind.prefix}:${key}${rung > 1 ? `#r${rung}` : ""}`;
 const parseOrigin = (kind: LadderKind, origin: string) =>
   new RegExp(`^${kind.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(.+?)(?:#r(\\d+))?$`).exec(origin);
+/** The cause and the rung that a filing's origin names, under the key this ladder prices the cause by today. */
+function classifiedOrigin(kind: LadderKind, origin: unknown) {
+  const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
+  if (!parsed) return;
+  // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
+  const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+  const key = kind.classKey?.(settled) ?? settled;
+  const rung = Number(parsed[2] ?? 1);
+  return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
+}
 
 // The round suffix follows either run id. Stored origins can already have the old SHA and number placeholders.
 const FIX_RUN = /\b(?:DAEMON-(?:\d+\b|<sha>)|work-fix-dispatch-(?:[\w-]+?-(?:<sha>|<n>)-(?:[a-f0-9]{4}\b|<n>)|\w+(?:-\w+)*))(?::(?:\d+|<n>):(?:\d+\b|<sha>|<n>))?/g;
@@ -689,15 +699,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
   const costs = ordinaryFlow ? flowCostFloor(eligible, records, tasks, now) : undefined;
   const ladder: Inventory["ladder"] = [];
   let next: FlowAction | undefined;
-  const classifyOrigin = (origin: unknown) => {
-    const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
-    if (!parsed) return;
-    // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
-    const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
-    const key = kind.classKey?.(settled) ?? settled;
-    const rung = Number(parsed[2] ?? 1);
-    return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
-  };
+  const classifyOrigin = (origin: unknown) => classifiedOrigin(kind, origin);
   const siblings = tasks.flatMap(task => {
     const classified = classifyOrigin(task.origin);
     return classified ? [{ task, ...classified }] : [];
@@ -951,7 +953,7 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
       const outside = outsideCauses(deps.stateDir);
-      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now(), (key, taskId) => spansLeftOut(outside, `${kind.prefix}:${key}`, taskId));
+      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now(), (key, taskId) => spansLeftOut(outside, affects => classifiedOrigin(kind, affects)?.key === key, taskId));
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
         priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),

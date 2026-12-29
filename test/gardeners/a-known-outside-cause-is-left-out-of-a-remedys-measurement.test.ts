@@ -44,6 +44,8 @@ test("W1-T19792 criterion 1: a fix is not blamed for rows in hours with a known 
   assert.deepEqual([blamed.verdict.verdict, blamed.verdict.after], ["did_not_fall", 59]);
   const { verdict } = await judge(t, { "W1-T2": cause("build.failed") });
   assert.deepEqual([verdict.verdict, verdict.before, verdict.after, verdict.left_out_for], ["fell", 20, 0, ["W1-T2"]]);
+  const byOrigin = await judge(t, { "W1-T2": cause("scout:build.failed") });
+  assert.deepEqual([byOrigin.verdict.verdict, byOrigin.verdict.after], ["fell", 0], "the origin the scout files under names the step too");
   const elsewhere = await judge(t, { "W1-T2": cause("merge.failed") });
   assert.deepEqual([elsewhere.verdict.verdict, elsewhere.verdict.left_out_for], ["did_not_fall", undefined], "another step's outside cause");
 });
@@ -84,8 +86,13 @@ test("W1-T19792 criterion 4: a ladder reads the known outside causes that the da
     return (spec.scorecard(spec.inventory(), { actions: [], acting: [] }).results as Array<Record<string, unknown>>).map((r) => [r.after, r.verdict]);
   };
   assert.deepEqual(after(dir), [[0, "credit"]]);
-  writeFileSync(join(dir, AFTER_CHECK_STATE_FILE), JSON.stringify({ judged: {} }));
-  assert.deepEqual(after(dir), [[3, "debit"]]);
+  const kept = (...affects: string[]) => writeFileSync(join(dir, AFTER_CHECK_STATE_FILE), JSON.stringify({ judged: {}, outside: affects.map((a) => span(a)) }));
+  kept("flow-blocker:own-red:own#r2");
+  assert.deepEqual(after(dir), [[0, "credit"]], "the origin of a second attempt names the same cause");
+  for (const other of [[], ["flow-blocker:own-red:other"], ["fix-lane:own-red:own"]]) {
+    kept(...other);
+    assert.deepEqual(after(dir), [[3, "debit"]]);
+  }
 });
 
 test("W1-T19792 criterion 5: a CI friction remedy leaves the same hours out", () => {
@@ -97,6 +104,8 @@ test("W1-T19792 criterion 5: a CI friction remedy leaves the same hours out", ()
     [{ step: "ci-friction.scorecard", pr_url: url, untracked: "own" }], () => task, () => rounds, NOW, () => [task], () => outside)?.verdict;
   assert.equal(read([]), "debit");
   assert.equal(read([span("ci-friction:own")]), "credit");
+  assert.equal(read([span("ci-friction:own#r2")]), "credit", "the origin of a second attempt names the same cause");
+  assert.equal(read([span("ci-friction:other")]), "debit");
   assert.equal(read([span("ci-friction:own", "W1-T1")]), "debit", "a remedy can't excuse itself");
   assert.equal(read([span("ci-friction:own", "W1-T2", { from: MERGED + DAY, to: NOW })]), undefined);
 });

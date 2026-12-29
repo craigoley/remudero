@@ -1263,7 +1263,7 @@ export function ciFrictionEffectReading(
     return { before: 0, after: 0, se: 0, verdict: "debit", taskId: remedy.id, reason: `${remedy.id} was built as a docs-only record, which changes no code path` };
   }
   // W1-T19792: rounds in hours with a known outside cause are left out for every cause alike.
-  const spans = spansLeftOut(outside(), `ci-friction:${parsed.key}`, remedy.id);
+  const spans = spansLeftOut(outside(), (affects) => parseCiFrictionOrigin(affects)?.key === parsed.key, remedy.id);
   const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
   if (mostlyLeftOut(spans, mergedAtMs - span, mergedAtMs) || mostlyLeftOut(spans, nowMs - span, nowMs)) return undefined;
   const counted = spans.length === 0 ? rounds() : rounds().filter((r) => !spans.some((s) => Date.parse(r.at ?? "") >= s.fromMs && Date.parse(r.at ?? "") < s.toMs));
