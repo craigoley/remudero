@@ -24351,15 +24351,72 @@ paths:
       summary: Read the selected instance's maintained Inbox.
       description: Uses only that instance's plan, registry, ledger and classification. Missing or stale sources remain qualified; no core fallback.
       security: [{bearerRead: []}]
+      parameters:
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
+        - name: section
+          in: query
+          required: false
+          description: >
+            `needsYou` (the operator's four lanes, not paged), or one list lane: `ready`,
+            `drafting`, `notReady`, `declined`, `fleet`, `archived`, `snoozed` (W1-T8831: items the
+            operator set aside, listed here and in no other lane or count).
+          schema:
+            type: string
+            enum: [needsYou, ready, drafting, notReady, declined, fleet, archived, snoozed, kept]
+        - name: limit
+          in: query
+          required: false
+          description: A list section's page size, 1 to 500. Default 100.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: cursor
+          in: query
+          required: false
+          description: The previous page's opaque `page.nextCursor`, bound to its classification and section. Old or changed snapshots require restarting.
+          schema:
+            type: string
+        - name: shape
+          in: query
+          required: false
+          description: "`list` keeps only the fields a list row shows; anything else answers whole rows."
+          schema:
+            type: string
       responses:
         '200':
-          description: Instance-qualified Inbox, with the ordinary Inbox section and pagination query contract.
+          description: The whole Inbox or one section, with instance identity and contract mode.
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '#/components/schemas/InboxResult'
-                  - {type: object, required: [repository, instance], properties: {repository: {type: string}, instance: {type: string}}}
+                oneOf:
+                  - allOf:
+                      - $ref: '#/components/schemas/InboxResult'
+                      - &instanceInboxIdentity
+                        type: object
+                        required: [repository, instance, contract]
+                        properties:
+                          repository: {type: string}
+                          instance: {type: string}
+                          contract: {type: string, enum: [read-write, read-only]}
+                  - allOf:
+                      - $ref: '#/components/schemas/InboxSectionResult'
+                      - *instanceInboxIdentity
+                    not:
+                      required: [ready, drafting, notReady]
+        '400': {description: Invalid section or pagination query.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: Scope mismatch or cursor belongs to a different classification.}
+        '502': {description: The Inbox source answered with an unreadable body or a different identity.}
         '503': {description: Instance or maintained classification unavailable.}
 
   /v1/i/{instance}/inbox/threads:
@@ -24377,6 +24434,15 @@ paths:
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 100}}
         - {name: cursor, in: query, schema: {type: string, maxLength: 1024}}
         - {name: qualified, in: query, schema: {type: string, enum: ['1']}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
       responses:
         '200':
           description: Complete bare list or one explicitly continued page, with unchanged classification evidence.
@@ -24400,6 +24466,14 @@ paths:
       security: [{bearerRead: []}]
       parameters:
         - {name: id, in: query, required: true, description: "The thread id, `thread:<proposalId>::inbox::-::-`.", schema: {type: string}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
       responses:
         '200':
           description: The thread, with the repository and the instance it belongs to.
@@ -24467,6 +24541,16 @@ paths:
     get:
       summary: Read only the selected instance's attention evidence.
       security: [{bearerRead: []}]
+      parameters:
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
+        - {name: id, in: query, description: Reserved for thread and proposal reads. The value is ignored on this route., schema: {type: string}}
       responses:
         '200':
           description: Source-qualified attention evidence from this instance.
@@ -24481,6 +24565,7 @@ paths:
                       repository: {type: string}
                       instance: {type: string}
                       contract: {type: string, enum: [read-write, read-only]}
+        '409': {description: Requested repository or instance does not match the route.}
         '503': {description: Instance or maintained classification unavailable.}
 
   /v1/i/{instance}/inbox/proposal:
@@ -24491,6 +24576,14 @@ paths:
       security: [{bearerRead: []}]
       parameters:
         - {name: id, in: query, required: true, schema: {type: string}}
+        - name: repository
+          in: query
+          description: If supplied, must equal the selected instance's repository or the request returns 409.
+          schema: {type: string}
+        - name: instance
+          in: query
+          description: If supplied, must equal the instance in the path or the request returns 409.
+          schema: {type: string}
       responses:
         '200':
           description: Identity-checked proposal snapshot with only mounted, usable actions.
