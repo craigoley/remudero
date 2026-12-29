@@ -20,7 +20,7 @@ function writeConsent(path: string, mode: number) {
 }
 
 /** One full refresh pass through the real script with a fake docker that runs the real command. */
-function pass(placement: Placement, credentialsUnavailable = false) {
+function pass(placement: Placement, credentialsUnavailable = false, cashKey?: string) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-consent-refresh-"));
   const stateDir = join(dir, "core", "state"), outDir = join(stateDir, "field-trials"), bin = join(dir, "bin");
   mkdirSync(outDir, { recursive: true }); mkdirSync(bin);
@@ -45,7 +45,9 @@ exec ${JSON.stringify(process.execPath)} -p '(require("node:fs").statSync(proces
   if (placement === "override") writeConsent(elsewhere, 0o600);
   const driver = join(dir, "driver.mjs");
   const flowUrl = pathToFileURL(join(REPO_ROOT, "src/lib/field-trials-flow.ts")).href;
-  writeFileSync(driver, `import { fieldTrialsCommand, buildFieldTrialsFlowSnapshot } from ${JSON.stringify(flowUrl)};
+  writeFileSync(driver, `import { writeFileSync } from 'node:fs';
+import { fieldTrialsCommand, buildFieldTrialsFlowSnapshot } from ${JSON.stringify(flowUrl)};
+writeFileSync(process.env.TEST_SNAPSHOT_ENV, JSON.stringify({ cashKey: process.env.RMD_OPENWEIGHT_API_KEY }));
 const args = process.argv.slice(2);
 const refresh = args.flatMap((arg, i) => arg.startsWith('--refresh-') ? [arg, ...(arg === '--refresh-record-only' ? [] : [args[i+1]])] : []);
 const consent = args.includes('--consent') ? ['--consent', process.env.TEST_CONSENT_SRC] : [];
@@ -56,13 +58,19 @@ process.exitCode = await fieldTrialsCommand(['--offline', '--source', 'core=o/r'
   writeFileSync(join(bin, "docker"), `#!/bin/bash
 if [[ "$1" == inspect ]]; then echo test-image; exit 0; fi
 if [[ "$1" == exec && "$*" == *printenv* ]]; then
+  if [[ "$4" == RMD_OPENWEIGHT_API_KEY ]]; then
+    [[ "$TEST_CASH_KEY_PRESENT" == 1 ]] || exit 1
+    printf '%s\\n' "$TEST_DAEMON_CASH_KEY"; exit 0
+  fi
   if [[ "$TEST_NO_CREDENTIALS" == 1 ]]; then exit 1; fi
   echo test-credential; exit 0
 fi
 printf '%s\\n' "$*" >> "$TEST_CALLS"
 case "$*" in *private-routing-daily-review.mjs*|*private-field-trials-case-files.mjs*) exit 0;; esac
+if [[ "$1" == run ]]; then unset RMD_OPENWEIGHT_API_KEY; fi
 prev=""
 for arg in "$@"; do
+  if [[ "$prev" == --env ]]; then export "$arg"; fi
   if [[ "$arg" == *dst=/field-trials/consent.json* ]]; then src="\${arg#*src=}"; mounted="\${src%%,*}"; fi
   if [[ "$prev" == --consent ]]; then consent="$arg"; fi
   prev="$arg"
@@ -80,13 +88,29 @@ exec "$TEST_NODE" --import tsx "$TEST_DRIVER" "$@"
     env: { ...process.env, NODE_V8_COVERAGE: "", PATH: `${bin}:${process.env.PATH}`, RMD_INSTANCE_REGISTRY: registry,
       RMD_FIELD_TRIALS_CASE_FILES: "", RMD_FIELD_TRIALS_CONSENT: placement === "override" ? elsewhere : "",
       TEST_NODE: process.execPath, TEST_DRIVER: driver, TEST_ROOT: dir, TEST_STATE: stateDir, TEST_OUT: outDir,
+      RMD_OPENWEIGHT_API_KEY: "host-key-must-not-win", TEST_DAEMON_CASH_KEY: cashKey ?? "",
+      TEST_CASH_KEY_PRESENT: cashKey === undefined ? "0" : "1", TEST_SNAPSHOT_ENV: join(dir, "snapshot-env.json"),
       TEST_CALLS: join(dir, "calls"), TEST_NO_CREDENTIALS: credentialsUnavailable ? "1" : "0" } });
+  const snapshotEnv = JSON.parse(readFileSync(join(dir, "snapshot-env.json"), "utf8"));
   const calls = readFileSync(join(dir, "calls"), "utf8").trim().split("\n");
   const rows = readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
   const mode = placement === "group-readable" ? statSync(target).mode & 0o777 : null;
   rmSync(dir, { recursive: true, force: true });
-  return { result, calls, rows, mode, target, elsewhere };
+  return { result, calls, rows, mode, target, elsewhere, snapshotEnv };
 }
+
+test("W1-T19831 criterion 1: the snapshot container receives the cash key from the daemon", () => {
+  for (const cashKey of ["daemon-cash-key with spaces=$value", "", undefined]) {
+    const run = pass("owner-only", false, cashKey);
+    assert.equal(run.result.status, 0, run.result.stderr);
+    assert.equal(run.snapshotEnv.cashKey, cashKey ?? "", "the snapshot process receives the daemon's key, even when absent");
+    assert.equal(run.rows.filter(row => row.step === "field-trials.refresh").length, 1);
+    if (cashKey) {
+      assert.ok(!run.result.stdout.includes(cashKey), "the key is never printed to stdout");
+      assert.ok(!run.result.stderr.includes(cashKey), "the key is never printed to stderr");
+    }
+  }
+});
 
 test("W1-T10832: the refresh passes the private consent file only when it is owner-only", () => {
   for (const placement of ["owner-only", "override", "group-readable", "symlink", "absent"] as const) {

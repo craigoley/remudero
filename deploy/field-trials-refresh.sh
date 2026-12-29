@@ -206,10 +206,12 @@ fi
 rm -f "$PRIVATE_OUT/weekly-site-input"
 ( set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
   > "$PRIVATE_OUT/weekly-site-input" ) || echo "field-trials-refresh: could not pass weekly site inputs" >&2
+CASH_KEY="$(docker exec remudero-daemon printenv RMD_OPENWEIGHT_API_KEY 2>/dev/null)" || CASH_KEY=""
 docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${CODE_ENV[@]}"} "${OWN_TMP[@]}" \
   --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
   --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
   ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \
+  --env "RMD_OPENWEIGHT_API_KEY=$CASH_KEY" \
   --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
   --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" \
   --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
