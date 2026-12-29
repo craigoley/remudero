@@ -1499,6 +1499,8 @@ test/clock-shift-probe.test.ts	infra	integration	medium
 test/clock-signature-census.test.ts	rules	rule	low
 test/clock-sweep-effect-completeness.test.ts	rules	rule	medium
 test/clock-sweep.test.ts	rules	rule	medium
+test/clone-reap-wiring.test.ts	ledger	unit	low
+test/clone-reaper.test.ts	memory	unit	high
 test/close-and-escalate-external-prs.test.ts	inbox	integration	low
 test/code-moved-out-of-a-template-literal-is-still-a-relocation.test.ts	ci/coverage	unit	medium
 test/code-quality-posture-is-read-from-its-runs.test.ts	github	unit	high

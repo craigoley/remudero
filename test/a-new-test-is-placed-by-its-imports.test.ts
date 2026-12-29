@@ -76,6 +76,14 @@ test("W1-T9874: a suite that walks the repo as text is placed in rules", () => {
 test("W1-T9874: agreement with the reviewed map never falls below the recorded value", () => {
   assert.ok(data.recordedHighAgreement !== undefined, "test-folders.tsv's header must record the high-band agreement");
   assert.equal(data.folders.length, 3640);
+  assert.deepEqual(
+    data.folders.filter((row) => row.testPath === "test/clone-reap-wiring.test.ts" || row.testPath === "test/clone-reaper.test.ts"),
+    [
+      { testPath: "test/clone-reap-wiring.test.ts", folder: "ledger", kind: "unit", confidence: "low" },
+      { testPath: "test/clone-reaper.test.ts", folder: "memory", kind: "unit", confidence: "high" },
+    ],
+    "the reviewed map remains a snapshot and retains its retired test rows",
+  );
   const { population, features } = populationFor(REPO_ROOT, data, "agreement-test");
   const bands = measureAgreement(data, (p) => features.get(p), population);
   const report = Object.entries(bands).map(([band, v]) => `${band} ${v.agree}/${v.total}=${(v.agree / v.total).toFixed(3)}`);
