@@ -26679,7 +26679,7 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
 
 /** W1-T9498: this container's live fix and review worker trees, measured as the shadow budget does (rss+swap, once per process). Only own unreleased reservations count
  * ({@link ownContainerWorkLive}); an unreadable tree is left out, charging its reservation whole; an unreadable store is undefined.
- * W1-T13879: `pendingFix` counts owned fix entries with unreadable trees, plus readable ones below the class typical at an age before most reach peak (survival above
+ * W1-T13879: `pendingFix` counts fix entries still charged for growth whose trees are unreadable or below the class typical before most reach peak (survival above
  * 1 - typicalQuantile, or unmeasured). The reading also carries the host calm reader; both ride non-enumerable.
  * W1-T15115: `live` (non-enumerable) lists every live entry, fixes marked `chargeReleased` when a lock under `<root>/state/fix-admission` says charge_released. An
  * entry naming this process (`selfPid`) is left out of `live`, and a run child's own fix entry is read apart as `ownFix`. */
@@ -26703,30 +26703,28 @@ export function productionFixAdmissionResidents(
   const out: { fix: number[]; review: number[] } = { fix: [], review: [] };
   let pendingFix = 0;
   let typicalMib: number | undefined;
-  live.forEach((entry, i) => {
-    const resident = residents[i]!;
-    if (!("unread" in resident)) out[entry.workerClass as FixAdmissionClass].push(resident.mib);
-    if (entry.workerClass !== "fix") return;
-    if ("unread" in resident) {
-      pendingFix++;
-      return;
-    }
-    typicalMib ??= readTypical("fix").estimateMib;
-    if (resident.mib >= typicalMib) return;
-    const survival = readSurvival("fix", entry.ageMs);
-    if ("unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile) pendingFix++;
-  });
   let released: ReadonlySet<number> | undefined;
   const children = live.flatMap((entry, i): LiveHostedChild[] => {
     const resident = residents[i]!;
     const workerClass = entry.workerClass as FixAdmissionClass;
+    if (!("unread" in resident)) out[workerClass].push(resident.mib);
     const recorded = recordedEntryPids(readFile, entry.path);
-    if (recorded.includes(selfPid)) return [];
+    const isSelf = recorded.includes(selfPid);
     let chargeReleased = false;
     if (workerClass === "fix") {
-      const pids = released ??= readChargeReleasedPids();
-      chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
+      if (!isSelf) {
+        const pids = released ??= readChargeReleasedPids();
+        chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
+      }
+      if (!chargeReleased) {
+        if ("unread" in resident) pendingFix++;
+        else if (resident.mib < (typicalMib ??= readTypical("fix").estimateMib)) {
+          const survival = readSurvival("fix", entry.ageMs);
+          if ("unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile) pendingFix++;
+        }
+      }
     }
+    if (isSelf) return [];
     return [{ id: entry.id, workerClass, ageMs: entry.ageMs, ...("unread" in resident ? {} : {
       residentMib: resident.mib, ...(resident.rssMib === undefined ? {} : { rssMib: resident.rssMib }),
     }), chargeReleased }];
