@@ -19,23 +19,8 @@ export interface GoalRecord {
   tasks: string[];
 }
 export const GOAL_REMEASUREMENT_CADENCE_MS = 86_400_000;
-export interface GoalObservation {
-  goal_id: string;
-  key: string;
-  step: "goal.moved" | "goal.unmoved" | "goal.unmeasured";
-  ts: string;
-  baseline: number;
-  value: number | null;
-  reason?: string;
-  tasks: string[];
-  pricedUsd: number;
-  unpricedRows: number;
-  priorityAction: "governed-proposal";
-  measurement: GoalRecord["measurement"];
-  windowDays: 7;
-  costBasis: "produced-ledger-receipts";
-  costComplete: boolean;
-}
+export { type GoalObservation } from "./goal-observation.js";
+import { parseGoalObservation, type GoalObservation } from "./goal-observation.js";
 
 export function loadGoals(repoRoot: string): GoalRecord[] {
   const dir = join(repoRoot, "plan", "goals.d");
@@ -131,8 +116,9 @@ export async function remeasureSettledGoals(input: {
   const output: GoalObservation[] = [];
   for (const { goal, ids, key } of due) {
     const value = sourceProblems.size ? null : measureGoal(goal.measurement, rows);
-    let pricedUsd = 0, unpricedRows = 0;
+    let pricedUsd = 0, unpricedRows = 0, receipts = 0;
     for (const row of rows) if (ids.includes(row.task_id ?? "") && spendRoleOf(row) === "produced") {
+      receipts++;
       const amount = spendAmountUsd(row);
       if (amount === undefined || amount < 0) unpricedRows++; else pricedUsd += amount;
     }
@@ -140,7 +126,8 @@ export async function remeasureSettledGoals(input: {
     const observation: GoalObservation = { goal_id: goal.id, key, ts: clock.iso(), baseline: goal.baseline.value, value,
       step: value === null ? "goal.unmeasured" : moved ? "goal.moved" : "goal.unmoved", tasks: ids, pricedUsd, unpricedRows,
       ...(value === null ? { reason: sourceProblems.size ? [...sourceProblems].sort().join(",") : "no-valid-measurement-sample" } : {}), priorityAction: "governed-proposal", measurement: goal.measurement, windowDays: 7,
-      costBasis: "produced-ledger-receipts", costComplete: sourceProblems.size === 0 && unpricedRows === 0 };
+      costBasis: "produced-ledger-receipts", costComplete: sourceProblems.size === 0 && receipts > 0 && unpricedRows === 0 };
+    if (!parseGoalObservation({ ...observation })) throw new Error("invalid produced goal observation");
     input.log(observation.step, { ...observation });
     prior[goal.id] = observation;
     output.push(observation);
@@ -159,17 +146,5 @@ export function withGoalRemeasurement<T extends unknown[], R>(sweep: (...args: T
 }
 
 export function goalObservationFromRow(row: Record<string, unknown>): GoalObservation | undefined {
-  if (typeof row.goal_id !== "string" || !/^G-[\w-]{1,80}$/.test(row.goal_id) ||
-    !["goal.moved", "goal.unmoved", "goal.unmeasured"].includes(String(row.step)) ||
-    typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) || typeof row.key !== "string" || !/^[a-f0-9]{64}$/.test(row.key) ||
-    typeof row.baseline !== "number" || !Number.isFinite(row.baseline) ||
-    !(row.value === null || typeof row.value === "number" && Number.isFinite(row.value)) ||
-    !Array.isArray(row.tasks) || row.tasks.length > 1000 || !row.tasks.every((id) => typeof id === "string" && /^[A-Za-z0-9]+-T[0-9]+[a-z]?$/.test(id)) ||
-    typeof row.pricedUsd !== "number" || !Number.isFinite(row.pricedUsd) || row.pricedUsd < 0 ||
-    !Number.isSafeInteger(row.unpricedRows) || (row.unpricedRows as number) < 0 ||
-    row.priorityAction !== "governed-proposal" || row.windowDays !== 7 || row.costBasis !== "produced-ledger-receipts" ||
-    typeof row.costComplete !== "boolean" || !["pr-flow-minutes", "ci-friction-minutes", "terminal-missing-percent"].includes(String(row.measurement))) return undefined;
-  if (row.step === "goal.unmeasured" ? row.value !== null : row.value === null) return undefined;
-  return Object.fromEntries(["goal_id", "key", "step", "ts", "baseline", "value", "tasks", "pricedUsd", "unpricedRows", "priorityAction", "measurement", "windowDays", "costBasis", "costComplete", ...(typeof row.reason === "string" ? ["reason"] : [])]
-    .map((key) => [key, key === "reason" ? (row.reason as string).slice(0, 256) : row[key]])) as unknown as GoalObservation;
+  return parseGoalObservation(row);
 }

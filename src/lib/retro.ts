@@ -1803,7 +1803,7 @@ function reconWithoutSpec(records: LedgerRecord[], runs: RunSummary[]): ReconWit
   const inScope = new Set(runs.map((r) => r.runId));
   const marks = records.filter((r) => r.step === "dispatch.task_record" && inScope.has(r.run_id ?? ""));
   if (marks.length === 0) return { kind: "unmeasured" };
-  return { kind: "measured", runIds: [...new Set(marks.filter((r) => r.state === "absent").map((r) => r.run_id!))].sort() };
+  return { kind: "measured", runIds: [...new Set(marks.filter((r) => r.state === "absent" && r.delivery !== "inline").map((r) => r.run_id!))].sort() };
 }
 
 function renderReconWithoutSpec(r: ReconWithoutSpec): string {
