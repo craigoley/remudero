@@ -29550,7 +29550,7 @@ export function openPrMintTexts(owner: string, repo: string, fetch: GhApiFetcher
  * healthy. See lib/open-prs-rest.ts. */
 export function buildOpenPrViews(owner: string, repo: string, ledgerPath: string, deps: NonNullable<Parameters<typeof openPrViewSteps>[3]> = {}): ClassifiedOpenPrView[] {
   const fetch = deps.fetch ?? ghJson;
-  return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, deps, {
+  return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, { ...deps, readCredited: deps.readCredited ?? readMergeCreditedTaskIds }, {
     read: fetch,
     openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch, leftToPersonRecorder(ledgerPath, "listing"))),
     ciFailures: deps.fetchCiFailureEvidence ?? fetchCiFailures,
