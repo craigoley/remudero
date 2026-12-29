@@ -85,8 +85,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   defaultListProcesses: 1,
   defaultMeasurementCadenceGitLog: 2,
   defaultMergeEvidenceLog: 2,
-  defaultOpenFileCount: 1,
-  defaultOriginOf: 1,
   defaultPlanRepairGit: 1,
   defaultPreflightSpawn: 1,
   defaultProbeLiveGitProcess: 1,
@@ -858,7 +856,7 @@ test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts â€
   assert.match(named[0]!, /^sweepLandingSteps makes 1 synchronous spawn call\(s\) and is reachable from the daemon loop/);
 
   // The garden idle checks that froze the loop for up to 17.9 s hold no row: a sync HEAD read there is refused.
-  for (const spec of ["ciFrictionGardenSpec", "gateGardenSpec", "hotFileGardenSpec"]) {
+  for (const spec of ["ciFrictionGardenSpec", "gateGardenSpec"]) {
     assert.ok(reach.has(spec) && !(spec in SYNC_SPAWN_LOOP_BASELINE), `${spec} is reached and holds no sync-spawn row`);
   }
 });

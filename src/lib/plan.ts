@@ -720,20 +720,13 @@ const CODE_OWNED_REMEDY_ORIGINS = ["ci-friction:", "flow-regression:"] as const;
 
 function isCiFrictionRemedyProposal(task: Task): boolean {
   const files = task.files ?? [];
+  // W1-T19903: a conflict cause names the data file its rounds met, which may sit outside src/ and scripts/.
+  const conflicted = /^ci-friction:conflict:(.+?)(?:#r\d+)?$/.exec(task.origin ?? "")?.[1];
   return (
     CODE_OWNED_REMEDY_ORIGINS.some((prefix) => task.origin?.startsWith(prefix) === true) &&
     files.some((f) => CI_FRICTION_OWNER.test(f)) &&
-    files.every((f) => CI_FRICTION_OWNER.test(f) || NEW_TEST_FILE.test(f))
+    files.every((f) => CI_FRICTION_OWNER.test(f) || NEW_TEST_FILE.test(f) || f === conflicted)
   );
-}
-
-/** A hot-file restructuring (W1-T4803): the hot file its origin names, first, plus the NEW regression
- *  test proving two pull requests no longer conflict on it, and `.gitattributes` when a merge driver is
- *  the remedy. The hot file is never a source module (hot-file-gardener.ts's hotFileRemedy). */
-function isHotFileRemedyProposal(task: Task): boolean {
-  const files = task.files ?? [];
-  const hot = task.origin?.startsWith("hot-file:") === true ? task.origin.slice("hot-file:".length) : undefined;
-  return hot !== undefined && files[0] === hot && files.slice(1).every((f) => NEW_TEST_FILE.test(f) || f === ".gitattributes");
 }
 
 /** The origins of the draft -> measure -> escalate ladder (flow-remedy-gardener.ts's LadderKind prefixes): the flow
@@ -818,7 +811,7 @@ function isParkedMachineProposal(task: Task): boolean {
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
-      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
+      (task.depends_on ?? []).length === 0 && (isCiFrictionRemedyProposal(task) || isPapercutRemedyShape(task))) return true;
   return (
     task.author_class === "machine" &&
     task.verify === "human" &&
@@ -2513,10 +2506,8 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) ||
+    isSelectorShadowStructuralShape(task) || isPapercutRemedyShape(task) ||
     isSessionDraftShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
-  // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
-  const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];
   const scoutNew = isScoutDraftShape(task) ? declared[declared.length - 1] : undefined;
   const ciLearning = task.origin?.startsWith("ci-learning:") === true;
@@ -2527,7 +2518,7 @@ export function machineFilingAdmissionViolations(
   const approvedNew = newPathAdmission(task, context);
   reasons.push(...approvedNew.refusals);
   const missing = missingDeclaredPaths(task, context, (path) =>
-    (newTestAllowed && created(path)) || path === scoutNew || newLessonAllowed || approvedNew.admitted.has(path));
+    (newTestAllowed && NEW_TEST_FILE.test(path)) || path === scoutNew || newLessonAllowed || approvedNew.admitted.has(path));
   if (missing.length > 0) {
     reasons.push(
       `task ${task.id} declares file path(s) that exist in neither the checkout nor the base tree: ` +

@@ -84,6 +84,21 @@ test("every proof form the grammar shows parses under the real parseWhitelistedP
   }
 });
 
+// 2026-12-28: the text said only "Append ` and grep: …`", so NEONDRIFT-T33 was filed with `grep: a in p and grep: b in p`.
+// The gate searches for that whole phrase, so the finished build could not open its pull request.
+test("each joined proof the grammar shows keeps both checks, and two joined greps are one pattern", () => {
+  const joined = ACCEPTANCE_PROOF_GRAMMAR.flatMap((line) => [...line.matchAll(/`([^`]+ and (?:byte )?grep: [^`]+)`/g)].map((m) => m[1]!));
+  assert.ok(joined.length > 0, "the grammar shows the joined form whole, with the check it is joined to");
+  for (const form of joined) {
+    const filled = instantiate(form).replace("<N>", "1").replace("<base64url UTF-8 line>", "YWJj").replace("<same-path>", "src/lib/fs-safe.ts");
+    const parsed = parseWhitelistedProof(filled);
+    assert.equal(parsed?.command, "file state", `the grammar teaches a joined proof that is not two checks: "${filled}"`);
+    assert.equal(parsed?.fileState?.kind, "line-count", `the first check is lost: "${filled}"`);
+  }
+  const twoGreps = parseWhitelistedProof("grep: first( in src/lib/fs-safe.ts and grep: second( in src/lib/fs-safe.ts");
+  assert.deepEqual(twoGreps?.args, ["-arn", "--", "first( in src/lib/fs-safe.ts and grep: second(", "src/lib/fs-safe.ts"]);
+});
+
 test("a counted grammar example parses to a minimum match count", () => {
   const counted = proofFormsInGrammar().filter((form) => / >= \d+$/.test(form));
   assert.equal(counted.length, 1, "the grammar must teach exactly one counted grep example");
