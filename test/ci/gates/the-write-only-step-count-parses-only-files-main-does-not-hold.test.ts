@@ -39,6 +39,8 @@ const ENGINE = "a".repeat(64);
 const shown = ({ emitted, readers, writeOnly }: Scan) => JSON.stringify([[...emitted], [...readers], writeOnly]);
 const sourcesOf = (files: Record<string, string>): Source[] => Object.entries(files).map(([path, text]) => ({ path, text }));
 
+/** Variables, so that this file's own text carries no relative import. */
+const [NAMES, WRITERS] = ["./names.js", "./writes.js"];
 /** Every form of a writer and a reader the count follows, with the cross-file ones: imports, host objects and step helpers. */
 const EVERY_FORM: Record<string, string> = {
   "src/lib/names.ts": `export const GARDEN = "plan";
@@ -48,7 +50,7 @@ export const KEYED = new Map([["keyed.map", 1]]);
 export const FROZEN = Object.freeze(["frozen.list"]);
 export const LOOP_A = LOOP_B; const LOOP_B = LOOP_A;
 `,
-  "src/lib/writes.ts": `import { GARDEN, SHARED_STEP, LOOP_A } from "./names.js";
+  "src/lib/writes.ts": `import { GARDEN, SHARED_STEP, LOOP_A } from "${NAMES}";
 const helper = (step: string, extra = {}) => log(step, extra);
 export function outer(name: string) { helper(name); }
 export function all(log: any, opts: any, kind?: string) {
@@ -60,10 +62,10 @@ export function all(log: any, opts: any, kind?: string) {
 export function deps({ HOST_STEP }: any) { log(HOST_STEP); }
 export const HOST_STEP = "host.object";
 `,
-  "src/lib/calls.ts": `import { outer } from "./writes.js";
+  "src/lib/calls.ts": `import { outer } from "${WRITERS}";
 outer("helped.twice"); outer(...rest); outer(1, "not.the.step");
 `,
-  "src/lib/reads.ts": `import { FROZEN, KEYED, LISTED } from "./names.js";
+  "src/lib/reads.ts": `import { FROZEN, KEYED, LISTED } from "${NAMES}";
 export const EXTRA_READ_STEPS = ["branch.left"];
 export function reads(row: any, rows: any[], scanned: string) {
   if (row.step === "helped.once" || String(row.step) !== "optional.chain") return LISTED.has(row.step) || KEYED.has(scanned);
@@ -177,26 +179,33 @@ const BRANCHES: Array<{ name: string; change: Record<string, string | null>; sta
   { name: "deletes the file that writes a debt step", change: { "src/lib/writes.ts": `export const f = (log: any) => log("fixture.read");\n` }, status: 1, says: /steps: fixture\.debt/ },
   { name: "renames the reader's file", change: { "src/lib/reads.ts": null, "src/lib/renamed.ts": READS }, status: 0, says: /^$/ },
 ];
-for (const mode of ["gate", "repair check"]) {
-  test(`W1-T19878: the ${mode} gives one verdict with and without the facts on branches that add a step, drop a reader, delete or rename a file`, (t) => {
-    const file = pack(t);
-    const main = sourcesOf(Object.fromEntries(Object.entries(SEED).filter(([path]) => path.startsWith("src/"))));
-    for (const { name, change, status, says } of BRANCHES) {
-      const { root, snapshot } = branch(t, change);
-      const saved = mode === "gate" ? "" : snapshot;
-      ratchet.writeFacts(file, main);
-      const without = count(root, "", saved);
-      assert.deepEqual([without.status, says.test(without.out)], [status, true], `${name}: ${without.out}`);
-      assert.deepEqual(count(root, file, saved), without, name);
-    }
-    // The control: planted facts say main's reader reads the new step, and the answer changes, so the runs above did read the file.
-    planted(file, main, "fixture.read\";", "fixture.fresh\";");
-    const { root, snapshot } = branch(t, { "src/lib/spare.ts": `export const spare = (log: any) => log("fixture.fresh");\n` });
+/** Each branch's verdict with and without main's facts, then the control that the run reads the file it is given. */
+function sameVerdicts(t: TestContext, mode: "gate" | "repair check"): void {
+  const file = pack(t);
+  const main = sourcesOf(Object.fromEntries(Object.entries(SEED).filter(([path]) => path.startsWith("src/"))));
+  for (const { name, change, status, says } of BRANCHES) {
+    const { root, snapshot } = branch(t, change);
     const saved = mode === "gate" ? "" : snapshot;
-    assert.match(count(root, "", saved).out, /steps: fixture\.fresh/);
-    assert.doesNotMatch(count(root, file, saved).out, /fixture\.fresh/);
-  });
+    ratchet.writeFacts(file, main);
+    const without = count(root, "", saved);
+    assert.deepEqual([without.status, says.test(without.out)], [status, true], `${name}: ${without.out}`);
+    assert.deepEqual(count(root, file, saved), without, name);
+  }
+  // The control: planted facts say main's reader reads the new step, and the answer changes, so the runs above did read the file.
+  planted(file, main, "fixture.read\";", "fixture.fresh\";");
+  const { root, snapshot } = branch(t, { "src/lib/spare.ts": `export const spare = (log: any) => log("fixture.fresh");\n` });
+  const saved = mode === "gate" ? "" : snapshot;
+  assert.match(count(root, "", saved).out, /steps: fixture\.fresh/);
+  assert.doesNotMatch(count(root, file, saved).out, /fixture\.fresh/);
 }
+
+test("W1-T19878: the gate gives one verdict with and without the facts on branches that add a step, drop a reader, delete or rename a file", (t) => {
+  sameVerdicts(t, "gate");
+});
+
+test("W1-T19878: the repair check gives one verdict with and without the facts on branches that add a step, drop a reader, delete or rename a file", (t) => {
+  sameVerdicts(t, "repair check");
+});
 
 /** An instance with an engine tree that holds the real script and two sources. */
 function instance(root: string, hash = ENGINE): { state: string; engine: string } {

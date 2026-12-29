@@ -895,7 +895,7 @@ test("the real census refusal keeps the hardened worktree Git boundary", async t
 });
 
 test("W1-T19878: a repair check hands its count the newest engine's facts, in place of whatever its own environment names", async (t) => {
-  const { checkFixCensusSnapshot } = await import(new URL("../src/run-task.ts", import.meta.url).href);
+  const { checkFixCensusSnapshot } = await import("#src/run-task.js");
   const home = mkdtempSync(join(tmpdir(), "rmd-repair-facts-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const facts = join(home, "Remudero", "state", "engines", "a".repeat(64), "dist", "ledger-step-facts");
@@ -903,11 +903,11 @@ test("W1-T19878: a repair check hands its count the newest engine's facts, in pl
   const saved = { HOME: process.env.HOME, RMD_LEDGER_STEP_FACTS: process.env.RMD_LEDGER_STEP_FACTS };
   const handed = () => {
     const seen: Array<string | undefined> = [];
-    checkFixCensusSnapshot(home, join(home, "snapshot.json"), () => {}, (file: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
+    checkFixCensusSnapshot(home, join(home, "snapshot.json"), () => {}, ((file: string, args: string[], opts: { env: NodeJS.ProcessEnv }) => {
       if (args.includes("--snapshot-budget")) return spawnSync(file, args, { encoding: "utf8" });
       seen.push(opts.env.RMD_LEDGER_STEP_FACTS);
       return { status: 0, stdout: "", stderr: "" };
-    });
+    }) as unknown as typeof spawnSync);
     return [...new Set(seen)];
   };
   Object.assign(process.env, { HOME: home, RMD_LEDGER_STEP_FACTS: "/somewhere/else" });
