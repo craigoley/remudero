@@ -40374,7 +40374,7 @@ async function runSweepLightPassCore(
                   recordHoldClass?.(holdClass);
                   return text;
                 };
-                if (latchHeld.has(pr.prNumber)) return hold("other", latchHoldReason());
+                if (latchHeld.has(pr.prNumber)) return hold("restart", latchHoldReason());
                 // W1-T7955: the review is running, admitted by an overlapping light pass.
                 if (heldElsewhere.has(lightPassHeadKey(pr))) {
                   return hold("other", "review already in flight for this head (admitted by an overlapping light pass)");
@@ -40385,7 +40385,7 @@ async function runSweepLightPassCore(
                   return hold("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
                 }
                 if (planLaneEvidencePending(pr)) return hold("other", PLAN_LANE_EVIDENCE_WAIT);
-                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return hold("other", latchHoldReason());
+                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return hold("restart", latchHoldReason());
                 if (reviewsInPlanLane(pr)) {
                   return hold("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
                 }
