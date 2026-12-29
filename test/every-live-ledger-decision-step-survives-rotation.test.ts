@@ -395,6 +395,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/validation-memory-shadow.ts:recordValidationShadow", class: "no_writer", steps: ["memory_budget.shadow"], reason: IN_HAND },
   { reader: "lib/verdict-calibration.ts:recordedVerdictOutcomes", class: "union", steps: ["verdict_calibration.outcome"], reason: ARCHIVED },
   { reader: "lib/verdict-calibration.ts:verdictOutcomeOf", class: "union", steps: ["verdict_calibration.outcome"], reason: ARCHIVED },
+  { reader: "lib/view-retirement-gate.ts:latestViewRetirementReport", class: "union", steps: ["view.retirement_gate"], reason: "read from the report's own evidence file, which keeps the newest report of each task" },
   { reader: "lib/view-retirement-gate.ts:pruned", class: "union", steps: ["serve.route_reads"], reason: ARCHIVED },
   { reader: "lib/view-retirement-gate.ts:rollupCoverage", class: "union", steps: ["serve.route_reads"], reason: ARCHIVED },
   { reader: "lib/view-retirement-gate.ts:servedSince", class: "no_writer", steps: ["serve start"], reason: "a start kept in the report's own evidence file, not a ledger step" },
