@@ -1043,6 +1043,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T2244: the override record. `panel.escalation_marked_handled` stays out: nothing to calibrate on.
   RISK_OVERRIDE_RECORDED_STEP,
   "daemon.boot",
+  "daemon.boot_held",
   // fixSeedRead needs the empty boot census and later ownership/uncertainty rows.
   "run_child.adoption_pass",
   "run_child.adopted",
