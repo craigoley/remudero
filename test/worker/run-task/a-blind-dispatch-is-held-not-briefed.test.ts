@@ -34,6 +34,15 @@ test("W1-T19021 criterion 1: a public task with no criteria and no worker-tree r
   assert.equal(decision.workerContract, undefined);
 });
 
+test("an absent record with holdout-only criteria keeps its inline contract", t => {
+  const { root, planPath, task } = fixture(t, WITH_CRITERIA + "      holdout: true\n");
+  assert.equal(task.acceptance?.[0]?.holdout, true);
+  const decision = dispatchTaskRecord(task, planPath, root);
+  assert.equal(decision.recordPath, undefined);
+  assert.equal(decision.recordBlind, false);
+  assert.deepEqual(decision.workerContract?.criteria, []);
+});
+
 test("W1-T19021 criterion 2: a blind implement dispatch starts no worker and logs task_record_blind", async t => {
   const { root, planPath, plan, task } = fixture(t);
   const repoDir = join(root, "repos", task.repo);
