@@ -20,7 +20,7 @@ function pullFilesChild(t: TestContext, afterTimeout: SpawnResult) {
     assert.equal(file, "gh");
     assert.deepEqual(args, ["api", "--paginate", "repos/o/r/pulls/17/files", "--jq", ".[].filename"]);
     assert.equal(timeoutMs, 60_000);
-    return run.mock.callCount() === 0 ? stopped : afterTimeout;
+    return run.mock.callCount() === 1 ? stopped : afterTimeout;
   });
   const previous = installedSpawnHelper();
   installSpawnHelper({ pid: undefined, unhealthy: () => undefined, run, noteDirect() {}, stop() {} });
@@ -39,6 +39,26 @@ test("W1-T19933: changed_files_cache.fetch_failed no longer recurs", async (t) =
     assert.equal(child.callCount(), 2);
     assert.deepEqual(cache.lookup(prUrl, "OPEN"), ["src/recovered.ts"]);
     assert.equal(log.mock.callCount(), 0);
+  });
+});
+
+test("W1-T19933: only a loop-bounded timeout retries the pull-files read", async (t) => {
+  const failure = new Error("GitHub API refused the request");
+  const child = t.mock.fn(async (): Promise<SpawnResult> => {
+    throw failure;
+  });
+  const previous = installedSpawnHelper();
+  installSpawnHelper({ pid: undefined, unhealthy: () => undefined, run: child, noteDirect() {}, stop() {} });
+  t.after(() => installSpawnHelper(previous));
+  await withTempDir("cf", async (root) => {
+    const log = t.mock.fn();
+    const cache = createChangedFilesCache(root, "o", "r", { log });
+    assert.equal(cache.lookup(prUrl, "OPEN"), undefined);
+    await cache.settle();
+
+    assert.equal(child.mock.callCount(), 1);
+    assert.equal(log.mock.calls.filter(([event]) => event === failureEvent).length, 1);
+    assert.match(log.mock.calls[0]?.[1]?.error ?? "", /GitHub API refused the request/);
   });
 });
 
