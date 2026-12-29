@@ -716,7 +716,7 @@ function mainRecords(root: string, paths: string[]): Map<string, string> {
       return text === undefined ? [] : [[path, text] as const];
     }));
   }
-  const git = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" });
+  const git = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 28 });
   fetchOriginRetryingRefLock(git);
   const target = git(["rev-parse", "origin/main"]).trim();
   const present = new Set(git(["ls-tree", "-r", "--name-only", target, "--", ...paths]).trim().split("\n"));

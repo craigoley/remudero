@@ -1878,6 +1878,12 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
       && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
     remedy: "move the await above the file's first test" },
+  // W1-T19901: a changed file that reads git's file list can read it without an output limit.
+  { testFile: "test/rules/a-wide-file-list-names-its-output-limit.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => /^(?:src|scripts|test)\/.*\.(?:ts|mts|mjs)$/.test(p) && /["']ls-(?:files|tree)["']/.test(readHead?.(p) ?? ""))
+      && readHead?.("test/rules/a-wide-file-list-names-its-output-limit.test.ts") != null,
+    remedy: "add `maxBuffer: 1 << 28` to the read it names" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
