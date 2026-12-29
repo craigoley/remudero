@@ -8388,6 +8388,25 @@ export function formerBoundStandIn(reached: () => boolean,
 }
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
+  const review = opts.initialReview;
+  if (opts.proofDiscrimination?.source === "gate-log" && review?.capped === true &&
+    review.criteria.length > 0 && review.criteria.every(criterion => criterion.met) &&
+    review.criteria.some(criterion => criterion.proof_exec === "executed_stale")) {
+    try {
+      const body = await (opts.deps.fetchPrBody ?? fixCommandHost().fetchPrBodyViaGh)(opts.prUrl);
+      const fresh = await opts.deps.runReview({
+        ...opts.reviewBase, prUrl: opts.prUrl, headRefName: opts.branch, task: opts.task, report: body,
+        reportIsSubstitute: false, reviewInputBody: body, settingsFile: opts.settingsFile,
+        config: opts.config, budgetUsd: opts.budgetUsd, log: opts.deps.log, say: opts.deps.say,
+        account: opts.deps.account, ledgerPath: opts.deps.ledgerPath, runId: opts.runId,
+      });
+      if (!fresh.verdictWithheld && fresh.headSha === review.headSha && fresh.state === "success") {
+        return { outcome: "fixed", review: fresh, strikes: 0, retriggers: 0, reason: "stale proof evidence healed before dispatch" };
+      }
+    } catch (error) {
+      opts.deps.log("fix.pre_dispatch_review_error", { head_sha: review.headSha, error: String(error) });
+    }
+  }
   const prepared = asyncFixRungOptions(opts, hostWorktreeGitAsync);
   return runFixRungFromModule(prepared, fixRungAcceptanceHost(prepared, fixCommandHost()));
 }
