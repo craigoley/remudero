@@ -19,7 +19,7 @@ import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
 import { certainStaleProofs, staleAndUnknownProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
 function defaultGit(args, root) {
-  return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
+  return spawnSync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: 1 << 28 });
 }
 
 /** Resolve the PR's actual fork point.  The event's base SHA can be newer than that fork point,
