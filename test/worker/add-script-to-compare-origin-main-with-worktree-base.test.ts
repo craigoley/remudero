@@ -1,35 +1,54 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { recordWorktreeBase } from "#src/lib/worker.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { recordWorktreeBase, worktreeAdd } from "#src/lib/worker.js";
+import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-test("W1-T19491 criterion 1: script outputs the expected diff when main and base differ", (t) => {
-  const repo = gitRepo({ scope: t });
-  writeFileSync(join(repo.dir, "example.txt"), "recorded base\n");
-  repo.git("add", "example.txt");
-  repo.git("commit", "-m", "create base");
-  const worktree = repo.addWorktree(join(repo.dir, "worker"), "worker");
-  recordWorktreeBase(worktree.dir, worktree.git("rev-parse", "HEAD"));
-
-  writeFileSync(join(repo.dir, "example.txt"), "origin main\n");
-  repo.git("commit", "-am", "advance main");
-  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
-  repo.git("reset", "--hard", "HEAD^");
-
-  writeFileSync(join(worktree.dir, "example.txt"), "worker commit\n");
-  worktree.git("commit", "-am", "advance worker");
-  writeFileSync(join(worktree.dir, "example.txt"), "uncommitted edit\n");
-  const subdirectory = join(worktree.dir, "subdirectory");
-  mkdirSync(subdirectory);
-
-  const output = execFileSync(process.execPath, [join(REPO_ROOT, "scripts", "compare-base.mjs")], {
-    cwd: subdirectory,
+function compareBase(cwd: string) {
+  return spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "compare-base.mjs")], {
+    cwd,
     encoding: "utf8",
   });
-  assert.match(output, /^diff --git a\/example\.txt b\/example\.txt$/m);
-  assert.match(output, /\n-origin main\n\+recorded base\n$/);
+}
+
+test("W1-T19491 criterion 1: script outputs the expected diff when main and base differ", (t) => {
+  const { dir } = ownedFixtureDir(t, "compare-base");
+  const { clone } = originWithClone(join(dir, "clone"), {
+    scope: t,
+    seed: { "example.txt": "recorded base\n" },
+  });
+  const worktree = join(dir, "worker");
+  worktreeAdd(clone.dir, worktree, "worker", "origin/main", { resolveSource: () => undefined });
+
+  writeFileSync(join(clone.dir, "example.txt"), "origin main\n");
+  clone.git("commit", "-am", "advance main");
+  clone.git("push", "origin", "main");
+  clone.git("fetch", "origin");
+  clone.git("reset", "--hard", "HEAD^");
+
+  writeFileSync(join(worktree, "example.txt"), "worker commit\n");
+  clone.git("-C", worktree, "commit", "-am", "advance worker");
+  writeFileSync(join(worktree, "example.txt"), "uncommitted edit\n");
+  const subdirectory = join(worktree, "subdirectory");
+  mkdirSync(subdirectory);
+
+  const result = compareBase(subdirectory);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^diff --git a\/example\.txt b\/example\.txt$/m);
+  assert.match(result.stdout, /\n-origin main\n\+recorded base\n$/);
+});
+
+test("compare-base rejects a recorded tree object as a base commit", (t) => {
+  const repo = gitRepo({ scope: t });
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const worktree = repo.addWorktree(join(repo.dir, "worker"), "worker");
+  recordWorktreeBase(worktree.dir, worktree.git("rev-parse", "HEAD^{tree}"));
+
+  const result = compareBase(worktree.dir);
+  assert.equal(result.status, 128, result.stderr);
+  assert.equal(result.stdout, "");
 });

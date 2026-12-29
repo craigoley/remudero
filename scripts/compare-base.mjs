@@ -15,7 +15,7 @@ try {
 
   const diff = spawnSync("git", [
     "--no-pager", "diff", "--patch", "--no-ext-diff", "--no-textconv",
-    "refs/remotes/origin/main", base, "--",
+    "refs/remotes/origin/main^{commit}", `${base}^{commit}`, "--",
   ], { cwd: worktree, stdio: ["ignore", "inherit", "inherit"] });
   if (diff.error) throw diff.error;
   process.exitCode = diff.status ?? 1;
