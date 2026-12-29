@@ -417,8 +417,9 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
           } catch (error) {
             const failure = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string } | null;
             const diagnostic = String(failure?.stderr ?? "").trim() || String(failure?.message ?? error);
-            const status = ghIncludedStatus(failure?.stdout) ?? Number(/^gh: [^\r\n]*\bHTTP (\d{3})\)?[ \t]*\r?$/m.exec(diagnostic)?.[1]);
-            if (status === 404) return null;
+            // Legacy readers can report a 404 without stdout; a transport error with empty stdout got no response.
+            const legacyMissing = failure?.stdout === undefined && /^gh: (?:Not Found \(HTTP 404\)|HTTP 404)[ \t]*(?:\r?\n|$)/.test(diagnostic);
+            if (ghIncludedStatus(failure?.stdout) === 404 || legacyMissing) return null;
             throw error;
           }
           if (value.encoding !== "base64" || typeof value.content !== "string") throw new Error(`gate trigger content unreadable: ${path}@${sha}`);

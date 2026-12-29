@@ -25,12 +25,19 @@ test("W1-T19463 criterion 1: a rename whose old name still appears in the repair
   assert.deepEqual(events, []);
 });
 
-test("W1-T19463 criterion 2: a rename whose old name is gone from the repaired file is still a rename-dodge", async () => {
+test("W1-T19463 criterion 2: a rename whose old name is gone from the repaired file is still a rename-dodge", async t => {
   const loader = repairLoader([{ filename: file, patch: renamed }], () => contents(removed));
   const [observation] = await loader.read();
   assert.ok(observation);
   assert.equal(observation.repairSources?.get(file), removed);
   assert.equal(classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources), "rename-dodge");
+
+  const spec = await repairInventory(t, loader);
+  const inventory = await spec.inventory();
+  assert.deepEqual(spec.metric?.(inventory, "false-positive"), { trials: 1, successes: 0 });
+  assert.deepEqual(inventory.candidates.map(candidate => candidate.edit), [{
+    kind: "false-positive", rule, observation, classification: "rename-dodge",
+  }]);
 });
 
 test("W1-T19463 criterion 3: a diff-only rename with no repaired-tree sources is still a rename-dodge", () => {
@@ -130,7 +137,10 @@ test("W1-T19463 criterion 7: an unreadable repaired-tree file rejects the pass i
   const plainFailure = new Error("gh: upstream object Not Found (HTTP 502)");
   const stderr = "gh: Upstream object Not Found (HTTP 404)\nGateway unavailable (HTTP 502)\n";
   const responseFailure = Object.assign(new Error(stderr), { stderr, stdout: "HTTP/2.0 502 Bad Gateway\r\n\r\n{}" });
-  for (const failure of [plainFailure, responseFailure]) {
+  const networkDiagnostic = "gh: in-process read failed to reach GitHub: proxy target not found (HTTP 404)\n";
+  const noResponse = Object.assign(new Error(networkDiagnostic), { stderr: networkDiagnostic, stdout: "" });
+  const nestedDiagnostic = new Error("connection terminated before headers\ngh: Not Found (HTTP 404)\n");
+  for (const failure of [plainFailure, responseFailure, noResponse, nestedDiagnostic]) {
     const loader = repairLoader([{ filename: file, patch: renamed }], () => { throw failure; });
     const spec = await repairInventory(t, loader);
     await assert.rejects(spec.inventory(), error => error === failure);
