@@ -37,6 +37,9 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
     names.split(" ").map((site) => ({ file, site: site === "(module)" ? "" : site, cold, reason })));
 }
 
+/** Where a reader is declared. The census names it, and the pre-open repair looks for it in the failure. */
+export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
+
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
     reason: "shareRowsReadable refuses a read with coldExcluded, so the board line says unknown" },
@@ -351,5 +354,5 @@ export function ledgerColdReaderFindings(root: string, registry: readonly Ledger
 export function assertLedgerColdReaderCensusClean(root: string, registry?: readonly LedgerColdReaderRow[]): void {
   const findings = ledgerColdReaderFindings(root, registry);
   if (findings.length === 0) return;
-  throw new Error(`ledger cold-reader census (declare each in src/lib/ledger-cold-readers.ts):\n${findings.join("\n")}`);
+  throw new Error(`ledger cold-reader census (declare each in ${LEDGER_COLD_READERS_FILE}):\n${findings.join("\n")}`);
 }
