@@ -18,13 +18,13 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { RmdError } from "./errors.js";
 import { inboxGardenerMode } from "./inbox-retirement.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, setPriority as osSetPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
-import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
+import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
@@ -38,7 +38,7 @@ import { readOriginMainSha } from "./inbox.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, ISSUE_REVALIDATION_MIN_INTERVAL_MS, runIssueRevalidationGarden, type IssueRevalidationPolicy, type IssueRevalidationPorts,
 } from "./issue-revalidation-garden.js";
-import { ledgerRotationEntries, readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { readLedgerUnionRecords } from "./ledger-union.js";
 import { parseLedger } from "./retro.js";
 import { SCOUT_MIN_INTERVAL_MS } from "./scout-gardener.js";
 import {
@@ -1231,12 +1231,17 @@ export function selectorShadowGardenPass(
 
 /** An established ledger uses the shared rotation digests. A fresh instance may only have live rows. */
 async function readShadowCiFrictionLedger(stateDir: string) {
-  if (ledgerRotationEntries(readdirSync(stateDir), stateDir).length > 0) return readCiFrictionLedgerRecords(stateDir);
-  const stepNames = CI_FRICTION_LEDGER_STEPS.map((step) => JSON.stringify(step));
-  const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
-    keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
-  if (!read.ok) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${read.unread.join(", ")}`);
-  return parseLedger(read.rawLines.join("\n"));
+  // Stream the union so compaction can replace rotations while this pass reads them.
+  // The async reader retries archives merged away since listing; corruption still refuses.
+  const unread: string[] = [];
+  const rows = await readLedgerUnionRecords(stateDir, {
+    onUnreadArchive: path => unread.push(path),
+    onUnreadLive: path => unread.push(path),
+    onUnreadDirectory: path => unread.push(path),
+    where: row => typeof row.head_sha === "string" || CI_FRICTION_LEDGER_STEPS.includes(row.step as typeof CI_FRICTION_LEDGER_STEPS[number]),
+  });
+  if (unread.length) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${unread.join(", ")}`);
+  return rows as ReturnType<typeof parseLedger>;
 }
 
 export function ciFrictionShadowPass(stateDir: string, checkout: string, repository: string, log: GardenerDeps["log"], git: CiFrictionGit): (() => Promise<void>) & { due: () => boolean } {
