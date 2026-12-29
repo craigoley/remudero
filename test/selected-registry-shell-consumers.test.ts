@@ -876,3 +876,63 @@ test("selected shell unsafe session closes its opened handle before reporting ob
     await opened?.close();
   }
 });
+
+/**
+ * W1-T19909: bash 3.2 ends a command substitution at the first unpaired `)`, so a bare `case` pattern inside a
+ * multi-line `$( ... )` breaks there when the line RUNS; `bash -n` accepts it. Returns each such pattern, by line number.
+ */
+function bareCasePatternsInSubstitutions(source: string): string[] {
+  const found: string[] = [];
+  let close: string | undefined, patternNext = false;
+  source.split("\n").forEach((line, i) => {
+    if (close === undefined) {
+      if (/"?\$\($/.test(line)) { close = /^\s*/.exec(line)![0]; patternNext = false; }
+      return;
+    }
+    if (line.startsWith(`${close})`)) { close = undefined; return; }
+    if (/^\s*(#|$)/.test(line)) return;
+    const head = /^\s*case .* in(?:\s+(.*))?$/.exec(line);
+    const pattern = head ? head[1] : patternNext ? line.trim() : undefined;
+    if (pattern && !pattern.startsWith("(") && !pattern.startsWith("esac")) found.push(`${i + 1}: ${line.trim()}`);
+    patternNext = head ? !head[1] : /;;\s*$/.test(line);
+  });
+  return found;
+}
+test("W1-T19909: no case pattern inside a command substitution of the safety hook is one bash 3.2 cannot read", () => {
+  const hook = readFileSync(join(REPO_ROOT, "hooks", "deny-floor.sh"), "utf8");
+  assert.ok(/"\$\($/m.test(hook), "the hook still has a multi-line command substitution for this check to read");
+  assert.deepEqual(bareCasePatternsInSubstitutions(hook), []);
+  const bare = ['x="$(', '  case "$a" in */b*) echo 1 ;; esac', '  case "$a" in', "    c|d)", "      echo 2 ;;", "    e) echo 3 ;;", "  esac", ')"', 'case "$a" in f) ;; esac'];
+  assert.deepEqual(bareCasePatternsInSubstitutions(bare.join("\n")).map((row) => row.split(":")[0]), ["2", "4", "6"]);
+  assert.deepEqual(bareCasePatternsInSubstitutions(bare.join("\n").replace("*/b*)", "(*/b*)").replace("c|d)", "(c|d)").replace("e)", "(e)")), []);
+});
+
+test("W1-T19909: the safety hook allows and refuses the same commands under a real bash 3.2", async (t) => {
+  const old = bash32();
+  const cases: [string, 0 | 2, string][] = [
+    ["git status", 0, ""],
+    ["echo 'gh auth login'", 0, ""],
+    ["git stash", 2, "git stash"],
+    ["gh auth login", 2, "gh auth mutation"],
+    ["gh api -X POST repos/a/b/statuses/abc -f state=success", 2, "commit-status endpoint"],
+  ];
+  const fire = (shell: string, command: string) => {
+    const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hook-bash32-`));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const r = spawnSync(shell, [join(REPO_ROOT, "hooks", "deny-floor.sh")], {
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }), encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: home, RMD_GH_CACHE_HOME: home, XDG_CACHE_HOME: home },
+    });
+    return { status: r.status, stderr: r.stderr };
+  };
+  for (const [name, shell] of [["the current bash", "bash"], ["bash 3.2", old?.shell]] as const) {
+    await t.test(name, { skip: shell === undefined ? BASH32_SKIP : false }, () => {
+      for (const [command, status, says] of cases) {
+        const got = fire(shell!, command);
+        assert.equal(got.status, status, `${command}: ${got.stderr}`);
+        if (says === "") assert.equal(got.stderr, "", command);
+        else assert.ok(got.stderr.startsWith("deny-floor: blocked") && got.stderr.includes(says), got.stderr);
+      }
+    });
+  }
+});

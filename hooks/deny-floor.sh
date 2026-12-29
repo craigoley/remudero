@@ -546,9 +546,9 @@ if [ "$gh_argv_ready" -eq 1 ]; then
     while IFS= read -r gh_seg; do
       gh_argv_scan "$gh_seg"
       # Only these texts can satisfy the endpoint/mutation predicates; avoid rereading unrelated query files.
-      case "$gh_seg" in */statuses*) if gh_status_forge "$gh_seg"; then gh_av_status=1; fi ;; esac
+      case "$gh_seg" in (*/statuses*) if gh_status_forge "$gh_seg"; then gh_av_status=1; fi ;; esac
       case "$gh_seg" in
-        *mergePullRequest*|*enablePullRequestAutoMerge*)
+        (*mergePullRequest*|*enablePullRequestAutoMerge*)
           if gh_segment_api_is_write "$gh_seg" && printf '%s' "$gh_seg" | tr '\037' ' ' | grep -Eq '(mergePullRequest|enablePullRequestAutoMerge)[[:space:]]*\('; then
             gh_av_graphql=1
           fi ;;
