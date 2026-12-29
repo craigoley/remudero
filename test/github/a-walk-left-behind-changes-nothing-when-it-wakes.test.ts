@@ -193,7 +193,7 @@ test("W1-T19778: an import graph that is never read fails its askers, and the ne
     const askers = [importClosureAt("/r-19778", hung, [sha], ["test/a.test.ts"], 20), importClosureAt("/r-19778", hung, [sha], ["test/a.test.ts"], 20)];
     for (const asker of askers) await assert.rejects(asker, /was not read within 20ms/);
     assert.equal(reads, 1, "both asked for the one shared read");
-    const read = async (args: string[]) => args[0] === "ls-tree" ? "test/a.test.ts\nsrc/b.ts\n" : `${sha}:test/a.test.ts:import "../src/b.js";\n`;
+    const read = async (args: string[]) => args[0] === "ls-tree" ? "test/a.test.ts\nsrc/b.ts\n" : `${sha}:test/a.test.ts:import ${JSON.stringify("#src/b.js")};\n`;
     const closure = await importClosureAt("/r-19778", read, [sha], ["test/a.test.ts"], 5_000);
     assert.deepEqual([...closure.get("test/a.test.ts")!].sort(), ["src/b.ts", "test/a.test.ts"]);
   } finally {
