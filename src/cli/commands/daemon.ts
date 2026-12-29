@@ -858,7 +858,6 @@ export interface DaemonCommandHost {
   readonly inboxThreadDecider: HostFn;
   readonly liveEditLadderWiring: HostFn;
   readonly loadDaemonPlan: HostFn;
-  readonly logCloneReapSurvey: HostFn;
   readonly mainRepairLaneFor: HostFn;
   readonly makeLandingReviewRequest: HostFn;
   readonly memoiseBoardSnapshotByRepo: HostFn;
@@ -2044,7 +2043,6 @@ export async function daemonCommand(
     inboxThreadDecider,
     liveEditLadderWiring,
     loadDaemonPlan,
-    logCloneReapSurvey,
     mainRepairLaneFor,
     makeLandingReviewRequest,
     memoiseBoardSnapshotByRepo,
@@ -2884,8 +2882,6 @@ export async function daemonCommand(
       if (scratch.removed.length) {
         log("daemon.scratch_sweep", { removed: scratch.removed.length, sample: scratch.removed.slice(0, 5) });
       }
-      // Surveys abandoned review clones unless scratchReap.enabled; roots are shared, so verify ownership by content.
-      logCloneReapSurvey(config, log);
       // W1-T170 reaps abandoned worker homes after 24h. Materialization refreshes their age to spare live homes.
       const homes = sweepStaleWorkerHomes(workerHomeDir(config), { stateRoot: config.root });
       if (homes.removed.length) {

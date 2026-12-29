@@ -10,7 +10,7 @@ import { test } from "node:test";
 //
 // A durable record -- a census, a research report, a numbered set of governing constraints -- can
 // be written into gitignored state/ (runtime exhaust, swept by design: sweepStaleTempDirs,
-// scratchReap, reapStaleWorktrees, container recreation) and then cited BY PATH from a tracked
+// reapStaleWorktrees, container recreation) and then cited BY PATH from a tracked
 // file as the source of record. The tracked file survives every sweep; the thing it points at
 // does not. This has cost the repo twice, twelve days apart (#1587/710b18b5, then the Law 4/5
 // loss), and CLAUDE.md's own prose convention against it went unenforced both times.
