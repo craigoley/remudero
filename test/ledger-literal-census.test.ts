@@ -12,7 +12,7 @@ const ALLOWED = new Set(["src/lib/ledger-path.ts", "src/lib/ledger-union.ts"]);
 
 function ledgerFilenameLiteralViolations(root = REPO_ROOT): string[] {
   const needle = JSON.stringify(LEDGER_FILENAME);
-  const files = execFileSync("git", ["ls-files", "src"], { cwd: root, encoding: "utf8" })
+  const files = execFileSync("git", ["ls-files", "src"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((file) => file.endsWith(".ts"));
   return files.filter((file) => !ALLOWED.has(file) && readFileSync(join(root, file), "utf8").includes(needle));

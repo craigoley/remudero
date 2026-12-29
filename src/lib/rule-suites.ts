@@ -155,6 +155,12 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
       "suite before the push, and CI runs it as an ordinary test/rules suite.",
   ),
   refusedForPredicate(
+    "test/rules/a-wide-file-list-names-its-output-limit.test.ts",
+    "c",
+    "W1-T19901's output limit suite. Every enumerated src/, scripts/ and test/ file must hold the property, but by design there is no " +
+      "baseline or exemption table, so a single new violation anywhere reddens it. CI runs it as an ordinary test/rules suite.",
+  ),
+  refusedForPredicate(
     "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts",
     "a",
     "W1-T19438's Python suite. git ls-files enumerates tracked *.py files, never a src/ file. The census precheck asks this " +
