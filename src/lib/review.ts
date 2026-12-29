@@ -12114,6 +12114,7 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "package.json": "defines every `npm run <script>` a gate job invokes — widening deferred, see above",
   "scripts/claims-check.mjs": "the claims gate script — widening deferred, see above",
   "scripts/generate-api-client.mjs": "api-client-drift's regeneration + comparison logic — widening deferred, see above",
+  "scripts/contract-compat-check.mjs": "api-client-drift's check that a contract takes nothing from a caller — widening deferred, see above",
   "scripts/learnings-assert-check.mjs": "the learnings-assert gate script — widening deferred, see above",
   "scripts/mutation-nightly-scope.json": "mutation-nightly's sampling scope config — widening deferred, see above",
   "scripts/no-hand-rolled-fetch-check.mjs": "the no-hand-rolled-fetch gate script — widening deferred, see above",

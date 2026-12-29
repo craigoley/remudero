@@ -61,6 +61,10 @@ x-contract-manifests:
     fixtures: contracts/automation-flow-v1-fixtures.json
     validator: scripts/validate-contract-manifest.mjs
 
+# Losses that scripts/contract-compat-check.mjs lets through, each with why no caller in another repository needs what went,
+# as `"GET /v1/example: removed": "the reason"`. An entry may leave once it is on main.
+x-retired: {}
+
 # The calls core serves for every registered instance at /v1/i/{instance}/..., as `METHOD /v1/...`. Core itself also answers
 # every other path of this file under /v1/i/core/. Any other call to an instance's prefix answers 404 `not_found`, so a
 # client asks core for it. test/console-api/serve/the-contract-names-what-callers-need.test.ts compares this list with the mounted routes.
@@ -3983,6 +3987,20 @@ components:
         replyTo:
           type: string
           description: The `grilling` feedback id this submission answers, if any.
+        submissionKey:
+          type: string
+          description: A repeat with the same key returns the entry it already made and files nothing new.
+        expansion:
+          type:
+            - object
+            - "null"
+          description: The four sections that POST /v1/feedback/preview answered.
+          required: [claim, evidence, recon, falsifying_check]
+          properties:
+            claim: {type: string}
+            evidence: {type: string}
+            recon: {type: array, items: {type: string}}
+            falsifying_check: {type: string}
 
     SubmitFeedbackResult:
       type: object
@@ -15174,6 +15192,16 @@ components:
         snapshotKey:
           type: string
           description: Deterministic SHA-256 of the source-qualified response before this field.
+        source:
+          type: object
+          description: When the census that a slow lane keeps was made and read; absent when the census was made for this request.
+          required: [state, classifiedAt, builtAt, verifiedAt, ageMs]
+          properties:
+            state: {type: string, enum: [fresh]}
+            classifiedAt: {type: string, format: date-time}
+            builtAt: {type: string, format: date-time}
+            verifiedAt: {type: string, format: date-time}
+            ageMs: {type: number, minimum: 0}
         sources:
           type: object
           required: [plan, registry, liveLedger, archiveLedger, githubProjection]
@@ -15435,12 +15463,76 @@ components:
           type: string
           description: A proposal id from the active registry; must be non-blank.
 
+    InstanceInboxThreadDetail:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadDetail'
+        - type: object
+          required: [repository, instance, contract]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            contract: {type: string, enum: [read-write, read-only]}
+
+    InstanceInboxThreadReplyRequest:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReplyRequest'
+        - type: object
+          required: [repository, instance, intentId]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            intentId: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$', description: Names this one write; a repeat never writes twice.}
+
+    InstanceInboxThreadReplyResult:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReplyResult'
+        - type: object
+          required: [repository, instance, receipt, replayed]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            receipt: {$ref: '#/components/schemas/InstanceInboxReceipt'}
+            replayed: {type: boolean}
+
+    InstanceInboxThreadReadRequest:
+      allOf:
+        - $ref: '#/components/schemas/InboxThreadReadRequest'
+        - type: object
+          required: [repository, instance, intentId]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            intentId: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$', description: Names this one write; a repeat never writes twice.}
+
+    InstanceInboxThreadReadResult:
+      allOf:
+        - $ref: '#/components/schemas/InboxOkResult'
+        - type: object
+          required: [repository, instance, receipt, replayed]
+          properties:
+            repository: {type: string}
+            instance: {type: string}
+            receipt: {$ref: '#/components/schemas/InstanceInboxReceipt'}
+            replayed: {type: boolean}
+
+    InstanceInboxReceipt:
+      type: object
+      description: The durable record of one inbox write of an instance (src/lib/instance-inbox-contract.ts's `receiptView`).
+      required: [intentId, key, status, action, threadId]
+      properties:
+        intentId: {type: string}
+        key: {type: string}
+        status: {type: string, enum: [pending, settled, unknown]}
+        action: {type: string}
+        threadId: {type: string}
+
     InstanceInboxProposal:
       type: object
-      required: [repository, instance, proposalId, summary, snapshotKey, actions]
+      required: [repository, instance, contract, proposalId, summary, snapshotKey, actions]
       properties:
         repository: {type: string}
         instance: {type: string}
+        contract: {type: string, enum: [read-write, read-only]}
         proposalId: {type: string}
         summary: {type: string, maxLength: 4000}
         snapshotKey:
@@ -24299,6 +24391,75 @@ paths:
         '500': {description: Thread store unreadable.}
         '502': {description: Source did not provide a keyed source-qualified page.}
         '503': {description: Classification unavailable or stale without qualified opt-in.}
+
+  /v1/i/{instance}/inbox/thread:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    get:
+      summary: One thread of the selected instance's inbox, oldest message first.
+      security: [{bearerRead: []}]
+      parameters:
+        - {name: id, in: query, required: true, description: "The thread id, `thread:<proposalId>::inbox::-::-`.", schema: {type: string}}
+      responses:
+        '200':
+          description: The thread, with the repository and the instance it belongs to.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: The id names no current inbox item of this instance.}
+        '409': {description: Requested repository or instance does not match the route.}
+        '502': {description: The source answered for another scope or thread.}
+        '503': {description: Classification unavailable.}
+
+  /v1/i/{instance}/inbox/thread/reply:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Write on one thread of the selected instance's inbox, once per `intentId`.
+      x-rmd-write-tier: low
+      security: [{bearerWrite: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InstanceInboxThreadReplyRequest'}
+      responses:
+        '200':
+          description: The reply and its durable receipt. An exact repeat returns the stored answer with `replayed` true.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadReplyResult'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: "Foreign scope, a read-only instance, or an intent already used or of unknown outcome."}
+        '503': {description: The receipt could not be stored, so nothing was delivered.}
+
+  /v1/i/{instance}/inbox/thread/read:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+    post:
+      summary: Mark one thread of the selected instance's inbox read up to a message, once per `intentId`.
+      x-rmd-write-tier: low
+      security: [{bearerWrite: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/InstanceInboxThreadReadRequest'}
+      responses:
+        '200':
+          description: The mark and its durable receipt. An exact repeat returns the stored answer with `replayed` true.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InstanceInboxThreadReadResult'}
+        '400': {$ref: '#/components/responses/InvalidRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: "Foreign scope, a read-only instance, or an intent already used or of unknown outcome."}
+        '503': {description: The receipt could not be stored, so nothing was recorded.}
 
   /v1/i/{instance}/inbox/attention-census:
     parameters:

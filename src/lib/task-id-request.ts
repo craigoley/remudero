@@ -81,6 +81,12 @@ ${o.ids.map((id) => `| ${id} | ${o.holder} |`).join("\n")}
 - No other thread can get ${o.ids.length === 1 ? "this id" : "these ids"}. Check one with \`git ls-remote origin ${taskIdReservationRef(o.ids[0]!)}\` in a clone of the public repository.
 - Put this line in the \`note\` of each task record: \`reservation hand-off: ${o.holder}\`
 - File the record soon. After two hours, an id that no record names can be taken over.
+- If you build the task yourself, hold it in the record you file, or the fleet may build it too. Choose your branch name first, with the time now in milliseconds:
+
+      dispatch_hold: true
+      dispatch_hold_until: ["open:run-${o.ids[0]!}-<milliseconds>"]
+
+- Open the pull request from the branch that the hold names. The hold then ends by itself. If you give the build up, remove both lines.
 ${o.ids.length < o.count ? "- Fewer ids than you asked for could be reserved. Ask for the rest under a new name.\n" : ""}`;
 }
 
