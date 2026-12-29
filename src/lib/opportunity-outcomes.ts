@@ -337,7 +337,7 @@ export function productionOpportunityOutcomePorts(garden: Pick<GardenerDeps, "st
       ...(measurement.merges?.[0] ? { pr: { ...measurement.merges[0], repo: intake.repo } } : {}) };
   }
   return {
-    clock, dispose: intake.dispose,
+    clock,
     readSources: () => {
       const previous = readOutcomes(path, deps.improvementOnly ? OPPORTUNITY_EVIDENCE_MAX_BYTES : undefined);
       if (deps.improvementOnly && projectGardenerOpportunityEvidence(previous, intake.repo, clock).state !== "reported") throw new Error("The saved improvement projection is invalid.");

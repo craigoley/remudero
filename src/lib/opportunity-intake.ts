@@ -28,7 +28,6 @@ export interface OpportunityWork {
 export interface OpportunityIntakePorts {
   repo: string;
   readWork: () => OpportunityWork;
-  dispose?: () => void | Promise<void>;
 }
 
 export function opportunityKey(candidate: Pick<OpportunityCandidate, "repo" | "key">): string {

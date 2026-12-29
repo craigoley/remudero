@@ -235,6 +235,7 @@ test("W1-T19766 criterion 3: the saved improvements of every repository are stil
   const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
   const { withTempDir } = await import("#src/lib/tmp.js");
   const { codeHealthRepositoryStateDir, publishCodeHealthSnapshot } = await import("#src/lib/code-health-store.js");
+  const { createRepositoriesSourcePublisher } = await import("#src/lib/repositories-view.js");
   const clock = fixedClock(observedNow);
   await withTempDir("managed-improvement-effects", async (root) => {
     const stateDir = join(root, "state");
@@ -243,6 +244,8 @@ test("W1-T19766 criterion 3: the saved improvements of every repository are stil
       const repository = `acme/${instanceId}`;
       const { source, evidence } = fixture(repository);
       const merge = evidence.merges[0]!;
+      const unchanged = instanceId === "beta";
+      const creditSource = unchanged ? "head-branch" : "trailer";
       const controlRoot = join(root, instanceId);
       const nativeState = join(controlRoot, "state");
       mkdirSync(nativeState, { recursive: true });
@@ -250,13 +253,12 @@ test("W1-T19766 criterion 3: the saved improvements of every repository are stil
       writeFileSync(planPath, JSON.stringify([{ id: merge.taskId, title: "Simplify repeated work", repo: instanceId,
         type: "implement", verify: "auto", files: ["src/example.ts"], depends_on: [] }]));
       writeFileSync(join(nativeState, "merge-credit.json"), JSON.stringify({
-        [merge.taskId]: { trailer: { source: "trailer", prUrl: merge.url, prNumber: 2, prState: "MERGED" } },
+        [merge.taskId]: { [creditSource]: { source: creditSource, prUrl: merge.url, prNumber: 2, prState: "MERGED" } },
       }));
       const codeHealthDir = codeHealthRepositoryStateDir(stateDir, repository);
       const baseline = publishCodeHealthSnapshot({ stateDir: codeHealthDir, input: evidence.before.input, expectedSnapshotId: null, clock });
       assert(baseline.state === "published");
       source.snapshotId = baseline.snapshotId;
-      const unchanged = instanceId === "beta";
       if (unchanged) evidence.after.input.scans[0]!.findings = evidence.before.input.scans[0]!.findings;
       const followUp = publishCodeHealthSnapshot({ stateDir: codeHealthDir, input: evidence.after.input, expectedSnapshotId: baseline.snapshotId, clock });
       assert(followUp.state === "published");
@@ -276,7 +278,8 @@ test("W1-T19766 criterion 3: the saved improvements of every repository are stil
         save: (rows) => writeFileSync(projection, JSON.stringify(rows)),
       });
       fetchResponses.set(`repos/${repository}/pulls/2`, { merged: true, html_url: merge.url, merged_at: merge.mergedAt,
-        merge_commit_sha: merge.mergeSha, body: `Remudero-Task: ${merge.taskId}`, head: { sha: merge.headSha, ref: "ordinary-branch" },
+        merge_commit_sha: merge.mergeSha, body: unchanged ? "" : `Remudero-Task: ${merge.taskId}`,
+        head: { sha: merge.headSha, ref: unchanged ? `run-${merge.taskId}-123` : "ordinary-branch" },
         base: { repo: { full_name: repository } } });
       const baselineSha = evidence.before.input.analyzedSha;
       fetchResponses.set(`repos/${repository}/compare/${baselineSha}...${merge.mergeSha}`,
@@ -284,14 +287,12 @@ test("W1-T19766 criterion 3: the saved improvements of every repository are stil
       return { instanceId, repository, controlRoot, planPath, projection, afterSnapshotId: followUp.snapshotId, unchanged };
     });
     mkdirSync(join(stateDir, "read-model"), { recursive: true });
-    writeFileSync(join(stateDir, "read-model", "repositories-sources.json"), JSON.stringify({
-      instances: scopes.map(({ instanceId, controlRoot, planPath }) => ({ instanceId, options: { controlRoot, planPath } })),
-      improvementEvidence: {
-        version: "repository-evidence-inventory-v1", measurementState: "not_collected", unresolvedInstances: [],
-        repositories: scopes.map(({ instanceId, repository }) => ({ repository, instanceIds: [instanceId],
-          expectedDailySources: ["pull_requests", "ledger_activity", "deployments"], expectedQualitySources: ["quality", "coverage"] })),
-      },
-    }));
+    const publishRepositories = createRepositoriesSourcePublisher({ stateDir, instances: () => scopes.map(scope => ({
+      instanceId: scope.instanceId,
+      evidenceRepository: scope.repository,
+      options: { root: scope.controlRoot, controlRoot: scope.controlRoot, planPath: scope.planPath },
+    })) });
+    assert(publishRepositories());
     const summary = await outcomes.reconcileManagedImprovementEffects({ stateDir, repoRoot: root, repository: "acme/core", clock, log: () => {},
       fetch: ([command, path]) => {
         assert.equal(command, "api");

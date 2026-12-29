@@ -115,5 +115,8 @@ test("W1-T19769 criterion 4: a comment, a string, a type member or a read does n
 });
 
 test("W1-T19766 criterion 1: the daemon has no opportunity ranking and no old knowledge gardener port", () => {
-  assert.doesNotMatch(codeOnly(read(DAEMON)), /\b(?:opportunityIntake|opportunityOutcomes|knowledgeGardener|runOpportunityIntake|openOpportunityOutcomePorts)\b/);
+  const daemon = codeOnly(read(DAEMON));
+  const ports = daemon.match(/\b(?:opportunityIntake|opportunityOutcomes|knowledgeGardener)\b/g) ?? [];
+  const rankingCalls = daemon.match(/\b(?:runOpportunityIntake|collectOpportunityCandidates|openOpportunityIntakePorts|openOpportunityOutcomePorts)\b/g) ?? [];
+  assert.deepEqual([...new Set([...ports, ...rankingCalls])], []);
 });
