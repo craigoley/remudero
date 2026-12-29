@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { feedbackRecordDigest, landFeedbackStatusContent, queueFeedbackRecord } from "#src/lib/feedback-landing.js";
+import { feedbackRecordDigest, landFeedbackStatusContent, landFeedbackStatusContentAsync, queueFeedbackRecord } from "#src/lib/feedback-landing.js";
 
 function fixture(t: test.TestContext, blocked = true) {
   const home = mkdtempSync(join(tmpdir(), "rmd-feedback-stage-"));
@@ -36,14 +36,16 @@ test("W1-T19548 criterion 1: a failed rename leaves no .tmp staging file under t
   assertNoStaging(f.pendingRoot);
 });
 
-test("W1-T19548 criterion 2: a basis-carrying failed stage leaves no .tmp staging file under the pending root", (t) => {
-  const f = fixture(t);
-  const basis = feedbackRecordDigest("previous record");
-  const result = landFeedbackStatusContent(f.root, f.rel, f.content, { stateRoot: f.stateRoot, basis });
-  assert.match(result.error!, /EISDIR/);
-  assert.equal(result.queued, undefined);
-  assert.deepEqual(JSON.parse(readFileSync(`${f.pending}.basis.json`, "utf8")), { saved: feedbackRecordDigest(f.content), basis });
-  assertNoStaging(f.pendingRoot);
+test("W1-T19548 criterion 2: a basis-carrying failed stage leaves no .tmp staging file under the pending root", async (t) => {
+  for (const land of [landFeedbackStatusContent, landFeedbackStatusContentAsync]) {
+    const f = fixture(t);
+    const basis = feedbackRecordDigest("previous record");
+    const result = await land(f.root, f.rel, f.content, { stateRoot: f.stateRoot, basis });
+    assert.match(result.error!, /EISDIR/);
+    assert.equal(result.queued, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(`${f.pending}.basis.json`, "utf8")), { saved: feedbackRecordDigest(f.content), basis });
+    assertNoStaging(f.pendingRoot);
+  }
 });
 
 test("W1-T19548 criterion 3: a cleanly staged record lands byte-for-byte and is reported queued", (t) => {
@@ -61,8 +63,16 @@ test("W1-T19548 criterion 4: a failed stage keeps the checkout's copy under root
 
 test("W1-T19548 criterion 5: a failed stage returns the queueing error line unchanged", (t) => {
   const f = fixture(t);
+  const staging = `${f.pending}.${process.pid}.tmp`;
+  writeFileSync(staging, f.content);
+  let renameError = "";
+  assert.throws(() => renameSync(staging, f.pending), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    renameError = error.message;
+    return true;
+  });
   const result = queueFeedbackRecord(f.root, f.rel, f.stateRoot);
-  assert.ok(result.error?.startsWith(`queueing ${f.rel} under ${f.stateRoot} failed: EISDIR:`));
+  assert.equal(result.error, `queueing ${f.rel} under ${f.stateRoot} failed: ${renameError}`);
   assert.equal(result.landed, false);
   assert.deepEqual(result.files, []);
   assert.equal(result.queued, undefined);
