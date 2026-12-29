@@ -205,7 +205,7 @@ test("MUTANT: the same failure WITH a job id still reruns — the missing-id arm
   assert.equal(outcome?.outcome, "dispatched");
 });
 
-test("the production sweep escalation adapter carries the check, signature, and refusal reason to the issue gateway", async () => {
+test("W1-T19644 criterion 2: the infrastructure-check issue body retains the caller-supplied escalation reason", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-ci-infra-escalation-root-"));
   const ledgerPath = join(root, "ledger.ndjson");
   const created: Array<{ title: string; body: string; labels: string[] }> = [];
@@ -230,17 +230,18 @@ test("the production sweep escalation adapter carries the check, signature, and 
     issuesImpl: issues,
   });
 
+  const reason = "the single-job rerun API call failed";
   await effects.escalateInfrastructureCheck?.(
     subject(),
     infra("coverage-ratchet"),
-    "the single-job rerun API call failed",
+    reason,
     ARTIFACT_FINALIZE_INTERMEDIARY_403,
   );
 
   assert.equal(created.length, 1, "the production adapter reaches the configured issue gateway");
   assert.match(created[0]?.title ?? "", /coverage-ratchet/);
   assert.match(created[0]?.body ?? "", new RegExp(ARTIFACT_FINALIZE_INTERMEDIARY_403));
-  assert.match(created[0]?.body ?? "", /single-job rerun API call failed/);
+  assert.ok(created[0].body.includes(reason), "the complete caller-supplied reason rides along");
   assert.match(created[0]?.body ?? "", /No code worker or fix strike was spent/);
   assert.deepEqual(created[0]?.labels.slice(0, 1), ["needs-human"]);
 });
