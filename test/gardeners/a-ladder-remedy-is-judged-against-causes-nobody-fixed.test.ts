@@ -93,10 +93,10 @@ function ciReading(falling: number) {
 test("W1-T19791 criterion 6: a ladder's scorecard carries the results of its merged remedies", () => {
   const sweep = (pr: number, at: number, reason: string) => ({ step: "sweep.disposed", ts: iso(at), pr_number: pr, blocker: "own-red", blocker_owner: "fix-lane", reason, disposition: "wait" });
   // Each cause holds one pull request for ten hours before the merge; the fixed one never comes back.
-  const ledgerRecords = () => ["own", "a", "b", "c", "d", "e"].flatMap((reason, i) => [
+  const rows = () => ["own", "a", "b", "c", "d", "e"].flatMap((reason, i) => [
     ...[MERGED - 3 * DAY, ...(i === 0 ? [] : [MERGED + 2 * DAY])].flatMap((at, j) => [sweep(10 * i + j + 1, at, reason), sweep(10 * i + j + 1, at + 10 * HOUR, reason)])]);
   const deps = { stateDir: box(), repoRoot: box(), clock: fixedClock(NOW), log: () => {}, openWorkspace: () => { throw new Error("no landing"); } };
-  const spec = flowGardenSpec(deps, { owner: "acme", repo: "demo", mintTaskId: () => "W1-T2", ledgerRecords, prOutcomes: () => new Map(),
+  const spec = flowGardenSpec(deps, { owner: "acme", repo: "demo", mintTaskId: () => "W1-T2", ledgerRecords: rows, prOutcomes: () => new Map(),
     ownerSearch: { filesContaining: () => [], fileExists: () => false },
     planState: () => ({ tasks: [{ id: "W1-T1", origin: "flow-blocker:own-red:own", status: "merged", retired: false, files: ["src/a.ts"], mergedAt: iso(MERGED) }] }) });
   const plan = { actions: [], acting: [] };
