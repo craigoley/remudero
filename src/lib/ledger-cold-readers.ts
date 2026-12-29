@@ -83,7 +83,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   }),
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
-    "src/lib/config-gardener.ts": "mountSweepKey",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
     "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),

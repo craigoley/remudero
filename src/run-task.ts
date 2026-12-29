@@ -162,7 +162,6 @@ import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus a
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
 export { readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync };
-import { tsImport } from "tsx/esm/api";
 import { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type LifetimeIndexFailure } from "./lib/lifetime-identity-index.js";
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
@@ -281,7 +280,7 @@ import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, p
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
   architectModel,
@@ -440,7 +439,7 @@ import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } 
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
-import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
+import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
@@ -27538,31 +27537,20 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       );
     }
     // W1-T4113: worker configuration tends itself — budgets, mounts and the learnings cap, each a
-    // canary it judges and rolls back. The headroom sweep is an ES module, so it starts once loaded.
+    // canary it judges and rolls back.
     case "config": {
       const d = deps("config");
-      return tsImport(pathToFileURL(join(repoRoot, "scripts", "mount-headroom-sweep.mjs")).href, import.meta.url).then(
-        (): RegisteredGardenPass => {
-          const workerEnv = buildWorkerEnv({}, process.env, { allowApiKey: config.overflow === "api_key" });
-          // Leave the build seam absent: production must use the heap-bounded measurement worker.
-          const sweep = mountRecommendationSource({ sweepScript: join(repoRoot, "scripts", "mount-headroom-sweep.mjs"), stateDir, mountsFile: mountsPath(repoRoot), billingMode: billingMode(Object.keys(workerEnv)), log });
-          // W1-T12143: a concluded randomised winner is the only adopt-mount evidence (configCandidates drops the
-          // sweep's); a `provider: codex` row it writes runs this host's workerProviders.codexModel.
-          const randomised = randomisedRecommendationSource({ stateDir, mountsFile: mountsPath(repoRoot), log, codexModel: config.workerProviders?.codexModel });
-          const mountRecommendations = async () => (await Promise.all([randomised(), sweep()])).flat();
-          return withDue(async () => {
-            try {
-              await runConfigGarden(configGardenSpec(d, { mountRecommendations }), d, { mountRecommendations });
-            } catch (e) {
-              log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
-            }
-          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), atOwnPace(d)));
-        },
-        (e: unknown) => {
-          log("config.gardener_failed", { error: String((e as Error)?.message ?? e) });
-          return noPass;
-        },
-      );
+      // W1-T12143: a concluded randomised winner is the only adopt-mount evidence; a `provider: codex` row it
+      // writes runs this host's workerProviders.codexModel.
+      const mountRecommendations = randomisedRecommendationSource({ stateDir, mountsFile: mountsPath(repoRoot), log, codexModel: config.workerProviders?.codexModel });
+      const spec = configGardenSpec(d, { mountRecommendations });
+      return withDue(async () => {
+        try {
+          await runConfigGarden(spec, d, { mountRecommendations });
+        } catch (e) {
+          log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
+        }
+      }, () => configCanariesDue(stateDir) || gardenPassDue(spec, atOwnPace(d)));
     }
     case "model-adoption": {
       const d = deps("model-adoption");
