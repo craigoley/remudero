@@ -164,12 +164,9 @@ capabilities:
   # is silently demoted by a balanced-row edit. Cash rows remain independently measured by their
   # own per-task price and context evidence below.
   #
-  # EVERY ECONOMY ROW IS LEFT EXACTLY AS W1-T2842 RULED. Spark leading economy/low and /high is
-  # harmless precisely because the eligibility filter drops a model that is not account-visible
-  # with no edit here, so those rows already resolve to Luna today and will resolve to Spark again,
-  # with no further change, on the day the account is offered it. Reordering them would reverse a
-  # merged ruling to buy nothing. ONLY `balanced.low` changes here, because only it was BROKEN:
-  # a single non-visible candidate leaves the row with no eligible model at all.
+  # W1-T2842 lists Spark first for economy/low and /high. A listed candidate is not an actual route
+  # unless the authenticated account exposes it in `model/list`. The selector skips an unavailable
+  # Spark even if its rate-limit bucket shows headroom, and can select Luna when Luna is eligible.
   #
   # HISTORICAL 2026-09-22 MODEL CHANGE (operator direction): GPT-6 Luna replaces GPT-5.6 Luna, Terra is being
   # phased out, and Sol 6 is used "only if absolutely necessary". MEASURED the same day against this

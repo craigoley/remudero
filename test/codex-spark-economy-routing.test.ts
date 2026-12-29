@@ -69,9 +69,14 @@ test("an account-visible Spark with independent headroom serves an economy/low r
   assert.deepEqual(selected.windows.map((window) => window.usedPercent), [10]);
 });
 
-test("an absent, unsupported, or below-reserve Spark is bypassed for eligible Luna", () => {
-  assert.equal(select([LUNA], limits(10, 35)).model, "gpt-6-luna", "absent Spark");
+test("W1-T19833 criterion 2: an account-invisible Spark is skipped and eligible Luna remains selectable", () => {
+  // The account can report Spark headroom even when its model list only exposes Luna.
+  const selected = select([LUNA], limits(10, 35));
+  assert.equal(selected.readable, true);
+  assert.equal(selected.model, LUNA.id);
+});
 
+test("an unsupported or below-reserve Spark is bypassed for eligible Luna", () => {
   const unsupportedSpark = {
     ...SPARK,
     supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
