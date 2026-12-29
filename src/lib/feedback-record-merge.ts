@@ -34,6 +34,16 @@ export type FeedbackRecordStatus = (typeof FEEDBACK_RECORD_STATUSES)[number];
 
 const STATUS_RANK = new Map<string, number>(FEEDBACK_RECORD_STATUSES.map((status, index) => [status, index]));
 
+const RECAPTURE_PREFIX = "alert rose into the capture floor (after retirement #";
+
+export function belowFloorRetirementReason(n: number): string {
+  return `below the capture floor (retirement #${n})`;
+}
+
+export function recaptureReason(n: number): string {
+  return `${RECAPTURE_PREFIX}${n})`;
+}
+
 /**
  * Transition metadata a landing must never silently drop (the task's rationale (3)): once
  * upstream has acquired one of these, a same-rank local copy missing it is NOT "genuinely newer"
@@ -90,7 +100,8 @@ function hasHistory(record: RecordShape, field: (typeof HISTORY_FIELDS)[number])
  * `upstreamBytes: undefined` means the path names no record on `origin/main` yet — trivially
  * `take-local`, the same as the pre-fix behaviour for a brand-new capture. A byte-identical pair
  * is `keep-upstream` (nothing to gain by re-staging the same bytes). Otherwise the two are parsed
- * and compared by §7B lifecycle rank: a strictly earlier local rank is refused outright; an equal
+ * and compared by §7B lifecycle rank: an earlier local rank is refused except for a recapture
+ * of the same numbered below-floor retirement; an equal
  * rank is refused only if it would DROP transition metadata ({@link HISTORY_FIELDS}) upstream
  * already carries, and otherwise resolved by whichever side has strictly more of it (never left
  * to "whichever call happened to run last" — the task's own design point (ii)); a strictly later
@@ -138,6 +149,13 @@ export function mergeFeedbackRecord(upstreamBytes: string | undefined, localByte
     }
     return { kind: "take-local", content: stringifyYaml(retained) };
   };
+
+  if (upstream.status === "rejected" && local.status === "new" && typeof upstream.settled_reason === "string") {
+    const retirement = /^below the capture floor \(retirement #([1-9][0-9]*)\)$/.exec(upstream.settled_reason);
+    if (retirement && local.settled_reason === `${RECAPTURE_PREFIX}${retirement[1]})`) {
+      return takeLocal();
+    }
+  }
 
   const upstreamRank = typeof upstream.status === "string" ? STATUS_RANK.get(upstream.status) : undefined;
   const localRank = typeof local.status === "string" ? STATUS_RANK.get(local.status) : undefined;
