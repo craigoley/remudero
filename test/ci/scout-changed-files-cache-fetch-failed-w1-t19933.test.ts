@@ -59,8 +59,8 @@ test("W1-T19933: only a loop-bounded timeout retries the pull-files read", async
     await cache.settle();
 
     assert.equal(child.mock.callCount(), 1);
-    assert.equal(log.mock.calls.filter(([event]) => event === failureEvent).length, 1);
-    assert.match(log.mock.calls[0]?.[1]?.error ?? "", /GitHub API refused the request/);
+    assert.equal(log.mock.calls.filter((call) => call.arguments[0] === failureEvent).length, 1);
+    assert.match(log.mock.calls[0]?.arguments[1]?.error ?? "", /GitHub API refused the request/);
   });
 });
 
