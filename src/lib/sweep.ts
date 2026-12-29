@@ -21079,8 +21079,9 @@ export interface SweepDeps {
   /** W1-T2426 — WHY {@link SweepDeps.actionable} REFUSED, when the caller can say. That predicate is
    *  bare, so every disposition it gates recorded one generic sentence — not legible for a
    *  `post-review` that was eligible and merely lost this pass's admission. Consulted ONLY after a
-   *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs. */
-  standDownReasonFor?: (d: Disposition) => string | undefined;
+   *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs.
+   *  W1-T19655: a review the pass did not admit also names its hold class through `recordHoldClass`. */
+  standDownReasonFor?: (d: Disposition, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T9569: set only by a review-only light pass; every `sweep.disposed` row it writes carries it. */
   lightPassScope?: LightPassScopeName;
   /** W1-T11502: told each PR's derived disposition and exact head just before the light pass acts on it, so an
@@ -34363,7 +34364,9 @@ async function runSweepPinned(
       if (deps.actionable && !deps.actionable(disposition, pr) && !conflictNoWorkerOnly) {
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence every gated disposition has always recorded, unchanged.
-        standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
+        standDownReason = deps.standDownReasonFor?.(disposition, (holdClass) => {
+          extraDisposedFields = { ...extraDisposedFields, hold_class: holdClass };
+        }) ?? "deferred to full sweep (light pass)";
       } else {
         try {
           // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
@@ -40327,25 +40330,31 @@ async function runSweepLightPassCore(
               actionable: (d, current) => (isReviewLaneDisposition(d) ? false : baseActionable(d, current)),
               // W1-T2426: name the mechanism, not just the fact. A `post-review` refused HERE was
               // eligible and lost this pass's bounded admission — a different event from a lane the light pass never runs, and both used to write the same sentence.
-              standDownReasonFor: (d) => {
-                if (!isReviewLaneDisposition(d)) return baseStandDownReasonFor?.(d);
-                if (latchHeld.has(pr.prNumber)) return latchHoldReason();
+              standDownReasonFor: (d, recordHoldClass) => {
+                if (!isReviewLaneDisposition(d)) return baseStandDownReasonFor?.(d, recordHoldClass);
+                // W1-T19655: each review arm names its hold class beside the unchanged reason text.
+                const held = (holdClass: ReviewHoldClass, reason: string): string => {
+                  recordHoldClass?.(holdClass);
+                  return reason;
+                };
+                if (latchHeld.has(pr.prNumber)) return held("restart", latchHoldReason());
                 // W1-T7955: the review is running, admitted by an overlapping light pass.
                 if (heldElsewhere.has(lightPassHeadKey(pr))) {
-                  return "review already in flight for this head (admitted by an overlapping light pass)";
+                  return held("other", "review already in flight for this head (admitted by an overlapping light pass)");
                 }
                 const wait = taskHoldWait(pr) ?? eligibilityRefreshWait(pr);
-                if (wait !== undefined) return wait;
+                if (wait !== undefined) return held("other", wait);
                 if ((pr as SweepPrView).requeueHoldUnread !== undefined) {
-                  return `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`;
+                  return held("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
                 }
-                if (planLaneEvidencePending(pr)) return PLAN_LANE_EVIDENCE_WAIT;
-                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return latchHoldReason();
+                if (planLaneEvidencePending(pr)) return held("other", PLAN_LANE_EVIDENCE_WAIT);
+                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return held("restart", latchHoldReason());
                 if (reviewsInPlanLane(pr)) {
-                  return `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`;
+                  return held("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
                 }
                 // W1-T17054: the admission bound may still have room when a build holds a re-review.
-                if (heldForBuild.has(pr.prNumber)) return RE_REVIEW_HELD_FOR_BUILD_REASON;
+                if (heldForBuild.has(pr.prNumber)) return held("build-memory", RE_REVIEW_HELD_FOR_BUILD_REASON);
+                recordHoldClass?.("capacity");
                 return `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
                   inFlightNote(reviewsInFlight) +
                   (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
@@ -40377,8 +40386,8 @@ async function runSweepLightPassCore(
           ? turnStopReason() === undefined
           : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
-          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
+          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d, recordHoldClass);
 
         const arm = scopedDeps.arm;
         const append = scopedDeps.appendLine ?? appendLedger;
@@ -40415,9 +40424,9 @@ async function runSweepLightPassCore(
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
           ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
-          : laneReason?.(d);
+          : laneReason?.(d, recordHoldClass);
       }
       if (pr.isPlanFiling === true) {
         const arm = scopedDeps.arm;
