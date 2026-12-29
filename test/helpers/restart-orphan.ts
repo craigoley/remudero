@@ -7,11 +7,13 @@ import {
   bootSweepDispatchClaims, dispatchClaimRef, gitDispatchClaimReserver,
   type DispatchClaimReserver, type GitAnswer,
 } from "#src/lib/dispatch-claim.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY, type GitRepo } from "#test/helpers/git-repo.js";
 
 export const TASK = "W1-T10838";
+export const isDecisionRelevantLedgerStep = (step: string): boolean =>
+  DECISION_RELEVANT_LEDGER_STEPS.has(step);
 export const RUN_ID = `${TASK}-946684799000`;
 export const BRANCH = `run-${RUN_ID}`;
 export const HEAD = `4cefc7ba3${"0".repeat(31)}`;

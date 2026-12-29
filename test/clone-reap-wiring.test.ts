@@ -9,8 +9,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { CloneReapSummary } from "#src/lib/clone-reaper.js";
-import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
-import { logCloneReapSurvey } from "#src/run-task.js";
+import { logCloneReapSurvey } from "#test/helpers/run-task-daemon.js";
+import { isDecisionRelevantLedgerStep } from "#test/helpers/restart-orphan.js";
 
 const CONFIG = { root: "/nonexistent-repo-root-for-wiring-test" } as never;
 
@@ -141,7 +141,7 @@ describe("clone reap wiring", () => {
     assert.equal(out, null);
     assert.deepEqual(lines, []);
     assert.equal(
-      DECISION_RELEVANT_LEDGER_STEPS.has("daemon.clone_reap"),
+      isDecisionRelevantLedgerStep("daemon.clone_reap"),
       false,
       "a ledger line every boot is not the same as a load-bearing one — nothing reads this step to decide anything",
     );
