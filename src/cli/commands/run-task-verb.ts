@@ -4691,7 +4691,7 @@ export async function runTask(
       say(
         `REFUSED: ${task.id} is already merged${mergedPrUrl ? ` (${mergedPrUrl})` : ""} — pass --rerun to dispatch anyway`,
       );
-      // W1-T2446 releases the stale claim using the projection's existing merge evidence.
+      // W1-T2446: EVIDENCE ARM, HOISTED HERE. Release a merged task's stale claim before returning.
       const staleClaimReserver = opts.claimReserver ?? dispatchClaimReserverAsyncFor(join(config.root, "repos", task.repo));
       if ((await staleClaimReserver.holder(task.id)) !== undefined) {
         const released = await releaseDispatchClaimAsync(task.id, staleClaimReserver, { evidenceObserved: true });
