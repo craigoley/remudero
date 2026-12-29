@@ -21798,7 +21798,7 @@ function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "sampleLoad">,
   now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
-  if (cappedPassHoldForInput(view, lines, deps) !== undefined) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
+  if (cappedPassHoldForInput(view, lines) !== undefined) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
     reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined, reviewPendingOwnerPidProven: undefined };
   if (view.reviewCappedPassHeld !== undefined) view = { ...view, reviewCappedPassHeld: undefined };
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
@@ -21867,7 +21867,7 @@ async function cappedPassHoldForMissingStatus(pr: OpenPrView, lines: ReadonlyArr
     (row.review_input_digest === undefined || row.review_input_digest === pr.reviewInputDigest);
   let unread = false;
   const failures = await readLedgerUnionRecords(dirname(deps.ledgerPath), {
-    since: String(hold.ts), step: ["review.post_refused", "review.post_failed"], where: matchesAttempt, order: "newest-first",
+    since: String(hold.ts), step: ["review.post_refused", "review.post_failed"], where: matchesAttempt,
     includeLive: false, onUnreadArchive: () => { unread = true; }, onUnreadDirectory: () => { unread = true; },
   });
   return unread || failures.length > 0 ? undefined : hold;
