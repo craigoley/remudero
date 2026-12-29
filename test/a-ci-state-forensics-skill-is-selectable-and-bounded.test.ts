@@ -3,12 +3,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../src/lib/learnings.js";
+import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "#src/lib/learnings.js";
 import {
   loadInjectableSkills,
   renderSkillsPart,
   selectSkillsForTask,
-} from "../src/lib/skill-workshop.js";
+} from "#src/lib/skill-workshop.js";
 
 const approvedSkillsDir = join(process.cwd(), ".claude", "skills");
 const skillPath = join(approvedSkillsDir, "ci-state-forensics", "SKILL.md");

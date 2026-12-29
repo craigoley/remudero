@@ -1434,6 +1434,8 @@ export interface SpawnWorkerArgs {
   cashTools?: readonly string[];
   /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
   declaredFiles?: readonly string[];
+  /** W1-T19748: the prompt carries one line that says where the rules are, in place of the list. Codex then loads no project file. */
+  rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
@@ -4283,11 +4285,16 @@ async function holdResumedTranscript(home: string, sessionId: string): Promise<(
   const held: fs.promises.FileHandle[] = [];
   try {
     const projects = join(home, ".claude", "projects");
+    let matches = 0;
     for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
+      matches++;
       const handle = await fs.promises.open(join(projects, match), "r");
       held.push(handle);
       const now = systemClock.date();
       await handle.utimes(now, now);
+    }
+    if (matches === 0) {
+      console.error(JSON.stringify({ event: "worker.resumed_transcript_unmatched", session_id: sessionId, reason: "no-transcript-file" }));
     }
   } catch (error) {
     console.error(JSON.stringify({ event: "worker.resumed_transcript_unheld", session_id: sessionId, reason: String(error) }));

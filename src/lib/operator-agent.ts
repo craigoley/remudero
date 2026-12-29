@@ -8,12 +8,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { dirname } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Route, RouteHandler, WriteTier } from "./service.js";
 import { OPERATOR_AGENT_ROWS_VIEW, type OperatorAgentRowsSource } from "./operator-agent-read-model.js";
 import { clockFromMillisFn, fixedClock } from "./clock.js";
 import { EMERGENCY_STOP_CLEARED_LEDGER_STEP, EMERGENCY_STOP_ISSUED_LEDGER_STEP } from "./ledger.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import {
   createLedgerRotationMemo,
   incrementalLedgerDigestVersion,
@@ -664,12 +666,13 @@ function servedRows(stateDir: string, step: PanelUnionReadOptions["step"]): Arra
   return servedPanelRows.rows.filter((row) => typeof row.step === "string" && steps.has(row.step));
 }
 
-function readOperatorAgentUnion(stateDir: string, opts: PanelUnionReadOptions): Array<Record<string, unknown>> {
+function readOperatorAgentUnion(stateDir: string, opts: PanelUnionReadOptions, onUnread?: (path: string) => void): Array<Record<string, unknown>> {
   const served = servedRows(stateDir, opts.step);
   if (served) return served;
   const pass = operatorAgentUnionMemo(stateDir).pass({ parseMissing: true });
   const read = readLedgerUnionRecordsSync(stateDir, { ...opts, pattern: OPERATOR_AGENT_ROW, rotationRecords: pass.rotationRecords });
   pass.complete();
+  for (const path of read.unread) onUnread?.(path);
   return read.rows;
 }
 
@@ -710,9 +713,9 @@ function appendOperatorAgentRow(deps: OperatorAgentRouteDependencies, step: stri
 }
 
 /** {@link readOperatorAgentUnion}'s rows, with a rotation the memo lacks loaded off the loop (async gunzip, sliced parse). */
-function readOperatorAgentUnionAsync(stateDir: string, opts: PanelUnionReadOptions): Promise<Pick<LedgerUnionRecordRead, "rows">> {
+function readOperatorAgentUnionAsync(stateDir: string, opts: PanelUnionReadOptions): Promise<Pick<LedgerUnionRecordRead, "rows" | "ok" | "unread">> {
   const served = servedRows(stateDir, opts.step);
-  if (served) return Promise.resolve({ rows: served });
+  if (served) return Promise.resolve({ rows: served, ok: true, unread: [] });
   const read = readLedgerUnionRecordsMemoized(stateDir, operatorAgentUnionMemo(stateDir), { ...opts, pattern: OPERATOR_AGENT_ROW });
   const tracked: Promise<unknown> = read
     .catch(() => undefined /* deliberate: the caller receives this rejection; tracking only waits for it */)
@@ -3076,8 +3079,58 @@ const EMERGENCY_STEPS = [EMERGENCY_STOP_ISSUED_LEDGER_STEP, EMERGENCY_STOP_CLEAR
 /** W1-T4334 — the emergency rows in union order (archives, then live). They ride the shared operator-agent
  *  memo, so a new rotation costs its own parse: keying on the archive-name set re-parsed all 380+
  *  archives inside the request after every rotation (12.5 s on the fleet host, 2026-09-30). */
-export function emergencyStopRows(ledgerPath: string): Array<Record<string, unknown>> {
-  return readOperatorAgentUnion(dirname(ledgerPath), { step: EMERGENCY_STEPS });
+export function emergencyStopRows(ledgerPath: string, readUnion: typeof readOperatorAgentUnion = readOperatorAgentUnion): Array<Record<string, unknown>> {
+  const stateDir = dirname(ledgerPath);
+  const { opts, damaged } = strictEmergencyRead();
+  let unread: string[] = [];
+  // Compaction moves an archive away once its rows are in a merged one, so a file that is gone is looked for once more
+  // in a new listing. Only one that still cannot be read then counts as a stop.
+  for (let pass = 0; pass < 2; pass += 1) {
+    unread = [];
+    const rows = readUnion(stateDir, opts, (path) => unread.push(path));
+    if (unread.length === 0) return [...rows, ...unreadStopRows(stateDir, [], damaged)];
+  }
+  // An incomplete strict read returns no rows, so the stops that can be read come from a plain pass over the same memo.
+  return [...readUnion(stateDir, { step: EMERGENCY_STEPS }), ...unreadStopRows(stateDir, unread, damaged)];
+}
+
+/** {@link emergencyStopRows} with an archive the memo lacks loaded off the loop, for the status route. */
+async function emergencyStopRowsAsync(ledgerPath: string): Promise<Array<Record<string, unknown>>> {
+  const { opts, damaged } = strictEmergencyRead();
+  const read = await readOperatorAgentUnionAsync(dirname(ledgerPath), opts);
+  return read.ok ? [...read.rows, ...unreadStopRows(dirname(ledgerPath), read.unread, damaged)] : emergencyStopRows(ledgerPath);
+}
+
+/** The options of a read that says when a log file is missing from it, and the lines it could not parse. */
+function strictEmergencyRead(): { opts: PanelUnionReadOptions; damaged: ReadonlySet<string> } {
+  const damaged = new Set<string>();
+  return { opts: { step: EMERGENCY_STEPS, refuseIncomplete: true, onTorn: (line) => damaged.add(line) }, damaged };
+}
+
+const unreadFileStopId = (path: string): string => `unread:${basename(path)}`;
+
+/** One issued row, with no stop in it, for each log file that could not be read and each damaged line that names an issued
+ *  stop. A state directory that does not exist yet has never held a stop, so it adds none. */
+function unreadStopRows(stateDir: string, unread: readonly string[], damaged: ReadonlySet<string>): Array<Record<string, unknown>> {
+  const files = unread.filter((path) => path !== stateDir || existsSync(stateDir));
+  const lines = [...damaged].filter((line) => line.includes(`"step":"${EMERGENCY_STOP_ISSUED_LEDGER_STEP}"`));
+  return [
+    ...files.map((path) => ({ step: EMERGENCY_STOP_ISSUED_LEDGER_STEP, task_id: unreadFileStopId(path) })),
+    ...lines.map((line) => ({ step: EMERGENCY_STOP_ISSUED_LEDGER_STEP, task_id: /"task_id":"([^"\\]+)"/.exec(line)?.[1] ?? damagedStopId(line) })),
+  ];
+}
+
+const damagedStopId = (text: string): string => `damaged:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+
+/** The stop that stands for an issued row whose own stop cannot be read. Nobody can tell what it covered or when it ends,
+ *  so it covers everything until a person clears it by this id. */
+function unreadableStop(row: Record<string, unknown>): EmergencyStop {
+  const named = [isRecord(row.stop) ? row.stop.id : undefined, row.task_id].find((id): id is string => boundedString(id, MAX_EMERGENCY_ID));
+  return createEmergencyStop({
+    id: named ?? damagedStopId(JSON.stringify(row)), scope: "fleet", clearPolicy: "explicit-clear-required",
+    reason: "an emergency stop record could not be read, so it counts as active until a person clears it",
+    issuedBy: "unreadable-record", incidentReceiptId: "unreadable-record", issuedAt: typeof row.ts === "string" ? row.ts : fixedClock(0).iso(),
+  });
 }
 
 interface EmergencyControlState {
@@ -3088,16 +3141,22 @@ interface EmergencyControlState {
 function readEmergencyControlState(rows: readonly Record<string, unknown>[]): EmergencyControlState {
   const stops = new Map<string, EmergencyStop>();
   const clearedIds = new Set<string>();
+  const unreadable: EmergencyStop[] = [];
   for (const row of rows) {
     if (row.step === EMERGENCY_STOP_ISSUED_LEDGER_STEP) {
       const stop = parseStoredEmergencyStop(row.stop);
-      if (stop && !stops.has(stop.id)) stops.set(stop.id, stop);
+      if (stop === null) unreadable.push(unreadableStop(row));
+      else if (!stops.has(stop.id)) stops.set(stop.id, stop);
       continue;
     }
     if (row.step === EMERGENCY_STOP_CLEARED_LEDGER_STEP && boundedString(row.stop_id, MAX_EMERGENCY_ID)) {
       clearedIds.add(row.stop_id);
     }
   }
+  // An intact copy of the same stop in another file wins over a damaged one.
+  for (const stop of unreadable) if (!stops.has(stop.id)) stops.set(stop.id, stop);
+  // The live file changes, so clearing one failed read of it never clears the next one.
+  clearedIds.delete(unreadFileStopId(LEDGER_FILENAME));
   return { stops, clearedIds };
 }
 
@@ -3170,8 +3229,7 @@ export function buildEmergencyStopStatusRoute(deps: OperatorAgentRouteDependenci
     path: "/v1/operator-agent/emergency/status",
     scope: "read",
     handler: servedGet(deps, async (_req, res) => {
-      const { rows } = await readOperatorAgentUnionAsync(dirname(deps.ledgerPath), { step: EMERGENCY_STEPS });
-      sendJson(res, 200, { active: activeEmergencyStops(deps, rows), source: "ledger" });
+      sendJson(res, 200, { active: activeEmergencyStops(deps, await emergencyStopRowsAsync(deps.ledgerPath)), source: "ledger" });
     }),
   };
 }

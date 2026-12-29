@@ -373,6 +373,9 @@ export interface ServeMemorySample {
   unattributed_omitted?: string;
   /** W1-T18664: serve's child processes. They share the container's limit but are outside `rss_bytes`, so no holder names them. */
   child_processes?: ChildProcessMemory[];
+  /** W1-T19768: how old this process is and the commit it runs, so readings of one age compare and a change of size has a commit. */
+  uptime_s?: number;
+  boot_head_sha?: string;
 }
 
 interface ServeMemorySamplingOptions {

@@ -16,11 +16,13 @@ import { readFileSync, statSync } from "node:fs";
 import { observeSelectedRegistrySync, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { dirname, join } from "node:path";
 import { fixedClock } from "./clock.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
 import { readOnMtimeChange, startSourcePublisher } from "./nav-badge-view.js";
 import { loadPlanKeepingUnseenDependencies, PlanError, type Plan } from "./plan.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
+import { serveBoardCatalogs, type BoardCatalogClient } from "./serve-plan-reload.js";
 import { READ_MODEL_DIRNAME, readModelSidecarDir, type ReadModelDb } from "./read-model-db.js";
 import {
   REPO_TELEMETRY_CACHE_TTL_MS,
@@ -174,6 +176,7 @@ interface InstanceSummary {
   /** The instance was not installed at that attempt, so it was summarized as one with no ledger. */
   notInstalled: boolean;
   sourcesMtimeMs: number;
+  catalogRevision?: string;
   summary?: RepoDashboardResult;
   reason?: string;
   /** Each own repository's shadow facts, by repository id. */
@@ -394,7 +397,7 @@ function publicPlanPath(sources: RepositoriesSources): string | undefined {
 }
 
 /** `repositories` materialized by the read-model worker; `ledgerSource` is the worker's own, passed in. */
-export function createRepositoriesReadModelView<S extends { instance: string; tickedAt?: number; notInstalled?: true; generation: number; catchUp?: unknown }>(ledgerSource: (state: S, now: number) => ViewSource, selectedRegistryObserver?: SelectedRegistryObserver): {
+export function createRepositoriesReadModelView<S extends { instance: string; tickedAt?: number; notInstalled?: true; generation: number; catchUp?: unknown }>(ledgerSource: (state: S, now: number) => ViewSource, selectedRegistryObserver?: SelectedRegistryObserver, catalogs?: BoardCatalogClient): {
   name: string;
   version: number;
   prepare(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }>; committed?: CommittedReader }, more: () => boolean): boolean;
@@ -432,10 +435,17 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
   const shown = new WeakMap<RepositoriesData, Pair>();
   let sourcesPath: string | undefined;
   type Slot = { state: S; db?: ReadModelDb } | undefined;
-  /** Whether an instance's summary is recomputed now: #7926's cadence, 30 s after an input moves, else 60 s. */
-  const due = (instanceId: string, slot: Slot, sourcesMtimeMs: number, now: number): boolean => {
+  const catalogRevision = (options: RepositoriesInstanceOptions): string => {
+    const root = dirname(options.ledgerPath ?? join(options.root, "state", LEDGER_FILENAME));
+    if (catalogs) return catalogs.revision(root);
+    const plan = plans.held(options.planPath ?? join(options.root, "plan", "tasks.yaml"))?.plan;
+    return (plan && serveBoardCatalogs({ plan, ledgerPath: join(root, LEDGER_FILENAME) })?.observedAt) ?? "off";
+  };
+  /** Catalog revisions invalidate immediately; ledger changes retain the summary cadence. */
+  const due = (instanceId: string, slot: Slot, options: RepositoriesInstanceOptions, sourcesMtimeMs: number, now: number): boolean => {
     const prior = computed.get(instanceId);
     if (!prior || prior.notInstalled !== (slot?.state.notInstalled ?? false)) return true;
+    if (prior.catalogRevision !== catalogRevision(options)) return true;
     const ageMs = now - prior.atMs;
     const moved = prior.generation !== (slot?.state.generation ?? -1) || prior.sourcesMtimeMs !== sourcesMtimeMs;
     return ageMs >= REPO_TELEMETRY_CACHE_TTL_MS || (moved && ageMs >= REPO_TELEMETRY_MIN_AGE_MS);
@@ -448,18 +458,23 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
     const notInstalled = slot?.state.notInstalled ?? false;
     let read: PlanRead | undefined;
     const next = summarize(slot, options, now, (path) => {
-      const plan = plans.read(path);
-      read = plans.held(path);
+      const publicPlan = plans.read(path);
+      const ledgerPath = options.ledgerPath ?? join(options.root, "state", LEDGER_FILENAME);
+      const catalog = catalogs ? catalogs.current(publicPlan, dirname(ledgerPath)) : serveBoardCatalogs({ plan: publicPlan, ledgerPath });
+      if (catalog?.outcome === "unreadable") throw new Error(`task catalog unavailable: ${catalog.reason}`);
+      const plan = catalog?.plan ?? publicPlan;
+      read = { plan, key: `${plans.held(path)!.key}:${catalogRevision(options)}` };
       return plan;
     });
+    const revision = catalogRevision(options);
     const partial = slot?.state.catchUp !== undefined ? { partial: true as const } : {};
     // A slot is an instance the worker is configured to project, so one with no store open or no tick yet is warming;
     // an instance with no slot at all is structurally unprojected and compared (2026-10-02 23:14Z, after a serve handoff).
     const warming = slot !== undefined && (slot.db === undefined || slot.state.tickedAt === undefined) ? { warming: true as const } : {};
     computed.set(instanceId, next.summary
-      ? { atMs: now, generation, notInstalled, sourcesMtimeMs, summary: next.summary, ...(next.shadow ? { shadow: next.shadow } : {}), ...(read ? { plan: read } : {}), ...(next.fileReads ? { fileReads: next.fileReads } : {}),
+      ? { atMs: now, generation, notInstalled, sourcesMtimeMs, catalogRevision: revision, summary: next.summary, ...(next.shadow ? { shadow: next.shadow } : {}), ...(read ? { plan: read } : {}), ...(next.fileReads ? { fileReads: next.fileReads } : {}),
         ...(next.through ? { through: next.through } : {}), ...partial }
-      : { atMs: now, generation, notInstalled, sourcesMtimeMs, reason: next.reason, ...warming, ...(prior?.summary ? { summary: prior.summary, ...(prior.shadow ? { shadow: prior.shadow } : {}), ...(prior.plan ? { plan: prior.plan } : {}),
+      : { atMs: now, generation, notInstalled, sourcesMtimeMs, catalogRevision: revision, reason: next.reason, ...warming, ...(prior?.summary ? { summary: prior.summary, ...(prior.shadow ? { shadow: prior.shadow } : {}), ...(prior.plan ? { plan: prior.plan } : {}),
         ...(prior.fileReads ? { fileReads: prior.fileReads } : {}), ...(prior.through ? { through: prior.through } : {}), ...(prior.partial ? { partial: true as const } : {}),
         ...(prior.carried ? { carried: true as const } : {}) } : {}) });
   };
@@ -507,7 +522,7 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
       const from = (cycleFrom ??= now);
       for (const { instanceId, options } of at.sources.instances) {
         const slot = instances.find((candidate) => candidate.state.instance === instanceId);
-        if (refreshedSince(instanceId, from) || !due(instanceId, slot, sourcesMtimeMs, now)) continue;
+        if (refreshedSince(instanceId, from) || !due(instanceId, slot, options, sourcesMtimeMs, now)) continue;
         const planPath = options.planPath ?? join(options.root, "plan", "tasks.yaml");
         if (slot?.db !== undefined && slot.state.tickedAt !== undefined && !plans.fresh(planPath)) {
           if (!more()) return false;
@@ -560,7 +575,7 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
       for (const { instanceId, options } of at.sources.instances) {
         const slot = instances.find((candidate) => candidate.state.instance === instanceId);
         if (slot) sources.push(ledgerSource(slot.state, now));
-        if (!refreshedSince(instanceId, preparedFrom) && due(instanceId, slot, sourcesMtimeMs, now)) refresh(instanceId, slot, options, sourcesMtimeMs, now, committed);
+        if (!refreshedSince(instanceId, preparedFrom) && due(instanceId, slot, options, sourcesMtimeMs, now)) refresh(instanceId, slot, options, sourcesMtimeMs, now, committed);
         const current = computed.get(instanceId)!;
         if (current.summary) pair.at[instanceId] = Date.parse(current.summary.generated_at);
         pair.facts[instanceId] = current.shadow ?? {};

@@ -62,6 +62,8 @@ interface WeeklyRefresh {
   nowIso: string;
   snapshotOk: boolean;
   completedWeek?: string;
+  /** The files the completed week still misses, by name. They are tried again on every pass of that week. */
+  missed?: readonly string[];
   clock?: Clock;
 }
 
@@ -71,17 +73,19 @@ export interface SiteAggregateInput extends WeeklyRefresh {
 }
 
 export type SiteAggregateOutcome =
-  | { state: "unchanged"; week: string; reason: "already-staged" | "no-changes" }
+  | { state: "unchanged"; week: string; reason: "already-staged" | "no-changes" | "earlier-pr-open" }
   | { state: "staged"; week: string; pr: "opened" | "updated"; prUrl: string; files: string[]; notRefreshed?: string[]; withheldRows?: string[] }
   | { state: "refused" | "write-failed"; week: string; reason: string };
 
-export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; closedWeek: string } | null {
+export function planSiteAggregateRefresh(input: WeeklyRefresh): { week: string; closedWeek: string; only?: readonly string[] } | null {
   if (!input.snapshotOk) return null;
   const clock = input.clock ?? clockFromIsoFn(() => input.nowIso);
   const now = clock.date();
   const start = Date.parse(`${now.toISOString().slice(0, 10)}T00:00:00.000Z`) - ((now.getUTCDay() + 6) % 7) * DAY;
   const week = fixedClock(start).iso().slice(0, 10);
-  return input.completedWeek === week ? null : { week, closedWeek: fixedClock(start - 7 * DAY).iso() };
+  const plan = { week, closedWeek: fixedClock(start - 7 * DAY).iso() };
+  if (input.completedWeek !== week) return plan;
+  return input.missed?.length ? { ...plan, only: input.missed } : null;
 }
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -252,12 +256,13 @@ function derivations(input: SiteAggregateInput, dir: string, scratch: string, ru
     return { artifact, content, asOf, sha256, derivation, proof };
   }
 
-  return async (closedWeek: string) => {
+  return async (closedWeek: string, only?: readonly string[]) => {
     const changes: Candidate[] = [];
     const refusals: string[] = [];
     const withheldRows: string[] = [];
     // Each file is refreshed on its own: one file the site refuses never holds back the others.
     const refresh = async (artifact: Artifact, derive: () => Promise<Candidate | undefined>) => {
+      if (only && !only.includes(artifact.name)) return;
       try {
         const changed = await derive();
         if (changed) changes.push(changed);
@@ -461,7 +466,7 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
 ): Promise<SiteAggregateOutcome> {
   const plan = planSiteAggregateRefresh(input);
   if (!plan) return { state: "unchanged", week: input.completedWeek ?? "", reason: "already-staged" };
-  const { week, closedWeek } = plan;
+  const { week, closedWeek, only } = plan;
   const run: PreflightSpawn = deps.spawn ?? spawnSiteCommand;
   const token = deps.cloneToken ?? appCloneToken();
   let phase: "write-failed" | "refused" = "write-failed";
@@ -483,14 +488,16 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
       if (!row.html_url || !Number.isSafeInteger(row.number)) throw new Error("site weekly PR lookup returned no PR reference");
       if (row.draft !== false) throw new Error("site weekly PR is a draft");
     }
-    if (rows.some(pr => pr.body?.split("\n").includes(weekMarker(week)))) return { state: "unchanged", week, reason: "already-staged" };
+    // The week's own PR may still hold the other files, and a second write to its branch would take them away.
+    if (only && row) return { state: "unchanged", week, reason: "earlier-pr-open" };
+    if (!only && rows.some(pr => pr.body?.split("\n").includes(weekMarker(week)))) return { state: "unchanged", week, reason: "already-staged" };
     const open = probeExistingPlanPr(() => openRows, OWNER, REPO, BRANCH);
     phase = "refused";
     mkdirSync(input.checkoutRoot, { recursive: true, mode: 0o700 });
     scratch = mkdtempSync(join(input.checkoutRoot, "weekly-"));
     const dir = join(scratch, "site");
     const base = await (deps.checkout ?? checkout)(dir, grant.token, deps.siteUrl ?? `https://github.com/${SITE}.git`);
-    const { changes, refusals, withheldRows } = await derivations(input, dir, scratch, run, token, deps.withheld ?? namesWithheldModel)(closedWeek);
+    const { changes, refusals, withheldRows } = await derivations(input, dir, scratch, run, token, deps.withheld ?? namesWithheldModel)(closedWeek, only);
     if (changes.length === 0 && refusals.length > 0) return { state: "refused", week, reason: refusals.join("; ") };
     if (changes.length === 0) return { state: "unchanged", week, reason: "no-changes" };
     phase = "write-failed";
@@ -510,16 +517,16 @@ export async function runSiteAggregateRefresh(input: SiteAggregateInput,
 }
 
 /** The weekly pass's child entry (runWeeklySiteRefresh in field-trials-refresh.ts spawns this module):
- *  argv is `<nowIso> <checkoutRoot> <core> <site> <console>`; the outcome is one JSON line on stdout and the
+ *  argv is `<nowIso> <checkoutRoot> <core> <site> <console> [<missed file>...]`; the outcome is one JSON line on stdout and the
  *  result is the child's exit code. It is the module's only entry: a column-0 `main` here would share the CLI's
  *  name, and the loop and serve censuses walk by name, so they would read this child-only pass as on their path. */
 export async function runSiteAggregateRefreshMain(argv: readonly string[], deps: Pick<PreflightFastDeps, "spawn"> = {},
   write: (line: string) => void = (line) => { process.stdout.write(line); }): Promise<number> {
   try {
-    const [nowIso, checkoutRoot, core, site, consoleLedger] = argv;
+    const [nowIso, checkoutRoot, core, site, consoleLedger, ...missed] = argv;
     if (!nowIso || !checkoutRoot || !core || !site || !consoleLedger) throw new Error("weekly site aggregates require checkout and ledger paths");
     const outcome = await runSiteAggregateRefresh({
-      nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
+      ...(missed.length === 0 ? {} : { completedWeek: planSiteAggregateRefresh({ nowIso, snapshotOk: true })!.week, missed }), nowIso, snapshotOk: true, checkoutRoot, ledgers: { core, site, console: consoleLedger },
     }, deps);
     write(JSON.stringify(outcome) + "\n");
     return 0;
