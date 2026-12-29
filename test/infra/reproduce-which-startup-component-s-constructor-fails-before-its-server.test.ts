@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
+import fs, { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -78,52 +78,33 @@ test("W1-T19705 criterion 1: the reproduction lists each startup component that 
 test("W1-T19705 criterion 2: an unwritable state root makes the failing component throw a message that names that component and directory", async (t) => {
   const root = ownedFixtureDir(t, "startup-refusal").dir;
   const stateRoot = join(root, "state");
-  mkdirSync(stateRoot, { mode: 0o700 });
-  chmodSync(stateRoot, 0o500);
+  // A file at the configured state root prevents directory preparation for every uid.
+  writeFileSync(stateRoot, "not a directory\n");
   const cacheHome = join(stateRoot, "cache-home");
   const dir = ghBrokerDir({ RMD_GH_CACHE_HOME: cacheHome })!;
-  const mkdir = fs.mkdirSync;
-  const denial = Object.assign(new Error(`EACCES: permission denied, mkdir '${cacheHome}'`), {
-    code: "EACCES", syscall: "mkdir", path: cacheHome,
-  });
-  // Root bypasses permission bits; model the same kernel refusal there, without skipping the reproduction.
-  if (process.getuid?.() === 0) {
-    t.mock.method(fs, "mkdirSync", (path: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
-      if (path === cacheHome) throw denial;
-      return mkdir(path, options);
-    });
-    syncBuiltinESMExports();
-  }
   const server = t.mock.fn(serveGhReadBroker);
   const start = async (directory: string) => await server({ dir: directory, broker: new GhReadBroker(directory) });
-  try {
-    assert.equal(statSync(stateRoot).mode & 0o777, 0o500);
-    await assert.rejects(start(dir), (error: unknown) => {
-      assert.ok(error instanceof RmdError);
-      assert.equal(error.message, `gh-broker: cannot prepare cache component ${cacheHome}: ${denial.message}`,
-        `gh-broker could not prepare ${cacheHome} before its server checks`);
-      assert.equal(error.details?.component, cacheHome);
-      assert.equal(error.exitCode, 2);
-      return true;
-    });
-    assert.equal(server.mock.callCount(), 0, "constructor refusal precedes the server's ownership, path and identity checks");
-    let output = "";
-    const code = await ghBrokerCommand(["serve"], start, { RMD_GH_CACHE_HOME: cacheHome }, (text) => { output += text; });
-    assert.equal(code, 2);
-    assert.equal(output, `gh-broker: cannot prepare cache component ${cacheHome}: ${denial.message}\n`);
-    assert.equal(server.mock.callCount(), 0);
-    assert.equal(existsSync(join(dir, "cache")), false);
+  assert.equal(statSync(stateRoot).isFile(), true);
+  await assert.rejects(start(dir), (error: unknown) => {
+    assert.ok(error instanceof RmdError);
+    assert.equal(error.message, `gh-broker: cannot prepare cache component ${stateRoot}: not a directory`,
+      `gh-broker could not prepare ${stateRoot} before its server checks`);
+    assert.equal(error.details?.component, stateRoot);
+    assert.equal(error.exitCode, 2);
+    return true;
+  });
+  assert.equal(server.mock.callCount(), 0, "constructor refusal precedes the server's ownership, path and identity checks");
+  let output = "";
+  const code = await ghBrokerCommand(["serve"], start, { RMD_GH_CACHE_HOME: cacheHome }, (text) => { output += text; });
+  assert.equal(code, 2);
+  assert.equal(output, `gh-broker: cannot prepare cache component ${stateRoot}: not a directory\n`);
+  assert.equal(server.mock.callCount(), 0);
+  assert.equal(existsSync(join(dir, "cache")), false);
 
-    chmodSync(stateRoot, 0o700);
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-    const healthy = new GhReadBroker(dir);
-    assert.equal(statSync(join(dir, "cache")).mode & 0o777, 0o700);
-    await assert.rejects(server({ dir, broker: healthy, uid: statSync(dir).uid + 1 }), /belongs to uid/);
-    assert.equal(server.mock.callCount(), 1, "a writable state root reaches the real server checks");
-  } finally {
-    chmodSync(stateRoot, 0o700);
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  }
+  unlinkSync(stateRoot);
+  mkdirSync(stateRoot, { mode: 0o700 });
+  const healthy = new GhReadBroker(dir);
+  assert.equal(statSync(join(dir, "cache")).mode & 0o777, 0o700);
+  await assert.rejects(server({ dir, broker: healthy, uid: statSync(dir).uid + 1 }), /belongs to uid/);
+  assert.equal(server.mock.callCount(), 1, "a writable state root reaches the real server checks");
 });
