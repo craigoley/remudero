@@ -39,8 +39,9 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
+import { watchClaudeSignIn } from "../../lib/claude-sign-in-alarm.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
-import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
+import { OPS_PR_WATCH_LEDGER_STEPS, opsPullRequestHistoryRefusal, readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
 import { DEFAULT_POLL_INTERVAL_MS, DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
@@ -3204,7 +3205,7 @@ export async function daemonCommand(
           // Live ledger plus rotations; an unreadable archive refuses the pass rather than forget an escalation.
           ledgerLines: async () => {
             const read = await readOpsPullRequestWatchLines(dirname(ledgerPathFor(config)));
-            if (!read.ok) throw new Error(`ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"}`);
+            if (!read.ok) throw new Error(opsPullRequestHistoryRefusal(read, OPS_PR_WATCH_LEDGER_STEPS));
             return read.rawLines;
           },
           escalate: raiseDuplicate,
@@ -3469,9 +3470,12 @@ export async function daemonCommand(
         checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
-          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
-            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
+          async () => {
+            const home = process.env.HOME ?? homedir();
+            const close = deps.raiseEscalation ? undefined : (url: string, comment: string) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment);
+            await watchClaudeSignIn({ realHome: home, log, raise: raiseDuplicate, close, clock: clockFromMillisFn(deps.now) }); // W1-T19822: never throws
+            await watchProviderReadability({ root: config.root, log, home, raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)), close });
+          },
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),

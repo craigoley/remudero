@@ -1373,6 +1373,12 @@ export function readPsi(read: ShadowMemoryPorts["readFile"], path = "/proc/press
   };
 }
 
+/** The share of the last ten seconds in which every task on the host waited for memory; `undefined` where it can't be read. */
+export function hostMemoryStallPct(read: ShadowMemoryPorts["readFile"] = (path) => readFileSync(path, "utf8")): number | undefined {
+  const psi = readPsi(read);
+  return "unread" in psi ? undefined : psi.fullAvg10;
+}
+
 /** The instance's pressure store beside its ledger: the prior verdict's counters and the histories. A legacy
  *  `sightings` field is unread and dropped on the next write. */
 export const CONTAINER_PRESSURE_FILE = "container-pressure.json";
