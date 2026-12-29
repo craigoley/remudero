@@ -28277,9 +28277,12 @@ export function sweepWalkOrder(prs: readonly Pick<OpenPrView, "createdAt" | "prN
   return orderPendingReviews(prs.map((pr, index) => ({ pr, index }))).map((job) => job.index);
 }
 
-/** One head's turn to claim fix capacity: `wait` resolves once every longer-waiting head of the same light pass has
- *  given its turn up, and `done` gives up this one. */
-export interface FixClaimTurn { wait: () => Promise<void>; done: () => void }
+/** One head's turn to claim fix capacity. The walk gives it up with `done` unless it hands ownership to a round. */
+export interface FixClaimTurn {
+  wait: () => Promise<void>;
+  done: () => void;
+  transferToRound: () => () => void;
+}
 
 /** W1-T15998: a light pass runs one `runSweep` per pull request, so fix capacity went to whichever walk reached its
  *  claim first, and a head that had waited an hour lost to one opened a minute ago. Each red (checks or review) or
@@ -28304,10 +28307,22 @@ export function fixClaimTurns(prs: readonly OpenPrView[], lines: ReadonlyArray<R
   let ahead: Promise<unknown> = Promise.resolve();
   return new Map(ordered.map((pr) => {
     const before = ahead;
-    let done!: () => void;
-    const own = new Promise<void>((resolve) => { done = resolve; });
+    let resolveTurn: (() => void) | undefined;
+    const own = new Promise<void>((resolve) => { resolveTurn = resolve; });
     ahead = Promise.all([before, own]);
-    return [pr.prNumber, { wait: async () => { await before; }, done }];
+    const release = () => {
+      resolveTurn?.();
+      resolveTurn = undefined;
+    };
+    let releaseFromWalk: (() => void) | undefined = release;
+    return [pr.prNumber, {
+      wait: async () => { await before; },
+      done: () => releaseFromWalk?.(),
+      transferToRound: () => {
+        releaseFromWalk = undefined;
+        return release;
+      },
+    }];
   }));
 }
 
@@ -33203,6 +33218,8 @@ async function runSweepPinned(
             }
           }
           else {
+            // The walk can settle while the round is still awaiting its progress judgment.
+            const releaseTurn = deps.fixClaimTurn?.transferToRound();
             const work = claimed.run(async () => {
               const history = readLedger(deps.ledgerPath).filter((l) => l.pr_number === pr.prNumber && l.head_sha === pr.headSha &&
                 (l.step === "sweep.plan_round.pushed" || l.step === "sweep.plan_round.refused"));
@@ -33247,6 +33264,7 @@ async function runSweepPinned(
                 if (progress.verdict === "change-approach") pr.pendingAnswer = { ...pr.pendingAnswer, constraint: progress.approach };
               }
               const admission = claimFixAdmission?.(pr);
+              releaseTurn?.();
               if (admission && !admission.admitted) {
                 repair.reason = admission.reason;
                 return;
@@ -33266,7 +33284,7 @@ async function runSweepPinned(
               }
               appendLine(deps.ledgerPath, { ...row, step: result.outcome === "refused" ? "sweep.plan_round.refused" : "sweep.plan_round.pushed", ...result });
               repair.reason = `plan-scoped round ${result.outcome}${result.reason ? `: ${result.reason}` : ""}`;
-            });
+            }).finally(releaseTurn);
             if (deps.detachFixWait) detachPassFix(work, { actionKind: "fix-dispatch", taskId: escalationTaskIdFor(pr),
               fixKey: claimed.fixKey, release: claimed.release, abandon: claimed.abandon });
             else await work;
