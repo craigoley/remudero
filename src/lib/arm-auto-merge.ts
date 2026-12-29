@@ -39,8 +39,7 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { outsideRunMode, riskJudgmentAtHead, riskJudgmentHold } from "./risk-judgment-gate.js";
-import type { OutsideRunMode } from "./risk-judge.js";
+import { outsideRunMode, riskJudgmentAtHead, riskJudgmentHold, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
 import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -515,17 +514,15 @@ function* headShaSteps(prUrl: string, fetch: RestReader): Steps<string> {
   return sha;
 }
 
-/** W1-T19157 — {@link outsideRunMode} for a caller that holds only the PR's url: the author is read off the same REST row as
- *  the head, and only where policy says `block`. A read that fails there makes the merge wait, and the next attempt reads again. */
-function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof outsideRunMode): Steps<OutsideRunMode | undefined> {
-  const unread = modeOf(prUrl, undefined);
-  if (unread !== "block") return unread;
+/** W1-T19157, W1-T19747 — {@link rulingRule} for a caller that holds only the PR's url: the author and the branch are read off
+ *  the same REST row as the head. A read that fails makes this merge wait, and the next attempt reads again. */
+function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof outsideRunMode): Steps<RulingRule | undefined> {
   try {
     const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
-    return modeOf(prUrl, row.user?.login);
+    return rulingRule({ prUrl, authorLogin: row.user?.login, headRefName: row.head?.ref }, modeOf);
   } catch (error) {
-    console.error(`### rmd: the author of ${logText(prUrl)} cannot be read (${logText((error as Error)?.message ?? error)}) — its merge waits for the risk judge`);
-    return "block";
+    console.error(`### rmd: the author of ${logText(prUrl)} cannot be read (${logText((error as Error)?.message ?? error)}) — its merge waits for the next attempt`);
+    return modeOf(prUrl, undefined) === "block" ? "block" : "run";
   }
 }
 
@@ -540,7 +537,7 @@ export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) =
 }
 
 export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
-  modeOf: typeof outsideRunMode = outsideRunMode): Promise<OutsideRunMode | undefined> {
+  modeOf: typeof outsideRunMode = outsideRunMode): Promise<RulingRule | undefined> {
   return runStepsAsync(outsideRunModeSteps(prUrl, fetch, modeOf));
 }
 
@@ -744,8 +741,8 @@ export interface ArmDeps<A extends boolean = false> {
    *  gh call. Absent keeps every arm path byte-for-byte; {@link realArmDeps} reads the registry. */
   shadowInstance?: (prUrl: string) => MaybeAsync<boolean, A>;
   /** W1-T19157 — OPTIONAL. What the risk judge's ruling does to a PR no run handed off. `block` refuses the arm of a head
-   *  it has not ruled on; anything else, or absent, holds only the PRs a run handed off. */
-  outsideRunMode?: (prUrl: string) => MaybeAsync<OutsideRunMode | undefined, A>;
+   *  it has not ruled on, and `run` that of a run's PR no row speaks of; anything else, or absent, holds only the PRs a run handed off. */
+  outsideRunMode?: (prUrl: string) => MaybeAsync<RulingRule | undefined, A>;
   /** W1-T2347 — see {@link REAL_ARM_DEPS_MARKER}'s own doc. Optional and never set by a fixture. */
   [REAL_ARM_DEPS_MARKER]?: true;
   /** The PR's live head sha — read over REST, never `gh --json`. */

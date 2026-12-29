@@ -9,7 +9,6 @@ import { test } from "node:test";
 import { setImmediate as drainMicrotasks } from "node:timers/promises";
 import { runDaemon, type DaemonDeps } from "../src/lib/daemon.js";
 import { runnableCandidates } from "../src/lib/drain.js";
-import type { ObservedScopeByTask } from "../src/lib/dispatch-overlap.js";
 import type { Plan, Task } from "../src/lib/plan.js";
 import { assertLintClean } from "../src/lib/task-linter.js";
 import type { RunResult } from "../src/run-task.js";
@@ -40,7 +39,7 @@ function okResult(id: string): RunResult {
 
 /** In-flight A holds src/lib/sweep.ts and B a disjoint file; the candidates depend on B, so they
  *  become runnable only when B's lane frees and refills. Every later task completes at once. */
-function refillHarness(candidates: Task[], observedByTask?: ObservedScopeByTask, sibling?: Task) {
+function refillHarness(candidates: Task[], sibling?: Task) {
   const A = task("A", ["src/lib/sweep.ts"], 0);
   const B = task("B", ["src/b.ts"], 0);
   const initial = [A, B, ...(sibling ? [sibling] : [])];
@@ -63,7 +62,6 @@ function refillHarness(candidates: Task[], observedByTask?: ObservedScopeByTask,
     },
     checkStop: () => stopped ? "fixture complete" : undefined,
     sleep: async () => { await drainMicrotasks(); },
-    observedByTask,
   };
   const run = runDaemon(plan([...initial, ...candidates]), deps, { laneCount: initial.length, max: initial.length + 1 });
   return {
@@ -81,38 +79,33 @@ function refillHarness(candidates: Task[], observedByTask?: ObservedScopeByTask,
 }
 
 test("W1-T8502: a lane refill picks the P1 disjoint from the in-flight lanes over a later P2", { timeout: 5_000 }, async () => {
-  // Both forms of the overlap with A: X's declared files, and X's observed scope (the same map the partition reads).
-  for (const observed of [false, true]) {
-    const X = task("X", observed ? ["src/run-task.ts"] : ["src/lib/sweep.ts", "src/run-task.ts"], 1, ["B"]);
-    const Y = task("Y", ["src/run-task.ts"], 1, ["B"]);
-    const Z = task("Z", ["src/z.ts"], 2, ["B"]);
-    const observedByTask = observed ? new Map([["X", { files: ["src/lib/sweep.ts"] }]]) : undefined;
-    const h = refillHarness([X, Y, Z], observedByTask);
-    try {
-      await h.ready;
-      assert.deepEqual(h.started, ["A", "B"]);
-      await h.freeLane();
-      assert.deepEqual(h.started, ["A", "B", "Y"], `observed=${observed}: Y takes B's lane while A holds sweep.ts`);
-      assert.deepEqual(h.rows.filter((r) => r.step === "dispatch.lane_refilled").map((r) => r.extra),
-        [{ lane: 1, finished_task: "B", next_task: "Y" }]);
-    } finally {
-      await h.finish();
-    }
+  const X = task("X", ["src/lib/sweep.ts", "src/run-task.ts"], 1, ["B"]);
+  const Y = task("Y", ["src/run-task.ts"], 1, ["B"]);
+  const Z = task("Z", ["src/z.ts"], 2, ["B"]);
+  const h = refillHarness([X, Y, Z]);
+  try {
+    await h.ready;
+    assert.deepEqual(h.started, ["A", "B"]);
+    await h.freeLane();
+    assert.deepEqual(h.started, ["A", "B", "Y"], "Y takes B's lane while A holds sweep.ts");
+    assert.deepEqual(h.rows.filter((r) => r.step === "dispatch.lane_refilled").map((r) => r.extra),
+      [{ lane: 1, finished_task: "B", next_task: "Y" }]);
+  } finally {
+    await h.finish();
   }
 });
 
 test("W1-T8502: a lane refill logs dispatch.serialized for a pool task an in-flight lane blocks", { timeout: 5_000 }, async () => {
   for (const siblingOverlap of [false, true]) {
     const X = task("X", ["src/lib/sweep.ts", "src/x.ts"], 1, ["B"]);
-    const Y = task("Y", ["src/y.ts"], 1.5, ["B"]);
-    const observedByTask = new Map([["Y", { files: ["src/lib/sweep.ts"] }]]);
+    const Y = task("Y", ["src/lib/sweep.ts", "src/y.ts"], 1.5, ["B"]);
     const C = siblingOverlap ? task("C", ["src/c.ts"], 0) : undefined;
-    const h = refillHarness([X, Y], observedByTask, C);
+    const h = refillHarness([X, Y], C);
     try {
       await h.ready;
       assert.equal(h.rows.some((r) => r.step === "dispatch.serialized"), false, "the tick serialized nothing");
-      // An occupied sibling whose observed scope now overlaps A is in flight, not a pool task: never logged.
-      if (C) observedByTask.set(C.id, { files: ["src/lib/sweep.ts"] });
+      // An occupied sibling whose files now overlap A is in flight, not a pool task: never logged.
+      C?.files!.push("src/lib/sweep.ts");
       await h.freeLane();
       assert.deepEqual(h.started, C ? ["A", "B", "C"] : ["A", "B"], "both pool tasks wait behind A");
       assert.deepEqual(h.rows.filter((r) => r.step === "dispatch.serialized").map((r) => r.extra), [

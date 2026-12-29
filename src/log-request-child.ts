@@ -1,25 +1,33 @@
 // W1-T18063: the log request child, started by `logRequestChildRunner`. It reads a list of requests from stdin, folds
 // the ledger union once for all of them, prints their answers as one JSON list and ends. It holds no credential, writes nothing, and gives way when memory runs low.
 import { readdirSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { fixedClock } from "./lib/clock.js";
 import type { LedgerColdExcluded } from "./lib/ledger-cold-index.js";
 import { listedLedgerFiles, openLedgerUnion, rotationStampIso } from "./lib/ledger-union.js";
 import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_SMALL_STOP_BYTES, LOG_REQUEST_STOP_BYTES, logRequestHeadroom } from "./lib/log-request-answers.js";
 import { logRequestFolds, logRequestSteps, parseLogRequest, REPEAT_ERROR_ENDS, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
+import { publicWords } from "./lib/public-words.js";
 
 const MEMORY_CHECK_MS = 500;
 
 /** BACKSTOP (W1-T19762): how often one read lists the log again. Each pass opens only files that no earlier pass read. */
 export const LOG_REQUEST_READ_PASSES = 6;
 
-/** The archives beside `stateDir`, by path, each with what tells it from another file later put at the same path. */
+/** What tells the file now at `path` from another one later put there; `undefined` when there is none. */
+function fileAt(path: string): string | undefined {
+  const at = statSync(path, { throwIfNoEntry: false });
+  return at === undefined ? undefined : `${path} ${at.ino} ${at.size}`;
+}
+
+/** The archives beside `stateDir`, by path, each with its {@link fileAt}. */
 function archivesNow(stateDir: string): Map<string, string> {
   return new Map(listedLedgerFiles(stateDir, { readdirSync }).rotations.flatMap(({ path }) => {
-    const at = statSync(path, { throwIfNoEntry: false });
-    return at === undefined ? [] : [[path, `${path} ${at.ino} ${at.size}`] as const];
+    const file = fileAt(path);
+    return file === undefined ? [] : [[path, file] as const];
   }));
 }
 
@@ -44,7 +52,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
  * to read has gone. The folds skip a line they have seen and take rows in any order, so a merged archive counts nothing twice.
  */
 async function oneRead(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
-  const folds = logRequestFolds(requests);
+  const folds = logRequestFolds(requests, (texts) => publicWords(texts, dirname(fileURLToPath(import.meta.url))));
   const read: string[] = [];
   let unread: string[] = [];
   let cold: LedgerColdExcluded | undefined;
@@ -54,10 +62,18 @@ async function oneRead(stateDir: string, requests: readonly LogRequest[], signal
   for (let pass = 1; ; pass++) {
     const before = archivesNow(stateDir);
     for (const file of before.values()) listed.add(file);
+    // W1-T19763: the union takes a merged archive in by itself and asks here before it opens one, so no later pass reads it again.
+    const unsettled = ({ path }: { path: string }): boolean => {
+      const file = before.get(path) ?? fileAt(path);
+      if (file === undefined) return true;
+      before.set(path, file);
+      listed.add(file);
+      return !settled.has(file);
+    };
     const failed: string[] = [];
     for await (const row of openLedgerUnion(stateDir, {
       ...(requests[0]!.steps.length === 0 ? {} : { step: [...new Set(requests.flatMap(logRequestSteps))] }), since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
-      windows: folds.windows, selectRotation: ({ path }) => !settled.has(before.get(path) ?? ""), includeLive: pass === 1,
+      windows: folds.windows, selectRotation: unsettled, includeLive: pass === 1,
       ...(requests.some((r) => r.form === "repeats") ? { stepEnds: REPEAT_ERROR_ENDS } : {}),
       ...(signal === undefined ? {} : { signal }),
       onAcceptedRecord: (accepted, line) => folds.add(accepted, line),

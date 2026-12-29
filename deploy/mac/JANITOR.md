@@ -447,6 +447,22 @@ hold needs its original object store restored or an operator-reviewed recovery;
 an unpublished hold needs its work deliberately published, not forced cleanup,
 unless the account opts in to the preserve-then-retire phase below.
 
+On the Mac, a removal needs a durable decision first. An applied pass writes a row with action
+`decided` and reason `removal_decided` before each removal (checkout, artifact, cache content,
+scratch, preserved copy, dump, Codex log or thread), before each repack and worktree prune, and once
+before each helper it hands removals to (generated-cache sweeps, bounded evidence, dependency seeds,
+orphaned ssh clients). The row names the path and must be written whole, read back and flushed
+(`fsync`) to a regular file this account owns, not through a symlink, and the journal must stay the
+same file for the whole pass. The first `decided` row comes before any phase runs. If any of this
+fails, that removal and everything after it are refused and the janitor exits 2 with
+`REFUSE: decision log unwritable` on stderr and in the human log; there is no `=== done:` line. This
+needs `python3`: without it an applied pass refuses. A `decided` row proves intent, not completion.
+The outcome row after it does that. Each decision comes after the path's own guards, so it never
+stands in for the idle window, liveness, lender, parent or keep checks. A decision without an
+outcome row means the pass stopped there, or the removal was refused later. To recover, repair or
+move aside the journal file and let the next pass run; a torn last row can stay, because the next
+decision starts on its own line.
+
 Azure installs the shared guard through `deploy/install-host-units.sh` and records
 the same receipts. Broad temp globs route Git-containing units through these
 guards instead of recursively deleting them. Operator ruling 2026-10-23: preserved
@@ -617,6 +633,10 @@ removals and preservation retirements together in `removed`. The
 unreadable terminal summary reports unknown counts and `removed-complete=no`;
 `removed` then includes only confirmed earlier removals. Disabled and throttled
 passes report zero retirements, with held repositories unknown because no scan ran.
+`preservation-status=journal-failed` means `preserve-retire.py` exited 3: a decision was not durable,
+so it removed nothing further and printed `FAILED` instead of a summary. The janitor then skips the
+rest of its pass and exits 2. The helper records a decision before it saves any copy, so a journal
+that stays broken does not add a new set of copies every hour.
 
 `reclaimed-scope=legacy` makes the existing byte estimate's scope explicit: it
 excludes the preservation phase. The `free=before->afterGiB` readings cover the
