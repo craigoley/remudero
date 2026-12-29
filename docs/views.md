@@ -64,7 +64,12 @@ when never observed). `unknown` means evidence could not be read or cannot estab
 seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
 coverage and missing mode history never establish a measured zero. Reports contain `asOf` and
 `windowStart` so their window can be checked. These rows describe evidence; they change no
-switch, remove no route and release no hold.
+switch and remove no route.
+
+A held record of one of these tasks can name the report as its condition:
+`dispatch_hold_until: ["gate:view-retirement"]`. The daemon then ends the hold when the newest report of that task
+is `met` and not older than two days. Any other answer, or no readable report, keeps it. The daemon reads the
+report from `state/view-retirement-evidence.json` and measures nothing itself.
 
 ## Source freshness (Phase 4)
 

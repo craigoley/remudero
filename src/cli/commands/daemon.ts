@@ -142,6 +142,7 @@ import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.j
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
 import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
+import { latestViewRetirementReport } from "../../lib/view-retirement-gate.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
@@ -1211,6 +1212,7 @@ export function daemonHoldRelease(o: {
       const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
       return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
     },
+    viewRetirement: (task) => latestViewRetirementReport(dirname(o.ledgerPath), task),
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
     report: askedOnce(join(o.stateRoot, "hold-questions-asked.json"), (escalation) =>
