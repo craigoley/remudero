@@ -85,9 +85,11 @@ function fixture(t: TestContext) {
   const resumeRows: { actor: string; reason: string }[] = [];
   const receipts = () => readRunbookReceipts(path);
   const observer = { ...diskHost, controlHold: async () => control };
+  // Keep the real daemon host's resume callback: only replace the shared-hold read so
+  // this fixture stays offline. The named proofs must exercise the production writer.
   const productionCatalog = sreRunbookCatalog({
     ...daemonHost,
-    forbiddenHold: { ...diskHost, controlHold: async () => undefined },
+    forbiddenHold: { ...daemonHost.forbiddenHold!, controlHold: async () => control },
   }, receipts);
   const catalog = sreRunbookCatalog({
     ...daemonHost,
@@ -160,15 +162,15 @@ describe("test/a-pause-an-operator-ruling-forbids-is-resumed-by-a-runbook.test.t
     const replay = fixture(t);
     replay.pause(RESTORATION);
     const first = await replay.detect();
-    assert.equal((await replay.pass(first)).outcome, "cleared");
+    assert.equal((await replay.productionPass(first)).outcome, "cleared");
     t.mock.timers.tick(MINUTE);
     replay.pause(RESTORATION);
     const second = await replay.detect();
     assert.notEqual(second.fingerprint, first.fingerprint);
-    assert.equal((await replay.pass(second)).outcome, "held");
-    assert.equal((await replay.pass(second)).outcome, "no_new_evidence");
+    assert.equal((await replay.productionPass(second)).outcome, "held");
+    assert.equal((await replay.productionPass(second)).outcome, "no_new_evidence");
     assert.equal(isPaused(replay.root), true);
-    assert.equal(replay.resumeRows.length, 1);
+    assert.equal(replay.diskHost.ledger().filter((row) => row.step === "fleet.resume").length, 1);
     assert.equal(replay.pages.length, 1);
     assert.match(replay.pages[0]!, /governor stopped resume-forbidden-hold: flapping/);
   });
