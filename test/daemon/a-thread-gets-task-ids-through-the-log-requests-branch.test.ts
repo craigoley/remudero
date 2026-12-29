@@ -4,15 +4,17 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { parse as parseYaml } from "yaml";
 
 import { automationRedactionViolation } from "#src/lib/automation-action.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
+import { holdConditions } from "#src/lib/hold-release.js";
 import {
   createLogRequestPass, liveLogRequestPorts, LOG_REQUEST_ATTEMPTS, LOG_REQUEST_BRANCH, LOG_REQUEST_CLOSED_STEP, LOG_REQUEST_PASS_FAILED_STEP,
   LOG_REQUEST_POLL_MS, LOG_REQUEST_START_BYTES, type LogRequestPorts,
 } from "#src/lib/log-request-answers.js";
 import { logRequestGuide } from "#src/lib/log-request.js";
-import { liveTaskIdPorts, newTaskIdHolder, parseTaskIdRequest, TASK_ID_HOLDER, TASK_ID_LEASE_MS, type TaskIdPorts } from "#src/lib/task-id-request.js";
+import { liveTaskIdPorts, newTaskIdHolder, parseTaskIdRequest, renderTaskIds, TASK_ID_HOLDER, TASK_ID_LEASE_MS, type TaskIdPorts } from "#src/lib/task-id-request.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { fakeGitDataGitHub } from "#test/helpers/fake-github.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
@@ -245,4 +247,12 @@ test("W1-T19739 criterion 7: the live ports reserve on a real origin and read ba
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("W1-T19787: the answer to a request for ids says how to hold a task that its thread builds, in a form the release reads", () => {
+  const page = renderTaskIds({ name: "a", holder: "run-unfiled-asked-bcdfghjkmnpqrs", ids: ["W1-T20", "W1-T21"], count: 2, at: "2026-12-29T00:00:00Z" });
+  const lines = page.split("\n").filter((line) => /^ {6}\S/.test(line)).map((line) => line.trim().replace("<milliseconds>", "1797926004955"));
+  const hold = parseYaml(lines.join("\n")) as Record<string, unknown>;
+  assert.equal(hold.dispatch_hold, true);
+  assert.deepEqual(holdConditions({ id: "W1-T20", ...hold }), [{ kind: "own_build", id: "W1-T20", branch: "run-W1-T20-1797926004955", name: "open:run-W1-T20-1797926004955" }]);
 });
