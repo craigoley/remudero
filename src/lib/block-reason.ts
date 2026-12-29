@@ -118,7 +118,7 @@ export function externalDataEscalation(
  * `task_already_merged` is a completed task, not a retryable failure. The dispatcher's
  * projection observed merge credit after selection; its own older snapshot can lag behind.
  */
-export function verdictFailureClass(verdict: RunResult["verdict"]): FailureClass | "done" {
+function verdictFailureClass(verdict: RunResult["verdict"]): FailureClass | "done" {
   if (verdict === "task_already_merged") return "done";
   return verdict === "blocked_transient" ? "transient" : "strike";
 }
