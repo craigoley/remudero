@@ -85,6 +85,10 @@ function fixture(t: TestContext) {
   const resumeRows: { actor: string; reason: string }[] = [];
   const receipts = () => readRunbookReceipts(path);
   const observer = { ...diskHost, controlHold: async () => control };
+  const productionCatalog = sreRunbookCatalog({
+    ...daemonHost,
+    forbiddenHold: { ...diskHost, controlHold: async () => undefined },
+  }, receipts);
   const catalog = sreRunbookCatalog({
     ...daemonHost,
     forbiddenHold: {
@@ -106,6 +110,9 @@ function fixture(t: TestContext) {
       sreRunbookCatalog({ ...daemonHost, forbiddenHold: observer }, receipts), path, "test", "test", log,
     ),
     setControl: (value: string) => { control = value; },
+    productionPass: (incident: IncidentEvidence, verdict = LIVE) =>
+      runMatchingRunbook(incident, productionCatalog, () => verdict, receipts,
+        (escalation) => { pages.push(escalation.summary); return "https://example.test/issues/1"; }, log, systemClock.now),
     replaceBeforeAct: (replace: () => void) => { beforeAct = replace; },
     repauseAfterResume: (repause: () => void) => { afterResume = repause; },
     pass: (incident: IncidentEvidence, verdict = LIVE) =>
@@ -119,10 +126,13 @@ describe("test/a-pause-an-operator-ruling-forbids-is-resumed-by-a-runbook.test.t
     const replay = fixture(t);
     replay.pause(RESTORATION);
     const incident = await replay.detect();
-    assert.equal((await replay.pass(incident)).outcome, "cleared");
+    const result = await replay.productionPass(incident);
+    assert.equal(result.outcome, "cleared", JSON.stringify(replay.receipts()));
     assert.equal(isPaused(replay.root), false);
-    assert.deepEqual(replay.resumeRows.map(({ actor }) => actor), [`sre-runbook:${ID}`]);
-    assert.match(replay.resumeRows[0]!.reason, /2026-10-11: serve work never pauses core/);
+    const resume = replay.diskHost.ledger().find((row) => row.step === "fleet.resume");
+    assert.equal(resume?.actor, `sre-runbook:${ID}`);
+    assert.match(String(resume?.reason), /2026-10-11: serve work never pauses core/);
+    assert.equal(typeof replay.receipts()[0]!.resume_started_ms, "number");
     assert.match(replay.receipts()[0]!.after!, /dispatch released/);
   });
 

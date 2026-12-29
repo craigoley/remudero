@@ -9,13 +9,13 @@ import { readActorEvidence } from "./actor-evidence.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { judgeNonWorkerRelease, NON_WORKER_BREAKER_RUNBOOK_ID, readBreakerStrikes, type BreakerRunbookHost } from "./breaker-release.js";
 import { escalate, ghIssueGateway, issueUrlRepository, operatorNotifyLogins, type Escalation, type IssueGateway } from "./escalate.js";
-import { isPaused, isQuietHours, isStopped, pauseDetail, pauseFilePath, pendingPrActions, realSharedPauseGitDeps, requestPrAction, sharedPauseRef, stopDetail, type FleetControlInfo } from "./fleet-control.js";
+import { isPaused, isQuietHours, isStopped, pauseDetail, pauseFilePath, pendingPrActions, realSharedPauseGitDeps, requestPrAction, resumeFleet, sharedPauseRef, stopDetail, type FleetControlInfo } from "./fleet-control.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { defaultInContainer, writeAtomic } from "./fs-race-safe.js";
 import { ghExec } from "./github-transport.js";
 import { SETTER_CLASSES, setterClassOf } from "./foreign-pause-detector.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
-import { ledgerRowActor } from "./ledger.js";
+import { appendLedger, ledgerRowActor, type LedgerActor } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { installPolicyPath } from "./policy.js";
 import { classifyRollupSupersession, readLiveLedgerRows } from "./sweep.js";
@@ -711,6 +711,27 @@ export function daemonSreRunbookHost(opts: {
         }
       },
       ledger: () => readLiveLedgerRows(ledgerPathFor(opts)),
+      resumeIfCurrent: async (expected, audit) => {
+        // Re-read immediately before the CLI-equivalent instance resume. A changed
+        // revision belongs to an operator and must remain untouched.
+        let current: FleetControlInfo | null;
+        try {
+          current = JSON.parse(readFileSync(pauseFilePath(opts.root), "utf8")) as FleetControlInfo;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+        if (current.requestedAt !== expected.requestedAt || current.pid !== expected.pid ||
+            current.host !== expected.host || current.instance !== expected.instance) return false;
+        const result = resumeFleet(opts.root);
+        if (!result.clearedPause) return false;
+        appendLedger(ledgerPathFor(opts), {
+          run_id: `SRE-${systemClock.now()}`, task_id: "FLEET", step: "fleet.resume", scope: "instance",
+          instance: current.instance, cleared_stop: result.clearedStop, cleared_pause: result.clearedPause,
+          actor: audit.actor, reason: audit.reason,
+        }, { actor: () => audit.actor as LedgerActor });
+        return true;
+      },
       controlHold: async () => {
         if (isStopped(opts.root)) return "instance STOP is active";
         if (isQuietHours(opts.root)) return "quiet hours are active";
