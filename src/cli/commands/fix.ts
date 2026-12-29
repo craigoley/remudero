@@ -1056,8 +1056,8 @@ function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string |
   return body.slice(0, firstIdx) + newClaim + body.slice(firstIdx + claim.length);
 }
 
-/** W1-T4263: the fix rung's fallback for {@link acceptanceGateBodyRepair}. An added test wins; otherwise, and only
- *  when the body takes the fallback at all, a line the checkout's diff adds; the static grep last, ledgered. */
+/** The fix rung's fallback for {@link acceptanceGateBodyRepair}. Added tests win; removal-backed malformed
+ *  bodies require a removed-line absence proof. Missing headers and empty proofs retain their diff-anchor route. */
 function bodyRepairFallback(
   body: string,
   headOnly: AcceptanceCriterion[],
