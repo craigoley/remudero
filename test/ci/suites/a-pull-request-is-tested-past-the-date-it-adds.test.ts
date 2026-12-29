@@ -147,6 +147,12 @@ test("W1-T19930: only a new date in code under src/ counts, and the soonest one 
   assert.deepEqual(said.slice(1), ["date-ahead: NOT looked past: 2027-01-03T09:00 (src/a.ts:4)", "date-ahead: NOT looked past: 2027-01-15T21:05:00Z (src/a.ts:1)",
     "out 2026-12-29T00:00:00.000Z"]);
   said.length = 0;
+  assert.equal(main(["--base", "origin/main"], { ...deps, run: () => ({ status: 0, stdout: "", stderr: "" }) }), 0);
+  assert.deepEqual(said, ["date-ahead: this change adds no date to src/ that has yet to come"]);
+  said.length = 0;
+  assert.equal(main(["--shift-past", "2026-12-29T00:00:00.000Z"], deps), 0);
+  assert.deepEqual(said, [`out ${shiftDaysPast(found[0]!.at, now)}`]);
+  said.length = 0;
   assert.equal(main(["--base", "gone"], { ...deps, run: () => ({ status: 128, stdout: "", stderr: "no such ref" }) }), 1);
   assert.equal(main(["--shift-past", "soon"], deps), 1);
   assert.ok(said.every((line) => !line.startsWith("out ")), "a doubt names no date");
