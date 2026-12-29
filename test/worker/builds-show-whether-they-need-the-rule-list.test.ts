@@ -2,7 +2,7 @@
 // orientation-cost.ts decides whether the list stays. It goes only when builds are shown to do without it.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
@@ -194,6 +194,29 @@ test("W1-T19748 criterion 9: every digest looks at the trial, so harm ends it th
   assert.equal(drawTrialArm(dir, RULE_LIST_TRIAL, inPointer).withheld, false);
   assert.match(readFileSync(ledgerPath, "utf8"), /"step":"rule_list\.verdict"/); // ledger-read-intent: live
   assert.doesNotMatch(digest(), /VERDICT/, "it ends once");
+});
+
+// Main turned red at 2026-12-29T00:00Z with no merge: from the minute the trial began, the daily look wrote its file.
+test("W1-T19783: a digest that has read no build of a trial writes no file for it, before and after the trial begins", (t) => {
+  const began = Date.parse(RULE_LIST_TRIAL.from);
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const [when, now] of [["before", began - 86_400_000], ["after", began + 86_400_000], ["past its days", began + 90 * 86_400_000]] as const) {
+    t.mock.timers.setTime(now);
+    const dir = ownedFixtureDir(t, "rule-list-empty").dir;
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, `${JSON.stringify({ ts: new Date(now - 60_000).toISOString(), step: "run.start", run_id: "W1-T1-1", task_id: "W1-T1" })}\n`);
+    const digest = () => runDigestCadenceReport({ ledgerPath, sinceIso: new Date(now - 86_400_000).toISOString(),
+      deps: { channel: { send: () => {} }, ledgerPath, runId: "D-1" } as never });
+    digest();
+    const files = (): string[] => readdirSync(dir).filter((name) => name.endsWith("-trial.json"));
+    assert.deepEqual(files(), [], when);
+    if (when !== "after") continue;
+    const build = { ts: new Date(now - 30_000).toISOString(), run_id: "W1-T1-1", task_id: "W1-T1" };
+    appendFileSync(ledgerPath, [{ ...build, step: "prompt.manifest", arm: "offered", arm_unit: "task", arm_epoch: RULE_LIST_TRIAL.epoch, arm_share: 0.25 },
+      { ...build, step: "implement.done", provider: "codex", model: "m1", tokens: { input: 7 } }].map((row) => `${JSON.stringify(row)}\n`).join(""));
+    digest();
+    assert.deepEqual(files(), ["rule-list-trial.json"], "the first build is kept");
+  }
 });
 
 test("W1-T19748 criterion 6: a model that lands more often on one side doesn't pass for an effect", () => {
