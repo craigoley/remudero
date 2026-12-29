@@ -16,6 +16,7 @@ import {
   DeliveryLogReadError,
   GITHUB_DELIVERY_READ_FAILED_STEP,
   GITHUB_DELIVERY_STEP,
+  loggedDeliveries,
   nextPagePath,
   parseKeepingIds,
   runGithubDeliveryLogPass,
@@ -71,6 +72,10 @@ function scene(t: TestContext) {
 
 const deliveryIds = (rows: Row[]): string[] => rows.filter((r) => r.step === GITHUB_DELIVERY_STEP).map((r) => String(r.delivery_id));
 
+/** W1-T19728: what each delivery row covers: its first and newest delivery, and how many. A row of one delivery is its own first. */
+const covered = (rows: Row[]): Array<[unknown, unknown, number]> => rows.filter((r) => r.step === GITHUB_DELIVERY_STEP)
+  .map((r) => [r.first_delivery_id ?? r.delivery_id, r.delivery_id, loggedDeliveries(r).length]);
+
 test("W1-T14967 criterion 1: a pass ledgers one github.delivery row per new App-hook delivery with status_code and duration_ms and no payload", async (t) => {
   const { stateDir, rows, log } = scene(t);
   const up = deliveryLog();
@@ -105,8 +110,8 @@ test("W1-T14881 criterion 1: a pass ledgers one github.delivery row per new deli
   up.add(5);
   rows.length = 0;
   assert.deepEqual(await runGithubDeliveryLogPass({ stateDir, log, api: up.api }), { ledgered: 3, failed: false });
-  assert.deepEqual(deliveryIds(rows), [id(3), id(4), id(5)], "a later pass pages back to its cursor and stops there");
-  assert.deepEqual(rows.map((r) => r.status_code), [500, 202, 202]);
+  assert.deepEqual(covered(rows), [[id(3), id(3), 1], [id(4), id(5), 2]], "a later pass pages back to its cursor and stops there");
+  assert.deepEqual(rows.flatMap(loggedDeliveries).map((r) => r.status_code), [500, 202, 202]);
   assert.equal(rows[0]!.duration_ms, 10_000);
 });
 
@@ -119,10 +124,10 @@ test("W1-T14881 criterion 2: a second pass after a restart ledgers no delivery t
   const restarted = deliveryLog(3);
   for (let n = 1; n <= 10; n++) restarted.add(n);
   await runGithubDeliveryLogPass({ stateDir, log, api: restarted.api });
-  assert.deepEqual(deliveryIds(rows), Array.from({ length: 10 }, (_, i) => id(i + 1)), "every delivery once, in order");
+  assert.deepEqual(covered(rows), [[id(1), id(3), 3], [id(4), id(10), 7]], "every delivery once, in order");
   rows.length = 0;
   await runGithubDeliveryLogPass({ stateDir, log, api: restarted.api });
-  assert.deepEqual(deliveryIds(rows), [], "a pass with nothing new ledgers nothing");
+  assert.deepEqual(covered(rows), [], "a pass with nothing new ledgers nothing");
   // A cursor the state dir refuses to save (a rename refused with EACCES), then a restart.
   for (let n = 11; n <= 12; n++) restarted.add(n);
   const refusing = { ...realWriteAtomicIo, renameSync: () => { throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" }); } };
@@ -131,7 +136,7 @@ test("W1-T14881 criterion 2: a second pass after a restart ledgers no delivery t
     "a cursor that cannot be saved ledgers no delivery");
   rows.length = 0;
   await runGithubDeliveryLogPass({ stateDir, log, api: restarted.api });
-  assert.deepEqual(deliveryIds(rows), [id(11), id(12)], "the next pass ledgers each of them once");
+  assert.deepEqual(covered(rows), [[id(11), id(12), 2]], "the next pass ledgers each of them once");
 });
 
 test("W1-T14881 criterion 3: a refused deliveries GET writes one read_failed row and keeps the cursor", async (t) => {
@@ -151,7 +156,7 @@ test("W1-T14881 criterion 3: a refused deliveries GET writes one read_failed row
   up.refuseOn(undefined);
   rows.length = 0;
   await runGithubDeliveryLogPass({ stateDir, log, api: up.api });
-  assert.deepEqual(deliveryIds(rows), [id(3), id(4), id(5)], "the next pass reads from the kept cursor");
+  assert.deepEqual(covered(rows), [[id(3), id(5), 3]], "the next pass reads from the kept cursor");
 });
 
 test("W1-T14923 criterion 1: a hooks body that is not an array writes one shape read_failed row, with GitHub's message", async (t) => {
