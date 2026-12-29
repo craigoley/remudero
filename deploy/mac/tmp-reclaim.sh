@@ -184,15 +184,39 @@ fi
 TSX_PRUNED_N=0; TSX_SKIPPED=0; ENTRY_GONE_K=''
 del_k=0; del_n=0; risky=(); risky_n=0
 session_del_k=0; session_del_n=0; session_file_n=0; session_file_k=0
-RECEIPT_GUARD="$SEED_GUARD_DIR/workspace-retirement-guard.sh"
-[ -f "$RECEIPT_GUARD" ] || RECEIPT_GUARD="$SEED_GUARD_DIR/../workspace-retirement-guard.sh"
-[ ! -f "$RECEIPT_GUARD" ] || source "$RECEIPT_GUARD"
+RECLAIM_STATUS=0
+DECISION_HOME="$HOME"
+[ "$TSX_ONLY" != 1 ] || DECISION_HOME="${REMUDERO_JANITOR_ACCOUNT_HOME:-$HOME}"
+REMUDERO_JANITOR_DECISION_LOG="${REMUDERO_JANITOR_DECISION_LOG:-$DECISION_HOME/.local/state/remudero/janitor-decisions.tsv}"
+case "$REMUDERO_JANITOR_DECISION_LOG" in
+  /*) ;;
+  *) REMUDERO_JANITOR_DECISION_LOG="$PWD/$REMUDERO_JANITOR_DECISION_LOG" ;;
+esac
+export REMUDERO_JANITOR_DECISION_LOG
+DECISION_PASS_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+DECISION_LOG_ID=""
+FAILED_RECEIPTS=()
+# Receipt writing needs only the system Python. Keep caller-specific Python
+# wrappers on the Node compile-cache delegation, which uses its own scan policy.
+RECEIPT_PYTHON=$(command -p -v python3 || printf '%s\n' python3)
 
-session_receipt() {
-  local message="$1" action="$2"
-  local receipt="${REMUDERO_JANITOR_DECISION_LOG:-$HOME/.local/state/remudero/janitor-decisions.tsv}"
-  command -v rmd_decision_record >/dev/null || return 1
-  mkdir -p "$(dirname "$receipt")" && rmd_decision_record "$receipt" "$message" "$action" "$action"
+path_receipt() {
+  local path="$1" action="${2:-decided}" identity failed
+  for failed in "${FAILED_RECEIPTS[@]+"${FAILED_RECEIPTS[@]}"}"; do
+    [ "$failed" != "$path" ] || return 1
+  done
+  if identity=$("$RECEIPT_PYTHON" -I "$SEED_GUARD_DIR/cache-reclaim.py" --record-temp-decision \
+      "$path" "$DECISION_PASS_ID" "$DECISION_LOG_ID" "$action" 2>&1) && [ -n "$identity" ]; then
+    DECISION_LOG_ID="$identity"
+    return 0
+  fi
+  printf '%s\n' "$identity" >&2
+  if [ "$action" = decided ]; then
+    report_risk 'decision receipt unavailable' "$path"
+    FAILED_RECEIPTS+=("$path")
+  fi
+  RECLAIM_STATUS=2
+  return 1
 }
 
 report_risk() {
@@ -481,6 +505,7 @@ prune_old_tree_files() {
     k=$(du -xsk "$abs" 2>/dev/null | cut -f1)
     [ -n "$k" ] || { report_risk 'nested size scan unavailable' "$abs"; continue; }
     if [ "$APPLY" = 1 ]; then
+      path_receipt "$abs" || continue
       recent=$(find "$abs" -xdev \( -mmin -"$AGE_MIN" -o -cmin -"$AGE_MIN" \) -print -quit 2>/dev/null); status=$?
       if [ "$status" -ne 0 ]; then report_risk 'nested age recheck unavailable' "$abs"; continue; fi
       [ -z "$recent" ] || continue
@@ -528,7 +553,7 @@ tsx_cache_open_files() {
 # A scan that cannot be read still holds the whole cache.
 prune_tsx_cache() {
   local dir="$1" strict="${2:-0}" files owner_name count active parent entry entries
-  local real open again doomed total held bytes removed left
+  local real open again doomed total held bytes removed eligible incomplete
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
   owner_name=$(owner "$dir" 2>/dev/null)
   if [ "$owner_name" != "$ME" ]; then
@@ -597,21 +622,25 @@ prune_tsx_cache() {
   bytes=$(printf '%s\n' "$doomed" | tr '\n' '\0' | xargs -0 du -k 2>/dev/null | awk '{ kb += $1 } END { printf "%d", kb * 1024 }')
   case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
   if [ "$APPLY" = 1 ]; then
-    # Each listed path is judged again by owner, type and age as it is removed, so a file
-    # that changed or vanished since the listing is passed over and the pass goes on.
-    # shellcheck disable=SC2016 # the shell body is passed literally to xargs' child
-    removed=$(printf '%s\n' "$doomed" | tr '\n' '\0' | xargs -0 /bin/sh -c '
-      find_cmd=$1; me=$2; age=$3; shift 3
-      "$find_cmd" "$@" -maxdepth 0 -type f -user "$me" -mmin "+$age" -cmin "+$age" -exec rm -f -- {} + -print
-    ' sh "$TSX_FIND" "$ME" "$TSX_AGE_MIN" 2>/dev/null | awk 'END { print NR+0 }')
-    # shellcheck disable=SC2016
-    left=$(printf '%s\n' "$doomed" | tr '\n' '\0' | xargs -0 /bin/sh -c '
-      find_cmd=$1; me=$2; age=$3; shift 3
-      "$find_cmd" "$@" -maxdepth 0 -type f -user "$me" -mmin "+$age" -cmin "+$age" -print
-    ' sh "$TSX_FIND" "$ME" "$TSX_AGE_MIN" 2>/dev/null | awk 'END { print NR+0 }')
-    if [ "$left" -gt 0 ]; then
+    # Recheck each listed path's owner, type and age. Vanished or changed files
+    # are passed over, and a failed receipt retains only its own candidate.
+    incomplete=0; removed=0
+    while IFS= read -r entry; do
+      eligible=$("$TSX_FIND" "$entry" -maxdepth 0 -type f -user "$ME" -mmin "+$TSX_AGE_MIN" -cmin "+$TSX_AGE_MIN" -print 2>/dev/null) || {
+        # A pathname that vanished since discovery is normal.
+        if [ -e "$entry" ] || [ -L "$entry" ]; then incomplete=1; fi
+        continue
+      }
+      [ "$eligible" = "$entry" ] || continue
+      path_receipt "$entry" || { incomplete=1; continue; }
+      if rm -f -- "$entry" && [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+        removed=$((removed+1))
+      else
+        incomplete=1
+      fi
+    done <<< "$doomed"
+    if [ "$incomplete" = 1 ]; then
       TSX_SKIPPED=$((TSX_SKIPPED+1)); report_risk 'TSX cache prune incomplete' "$dir"
-      removed=$((removed - left)); [ "$removed" -ge 0 ] || removed=0
     fi
     TSX_PRUNED_N=$((TSX_PRUNED_N+removed))
     echo "pruned tsx cache files=$removed bytes=$bytes kept-open=$held (older than $TSX_AGE_MIN min): $dir"
@@ -643,6 +672,7 @@ prune_node_compile_cache() {
   [ "$APPLY" != 1 ] || mode=(--apply)
   # W1-T19174: from its own folder. Run from a parent of the cache, the helper counts its own command as a user of it.
   if ! (cd "$SEED_GUARD_DIR" && python3 "$SEED_GUARD_DIR/cache-reclaim.py" --node-compile-cache "$resolved" "${mode[@]+"${mode[@]}"}"); then
+    [ "$APPLY" != 1 ] || RECLAIM_STATUS=2
     report_risk 'Node compile-cache cleanup refused or removal verification unavailable' "$dir"
   fi
 }
@@ -676,6 +706,7 @@ process_tmp_entry() {
   if [ -z "$k" ]; then report_risk 'size scan unavailable' "$ROOT_REAL/${path#./}"; return 0; fi
   # Recheck age and every risk gate after sizing, immediately before deletion.
   if [ "$APPLY" = 1 ]; then
+    path_receipt "$ROOT_REAL/${path#./}" || return 0
     old_check=$(find "$path" -xdev \( -mmin -"$AGE_MIN" -o -cmin -"$AGE_MIN" \) -print -quit 2>/dev/null); old_status=$?
     if [ "$old_status" -ne 0 ]; then report_risk 'age recheck unavailable' "$ROOT_REAL/${path#./}"; return 0; fi
     [ -z "$old_check" ] || return 0
@@ -791,13 +822,13 @@ process_session_scratch_dir() {
       k=$(du -xsk "$path" 2>/dev/null | cut -f1)
       case "$k" in ''|*[!0-9]*) report_risk 'session scratch size unavailable' "$path"; return ;; esac
       if [ "$APPLY" = 1 ]; then
-        session_receipt "session scratch directory eligible: $path" planned || return
+        path_receipt "$path" || return
         why=$(session_scratch_risk "$path")
         [ -z "$why" ] || { report_risk "$why" "$path"; return; }
         recent=$(find "$path" -xdev \( -mmin -"$AGE_MIN" -o -cmin -"$AGE_MIN" \) -print -quit 2>/dev/null); status=$?
         [ "$status" = 0 ] && [ -z "$recent" ] || return
         rm -rf -- "$path" || { report_risk 'session scratch delete failed' "$path"; return; }
-        session_receipt "session scratch directory removed: $path" removed || exit 2
+        path_receipt "$path" removed || exit 2
         printf 'deleted old session scratch directory (%s KiB): %s\n' "$k" "$path"
       else
         printf 'WOULD DELETE old session scratch directory %s (%s KiB)\n' "$path" "$k"
@@ -819,11 +850,11 @@ process_session_scratch_dir() {
     why=$(session_scratch_risk "$path")
     if [ -n "$why" ]; then report_risk "$why" "$path"; return 0; fi
     if [ "$APPLY" = 1 ]; then
-      session_receipt "session scratch eligible: $file" planned || { report_risk 'decision receipt unavailable' "$file"; return; }
+      path_receipt "$file" || continue
       recent=$(find "$file" -maxdepth 0 \( -mmin -"$AGE_MIN" -o -cmin -"$AGE_MIN" \) -print 2>/dev/null); status=$?
       [ "$status" = 0 ] && [ -z "$recent" ] && [ -f "$file" ] && [ ! -L "$file" ] || continue
       if ! rm -f -- "$file"; then report_risk 'session scratch delete failed' "$file"; continue; fi
-      session_receipt "session scratch removed: $file" removed || exit 2
+      path_receipt "$file" removed || exit 2
       printf 'deleted old session scratch file: %s\n' "$file"
     else
       printf 'WOULD DELETE session scratch file %s (%s KiB)\n' "$file" "$k"
@@ -839,9 +870,9 @@ process_session_scratch_dir() {
     recent=$(find "$file" -maxdepth 0 \( -mmin -"$AGE_MIN" -o -cmin -"$AGE_MIN" \) -print 2>/dev/null); status=$?
     [ "$status" = 0 ] && [ -z "$recent" ] || continue
     if [ "$APPLY" = 1 ]; then
-      session_receipt "session scratch directory eligible: $file" planned || return
+      path_receipt "$file" || continue
       rmdir -- "$file" 2>/dev/null || continue
-      session_receipt "session scratch directory removed: $file" removed || exit 2
+      path_receipt "$file" removed || exit 2
     fi
     session_del_n=$((session_del_n+1))
   done < <(find "$path" -xdev -depth -type d -empty -mmin "+$AGE_MIN" -cmin "+$AGE_MIN" -print0 2>/dev/null)
@@ -962,3 +993,4 @@ if [ $APPLY = 1 ]; then
 fi
 # The scheduled full pass refreshes its own install folder last; the delegated cache-only call does not.
 [ "$TSX_ONLY" = 1 ] || rmd_janitor_refresh "$APPLY"
+exit "$RECLAIM_STATUS"
