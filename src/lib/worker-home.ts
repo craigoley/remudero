@@ -421,7 +421,9 @@ export type ClaudeFleetEarlyRefresh =
   | { kind: "refreshed"; expiresAtMs: number }
   /** The store gained a newer usable credential during the renewal; the rotated copy is kept at `retainedCopy`. */
   | { kind: "kept-newer-store"; expiresAtMs: number; retainedCopy: string }
-  /** `retainedCopy` is set when a rotated credential could not be published and was kept beside the store. */
+  /** `retainedCopy` is set when a rotated credential could not be published and was kept beside the store.
+   *  `credential-file-empty` beside a usable store (W1-T19822): the CLI emptied the copy because the server refused the
+   *  refresh token, so Claude work stops when the store's access token ends. */
   | { kind: "refused"; reasonClass: string; retainedCopy?: string };
 
 type StoreCredentialRead =
@@ -513,8 +515,8 @@ export async function refreshClaudeFleetCredentialEarly(opts: {
     // ROTATED: the copy holds a new access token, so the server has rotated the refresh token and the copy may hold the
     // ONLY live one. From here a rotated copy is published or retained beside the store, never removed.
     if (after.kind !== "usable" || !after.refreshable || after.accessToken === before.accessToken) {
-      if (renewalThrew) return { kind: "refused", reasonClass: "renewal-failed" };
-      return { kind: "refused", reasonClass: after.kind === "usable" ? "renewal-did-not-refresh" : after.reasonClass };
+      if (after.kind === "unusable") return { kind: "refused", reasonClass: after.reasonClass };
+      return { kind: "refused", reasonClass: renewalThrew ? "renewal-failed" : "renewal-did-not-refresh" };
     }
     const current = readStoreCredential(file);
     if (current.kind === "usable" && !current.bytes.equals(before.bytes) && current.refreshable &&
