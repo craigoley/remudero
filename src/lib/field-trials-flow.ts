@@ -30,7 +30,7 @@ import { buildControlledFieldTrialsRelease, deriveRegisteredEpoch, SITE_SECONDAR
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { projectRepairCostContext, repairCostCells, repairCostsByPull, type RepairCostContext, type RepairCostReport } from "./repair-cost-evidence.js";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { parseArgs } from "node:util";
 import { buildModelFieldNoteCandidate, FIELD_NOTE_WINDOWS_VERSION, LEDGER_LINES_FULL_REASON, LEDGER_NOT_PROVIDED_REASON, parseFieldNoteWindows,
   parseSiteConsentRegistry, PINNED_SITE_CONSENT_REGISTRY, sourceEndsAt, type AdoptionSelectedCell, type FieldNoteSnapshot, type FieldNoteWindow, type FieldNoteWindows } from "./field-trials-field-note.js";
@@ -38,15 +38,22 @@ export type { AdoptionSelectedCell } from "./field-trials-field-note.js";
 import { joinVerifiedTaskOutcomes, type VerifiedAssignment } from "./benchmark-verified-outcome.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { quarantinedLedgerFingerprints } from "./field-trials-ledger-quarantine.js";
-import { loadConfig } from "./config.js";
+import { enabledWorkerProviders, loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
-import { coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
+import { buildGuidanceFromSite, coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
   type SiteDecisionModelsSource, type SiteImportOutcome, type SiteModelTrialsSource, type SiteRelease } from "./field-trials-site-import.js";
 import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field-trials-decision-models.js";
 import { deriveCrossLabReviewInput, readCrossLabReviewLines } from "./field-trials-cross-lab-review.js";
 import { deriveModelTrialsInput, readModelTrialRows } from "./field-trials-model-trials.js";
-import { readModelTrials, type ModelTrial } from "./model-trial.js";
+import { modelTrialActive, readCodexModelTrials, readModelTrialResult, readModelTrials, type ModelTrial } from "./model-trial.js";
+import { buildModelGuidance, guidanceCopyDrafter, type GuidanceArm, type GuidanceCopyDrafter, type GuidanceGuardrails, type GuidanceUnit,
+  type ModelGuidanceInput, type ModelGuidanceResult } from "./field-trials-model-guidance.js";
+import { BAKEOFF_CANDIDATES } from "./inbox-bakeoff.js";
+import { loadMounts, mountsPath, validateMounts } from "./mounts.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { renderWorkerSettings } from "./worker.js";
+import { parse as parseYaml } from "yaml";
 import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
 import { parseRefreshSteps, recordFieldTrialsRefresh, refreshSection, type FieldTrialsRefresh, type IncompleteSource, type RefreshStep } from "./field-trials-refresh.js";
@@ -69,7 +76,7 @@ import { MINTED_TASK_ID_RE } from "./task-linter.js";
 import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
 import { publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal, type PublicCategory,
   type PublicGuardrailClass } from "./public-model-vocabulary.js";
-import { OpenWeightTruncatedReplyError } from "./worker-provider.js";
+import { OPENWEIGHT_API_KEY_ENV, OpenWeightTruncatedReplyError } from "./worker-provider.js";
 
 export const FIELD_TRIALS_FLOW_VERSION = "field-trials-flow-v1" as const;
 export const FIELD_TRIALS_RELEASE_VERSION = "field-trials-release-v1" as const;
@@ -146,6 +153,8 @@ export interface FlowRow {
   outcomeSignals?: Readonly<Record<string, unknown>>;
   /** W1-T10877: a non-dispatch worker.attempt's own `lane`, and an inbox draft's lint verdict. */
   lane?: string;
+  /** W1-T10878: how long a worker.attempt's call took; absent when the row reports none. */
+  durationMs?: number;
   lintClean?: boolean;
   fixRoundId?: string;
   /** W1-T12423: a judge row's answers, latency and dollars; present only on a JUDGE_STEPS row. */
@@ -298,6 +307,8 @@ export function projectFlowRow(row: Record<string, unknown>, fingerprint: string
     servedModelReason: text(row.served_model_reason),
     ...(projectOutcomeSignals(row) ? { outcomeSignals: projectOutcomeSignals(row) } : {}),
     ...(row.step === "worker.attempt" && (text(row.guardrail_lane) ?? text(row.lane)) ? { lane: (text(row.guardrail_lane) ?? text(row.lane))! } : {}),
+    ...(row.step === "worker.attempt" && typeof row.worker_duration_ms === "number" && Number.isFinite(row.worker_duration_ms) && row.worker_duration_ms >= 0
+      ? { durationMs: row.worker_duration_ms } : {}),
     ...(row.step === "inbox.drafted" && typeof row.lint_clean === "boolean" ? { lintClean: row.lint_clean } : {}),
     ...(text(row.round_id) ? { fixRoundId: row.round_id as string } : {}),
     notionalCostReported: Object.hasOwn(row, "notional_cost_usd"),
@@ -1117,6 +1128,121 @@ function guardrailUnits(rows: FlowRow[]): GuardrailUnit[] {
   return units;
 }
 
+/**
+ * W1-T10878: the model-attributable units the public guidance is measured on, over [start, end). A CALL is a unit of its own
+ * lane's category. For repository-change the unit is the TASK: the model of its last run-task handoff, a success when a pull
+ * request naming the task in its trailer merged on main, its cost every run-task call the task made. A task whose pull request
+ * is still open has no outcome yet, and without a complete GitHub sweep no merge can be ruled out, so neither is a unit.
+ */
+export function guidanceUnits(rows: readonly FlowRow[], store: GithubRepoStore | undefined, window: { start: string; end: string }): GuidanceUnit[] {
+  const assignments = new Map(rows.filter((row) => row.step === "worker.assignment" && row.assignmentId !== null).map((row) => [row.assignmentId!, row]));
+  const units: GuidanceUnit[] = [];
+  const handoffs = new Map<string, { last: FlowRow; costUsd: number | null }>();
+  const modelOf = (row: FlowRow) => row.servedModel ?? assignments.get(row.assignmentId ?? "")?.selectedModel ?? row.selectedModel;
+  const observedCost = (row: FlowRow) => row.billingMode === "api" ? row.costUsd : null;
+  const attributable = (row: FlowRow) => { const { outcome } = guardrailAttribution(row); return outcome === "success" || outcome === "model" ? outcome : null; };
+  for (const row of rows) {
+    if (row.step !== "worker.attempt" || row.ts === null || row.ts < window.start || row.ts >= window.end) continue;
+    const category = publicCategoryOfLane(row.lane ?? row.workLane ?? assignments.get(row.assignmentId ?? "")?.workLane);
+    if (category === null) continue;
+    const costUsd = observedCost(row);
+    if (category === "repository-change") {
+      // A fix round writes the same lane and names its own rung; it is no handoff.
+      if (row.lane !== "run-task" || row.workLane === "fix" || row.taskId === null) continue;
+      const prior = handoffs.get(row.taskId);
+      handoffs.set(row.taskId, { last: prior === undefined || row.ts >= prior.last.ts! ? row : prior.last,
+        costUsd: prior === undefined ? costUsd : prior.costUsd === null || costUsd === null ? null : prior.costUsd + costUsd });
+      continue;
+    }
+    const outcome = attributable(row), modelId = modelOf(row);
+    if (outcome !== null && modelId !== null) units.push({ modelId, category, success: outcome === "success", latencyMs: row.durationMs ?? null, costUsd });
+  }
+  if (store?.cursors.pulls.state !== "complete" || store.cursors.commits.state !== "complete") return units;
+  const merged = new Set<string>(), open = new Set<string>();
+  for (const pull of Object.values(store.pulls)) for (const task of pull.trailerTaskIds) {
+    if (pull.mergedAt !== null && pull.mergeCommitSha !== null && store.commits[pull.mergeCommitSha] !== undefined) merged.add(task);
+    else if (pull.state === "open") open.add(task);
+  }
+  for (const [task, { last, costUsd }] of handoffs) {
+    const modelId = modelOf(last);
+    if (modelId === null || attributable(last) === null || (open.has(task) && !merged.has(task))) continue;
+    units.push({ modelId, category: "repository-change", success: merged.has(task), latencyMs: last.durationMs ?? null, costUsd });
+  }
+  return units;
+}
+
+type GuidanceEvidence = { state: "observed" } & Pick<ModelGuidanceInput, "windowStart" | "windowEnd" | "units" | "guardrails" | "sourceRepos"
+  | "consentRegistryRevision" | "sourceDigest"> | { state: "withheld"; reason: string };
+
+/** W1-T10878: the whole UTC days a guidance release looks back over. */
+const GUIDANCE_WINDOW_DAYS = 30;
+
+/**
+ * W1-T10878: what the guidance is measured on, from the sources that pass the field note's consent rules (W1-T10831): a live
+ * aggregate grant, an active aggregate-public entry in the site registry, and a ledger here that was read to its end. It is
+ * taken while the snapshot's rows are still held; the snapshot's own guardrail family has no source, so it is rebuilt here.
+ */
+export function modelGuidanceEvidence(args: { sources: readonly FieldTrialsSource[]; github: FieldTrialsGithubStore; consent: FieldTrialsConsent | string | null;
+  nowIso: string; salt: string }): GuidanceEvidence {
+  const { consent } = args;
+  if (consent === null) return { state: "withheld", reason: "no-consent-receipt" };
+  if (typeof consent === "string") return { state: "withheld", reason: consent };
+  const active = new Set(PINNED_SITE_CONSENT_REGISTRY.entries.filter((entry) => entry.state === "active" && entry.scope === "aggregate-public")
+    .map((entry) => entry.repository));
+  const bareName = (repo: string) => repo.split("/").at(-1)!.toLowerCase();
+  const included = args.sources.filter((source) => active.has(bareName(source.repo)) && source.ledger.reason !== LEDGER_NOT_PROVIDED_REASON
+    && consent.repos.some((entry) => entry.repo.toLowerCase() === source.repo.toLowerCase() && entry.revoked !== true && entry.rights === "aggregate-opt-in"));
+  if (included.length === 0) return { state: "withheld", reason: "no-aggregate-consent" };
+  const endMs = Math.floor(Date.parse(args.nowIso) / DAY_MS) * DAY_MS, startMs = endMs - GUIDANCE_WINDOW_DAYS * DAY_MS;
+  if (included.some((source) => (sourceEndsAt(source.ledger, startMs) ?? endMs) < endMs)) return { state: "withheld", reason: "source-incomplete-in-window" };
+  const window = { start: fixedClock(startMs).iso(), end: fixedClock(endMs).iso() };
+  const units: GuidanceUnit[] = [], guardrails: GuardrailUnit[] = [];
+  for (const { repo, ledger } of included) {
+    appendAll(units, guidanceUnits(ledger.rows, args.github.repos[repo], window));
+    appendAll(guardrails, guardrailUnits(ledger.rows.filter((row) => row.step === "worker.assignment"
+      || (row.ts !== null && row.ts >= window.start && row.ts < window.end))));
+  }
+  const family: GuidanceGuardrails = rebuildFamily("guardrails", guardrails, undefined, guardrailCells, [], { count: 0 });
+  // Keyed, because an open hash over exact counts would let a reader test guesses against it.
+  const digest = createHmac("sha256", args.salt).update(JSON.stringify([window, family]));
+  for (const line of units.map((unit) => JSON.stringify(unit)).sort()) digest.update(`\n${line}`);
+  const sourceDigest = digest.digest("hex");
+  return { state: "observed", windowStart: window.start, windowEnd: window.end, units, guardrails: family, sourceDigest,
+    sourceRepos: [...new Set(included.map((source) => bareName(source.repo)))].sort(), consentRegistryRevision: PINNED_SITE_CONSENT_REGISTRY.revision };
+}
+
+/** The evidence, or why there is none: a fault here withholds the guidance and never costs the pass its other figures. */
+function guidanceEvidenceOrReason(args: Parameters<typeof modelGuidanceEvidence>[0]): GuidanceEvidence {
+  try { return modelGuidanceEvidence(args); }
+  catch (error) { return { state: "withheld", reason: `guidance-evidence-failed: ${error instanceof Error ? error.message : String(error)}` }; }
+}
+
+/** W1-T10878: the routing table of this checkout, the digest of its bytes, and each version of it since the window opened. */
+export async function guidanceRouting(repoRoot: string, windowStart: string): Promise<Pick<ModelGuidanceInput, "mounts" | "routerRevision" | "history">> {
+  const path = mountsPath(repoRoot), file = relative(repoRoot, path);
+  const log = async (...args: string[]) => (await hostWorktreeGitAsync(repoRoot, ["log", ...args, "--format=%H %cI", "HEAD", "--", file])).split("\n").filter(Boolean);
+  const history: { at: string; mounts: ModelGuidanceInput["mounts"] }[] = [];
+  for (const line of [...await log(`--since=${windowStart}`), ...await log("-1", `--before=${windowStart}`)].reverse()) {
+    const [sha, at] = line.split(" ") as [string, string];
+    const text = await hostWorktreeGitAsync(repoRoot, ["show", `${sha}:${file}`]);
+    try { history.push({ at: iso(at)!, mounts: validateMounts(parseYaml(text)) }); }
+    catch (error) {
+      // An old version today's reader refuses names no leads; the next readable one is compared with the one before it.
+      console.error(JSON.stringify({ event: "field_trials.guidance_routing_version_unreadable", sha, reason: String(error) }));
+    }
+  }
+  return { mounts: loadMounts(path), routerRevision: createHash("sha256").update(readFileSync(path)).digest("hex"), history };
+}
+
+/** W1-T10878: the models a registered, undecided trial or the inbox bake-off is measuring, with the work it measures them on. */
+export function guidanceArms(repoRoot: string, stateDir: string, today: string): GuidanceArm[] {
+  const trials = [...readModelTrials(repoRoot), ...readCodexModelTrials(repoRoot)].filter((trial) => modelTrialActive(trial, readModelTrialResult(stateDir, trial.id), today));
+  return [...trials.flatMap((trial) => [trial.arms.baseline, trial.arms.candidate].flatMap(({ modelId }) =>
+    (trial.reviews === true ? ["repository-change", "code-review"] as const : ["repository-change"] as const)
+      .map((category): GuidanceArm => ({ modelId, category, provider: trial.provider ?? "claude" })))),
+  ...BAKEOFF_CANDIDATES.map(({ model, billing }): GuidanceArm => ({ modelId: model, category: "long-context-drafting", provider: billing === "cash" ? "cash" : "claude" }))];
+}
+
 /** W1-T15908: when a completed GitHub sweep vouched for the store's pulls. A partial/page-bounded sweep and its
  *  page-one head observation do not establish that a particular cached pull was reached. */
 function pullsReadAtOf(store: GithubRepoStore | undefined, unboundedReadAt: string | undefined): string | null {
@@ -1837,6 +1963,8 @@ export interface FieldTrialsCommandInput {
   readRows?: (stateDir: string) => Promise<Record<string, unknown>[]>;
   /** W1-T10832: the site import's git, stage and REST seams. */
   siteImport?: Parameters<typeof syncFieldNoteSiteImport>[1];
+  /** W1-T10878: drafts the text of a guidance card whose routing moved; absent, {@link guidanceCopyDrafter}. */
+  draftGuidanceCopy?: GuidanceCopyDrafter;
 }
 
 /** Use the same local plan and verified ops catalog snapshot the fleet has available offline. */
@@ -1865,7 +1993,7 @@ function checkpointEvery(intervalMs: number, write: () => void, clock: Clock = s
 const USAGE = "usage: rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] "
   + "[--consent <file>] [--case-files <file>] [--finding-evidence <file>] [--finding-evidence-keys <file>] "
   + "[--controlled-registered <epoch-id> | --controlled-epoch <file>] [--controlled-protocol <file>] [--site-parser-commit <sha>] "
-  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] "
+  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] "
   + "[--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]";
 
 /**
@@ -1937,7 +2065,8 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
   fieldNote: boolean; cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
   fixLineage?: (consent: FieldTrialsConsent) => Promise<SiteFixLineageSource>;
   crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
-  modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
+  modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>;
+  modelGuidance?: (published: unknown) => Promise<ModelGuidanceResult>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
     : typeof args.consent === "string" ? { state: "withheld", reason: args.consent }
     : args.offline ? { state: "withheld", reason: "offline-pass" }
@@ -1951,6 +2080,8 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       ...(args.crossLabReview === undefined ? {} : { crossLabReview: await siteSourceOrWithheld(args.crossLabReview, args.consent) }),
       // W1-T17712: the registered model trials, from core's own ledger only.
       ...(args.modelTrials === undefined ? {} : { modelTrials: await siteSourceOrWithheld(args.modelTrials, args.consent) }),
+      // W1-T10878: the per-model guidance, built against the copy the owner published on site main.
+      ...(args.modelGuidance === undefined ? {} : { modelGuidance: args.modelGuidance }),
       exportCandidate: (released): FieldNoteExport => {
         if (!args.fieldNote) return { state: "withheld", reason: DAILY_FIELD_NOTE_DROPPED };
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
@@ -1983,6 +2114,36 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
         .flatMap((source) => sourceEndsAt(source.ledger, fromMs) ?? []);
       return ends.length === 0 ? null : Math.min(...ends);
     } }) };
+}
+
+/** W1-T10878: the drafter of one pass, with this checkout's worker settings and the cash pin only where a cash key is present. */
+export function guidanceDrafterOf(args: { repoRoot: string; root: string; outDir: string; day: string; mount: Parameters<typeof guidanceCopyDrafter>[0]["mount"];
+  spawn?: Parameters<typeof guidanceCopyDrafter>[0]["spawn"] }): GuidanceCopyDrafter {
+  return guidanceCopyDrafter({ cwd: args.root, mount: args.mount, spawn: args.spawn,
+    // Never the release id: a run id is a private join key, and a second pass that day would then find it in its own candidate.
+    runId: `guidance-copy-${args.day}`,
+    cashReady: Boolean(process.env[OPENWEIGHT_API_KEY_ENV]) && enabledWorkerProviders(loadConfig()).includes("cash"),
+    settingsFile: () => renderWorkerSettings({ templatePath: join(args.repoRoot, "settings", "worker.json"), hooksDir: join(args.repoRoot, "hooks"),
+      outPath: join(args.outDir, "model-guidance-worker-settings.json") }) });
+}
+
+/**
+ * W1-T10878: this pass's guidance candidate, from the evidence taken before the snapshot's rows were released. A candidate is
+ * kept privately beside the snapshot. A private join key anywhere in it withholds it, as it refuses a release.
+ */
+async function guidanceCandidate(args: { evidence: GuidanceEvidence; published: unknown; repoRoot: string; root: string; stateDir: string; outDir: string;
+  nowIso: string; privateKeys: readonly string[]; draftCopy: GuidanceCopyDrafter | undefined }): Promise<ModelGuidanceResult> {
+  if (args.evidence.state !== "observed") return { state: "withheld", reason: args.evidence.reason };
+  const { state: _state, ...evidence } = args.evidence;
+  const routing = await guidanceRouting(args.repoRoot, evidence.windowStart);
+  const releaseId = `model-guidance-${evidence.windowEnd.slice(0, 10)}`;
+  const draftCopy = args.draftCopy ?? guidanceDrafterOf({ ...args, mount: routing.mounts.synthesis.inbox_draft, day: evidence.windowEnd.slice(0, 10) });
+  const result = await buildModelGuidance({ ...evidence, ...routing, releaseId, nowIso: args.nowIso, published: args.published, draftCopy,
+    arms: guidanceArms(args.repoRoot, args.stateDir, args.nowIso.slice(0, 10)) });
+  if (result.state !== "candidate") return result;
+  if (findPrivateReleaseKey(args.privateKeys, releaseStrings(result.guidance)) !== undefined) return { state: "withheld", reason: "private-join-key-in-guidance" };
+  writeJsonAtomically(join(args.outDir, "model-guidance-candidate-latest.json"), result.guidance);
+  return result;
 }
 
 /** The only ledger steps the Fixes file is made from. */
@@ -2075,7 +2236,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       "controlled-registered": { type: "string" }, "controlled-protocol": { type: "string" }, "site-parser-commit": { type: "string" },
       "refresh-step": { type: "string", multiple: true }, "refresh-script-blob": { type: "string" }, "refresh-record-only": { type: "boolean" },
       offline: { type: "boolean" }, revoke: { type: "string" }, json: { type: "boolean" },
-      "field-note": { type: "string" }, "daily-field-note": { type: "boolean" }, "site-registry": { type: "string" } } }).values;
+      "field-note": { type: "string" }, "daily-field-note": { type: "boolean" }, guidance: { type: "boolean" }, "site-registry": { type: "string" } } }).values;
   } catch {
     const reason = "arguments-invalid";
     print(`${USAGE} (${reason})`);
@@ -2185,6 +2346,13 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const snapshot = build({ asOf: nowIso, sources, github, githubPass, findingEvidence,
     githubUnbounded: values.offline !== true && maxPages === undefined,
     ...lessonCatalog, ...(prior ? { prior } : {}), ...(caseFiles ? { caseFiles } : {}) });
+  const consent = typeof values.consent === "string" ? parseFieldTrialsConsent(readJson(values.consent)) : null;
+  // W1-T10878: every refresh pass builds the guidance, and `--guidance` builds it with no import. Its evidence needs the rows.
+  const repoRoot = input.repoRoot, stateDir = defaultLedgers.get("core") ?? join(config.root, "state");
+  const evidence = repoRoot === undefined || values.offline === true || snapshot.state === "unavailable" || (!refreshSteps && values.guidance !== true) ? undefined
+    : guidanceEvidenceOrReason({ sources, github, consent, nowIso, salt: pseudonymSalt(outDir) });
+  const modelGuidance = repoRoot === undefined || evidence === undefined ? undefined : (published: unknown) => guidanceCandidate({ evidence, published,
+    repoRoot, root: config.root, stateDir, outDir, nowIso, privateKeys: snapshot.privateKeys, draftCopy: input.draftGuidanceCopy });
   // W1-T18832: only the snapshot needs the rows; the site import below runs for an hour and reads the ledger again.
   for (const source of sources) source.ledger = { ...source.ledger, rows: [] };
   if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");
@@ -2200,7 +2368,6 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     }
   }
   if (snapshot.state !== "unavailable") writeJsonAtomically(snapshotPath, snapshot);
-  const consent = typeof values.consent === "string" ? parseFieldTrialsConsent(readJson(values.consent)) : null;
   for (const file of revokeWithdrawnConsent(manifest, consent, nowIso)) rmSync(join(outDir, file), { force: true });
   const result = buildFieldTrialsRelease(snapshot, consent, pseudonymSalt(outDir));
   let failure: string | null = snapshot.state === "unavailable" ? "no-source-observed" : result.state === "refused" ? result.reason : null;
@@ -2273,12 +2440,19 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       modelTrials: (granted) => modelTrialsSource({ consent: granted,
-        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }) });
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
+      ...(modelGuidance === undefined ? {} : { modelGuidance }) });
     if (values.json !== true) print(`  site import: ${siteImport.state}${"reason" in siteImport ? ` (${siteImport.reason})` : ""}`
       + `${"prUrl" in siteImport ? ` ${siteImport.pr} ${siteImport.prUrl}` : ""}`);
     recordFieldTrialsRefresh({ ...refreshInput, steps: refreshSteps, snapshotAsOf: snapshot.asOf, siteImport,
       incompleteSources: incompleteSources(snapshot.provenance.sources) });
     return 0;
+  }
+  if (values.guidance === true) {
+    const built: ModelGuidanceResult = modelGuidance === undefined ? { state: "withheld", reason: "no-online-snapshot" }
+      : evidence?.state === "withheld" ? evidence : await buildGuidanceFromSite(join(outDir, "site-import"), modelGuidance, input.siteImport);
+    if (values.json !== true) print(built.state === "candidate" ? `  model guidance: ${built.guidance.models.length} cards; written to ${join(outDir, "model-guidance-candidate-latest.json")}`
+      : `  model guidance: withheld (${built.reason})`);
   }
   return failure === null && controlled?.state !== "refused" ? 0 : 1;
 }

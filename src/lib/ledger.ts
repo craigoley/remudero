@@ -3024,3 +3024,10 @@ export function queueDispatchRunStarts<T extends Record<string, unknown>>(lines:
     (line) => isQueueDispatchRunStart(line) && !(typeof line.run_id === "string" && refused.has(line.run_id)),
   );
 }
+
+/** W1-T19777: {@link queueDispatchRunStarts} minus the runs whose worker program could not start. The daemon's
+ * `daemon.spawn_infra_blocked` row names such a run in `child_run_id`. For the readers that ask whether tasks start. */
+export function heldDispatchRunStarts<T extends Record<string, unknown>>(lines: readonly T[]): T[] {
+  const failed = new Set(lines.filter((line) => line.step === "daemon.spawn_infra_blocked").map((line) => line.child_run_id));
+  return queueDispatchRunStarts(lines).filter((line) => typeof line.run_id !== "string" || !failed.has(line.run_id));
+}

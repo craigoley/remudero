@@ -1,7 +1,7 @@
 /** Account-owned dependency generations. Checkout workspaces and caches stay private. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { systemClock } from "./clock.js";
@@ -16,7 +16,8 @@ type Manifest = { name?: string; dependencies?: Record<string, string>; devDepen
 const SEALING = "workspace-link-targets-v1";
 
 type SeedMetadata = { version: number; key: string; sealing?: string; lastUsed: number; files: Record<string, string>; policy: string; platform: string; arch: string; node: string; npm: string };
-export type SeedMethod = "apfs-clone" | "readonly-links" | "private-copy";
+/** W1-T11820: hardlink-copy is the Linux proof install; private-copy is its fallback when a link fails. */
+export type SeedMethod = "apfs-clone" | "readonly-links" | "private-copy" | "hardlink-copy";
 export interface DependencySeedOptions {
   root?: string;
   sourceDir?: string;
@@ -28,6 +29,8 @@ export interface DependencySeedOptions {
   now?: number;
   runInstall?: (stage: string, args: string[], env: NodeJS.ProcessEnv) => void;
   lockWaitMs?: number;
+  /** W1-T11820: the hard-link call a proof install makes; production always uses linkSync. */
+  link?: (existing: string, path: string) => void;
 }
 export type DependencySeedResult = { status: "present" } | { status: "materialized"; key: string; seed: string; method: SeedMethod; installed: boolean; replaced?: true; lockReclaimed?: true };
 
@@ -371,7 +374,7 @@ export function observeDependencySeedReuse(root: string, maxRecords = 5000): Dep
     version: 1, assurance: "registered-provisioning-metadata-only", state: "complete",
     observedGenerations: 0, readableRegistrations: 0, knownProvisioningRegistrations: 0,
     freshInstallGenerations: 0, reusedRegistrations: 0, unknownRegistrations: 0, reuseShare: null,
-    methods: { "apfs-clone": 0, "readonly-links": 0, "private-copy": 0 }, reasons: [], failures: [], failuresTruncated: false, cleanupAuthorized: false,
+    methods: { "apfs-clone": 0, "readonly-links": 0, "private-copy": 0, "hardlink-copy": 0 }, reasons: [], failures: [], failuresTruncated: false, cleanupAuthorized: false,
   };
   const note = (scope: "registration" | "generation" | "store", reason: string): void => {
     if (!report.reasons.includes(reason) && report.reasons.length < 8) report.reasons.push(reason);
@@ -427,7 +430,7 @@ export function observeDependencySeedReuse(root: string, maxRecords = 5000): Dep
             if (typeof row.checkout !== "string" || !isAbsolute(row.checkout) || createHash("sha256").update(row.checkout).digest("hex") + ".json" !== name || row.mountNamespace !== namespace) throw new Error("unknown consumer path or mount namespace");
             report.readableRegistrations++;
             const p = row.provisioning as { version?: number; method?: SeedMethod; installed?: boolean } | undefined;
-            if (p?.version !== 1 || !["apfs-clone", "private-copy", "readonly-links"].includes(p.method ?? "") || typeof p.installed !== "boolean") throw new Error("legacy or incomplete provisioning observation");
+            if (p?.version !== 1 || !["apfs-clone", "private-copy", "readonly-links", "hardlink-copy"].includes(p.method ?? "") || typeof p.installed !== "boolean") throw new Error("legacy or incomplete provisioning observation");
             report.knownProvisioningRegistrations++;
             report.methods[p.method!]++;
             if (p.installed) sawFreshInstall = true; else report.reusedRegistrations++;
@@ -482,6 +485,57 @@ function setWritable(path: string, writable: boolean): void {
   if (stat.isSymbolicLink()) return;
   chmodSync(path, writable ? stat.mode | 0o200 : stat.mode & ~0o222);
   if (stat.isDirectory()) for (const name of readdirSync(path)) setWritable(join(path, name), writable);
+}
+
+/** W1-T11820: removes a tree after making only its directories writable. A file may share its inode with a seed,
+ * and unlinking needs only the parent directory's write bit, so no file's mode is ever changed. */
+function removeTree(path: string): void {
+  const writableDirs = (dir: string): void => {
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory()) return;
+    chmodSync(dir, stat.mode | 0o700);
+    for (const name of readdirSync(dir)) writableDirs(join(dir, name));
+  };
+  writableDirs(path);
+  rmSync(path, { recursive: true, force: true });
+}
+
+/** W1-T11820: how a checkout's install is made: an APFS clone on macOS, a hard-link farm for a Linux proof install,
+ * and package links otherwise. */
+export function seedMethod(platform: string, proof: boolean | undefined): SeedMethod {
+  return platform === "darwin" ? "apfs-clone" : proof ? "hardlink-copy" : "readonly-links";
+}
+
+/** W1-T11820: real writable directories whose regular files are hard links to the seed's read-only files. Symlinks are
+ * recreated verbatim and caches and markers are skipped, as copyModules does. */
+function linkFarm(source: string, dest: string, link: (existing: string, path: string) => void): void {
+  mkdirSync(dest);
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    if (entry.name === ".cache" || entry.name === CONSUMER_MARKER) continue;
+    const from = join(source, entry.name), to = join(dest, entry.name);
+    if (entry.isDirectory()) linkFarm(from, to, link);
+    else if (entry.isSymbolicLink()) symlinkSync(readlinkSync(from), to);
+    else link(from, to);
+  }
+}
+
+/** A link refused by the filesystem (another device, a link limit, a policy) falls back to a private copy. */
+const LINK_FALLBACK = new Set(["EXDEV", "EMLINK", "EPERM"]);
+
+/** Materializes one install from `source` into `dest`, returning the method actually used. */
+function materializeModules(source: string, dest: string, method: SeedMethod, opts: DependencySeedOptions): SeedMethod {
+  if (method === "readonly-links") { linkPackages(source, dest); setWritable(dest, true); return method; }
+  if (method === "hardlink-copy") {
+    try { linkFarm(source, dest, opts.link ?? linkSync); return method; }
+    catch (error) {
+      if (!LINK_FALLBACK.has((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      if (lstatExists(dest)) removeTree(dest);
+      method = "private-copy";
+    }
+  }
+  copyModules(source, dest, method === "apfs-clone");
+  setWritable(dest, true);
+  return method;
 }
 
 /** Makes every workspace package the lockfile links to read-only. All targets are checked before any mode changes,
@@ -693,7 +747,7 @@ function ownMaterializationInputs(owner: string, modules: string, checkout: stri
   // An absent, non-regular or unparseable marker names no checkout: the destination is not provably this checkout's, so it is left to the old refusal.
   const marker = readRegularJson<{ version?: unknown; key?: unknown; checkout?: unknown; seed?: unknown; method?: unknown }>(join(modules, CONSUMER_MARKER));
   if (!marker) return undefined;
-  if (marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "readonly-links", "private-copy"].includes(marker.method as string) ||
+  if (marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "readonly-links", "private-copy", "hardlink-copy"].includes(marker.method as string) ||
       typeof marker.key !== "string" || typeof marker.seed !== "string" || !isAbsolute(marker.seed)) return undefined;
   const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
   if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
@@ -719,7 +773,7 @@ export function privateCopyIdentity(checkout: string): string | undefined {
   const stat = lstatSync(modules);
   if (!stat.isDirectory()) return undefined;
   const marker = readRegularJson<{ version?: unknown; key?: unknown; checkout?: unknown; seed?: unknown; method?: unknown }>(join(modules, CONSUMER_MARKER));
-  if (!marker || marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "private-copy"].includes(marker.method as string) ||
+  if (!marker || marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "private-copy", "hardlink-copy"].includes(marker.method as string) ||
       typeof marker.key !== "string" || typeof marker.seed !== "string" || !isAbsolute(marker.seed)) return undefined;
   const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
   if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
@@ -754,8 +808,7 @@ function replaceMaterialization(stage: string, dest: string): void {
   const retired = join(dirname(dest), `.rmd-dependency-retired-${randomUUID()}`);
   renameSync(dest, retired);
   try { renameSync(stage, dest); } catch (error) { renameSync(retired, dest); throw error; }
-  setWritable(retired, true);
-  rmSync(retired, { recursive: true, force: true });
+  removeTree(retired);
 }
 
 function lstatExists(path: string): boolean {
@@ -872,9 +925,8 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
       verifyPackages(checkout, join(seed, "node_modules"));
       return ready;
     });
-    const method: SeedMethod = meta.platform === "darwin" ? "apfs-clone" : opts.proof ? "private-copy" : "readonly-links";
-    if (method === "readonly-links") { linkPackages(join(seed, "node_modules"), targetStage); setWritable(targetStage, true); }
-    else { copyModules(join(seed, "node_modules"), targetStage, method === "apfs-clone"); setWritable(targetStage, true); }
+    const chosen = seedMethod(meta.platform, opts.proof);
+    const method = materializeModules(join(seed, "node_modules"), targetStage, chosen, opts);
     workspaceLinks(checkout, targetStage);
     for (const name of Object.keys(meta.files).filter(name => name.endsWith(`${sep}package.json`))) {
       const workspace = dirname(name), local = join(checkout, workspace, "node_modules"), source = join(seed, workspace, "node_modules");
@@ -883,13 +935,11 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
       if (!replaceLocal && lstatExists(local)) continue;
       const localStage = join(checkout, workspace, `.rmd-dependency-stage-${randomUUID()}`);
       try {
-        if (method === "readonly-links") linkPackages(source, localStage);
-        else copyModules(source, localStage, method === "apfs-clone");
-        setWritable(localStage, true);
+        const localMethod = materializeModules(source, localStage, chosen, opts);
         workspaceLinks(checkout, localStage, workspace);
-        registerConsumer(seed, join(checkout, workspace), localStage, meta.key, method, installed);
+        registerConsumer(seed, join(checkout, workspace), localStage, meta.key, localMethod, installed);
         if (replaceLocal) replaceMaterialization(localStage, local); else renameSync(localStage, local);
-      } finally { if (existsSync(localStage)) { setWritable(localStage, true); rmSync(localStage, { recursive: true, force: true }); } }
+      } finally { if (existsSync(localStage)) removeTree(localStage); }
     }
     // Register before publication, under the GC lock. A failed publication leaves a harmless stale reference.
     registerConsumer(seed, checkout, targetStage, meta.key, method, installed);
@@ -905,7 +955,7 @@ export function materializeDependencySeed(checkout: string, opts: DependencySeed
     if (primeRefusalReceipt(error)) throw error;
     throw withSeedKey(error, meta.key, opts.proof);
   } finally {
-    for (const path of [stage, targetStage]) if (existsSync(path)) { setWritable(path, true); rmSync(path, { recursive: true, force: true }); }
+    for (const path of [stage, targetStage]) if (existsSync(path)) removeTree(path);
     rmSync(lock, { recursive: true });
   }
 }
