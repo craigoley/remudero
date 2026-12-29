@@ -192,7 +192,7 @@ test("the hand-work count reads every pull request opened in its window, not onl
   assert.deepEqual(refused, { ok: false, reason: "fix-lane pull request page 2 is unreadable" });
 });
 
-test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to the reader and fills new hand pushes' files", async () => {
+test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to the reader and fills new hand pushes' files", async (t) => {
   const records: LedgerRecord[] = [FLEET_FAILED];
   const [push] = interventionsFromPullRequest(18000, FLEET_NODE, 0);
   let seen: readonly LedgerRecord[] | undefined;
@@ -200,9 +200,9 @@ test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to th
     owner: "acme", repo: "remudero", mintTaskId: () => "W1-T1", ledgerRecords: () => records, planState: () => ({ tasks: [] }),
     prOutcomes: () => new Map(),
     interventions: (_prs, sinceMs, ledger) => { seen = ledger; return { ok: true, interventions: [push!, ...handBuildsFromPullRequests([SESSION_PR], ledger, sinceMs)] }; },
-    commitFiles: async () => [{ path: "src/lib/sweep.ts", additions: 2, deletions: 1 }],
+    commitFiles: async () => [{ path: "src/lib/sweep.ts", additions: 2, deletions: 1 }], changeFiles: async () => ["src/lib/sweep.ts"],
   };
-  const spec = fixLaneGardenSpec({ repoRoot: ".", stateDir: ".", clock: fixedClock(NOW), log: () => {},
+  const spec = fixLaneGardenSpec({ repoRoot: ".", stateDir: tmp(t, "hand-evidence"), clock: fixedClock(NOW), log: () => {},
     openWorkspace: () => { throw new Error("unexpected workspace"); } }, sources);
   const inv = await spec.inventoryAsync!() as ReturnType<typeof fixLaneInventoryOf>;
   assert.equal(seen, records);
