@@ -210,3 +210,27 @@ test("unit test: a plan shard change outside the census edges does not select th
     assert.ok(!selected.narrow?.includes(daemonLoopCensus), `${path}: narrow`);
   }
 });
+
+let daemonLoopRealInput: AffectedSuitesInput | undefined;
+
+function readDaemonLoopRealInput(): AffectedSuitesInput {
+  // An empty change list keeps the listing from supplying readers for a different path.
+  return daemonLoopRealInput ??= readAffectedSuitesInput(REPO_ROOT, [], { symbolSuites: [] });
+}
+
+test("W1-T19718 criterion 1: every tracked src TypeScript file alone selects the daemon-loop census on the real input", { timeout: 30 * 60_000 }, () => {
+  const real = readDaemonLoopRealInput();
+  const paths = [...real.files.keys()].filter((path) => path.startsWith("src/") && path.endsWith(".ts"));
+  assert.ok(paths.length > 0, "the repository input contains tracked src TypeScript files");
+  for (const path of paths) {
+    const selected = selectAffectedSuites([path], real);
+    assert.equal(selected.fullRun, false, `${path}: ${selected.reasons.join("\n")}`);
+    assert.ok(selected.suites.includes(daemonLoopCensus), `${path} must select ${daemonLoopCensus}`);
+  }
+});
+
+test("W1-T19718 criterion 2: the daemon-loop walk helper alone selects the census on the real input", () => {
+  const selected = selectAffectedSuites([daemonLoopWalk], readDaemonLoopRealInput());
+  assert.equal(selected.fullRun, false, selected.reasons.join("\n"));
+  assert.ok(selected.suites.includes(daemonLoopCensus), `${daemonLoopWalk} must select ${daemonLoopCensus}`);
+});
