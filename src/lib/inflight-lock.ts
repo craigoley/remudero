@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fixedClock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, reclaimStaleLock } from "./fs-race-safe.js";
@@ -117,14 +117,16 @@ export function acquireInflightLock(
     host: opts.info?.host ?? hostname(),
     startedAt: opts.info?.startedAt ?? new Date().toISOString(),
   };
+  if (!taskId || /[/\\\0]/.test(taskId)) throw new Error("invalid inflight lock task id");
   const lockPath = inflightLockPath(inflightDir, taskId);
   mkdirSync(inflightDir, { recursive: true });
+  if (!lstatSync(resolve(inflightDir)).isDirectory()) throw new Error("inflight lock directory must be a real directory");
 
   for (;;) {
     try {
       const fd = openSync(lockPath, "wx"); // create-or-fail; no TOCTOU gap
-      writeSync(fd, JSON.stringify({ ...opts.extra, ...info }, null, 2));
-      closeSync(fd);
+      try { writeSync(fd, JSON.stringify({ ...opts.extra, ...info }, null, 2)); }
+      finally { closeSync(fd); }
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST" || opts.reclaim === false) throw e;

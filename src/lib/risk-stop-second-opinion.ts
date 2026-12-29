@@ -13,7 +13,7 @@ import { refuseIfLeftBehind } from "./left-behind-work.js";
 import { subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import type { OperatorNoteEntry } from "./operator-notes.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
-import { checkRiskStop, type MergedRiskStop, type RiskStopJudge } from "./risk-stop-check.js";
+import { checkRiskStop, type MergedRiskStop, type RiskStopJudge, type RiskStopVerdict } from "./risk-stop-check.js";
 
 /** A stop that still holds an open pull request, after its one fix round. */
 export interface StandingRiskStop extends MergedRiskStop {
@@ -21,8 +21,12 @@ export interface StandingRiskStop extends MergedRiskStop {
   taskId: string;
   /** The model that answered when it was stopped; the second opinion is never asked of the same company. */
   stoppedBy: string;
+  /** The reviewed change that was stopped, kept on the ruling that lifts the stop. */
+  change?: string;
   /** What the second opinion already said of this head. */
   opinion?: SecondOpinion;
+  /** Asked before the pull request's one fix round: a confirmed fault, or no usable answer, leaves the stop to that round. */
+  beforeFix?: boolean;
   /** The task's drop is already asked for. */
   dropAsked: boolean;
 }
@@ -79,26 +83,33 @@ export interface SecondOpinionPorts extends RiskStopJudge {
 export async function settleStandingStop(stop: StandingRiskStop, ports: SecondOpinionPorts): Promise<string> {
   let opinion = stop.opinion;
   if (opinion === undefined) {
-    const verdict = await checkRiskStop(stop, ports, { asks: SECOND_OPINION_ASKS, standing: true });
-    // No usable answer is no ruling: nothing is released and nothing is closed on it.
-    if (verdict.label === "unproven") return `the second model gave no usable answer: ${verdict.reasons.join("; ")}`;
-    opinion = { label: verdict.label, faults: verdict.faults.map((f) => `${f.path}:${f.line}: ${f.why}`) };
+    const verdict = await checkRiskStop(stop, ports, { asks: SECOND_OPINION_ASKS, standing: true }).catch((error: unknown): RiskStopVerdict => {
+      if (stop.beforeFix !== true) throw error;
+      return { label: "unproven", faults: [], reasons: [String((error as Error)?.message ?? error)], asks: 0 };
+    });
+    // No usable answer is no ruling: nothing is released and nothing is closed on it. Before the fix round it is written down, so
+    // that the round starts on the next pass.
+    if (verdict.label === "unproven" && stop.beforeFix !== true) return `the second model gave no usable answer: ${verdict.reasons.join("; ")}`;
+    opinion = verdict.label === "unproven" ? undefined : { label: verdict.label, faults: verdict.faults.map((f) => `${f.path}:${f.line}: ${f.why}`) };
     ports.log(RISK_STOP_CHECKED_STEP, {
       pull_request: stop.key, pr_url: stop.prUrl, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, decided_by: "second_opinion",
       judge_model: ports.judgeModel(), stopped_by: stop.stoppedBy, evidence_sha: stop.headSha, findings: stop.findings,
       ...(stop.inputDigest === undefined ? {} : { input_digest: stop.inputDigest }), asks: verdict.asks, reasons: verdict.reasons,
-      places: verdict.faults.map((f) => `${f.path}:${f.line}`), faults: opinion.faults, cost_usd: ports.spentUsd(),
+      places: verdict.faults.map((f) => `${f.path}:${f.line}`), faults: opinion?.faults ?? [], cost_usd: ports.spentUsd(),
     });
+    if (opinion === undefined) return `the second model gave no usable answer, so the fix round goes first: ${verdict.reasons.join("; ")}`;
   }
   if (opinion.label === "false_alarm") {
     refuseIfLeftBehind("a safety ruling"); // W1-T19778
     // The row every merge gate already reads as the judge's later word on this head.
     ports.log("risk_judge.decision", {
       pr_url: stop.prUrl, pr_number: stop.prNumber, head_sha: stop.headSha, verdict: "low", action: "proceed", decided_by: "second_opinion",
+      ...(stop.change === undefined ? {} : { reviewed_change: stop.change }),
       reason: "a second company's model found no real fault behind the stop",
     });
     return "a second company's model found no real fault, so the stop is lifted";
   }
+  if (stop.beforeFix === true) return "the fault is confirmed, so it goes to the pull request's one fix round";
   return rebuildOrDrop(stop, opinion.faults, ports);
 }
 

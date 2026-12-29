@@ -2866,6 +2866,7 @@ export async function daemonCommand(
   bootPhases.mark("wiring");
   if (bootHold) {
     log("daemon.boot_held", {
+      ...(daemonLoadedCodeSha ? { head_sha: daemonLoadedCodeSha } : {}),
       control: bootHold.control,
       detail: bootHold.detail,
       reason: `fleet ${bootHold.control} hold: ${bootHold.detail}`,

@@ -184,7 +184,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
+import { outsideRunMode, reviewedChangeAt, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -8078,7 +8078,7 @@ function riskStopFixRead(lines: ReadonlyArray<Record<string, unknown>>, pr: Open
     return { refused: "the head is not on this task's own run branch, so no fix worker may push to it" };
   }
   const spent = riskStopFixSpent(lines, pr, runId);
-  return spent === undefined ? { reasons } : { refused: spent };
+  return spent === undefined ? { reasons: [...(standingRiskStop(lines, pr)?.opinion?.faults ?? []), ...reasons] } : { refused: spent };
 }
 
 /** W1-T18283 — why the PR's one round is used, or `undefined` while it is not. A taken row counts from the moment it is
@@ -8149,11 +8149,14 @@ function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Ope
   if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP" ||
     typeof decision.served_model !== "string" || taskId === undefined || !fixHeadAcceptable(pr.headRefName, taskId, false)) return undefined;
   const since = String(latest!.row.ts);
+  const change = typeof decision.reviewed_change === "string" ? decision.reviewed_change : reviewedChangeAt(lines, pr.prUrl, pr.headSha);
   const said = lines.findLast((line) => line.step === RISK_STOP_CHECKED_STEP && line.decided_by === "second_opinion" &&
     line.pr_number === pr.prNumber && line.head_sha === pr.headSha && String(line.ts) >= since);
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
-    taskId, stoppedBy: decision.served_model,
+    taskId, stoppedBy: decision.served_model, ...(change === undefined ? {} : { change }),
+    // Low risk, and stopped only because the judge was unsure: no fault is claimed yet that a fix round could act on.
+    ...(decision.verdict === "low" && said === undefined ? { beforeFix: true } : {}),
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
     dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
@@ -8174,11 +8177,11 @@ function nameOverdueStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, un
 }
 
 /** W1-T19179 — start the settlement of this head's standing stop beside the pass. */
-function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): string {
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, beforeFix: boolean): string {
   const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
   if (stop === undefined) return "";
   const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
-  deps.settleStandingStop!(stop, {
+  deps.settleStandingStop!({ ...stop, beforeFix }, {
     readNotes: (taskId) => {
       if (notes === undefined) throw new Error("the task notes are not wired");
       return notes.readNotes(taskId);
@@ -8188,7 +8191,7 @@ function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown
       : fence(pr, pr.headSha, before, async () => { await deps.close(pr, why); }),
   });
   return stop.opinion?.label === "confirmed" ? "; a second company's model confirms the fault, so the task is built again or dropped"
-    : "; a second company's model is asked whether the fault is real";
+    : `; a second company's model is asked whether the fault is real${beforeFix ? ", before a fix round" : ""}`;
 }
 
 /** The share of a risk-judge reason the stall report repeats; the full text stays on its decision row. */
@@ -22198,7 +22201,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
+export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22234,6 +22237,7 @@ export function riskJudgeHandedOffHead(
           // W1-T19778: another walk may be asking for this head's ruling now, so a late one is not written.
           if (step === "risk_judge.decision") refuseIfLeftBehind("a safety ruling");
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
+          if (step === "risk_judge.decision" && asked?.change !== undefined) row.reviewed_change = asked.change;
           if (step === "risk_judge.decision" && pr.checksState === "pending") row.asked_beside_checks = true;
           if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
           if (asked?.record !== true) log(step, row);
@@ -22404,6 +22408,14 @@ function logRiskJudgeUnavailable(
   });
 }
 
+/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head. */
+function judgeOfReviewedChange(judge: SweepDeps["judgeHandedOffHead"], pr: OpenPrView,
+  lines: ReadonlyArray<Record<string, unknown>>): SweepDeps["judgeHandedOffHead"] {
+  const change = reviewedChangeAt(lines, pr.prUrl, pr.headSha);
+  return judge === undefined || change === undefined ? judge
+    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined : { ...asked, change });
+}
+
 /** W1-T5523 — start `judge(pr)` without awaiting it. Its outcome is recorded on the flight and frees
  *  the slot; a throw, a rejection, an `unavailable` answer or an overrun of the pool's bound ledgers
  *  `sweep.risk_judge_unavailable` once. The first outcome wins; an overrun also ABORTS the judge's signal (W1-T5659),
@@ -22537,7 +22549,7 @@ async function askJudgeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<
   const key = `${pr.prNumber}@${pr.headSha}`;
   if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key) || !onlyChecksRemain(pr, lines)) return;
   const handoff = await headAwaitingJudgment(pr, lines, deps.outsideRunMode);
-  if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, deps.judgeHandedOffHead, log, pool);
+  if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, lines)!, log, pool);
 }
 
 /*
@@ -28266,9 +28278,12 @@ export function sweepWalkOrder(prs: readonly Pick<OpenPrView, "createdAt" | "prN
   return orderPendingReviews(prs.map((pr, index) => ({ pr, index }))).map((job) => job.index);
 }
 
-/** One head's turn to claim fix capacity: `wait` resolves once every longer-waiting head of the same light pass has
- *  given its turn up, and `done` gives up this one. */
-export interface FixClaimTurn { wait: () => Promise<void>; done: () => void }
+/** One head's turn to claim fix capacity. The walk gives it up with `done` unless it hands ownership to a round. */
+export interface FixClaimTurn {
+  wait: () => Promise<void>;
+  done: () => void;
+  transferToRound: () => () => void;
+}
 
 /** W1-T15998: a light pass runs one `runSweep` per pull request, so fix capacity went to whichever walk reached its
  *  claim first, and a head that had waited an hour lost to one opened a minute ago. Each red (checks or review) or
@@ -28293,10 +28308,22 @@ export function fixClaimTurns(prs: readonly OpenPrView[], lines: ReadonlyArray<R
   let ahead: Promise<unknown> = Promise.resolve();
   return new Map(ordered.map((pr) => {
     const before = ahead;
-    let done!: () => void;
-    const own = new Promise<void>((resolve) => { done = resolve; });
+    let resolveTurn: (() => void) | undefined;
+    const own = new Promise<void>((resolve) => { resolveTurn = resolve; });
     ahead = Promise.all([before, own]);
-    return [pr.prNumber, { wait: async () => { await before; }, done }];
+    const release = () => {
+      resolveTurn?.();
+      resolveTurn = undefined;
+    };
+    let releaseFromWalk: (() => void) | undefined = release;
+    return [pr.prNumber, {
+      wait: async () => { await before; },
+      done: () => releaseFromWalk?.(),
+      transferToRound: () => {
+        releaseFromWalk = undefined;
+        return release;
+      },
+    }];
   }));
 }
 
@@ -33192,6 +33219,8 @@ async function runSweepPinned(
             }
           }
           else {
+            // The walk can settle while the round is still awaiting its progress judgment.
+            const releaseTurn = deps.fixClaimTurn?.transferToRound();
             const work = claimed.run(async () => {
               const history = readLedger(deps.ledgerPath).filter((l) => l.pr_number === pr.prNumber && l.head_sha === pr.headSha &&
                 (l.step === "sweep.plan_round.pushed" || l.step === "sweep.plan_round.refused"));
@@ -33236,6 +33265,7 @@ async function runSweepPinned(
                 if (progress.verdict === "change-approach") pr.pendingAnswer = { ...pr.pendingAnswer, constraint: progress.approach };
               }
               const admission = claimFixAdmission?.(pr);
+              releaseTurn?.();
               if (admission && !admission.admitted) {
                 repair.reason = admission.reason;
                 return;
@@ -33255,7 +33285,7 @@ async function runSweepPinned(
               }
               appendLine(deps.ledgerPath, { ...row, step: result.outcome === "refused" ? "sweep.plan_round.refused" : "sweep.plan_round.pushed", ...result });
               repair.reason = `plan-scoped round ${result.outcome}${result.reason ? `: ${result.reason}` : ""}`;
-            });
+            }).finally(releaseTurn);
             if (deps.detachFixWait) detachPassFix(work, { actionKind: "fix-dispatch", taskId: escalationTaskIdFor(pr),
               fixKey: claimed.fixKey, release: claimed.release, abandon: claimed.abandon });
             else await work;
@@ -33944,11 +33974,14 @@ async function runSweepPinned(
         const riskStopFixRefused = riskStopFix === undefined ? undefined : "refused" in riskStopFix ? riskStopFix.refused
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
-        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
+        const askBeforeFix = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
+          !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) && standingRiskStop(ledgerLines, pr)?.beforeFix === true;
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askBeforeFix;
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
-          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
+          (askBeforeFix || riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr, askBeforeFix) : "";
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
@@ -34566,7 +34599,7 @@ async function runSweepPinned(
               }
               if (handoff !== undefined) {
                 const riskHold = await holdHandedOffHeadForRiskJudgment(
-                  pr, handoff, deps.judgeHandedOffHead, log, judgmentPool,
+                  pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, ledgerLines), log, judgmentPool,
                 );
                 if (riskHold !== undefined) {
                   acted = false;
@@ -36803,7 +36836,7 @@ async function runSweepPinned(
               // W1-T19157: this lane is the only one that arms a Dependabot PR, so it asks the risk judge itself.
               const handoff = retryTask === undefined ? undefined : await headAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode);
               const riskHold = handoff === undefined ? undefined
-                : await holdHandedOffHeadForRiskJudgment(pr, handoff, deps.judgeHandedOffHead, log, judgmentPool);
+                : await holdHandedOffHeadForRiskJudgment(pr, handoff, judgeOfReviewedChange(deps.judgeHandedOffHead, pr, ledgerLines), log, judgmentPool);
               if (riskHold !== undefined) {
                 acted = false;
                 standDownReason = riskHold;
@@ -37890,10 +37923,13 @@ async function runSweepPinned(
       return workerAdmissionHoldReason(deps) ?? stackParentHold(deps, pr).reason;
     };
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
-      const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
+      const read = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
         bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
         checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
+      // The strike handed this conflict to the sweep. Its ended seed can be retried by the conflict gardener.
+      const seed: FixSeedRead | undefined = read?.kind === "held" && read.hold?.site === "rung.strike" &&
+        read.hold.reason === CONFLICT_REPAIR_HANDOFF_REASON ? { kind: "ended", seed: read.seed } : read;
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),

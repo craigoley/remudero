@@ -2860,7 +2860,7 @@ export function buildMainHealthRung(
       if (lines.some((line) => line.step === "main.repair.bisecting" && line.purpose !== "revert-proof" &&
         !lines.some((l) => l.step === "main.repair.located" && l.bisection_of === line.first_red_sha))) {
         deps.log("main.repair.bisection_pending", { head_sha: sha });
-        return false;
+        return true;
       }
       // W1-T13135: a red longer than the run history window keeps the culprit located for it earlier.
       const reuse = observation.runHistoryWindowExhausted ? reusableMainRepairLocation(lines, red, atMs) : undefined;
@@ -3582,14 +3582,6 @@ export function buildMainHealthRung(
           lastSuccessfulObservationAtMs = startedAtMs;
           return;
         }
-        // W1-T6403: the same red the lane already owns re-reads no CI log; it only advances the repair.
-        if (signature === repairedSignature && deps.repair) {
-          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
-            lastSuccessfulObservationAtMs = startedAtMs;
-            return;
-          }
-          repairedSignature = undefined;
-        }
         observation = enrichMainHealthObservation(observation, {
           // W1-T9690: always passed, so an empty (unknown) set names no green rather than reading every workflow.
           requiredWorkflows: workflowEvidence?.carries ?? new Set<string>(),
@@ -3598,6 +3590,14 @@ export function buildMainHealthRung(
           ...(decidedHistory ? { runHistory: decidedHistory } : {}),
           ...(runHistoryUnavailable ? { runHistoryUnavailable } : {}),
         });
+        // W1-T6403: advance an owned red with its attribution and failing-test evidence intact.
+        if (signature === repairedSignature && deps.repair) {
+          if (await repairRedMain(deps.repair, observation, sha, branch, failures ?? [], startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
+            lastSuccessfulObservationAtMs = startedAtMs;
+            return;
+          }
+          repairedSignature = undefined;
+        }
         const failingNames = [...observation.failingChecks].sort();
         const evidenceNames = [...(failures ?? [])].map((failure) => failure.name).sort();
         const exactEvidenceSet =

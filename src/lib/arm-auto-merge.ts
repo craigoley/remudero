@@ -872,9 +872,9 @@ export function realArmDeps(
       if (qualification) qualification.observeSync("arm", write, prUrl);
       else write();
     },
-    mergeDirect: (prUrl) => {
+    mergeDirect: (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `merging ${prUrl} directly`);
-      mergeDirectViaRest(prUrl, undefined, undefined, undefined, qualification, () => assertConfiguredMergeUnheld(prUrl, loadConfigImpl));
+      mergeDirectViaRest(prUrl, undefined, undefined, expectedHead, qualification, () => assertConfiguredMergeUnheld(prUrl, loadConfigImpl));
     },
     disableAuto: (prUrl) => {
       assertLiveWriteAllowed("gh-pr-merge", `disabling auto-merge on ${prUrl}`);
