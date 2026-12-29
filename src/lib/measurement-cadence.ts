@@ -12,6 +12,7 @@ import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative } from "node:path";
 import type { CallExpression, Module } from "@swc/core";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -498,58 +499,43 @@ function isAdoptionSourcePath(path: string): boolean {
   return /^src\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path);
 }
 
-/** Preserve quoted comment markers; `eraseStrings` prevents data/prose from becoming callers.
- * Templates are conservatively erased as one value. */
+// A slash after an expression divides; elsewhere it can start a regular expression.
+const ADOPTION_EXPRESSION_ENDS = new Set([
+  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
+  SyntaxKind.StringLiteral, SyntaxKind.RegularExpressionLiteral, SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateTail, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken,
+  SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken, SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword,
+  SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword,
+]);
+
+/** Erase prose while preserving offsets, line breaks and code inside template interpolations. */
 function stripAdoptionText(text: string, eraseStrings: boolean): string {
+  const scanner = createScanner(false, undefined, text);
   const out: string[] = [];
-  for (let i = 0; i < text.length;) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (ch === "/" && next === "/") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && text[i] !== "\n") {
-        out.push(" ");
-        i += 1;
-      }
-      continue;
+  const braceDepths: number[] = [];
+  let previous = SyntaxKind.Unknown;
+  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
+    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) &&
+        !ADOPTION_EXPRESSION_ENDS.has(previous)) token = scanner.reScanSlashToken();
+    if (token === SyntaxKind.TemplateHead) braceDepths.push(0);
+    else if (token === SyntaxKind.OpenBraceToken && braceDepths.length > 0) braceDepths[braceDepths.length - 1]++;
+    else if (token === SyntaxKind.CloseBraceToken && braceDepths.length > 0) {
+      if (braceDepths[braceDepths.length - 1] === 0) {
+        token = scanner.reScanTemplateToken(false);
+        if (token === SyntaxKind.TemplateTail) braceDepths.pop();
+      } else braceDepths[braceDepths.length - 1]--;
     }
-    if (ch === "/" && next === "*") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
-        out.push(text[i] === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      if (i < text.length) {
-        out.push("  ");
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out.push(eraseStrings ? " " : ch);
-      i += 1;
-      while (i < text.length) {
-        const value = text[i];
-        if (value === "\\") {
-          out.push(eraseStrings ? " " : value);
-          i += 1;
-          if (i < text.length) {
-            out.push(eraseStrings ? (text[i] === "\n" ? "\n" : " ") : text[i]);
-            i += 1;
-          }
-          continue;
-        }
-        out.push(eraseStrings ? (value === "\n" ? "\n" : " ") : value);
-        i += 1;
-        if (value === quote) break;
-      }
-      continue;
-    }
-    out.push(ch);
-    i += 1;
+    // A lone hash can leave the scanner at an empty token in incomplete source.
+    const start = scanner.getTokenStart();
+    const end = Math.max(scanner.getTokenEnd(), start + 1);
+    if (end > scanner.getTokenEnd()) scanner.resetTokenState(end);
+    const value = text.slice(start, end);
+    const erase = token === SyntaxKind.SingleLineCommentTrivia || token === SyntaxKind.MultiLineCommentTrivia ||
+      (eraseStrings && (token === SyntaxKind.StringLiteral || token === SyntaxKind.RegularExpressionLiteral ||
+        token === SyntaxKind.NoSubstitutionTemplateLiteral || token === SyntaxKind.TemplateHead ||
+        token === SyntaxKind.TemplateMiddle || token === SyntaxKind.TemplateTail));
+    out.push(erase ? value.replace(/[^\r\n]/g, " ") : value);
+    if (token < SyntaxKind.FirstTriviaToken || token > SyntaxKind.LastTriviaToken) previous = token;
   }
   return out.join("");
 }

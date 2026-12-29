@@ -9667,6 +9667,8 @@ export const ADDITIVE_REGISTRATION_SURFACES = Object.freeze([
   { path: "src/lib/config-schema.ts", literal: "ENV_REGISTRY" },
   { path: "src/lib/authority.ts", literal: "AUTHORITY_TABLE" },
   { path: "scripts/bound-kind-baseline.json", literal: "grandfathered", format: "json", shrinkOnly: true },
+  // A new ledger reader must be declared here, and no task that adds one listed this file. Review admits the same new rows.
+  { path: "src/lib/ledger-cold-readers.ts", literal: "LEDGER_COLD_READER_REGISTRY", newRowsOnly: "whole new { file, site, cold, reason } rows with plain string values; no declare(...) list gains a name" },
   // W1-T13378: rows added only for the COMMANDS verbs the pull request's own diff adds (prAddedVerbs).
   { path: "scripts/console-parity-ratchet.mjs", literal: "CLI_ONLY", prVerbsOnly: true },
   { path: "scripts/console-parity-baseline.json", literal: "uncoveredVerbs", format: "json", prVerbsOnly: true },
@@ -9682,6 +9684,10 @@ export const VERB_REGISTRATION_PATHS: readonly string[] = ADDITIVE_REGISTRATION_
 /** The lists of old exceptions a pull request may take rows out of, and never add to or edit ({@link isAdditiveRegistrationChange}). */
 export const SHRINKING_LIST_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
   .filter((row) => "shrinkOnly" in row).map((row) => row.path);
+
+/** The registries whose new rows a review also admits outside a task's files: (`review-scope-admission.ts`). */
+export const REVIEW_ADMITTED_ROW_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
+  .filter((row) => "newRowsOnly" in row).map((row) => row.path);
 
 /** `prAddedVerbs` is set only by {@link withPrAddedVerbs} from git, never from a worker's report. */
 export type RegistrationChange = { path: string; before?: string; after?: string; error?: string; prAddedVerbs?: readonly string[] };
@@ -9803,6 +9809,32 @@ function addsOnlyPrVerbs(added: readonly string[], kept: readonly string[], lite
     keys.every((key) => key !== undefined && verbs.includes(key) && !existing.has(key));
 }
 
+/** `file site` of a row that is exactly { file, site, cold, reason }, each a plain string and none blank but `site`; else undefined. */
+function coldReaderRowKey(row: string): string | undefined {
+  const scanner = createScanner(true, undefined, row);
+  if (scanner.scan() !== SyntaxKind.OpenBraceToken) return undefined;
+  const fields = new Map<string, string>();
+  let token = scanner.scan();
+  while (token === SyntaxKind.Identifier) {
+    const name = scanner.getTokenValue();
+    if (fields.has(name) || scanner.scan() !== SyntaxKind.ColonToken || scanner.scan() !== SyntaxKind.StringLiteral) return undefined;
+    fields.set(name, scanner.getTokenValue().trim());
+    token = scanner.scan();
+    if (token === SyntaxKind.CommaToken) token = scanner.scan();
+    else if (token !== SyntaxKind.CloseBraceToken) return undefined;
+  }
+  if (token !== SyntaxKind.CloseBraceToken || scanner.scan() !== SyntaxKind.EndOfFile || fields.size !== 4) return undefined;
+  if (!["file", "cold", "reason"].every((name) => fields.get(name)) || !fields.has("site")) return undefined;
+  return `${fields.get("file")} ${fields.get("site")}`;
+}
+
+/** Every added row is a whole new declaration, and none repeats another or a kept one. The kept rows may have any shape. */
+function addsOnlyNewReaders(added: readonly string[], kept: readonly string[]): boolean {
+  const existing = new Set(kept.map(coldReaderRowKey));
+  const keys = added.map(coldReaderRowKey);
+  return new Set(keys).size === keys.length && keys.every((key) => key !== undefined && !existing.has(key));
+}
+
 /** W1-T5691: preserve every existing row and every byte outside the named literal. */
 export function isAdditiveRegistrationChange(change: RegistrationChange): boolean {
   const surface = ADDITIVE_REGISTRATION_SURFACES.find((row) => row.path === change.path);
@@ -9816,6 +9848,7 @@ export function isAdditiveRegistrationChange(change: RegistrationChange): boolea
   const [smallText, largeText] = shrink ? [change.after, change.before] : [change.before, change.after];
   const added = registrationAdditions(small.rows, large.rows);
   if (added === undefined || added.length === 0 || !registrationSubsequence(smallText.split("\n"), largeText.split("\n"))) return false;
+  if ("newRowsOnly" in surface) return addsOnlyNewReaders(added, small.rows);
   if ("prVerbsOnly" in surface) return addsOnlyPrVerbs(added, small.rows, surface.literal, change.prAddedVerbs);
   const keys = large.rows.map((row) => registrationKey(row, surface.literal));
   return keys.every((key) => key !== undefined) && new Set(keys).size === keys.length;
