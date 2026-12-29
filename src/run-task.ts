@@ -653,6 +653,7 @@ import {
 // (readGhRateLimitRemaining, unrelated cadence, unchanged) — reads BOTH gh api rate_limit
 // buckets off one exec call for runDaemon's own `readGhQuota` dep, wired below.
 import {
+  goneDaemonLastSeen,
   isBucketExhausted,
   readGhRateLimitBuckets,
   type GhRateLimitBuckets,
@@ -37550,6 +37551,19 @@ function parkedTaskOfAsk(askId: string, plan: Plan): string | undefined {
   return task?.verify === "human" && task.status === "queued" ? taskId : undefined;
 }
 
+/** W1-T19008: why a release into this state root would reach no daemon, or undefined when one may read it. */
+function unreadStateRefusal(verb: string, id: string, root: string, nowMs: number): string | undefined {
+  const live = readLedgerLines(ledgerPathFor({ root })); // ledger-read-intent: live — an archive is read below, only to clear a refusal.
+  if (goneDaemonLastSeen(live, nowMs) === undefined) return undefined;
+  // Rotation keeps old boot rows and archives the ticks, so just after one a live daemon's newest row is in the newest archive.
+  const rotated = readLedgerUnionRecordsSync(join(root, "state"), { order: "newest-first", maxRotations: 1,
+    where: (row) => typeof row.step === "string" && row.step.startsWith("daemon.") }).rows;
+  const lastSeen = goneDaemonLastSeen(rotated, nowMs);
+  return lastSeen === undefined ? undefined
+    : `rmd ${verb}: cannot release '${id}': no daemon reads the state root ${root} (its last daemon row is ${lastSeen}) — nothing released. ` +
+      "Approve in the Console, or run this command on the fleet's host.";
+}
+
 /** W1-T4050 — the proposal `approveParkedTask` stages when `risk.verifyHumanReleaseEnabled` is
  *  `false`, rather than writing the release row directly. Derived from `taskId` alone, so
  *  naming the same parked task twice while the switch stays off stages one proposal, not two
@@ -37875,6 +37889,11 @@ export async function approveCommand(
   const bareTokens = rest.filter((t, i) => !t.startsWith("--") && !(i > 0 && rest[i - 1] === "--note"));
   if (proposalId && bareTokens.length === 1 && namesATask(proposalId)) {
     const config = deps.config ?? loadConfig();
+    const unread = unreadStateRefusal("approve", proposalId, config.root, (deps.clock ?? systemClock).now());
+    if (unread !== undefined) {
+      console.error(unread);
+      return 1;
+    }
     const stateDir = join(config.root, "state");
     const replayArg = rest.find((arg, index) => rest[index - 1] !== "--note" && arg.startsWith(APPROVE_PUBLIC_REPLAY_FLAG));
     const expectedPublicDigest = replayArg?.slice(APPROVE_PUBLIC_REPLAY_FLAG.length);
@@ -37947,6 +37966,15 @@ export async function approveCommand(
   // The whole registry composes the plan, as the Inbox's does; only this ask decides whether the catalog is read.
   const registry = parseProposalRegistry(readFileIfExists(registryPath));
   const catalogState = dirname(ledgerPathFor(config));
+  // W1-T19008: before the plan load, which throws when the daemon's target checkout is gone. A reframed ask files a pull request.
+  if (/^(?:verify-human|machine-judge):/.test(proposalId) && namesATask(deriveTaskReferent(proposalId) ?? "") &&
+      !registry.some((p) => p.id === proposalId && (p.reframeHistory ?? []).some((round) => !round.retracted))) {
+    const unread = unreadStateRefusal("approve", proposalId, config.root, (deps.clock ?? systemClock).now());
+    if (unread !== undefined) {
+      console.error(unread);
+      return 1;
+    }
+  }
   const publicPlan = loadPlan(planPath);
   const plan = await readAskTaskPlan(publicPlan, registry, catalogState,
     deps.readInboxCatalog ?? ((pub) => readBoardCatalogs(pub, catalogState, deps.taskLookup?.api)),
@@ -41400,7 +41428,7 @@ async function correctCommand(rest: string[]): Promise<number> {
  * (status.ts) read exactly like a `pr.opened` reset, so the task is dispatchable on the daemon's next tick. Best-effort closes the task's open
  * circuit-breaker needs-human issue (`dispatch.circuit_broken.escalated`'s `issue_url`, if one exists and has not already gone terminal) with a pointer to
  * the release row — a close failure is reported but never blocks the release itself, since the ledger row is what dispatch reads. */
-async function releaseCommand(rest: string[]): Promise<number> {
+export async function releaseCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("release", rest.slice(1), ["--reason"], []);
   if (badArg) {
@@ -41411,6 +41439,14 @@ async function releaseCommand(rest: string[]): Promise<number> {
   if (!reason) {
     console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + usageOf("release"));
     return 2;
+  }
+
+  const configuredState = instanceStateDirIfConfigured();
+  const unread = configuredState === undefined ? undefined
+    : unreadStateRefusal("release", taskId, dirname(configuredState), systemClock.now());
+  if (unread !== undefined) {
+    console.error(unread);
+    return 1;
   }
 
   // W1-T10925: in a consumer instance cwd is the ENGINE checkout, whose plan never holds the target's ids.
