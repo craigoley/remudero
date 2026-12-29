@@ -16,7 +16,6 @@ import { loadPolicy } from "../src/lib/policy.js";
 const cfg = () => ({ root: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}rung-`)) }) as never;
 const noSweeps = {
   sweepTempDirs: () => ({ removed: [] }) as never,
-  reapClonesSurvey: () => ({ reaped: [], bytesReclaimed: 0 }) as never,
   sweepWorkerHomes: () => ({ removed: [] }) as never,
   workerHomeRoot: () => "/nowhere",
   objectRepoDir: () => "/repo",

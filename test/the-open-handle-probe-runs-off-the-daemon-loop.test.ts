@@ -125,9 +125,17 @@ test("the awaited and sync open-handle probes answer identically on a held and a
   assert.deepEqual(heldAwaited, { count: heldSync });
 });
 
-test("an lsof that cannot run reads as held on both probes, fail closed", async () => {
+test("W1-T18235: the clone module exports only the open-files check", () => {
+  assert.deepEqual(Object.keys(cloneLib).sort(), ["defaultOpenFileCount", "defaultOpenFileCountAsync"]);
+});
+
+test("W1-T18235: the object cleanup still reads a missing lsof as in use", async (t) => {
   const dir = scratch("probe-missing");
   const emptyBin = scratch("probe-empty-bin");
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(emptyBin, { recursive: true, force: true });
+  });
   const savedPath = process.env.PATH;
   process.env.PATH = emptyBin;
   let sync: number;
@@ -135,20 +143,17 @@ test("an lsof that cannot run reads as held on both probes, fail closed", async 
   try {
     sync = cloneLib.defaultOpenFileCount(dir);
     awaited = await cloneLib.defaultOpenFileCountAsync(dir);
+    const result = await reaperLib.reapGitObjectsAsync(dir, dir, {
+      looseObjectCount: () => reaperLib.LOOSE_OBJECT_FLOOR + 1,
+      listWorktrees: () => [],
+      openFileCountAsync: cloneLib.defaultOpenFileCountAsync,
+      runPrune: () => assert.fail("a missing probe must refuse pruning"),
+    });
+    assert.match(result.refusedBecause ?? "", /^1 open handle/);
+    assert.equal(result.pruned, 0);
   } finally {
     process.env.PATH = savedPath;
   }
   assert.equal(sync, 1);
   assert.deepEqual(awaited, { count: 1 });
-});
-
-test("the awaited origin read answers the url, null for a non-repo, and its bound when git hangs", async () => {
-  const store = gitRepo({ kind: "probe-origin" });
-  store.addRemote("origin", "https://github.com/craigoley/remudero.git");
-  assert.equal(await cloneLib.defaultOriginOfAsync(store.dir), cloneLib.defaultOriginOf(store.dir));
-  assert.equal(await cloneLib.defaultOriginOfAsync(store.dir), "https://github.com/craigoley/remudero.git");
-  const plain = scratch("probe-origin-plain");
-  assert.equal(await cloneLib.defaultOriginOfAsync(plain), null);
-  const timedOut = await withBinScript("git", "exec sleep 30", () => cloneLib.defaultOriginOfAsync(store.dir, 200));
-  assert.equal(timedOut, cloneLib.PROBE_TIMED_OUT, "a slow origin read is named, never read as a foreign repo");
 });

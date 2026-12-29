@@ -19,7 +19,6 @@ import { logDiskReclaimRung, runRepositoryMaintenanceRung } from "../src/run-tas
 
 const noSweeps = {
   sweepTempDirs: () => ({ removed: [] }) as never,
-  reapClonesSurvey: () => ({ reaped: [], bytesReclaimed: 0 }) as never,
   sweepWorkerHomes: () => ({ removed: [] }) as never,
   workerHomeRoot: () => "/nowhere",
 };

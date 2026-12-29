@@ -1618,13 +1618,6 @@ import {
   emissionsReport,
   EMISSIONS_ALLOWLIST,
 } from "./lib/emissions.js";
-import {
-  cloneReapRoots,
-  reapStaleClones,
-  reapStaleClonesAsync,
-  tallyDispositions,
-  type CloneReapSummary,
-} from "./lib/clone-reaper.js";
 import { runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
 
 /** W1-T3092: bumped when the object reap OPERATION changes shape, so a stale ratification refuses
@@ -20504,7 +20497,6 @@ export const BOARD_REVIEW_CONTRACT_VERSION = "v1";
 export const CI_LEARNING_CADENCE_CONTRACT_VERSION = "v1";
 export const WIPE_TEST_CADENCE_CONTRACT_VERSION = "v1";
 export const HEADROOM_CONTRACT_VERSION = "v1";
-export const SCRATCH_REAP_CONTRACT_VERSION = "v1";
 export const WORKTREE_REAP_BOOT_CONTRACT_VERSION = "v1";
 // W1-T2761: `workerRuleHeadlines` joins GATED_RUNGS the moment its `.enabled` origin entry
 // lands in policy.ts, exactly as wipeTestCadence's own comment above describes. Its constant is
@@ -20533,7 +20525,6 @@ export const RUNG_CONTRACT_VERSIONS: Readonly<Record<string, string>> = {
   // unpinnable, which is that guard working. v1 because it ships here for the first time.
   wipeTestCadence: WIPE_TEST_CADENCE_CONTRACT_VERSION,
   headroom: HEADROOM_CONTRACT_VERSION,
-  scratchReap: SCRATCH_REAP_CONTRACT_VERSION,
   worktreeReapBoot: WORKTREE_REAP_BOOT_CONTRACT_VERSION,
   workerRuleHeadlines: WORKER_RULE_HEADLINES_CONTRACT_VERSION,
   // W1-T3092: GATED_RUNGS is DERIVED from EXPECTED_ORIGIN_KIND, so adding `objectReap.enabled`
@@ -25149,81 +25140,6 @@ async function drainCommand(
  * same way. */
 export { headroomPolicyFromCurve };
 
-/** The boot rung for {@link reapStaleClones} (impl-EK): survey the scratch roots for abandoned review clones and ledger the outcome. `scratchReap.enabled`
- * gates whether anything is actually removed — while false this is a pure survey, which is the state it ships in. A LEDGER LINE, NOT A DECISION INPUT.
- * `daemon.clone_reap` is deliberately NOT added to `DECISION_RELEVANT_LEDGER_STEPS`: nothing reads it to decide anything, so a rotation archiving it
- * changes no behaviour. Adding it there would make the fleet carry a line forever for no consumer — the inverse of the `sweep.absent_repush` case, where
- * the count IS the bound and rotation resets it. EMITS UNCONDITIONALLY whenever the survey completes, actionable or not (W1-T1086 re-ruling of the prior
- * `if (actionable.length)` gate): a survey landing entirely on non-actionable dispositions (e.g. `not-a-fleet-clone`) is otherwise indistinguishable in the
- * ledger from an empty root, a wrong root, or a survey that threw. `dispositions` (via {@link tallyDispositions}, already the full tally) names WHY nothing
- * was actionable, and `roots_surveyed` — the count of roots THIS survey itself passed to the reaper — separates "surveyed nothing because there was
- * nothing" from "surveyed nothing because the roots resolved to nowhere". `candidate_bytes` stays summed over `actionable` only, unchanged. A survey that
- * THREW still writes nothing (see the try/catch below) — this makes a COMPLETED survey always speak, not a failed one. Deps are injectable and appended
- * LAST so no positional caller shifts; the default path reads the real policy and the real roots. */
-export function logCloneReapSurvey(
-  config: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[0],
-  log: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[1],
-  deps: Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2] = {},
-): ReturnType<RunTaskCommandHost["logCloneReapSurvey"]> {
-  try {
-    const plan = cloneReapPlan(config, log, deps);
-    const summary = (deps.reap ?? reapStaleClones)(plan.roots, plan.opts);
-    return logCloneReapRow(log, summary, plan.roots.length);
-  } catch {
-    return null; // best-effort, exactly like the sibling boot sweeps — never blocks boot
-  }
-}
-
-/** {@link logCloneReapSurvey} OFF THE EVENT LOOP: the same policy read, ratification pin, roots and
- *  ledger line, with the survey and reap awaited ({@link reapStaleClonesAsync}). */
-export async function logCloneReapSurveyAsync(
-  config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<typeof logCloneReapSurvey>[2]>, "reap"> & { reap?: typeof reapStaleClonesAsync } = {},
-): Promise<CloneReapSummary | null> {
-  return runTaskCommandHelpers(runTaskCommandHost()).logCloneReapSurveyAsync(config, log, deps);
-}
-
-/** The policy read and roots both clone-reap surveys share, so they cannot drift. */
-function cloneReapPlan(
-  config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<typeof logCloneReapSurvey>[2]>, "reap">,
-): { roots: string[]; opts: { dryRun: boolean; maxAgeMs: number } } {
-  const readPolicy =
-    deps.policy ?? (() => loadPolicy(policyPath(config.root)).values.scratchReap);
-  const policyBlock = readPolicy();
-  // W1-T2694 (design (ii)): after the `enabled` read above, before this rung's own reap call
-  // below. A refusal forces `enabled: false` (dry-run only) rather than skipping the survey
-  // outright — the SAFE direction for a rung whose armed state DELETES, per design (v)'s "can only refuse, never widen".
-  const pins = deps.ratifications ?? loadRatifications(ratificationsPath(config.root));
-  const pin = ratificationPinCheck("scratchReap", policyBlock, SCRATCH_REAP_CONTRACT_VERSION, pins);
-  if (!pin.fire) log("rung.unratified", { rung: "scratchReap", diff: pin.diff });
-  const enabled = pin.fire && policyBlock.enabled;
-  const roots = (deps.roots ?? cloneReapRoots)();
-  return { roots, opts: { dryRun: !enabled, maxAgeMs: policyBlock.maxAgeHours * 60 * 60 * 1000 } };
-}
-
-/** The one `daemon.clone_reap` line both surveys write. */
-function logCloneReapRow(
-  log: (step: string, fields: Record<string, unknown>) => void,
-  summary: CloneReapSummary,
-  rootsSurveyed: number,
-): CloneReapSummary {
-  const actionable = summary.candidates.filter(
-    (c) => c.disposition === "reaped" || c.disposition === "would-reap" || c.disposition === "in-use",
-  );
-  log("daemon.clone_reap", {
-    dry_run: summary.dryRun,
-    reaped: summary.reaped.length,
-    bytes_reclaimed: summary.bytesReclaimed,
-    candidate_bytes: actionable.reduce((n, c) => n + c.bytes, 0),
-    dispositions: tallyDispositions(summary.candidates),
-    roots_surveyed: rootsSurveyed,
-  });
-  return summary;
-}
-
 /** W1-T406: Survey stale worktrees on one-shot boot, alongside the narrower `pruneStaleRuns`.
  * Default to a dry survey unless `worktreeReapBoot.enabled` is set. Use {@link worktreeLockIsPidAlive}
  * because a reused container PID can belong to a process that started after the lock was written.
@@ -25240,7 +25156,6 @@ export function logWorktreeReapBootSurvey(
  *  walks a tree or reads a ledger on the daemon loop. Exported so a test pins the identity. */
 export const DISK_RECLAIM_DEFAULT_SWEEPS = {
   sweepTempDirs: sweepStaleTempDirsAsync,
-  reapClonesSurvey: logCloneReapSurveyAsync,
   sweepWorkerHomes: sweepStaleWorkerHomesAsync,
 } as const;
 
@@ -25277,7 +25192,7 @@ export async function runRepositoryMaintenanceRung(
   }
 }
 
-/** W1-T411: Run the temp, review clone and worker-home reapers on one-shot boot. Each sweep
+/** W1-T411: Run the temp and worker-home reapers on one-shot boot. Each sweep
  * owns its roots and reclaim checks, and a failure in one leaves the others running.
  * Emit one `run.disk_reclaim` summary only when a sweep reclaimed something. */
 export async function logDiskReclaimRung(
@@ -28204,7 +28119,6 @@ export function daemonCommandHost(): DaemonCommandHost {
     inboxThreadDecider,
     liveEditLadderWiring,
     loadDaemonPlan,
-    logCloneReapSurvey,
     mainRepairLaneFor,
     makeLandingReviewRequest,
     memoiseBoardSnapshotByRepo,
@@ -44318,9 +44232,6 @@ function runTaskCommandHost(): RunTaskCommandHost {
     hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor,
     WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey,
-    cloneReapPlan,
-    logCloneReapRow,
     DISK_RECLAIM_DEFAULT_SWEEPS,
     createDaemonGatewayFactory,
     readRegistrationChanges,

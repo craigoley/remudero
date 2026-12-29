@@ -105,7 +105,6 @@ import { loadMounts, mountsPath, resolveMount, resolveMountForClass, type Mount 
 import { loadMountHeadroomCells, resolveMountExplorationDispatch as exploreMount } from "../../lib/mount-exploration.js";
 import { loadDefaultPolicy, loadPolicy, policyPath } from "../../lib/policy.js";
 import { loadRatifications, ratificationPinCheck, ratificationsPath, type Ratifications } from "../../lib/ratification.js";
-import { reapStaleClones, reapStaleClonesAsync, type CloneReapSummary } from "../../lib/clone-reaper.js";
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
@@ -642,16 +641,7 @@ export interface RunTaskCommandHost {
   readonly hostWorktreeGitResult: (worktreePath: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
   readonly dispatchClaimReserverAsyncFor: (repoDir: string) => DispatchClaimReserverAsync;
   readonly WORKTREE_REAP_BOOT_CONTRACT_VERSION: string;
-  readonly logCloneReapSurvey: (config: Config, log: (step: string, fields: Record<string, unknown>) => void, deps?: {
-    roots?: () => string[];
-    reap?: typeof reapStaleClones;
-    policy?: () => { enabled: boolean; maxAgeHours: number };
-    
-    ratifications?: Ratifications;
-  }) => CloneReapSummary | null;
-  readonly cloneReapPlan: (config: Config, log: (step: string, fields: Record<string, unknown>) => void, deps: Omit<NonNullable<Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2]>, "reap">) => { roots: string[]; opts: { dryRun: boolean; maxAgeMs: number } };
-  readonly logCloneReapRow: (log: (step: string, fields: Record<string, unknown>) => void, summary: CloneReapSummary, rootsSurveyed: number) => CloneReapSummary;
-  readonly DISK_RECLAIM_DEFAULT_SWEEPS: { readonly sweepTempDirs: typeof sweepStaleTempDirsAsync; readonly reapClonesSurvey: RunTaskCommandHelpers["logCloneReapSurveyAsync"]; readonly sweepWorkerHomes: typeof sweepStaleWorkerHomesAsync };
+  readonly DISK_RECLAIM_DEFAULT_SWEEPS: { readonly sweepTempDirs: typeof sweepStaleTempDirsAsync; readonly sweepWorkerHomes: typeof sweepStaleWorkerHomesAsync };
   readonly createDaemonGatewayFactory: (root: string, log: (event: string, extra?: Record<string, unknown>) => void, opts?: {
     snapshotFor?: (owner: string, repo: string) => BoardSnapshotCache;
     trailerIndexFor?: (owner: string, repo: string) => (() => Map<string, PrRef[]> | null) | undefined;
@@ -1450,9 +1440,6 @@ type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "hostWorktreeGitResult" |
   "dispatchClaimReserverAsyncFor" |
   "WORKTREE_REAP_BOOT_CONTRACT_VERSION" |
-  "logCloneReapSurvey" |
-  "cloneReapPlan" |
-  "logCloneReapRow" |
   "DISK_RECLAIM_DEFAULT_SWEEPS" |
   "createDaemonGatewayFactory" |
   "readRegistrationChanges" |
@@ -3736,21 +3723,6 @@ function refusedBranchChangedFiles(helperHost: Pick<RunTaskHelperHost, "hostWork
   return diff.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
 }
 
-async function logCloneReapSurveyAsync(
-  helperHost: Pick<RunTaskHelperHost, "cloneReapPlan" | "logCloneReapRow">, config: Config,
-  log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Omit<NonNullable<Parameters<RunTaskCommandHost["logCloneReapSurvey"]>[2]>, "reap"> & { reap?: typeof reapStaleClonesAsync } = {},
-): Promise<CloneReapSummary | null> {
-  const { cloneReapPlan, logCloneReapRow } = helperHost;
-  try {
-    const plan = cloneReapPlan(config, log, deps);
-    const summary = await (deps.reap ?? reapStaleClonesAsync)(plan.roots, plan.opts);
-    return logCloneReapRow(log, summary, plan.roots.length);
-  } catch {
-    return null; // best-effort, exactly like the sync survey — never blocks the dispatch
-  }
-}
-
 function logWorktreeReapBootSurvey(
   helperHost: Pick<RunTaskHelperHost, "WORKTREE_REAP_BOOT_CONTRACT_VERSION">, config: Config,
   log: (step: string, fields: Record<string, unknown>) => void,
@@ -3768,7 +3740,7 @@ function logWorktreeReapBootSurvey(
     const readPolicy =
       deps.policy ?? (() => loadPolicy(policyPath(config.root)).values.worktreeReapBoot);
     const policyBlock = readPolicy();
-    // W1-T2694 design (ii): refusal forces dry-run, as in {@link logCloneReapSurvey}. Arming can destroy uncommitted worktrees.
+    // W1-T2694 design (ii): refusal forces dry-run. Arming can destroy uncommitted worktrees.
     const pins = deps.ratifications ?? loadRatifications(ratificationsPath(config.root));
     const pin = ratificationPinCheck("worktreeReapBoot", policyBlock, WORKTREE_REAP_BOOT_CONTRACT_VERSION, pins);
     if (!pin.fire) log("rung.unratified", { rung: "worktreeReapBoot", diff: pin.diff });
@@ -3803,10 +3775,6 @@ async function logDiskReclaimRung(
   log: (step: string, fields: Record<string, unknown>) => void,
   deps: {
     sweepTempDirs?: (opts?: TempSweepOpts) => TempSweepSummary | Promise<TempSweepSummary>;
-    reapClonesSurvey?: (
-      ...a: Parameters<BoundRunTaskHelper<typeof logCloneReapSurveyAsync>>
-    ) => CloneReapSummary | null | Promise<CloneReapSummary | null>;
-    cloneReapDeps?: Parameters<BoundRunTaskHelper<typeof logCloneReapSurveyAsync>>[2];
     sweepWorkerHomes?: (
       ...a: Parameters<typeof sweepStaleWorkerHomes>
     ) => ReturnType<typeof sweepStaleWorkerHomes> | Promise<ReturnType<typeof sweepStaleWorkerHomes>>;
@@ -3817,8 +3785,6 @@ async function logDiskReclaimRung(
     objectInflightDir?: () => string;
     objectPolicy?: () => { enabled: boolean };
     ratifications?: Ratifications;
-    /** W1-T4022: the real `lsof` probe (src/lib/clone-reaper.ts). Tests may inject one; production gets the awaited, bounded
-     *  {@link defaultOpenFileCountAsync}, never object-reaper.ts's fail-closed `() => 1`. */
     objectOpenFileCount?: (dir: string) => number;
     /** W1-T4022: where the consecutive-refusal streak persists across daemon restarts. */
     objectStreakPath?: () => string;
@@ -3828,8 +3794,6 @@ async function logDiskReclaimRung(
   } = {},
 ): Promise<{
   tempDirsRemoved: number;
-  clonesReaped: number;
-  cloneBytesReclaimed: number;
   workerHomesRemoved: number;
   objectsPruned: number;
   objectsWouldPrune: number;
@@ -3837,25 +3801,13 @@ async function logDiskReclaimRung(
   const { DISK_RECLAIM_DEFAULT_SWEEPS } = helperHost;
   // AWAITED (2026-10-06): every sweep's default is the off-loop twin of the sync sweep it replaced.
   const sweepTempDirs = deps.sweepTempDirs ?? DISK_RECLAIM_DEFAULT_SWEEPS.sweepTempDirs;
-  const reapClonesSurvey = deps.reapClonesSurvey ?? DISK_RECLAIM_DEFAULT_SWEEPS.reapClonesSurvey;
   const sweepWorkerHomes = deps.sweepWorkerHomes ?? DISK_RECLAIM_DEFAULT_SWEEPS.sweepWorkerHomes;
 
   let tempDirsRemoved = 0;
   try {
     tempDirsRemoved = (await sweepTempDirs()).removed.length;
   } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
-  }
-
-  let clonesReaped = 0;
-  let cloneBytesReclaimed = 0;
-  try {
-    // Suppressed logger: logCloneReapSurvey already catches internally, but an injected `reapClonesSurvey` could still throw.
-    const summary = await reapClonesSurvey(config, () => {}, deps.cloneReapDeps);
-    clonesReaped = summary?.reaped.length ?? 0;
-    cloneBytesReclaimed = summary?.bytesReclaimed ?? 0;
-  } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
+    // best-effort — a throw here must never block the dispatch or the other sweep
   }
 
   let workerHomesRemoved = 0;
@@ -3863,17 +3815,15 @@ async function logDiskReclaimRung(
     const root = (deps.workerHomeRoot ?? (() => workerHomeDir(config)))();
     workerHomesRemoved = (await sweepWorkerHomes(root, { stateRoot: config.root })).removed.length;
   } catch {
-    // best-effort — a throw here must never block the dispatch or the other two sweeps
+    // best-effort — a throw here must never block the dispatch or the other sweep
   }
 
   const objectsPruned = 0;
   const objectsWouldPrune = 0;
 
-  if (tempDirsRemoved || clonesReaped || workerHomesRemoved || objectsPruned || objectsWouldPrune) {
+  if (tempDirsRemoved || workerHomesRemoved || objectsPruned || objectsWouldPrune) {
     log("run.disk_reclaim", {
       tmp_dirs_removed: tempDirsRemoved,
-      clones_reaped: clonesReaped,
-      clone_bytes_reclaimed: cloneBytesReclaimed,
       worker_homes_removed: workerHomesRemoved,
       objects_pruned: objectsPruned,
       // SURVEY ESTIMATE, at survey time — the armed pass runs later against a repo that has moved.
@@ -3881,7 +3831,7 @@ async function logDiskReclaimRung(
     });
   }
 
-  return { tempDirsRemoved, clonesReaped, cloneBytesReclaimed, workerHomesRemoved, objectsPruned, objectsWouldPrune };
+  return { tempDirsRemoved, workerHomesRemoved, objectsPruned, objectsWouldPrune };
 }
 
 function logLearningsUsed(
@@ -4269,9 +4219,6 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     hostWorktreeGitResult: host.hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor: host.dispatchClaimReserverAsyncFor,
     WORKTREE_REAP_BOOT_CONTRACT_VERSION: host.WORKTREE_REAP_BOOT_CONTRACT_VERSION,
-    logCloneReapSurvey: host.logCloneReapSurvey,
-    cloneReapPlan: host.cloneReapPlan,
-    logCloneReapRow: host.logCloneReapRow,
     DISK_RECLAIM_DEFAULT_SWEEPS: host.DISK_RECLAIM_DEFAULT_SWEEPS,
     createDaemonGatewayFactory: host.createDaemonGatewayFactory,
     readRegistrationChanges: host.readRegistrationChanges,
@@ -4370,7 +4317,6 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     normalizeRunPrAcceptanceFromPlan: normalizeRunPrAcceptanceFromPlan.bind(undefined, helperHost),
     recordBakedClosureCatalog: recordBakedClosureCatalog.bind(undefined, helperHost),
     refusedBranchChangedFiles: refusedBranchChangedFiles.bind(undefined, helperHost),
-    logCloneReapSurveyAsync: logCloneReapSurveyAsync.bind(undefined, helperHost),
     logWorktreeReapBootSurvey: logWorktreeReapBootSurvey.bind(undefined, helperHost),
     logDiskReclaimRung: logDiskReclaimRung.bind(undefined, helperHost),
     logLearningsUsed: logLearningsUsed.bind(undefined),
