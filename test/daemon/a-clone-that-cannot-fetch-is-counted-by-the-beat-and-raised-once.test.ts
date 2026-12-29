@@ -10,8 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { fixedClock } from "#src/lib/clock.js";
-import type { Escalation } from "#src/lib/escalate.js";
-import { CLONE_GC_RAISE_AFTER_MS, parseHeartbeatPayload, runHostResourcePass, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
+import type { Escalation, OpenIssue } from "#src/lib/escalate.js";
+import { CLONE_GC_RAISE_AFTER_MS, hostPageIssues, parseHeartbeatPayload, runHostResourcePass, runHostResourcePassAsync, type HostResourcePorts } from "#src/lib/host-resource-gardener.js";
 import { meaningOfStep } from "#src/lib/ledger-steps.js";
 import { mountedGcFixture, runBeat } from "#test/helpers/fleet-heartbeat-harness.js";
 import { installFixtureDuGuard } from "#test/helpers/fixture-du.js";
@@ -196,12 +196,19 @@ function garden(t: TestContext) {
       return `https://issue/${escalations.length}`;
     },
   };
-  const pass = (...lines: Array<Record<string, string>>): void => {
+  const read = (lines: Array<Record<string, string>>): void => {
     beats = lines.map((l) => ({ host: l["host"] ?? HOST, payload: Object.entries({ install_dir: INSTALL, ...l }).filter(([k]) => k !== "host").map(([k, v]) => `${k}=${v}`).join("\n") }));
+  };
+  const pass = (...lines: Array<Record<string, string>>): void => {
+    read(lines);
     runHostResourcePass(ports);
   };
+  const passAsync = async (...lines: Array<Record<string, string>>): Promise<void> => {
+    read(lines);
+    await runHostResourcePassAsync(ports);
+  };
   const count = (step: string): number => rows.filter((r) => r.step === step).length;
-  return { stateDir, escalations, rows, pass, count };
+  return { stateDir, escalations, rows, pass, passAsync, ports, count };
 }
 
 const at = (minutes: number): string => new Date(Date.parse("2026-11-17T14:00:00Z") + minutes * 60_000).toISOString();
@@ -463,4 +470,115 @@ test("W1-T19696 criterion 8: a leftover lock with no gc.log raises no gc escalat
   g.pass({ beat_ts: at(3 * GC_MINUTES + 10), gc_tree_1: lock });
   assert.equal(g.count("host_resource.clone_gc_recovered"), 1);
   assert.equal(g.escalations.length, 1);
+});
+
+const YOUNG_LOOSE_WARNING = "warning: There are too many unreachable loose objects; run 'git prune' to remove them.";
+
+function gcPage(number: number, host = HOST, tree = TREE): OpenIssue {
+  const treeId = createHash("sha256").update(tree).digest("hex").slice(0, 12);
+  return { number, url: `https://issue/${number}`, body: `**Class:** MANUAL\n**Task:** host-clone-gc-${host}-${treeId}\n` };
+}
+
+test("young loose objects criterion 1: git's own size warning records a row and opens no page", (t) => {
+  const g = garden(t);
+  const gc_tree_1 = gcRow(TREE, "UNHEALTHY", "gc.log", YOUNG_LOOSE_WARNING);
+  g.pass({ beat_ts: at(0), gc_tree_1 });
+  g.pass({ beat_ts: at(GC_MINUTES - 1), gc_tree_1 });
+  assert.equal(g.count("host_resource.clone_gc_disabled"), 0);
+  g.pass({ beat_ts: at(GC_MINUTES), gc_tree_1 });
+  g.pass({ beat_ts: at(2 * GC_MINUTES), gc_tree_1 });
+  g.pass({ beat_ts: at(7 * 24 * 60), gc_tree_1 });
+  assert.equal(g.escalations.length, 0);
+  assert.deepEqual(g.rows.filter((row) => row.step === "host_resource.clone_gc_disabled").map((row) => row.extra), [
+    { host: HOST, ts: at(GC_MINUTES), source: "gc_tree", tree: TREE, since: at(0), reason: YOUNG_LOOSE_WARNING },
+  ]);
+});
+
+test("young loose objects criterion 2: a recovered tree closes its own open page", async (t) => {
+  for (const saved of [false, true]) {
+    for (const reason of [undefined, YOUNG_LOOSE_WARNING]) {
+      await t.test(`${saved ? "saved" : "forgotten"} episode, ${reason ? "size warning" : "no gc.log"}`, async (t) => {
+        const g = garden(t);
+        const page = gcPage(1);
+        const open = [page];
+        const closes: Array<{ url: string; comment: string }> = [];
+        Object.assign(g.ports, hostPageIssues({
+          listOpen: async () => [...open],
+          closeWithComment: async (url, comment) => { closes.push({ url, comment }); open.splice(open.findIndex((i) => i.url === url), 1); },
+        }));
+        if (saved) {
+          const gc_tree_1 = gcRow(TREE, "UNHEALTHY", "gc.log", GC_REASON);
+          g.pass({ beat_ts: at(0), gc_tree_1 });
+          g.pass({ beat_ts: at(GC_MINUTES), gc_tree_1 });
+          assert.equal(g.escalations.length, 1);
+        }
+        const gc_tree_1 = gcRow(TREE, reason ? "UNHEALTHY" : "ok", reason ? "gc.log" : "none", reason);
+        await g.passAsync({ beat_ts: at(GC_MINUTES + 5), gc_tree_1 });
+        await g.passAsync({ beat_ts: at(GC_MINUTES + 10), gc_tree_1 });
+        assert.deepEqual(closes.map((c) => c.url), [page.url]);
+        assert.ok(closes[0].comment.includes(HOST));
+        assert.ok(closes[0].comment.includes(TREE));
+        assert.match(closes[0].comment, /gc\.log/);
+        assert.equal(open.length, 0);
+
+        const previousEscalations = g.escalations.length;
+        const broken = gcRow(TREE, "UNHEALTHY", "gc.log", GC_REASON);
+        await g.passAsync({ beat_ts: at(60), gc_tree_1: broken });
+        await g.passAsync({ beat_ts: at(90), gc_tree_1: broken });
+        assert.equal(g.escalations.length, previousEscalations + 1, "a later gc failure pages again");
+        open.push(page);
+        await g.passAsync({ beat_ts: at(95), gc_tree_1 });
+        assert.equal(closes.length, 2, "a later recovery in the same day closes its page too");
+      });
+    }
+  }
+});
+
+test("young loose objects criterion 3: only the recovered tree's page closes, and a failed close is retried", async (t) => {
+  const g = garden(t);
+  const own = gcPage(1);
+  const otherTree = gcPage(2, HOST, OTHER_TREE);
+  const otherHost = gcPage(3, "mini");
+  const open = [own, otherTree, otherHost];
+  const attempts: string[] = [];
+  let refuse = true;
+  Object.assign(g.ports, hostPageIssues({
+    listOpen: async () => [...open],
+    closeWithComment: async (url) => {
+      attempts.push(url);
+      if (refuse) throw new Error("GitHub close refused");
+      open.splice(open.findIndex((i) => i.url === url), 1);
+    },
+  }));
+  await g.passAsync({ beat_ts: at(0), gc_tree_1: `${TREE} mounters=remudero-daemon verdict=unknown source=docker reason=ENOTDIR` });
+  await g.passAsync({ beat_ts: at(5), gc_tree_1: gcRow(OTHER_TREE, "UNHEALTHY", "gc.log", GC_REASON) });
+  await g.passAsync({ beat_ts: at(10) });
+  assert.deepEqual(attempts, [], "unknown, absent and unhealthy rows close nothing");
+  const recovered = { beat_ts: at(15), gc_tree_1: gcRow(TREE, "ok", "none") };
+  await g.passAsync(recovered);
+  assert.deepEqual(attempts, [own.url]);
+  assert.deepEqual(open, [own, otherTree, otherHost]);
+  const failure = g.rows.find((r) => r.step === "host_resource.failed" && r.extra?.stage === "close_page");
+  assert.match(String(failure?.extra?.error), /GitHub close refused/);
+  refuse = false;
+  await g.passAsync(recovered);
+  assert.deepEqual(attempts, [own.url, own.url], "the next pass retries even when the beat is unchanged");
+  assert.deepEqual(open, [otherTree, otherHost]);
+});
+
+test("young loose objects criterion 4: another gc failure still opens one page", (t) => {
+  for (const reason of ["fatal: bad object refs/remotes/origin/heartbeat-azure", "fatal: unable to read worktree HEAD", GC_REASON]) {
+    const g = garden(t);
+    const gc_tree_1 = gcRow(TREE, "UNHEALTHY", "gc.log", reason);
+    g.pass({ beat_ts: at(0), gc_tree_1 });
+    g.pass({ beat_ts: at(GC_MINUTES - 1), gc_tree_1 });
+    assert.equal(g.escalations.length, 0);
+    g.pass({ beat_ts: at(GC_MINUTES), gc_tree_1 });
+    g.pass({ beat_ts: at(2 * GC_MINUTES), gc_tree_1 });
+    assert.equal(g.escalations.length, 1, reason);
+    const treeId = createHash("sha256").update(TREE).digest("hex").slice(0, 12);
+    assert.equal(g.escalations[0].taskId, `host-clone-gc-${HOST}-${treeId}`);
+    assert.ok(g.escalations[0].detail.includes(reason));
+    assert.equal(g.count("host_resource.clone_gc_disabled"), 1);
+  }
 });
