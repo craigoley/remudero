@@ -189,3 +189,18 @@ test("W1-T12164 criterion 3: parser distinguishes comments from strings, regexes
   assert.notEqual(snapshot("function f() { return 1; }").astDigest,
     snapshot("function f() { return\n1; }").astDigest);
 });
+
+test("W1-T19828: comment compression preserves executable code", (t) => {
+  assertMeasurablyCompressed(t, "W1-T19828: comment compression preserves executable code");
+});
+
+test("W1-T19828: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/review.ts";
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const actual = snapshot(source);
+  const before = preCompressionSource(sourcePath, "W1-T19828: the compressed file keeps its executable tokens");
+  if (before !== undefined) assertSameExecutableCode(actual, snapshot(before));
+  const changed = snapshot(source.replace('const REVIEW_CONTEXT = "remudero-review"',
+    'const REVIEW_CONTEXT = "changed-review-context"'));
+  assert.throws(() => assertSameExecutableCode(changed, actual), /executable tokens/);
+});
