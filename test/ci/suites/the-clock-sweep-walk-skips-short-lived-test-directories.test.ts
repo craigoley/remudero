@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, type Dirent
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 // @ts-expect-error -- native JavaScript scripts are outside the TypeScript project.
 const { listSuites } = (await import("#scripts/clock-sweep.mjs")) as {
@@ -11,7 +12,7 @@ const { listSuites } = (await import("#scripts/clock-sweep.mjs")) as {
 
 test("W1-T19819 criterion 1: the clock sweep walk never enters a short-lived test directory", () => {
   for (const prefix of [".tmp-", "mutants-"]) {
-    const root = mkdtempSync(join(tmpdir(), "clock-walk-"));
+    const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}clock-walk-`));
     try {
       const parent = join(root, "nested");
       const fleeting = join(parent, `${prefix}probe`);
@@ -34,7 +35,7 @@ test("W1-T19819 criterion 1: the clock sweep walk never enters a short-lived tes
 });
 
 test("W1-T19819 invariant: every suite outside a short-lived directory is still listed", () => {
-  const root = mkdtempSync(join(tmpdir(), "clock-walk-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}clock-walk-`));
   const kept = ["z.test.ts", "nested/a.test.ts", ".tmp/inside.test.ts", "mutants/inside.test.ts",
     "nested/.tmp-file.test.ts", "mutants-file.test.ts", "ordinary.tmp-dir/inside.test.ts"];
   try {
