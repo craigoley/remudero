@@ -1260,9 +1260,9 @@ export function riskOverrideFromLedger(
 /** Steps matched by PREFIX, so a future `deploy.*` step (deployer.ts) is covered automatically. */
 const HEALTH_RELEVANT_LEDGER_STEP_PREFIXES: readonly string[] = ["deploy."];
 
-/** True for `daemon.boot` and any `deploy.*` step: W1-T244's health-window-bounded steps. */
+/** Completed and held boots and any `deploy.*` step share the health retention window. */
 function isHealthOrDeployStep(step: string): boolean {
-  return step === "daemon.boot" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
+  return step === "daemon.boot" || step === "daemon.boot_held" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
 }
 
 /** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
