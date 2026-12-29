@@ -3,7 +3,7 @@ import { join, posix } from "node:path";
 import { fixedClock } from "./clock.js";
 import { readActorEvidence } from "./actor-evidence.js";
 import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK } from "./base-reproduction.js";
-import { readLedgerUnionRecordsSync, readLedgerUnionRecordsMemoized, createLedgerRotationMemo } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, createLedgerRotationMemo, incrementalLedgerDigestVersion, listedLedgerFiles, realLedgerFs, rotationStatKey, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { appendLedger, ledgerRowActor, type LedgerLine } from "./ledger.js";
 
@@ -538,16 +538,38 @@ export function interventionShareLine(rows: readonly ShareRow[] | undefined, now
     `7-day median ${prior.count} actions, ${percent(prior.share)}`;
 }
 
-const shareReaders = new Map<string, ReturnType<typeof createLedgerRotationMemo>>();
+function createShareHistory() {
+  const holder = "operator-interventions.share";
+  let shareLoaded = new Map<string, string>();
+  const shareUnion = createIncrementalLedgerUnion({ holder, reducerVersion: "1", rawPattern: SHARE_PATTERN,
+    onForget: () => { shareLoaded.clear(); return 0; } });
+  return async (stateDir: string) => {
+    const entries = listedLedgerFiles(stateDir, realLedgerFs).rotations;
+    const keys = new Map(entries.map(entry => [entry.path, rotationStatKey(realLedgerFs.statSync(entry.path))]));
+    const fresh = entries.filter(entry => shareLoaded.get(entry.path) !== keys.get(entry.path));
+    if (fresh.length) {
+      const memo = createLedgerRotationMemo(rows => rows.filter(row => SHARE_INPUTS.includes(String(row.step))), {
+        holder, pattern: SHARE_PATTERN, requireObjects: true,
+        durableDigest: { reducerVersion: incrementalLedgerDigestVersion("1", SHARE_INPUTS, SHARE_PATTERN) },
+      });
+      await memo.load(fresh);
+      for (const entry of fresh) {
+        const key = keys.get(entry.path)!;
+        const read = memo.kept(entry.path, key);
+        if (!read) { memo.forget(); return undefined; }
+        shareUnion.seed(entry.path, key, read);
+      }
+      memo.forget();
+    }
+    shareLoaded = keys;
+    return shareUnion(stateDir, { step: SHARE_INPUTS, refuseIncomplete: true });
+  };
+}
+const readInterventionShareHistory = createShareHistory();
 /** Called by the SRE pass after intervention routing; completed-day identity survives ledger rotation and restart. */
 export async function publishInterventionShare(stateDir: string, nowMs: number): Promise<void> {
-  let memo = shareReaders.get(stateDir);
-  if (!memo) {
-    memo = createLedgerRotationMemo(rows => rows, { pattern: SHARE_PATTERN });
-    shareReaders.set(stateDir, memo);
-  }
-  const read = await readLedgerUnionRecordsMemoized(stateDir, memo, { step: SHARE_INPUTS, refuseIncomplete: true });
-  if (!shareRowsReadable(read)) return;
+  const read = await readInterventionShareHistory(stateDir);
+  if (!read || !shareRowsReadable(read)) return;
   const end = Date.parse(fixedClock(nowMs).iso().slice(0, 10));
   const start = end - SHARE_DAY_MS;
   const day = fixedClock(start).iso().slice(0, 10);
