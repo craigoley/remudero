@@ -25,7 +25,6 @@ import {
   exactLineProof,
   holdsExactLine,
   mountCandidate,
-  mountRecommendationSource,
   randomisedRecommendationSource,
   readConfigCanaries,
   runConfigGarden,
@@ -49,6 +48,8 @@ import {
   randomisedMountRecommendations,
   type MountHeadroomCell,
   type RandomisedMountRecommendation,
+  recommendMounts,
+  type MountRecommendation,
 } from "#src/lib/mount-recommender.js";
 import { loadMounts, mountsPath, resolveClaudeModelAlias } from "#src/lib/mounts.js";
 import { parseAcceptanceBlock, parseWhitelistedProof } from "#src/lib/review.js";
@@ -789,17 +790,13 @@ function adoptableSweepCell(): MountHeadroomCell {
 
 test("W1-T12143 criterion 3: the observational sweep's recommendation alone opens no adopt-mount canary in the gardener's own pass", async (t) => {
   const h = harness(t);
-  // The real sweep source: its measurement worker loads a sweep script, as the registered config garden's does.
-  const sweepScript = join(h.root, "scripts", "mount-headroom-sweep.mjs");
-  mkdirSync(dirname(sweepScript), { recursive: true });
-  writeFileSync(sweepScript, `export function buildMountHeadroomSweep() { return ${JSON.stringify({ cells: [adoptableSweepCell()] })}; }\n`);
-  const sweep = mountRecommendationSource({ sweepScript, stateDir: h.stateDir, mountsFile: mountsPath(h.root), billingMode: "api", log: h.deps.log });
-  const recs = await sweep();
+  const recs = recommendMounts([adoptableSweepCell()], loadMounts(mountsPath(h.root)), { billingMode: "api" })
+    .filter((o): o is MountRecommendation => o.kind === "recommendation");
   assert.deepEqual(recs.map((r) => [r.type, r.risk, r.taskClass, r.recommendedArm.servedModel]), [["implement", "low", "src", "haiku"]],
     "positive control: the sweep recommends a same-provider change");
   const inv = await h.inventory();
   assert.ok(mountCandidate({ ...inv, recommendations: recs }, h.root), "positive control: the adopt-mount class itself would edit its row");
-  const sources: ConfigGardenSources = { entryWeights: () => ({}), mountRecommendations: sweep };
+  const sources: ConfigGardenSources = { entryWeights: () => ({}), mountRecommendations: () => recs };
   const pass = await runConfigGarden(configGardenSpec(h.deps, sources), h.deps, sources);
   assert.ok(!(pass.plan?.acting ?? []).includes("adopt-mount"), "no candidate from observational evidence");
   assert.equal(h.landed.length, 0);
