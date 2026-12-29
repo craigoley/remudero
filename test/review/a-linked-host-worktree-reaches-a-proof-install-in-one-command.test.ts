@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { materializeDependencySeed } from '#src/lib/dependency-seeds.js';
+import { REPO_ROOT } from '#test/helpers/repo-root.js';
 // @ts-expect-error -- the author preflight library has no declaration file.
 import { authorDependencyProvenance } from '#scripts/lib/author-dependency-provenance.mjs';
 
@@ -60,6 +61,32 @@ test('a refusal over a readonly-links worktree names the proof-install command, 
   assert.equal(authorDependencyProvenance(checkout).state, 'present');
   // A second proof prime recognizes its own hardlink install and leaves it alone.
   assert.deepEqual(materializeDependencySeed(checkout, f.options(true)), { status: 'present' });
+});
+
+test('W1-T19844 criterion 1: W1-T11820 declares the three dependency seed test paths and the linked-host hardlink-copy expectation', t => {
+  t.diagnostic('This proof checks the repository files and install behavior. The scope declaration lives in the private Ops catalog.');
+  for (const path of [
+    'test/dependency-seeds.test.ts',
+    'test/review/a-base-proof-tree-reuses-an-install-keyed-by-its-lockfile-instead-of-npm-ci.test.ts',
+    'test/review/a-linked-host-worktree-reaches-a-proof-install-in-one-command.test.ts',
+  ]) {
+    assert.ok(lstatSync(join(REPO_ROOT, path)).isFile(), path);
+  }
+
+  const f = fixture(t);
+  const checkout = f.checkout('scope-proof');
+  const manifest = 'node_modules/tsx/package.json';
+  const linked = materializeDependencySeed(checkout, f.options(false));
+  assert.equal(linked.status === 'materialized' && linked.method, 'readonly-links');
+
+  const proof = materializeDependencySeed(checkout, f.options(true));
+  assert.ok(proof.status === 'materialized');
+  assert.equal(proof.method, 'hardlink-copy');
+  const seedManifest = lstatSync(join(proof.seed, manifest));
+  const installedManifest = lstatSync(join(checkout, manifest));
+  assert.ok(installedManifest.isFile());
+  assert.equal(installedManifest.dev, seedManifest.dev);
+  assert.equal(installedManifest.ino, seedManifest.ino);
 });
 
 test('a foreign link in a readonly-links node_modules, or a real install, is not replaced by a proof prime', t => {
