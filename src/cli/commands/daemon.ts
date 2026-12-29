@@ -3,9 +3,10 @@ import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
 import type { RatifyCliGateway } from "../../lib/panel-graph.js";
 /** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
-import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { endLiveGardenPasses, registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { lowerDaemonChild } from "../../lib/daemon-child-priority.js";
+import { catalogReferentPlan } from "../../lib/escalation-referent.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
 import { remeasureSettledGoals, withGoalRemeasurement } from "../../lib/goals.js";
 import { judgeCiEscalation, productionCiJudgePorts, singleFlightCiJudge, withCiJudgeAfterSweep, type CiJudgeIo } from "../../lib/ci-escalation-judge.js";
@@ -1660,6 +1661,24 @@ export function catalogTaskExpedite(
     const snapshot = ops();
     return snapshot?.outcome === "ok" ? snapshot.plan?.byId.get(taskId)?.expedite : undefined;
   };
+}
+
+/** The facts one full pass is served. Its own read covers both catalogs, as a served dispatch read does: with the
+ *  public plan alone, 62 of 63 passes (2026-12-28/29) recorded no merge of a task that only the ops catalog holds. */
+export function fullPassTickRead(o: {
+  published: () => ReadGeneration<TickReadFacts> | undefined;
+  read: Parameters<typeof onePassPerGeneration<TickReadInput, TickReadFacts>>[1];
+  publicPlan: () => Plan; ops: () => OpsCatalogShadowInput | undefined;
+  previous: () => ReadonlyMap<string, StatusProjection> | undefined;
+  stamp: HostFn; // run-task.ts's servedTickRead, which this module may not import
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}) {
+  const ownInput = (): TickReadInput => {
+    const previous = o.previous();
+    return { plan: catalogReferentPlan(o.publicPlan(), o.ops()), previousProjection: previous ? [...previous] : undefined };
+  };
+  return keepLastServe(onePassPerGeneration(o.published, o.read, ownInput, { log: o.log }),
+    (fullPass) => o.stamp(fullPass, o.published));
 }
 
 /** W1-T15462: a task's `ends_incidents`, like {@link catalogTaskExpedite}: public plan first, then an ok ops snapshot. */
@@ -3736,9 +3755,8 @@ export async function daemonCommand(
               `${target.owner}/${target.repo}`, repositories.slice(1));
           })(),
           gitCredentialSocket?.socketPath,
-          keepLastServe(onePassPerGeneration(() => tickReadGeneration, readTick,
-            () => ({ plan: activePlanRef.current, previousProjection: lastReviewProjection ? [...lastReviewProjection] : undefined }), { log }),
-            (fullPass) => servedTickRead(fullPass, () => tickReadGeneration)),
+          fullPassTickRead({ published: () => tickReadGeneration, read: readTick, publicPlan: () => activePlanRef.current,
+            ops: currentOpsCatalog, previous: () => lastReviewProjection, stamp: servedTickRead, log }),
           target.isSelf ? { root: repoRoot, inboxRoot: config.root, feedbackLand: {} } : undefined,
         ),
         // W1-T254 (#707): light sweep re-posts an absent review while `runOne` runs; fix/close/arm/escalate stay serial.
