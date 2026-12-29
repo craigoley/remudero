@@ -15,7 +15,7 @@ import { recordValidationShadow } from "./validation-memory-shadow.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { decideHeadWrite, headWriteHeldByReview, headWriteHoldMessage, liveHeadHolds, type HeadWriteHold } from "./branch-update.js";
-import { RMD_TMP_PREFIX } from "./tmp.js";
+import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import { probeProofSandbox, proofChildEnv, proofSandboxArgv, ProofSandboxUnavailableError } from "./review.js";
 import {
   HOST_GIT_CONFIG,
@@ -609,7 +609,7 @@ export function createPrePushSandboxRunner(cwd: string, {
       }
       return run(status.binary, [...sandbox, file, ...args], spawnOptions);
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      dropGateHome(home);
     }
   };
 }
@@ -620,8 +620,8 @@ function withGateHome<T>(gate: PrePushGate, run: (env: NodeJS.ProcessEnv) => T):
   const reservation = daemonOwnedProcess() ? openLearnedReservation({ workerClass: "push-gate" }) : undefined;
   recordValidationShadow("push-gate", reservation);
   const cleanup = () => {
-    rmSync(home, { recursive: true, force: true });
     reservation?.releaseOccupancy();
+    dropGateHome(home);
   };
   let settlesLater = false;
   try {
