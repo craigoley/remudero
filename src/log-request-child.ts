@@ -23,15 +23,27 @@ function archivesNow(stateDir: string): Map<string, string> {
   }));
 }
 
+/** Every request over the ledger beside `stateDir`, in one pass for all that name their steps. A request that names none (W1-T19735)
+ *  gets a pass of its own, because every row it reads is parsed: with the others it would have them parse days of rows. */
+export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+  const named = requests.filter((r) => r.steps.length > 0);
+  const answers = new Map<LogRequest, LogRequestAnswer>();
+  for (const group of [named, ...requests.filter((r) => r.steps.length === 0).map((r) => [r])]) {
+    if (group.length === 0) continue;
+    (await oneRead(stateDir, group, signal)).forEach((answer, i) => answers.set(group[i]!, answer));
+  }
+  return requests.map((r) => answers.get(r)!);
+}
+
 /**
- * Every request over the ledger beside `stateDir`: archives and the live file, streamed, no row kept.
+ * One read for `requests`: archives and the live file, streamed, no row kept.
  * An archive known to hold no row of any request's window stays closed, so a day long ago isn't read up to now.
  *
  * W1-T19762: the log changes under a long read. Compaction merges archives into a new file and removes them, and rotation moves
  * the live file into a new archive. So the read lists the archives again and opens the new ones, until none that it still had
  * to read has gone. The folds skip a line they have seen and take rows in any order, so a merged archive counts nothing twice.
  */
-export async function answerLogRequests(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
+async function oneRead(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
   const folds = logRequestFolds(requests);
   const read: string[] = [];
   let unread: string[] = [];
@@ -44,7 +56,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
     for (const file of before.values()) listed.add(file);
     const failed: string[] = [];
     for await (const row of openLedgerUnion(stateDir, {
-      step: [...new Set(requests.flatMap(logRequestSteps))], since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
+      ...(requests[0]!.steps.length === 0 ? {} : { step: [...new Set(requests.flatMap(logRequestSteps))] }), since: fixedClock(Math.min(...requests.map((r) => r.sinceMs))).iso(), dedupe: false,
       windows: folds.windows, selectRotation: ({ path }) => !settled.has(before.get(path) ?? ""), includeLive: pass === 1,
       ...(requests.some((r) => r.form === "repeats") ? { stepEnds: REPEAT_ERROR_ENDS } : {}),
       ...(signal === undefined ? {} : { signal }),

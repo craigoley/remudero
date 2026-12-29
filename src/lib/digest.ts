@@ -1418,7 +1418,10 @@ function removalTrialLines(ledgerPath: string, now: Date, runId: string): string
   // Without every row, the next look reads the same days again.
   if (read.unread.length + read.archivesTruncated + read.rowsTruncated > 0) return [];
   return running.flatMap(({ entry, state }) => {
-    const told = takeTrialFurther(entry.trial, foldKeptRows(entry, state, nowIso), { ledgerPath, now, runId });
+    const folded = foldKeptRows(entry, state, nowIso);
+    // As in the weekly section: until a build is read there is nothing to keep, and the digest writes no file for the trial.
+    if (folded.builds.length === 0) return [];
+    const told = takeTrialFurther(entry.trial, folded, { ledgerPath, now, runId });
     return told.written === undefined ? [] : told.lines;
   });
 }

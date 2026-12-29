@@ -26,6 +26,8 @@
 # R159: W1-T7740 (#25118), W1-T10735 (#25161), W1-T16939 (six fixture migrations), W1-T10508 (#25169), W1-T19331
 # (src/lib/read-model-worker.ts) and W1-T10878 (#25182, scripts/json-fixture-iso-classification.json) each ask for a file
 # outside the task's declared files.
+# R160: W1-T11820 (#25225), W1-T16939 (#25242) and W1-T19307 each ask the harness to admit test or helper files outside
+# their declared files so a verified change can be committed.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open
