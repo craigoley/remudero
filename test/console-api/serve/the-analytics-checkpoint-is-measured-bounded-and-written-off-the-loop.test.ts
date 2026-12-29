@@ -30,7 +30,7 @@ const terminal = (id: string, ts = clock.iso()) => row(id, "verdict", {
   ts, selection_assignment_id: id, verdict: "merged", success: true, model: "opus", provider: "claude",
   worker_duration_ms: 1000, tokens: { input: 10, output: 2 }, total_cost_usd: 0.01,
 });
-type Receipt = { step: string; bytes: number; duration_ms: number; collections: Record<string, number>; thread_id: number };
+type Receipt = { task_id: string; step: string; bytes: number; duration_ms: number; collections: Record<string, number>; thread_id: number };
 const receipts = (dir: string): Receipt[] => {
   const read = ledgerRowsForSync(dir, { steps: ["analytics.checkpoint_written"] }, { refuseIncomplete: true });
   assert.equal(read.ok, true, "the union includes every readable rotation and the live ledger");
@@ -56,6 +56,7 @@ test("W1-T11977 criterion 1: each successful checkpoint records its byte size, e
     const rows = receipts(ledger.dir);
     assert.equal(rows.length, write);
     const receipt = rows.at(-1)!;
+    assert.equal(receipt.task_id, "SERVE");
     assert.equal(receipt.bytes, statSync(join(ledger.dir, CHECKPOINT)).size);
     assert.ok(receipt.bytes > 0);
     assert.ok(Number.isFinite(receipt.duration_ms) && receipt.duration_ms > 0);

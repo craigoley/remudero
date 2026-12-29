@@ -2559,7 +2559,7 @@ export function writeAnalyticsCheckpoint(stateDir: string, checkpoint: Analytics
   const bytes = statSync(checkpointPath(stateDir)).size;
   const durationMs = performance.now() - started;
   appendLedger(join(stateDir, LEDGER_FILENAME), {
-    run_id: "analytics", task_id: "ANALYTICS", step: "analytics.checkpoint_written",
+    run_id: "analytics", task_id: "SERVE", step: "analytics.checkpoint_written",
     bytes, duration_ms: durationMs, collections, thread_id: threadId,
   });
   writeBootSnapshot(stateDir, checkpoint);

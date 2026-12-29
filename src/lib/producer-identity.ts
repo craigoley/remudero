@@ -82,7 +82,6 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   FIX: producer("fix", "Fix Rung"),
   FLEET: producer("fleet", "Fleet"),
   SERVE: producer("serve", "Serve"),
-  ANALYTICS: producer("analytics", "Analytics Checkpoint"),
   CONSOLE: producer("console", "Console Telemetry"),
   RELAY: producer("relay", "Relay"),
   BATCH: producer("batch", "Batch Approve"),
