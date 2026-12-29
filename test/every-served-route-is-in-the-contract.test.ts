@@ -84,7 +84,8 @@ function servedPaths(): string[] {
       .map(route => route.method), ["GET"], "the registered instance mounts the thread-list read");
     assert.deepEqual(assembled.filter(route => route.path === "/v1/i/site/product-notes").map(route => route.method), ["GET", "POST"],
       "the registered instance mounts the read and the write of its product notes");
-    const inbox = ["inbox", "inbox/threads", "inbox/attention-census", "inbox/proposal", "inbox/reframe", "inbox/why-me-correction", "inbox/retirement-restore"];
+    const inbox = ["inbox", "inbox/threads", "inbox/thread", "inbox/thread/read", "inbox/thread/reply",
+      "inbox/attention-census", "inbox/proposal", "inbox/reframe", "inbox/why-me-correction", "inbox/retirement-restore"];
     const instanceInbox = routes.filter(path => inbox.some(p => path === `/v1/i/site/${p}`))
       .map(path => path.replace("/site/", "/{instance}/"));
     assert.equal(instanceInbox.length, inbox.length, "every declared instance Inbox route is mounted for the real registry row");

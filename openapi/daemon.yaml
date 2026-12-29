@@ -101,6 +101,10 @@ x-instance-calls:
   - GET /v1/status
   - GET /v1/task
 
+# Intentional compatibility losses are keyed by "METHOD /v1/...", then by
+# the exact loss printed by contract-compat-check, with a reason for each.
+x-retired: {}
+
 components:
   securitySchemes:
     bearerRead:
@@ -3753,28 +3757,7 @@ components:
                   consequence:
                     type: string
         expansion:
-          type:
-            - object
-            - "null"
-          description: >
-            W1-T350 -- src/lib/feedback.ts's `FeedbackExpansion`, attached at capture from the
-            console's preview; null when no preview ran.
-          required:
-            - claim
-            - evidence
-            - recon
-            - falsifying_check
-          properties:
-            claim:
-              type: string
-            evidence:
-              type: string
-            recon:
-              type: array
-              items:
-                type: string
-            falsifying_check:
-              type: string
+          $ref: "#/components/schemas/FeedbackExpansion"
         upstream:
           type: object
           description: >
@@ -3961,6 +3944,16 @@ components:
           format: date-time
           description: W1-T5897 -- under serve's slow lane, the `generatedAt` of the persisted classification this body was built from.
 
+    FeedbackExpansion:
+      type: [object, "null"]
+      description: The four sections confirmed from the Console preview. Null when no preview was attached.
+      required: [claim, evidence, recon, falsifying_check]
+      properties:
+        claim: {type: string}
+        evidence: {type: string}
+        recon: {type: array, items: {type: string}}
+        falsifying_check: {type: string}
+
     SubmitFeedbackRequest:
       type: object
       description: >
@@ -3983,6 +3976,12 @@ components:
         replyTo:
           type: string
           description: The `grilling` feedback id this submission answers, if any.
+        submissionKey:
+          type: string
+          minLength: 1
+          description: Non-blank opaque submission key. Repeating the key returns the existing entry.
+        expansion:
+          $ref: "#/components/schemas/FeedbackExpansion"
 
     SubmitFeedbackResult:
       type: object
@@ -15147,7 +15146,7 @@ components:
       description: >
         Read-only core-daemon census. Snapshot counts may overcount actionability when a release
         source is missing; verifiedCounts are conservative lower bounds. No proposal is changed.
-      required: [scope, state, countSemantics, snapshotKey, sources, counts, decisionReadiness, verifiedCounts, kinds, items]
+      required: [scope, state, countSemantics, snapshotKey, source, sources, counts, decisionReadiness, verifiedCounts, kinds, items]
       properties:
         retirements:
           type: array
@@ -15174,6 +15173,15 @@ components:
         snapshotKey:
           type: string
           description: Deterministic SHA-256 of the source-qualified response before this field.
+        source:
+          type: object
+          required: [state, classifiedAt, builtAt, verifiedAt, ageMs]
+          properties:
+            state: {type: string, enum: [fresh]}
+            classifiedAt: {type: string, format: date-time}
+            builtAt: {type: string, format: date-time}
+            verifiedAt: {type: string, format: date-time}
+            ageMs: {type: number, minimum: 0}
         sources:
           type: object
           required: [plan, registry, liveLedger, archiveLedger, githubProjection]
@@ -15425,6 +15433,31 @@ components:
         ok:
           type: boolean
 
+    InstanceInboxThreadWriteScope:
+      type: object
+      required: [repository, instance, intentId]
+      properties:
+        repository: {type: string, description: Must match the instance's repository.}
+        instance: {type: string, description: Must match the instance in the path.}
+        intentId: {type: string, pattern: '^[A-Za-z0-9._:-]{8,128}$'}
+
+    InstanceInboxThreadWriteResult:
+      type: object
+      required: [repository, instance, receipt, replayed]
+      properties:
+        repository: {type: string}
+        instance: {type: string}
+        replayed: {type: boolean}
+        receipt:
+          type: object
+          required: [intentId, key, status, action, threadId]
+          properties:
+            intentId: {type: string}
+            key: {type: string}
+            status: {type: string, enum: [settled, pending]}
+            action: {type: string, enum: [read, reply]}
+            threadId: {type: string}
+
     InboxProposalRequest:
       type: object
       description: POST /v1/inbox/approve's body (src/lib/panel-graph.ts's `validateApproveProposal`).
@@ -15437,10 +15470,11 @@ components:
 
     InstanceInboxProposal:
       type: object
-      required: [repository, instance, proposalId, summary, snapshotKey, actions]
+      required: [repository, instance, proposalId, summary, snapshotKey, actions, contract]
       properties:
         repository: {type: string}
         instance: {type: string}
+        contract: {type: string, enum: [read-write, read-only]}
         proposalId: {type: string}
         summary: {type: string, maxLength: 4000}
         snapshotKey:
@@ -24300,6 +24334,106 @@ paths:
         '502': {description: Source did not provide a keyed source-qualified page.}
         '503': {description: Classification unavailable or stale without qualified opt-in.}
 
+  /v1/i/{instance}/inbox/thread:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+      - {name: repository, in: query, schema: {type: string}, description: Must match the mounted repository when supplied.}
+      - {name: instance, in: query, schema: {type: string}, description: Must match the path's instance when supplied.}
+    get:
+      summary: Read the selected instance's thread and its messages.
+      security: [{bearerRead: []}]
+      parameters:
+        - {name: id, in: query, required: true, schema: {type: string}, description: 'Inbox thread id: thread:<proposalId>::inbox::-::-.'}
+      responses:
+        '200':
+          description: The thread with the selected instance's identity and contract mode.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/InboxThreadDetail'
+                  - type: object
+                    required: [repository, instance, contract]
+                    properties:
+                      repository: {type: string}
+                      instance: {type: string}
+                      contract: {type: string, enum: [read-write, read-only]}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: Thread not found.}
+        '409': {description: Requested scope differs from the mounted instance.}
+        '500': {description: Thread store unreadable.}
+        '502': {description: Source response unreadable or for a different thread or scope.}
+        '503': {description: Instance classification or plan unavailable.}
+
+  /v1/i/{instance}/inbox/thread/read:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+      - {name: repository, in: query, schema: {type: string}, description: Must match the mounted repository when supplied.}
+      - {name: instance, in: query, schema: {type: string}, description: Must match the path's instance when supplied.}
+    post:
+      summary: Advance the read mark of a thread in the selected instance.
+      security: [{bearerWrite: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/InboxThreadReadRequest'
+                - $ref: '#/components/schemas/InstanceInboxThreadWriteScope'
+      responses:
+        '200':
+          description: The read mark was recorded or was already at or beyond the requested sequence.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/InboxOkResult'
+                  - $ref: '#/components/schemas/InstanceInboxThreadWriteResult'
+        '400': {description: Invalid thread, sequence or intent identifier.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: Thread not found.}
+        '409': {description: Scope or intent conflict, read-only instance, or requested sequence ahead of the thread.}
+        '500': {description: The thread store is unreadable or delivery could not be verified.}
+        '503': {description: Instance source or receipt store unavailable.}
+
+  /v1/i/{instance}/inbox/thread/reply:
+    parameters:
+      - {name: instance, in: path, required: true, schema: {type: string}}
+      - {name: repository, in: query, schema: {type: string}, description: Must match the mounted repository when supplied.}
+      - {name: instance, in: query, schema: {type: string}, description: Must match the path's instance when supplied.}
+    post:
+      summary: Reply to a thread in the selected instance with a durable intent identifier.
+      security: [{bearerWrite: []}]
+      parameters:
+        - {name: X-Remudero-Operator, in: header, schema: {type: string, maxLength: 80}, description: Display name for audit.}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/InboxThreadReplyRequest'
+                - $ref: '#/components/schemas/InstanceInboxThreadWriteScope'
+      responses:
+        '200':
+          description: The reply is stored, with its audit status and instance intent receipt.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/InboxThreadReplyResult'
+                  - $ref: '#/components/schemas/InstanceInboxThreadWriteResult'
+        '400': {description: Invalid thread, text or intent identifier.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {description: Thread not found.}
+        '409': {description: Scope or intent conflict, read-only instance, or reply already in progress.}
+        '500': {description: Delivery could not be verified.}
+        '503': {description: Instance source, reply store or receipt store unavailable.}
+
   /v1/i/{instance}/inbox/attention-census:
     parameters:
       - {name: instance, in: path, required: true, schema: {type: string}}
@@ -24330,6 +24464,8 @@ paths:
       security: [{bearerRead: []}]
       parameters:
         - {name: id, in: query, required: true, schema: {type: string}}
+        - {name: repository, in: query, schema: {type: string}, description: Must match the mounted repository when supplied.}
+        - {name: instance, in: query, schema: {type: string}, description: Must match the path's instance when supplied.}
       responses:
         '200':
           description: Identity-checked proposal snapshot with only mounted, usable actions.

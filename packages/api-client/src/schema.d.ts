@@ -1640,13 +1640,7 @@ export interface components {
           consequence: string;
         })[];
       } | null;
-      /** W1-T350 -- src/lib/feedback.ts's `FeedbackExpansion`, attached at capture from the console's preview; null when no preview ran. */
-      expansion?: {
-        claim: string;
-        evidence: string;
-        recon: (string)[];
-        falsifying_check: string;
-      } | null;
+      expansion?: FeedbackExpansion;
       /** W1-T397 -- present only when a home-repo pointer is configured and this checkout is not the home repo: whether the entry's upstream PR landed. */
       upstream?: {
         /** `owner/repo` of the configured home repo. */
@@ -1724,6 +1718,13 @@ export interface components {
       /** W1-T5897 -- under serve's slow lane, the `generatedAt` of the persisted classification this body was built from. */
       classifiedAt?: string;
     };
+    /** The four sections confirmed from the Console preview. Null when no preview was attached. */
+    FeedbackExpansion: {
+      claim: string;
+      evidence: string;
+      recon: (string)[];
+      falsifying_check: string;
+    } | null;
     /** POST /v1/feedback's body -- submit feedback from the panel (ALWAYS captured with origin: ui, never taken from this body). `replyTo`, if given, must name an existing entry parked `grilling` -- this is "answer a grill" v1 (src/lib/panel-graph.ts's header explains why): the answer is captured as a fresh feedback entry that re-enters triage, rather than a second, parallel answer-delivery primitive ahead of the still-unbuilt W1-T42 grill mechanics. */
     SubmitFeedbackRequest: {
       text: string;
@@ -1731,6 +1732,9 @@ export interface components {
       attachments?: (string)[];
       /** The `grilling` feedback id this submission answers, if any. */
       replyTo?: string;
+      /** Non-blank opaque submission key. Repeating the key returns the existing entry. */
+      submissionKey?: string;
+      expansion?: FeedbackExpansion;
     };
     SubmitFeedbackResult: {
       ok: boolean;
@@ -6526,6 +6530,13 @@ export interface components {
       countSemantics: "observed_snapshot_not_verified";
       /** Deterministic SHA-256 of the source-qualified response before this field. */
       snapshotKey: string;
+      source: {
+        state: "fresh";
+        classifiedAt: string;
+        builtAt: string;
+        verifiedAt: string;
+        ageMs: number;
+      };
       sources: {
         plan: InboxAttentionCensusSourceState;
         registry: InboxAttentionCensusSourceState;
@@ -6618,6 +6629,25 @@ export interface components {
     InboxOkResult: {
       ok: boolean;
     };
+    InstanceInboxThreadWriteScope: {
+      /** Must match the instance's repository. */
+      repository: string;
+      /** Must match the instance in the path. */
+      instance: string;
+      intentId: string;
+    };
+    InstanceInboxThreadWriteResult: {
+      repository: string;
+      instance: string;
+      replayed: boolean;
+      receipt: {
+        intentId: string;
+        key: string;
+        status: "settled" | "pending";
+        action: "read" | "reply";
+        threadId: string;
+      };
+    };
     /** POST /v1/inbox/approve's body (src/lib/panel-graph.ts's `validateApproveProposal`). */
     InboxProposalRequest: {
       /** A proposal id from the active registry; must be non-blank. */
@@ -6626,6 +6656,7 @@ export interface components {
     InstanceInboxProposal: {
       repository: string;
       instance: string;
+      contract: "read-write" | "read-only";
       proposalId: string;
       summary: string;
       /** Identity of this active proposal. Reframe must echo it; a changed proposal is refused. */
@@ -9476,6 +9507,52 @@ export interface paths {
           "413": undefined;
           "500": undefined;
           "502": undefined;
+          "503": undefined;
+        };
+    };
+  };
+  "/v1/i/{instance}/inbox/thread": {
+    get: {
+      responses: {
+          "200": (InboxThreadDetail) & ({
+            repository: string;
+            instance: string;
+            contract: "read-write" | "read-only";
+          });
+          "401": Error;
+          "403": Error;
+          "404": undefined;
+          "409": undefined;
+          "500": undefined;
+          "502": undefined;
+          "503": undefined;
+        };
+    };
+  };
+  "/v1/i/{instance}/inbox/thread/read": {
+    post: {
+      responses: {
+          "200": (InboxOkResult) & (InstanceInboxThreadWriteResult);
+          "400": undefined;
+          "401": Error;
+          "403": Error;
+          "404": undefined;
+          "409": undefined;
+          "500": undefined;
+          "503": undefined;
+        };
+    };
+  };
+  "/v1/i/{instance}/inbox/thread/reply": {
+    post: {
+      responses: {
+          "200": (InboxThreadReplyResult) & (InstanceInboxThreadWriteResult);
+          "400": undefined;
+          "401": Error;
+          "403": Error;
+          "404": undefined;
+          "409": undefined;
+          "500": undefined;
           "503": undefined;
         };
     };

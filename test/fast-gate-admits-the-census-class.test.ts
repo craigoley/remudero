@@ -370,7 +370,7 @@ test("package.json: the seven pre-existing FAST_GATE_STEPS commands retain their
   assert.equal(pkg.scripts["jscpd"], "jscpd src scripts --config .jscpd.json");
   // W1-T16488: dependency-cruiser's own CLI, which bounds syntax-tree retention itself since 18.9.0.
   assert.equal(pkg.scripts["depcruise"], "depcruise src --config .dependency-cruiser.cjs");
-  assert.equal(pkg.scripts["api-client:check"], "node scripts/generate-api-client.mjs --check");
+  assert.equal(pkg.scripts["api-client:check"], "node scripts/generate-api-client.mjs --check && node scripts/contract-compat-check.mjs");
   assert.equal(pkg.scripts["no-hand-rolled-fetch:check"], "node scripts/no-hand-rolled-fetch-check.mjs");
 });
 

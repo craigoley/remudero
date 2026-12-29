@@ -502,6 +502,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "script:scripts/assertion-discrimination-check.mjs": repair(true, "assertion drift is repaired in tests or claims"),
   "script:scripts/baseline-monotonic-check.mjs": repair(true, "baseline regressions are computable ledger edits"),
   "script:scripts/claims-check.mjs": repair(true, "claim failures name the claim or proof to repair"),
+  "script:scripts/contract-compat-check.mjs": repair(true, "make the merge-base contract readable, restore the published call, or document the retirement"),
   "script:scripts/gate-monotonic-check.mjs": repair(true, "an unreviewed gate demotion names its own remedy: a GATE_RATIONALE line"),
   "script:scripts/coverage-session-blanking-check.mjs": repair(true, "workflow blanking has a mechanical workflow repair"),
   "script:scripts/learnings-assert-check.mjs": repair(true, "learning assertion drift is a computable source/data repair"),
@@ -524,7 +525,7 @@ export const GATE_POSTURE_DECLARATIONS: Readonly<Record<string, GatePostureDecla
   "script:scripts/workflow-guard-mutation-ratchet.mjs": repair(true, "workflow-guard mutation drift is repaired by a workflow test or baseline"),
   "script:scripts/write-only-ledger-step-ratchet.mjs": repair(true, "an unread ledger step names its reader or a stated record-only reason"),
 
-  "ci:api-client-drift": repair(true, "generated client drift is repaired by regenerating the client"),
+  "ci:api-client-drift": repair(true, "regenerate a stale client, restore the published call, or record an intentional retirement with its reason"),
   "ci:assertion-discrimination": repair(true, "assertion failures name the behavioral assertion to repair"),
   "ci:baseline-monotonic": repair(true, "upward baselines must be justified or lowered"),
   "ci:bash32-cache-seed": repair(true, "a cache-seed failure names the bash 3.2 download, checksum or build step to repair"),

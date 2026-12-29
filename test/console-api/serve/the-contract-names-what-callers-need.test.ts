@@ -12,7 +12,7 @@ import { test, type TestContext } from "node:test";
 import { buildServeRoutes, buildServeServer, type ServeDeps } from "#src/lib/serve.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { allowGhRefusals } from "#test/setup/tmp-hygiene.js";
-import { declaredBody, resolve, SPEC, violations, type Operation, type Schema } from "#test/helpers/openapi-strict.js";
+import { declaredBody, operation, resolve, SPEC, violations, type Operation, type Schema } from "#test/helpers/openapi-strict.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 allowGhRefusals("the served table answers with no GitHub: only which query names each handler looks up is read, never its answer");
@@ -100,4 +100,57 @@ test("each analytics version the contract names is served, and any other is refu
     assert.deepEqual(violations(body, declaredBody("/v1/analytics", "get", 200)), [], name);
   }
   assert.equal((await get("/v1/analytics?projectionVersion=never-v9")).status, 409);
+});
+
+function fields(node: Schema): Schema {
+  const schema = resolve(node);
+  return Object.assign({}, schema.properties, ...((schema.allOf as Schema[] | undefined) ?? []).map(fields));
+}
+
+function requiredFields(node: Schema): string[] {
+  const schema = resolve(node);
+  return [...new Set([
+    ...((schema.required as string[] | undefined) ?? []),
+    ...((schema.allOf as Schema[] | undefined) ?? []).flatMap(requiredFields),
+  ])].sort();
+}
+
+test("W1-T19752 criterion 5: the thread calls of an instance take and answer the fields the contract names", (t) => {
+  const mounted = buildServeRoutes(serveDeps(t));
+  const detail = "/v1/i/{instance}/inbox/thread";
+  for (const [path, method] of [[detail, "GET"], [`${detail}/read`, "POST"], [`${detail}/reply`, "POST"]] as const) {
+    assert.ok(mounted.some((route) => route.method === method && route.path === path.replace("{instance}", "site")), path);
+    const pathParameters = SPEC.paths[path]!.parameters as unknown as Schema[];
+    assert.ok(pathParameters.some((p) => p.in === "path" && p.name === "instance" && p.required === true), path);
+  }
+  assert.ok(operation(detail, "GET").parameters?.some((p) => p.in === "query" && p.name === "id" && p.required === true));
+  const read = `${detail}/read`;
+  const reply = `${detail}/reply`;
+  for (const [path, payloadField] of [[read, "seq"], [reply, "text"]] as const) {
+    const body = (operation(path, "POST") as unknown as { requestBody: {
+      required: boolean; content: { "application/json": { schema: Schema } };
+    } }).requestBody;
+    assert.equal(body.required, true);
+    assert.deepEqual(requiredFields(body.content["application/json"].schema), ["instance", "intentId", "repository", "threadId", payloadField].sort());
+    const answer = declaredBody(path, "POST", 200);
+    const answerFields = requiredFields(answer);
+    for (const name of ["instance", "repository", "ok", "receipt", "replayed", ...(payloadField === "text" ? ["delivery", "replyId", "threadId", "audit", "waitingOn", "duplicate"] : [])]) {
+      assert.ok(answerFields.includes(name), `${path} answers ${name}`);
+    }
+    assert.deepEqual(requiredFields(fields(answer).receipt as Schema), ["action", "intentId", "key", "status", "threadId"]);
+  }
+  const detailAnswer = requiredFields(declaredBody(detail, "GET", 200));
+  for (const name of ["repository", "instance", "contract", "threadId", "proposalId", "messages", "details"]) {
+    assert.ok(detailAnswer.includes(name), `${detail} answers ${name}`);
+  }
+});
+
+test("feedback, proposal and census contracts name the fields already carried by the daemon", () => {
+  const submit = SPEC.components.schemas.SubmitFeedbackRequest!;
+  assert.equal((fields(submit).submissionKey as Schema).type, "string");
+  assert.deepEqual(requiredFields(fields(submit).expansion as Schema), ["claim", "evidence", "falsifying_check", "recon"]);
+  const proposal = declaredBody("/v1/i/{instance}/inbox/proposal", "GET", 200);
+  assert.deepEqual((fields(proposal).contract as Schema).enum, ["read-write", "read-only"]);
+  const census = declaredBody("/v1/i/{instance}/inbox/attention-census", "GET", 200);
+  assert.deepEqual(requiredFields(fields(census).source as Schema), ["ageMs", "builtAt", "classifiedAt", "state", "verifiedAt"]);
 });
