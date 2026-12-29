@@ -172,6 +172,7 @@ reads no file and no SQLite.
   hourly count. A quiet project remains required while its page is committed, and a newly committed project must earn
   its count before the view can serve in `auto`. A real difference resets every project's count. If the committed page
   list cannot be read, readiness is refused. Aggregate counts saved by earlier builds cannot qualify a project.
+  After a serve restart, a saved ready verdict stands only if it covered every page that the registered projects have now.
 - **GitHub fetcher (Phase 1 cutover).** `"github"?: "serve"|"worker"` in the same file picks who keeps
   serve's GitHub gateway warm. Absent or `serve`, serve does. `worker` hands the keep-warm to the
   read-model worker only while its thread is heard from and holds the core lease; otherwise serve's

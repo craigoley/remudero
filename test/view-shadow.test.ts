@@ -1044,8 +1044,8 @@ function projectTicker(t: TestCtx) {
       ticker.tick();
       return status.find(row => row.view === "projects")!;
     },
-    warmReadiness() {
-      const worker = createReadModelWorker({ stateDir, clock, instances: [{ name: "core", ledgerDir: stateDir }, { name: "site", ledgerDir: stateDir }] });
+    warmReadiness(names = ["core", "site"]) {
+      const worker = createReadModelWorker({ stateDir, clock, instances: names.map(name => ({ name, ledgerDir: stateDir })) });
       const data = worker.body("read-model")!.body.data as { shadow: ShadowReadiness[] };
       return data.shadow.find(row => row.view === "projects")!;
     },
@@ -1091,15 +1091,21 @@ test("W1-T19902 criterion 2: the worker still requires a committed project page 
   assert.equal(status.requiredSamples, 2 * 1440);
   assert.equal(status.ready, false);
   assert.match(status.reason, /project site/);
-  assert.equal(Object.hasOwn(status, "projectPages"), false);
+  assert.deepEqual(status.projectPages, ["instance=core", "instance=site"]);
   const warm = f.warmReadiness();
-  assert.match(warm.reason, /committed project pages need current per-project shadow counts/);
-  assert.equal(Object.hasOwn(warm, "projectPages"), false);
+  assert.equal(warm.reason, status.reason);
+  assert.equal(Object.hasOwn(warm, "projectPages"), false, "serve publishes the verdict, not the worker's page list");
 
   f.restart(["core"]);
   const remaining = f.readiness();
   assert.equal(remaining.keys, 1);
   assert.equal(remaining.ready, true, remaining.reason);
+  const kept = f.warmReadiness(["core"]);
+  assert.equal(kept.ready, true, "a warm boot over the same projects keeps the verdict");
+  assert.equal(Object.hasOwn(kept, "projectPages"), false);
+  const widened = f.warmReadiness();
+  assert.equal(widened.ready, false, "a warm boot that needs a page the verdict does not cover refuses it");
+  assert.match(widened.reason, /committed project pages need current per-project shadow counts/);
   f.restart(["core", "new-project"]);
   const joined = f.readiness();
   assert.equal(joined.keys, 2);

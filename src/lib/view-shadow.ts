@@ -747,6 +747,8 @@ export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "h
   view: string;
   /** Required keys, from committed pages for project and paged views, or from the sampled streak. */
   keys: number;
+  /** The committed page keys a per-project verdict covers. The worker keeps them with its status body; serve does not publish them. */
+  projectPages?: string[];
   requestsPerDay: number | null;
   requiredSamples: number | null;
   ready: boolean;
@@ -840,12 +842,12 @@ const qualifiedStateKey = (view: string, generation: string | undefined): string
 
 /** Only the required generation is current; archived generations remain stored, never added or reset. */
 function activeReadiness(states: ReadonlyMap<string, ViewShadowState>, qualifications: Readonly<Record<string, string>>, now: number, keyCounts?: ReadonlyMap<string, number>, population?: (view: string) => PopulationRequirement | undefined, projectPages?: ProjectPageReaders): ShadowReadiness[] {
-  const views = new Set([...Object.keys(projectPages ?? {}), ...[...states].map(([key, state]) => state.view ?? key)]);
+  const views = new Set([...states].map(([key, state]) => state.view ?? key));
   return [...views].sort().flatMap((view) => {
     const generation = qualifications[view];
     const stored = states.get(qualifiedStateKey(view, generation));
     const state = generation === undefined || stored?.qualificationGeneration === generation ? stored : undefined;
-    if (state === undefined && generation === undefined && !Object.hasOwn(projectPages ?? {}, view)) return [];
+    if (state === undefined && generation === undefined) return [];
     return [shadowReadiness(view, state ?? { ...emptyState(), qualificationGeneration: generation }, now, keyCounts?.get(qualifiedStateKey(view, generation)), population?.(view), projectPageRequirement(projectPages, view))];
   });
 }
@@ -916,7 +918,7 @@ function projectPageRequirement(readers: ProjectPageReaders | undefined, view: s
   catch (error) { return { reason: `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}` }; }
 }
 
-function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadowState, now: number, trafficFloor: number): Pick<ShadowReadiness, "ready" | "reason"> {
+function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadowState, now: number, trafficFloor: number): Pick<ShadowReadiness, "ready" | "reason" | "projectPages"> {
   const { pages, reason } = requirement;
   if (pages === undefined) return { ready: false, reason };
   if (pages.size === 0) return { ready: false, reason: "no committed project pages" };
@@ -931,12 +933,12 @@ function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadow
     if (!byDay && !byHours) {
       const daily = `${evidence?.samples ?? 0} of ${keys * CADENCE_SAMPLES_PER_DAY} daily samples`;
       const hourly = `${evidence?.hourly.samples ?? 0} of ${keys * SHADOW_READY_HOURS} hourly samples in ${evidence?.hourly.hours ?? 0} of ${SHADOW_READY_HOURS} hours`;
-      return { ready: false, reason: `project ${project} needs its own full count (${daily}, ${hourly})` };
+      return { ready: false, reason: `project ${project} needs its own full count (${daily}, ${hourly})`, projectPages };
     }
     matching += byDay ? evidence!.samples : evidence!.hourly.samples;
   }
-  if (matching < trafficFloor) return { ready: false, reason: `${matching} of ${trafficFloor} matching project samples required by view traffic` };
-  return { ready: true, reason: `every committed project has its own full count (${matching} matching samples)` };
+  if (matching < trafficFloor) return { ready: false, reason: `${matching} of ${trafficFloor} matching project samples required by view traffic`, projectPages };
+  return { ready: true, reason: `every committed project has its own full count (${matching} matching samples)`, projectPages };
 }
 
 interface PopulationRequirement { population?: ShadowPopulation; refusal?: string }

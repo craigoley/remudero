@@ -1314,6 +1314,14 @@ function registeredProjectPages(keys: readonly string[], registered: ReadonlySet
   return pages;
 }
 
+/** The status body as serve publishes it: the page lists behind per-project verdicts are the worker's own evidence. The ETag still covers them. */
+function withoutProjectPages(entry: ReadModelBodyEntry): ReadModelBodyEntry {
+  if (entry.view !== READ_MODEL_STATUS_VIEW) return entry;
+  const data = entry.body.data as { shadow?: ShadowReadiness[] } | null | undefined;
+  if (!data?.shadow?.some(row => row.projectPages !== undefined)) return entry;
+  return { ...entry, body: { ...entry.body, data: { ...data, shadow: data.shadow.map(({ projectPages: _pages, ...row }) => row) } } };
+}
+
 /** The worker's per-tick work, runnable in any thread. Every instance fails and backs off alone. */
 export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTicker {
   const clock = opts.clock ?? systemClock;
@@ -3871,20 +3879,27 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
     const status = loaded.bodies.find(entry => entry.view === READ_MODEL_STATUS_VIEW);
     if (!status) return loaded;
     const data = status.body.data as { shadow?: ShadowReadiness[] } | undefined;
+    let changed = false;
     for (const readiness of data?.shadow ?? []) {
-      if (!readiness.ready || (readiness.view !== NOW_VIEW_NAME && readiness.view !== AGENT_VIEW_NAME)) continue;
+      // A ready row with no page list predates per-project counts. An agent row of another generation is refused by shownReadiness.
+      const perProject = readiness.projectPages !== undefined || readiness.view === NOW_VIEW_NAME
+        || (readiness.view === AGENT_VIEW_NAME && readiness.qualificationGeneration === AGENT_QUALIFICATION_GENERATION);
+      if (!readiness.ready || !perProject) continue;
       try {
         const keys = loaded.bodies.filter(entry => entry.view === readiness.view).map(entry => entry.key);
-        const current = [...registeredProjectPages(keys, registered).keys()].sort();
+        const counted = new Set(readiness.projectPages ?? []);
+        const current = [...registeredProjectPages(keys, registered).keys()];
+        if (current.length > 0 && current.every(key => counted.has(key))) continue;
         readiness.reason = "committed project pages need current per-project shadow counts";
       } catch (error) {
         const reason = `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}`;
         readiness.reason = reason;
       }
       readiness.ready = false;
+      changed = true;
     }
-    status.etag = viewEtag(status.view, status.version, status.body.stale, data);
-    return loaded;
+    if (changed) status.etag = viewEtag(status.view, status.version, status.body.stale, data);
+    return { ...loaded, bodies: loaded.bodies.map(withoutProjectPages) };
   };
   const warm = loadWarmBodies();
   const inboxOwner = opts.instances[0];
@@ -4137,9 +4152,10 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
         opts.log?.("read_model.qualification_unknown", { view: INBOX_VIEW_NAME, reason: matches ? "population message arrived without its complete page batch" : "population message does not match configured scope or generation" });
       }
     } else if (msg.type === "body") {
-      bodies.set(readModelBodyKey(msg.entry.view, msg.entry.key), msg.entry);
-      posted.add(readModelBodyKey(msg.entry.view, msg.entry.key));
-      for (const listener of bodyListeners) listener(msg.entry);
+      const entry = withoutProjectPages(msg.entry);
+      bodies.set(readModelBodyKey(entry.view, entry.key), entry);
+      posted.add(readModelBodyKey(entry.view, entry.key));
+      for (const listener of bodyListeners) listener(entry);
     } else if (msg.type === "log") opts.log?.(msg.step, msg.extra);
     else if (msg.type === "drop") forget(readModelBodyKey(msg.view, msg.key)); else if (msg.type === "sources") {
       for (const source of msg.sources) sourceClocks.set(source.name, source);
