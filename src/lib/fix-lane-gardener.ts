@@ -705,11 +705,12 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const sweeps = sweepRowsByPr(records.filter(r => r.step === "sweep.disposed" && Number(r.pr_number) > 0 && Number.isFinite(tsOf(r))).sort((a, b) => tsOf(a) - tsOf(b)));
   const byClass = new Map<string, number>();
   const read = interventions.ok ? [...interventions.interventions].filter(i => Number.isFinite(Date.parse(i.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : [];
-  const everyAction = read.map(i => ({ i, ...interventionCauseOf(events, sweeps, i) }));
-  const classified = everyAction.filter(({ i }) => Date.parse(i.at) >= now - FIX_LANE_PRICED_MS);
+  const everyAction = read.map(i => ({ i, at: Date.parse(i.at), ...interventionCauseOf(events, sweeps, i) }));
+  const pricedFrom = now - FIX_LANE_PRICED_MS;
+  const classified = everyAction.filter(({ at }) => at >= pricedFrom);
   // The older ones count where a recent one would, at their charge's start, but only in the results of merged remedies.
-  const earlierCharges = everyAction.filter(({ i }) => Date.parse(i.at) < now - FIX_LANE_PRICED_MS && i.kind !== HAND_BUILD_ACTION).map(({ i, cause, key }) => {
-    const start = cause?.at ?? Date.parse(i.at), end = cause ? start : Math.min(Math.max(start, terminal.get(i.pr) ?? start), now);
+  const earlierCharges = everyAction.filter(({ i, at }) => at < pricedFrom && i.kind !== HAND_BUILD_ACTION).map(({ i, at, cause, key }) => {
+    const start = cause?.at ?? at, end = cause ? start : Math.min(Math.max(start, terminal.get(i.pr) ?? start), now);
     return { key, start, end, hours: (end - start) / HOUR + OPERATOR_INTERVENTION_HOURS };
   });
   // W1-T12836: a hand build answers a BUILD run the fleet ended, not a fix-lane defect, so it is recorded and never priced here.
