@@ -43,7 +43,6 @@ const ALLOWLIST: Record<string, string> = {
   "src/lib/impossible-canary.ts#impossibleCanaryCommand": "impossible-canary CLI materialises every row with no filter; W1-T11424",
   "src/lib/pr-owner-ledger.ts#readPrOwnerLedgerProjection": "pr-owner projection streams whole history, no key; W1-T11424",
   "src/lib/pr-state.ts#<module>": "pr-state's injectable reader passes its caller's options through; W1-T11424",
-  "src/lib/retro.ts#readRetroLedgerNdjson": "retro without sinceTs streams whole history into its caller-owned byte and row window; W1-T11424",
   "src/lib/routing-experiments.ts#routingAbCommand": "routing-experiments CLI materialises every row with no filter; W1-T11424",
 };
 

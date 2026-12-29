@@ -90,7 +90,8 @@ test("W1-T3229: a corpus larger than the budget is read to completion and RETAIN
     // (3) It DROPPED, and said how much. This is the assertion that cannot exist against the
     // pre-fix reader, whose return type is a bare string.
     assert.ok(read.droppedRows > 0, "a corpus 4x the budget must report a non-zero drop");
-    assert.equal(read.droppedRows + read.rowsKept, index, "every row is either kept or counted as dropped");
+    assert.equal(read.droppedRows + read.rowsKept + read.unreadRotations * perRotation, index,
+      "every fixture row is kept, dropped, or in an unread rotation");
     assert.ok(read.droppedBytes > 0, "a non-zero row drop must carry a non-zero byte count");
   } finally {
     rmSync(root, { recursive: true, force: true });
