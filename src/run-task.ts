@@ -27408,7 +27408,11 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "gate": {
       const d = deps("gate");
       return loadGateProbes(repoRoot).then(
-        (probes) => gardenPass(gateGardenSpec(d, probes, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d),
+        (probes) => gardenPass(gateGardenSpec(d, probes, {
+          mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
+          ghJson: (args) => retryPollRead(() => ghJsonAsync(args), { log }),
+          ghText: (args) => retryPollRead(() => ghTextAsync(args), { log }),
+        }), d),
         (e: unknown) => {
           log("gate.gardener_failed", { error: String((e as Error)?.message ?? e) });
           return noPass;
