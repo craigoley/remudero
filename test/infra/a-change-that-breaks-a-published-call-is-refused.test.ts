@@ -6,21 +6,14 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import { stringify } from "yaml";
 
+// @ts-expect-error untyped .mjs script
+import { contractBase, contractLosses, runContractCompatCheck, unexplainedLosses } from "#scripts/contract-compat-check.mjs";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Json = Record<string, unknown>;
-const { contractLosses, unexplainedLosses, contractBase, runContractCompatCheck } = (await import(
-  pathToFileURL(join(REPO_ROOT, "scripts", "contract-compat-check.mjs")).href)) as {
-  contractLosses: (base: unknown, head: unknown) => string[];
-  unexplainedLosses: (base: unknown, head: unknown) => string[];
-  contractBase: (env: Record<string, string>) => string;
-  runContractCompatCheck: (options: { base: string; root: string; log: (line: string) => void }) => number;
-};
 
 const json = (schema: Json): Json => ({ content: { "application/json": { schema } } });
 const object = (properties: Json, required: string[] = [], extra: Json = {}): Json => ({ type: "object", properties, required, ...extra });
@@ -126,7 +119,7 @@ test("the check reads the contract at the merge base and refuses one it cannot r
   const write = (value: unknown): void => writeFileSync(join(root, "openapi", "daemon.yaml"), stringify(value));
   const check = (base: string): { code: number; said: string } => {
     const lines: string[] = [];
-    return { code: runContractCompatCheck({ base, root, log: (line) => lines.push(line) }), said: lines.join("\n") };
+    return { code: runContractCompatCheck({ base, root, log: (line: string) => lines.push(line) }), said: lines.join("\n") };
   };
   write(contract());
   commitAll("base");
