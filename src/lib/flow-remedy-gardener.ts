@@ -5,6 +5,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { bodyCreditedMerges, CI_FRICTION_PAYBACK_MS, ciFrictionRecordVerdict, ciFrictionRemedyCostFloor, type CiFrictionMergedPr, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, isCiFrictionTestFile, type CiFrictionPlanState } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_EFFECT_SETTLE_WINDOW_MS, CI_FRICTION_ESCALATE_RUNG, type CiFrictionRemedyTask, type OwnerSearch, type RemedyEffect } from "./ci-friction-remedy.js";
+import { mostlyLeftOut, outsideCauses, outsideSpans, spansLeftOut, type OutsideCause } from "./after-check.js";
 import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
 import { compareWithUntouched, measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS, runBranchTaskId, type HoursCharge, type UntouchedComparison } from "./remedy-effect.js";
@@ -219,6 +220,16 @@ export function recordAdmissionFlowProposal(deps: GardenerDeps, action: FlowActi
 const originOf = (kind: LadderKind, key: string, rung: number) => `${kind.prefix}:${key}${rung > 1 ? `#r${rung}` : ""}`;
 const parseOrigin = (kind: LadderKind, origin: string) =>
   new RegExp(`^${kind.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(.+?)(?:#r(\\d+))?$`).exec(origin);
+/** The cause and the rung that a filing's origin names, under the key this ladder prices the cause by today. */
+function classifiedOrigin(kind: LadderKind, origin: unknown) {
+  const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
+  if (!parsed) return;
+  // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
+  const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+  const key = kind.classKey?.(settled) ?? settled;
+  const rung = Number(parsed[2] ?? 1);
+  return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
+}
 
 // The round suffix follows either run id. Stored origins can already have the old SHA and number placeholders.
 const FIX_RUN = /\b(?:DAEMON-(?:\d+\b|<sha>)|work-fix-dispatch-(?:[\w-]+?-(?:<sha>|<n>)-(?:[a-f0-9]{4}\b|<n>)|\w+(?:-\w+)*))(?::(?:\d+|<n>):(?:\d+\b|<sha>|<n>))?/g;
@@ -633,13 +644,20 @@ function hoursByCause(charges: readonly (HoursCharge & { hours?: number })[], fr
   return hours;
 }
 
+/** W1-T19792: a charge as the time it lasted and, apart from it, the hours priced on top, so that cutting the time moves neither. */
+function heldAndPriced(c: HoursCharge & { hours?: number }): Array<HoursCharge & { hours?: number }> {
+  const lasted = (c.end - c.start) / 3_600_000, priced = (c.hours ?? 0) - lasted;
+  return [{ key: c.key, start: c.start, end: c.end }, ...(priced > 0 ? [{ key: c.key, start: c.start, end: c.start, hours: priced }] : [])];
+}
+
 /**
  * W1-T19791: a merged remedy's cause over the week before its merge and the week after it is live, beside every cause that
  * no remedy merged for between those two weeks' ends. A second remedy of the same cause in that time leaves both unmeasured.
  * A remedy is measured for a week after its windows end, so its verdict does not move with later weeks. A cause that is
  * gone still counts: that is the best result, and the ladder no longer lists it.
  */
-export function ladderResults(charges: readonly (HoursCharge & { hours?: number })[], remedies: readonly { taskId: string; key: string; mergedAt?: string }[], now: number): LadderResult[] {
+export function ladderResults(charges: readonly (HoursCharge & { hours?: number })[], remedies: readonly { taskId: string; key: string; mergedAt?: string }[], now: number,
+  leftOut: (key: string, taskId: string) => readonly OutsideCause[] = () => []): LadderResult[] {
   const span = CI_FRICTION_EFFECT_SETTLE_WINDOW_MS;
   const merged = remedies.flatMap(r => {
     const at = Date.parse(r.mergedAt ?? "");
@@ -651,7 +669,11 @@ export function ladderResults(charges: readonly (HoursCharge & { hours?: number 
     const near = merged.filter(o => o.taskId !== taskId && o.at > at - span && o.at < due);
     if (near.some(o => o.key === key)) return [];
     const aimedAt = new Set([key, ...near.map(o => o.key)]);
-    const before = hoursByCause(charges, at - span, at), after = hoursByCause(charges, live, due);
+    // W1-T19792: hours with a known outside cause are left out for every cause alike.
+    const spans = leftOut(key, taskId);
+    if (mostlyLeftOut(spans, at - span, at) || mostlyLeftOut(spans, live, due)) return [];
+    const measured = outsideSpans(spans.length === 0 ? charges : charges.flatMap(heldAndPriced), spans);
+    const before = hoursByCause(measured, at - span, at), after = hoursByCause(measured, live, due);
     const costs = (cause: string) => ({ before: before.get(cause) ?? 0, after: after.get(cause) ?? 0 });
     return [{ task_id: taskId, cause: key, ...compareWithUntouched(costs(key), [...before.keys()].filter(k => !aimedAt.has(k)).map(costs)) }];
   });
@@ -677,15 +699,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
   const costs = ordinaryFlow ? flowCostFloor(eligible, records, tasks, now) : undefined;
   const ladder: Inventory["ladder"] = [];
   let next: FlowAction | undefined;
-  const classifyOrigin = (origin: unknown) => {
-    const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
-    if (!parsed) return;
-    // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
-    const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
-    const key = kind.classKey?.(settled) ?? settled;
-    const rung = Number(parsed[2] ?? 1);
-    return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
-  };
+  const classifyOrigin = (origin: unknown) => classifiedOrigin(kind, origin);
   const siblings = tasks.flatMap(task => {
     const classified = classifyOrigin(task.origin);
     return classified ? [{ task, ...classified }] : [];
@@ -938,7 +952,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     fingerprint: inv => `${inv.candidates.map(p => `${p.key}:${p.hours}`).join(",")}|${inv.next?.origin ?? ""}`,
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
-      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now());
+      const outside = outsideCauses(deps.stateDir);
+      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now(), (key, taskId) => spansLeftOut(outside, affects => classifiedOrigin(kind, affects)?.key === key, taskId));
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
         priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),

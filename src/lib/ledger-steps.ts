@@ -1165,7 +1165,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
       "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
       "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
-      "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
+      "`why` says what evidence was missing, and `left_out_for` names the records whose `outside_cause` hours were not counted. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
       "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
       "triage as one incident. A scout filing needs no `after_check`: its origin names the step, and its class record learns " +
       "from the verdict through the overseer.",
