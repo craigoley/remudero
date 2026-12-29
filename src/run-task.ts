@@ -256,6 +256,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
+import { createTurnLine } from "./lib/turn-line.js";
 import { IMPORT_GRAPH_WAIT_MS, importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
@@ -2615,7 +2616,11 @@ export function readyDraftViaGh(
     });
 }
 
-let baseReproductionQueue: Promise<void> = Promise.resolve();
+/** One test file, its tree's setup included, runs at a time across every probe of this process. A probe asks for a turn per file,
+ *  so a long request goes to the end of the line after each file and a short one waits for one file, never for a whole list. */
+const baseProbeTurn = createTurnLine();
+/** The probe trees in use: two requests on one main may be under way together, each in its own tree. */
+const baseProbeTrees = new Set<string>();
 const baseReproductionHostCache = createSizedMemo<string, BaseProbeFile>();
 
 export function buildBaseReproductionProbe(
@@ -2642,12 +2647,13 @@ export function buildBaseReproductionProbe(
 ): NonNullable<SweepDeps["reproduceFailingTestsOnMain"]> {
   return (pr, candidates, mainSha) => {
     const files = [...new Set(candidates.filter((file) => file.endsWith(".test.ts")))];
-    const pending = baseReproductionQueue.then(async () => {
+    const probe = async () => {
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
       if (!deps.fresh) {
-        const cache = deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath));
+        const cache = await baseProbeTurn(async () =>
+          deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath)));
         for (const file of files) {
           const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
           if (cached) results.set(file, { ...cached, cached: true });
@@ -2660,8 +2666,12 @@ export function buildBaseReproductionProbe(
       const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
         cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
       if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
-      let worktreePath = join(worktreesDir(config),
+      const plainTree = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
+      let ownTree = plainTree;
+      for (let next = 2; baseProbeTrees.has(ownTree); next += 1) ownTree = `${plainTree}-${next}`;
+      baseProbeTrees.add(ownTree);
+      let worktreePath = ownTree;
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
       let setupError: string | undefined;
@@ -2677,41 +2687,49 @@ export function buildBaseReproductionProbe(
       const unreadable = (file: string, detail: { reason: string }): BaseProbeFile =>
         ({ file, outcome: "unrunnable", duration_ms: clock.now() - started, cached: false, reason: boundedBaseProbeReason(detail.reason) });
       try {
-        timeoutMs = checkProofTimeoutMs(deps.timeout);
-        await mkdirAsync(worktreesDir(config), { recursive: true });
-        if (existsSync(worktreePath)) {
-          await remove(worktreePath, { recursive: true, force: true });
-          await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], timeoutMs);
-        }
-        await buildBaseProofDir([], repoDir, {
-          detachedAsync: { path: worktreePath, revision: mainSha, run: (args) => git(["-C", repoDir, ...args], timeoutMs!) },
-        }).pendingCheckout;
-        created = true;
-        if (deps.merge) {
-          // W1-T8396: the head the trial merge needs — fetched only when this checkout lacks it — merged into
-          // the probe tree through the hardened leaf pinned to that tree.
-          const treeGit = deps.treeGit ?? ((tree: string, args: string[], timeout: number) =>
-            hostWorktreeGitAsync(tree, args, { stdio: "ignore", timeout, killSignal: "SIGKILL", maxBuffer: 1 << 26 }));
-          const present = await treeGit(worktreePath, ["cat-file", "-e", `${pr.headSha}^{commit}`], timeoutMs).then(() => true, () => false);
-          if (!present) await treeGit(worktreePath, ["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`], timeoutMs);
-          await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
-            "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], timeoutMs);
-        }
-        let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
-        if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
-          // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
-          // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
-          const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
-          await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
-          worktreePath = own;
-          await remove(join(worktreePath, "node_modules"), { force: true });
-          if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
-        }
-        if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
+        const limitMs = timeoutMs = checkProofTimeoutMs(deps.timeout);
         const read = deps.readFile ?? readFileAsync;
-        await read(join(worktreePath, "node_modules", "tsx", "package.json"));
-        for (const file of missing) {
-          if (failedOnMerge() !== undefined) break;
+        // Made in the turn of the first file this request runs, so a request that another one answers in full makes no tree.
+        const makeTree = async (): Promise<void> => {
+          await mkdirAsync(worktreesDir(config), { recursive: true });
+          if (existsSync(worktreePath)) {
+            await remove(worktreePath, { recursive: true, force: true });
+            await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], limitMs);
+          }
+          await buildBaseProofDir([], repoDir, {
+            detachedAsync: { path: worktreePath, revision: mainSha, run: (args) => git(["-C", repoDir, ...args], limitMs) },
+          }).pendingCheckout;
+          created = true;
+          if (deps.merge) {
+            // W1-T8396: the head the trial merge needs — fetched only when this checkout lacks it — merged into
+            // the probe tree through the hardened leaf pinned to that tree.
+            const treeGit = deps.treeGit ?? ((tree: string, args: string[], timeout: number) =>
+              hostWorktreeGitAsync(tree, args, { stdio: "ignore", timeout, killSignal: "SIGKILL", maxBuffer: 1 << 26 }));
+            const present = await treeGit(worktreePath, ["cat-file", "-e", `${pr.headSha}^{commit}`], limitMs).then(() => true, () => false);
+            if (!present) await treeGit(worktreePath, ["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`], limitMs);
+            await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
+              "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], limitMs);
+          }
+          let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+          if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
+            // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
+            // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
+            const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
+            await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: limitMs, killSignal: "SIGKILL" });
+            worktreePath = own;
+            await remove(join(worktreePath, "node_modules"), { force: true });
+            if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
+          }
+          if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
+          await read(join(worktreePath, "node_modules", "tsx", "package.json"));
+        };
+        let treeMade = false;
+        const probeFile = async (file: string): Promise<void> => {
+          // Another request on the same commit may have answered this file while this one waited for its turn.
+          const known = deps.fresh ? undefined : baseReproductionHostCache.get(key(file));
+          if (known) return void results.set(file, { ...known, cached: true });
+          if (!treeMade) await makeTree();
+          treeMade = true;
           const fileStarted = clock.now();
           try {
             await read(join(worktreePath, file));
@@ -2719,13 +2737,13 @@ export function buildBaseReproductionProbe(
             results.set(file, (error as NodeJS.ErrnoException)?.code === "ENOENT"
               ? { file, outcome: "absent", duration_ms: clock.now() - fileStarted, cached: false }
               : unreadable(file, { reason: String(error) }));
-            continue;
+            return;
           }
           try {
             const run = async () => {
               const proof = parseWhitelistedProof(`unit test: ${file}`);
               if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
-              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, timeoutMs, undefined, {
+              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, limitMs, undefined, {
                 refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
               });
             };
@@ -2748,6 +2766,11 @@ export function buildBaseReproductionProbe(
           } catch (error) {
             results.set(file, unreadable(file, { reason: String(error) }));
           }
+        };
+        for (const file of missing) {
+          if (failedOnMerge() !== undefined) break;
+          await baseProbeTurn(() => probeFile(file));
+          baseReproductionHostCache.set(key(file), results.get(file)!);
         }
       } catch (error) {
         const failed = baseProbeSetupFailure(missing, error);
@@ -2759,12 +2782,12 @@ export function buildBaseReproductionProbe(
           await remove(worktreePath, { recursive: true, force: true });
         }
         catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
+        baseProbeTrees.delete(ownTree);
       }
-      if (setupError === undefined) for (const file of missing) if (results.has(file)) baseReproductionHostCache.set(key(file), results.get(file)!);
       return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
-    });
-    // The caller receives a rejection; settling the queue lets the next probe run (W1-T5528).
-    baseReproductionQueue = pending.then(() => {}, (error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
+    };
+    const pending = probe();
+    pending.catch((error) => { log("sweep.base_reproduction.queue_failed", { reason: String(error) }); });
     return pending;
   };
 }

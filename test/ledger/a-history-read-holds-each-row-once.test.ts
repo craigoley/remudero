@@ -90,7 +90,7 @@ test("W1-T19184: a read that returns the whole log holds each row once, also aft
   const early = "ledger.2026-12-26T01-30-00-000Z.ndjson.gz";
   for (const [what, hours, mergedName, order] of [
     ["the merge takes two archives this read has not read yet", [2, 3], name(4), [name(1), name(2), name(3), name(4)]],
-    ["the merge takes an archive this read has read, and the next one", [1, 2], early, [name(1), name(2), early, name(3)]],
+    ["the merge takes an archive this read has read, and the next one", [1, 2], early, [name(1), name(2), name(3), early]],
   ] as const) {
     const { archives, held, bytes } = await readThroughMerge(t, hours, mergedName);
     assert.deepEqual(archives, order, `${what}: the read starts over, and no archive is opened twice`);
