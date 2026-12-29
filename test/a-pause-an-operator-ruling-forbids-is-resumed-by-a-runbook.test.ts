@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 
 import { systemClock } from "#src/lib/clock.js";
-import { isPaused, requestPause, resumeFleet } from "#src/lib/fleet-control.js";
+import { SRE_GOVERNOR_GLOBAL_HOLD_TEXT, startDaemonSreLane, stepSreGovernor } from "#src/lib/daemon.js";
+import { isPaused, isStopped, pauseDetail, requestPause, requestStop, resumeFleet, setQuietHours } from "#src/lib/fleet-control.js";
 import { evaluateForeignPauseDetectors, foreignPauseDetector } from "#src/lib/foreign-pause-detector.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { incidentEventFromLedgerRow, sreLaneOffPath, type IncidentLedgerEvent } from "#src/lib/sre-lane.js";
 import {
-  daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, runMatchingRunbook, sreRunbookCatalog,
+  daemonSreGovernorEnforcer, daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, runMatchingRunbook, sreRunbookCatalog,
   type IncidentEvidence, type SreGovernorVerdict,
 } from "#src/lib/sre-runbooks.js";
 
@@ -27,6 +29,8 @@ function fixture(t: TestContext) {
   const path = ledgerPathFor({ root });
   const daemonHost = daemonSreRunbookHost({ root, repoDir: root, owner: "test", repo: "test" });
   const diskHost = daemonHost.forbiddenHold!;
+  const stateDir = join(root, "state");
+  const enforcer = daemonSreGovernorEnforcer({ ledgerPath: path, laneOffPath: sreLaneOffPath(stateDir) });
   const actor = { actor: () => "unknown" as const };
   const log = (step: string, fields: Record<string, unknown> = {}) =>
     appendLedger(path, { run_id: "test-8262", task_id: "FLEET", step, ...fields }, actor);
@@ -79,18 +83,17 @@ function fixture(t: TestContext) {
   }
 
   let control: string | undefined;
+  let onControlRead: (() => void) | undefined;
   let beforeAct: (() => void) | undefined;
   let afterResume: (() => void) | undefined;
   const pages: string[] = [];
   const resumeRows: { actor: string; reason: string }[] = [];
   const receipts = () => readRunbookReceipts(path);
-  const observer = { ...diskHost, controlHold: async () => control };
+  const observer = { ...diskHost, controlHold: async () => { onControlRead?.(); return control; } };
   // Keep the real daemon host's resume callback: only replace the shared-hold read so
   // this fixture stays offline. The named proofs must exercise the production writer.
-  const productionCatalog = sreRunbookCatalog({
-    ...daemonHost,
-    forbiddenHold: { ...daemonHost.forbiddenHold!, controlHold: async () => control },
-  }, receipts);
+  const productionCatalog = sreRunbookCatalog({ ...daemonHost, forbiddenHold: observer }, receipts);
+  const lanePass = daemonSreRunbookPass(productionCatalog, path, "test", "test", log);
   const catalog = sreRunbookCatalog({
     ...daemonHost,
     forbiddenHold: {
@@ -107,11 +110,40 @@ function fixture(t: TestContext) {
     },
   }, receipts);
   return {
-    root, pause, detect, receipts, pages, resumeRows, diskHost,
+    root, pause, detect, receipts, pages, resumeRows, diskHost, log, enforcer,
+    govern: () => stepSreGovernor(enforcer, { pause: pauseDetail(root) }, log, systemClock.now()),
+    earnLive: () => {
+      t.mock.timers.setTime(START - 25 * 60 * MINUTE);
+      log("sre.runbook", { id: ID, fingerprint: "past-hold", mode: "shadow", outcome: "would_act" });
+      t.mock.timers.setTime(START);
+    },
+    daemonTick: async (laggingReader = false) => {
+      const readEvents = () => diskHost.ledger().filter((row) => row.task_id === "INCIDENT")
+        .map((row) => incidentEventFromLedgerRow(row, "core")).filter((event): event is IncidentLedgerEvent => event !== undefined);
+      const priorEvents = laggingReader ? readEvents() : undefined;
+      const lane = startDaemonSreLane(() => ({
+        root, stateDir, log, runbookPass: lanePass,
+        detectors: [foreignPauseDetector("core")],
+        readEvents: () => priorEvents ?? readEvents(),
+        readFlowRows: diskHost.ledger,
+        hasOpenTask: () => { throw new Error("ordinary SRE work ran while the lane was held"); },
+        readLandedEntry: () => { throw new Error("ordinary SRE work read landed feedback"); },
+        framesFor: () => [],
+        mergedPrsSince: () => [],
+        mergedLastDay: () => 10,
+      }), async () => 10, log)(MINUTE);
+      try {
+        await lane.settled();
+      } finally {
+        lane.stop();
+      }
+      assert.equal(diskHost.ledger().find((row) => row.step === "sre_lane.failed"), undefined);
+    },
     shadowPass: daemonSreRunbookPass(
       sreRunbookCatalog({ ...daemonHost, forbiddenHold: observer }, receipts), path, "test", "test", log,
     ),
-    setControl: (value: string) => { control = value; },
+    setControl: (value: string | undefined) => { control = value; },
+    onControlRead: (callback: () => void) => { onControlRead = callback; },
     productionPass: (incident: IncidentEvidence, verdict = LIVE) =>
       runMatchingRunbook(incident, productionCatalog, () => verdict, receipts,
         (escalation) => { pages.push(escalation.summary); return "https://example.test/issues/1"; }, log, systemClock.now),
@@ -126,16 +158,108 @@ function fixture(t: TestContext) {
 describe("test/a-pause-an-operator-ruling-forbids-is-resumed-by-a-runbook.test.ts", () => {
   test("W1-T8262: a hold an operator ruling forbids is resumed", async (t) => {
     const replay = fixture(t);
+    replay.earnLive();
     replay.pause(RESTORATION);
-    const incident = await replay.detect();
-    const result = await replay.productionPass(incident);
-    assert.equal(result.outcome, "cleared", JSON.stringify(replay.receipts()));
+    replay.log("sre.runbook", { id: "rerun-failed-ci-once", fingerprint: "old-ci", mode: "shadow", outcome: "would_act" });
+    replay.log("incident.event", {
+      task_id: "INCIDENT", source: "sre-lane", kind: "flow", name: "other-finding",
+      template_id: "sre-lane.flow-finding", fingerprint: "a".repeat(64), message: "ordinary lane work",
+    });
+    const verdicts = replay.govern();
+    assert.equal(verdicts["rerun-failed-ci-once"].global, true);
+    assert.equal(replay.enforcer.laneOff(), `${SRE_GOVERNOR_GLOBAL_HOLD_TEXT}\n`);
+    t.mock.timers.tick(10 * MINUTE);
+    await replay.daemonTick();
+    assert.equal(replay.receipts().at(-1)?.outcome, "cleared", JSON.stringify(replay.receipts()));
     assert.equal(isPaused(replay.root), false);
     const resume = replay.diskHost.ledger().find((row) => row.step === "fleet.resume");
     assert.equal(resume?.actor, `sre-runbook:${ID}`);
     assert.match(String(resume?.reason), /2026-10-11: serve work never pauses core/);
-    assert.equal(typeof replay.receipts()[0]!.resume_started_ms, "number");
-    assert.match(replay.receipts()[0]!.after!, /dispatch released/);
+    assert.equal(typeof replay.receipts().at(-1)!.resume_started_ms, "number");
+    assert.match(replay.receipts().at(-1)!.after!, /dispatch released/);
+    assert.equal(replay.enforcer.laneOff(), `${SRE_GOVERNOR_GLOBAL_HOLD_TEXT}\n`);
+    replay.govern();
+    assert.equal(replay.enforcer.laneOff(), undefined);
+  });
+
+  test("the held lane records shadow and leaves a foreign PAUSE without a ruling in place", async (t) => {
+    const replay = fixture(t);
+    replay.log("sre.runbook", { id: "rerun-failed-ci-once", fingerprint: "old-ci", mode: "shadow", outcome: "would_act" });
+    const permitted = replay.pause("database maintenance");
+    replay.govern();
+    t.mock.timers.tick(10 * MINUTE);
+    await replay.daemonTick();
+    assert.deepEqual(replay.diskHost.pause(), permitted);
+    assert.equal(replay.receipts().length, 1);
+
+    t.mock.timers.tick(MINUTE);
+    const forbidden = replay.pause(RESTORATION);
+    t.mock.timers.tick(10 * MINUTE);
+    await replay.daemonTick(true);
+    assert.deepEqual(replay.diskHost.pause(), forbidden);
+    assert.equal(replay.receipts().at(-1)?.id, ID);
+    assert.equal(replay.receipts().at(-1)?.outcome, "would_act");
+  });
+
+  test("a fleet-wide hold can lift without requiring a new incident for the same PAUSE", async (t) => {
+    const replay = fixture(t);
+    replay.earnLive();
+    const pause = replay.pause(RESTORATION);
+    replay.govern();
+    t.mock.timers.tick(10 * MINUTE);
+    replay.setControl("fleet-wide PAUSE is active");
+    await replay.daemonTick();
+    const refusal = replay.receipts().at(-1)!;
+    assert.equal(refusal.outcome, "precheck_refused");
+    assert.match(refusal.before!, /fleet-wide PAUSE/);
+    assert.deepEqual(replay.diskHost.pause(), pause);
+    await replay.daemonTick();
+    assert.equal(replay.receipts().length, 2);
+
+    replay.setControl(undefined);
+    await replay.daemonTick();
+    assert.equal(replay.receipts().at(-1)?.outcome, "cleared");
+    assert.equal(replay.receipts().at(-1)?.fingerprint, refusal.fingerprint);
+    assert.equal(isPaused(replay.root), false);
+  });
+
+  test("an explicit lane stop, quiet hours, and STOP each block the held-lane resume", async (t) => {
+    const replay = fixture(t);
+    replay.earnLive();
+    const pause = replay.pause(RESTORATION);
+    replay.govern();
+    t.mock.timers.tick(10 * MINUTE);
+    const laneHold = replay.enforcer.laneOff()!;
+    const operatorHold = `${SRE_GOVERNOR_GLOBAL_HOLD_TEXT}: operator investigating\n`;
+    replay.enforcer.pauseLane(operatorHold);
+    await replay.daemonTick();
+    assert.equal(replay.enforcer.laneOff(), operatorHold);
+
+    replay.enforcer.pauseLane(laneHold);
+    setQuietHours(replay.root, true);
+    await replay.daemonTick();
+    setQuietHours(replay.root, false);
+    requestStop(replay.root, "operator STOP");
+    await replay.daemonTick();
+    assert.equal(replay.receipts().length, 1);
+    assert.deepEqual(replay.diskHost.pause(), pause);
+  });
+
+  test("a STOP that arrives during the shared-hold read still blocks the action", async (t) => {
+    const replay = fixture(t);
+    replay.earnLive();
+    const pause = replay.pause(RESTORATION);
+    replay.govern();
+    t.mock.timers.tick(10 * MINUTE);
+    let reads = 0;
+    replay.onControlRead(() => {
+      if (++reads === 2) requestStop(replay.root, "operator STOP during the action check");
+    });
+    await replay.daemonTick();
+    assert.equal(reads, 2);
+    assert.equal(isStopped(replay.root), true);
+    assert.deepEqual(replay.diskHost.pause(), pause);
+    assert.match(replay.receipts().at(-1)?.after ?? "", /SRE lane hold changed before resume/);
   });
 
   test("W1-T8262: a foreign hold no ruling forbids is left in place", async (t) => {

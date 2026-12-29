@@ -34,8 +34,9 @@ import {
 } from "./escalation-catalogue.js";
 import { OPS_PR_RED_STALLED_STEP, OPS_PR_WATCH_UNREADABLE_STEP, opsPullRequestWatchTick, watchOpsPullRequests, type OpsPullRequestWatch } from "./ops-pr-watch.js";
 import { governorIncidentFromLedgerRow, governorTiersFromLedger, sreGovernorVerdict, SRE_GOVERNOR_STEP, type SreGovernorControls, type SreGovernorIncident, type SreGovernorVerdict } from "./sre-governor.js";
-import { runSreLanePass, sreLaneOffPath, type SreLaneInput } from "./sre-lane.js";
-import { daemonSreGovernorEnforcer, receiptFromLedgerRow, type SreGovernorEnforcer, type SreRunbookReceipt } from "./sre-runbooks.js";
+import { admitTemplatedEvents, aggregateIncidents, incidentEventFromLedgerRow, runSreLanePass, sliceFlowRows, sreLaneOffPath, SRE_LANE_DETECTORS, type SreLaneInput } from "./sre-lane.js";
+import { daemonSreGovernorEnforcer, readSreLaneHold, receiptFromLedgerRow, type DaemonSreRunbookPass, type SreGovernorEnforcer, type SreRunbookReceipt } from "./sre-runbooks.js";
+import { evaluateForeignPauseDetectors, FOREIGN_PAUSE_DETECTOR_ID, FOREIGN_PAUSE_FINDING } from "./foreign-pause-detector.js";
 import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.js";
 import { LeavableWork } from "./left-behind-work.js";
 import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
@@ -347,9 +348,37 @@ function claimDroppedSince(lines: readonly string[], ref: string, sinceMs: numbe
   });
 }
 
+type DaemonSreLaneInput = SreLaneInput & { runbookPass?: Partial<DaemonSreRunbookPass> };
+
+/** A governor-owned global hold keeps ordinary lane work closed while the PAUSE remedy has its own admission. */
+async function runDaemonSreLanePass(deps: DaemonSreLaneInput): Promise<void> {
+  const path = sreLaneOffPath(deps.stateDir);
+  const hold = readSreLaneHold(path);
+  if (hold === undefined) {
+    await runSreLanePass(deps);
+  } else if (isSreGovernorGlobalHold(hold)) {
+    await deps.runbookPass?.whilePaused?.(async () => {
+      const nowMs = (deps.clock ?? systemClock).now();
+      const detectors = (deps.detectors ?? SRE_LANE_DETECTORS).filter((d) => d.id === FOREIGN_PAUSE_DETECTOR_ID);
+      const rows = await evaluateForeignPauseDetectors({
+        stateDir: deps.stateDir, nowMs, detectors,
+        readRows: deps.readFlowRows ?? sliceFlowRows(deps, detectors), writeEvent: deps.writeFlowEvent,
+      });
+      const events = deps.readEvents().filter((e) => e.kind === "flow" && e.name === FOREIGN_PAUSE_FINDING && e.source === "sre-lane");
+      for (const row of rows) {
+        if (events.some((e) => e.fingerprint === row.fingerprint && e.ts === nowMs && e.message === row.message)) continue;
+        const event = incidentEventFromLedgerRow({ ...row, ts: fixedClock(nowMs).iso() }, deps.root);
+        if (event) events.push(event);
+      }
+      const { stateDir, log, readRefusalRows } = deps;
+      return aggregateIncidents(admitTemplatedEvents(events, { stateDir, nowMs, log, readRefusalRows }).events);
+    }, () => isSreGovernorGlobalHold(readSreLaneHold(path)));
+  }
+}
+
 /** Await the daemon's merge-rate read before handing the SRE lane its synchronous input. */
 export function startDaemonSreLane(
-  input: (mergedLastDay: number) => SreLaneInput,
+  input: (mergedLastDay: number) => DaemonSreLaneInput,
   mergedLastDay: () => Promise<number>,
   log: (step: string, extra?: Record<string, unknown>) => void,
 ): (intervalMs: number) => { stop: () => void; settled: () => Promise<void> } {
@@ -358,8 +387,7 @@ export function startDaemonSreLane(
     const tick = () => {
       if (inFlight) return;
       inFlight = Promise.resolve().then(mergedLastDay)
-        .then((rate) => runSreLanePass(input(rate)))
-        .then(() => undefined)
+        .then((rate) => runDaemonSreLanePass(input(rate)))
         .catch((error: unknown) => log("sre_lane.failed", { error: String((error as Error)?.message ?? error) }))
         .finally(() => { inFlight = undefined; });
     };
@@ -3481,6 +3509,10 @@ const PAUSE_IN_FLIGHT_UNITS_CAP = 50;
 /** Written into the lane's pause switch for a global hold, and the ONLY text it removes, so an operator or runbook pause is never lifted. */
 export const SRE_GOVERNOR_GLOBAL_HOLD_TEXT = "sre-governor global hold";
 
+function isSreGovernorGlobalHold(text: string | undefined): boolean {
+  return text === `${SRE_GOVERNOR_GLOBAL_HOLD_TEXT}\n`;
+}
+
 const isLiveAct = (r: SreRunbookReceipt): boolean => r.mode === "live" && (r.outcome === "cleared" || r.outcome === "failed");
 
 /** One governor tick: `sreGovernorVerdict` over the SRE instance's ledger, never lane memory, writing each tier change as `sre.governor`. A newly stopped
@@ -3526,7 +3558,7 @@ export function stepSreGovernor(
   if (globalHeld && off === undefined) {
     enforcer.pauseLane(`${SRE_GOVERNOR_GLOBAL_HOLD_TEXT}\n`);
     log("sre.governor.lane_paused", { global: true });
-  } else if (!globalHeld && off?.startsWith(SRE_GOVERNOR_GLOBAL_HOLD_TEXT)) {
+  } else if (!globalHeld && isSreGovernorGlobalHold(off)) {
     enforcer.resumeLane();
     log("sre.governor.lane_resumed", { global: true });
   }
