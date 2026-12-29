@@ -16,7 +16,7 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
 import { PROOF_SANDBOX_REQUIRED_ENV, grepProofTargetKindAt, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
-import { certainStaleProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
+import { certainStaleProofs, staleAndUnknownProofs, grepGrowsAtHead, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
 function defaultGit(args, root) {
   return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -125,10 +125,18 @@ function proofCounts(stdout) {
 
 /**
  * W1-T15936: the shared stale-proof rule, bound to one checkout. `certainStaleProofs` is the rule the pre-push precheck and
- * `rmd preflight --proofs` already apply to a dialect `grep:` proof (one base blob, no worktree); this is the same function,
- * so the gate and the precheck cannot disagree about which grep proofs are stale. `root` must hold the PR head.
+ * `rmd preflight --proofs` already apply to a dialect `grep:` proof (one base blob, no worktree), including unknown
+ * targets so the gate can retain check-proof's verdict for them. `root` must hold the PR head.
  */
 export function sharedStaleGreps(root, deps = {}) {
+  return (criteria, mergeBase) => {
+    const { stale, unknown } = staleAndUnknownProofs(criteria, root, mergeBase, deps);
+    return [...stale, ...unknown.map((row) => ({ ...row, unknown: true }))];
+  };
+}
+
+/** The stale-only shared classifier for callers that still need the legacy return shape. */
+export function sharedCertainStaleGreps(root, deps = {}) {
   return (criteria, mergeBase) => certainStaleProofs(criteria, root, mergeBase, deps);
 }
 
@@ -183,8 +191,10 @@ function planProofDiscrimination(criteria, mergeBase, classifyGreps, readTargetK
   }
   if (greps.length > 0) {
     try {
-      plan.sharedStale = new Set(classifyGreps(greps, mergeBase).map((row) => row.proof));
-      plan.sharedGreps = new Set(greps.map((criterion) => criterion.proof.trim()));
+      const rows = classifyGreps(greps, mergeBase);
+      const unknown = new Set(rows.filter((row) => row.unknown === true).map((row) => row.proof));
+      plan.sharedStale = new Set(rows.filter((row) => row.unknown !== true).map((row) => row.proof));
+      plan.sharedGreps = new Set(greps.map((criterion) => criterion.proof.trim()).filter((proof) => !unknown.has(proof)));
     } catch (error) {
       // The shared rule could not run (no temp dir, no head checkout): the grep proofs keep check-proof's own verdict, and the log says so.
       plan.sharedUnavailable = String(error?.message ?? error).slice(0, 200);
@@ -651,7 +661,7 @@ export function separateProofTrees(root, headSha, criteria, { git = defaultGit, 
   return {
     readTargetKind,
     // The shared stale rule greps the head, so it reads a checkout of the head too, never the check's own (main's) copy.
-    classifyGreps: (criteria, base) => certainStaleProofs(criteria, headRoot ??= cut(), base),
+    classifyGreps: (criteria, base) => sharedStaleGreps(headRoot ??= cut())(criteria, base),
     sandbox: sandboxed ? RECORD_SANDBOXED : `none: ${status.reason}`,
     runProof: (proof, base) => runInTree(proof, base, { root: ready.shift() ?? cut(), env: sandboxed ? { [PROOF_SANDBOX_REQUIRED_ENV]: "1" } : {} }),
     remove,

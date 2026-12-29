@@ -420,7 +420,7 @@ import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
-import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
+import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenOwnPaceHolds, gardenPacingDueAsync, gardenRowIsFinding, lowYieldGardenPass, OWN_PACE_GARDENS, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
 import type { SelectorEdgeLanding, SelectorShadowMainFailures } from "./lib/selector-shadow-gardener.js";
@@ -1807,7 +1807,7 @@ import { diagnoseBodyDefects, rewriteCriterionProofs } from "./lib/body-repair.j
 import { criterionFieldTampered, filingSelfCreditCheck, proofChildEnv, proofSandboxArgv, proofSandboxStatus, ProofSandboxUnavailableError, reviewAdmissionEnv, underHandedReviewAdmission } from "./lib/review.js";
 import { inertAcceptanceProofs, PR_BODY_ACCEPTANCE_GRAMMAR } from "./lib/proof-grammar.js";
 import { redactProofOutput } from "./lib/proofExecutor.js";
-import { type BaseProofGrader, diffAnchor, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
+import { type BaseProofGrader, type DiffAnchorFileReader, diffAnchor, removedLineAbsentCriterion, draftMainRepairRevertCriteria, mainRepairAcceptanceFor, mainRepairRevertCriteria, type MainRepairRevertEvidence, publishRevertOrRefuse, withoutStaleRepairProofs } from "./lib/main-repair-acceptance.js";
 import { readRevertProofText, readRevertTreeChecks } from "./lib/file-state-proof.js";
 import { checkProofBaseGrader } from "./lib/repair-proof-grader.js";
 export { diffAnchor };
@@ -5075,7 +5075,7 @@ function draftPrCreate(
   const headOnly = added.kind === "read" ? added.files.map(addedTestCriterion) : [];
   const fallback = headOnly.length
     ? headOnly
-    : diffAnchoredFallback(diffSinceMergeBase(worktreePath), PR_OPEN_TIME_ACCEPTANCE_FALLBACK, "pr-open", (step, extra = {}) => diagnostics.push({ step, extra }), { branch });
+    : diffAnchoredFallback(diffSinceMergeBase(worktreePath), PR_OPEN_TIME_ACCEPTANCE_FALLBACK, "pr-open", (step, extra = {}) => diagnostics.push({ step, extra }), { branch }, acceptanceHeadFileReader(worktreePath));
   return { title: resolvedTitle, body: ensureJudgeableBody(draftedBody, fallback), diagnostics };
 }
 
@@ -5857,18 +5857,32 @@ export function diffAnchoredAcceptanceCriterion(
   return anchor.kind === "anchored" ? { claim: `${claim}${DIFF_ANCHOR_CLAIM_SUFFIX}`, proof: anchor.proof } : undefined;
 }
 
-/** The diff-anchored criterion, or `staticFallback` with the diagnostic ledgered — the one decision all three
- *  sites make. */
+/** Prefer an added-line anchor, then a removed-line absence when head text is available. Refuse an
+ *  unprovable removal; other missing anchors retain the static fallback and its diagnostic. */
 export function diffAnchoredFallback(
   diffText: string | undefined,
   staticFallback: AcceptanceCriterion[],
   site: "pr-open" | "body-repair" | "retro-repair",
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  readFile?: DiffAnchorFileReader,
 ): AcceptanceCriterion[] {
   const anchor = diffAnchor(diffText);
   if (anchor.kind === "anchored") return [{ claim: `${staticFallback[0].claim}${DIFF_ANCHOR_CLAIM_SUFFIX}`, proof: anchor.proof }];
   log?.(DIFF_ANCHOR_UNAVAILABLE_STEP, { ...context, site, reason: anchor.reason });
+  let inHunk = false;
+  const hasRemoval = diffText?.split("\n").some((row) => {
+    if (row.startsWith("diff --git ")) inHunk = false;
+    if (row.startsWith("@@ ")) inHunk = true;
+    return inHunk && row.startsWith("-");
+  });
+  if (anchor.reason === "no-safe-candidate" && hasRemoval && readFile) {
+    const absent = removedLineAbsentCriterion(diffText, readFile);
+    if (absent) return [{ claim: `${staticFallback[0].claim}; its proof checks a removed line is absent at head`, proof: absent.proof }];
+    const reason = "no removed line qualifies for a grep-absent proof at head";
+    log?.("acceptance.fallback.removal_refused", { ...context, site, reason });
+    throw new Error(`acceptance fallback refused: ${reason}`);
+  }
   return staticFallback;
 }
 
@@ -5878,8 +5892,20 @@ export function bodyRepairFallback(
   readDiff: () => string | undefined,
   log?: (step: string, extra?: Record<string, unknown>) => void,
   context: Record<string, unknown> = {},
+  readFile?: DiffAnchorFileReader,
 ): AcceptanceCriterion[] {
-  return fixCommandHelpers(fixCommandHost()).bodyRepairFallback(body, headOnly, readDiff, log, context);
+  return fixCommandHelpers(fixCommandHost(readFile)).bodyRepairFallback(body, headOnly, readDiff, log, context);
+}
+
+function acceptanceHeadFileReader(cwd: string, head = "HEAD"): DiffAnchorFileReader {
+  return (path) => {
+    try {
+      return hostWorktreeGitAtTopLevel(cwd, ["show", `${head}:${path}`], { maxBuffer: 1 << 26 });
+    } catch (error) {
+      void error; // Missing or unreadable head text cannot certify absence; the fallback refuses it.
+      return undefined;
+    }
+  };
 }
 
 /** The checkout's own diff since its merge base with origin/main, `undefined` when git cannot read it. Three dots,
@@ -8362,7 +8388,22 @@ export function formerBoundStandIn(reached: () => boolean,
 }
 
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
-  return runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
+  const prepared = asyncFixRungOptions(opts, hostWorktreeGitAsync);
+  return runFixRungFromModule(prepared, fixRungAcceptanceHost(prepared, fixCommandHost()));
+}
+
+function fixRungAcceptanceHost(opts: FixRungOptions, host: FixCommandHost): FixCommandHost {
+  const readDiff = opts.deps.diffAtHead ?? ((sha: string) => diffSinceMergeBase(opts.worktreePath, sha));
+  let readHeadFile: DiffAnchorFileReader | undefined;
+  opts.deps = {
+    ...opts.deps,
+    diffAtHead: (sha) => {
+      readHeadFile = acceptanceHeadFileReader(opts.worktreePath, sha);
+      return readDiff(sha);
+    },
+  };
+  return { ...host, diffAnchoredFallback: (diff, fallback, site, log, context) =>
+    diffAnchoredFallback(diff, fallback, site, log, context, (path) => readHeadFile?.(path)) };
 }
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
@@ -27239,13 +27280,14 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     closeIssue: buildEscalationCloserAsync(owner, repo),
   });
   const withDue = (pass: () => void | Promise<void>, due: () => boolean | Promise<boolean>): RegisteredGardenPass => Object.assign(pass, { due });
+  const atOwnPace = (d: GardenerDeps) => ({ ...d, ownPaceHolds: () => ctx.isSelf !== false && gardenOwnPaceHolds(stateDir, name, d.clock) });
   const gardenPass = <C extends string, I, A extends GardenAction<C>>(spec: GardenSpec<C, I, A, GardenCheckout>, d: GardenerDeps): RegisteredGardenPass => withDue(async () => {
     try {
       await runGardenAsync(spec, d);
     } catch (e) {
       log(`${spec.name}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
     }
-  }, () => gardenPassDue(spec, d));
+  }, () => gardenPassDue(spec, atOwnPace(d)));
   const noPass: RegisteredGardenPass = () => {};
   switch (name) {
     case "review-replay": {
@@ -27514,7 +27556,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
             } catch (e) {
               log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
             }
-          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), d));
+          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), atOwnPace(d)));
         },
         (e: unknown) => {
           log("config.gardener_failed", { error: String((e as Error)?.message ?? e) });
@@ -27809,10 +27851,18 @@ export function runRegisteredGardenPass(name: RegisteredGardenName, args: readon
   if (signal.stopped) return Promise.resolve(0);
   return withManagedGardenTokenRefresh(name, ctx.log, async () => {
     const failure = gardenFailureObserver(ctx.log);
-    const observed: GardenBuildContext = { ...ctx, log: failure.log };
+    let found = false;
+    const observed: GardenBuildContext = { ...ctx, log: (step, extra) => {
+      found ||= gardenRowIsFinding(step, extra);
+      failure.log(step, extra);
+    } };
     const run = (pass: RegisteredGardenPass): Promise<number> => Promise.resolve(pass()).then(() => {
       const cause = failure.cause();
-      if (cause === undefined) return 0;
+      if (cause === undefined) {
+        // W1-T19794: a failed pass records nothing, so it is asked again as before.
+        if (ctx.isSelf !== false && OWN_PACE_GARDENS.has(name)) recordGardenPacing(join(ctx.config.root, "state"), name, found);
+        return 0;
+      }
       process.stderr.write(`${cause}\n`);
       return 1;
     });
@@ -44409,7 +44459,9 @@ function runFixSelfCheck(args: FixSelfCheckRunArgs) {
   return runFixSelfCheckWith(ledgeredNonDispatchSpawn("review"), args);
 }
 
-export function fixCommandHost(): FixCommandHost {
+export function fixCommandHost(readFile?: DiffAnchorFileReader): FixCommandHost {
+  if (readFile) return { ...fixCommandHost(), diffAnchoredFallback: (diff, fallback, site, log, context) =>
+    diffAnchoredFallback(diff, fallback, site, log, context, readFile) };
   return cachedFixCommandHost ??= {
     get ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK() { return ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK; },
     get CENSUS_PUSH_CHECK() { return CENSUS_PUSH_CHECK; },

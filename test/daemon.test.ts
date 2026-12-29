@@ -2296,48 +2296,6 @@ test("W1-T113: a spawn-infra (blocked_toolchain) failure is NEVER a terminal 'er
   assert.ok(calls >= 3, "the daemon really did back off and re-poll multiple times");
 });
 
-test("W1-T113: repeated spawn-infra failures escalate EXACTLY ONCE per distinct cause, never once per tick", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-dedup-"));
-  const escalations: Array<{ task: string; reason: string }> = [];
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 5) requestStop(root, "test done polling");
-  };
-  await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError("same cause every time"); },
-    onSpawnInfraBlocked: async (info) => { escalations.push({ task: info.task.id, reason: info.reason }); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.ok(calls >= 5, "the daemon polled (and failed to dispatch) repeatedly");
-  assert.equal(escalations.length, 1, "exactly one escalation for the whole run, despite 5+ identical failures");
-  assert.equal(escalations[0].reason, "same cause every time");
-});
-
-test("W1-T113: a DIFFERENT spawn-infra cause escalates again — dedup is content-keyed, not a blanket one-shot", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-dedup2-"));
-  const escalations: string[] = [];
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 2) requestStop(root, "test done polling");
-  };
-  await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError(calls === 0 ? "cause A" : "cause B"); },
-    onSpawnInfraBlocked: async (info) => { escalations.push(info.reason); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.deepEqual(escalations, ["cause A", "cause B"], "a genuinely new cause is not suppressed by the prior cause's dedup entry");
-});
-
 test("W1-T113: dispatch backs off with DOUBLING sleeps while sweep keeps running every tick", async () => {
   const plan = fixturePlan();
   const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-backoff-"));
@@ -2379,25 +2337,6 @@ test("W1-T113: the backoff is capped at maxSpawnInfraBackoffMs, never grows unbo
     { pollIntervalMs: 1000, maxSpawnInfraBackoffMs: 3000 },
   );
   assert.deepEqual(backoffs, [1000, 2000, 3000, 3000, 3000, 3000], "backoff caps at maxSpawnInfraBackoffMs instead of doubling forever");
-});
-
-test("W1-T113: a THROWING onSpawnInfraBlocked hook does not kill the loop", async () => {
-  const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-escalation-throws-"));
-  let calls = 0;
-  const sleep = async (_ms: number) => {
-    calls++;
-    if (calls >= 2) requestStop(root, "test done polling");
-  };
-  const s = await runDaemon(plan, {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => NONE_MERGED,
-    runOne: async () => { throw toolchainBlockedError(); },
-    onSpawnInfraBlocked: () => { throw new Error("gh unreachable"); },
-    checkStop: () => stopDetail(root),
-    sleep,
-  });
-  assert.notEqual(s.stopReason, "error", "an undeliverable spawn-infra escalation is not a daemon error");
 });
 
 test("W1-T113: an unrelated throw (no reasonClass) still terminates as an 'error' stop — only the named infra class degrades", async () => {

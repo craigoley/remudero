@@ -264,7 +264,7 @@ import {
 } from "./ops.js";
 import { updateProposalRegistryAsync } from "./inbox.js";
 import { feedbackCaptured, stageFeedbackCaptureAsync } from "./feedback.js";
-import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, queueDispatchRunStarts } from "./ledger.js";
+import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, heldDispatchRunStarts } from "./ledger.js";
 import { LOG_REQUEST_PASS_FAILED_STEP } from "./log-request-answers.js";
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
@@ -1290,18 +1290,19 @@ const NO_START_GAP_WINDOW_MS = 7 * 24 * 60 * 60_000;
 function noStartRows(lines: readonly string[]): Record<string, unknown>[] {
   const rows: Record<string, unknown>[] = [];
   for (const raw of lines) {
-    if (!raw.includes('"run.start"') && !raw.includes('"dispatch.claim"') && !raw.includes('"verdict"')) continue;
+    if (!raw.includes('"run.start"') && !raw.includes('"dispatch.claim"') && !raw.includes('"verdict"') &&
+      !raw.includes('"daemon.spawn_infra_blocked"')) continue;
     const row = ledgerRow(raw);
     if (row !== undefined) rows.push(row);
   }
   return rows;
 }
 
-/** Start times of the started tasks (W1-T13249: claim-refused runs excluded), one per run, oldest first. */
+/** Start times of the started tasks (W1-T13249, W1-T19777: runs refused at the claim, or whose worker program could not start, excluded), one per run, oldest first. */
 function taskStartTimes(rows: readonly Record<string, unknown>[]): number[] {
   const seen = new Set<string>();
   const times: number[] = [];
-  for (const row of queueDispatchRunStarts(rows)) {
+  for (const row of heldDispatchRunStarts(rows)) {
     const at = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
     if (!Number.isFinite(at)) continue;
     if (typeof row.run_id === "string") {
@@ -2324,9 +2325,6 @@ export interface DaemonDeps {
   /** Called exactly once, when a block classifies as a genuine blocker — one or more tasks transitively depend on the blocked task. The real command
    * escalates naming the dependents. Optional: omitted, a genuine blocker still halts the loop, it just opens no issue (W1-T46). */
   escalateBlock?: (info: { task: Task; result: RunResult; dependents: string[] }) => void | Promise<void>;
-  /** Called at most once per distinct reason per run when a dispatch throws a spawn-infrastructure error, detected by a duck-typed class tag to stay
-   * decoupled from worker.ts. Content-keyed against an already-open issue (W1-T113 part iii). */
-  onSpawnInfraBlocked?: (info: { task: Task; reason: string }) => void | Promise<void>;
 }
 
 export interface FleetControlHold {
@@ -5640,6 +5638,9 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const noStart = deps.onNoTaskStarted === undefined ? undefined : {
     lastStartMs: undefined as number | undefined, parkedMs: 0, ticks: 0, paged: false, bound: undefined as NoTaskStartedBound | undefined,
     lastStep: undefined as string | undefined,
+    // W1-T19777: the watch as the last start that held left it, while a newer one is unproven; and the failed rounds since.
+    before: undefined as { lastStartMs: number | undefined; parkedMs: number; ticks: number; bound: NoTaskStartedBound | undefined } | undefined,
+    failedRounds: 0,
     tick: undefined as { started: boolean; inFlight: number; admission: ReturnType<NonNullable<DaemonDeps["readQueueAdmission"]>>;
       plan: Plan; isMerged: MergedSet; released?: ReadonlySet<string> } | undefined,
   };
@@ -5923,7 +5924,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const flushLifetimePressure = (): void => { void lifetimePressure.flush(lifetimePressureTasks); };
   // Spawn-infra escalation dedup, content-keyed on the failure's own reason text rather than task id: the vanished-binary class blocks dispatch identically for
   // every task, so task-id keying would re-escalate once per distinct task hitting the same cause (W1-T113 part iii).
-  const toolchainEscalated = new Set<string>();
   // CONSECUTIVE spawn-infra failures — backs the backoff below; reset by any runOne call that does NOT throw this class (success or an unrelated verdict).
   let consecutiveSpawnInfraFailures = 0;
   // The GitHub-transport counterpart to the spawn-infra streak. A worker can finish useful work, push a PR, and then lose its post-run rollup read; that must
@@ -8199,10 +8199,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       if (noStart.ticks < 2 || noStart.paged) return undefined;
       noStart.paged = true;
       const info: NoTaskStartedInfo = { ticksWithoutStart: noStart.ticks, sinceLastStartMs, lastStartAt: fixedClock(noStart.lastStartMs).iso(),
-        ...bound, freeLanes, dispatchable, endStep };
+        ...bound, freeLanes, dispatchable, endStep, failedStarts: noStart.failedRounds };
       log("dispatch.no_start.detected", { ticks_without_start: info.ticksWithoutStart, since_last_start_ms: sinceLastStartMs,
         bound_ms: info.boundMs, bound_source: info.source, samples: info.samples, free_lanes: freeLanes, dispatchable,
-        end_step: info.endStep, last_start_at: info.lastStartAt });
+        failed_starts: info.failedStarts, end_step: info.endStep, last_start_at: info.lastStartAt });
       const page = deps.onNoTaskStarted!;
       return (async () => {
         try { await page(info); }
@@ -8229,6 +8229,13 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     deps.buildShare?.started();
     clearBuildHeldForHostMemory(); // W1-T17054: the memory went to a build, so none has waited since before now.
     if (noStart === undefined) return;
+    // W1-T19777: after a try whose worker program could not start, the next one counts only once it held.
+    if (noStart.failedRounds > 0) return;
+    noStart.before ??= { lastStartMs: noStart.lastStartMs, parkedMs: noStart.parkedMs, ticks: noStart.ticks, bound: noStart.bound };
+    countTaskStart(taskId);
+  };
+  const countTaskStart = (taskId: string): void => {
+    if (noStart === undefined) return;
     const nowMs = daemonClock.now();
     const sinceLastStartMs = Math.max(0, nowMs - (noStart.lastStartMs ?? nowMs));
     if (noStart.tick !== undefined) noStart.tick.started = true;
@@ -8244,6 +8251,32 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       try { await clear({ taskId, sinceLastStartMs }); }
       catch (error) { log("daemon.escalation.failed", { task: "daemon", error: String((error as Error)?.message ?? error) }); }
     })();
+  };
+  /** W1-T19777: a lane got past its start, so the worker program runs. */
+  const noteStartHeld = (taskId: string): void => {
+    if (noStart === undefined) return;
+    noStart.before = undefined;
+    if (noStart.failedRounds === 0) return;
+    noStart.failedRounds = 0;
+    countTaskStart(taskId);
+  };
+  /** W1-T19777: no lane of this round held. When the worker program could not start, the watch goes on from the last start
+   *  that held; after any other end the start stands as counted. */
+  const noteStartSettled = (failed: boolean): void => {
+    if (noStart === undefined) return;
+    if (!failed) {
+      noStart.before = undefined;
+      return;
+    }
+    noStart.failedRounds++;
+    if (noStart.tick !== undefined) noStart.tick.started = false;
+    const before = noStart.before;
+    noStart.before = undefined;
+    if (before === undefined) return;
+    noStart.lastStartMs = before.lastStartMs;
+    noStart.parkedMs += before.parkedMs;
+    noStart.ticks = before.ticks;
+    noStart.bound = before.bound;
   };
 
   const processDispatchResult = async (
@@ -10457,8 +10490,11 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
               attempted.push(job.taskId);
               noteTaskStart(job.taskId);
             });
-            try { closed = ["ended", "refused"].includes((await held("run_job", flow.slot ? flow.slot.run(runJob) : runJob())).state); }
-            catch (e) { log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
+            try {
+              closed = ["ended", "refused"].includes((await held("run_job", flow.slot ? flow.slot.run(runJob) : runJob())).state);
+              if (charged) noteStartHeld(job.taskId);
+            }
+            catch (e) { if (charged) noteStartSettled(isSpawnInfraBlocked(e)); log("target_job.error", { task: job.taskId, origin: job.origin, repo: job.repo, error: String((e as Error)?.message ?? e) }); }
             finally { flow.slot?.release(); }
             if (closed) continue;
             // Dispatched and still open: the job spent this tick's lane, and the loop paces itself rather than re-reading
@@ -12090,6 +12126,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       if (isRefill) sampleLaneChange();
     };
     const batchChildren = new Map(occupiedChildren);
+    const laneRunIds = new Map<Task, string>();
     const poolControl: LanePoolControl<RunResult, Task> = { occupied: new Map([...occupiedChildren].map(([task, child]) => [task, child.settled])) };
     poolControl.readmit = (task, lane) => {
       const revoked = revokedAdmissions.get(task);
@@ -12133,6 +12170,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       let boundRunId: string | undefined;
       const bindRun = (runId: string) => {
         boundRunId = runId;
+        laneRunIds.set(task, runId);
         if (kick) log("console.kick_dispatched", { task: id, origin: kick.origin, ...kickRepoField(kick), native_run_id: runId });
       };
       // W1-T15171: the admission row precedes the build, and its settlement row follows the lane's end, fulfilled or
@@ -12148,6 +12186,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       pendingFlowBuilds.delete(id);
       const launched = new Promise<RunResult>((done) => done(slot === undefined ? launchLane() : slot.run(launchLane)));
       const lane = slot === undefined ? launched : launched.finally(slot.release);
+      // The pool can go on for hours, so a build that came back closes the open report at once (W1-T19777).
+      void launched.then(() => noteStartHeld(id), () => undefined);
       if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
@@ -12256,6 +12296,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     // spawn-infra failure degrade into their bounded backoffs; every other throw stays fatal. A normal settlement enters the existing block reasoning.
     let fatalError: { taskId: string; message: string } | undefined;
     let spawnInfraSeenThisTick = false;
+    const unstarted = new Set<Task>(); // W1-T19777: the lanes whose worker program could not start
     let dispatchTransportSeenThisTick = false;
     const toProcess: Array<{ task: Task; result: RunResult; snapshot: (typeof snapshots)[number] }> = [];
     const classifyRejection = async (t: Task, err: unknown, phase?: NonNullable<typeof poolOutcome.fault>["phase"]): Promise<{ taskId: string; message: string } | undefined> => {
@@ -12336,19 +12377,13 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           });
           return;
         }
-        // Spawn infrastructure degrades rather than crashes: restart once repeated the same failure five polls without escalation/backoff. Escalate once per
-        // distinct cause; count once per tick, not per failed lane, so a shared outage backs off once (W1-T113 part iii).
+        // Spawn infrastructure degrades rather than crashes: restart once repeated the same failure five polls without escalation/backoff. The no-start
+        // watch reports it (W1-T19777). Count once per tick, not per failed lane, so a shared outage backs off once (W1-T113 part iii).
         spawnInfraSeenThisTick = true;
+        unstarted.add(t);
         const reason = (err as Error).message;
-        reporting.report("daemon.spawn_infra_blocked", { task: t.id, reason, consecutive: consecutiveSpawnInfraFailures + 1 });
-        if (!toolchainEscalated.has(reason)) {
-          toolchainEscalated.add(reason);
-          try {
-            await deps.onSpawnInfraBlocked?.({ task: t, reason });
-          } catch (escErr) {
-            reporting.report("daemon.escalation.failed", { task: t.id, error: String((escErr as Error)?.message ?? escErr) });
-          }
-        }
+        reporting.report("daemon.spawn_infra_blocked", { task: t.id, reason, consecutive: consecutiveSpawnInfraFailures + 1,
+          ...(laneRunIds.has(t) ? { child_run_id: laneRunIds.get(t) } : {}) });
     };
     for (let i = 0; i < admitted.length; i++) {
       const t = admitted[i];
@@ -12376,6 +12411,11 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       const failure = await held("classify_rejection", classifyRejection(task, reason, phase));
       fatalError ??= failure;
     }
+
+    // A lane that came back, or left the pool as a running child, proves the start. A refusal proves nothing either way.
+    const heldStart = admitted.find((_, i) => settled[i]?.status !== "rejected");
+    if (heldStart !== undefined) noteStartHeld(heldStart.id);
+    else noteStartSettled(unstarted.size > 0);
 
     if (fatalError && poolOutcome.fault === undefined && phaseFaults.length === 0 && reporting.faults.length === 0) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
