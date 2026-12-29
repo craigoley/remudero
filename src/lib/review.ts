@@ -14731,6 +14731,14 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
   const freshnessRefusal = reviewerCodePublicationRefusal(opts.state, opts.reviewerCodeFreshness);
   if (freshnessRefusal !== undefined) {
     const freshness = opts.reviewerCodeFreshness!;
+    const releaseClaim = freshness.status === "stale" && opts.retireOnSubjectChange !== undefined;
+    const claimKept = releaseClaim ? await releaseWithheldReviewClaim({
+      owner: opts.owner, repo: opts.repo, sha: opts.sha, taskId: opts.taskId, runId: opts.runId,
+      ledgerPath: opts.ledgerPath, withheld: freshnessRefusal,
+      claimLost: opts.claimLost ?? (async () => undefined), renewToken: opts.renewToken, lockOpts: opts.lockOpts,
+      io: { read: opts.fetchPublisher ? (args) => opts.fetchPublisher!(args) : undefined,
+        post: opts.retireOnSubjectChange?.post },
+    }) : undefined;
     appendLedger(opts.ledgerPath, {
       run_id: opts.runId,
       task_id: opts.taskId,
@@ -14739,6 +14747,8 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
       attempted_state: opts.state,
       evidence: opts.evidence,
       reason: freshnessRefusal,
+      ...(releaseClaim ? { claim_released: claimKept === undefined,
+        ...(claimKept === undefined ? {} : { claim_kept: claimKept }) } : {}),
       reviewer_code_freshness: freshness.status,
       ...(freshness.status === "unreadable"
         ? { reviewer_code_reason: freshness.reason,

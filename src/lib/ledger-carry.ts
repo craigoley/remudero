@@ -49,12 +49,13 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
+  "fix.remedy_path_execution", // W1-T10955: both of its readers take the archives too.
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
   "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
   // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
   "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
   "sweep.check_requeued", "sweep.check_requeue.deferred", "automerge.rearmed_after_disarm", "automerge.arm_failed",
-  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory", "review.post_failed",
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",

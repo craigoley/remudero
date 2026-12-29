@@ -3832,9 +3832,10 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
 }
 
 /** W1-T14817 — guards skip head-vs-base, so a source change judged only by guards could merge with
- *  nothing failing on main; test-only tasks are exempt (#13796). WARN, promoted as above. */
+ *  nothing failing on main; test-only tasks are exempt (#13796). WARN, promoted as above. W1-T19879: a diagnose
+ *  record's `files:` name the source it reads, and the review holds its pass the same way (#25343). */
 function guardsOnlyViolations(task: Task): LintViolation[] {
-  if (task.type !== "implement") return [];
+  if (task.type !== "implement" && task.type !== "diagnose") return [];
   if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
   const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
   if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
