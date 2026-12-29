@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { reasonAboutBlock, verdictIsFixable } from "../src/lib/block-reason.js";
+import { reasonAboutBlock } from "../src/lib/block-reason.js";
 import { haltsDrain, NON_HALTING_VERDICTS, runDrain, type MergedSet } from "../src/lib/drain.js";
 import { runDaemon } from "../src/lib/daemon.js";
 import { loadPlanFromYaml, unmetDependencies, type Plan, type Task } from "../src/lib/plan.js";
@@ -208,7 +208,6 @@ test("daemon processing continues past awaiting_merge without retrying implement
   const calls: string[] = [];
   const merged = new Set<string>();
   const logs: LoggedLine[] = [];
-  let fixDispatches = 0;
 
   const summary = await runDaemon(
     p,
@@ -223,9 +222,6 @@ test("daemon processing continues past awaiting_merge without retrying implement
         merged.add(id);
         return { taskId: id, runId: "R-C", merged: true, verdict: "merged", costUsd: 0.5 };
       },
-      dispatchFix: async () => {
-        fixDispatches += 1;
-      },
       sleep: async () => {},
       log: (step, extra = {}) => logs.push({ step, extra }),
     },
@@ -233,11 +229,8 @@ test("daemon processing continues past awaiting_merge without retrying implement
   );
 
   assert.deepEqual(calls, ["A", "C"], "the awaiting task is not retried in the next tick once the open PR projection sees it");
-  assert.equal(fixDispatches, 0, "awaiting_merge never spends the blocked_ci fix rung");
   assert.equal(summary.stopReason, "max_reached");
   assert.deepEqual(summary.merged, ["C"]);
   assert.ok(logs.some((l) => l.step === "daemon.block.awaiting_merge"));
-  assert.equal(logs.some((l) => l.step === "daemon.block.fixable_dispatch"), false);
-  assert.equal(verdictIsFixable("awaiting_merge"), false);
   assert.deepEqual(reasonAboutBlock(p, "A", "awaiting_merge"), { kind: "awaiting_merge" });
 });

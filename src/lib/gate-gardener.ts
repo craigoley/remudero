@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { basename, join, relative, resolve } from "node:path";
-import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
+import { identifierRename, nameStillUsed, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
@@ -22,8 +22,9 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { loadPolicy } from "./policy.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { collectCiFailureCorpus, rollupAtSha, type CiFailurePair, type CorpusCommit } from "./ci-failure-corpus.js";
+import { ghIncludedStatus } from "./field-trials-github.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
-import { checkRunListingAsync, combinedStatusRestArgs, rollupFromRest } from "./open-prs-rest.js";
+import { checkRunListingAsync, combinedStatusRestArgs, contentRestArgs, rollupFromRest } from "./open-prs-rest.js";
 import { checkJobId, rollupProducerKey } from "./sweep.js";
 import { actionsJobIdOf, type CheckRunRef } from "./fix-lane-gardener.js";
 import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK, topLevelTapFailures } from "./base-reproduction.js";
@@ -66,7 +67,12 @@ export interface GateRepairRule {
   gateRegex: RegExp | null;
   trigger?: (input: { changed: string[]; readHead: (path: string) => string | null; readBase: (path: string) => string | null }) => boolean;
 }
-export interface GateRepairObservation { pair: GateRepairPair; repairDiff: string }
+export interface GateRepairObservation {
+  pair: GateRepairPair;
+  repairDiff: string;
+  /** File contents at the green commit. Null means the file is absent there. */
+  repairSources?: ReadonlyMap<string, string | null>;
+}
 
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const matchesGate = (regex: RegExp, text: string): boolean => new RegExp(regex.source, regex.flags.replace(/[gy]/g, "")).test(text);
@@ -93,29 +99,36 @@ export function pureIdentifierRename(before: string, after: string, options: Ide
 }
 
 /** How one added line dodges the gate that matched one removed line, if it does. */
-function lineDodge(before: string, after: string, gateRegex: RegExp): "token-dodge" | "rename-dodge" | undefined {
+function lineDodge(before: string, after: string, gateRegex: RegExp, file?: string,
+  repairSources?: ReadonlyMap<string, string | null>): "token-dodge" | "rename-dodge" | undefined {
   for (const rebuilt of rebuiltTokens(after)) {
     for (const [literal] of before.matchAll(STRING_LITERAL)) {
       if (stringValue(literal) === rebuilt.value && before.replace(literal, "<token>") === after.replace(rebuilt.expression, "<token>")) return "token-dodge";
     }
   }
   const rename = pureIdentifierRename(before, after, { repeated: true, wordTokens: true });
-  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) return "rename-dodge";
+  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) {
+    const source = file === undefined ? undefined : repairSources?.get(file);
+    if (file !== undefined && typeof source === "string" && nameStillUsed(file, source, rename.old)) return undefined;
+    return "rename-dodge";
+  }
   return undefined;
 }
 
 /**
  * A repair is a dodge only when EVERY gated line it removes outside the gate's own files comes back as a token
- * rebuilt from literals or a pure rename. One gated line changed any other way is a genuine repair, whatever the
- * other hunks do; a comment or an unrelated line beside the dodge changes nothing.
+ * rebuilt from literals or a pure rename. The repaired tree can rule out a rename-only dodge when the old name
+ * is still used. A token-dodge keeps its precedence over rename evidence.
  */
-export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, ownFiles: readonly string[], gateRegex: RegExp | null): GateRepairClass {
+export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, ownFiles: readonly string[], gateRegex: RegExp | null,
+  repairSources?: ReadonlyMap<string, string | null>): GateRepairClass {
   const repairFiles = pair.repairFiles ?? [];
   if (pair.state !== "repaired" || !pair.greenSha || repairFiles.length === 0) return "genuine";
   if (repairFiles.every((file) => ownFiles.includes(file))) return "baseline-only";
   if (pair.triggered === false) return "off-subject";
   if (gateRegex === null) return "genuine";
   let dodge: "token-dodge" | "rename-dodge" | undefined;
+  let retainedRename = false;
   for (const hunk of repairHunks(repairDiff)) {
     if (hunk.file !== undefined && ownFiles.includes(hunk.file)) continue;
     const added = [...hunk.added];
@@ -128,11 +141,15 @@ export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, own
       }
       const at = added.findIndex((after) => !matchesGate(gateRegex, after) && lineDodge(before, after, gateRegex) !== undefined);
       if (at < 0) return "genuine";
-      const kind = lineDodge(before, added[at]!, gateRegex)!;
-      if (dodge !== "token-dodge") dodge = kind;
+      // Keep the diff's line pairing so source evidence can only change a rename-dodge verdict.
+      const after = added[at]!;
+      const kind = lineDodge(before, after, gateRegex, hunk.file, repairSources);
+      if (kind === undefined) retainedRename = true;
+      else if (dodge !== "token-dodge") dodge = kind;
       added.splice(at, 1);
     }
   }
+  if (retainedRename && dodge !== "token-dodge") return "genuine";
   return dodge ?? "genuine";
 }
 
@@ -141,7 +158,7 @@ export function gateRepairCandidates(observations: readonly GateRepairObservatio
   for (const observation of observations) {
     const rule = rules.find((r) => r.gate === observation.pair.gate);
     if (!rule) continue;
-    const classification = classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex);
+    const classification = classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources);
     if (classification === "genuine") continue;
     log("gate.false_positive_suspected", { ...observation.pair, classification, recognizer: rule.recognizer, symbol: rule.symbol });
     const target = `gate-false-positive:${rule.gate}`;
@@ -384,16 +401,25 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       if (!implicated.length) { unavailable("no-enrolled-failed-suite", [pair.gate, ...failedSuites]); continue; }
       const raw = files.some(file => typeof file.patch !== "string")
         ? await readTextAsync(["api", comparePath, "-H", "Accept: application/vnd.github.diff"]) : "";
-      const repairDiff = files.map(file => `diff --git a/${file.filename} b/${file.filename}\n${
-        typeof file.patch === "string" ? file.patch : recoveredGateRepairPatch(file, raw, pair)}`).join("\n");
+      const repairDiff = files.map(file => {
+        const path = file.filename;
+        const patch = typeof file.patch === "string" ? file.patch : recoveredGateRepairPatch(file, raw, pair);
+        const destination = /\s/.test(path) ? `+++ b/${path}\n` : "";
+        return `diff --git a/${path} b/${path}\n${destination}${patch}`;
+      }).join("\n");
+      const hunks = repairHunks(repairDiff);
       for (const rule of implicated) {
         const before = await readComparison(`${api}/compare/${pr.base.sha}...${pair.redSha}`) as { merge_base_commit: { sha: string }; files: Array<{ filename: string }> };
         const readAt = async (sha: string, path: string): Promise<string | null> => {
           let value: { content?: string; encoding?: string };
           try {
-            value = await readJsonAsync(["api", `${api}/contents/${path}?ref=${sha}`]) as { content?: string; encoding?: string };
+            value = await readJsonAsync([...contentRestArgs(owner, name, path, sha), "-i"]) as { content?: string; encoding?: string };
           } catch (error) {
-            if (/\b404\b|Not Found/.test(String((error as Error)?.message ?? error))) return null;
+            const failure = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string } | null;
+            const diagnostic = String(failure?.stderr ?? "").trim() || String(failure?.message ?? error);
+            // Legacy readers can report a 404 without stdout; a transport error with empty stdout got no response.
+            const legacyMissing = failure?.stdout === undefined && /^gh: (?:Not Found \(HTTP 404\)|HTTP 404)[ \t]*(?:\r?\n|$)/.test(diagnostic);
+            if (ghIncludedStatus(failure?.stdout) === 404 || legacyMissing) return null;
             throw error;
           }
           if (value.encoding !== "base64" || typeof value.content !== "string") throw new Error(`gate trigger content unreadable: ${path}@${sha}`);
@@ -401,7 +427,15 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
         };
         const triggered = await evaluateTriggerAsync(rule, before.files.map((file) => file.filename),
           { head: pair.redSha, base: before.merge_base_commit.sha }, readAt);
-        observations.push({ pair: { ...pair, gate: rule.gate, repairFiles: files.map((file) => file.filename), triggered }, repairDiff });
+        const repairSources = new Map<string, string | null>();
+        const { gateRegex } = rule;
+        if (gateRegex !== null && pair.greenSha !== undefined) {
+          for (const { file, removed } of hunks) {
+            if (file === undefined || rule.ownFiles.includes(file) || repairSources.has(file)) continue;
+            if (removed.some((line) => matchesGate(gateRegex, line))) repairSources.set(file, await readAt(pair.greenSha, file));
+          }
+        }
+        observations.push({ pair: { ...pair, gate: rule.gate, repairFiles: files.map((file) => file.filename), triggered }, repairDiff, repairSources });
       }
     }
   }
@@ -428,7 +462,7 @@ function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule
   const tally: Outcome = { trials: observations.length, successes: 0 };
   for (const observation of observations) {
     const rule = rules.find((rule) => rule.gate === observation.pair.gate);
-    if (rule && classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex) === "genuine") tally.successes++;
+    if (rule && classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources) === "genuine") tally.successes++;
   }
   if (!observations.length) return { actions: [], tally };
   const layout = resolveRepoLayout(deps.repoRoot);
