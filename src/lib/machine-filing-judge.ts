@@ -879,10 +879,7 @@ export interface MachineJudgePorts {
    *  candidate, reach the risk judge, settle, escalate or land, and the report counts them in `opsHeld`.
    *  Absent: no record is held. */
   opsHeld?: () => ReadonlySet<string>;
-  /** W1-T14656: a workspace over the ops checkout, where a rewrite of an ops record lands as a remudero-ops plan PR.
-   *  Absent: ops records are judged but never rewritten. */
-  openOpsWorkspace?: GardenWorkspacePort;
-  /** W1-T14656: the code checkout an ops record's declared files and the judge mount are read from. */
+  /** The code checkout to judge newly split records against. */
   codeRoot?: string;
 }
 
@@ -898,11 +895,6 @@ export function machineSplitChildJudge(
       clock: ports.clock, codeRoot: ports.codeRoot, log: ports.log,
     });
   };
-}
-
-/** W1-T14656: the code checkout to judge `task` against: the public one for an ops record, else its own. */
-function codeRootFor(ports: Pick<MachineJudgePorts, "ops" | "codeRoot">, task: Task): { codeRoot: string } | Record<string, never> {
-  return ports.codeRoot !== undefined && ports.ops?.().ids.has(task.id) === true ? { codeRoot: ports.codeRoot } : {};
 }
 
 /** W1-T14656: the plan the machine-filing judge and `rmd verify-human-sweep` read: the public plan composed with the
@@ -965,8 +957,8 @@ export async function machineJudgeComposedPlan(
   if (snapshot.outcome !== "ok" || snapshot.plan === undefined) return publicOnly(snapshot.outcome === "ok" ? "unreadable" : snapshot.outcome);
   const composition = composeSecondaryPlan(publicPlan, snapshot.plan);
   if (composition.outcome !== "ok") return publicOnly(`compose-${composition.outcome}`);
-  // W1-T17635: with a known ops checkout an ops-only record is anchored there (`<checkout>/<plan>/tasks.d/<file>`), the
-  // shape W1-T14656's ops landing addresses a record by, so the judge rules on it and lands its rewrite in the ops repo.
+  // W1-T17635: with a known ops checkout an ops-only record is anchored there (`<checkout>/<plan>/tasks.d/<file>`)
+  // so the judge can read its record.
   const opsPlanDir = opsCheckoutDir === undefined ? undefined : resolveRepoLayout(opsCheckoutDir).planDir;
   const tasks = composition.plan.tasks.map((task) => {
     if (!composition.secondaryIds.has(task.id)) return task;
@@ -1211,7 +1203,7 @@ async function reaskParkedEscalations(c: {
           ruling: { ...pinned, action: "proceed", judgedAt: ports.clock.iso(),
             reasons: [...pinned.reasons, `confidence bar crossing: ${entry.inputs.bar} -> ${inputs.bar}; recorded confidence ${pinned.confidence} now clears the bar`] },
         }
-      : await judgeMachineShard(task, record, { riskJudge: ports.riskJudge, policy: c.policy, clock: ports.clock, log: ports.log, ...codeRootFor(ports, task) });
+      : await judgeMachineShard(task, record, { riskJudge: ports.riskJudge, policy: c.policy, clock: ports.clock, log: ports.log });
     if (judged.kind === "unavailable") {
       c.report.unavailable.push(task.id);
       ports.log("machine_judge.unavailable", { task_id: task.id, reason: judged.reason, reask: true });
@@ -1406,7 +1398,7 @@ async function reconsiderReleasedFlakes(c: {
     }
     const family = judgementFamily(task);
     if (!c.records.has(family)) c.records.set(family, familyRecordForPass(c.plan, family, c.isMerged, c.ports, c.state, c.released));
-    const judged = await judgeMachineShard(task, c.records.get(family)!, { riskJudge: c.ports.riskJudge, policy: c.policy, clock: c.ports.clock, log: c.ports.log, evidence: flakeEvidenceLine(facts), ...codeRootFor(c.ports, task) });
+    const judged = await judgeMachineShard(task, c.records.get(family)!, { riskJudge: c.ports.riskJudge, policy: c.policy, clock: c.ports.clock, log: c.ports.log, evidence: flakeEvidenceLine(facts) });
     if (judged.kind === "unavailable") {
       c.report.unavailable.push(task.id);
       c.ports.log("machine_judge.unavailable", { task_id: task.id, reason: judged.reason, flake_reconsidered: true });
@@ -1792,7 +1784,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         }
       : cached !== undefined
         ? { kind: "ruled", task, bar: cached.bar, record: records.get(family)!, ruling: cached.ruling }
-        : await judgeMachineShard(task, records.get(family)!, { riskJudge: ports.riskJudge, policy, clock: ports.clock, log: ports.log, ...(flakeLine ? { evidence: flakeLine } : {}), ...codeRootFor(ports, task) });
+        : await judgeMachineShard(task, records.get(family)!, { riskJudge: ports.riskJudge, policy, clock: ports.clock, log: ports.log, ...(flakeLine ? { evidence: flakeLine } : {}) });
     if (judged.kind === "unavailable") {
       report.unavailable.push(task.id);
       ports.log("machine_judge.unavailable", { task_id: task.id, reason: judged.reason });
@@ -1833,25 +1825,14 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   }
   // Persisted before landing, so a landing that throws never costs these rulings again.
   writeAtomic(statePath, JSON.stringify(state) + "\n");
-  // W1-T14656: one landing PR carries one repository. The public records land first; the ops records' rewrites land on
-  // a pass with no public rewrite, through the ops workspace, and wait (their rulings kept in `state.rulings`) otherwise.
   const opsRead = ports.ops?.();
   if (opsRead?.refusal !== undefined) report.opsRefusal = opsRead.refusal;
-  const opsIds = opsRead?.ids ?? new Set<string>();
-  const ofGroup = (items: { task: Task }[], ops: boolean): void => {
-    for (let i = items.length - 1; i >= 0; i--) if (opsIds.has(items[i]!.task.id) !== ops) items.splice(i, 1);
-  };
   const drops = riskStopWithdrawals((await ports.riskStopDrops?.()) ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
     ![...ruled, ...retire, ...withdraw].some((other) => other.task.id === d.task.id));
-  const publicWork = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops].some((item) => !opsIds.has(item.task.id));
-  const landingOps = !publicWork && ports.openOpsWorkspace !== undefined && ports.writeRoot === undefined;
-  for (const items of [ruled, retire, withdraw, mechRetire, drops] as { task: Task }[][]) ofGroup(items, landingOps);
   if (ruled.length === 0 && retire.length === 0 && withdraw.length === 0 && mechRetire.length === 0 && drops.length === 0) return report;
 
-  const ws = landingOps ? await ports.openOpsWorkspace!() : ports.writeRoot === undefined ? await ports.openWorkspace?.() : undefined;
+  const ws = ports.writeRoot === undefined ? await ports.openWorkspace?.() : undefined;
   const root = ports.writeRoot ?? ws?.root;
-  // An ops record's declared files are public code, which the ops checkout does not hold.
-  const codeRoot = landingOps ? ports.codeRoot ?? root : root;
   if (root === undefined) throw new Error("machine judge: neither a workspace nor a write root was supplied");
   try {
     let landed: (RulingPins & { action: string })[] = [];
@@ -1941,7 +1922,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         const relPath = shardRelPath(task)!;
         const text = readFileIfExists(join(root, relPath));
         // A successor in the other catalog is named in the reason alone: this catalog's plan could not resolve its id.
-        const supersededBy = w.successor !== undefined && opsIds.has(w.successor.id) === opsIds.has(task.id) ? w.successor.id : undefined;
+        const supersededBy = w.successor !== undefined && opsRead?.ids.has(w.successor.id) === opsRead?.ids.has(task.id) ? w.successor.id : undefined;
         const out = text === undefined ? { refused: `${relPath} is absent from the landing tree` }
           : renderRetiredShard(text, relPath, riskStopWithdrawalReason(w, ports.clock.iso()), "withdrawn", supersededBy);
         if ("refused" in out) {
@@ -1964,7 +1945,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         const relPath = shardRelPath(r.task)!;
         const text = readFileIfExists(join(root, relPath));
         const judgedPin = taskRulingPin({ ...r.task, verify: "auto" });
-        const admission = { plan, isMerged: (t: Task) => isMerged(t.id), pathExists: (p: string) => existsSync(join(codeRoot!, p)),
+        const admission = { plan, isMerged: (t: Task) => isMerged(t.id), pathExists: (p: string) => existsSync(join(root, p)),
           releasesByRule: ws !== undefined && r.byRule !== undefined };
         let out = text === undefined
           ? { refused: `${relPath} is absent from the landing tree` }

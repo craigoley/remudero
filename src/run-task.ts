@@ -37090,8 +37090,7 @@ export function productionMachineFilingJudgePorts(opts: {
       const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
         { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
           ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
-      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
-      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      // W1-T17635: an ops-only record anchored in a known checkout is judged; otherwise it is held.
       const judgeOps = source.opsCheckoutDir !== undefined;
       held = judgeOps ? new Set() : source.opsIds;
       ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
@@ -37123,15 +37122,6 @@ export function productionMachineFilingJudgePorts(opts: {
     prState: (prUrl) => {
       const at = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\//.exec(prUrl);
       return gardenPrState(at?.[1] ?? opts.owner, at?.[2] ?? opts.repo, prUrl, fetcher);
-    },
-    // W1-T14656: a rewrite of an ops record lands as a plan PR of the ops repository: a worktree of its checkout, the
-    // plan-PR preflight over the ops tree read with this checkout's lint code, the same commit and PR open as a public landing.
-    openOpsWorkspace: async () => {
-      const at = planDestinationRepository(opts.stateDir);
-      if (at.outcome !== "named") throw new Error("machine judge: no ops repository is named to land an ops record rewrite");
-      return gardenCheckoutAsync({ name: "machine-judge", repoDir: at.checkoutDir, worktreesRoot: opts.worktreesRoot, owner: at.owner, repo: at.repo,
-        log: opts.log, fetcher, clock: opts.clock,
-        preflight: (input) => planPrPreflightAsync({ ...input, codeRoot: opts.repoRoot }, { log: opts.log }) });
     },
     stageProposal: (proposal) => void stageInboxProposalOnce(join(opts.stateDir, "inbox-proposals.json"), proposal),
     log: opts.log,

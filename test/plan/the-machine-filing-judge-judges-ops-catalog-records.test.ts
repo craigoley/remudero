@@ -4,9 +4,8 @@
  * only the public plan monolith at main, so a machine-filed `verify: human` record in the ops catalog was never judged
  * and never released; `rmd verify-human-sweep` read the public plan alone as well.
  *
- * The plan both read is `machineJudgePlanSource` (src/lib/machine-filing-judge.ts); the judge lands each catalog's
- * rewrites apart, by the `openWorkspace` and `openOpsWorkspace` ports. This suite drives those directly: a new importer
- * of src/run-task.ts would trip the affected-suite reach ratchet.
+ * The plan both read is `machineJudgePlanSource` (src/lib/machine-filing-judge.ts). This suite drives it directly:
+ * a new importer of src/run-task.ts would trip the affected-suite reach ratchet.
  *
  * Fixtures are real where they can be: the ops snapshot comes through the real pinned reader over a GET-only api serving
  * the ops checkout's files, so each ops record carries the label the production reader gives it (`tasks.d/<file>`). The
@@ -145,33 +144,6 @@ test("W1-T14656 criterion 1: the judge's plan holds every queued ops record next
   assert.equal(source.plan.byId.get(PUBLIC_ID), publicPlan.byId.get(PUBLIC_ID), "a public record is exactly as the public plan holds it");
 });
 
-test("W1-T14656 criterion 2: an ops record's rewrite lands through the ops workspace alone, and a public record's through the public one", async t => {
-  const fx = world(t, { publicRecords: { [PUBLIC_ID]: machineRecord(PUBLIC_ID) }, opsRecords: { [OPS_ID]: machineRecord(OPS_ID) } });
-  const source = await judge.machineJudgePlanSource(fx.publicPlan(), { stateDir: fx.stateDir, api: fx.api });
-  const publicLanded: { paths: string[]; title: string }[] = [], opsLanded: { paths: string[]; title: string }[] = [];
-  const pub = workspace(fx.publicDir, "public", fx.root, publicLanded, "https://github.com/fixture/public/pull/1");
-  const ops = workspace(fx.opsDir, "ops", fx.root, opsLanded, "https://github.com/fixture-private/ops-catalog/pull/2");
-  const { ports, logs } = judgePorts(fx, source, { openWorkspace: pub.port, openOpsWorkspace: ops.port, prState: () => "merged" });
-
-  const first = await judge.runMachineFilingJudge(ports);
-  assert.deepEqual(first.proceeded, [PUBLIC_ID], "the public record is released first");
-  assert.deepEqual(publicLanded.map(l => l.paths), [[`plan/tasks.d/${PUBLIC_ID}.yaml`]], "its landing carries no ops record");
-  assert.equal(ops.opened(), 0, "no ops workspace is opened while a public record lands: no landing mixes the catalogs");
-  assert.equal(opsLanded.length, 0);
-
-  // The public landing merged: its rewrite is what the public checkout now holds.
-  cpSync(join(fx.root, "public-1", "plan"), join(fx.publicDir, "plan"), { recursive: true });
-  const next = await judge.machineJudgePlanSource(fx.publicPlan(), { stateDir: fx.stateDir, api: fx.api });
-  const second = await judge.runMachineFilingJudge(judgePorts(fx, next, { openWorkspace: pub.port, openOpsWorkspace: ops.port, prState: () => "merged" }).ports);
-  assert.deepEqual(second.proceeded, [OPS_ID], "THE CLAIM: the ops record is released by the pass that has no public rewrite");
-  assert.deepEqual(opsLanded.map(l => l.paths), [[`plan/tasks.d/${OPS_ID}.yaml`]], "it lands in the ops workspace under its own path");
-  assert.equal(publicLanded.length, 1, "the public repository is not asked to carry an ops record");
-  const rewritten = readFileSync(join(fx.root, "ops-1", "plan", "tasks.d", `${OPS_ID}.yaml`), "utf8");
-  assert.match(rewritten, /^ {2}verify: auto$/m, "the ops record is released to verify: auto in the ops tree");
-  assert.equal(readFileSync(join(fx.opsDir, "plan", "tasks.d", `${OPS_ID}.yaml`), "utf8"), machineRecord(OPS_ID), "the checkout itself is not written");
-  assert.ok(logs.length > 0, "positive control: the pass logged");
-});
-
 test("W1-T14656 criterion 3: the sweep's parked population lists an ops record with the public ones", async t => {
   const fx = world(t, { publicRecords: { [PUBLIC_ID]: rulingRecord(PUBLIC_ID) }, opsRecords: { [OPS_RULING]: rulingRecord(OPS_RULING) } });
   const publicOnly = cadence.parkedVerifyHumanCandidateTasks(fx.publicPlan());
@@ -191,14 +163,13 @@ test("W1-T14656 criterion 4: with the ops snapshot not ok the judge and the swee
   assert.deepEqual(ids(source.plan.tasks), [PUBLIC_ID], "the plan is the public plan, as on origin/main");
   assert.equal(source.opsIds.size, 0);
 
-  const publicLanded: { paths: string[]; title: string }[] = [], opsLanded: { paths: string[]; title: string }[] = [];
+  const publicLanded: { paths: string[]; title: string }[] = [];
   const pub = workspace(fx.publicDir, "public", fx.root, publicLanded, "https://github.com/fixture/public/pull/1");
-  const ops = workspace(fx.opsDir, "ops", fx.root, opsLanded, "https://github.com/fixture-private/ops-catalog/pull/2");
-  const { ports } = judgePorts(fx, source, { openWorkspace: pub.port, openOpsWorkspace: ops.port });
+  const { ports } = judgePorts(fx, source, { openWorkspace: pub.port });
   const report = await judge.runMachineFilingJudge(ports);
   assert.deepEqual(report.proceeded, [PUBLIC_ID], "THE CLAIM: the public record is judged exactly as before");
-  assert.equal(ops.opened(), 0, "the ops catalog is not touched");
-  assert.equal(opsLanded.length, 0);
+  assert.deepEqual(publicLanded.map(l => l.paths), [[`plan/tasks.d/${PUBLIC_ID}.yaml`]]);
+  assert.equal(readFileSync(join(fx.opsDir, "plan", "tasks.d", `${OPS_ID}.yaml`), "utf8"), machineRecord(OPS_ID), "the ops catalog is not touched");
   assert.equal(report.opsRefusal, "ops-auth_missing", "the pass names the ops refusal");
 
   const off = await judge.machineJudgePlanSource(fx.publicPlan(), { stateDir: join(fx.root, "no-state") });

@@ -7,7 +7,7 @@
  * and the ops snapshot is the shape the pinned reader answers (each record labelled `tasks.d/<file>`).
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -119,7 +119,6 @@ test("W1-T15246 criterion 3: an ops-only record is never a candidate, never reac
       writeFileSync(join(root, "plan", "tasks.d", `${OPS_ID}.yaml`), record(OPS_ID));
       return { root, branch: "ws", land: async (landing: { paths: string[] }) => { landed.push(landing.paths); return "https://github.com/acme/remudero/pull/1"; }, dispose: async () => undefined };
     },
-    openOpsWorkspace: async () => { throw new Error("an ops-only record has no landing checkout"); },
     prState: () => "merged",
   };
   const report = await runMachineFilingJudge(ports);
@@ -160,4 +159,53 @@ test("W1-T15246 criterion 5: an absent or malformed ops snapshot leaves the judg
     assert.equal(judged.opsIds.size, 0);
     assert.equal(judged.refusal, code);
   }
+});
+
+test("an ops-named ruling lands only through the public workspace, never through an ops checkout", async t => {
+  const fx = await productionPort(t, () => snapshot("ok", opsPlan([OPS_ID])));
+  writeFileSync(join(fx.stateDir, "plan-destination.json"), JSON.stringify({ repository: "fixture-private/ops-catalog", kinds: ["task"] }));
+  const opsRoot = join(fx.stateDir, "..", "repos", "ops-catalog");
+  const publicRoot = join(fx.stateDir, "..", "public-workspace");
+  const relPath = `plan/tasks.d/${OPS_ID}.yaml`;
+  mkdirSync(join(opsRoot, "plan", "tasks.d"), { recursive: true });
+  mkdirSync(join(publicRoot, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(opsRoot, relPath), record(OPS_ID));
+  writeFileSync(join(publicRoot, relPath), record(OPS_ID));
+  const plan = await fx.ports.plan();
+  assert.deepEqual([...fx.ports.ops!().ids], [OPS_ID], "the production composition names the ops record");
+  assert.deepEqual([...fx.ports.opsHeld!()], [], "the named destination lets the record reach judgement");
+  const task = plan.byId.get(OPS_ID)!;
+  const opened: string[] = [], landed: string[][] = [];
+  const ports = {
+    stateDir: fx.stateDir, plan: () => ({ tasks: [task], byId: new Map([[OPS_ID, task]]) }),
+    ops: fx.ports.ops, opsHeld: fx.ports.opsHeld, codeRoot: fx.clone.dir,
+    riskJudge: async (): Promise<RiskJudgeVerdict> => ({ verdict: "low", confidence: 0.95, reasons: ["a docs remedy"] }),
+    isMerged: () => false, stageProposal: () => undefined, log: () => undefined, clock: CLOCK,
+    openWorkspace: () => {
+      opened.push("public");
+      return { root: publicRoot, branch: "public", land: (input: { paths: string[] }) => {
+        landed.push(input.paths);
+        return "https://github.com/acme/remudero/pull/1";
+      }, dispose: () => undefined };
+    },
+    openOpsWorkspace: () => {
+      opened.push("ops");
+      throw new Error("the removed ops landing port must never be called");
+    },
+    prState: () => "merged" as const,
+  };
+  const report = await runMachineFilingJudge(ports);
+  assert.deepEqual(opened, ["public"]);
+  assert.deepEqual(report.proceeded, [OPS_ID], "a ruling actually lands through the public workspace");
+  assert.deepEqual(landed, [[relPath]]);
+  assert.match(readFileSync(join(publicRoot, relPath), "utf8"), /^ {2}verify: auto$/m);
+  assert.equal(readFileSync(join(opsRoot, relPath), "utf8"), record(OPS_ID));
+});
+
+test("productionMachineFilingJudgePorts wires no ops landing checkout", async t => {
+  const fx = await productionPort(t, () => snapshot("stale"));
+  await fx.ports.plan();
+  assert.equal(typeof fx.ports.openWorkspace, "function", "the production public landing is still wired");
+  assert.equal(fx.ports.ops!().refusal, "stale", "the ops refusal port remains available");
+  assert.equal("openOpsWorkspace" in fx.ports, false);
 });
