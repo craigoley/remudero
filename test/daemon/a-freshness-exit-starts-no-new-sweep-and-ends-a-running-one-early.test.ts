@@ -8,7 +8,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { runDaemon, type DaemonDeps, type ReviewAdmissionGate } from "#src/lib/daemon.js";
 import { DEPLOY_RESTART_SCORE_THRESHOLD, FRESHNESS_COALESCE_WINDOW_MS } from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { detachSweepAction, drainDetachedSweepActions, installDetachedWorkHost, runSweep, withFullSweepRepairAdmission,
+import { childWorkLeftRunning, detachSweepAction, drainDetachedSweepActions, installDetachedWorkHost, resetChildWork, runSweep, withFullSweepRepairAdmission,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -271,8 +271,8 @@ test("W1-T12237 criterion 5: an arm begun for the pull request in hand completes
   assert.equal(restartRow(h.rows)?.pre_exit_pass, "awaited_in_flight");
 });
 
-for (const [rejects, prCount, hosted] of [[false, 2, false], [true, 2, false], [false, 1, false], [false, 2, true]] as const) {
-  test(`W1-T12237 criterion 5: a production detached fix ${rejects ? "rejects" : "completes"} before an early-ended sweep of ${prCount} PRs settles (child: ${hosted})`, async (t) => {
+for (const [rejects, prCount] of [[false, 2], [true, 2], [false, 1]] as const) {
+  test(`W1-T12237 criterion 5: a production detached fix ${rejects ? "rejects" : "completes"} before an early-ended sweep of ${prCount} PRs settles (child: false)`, async (t) => {
     const fix = deferred();
     const unrelated = deferred();
     const boundary = deferred();
@@ -293,21 +293,16 @@ for (const [rejects, prCount, hosted] of [[false, 2, false], [true, 2, false], [
       fixDone = true;
       if (rejects) throw new Error("fixture dispatch failed");
     };
-    if (hosted) installDetachedWorkHost({
-      hosts: new Set(["fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
-      spawnFix: async () => ({ runId: "w1-t12237-fix-child", settled: Promise.resolve(startFix(red, { unmetCriteria: red.unmetCriteria })) }),
-    });
     const pass = runSweep([red, pr(2)].slice(0, prCount), withFullSweepRepairAdmission({
       ...deps,
       readActiveWorkerCount: () => 0,
-      dispatchFix: hosted ? () => assert.fail("a hosted fix must run in its child") : startFix,
+      dispatchFix: startFix,
       continueReviewAdmissions: Object.assign(() => true, { restartDecided: () => {
         if (decided) boundary.resolve();
         return decided;
       } }),
     })).then((summary) => { settled = true; return summary; });
     t.after(async () => {
-      if (hosted) installDetachedWorkHost(undefined);
       fix.resolve();
       unrelated.resolve();
       await pass;
@@ -330,6 +325,37 @@ for (const [rejects, prCount, hosted] of [[false, 2, false], [true, 2, false], [
       [{ reason: "restart_decided", stage: "walk", prs_not_visited: prCount - 1 }]);
   });
 }
+
+test("a repair that runs in its own process does not hold a sweep that a restart ended early", async (t) => {
+  const child = deferred();
+  const rows: Row[] = [];
+  let decided = false;
+  const red = { ...pr(1), reviewState: "failure" as const,
+    unmetCriteria: [{ claim: "repair", proof: "unit test: repair", met: false, reason: "not done", proof_exec: "executed_fail" as const }] };
+  installDetachedWorkHost({
+    hosts: new Set(["fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
+    spawnFix: async () => { decided = true; return { runId: "own-process-repair", settled: child.promise }; },
+  });
+  t.after(async () => {
+    child.resolve();
+    installDetachedWorkHost(undefined);
+    await drainDetachedSweepActions();
+    resetChildWork();
+  });
+  const deps = sweepDeps((step, extra) => rows.push({ step, extra }), () => assert.fail("no arm after the restart"));
+  const pass = runSweep([red, pr(2)], withFullSweepRepairAdmission({
+    ...deps,
+    readActiveWorkerCount: () => 0,
+    dispatchFix: () => assert.fail("a hosted repair runs in its own process"),
+    continueReviewAdmissions: Object.assign(() => true, { restartDecided: () => decided }),
+  }));
+  const waited = new Promise<"still waiting">((resolve) => { setTimeout(() => resolve("still waiting"), 5_000).unref(); });
+  const summary = await Promise.race([pass, waited]);
+  assert.notEqual(summary, "still waiting", "the pass settles while the repair's process still runs");
+  assert.deepEqual(childWorkLeftRunning(), { "fix-dispatch": 1 }, "the repair is on the list the next daemon adopts from");
+  assert.deepEqual(rows.filter(({ step }) => step === "sweep.ended_early").map(({ extra }) => extra),
+    [{ reason: "restart_decided", stage: "walk", prs_not_visited: 1 }]);
+});
 
 test("W1-T12237 criterion 7: a sweep that ended early writes one row and the restart row says so", async (t) => {
   const h = await armInHand(t);

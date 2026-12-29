@@ -2,10 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { ghFailing } from "#test/helpers/gh-stub.js";
+import { age } from "#test/helpers/host-cleanup-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { preserveRetireFixtureArgs } from "#test/helpers/preserve-retire-fixture.js";
 
@@ -623,4 +625,249 @@ echo '[{"seed":"/s/a","action":"remove","reason":"unreferenced and idle for six 
     assert.equal(janitor(fx, false).status, 0);
     assert.equal(existsSync(calls), false, "a dry run never sweeps");
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+const journalPath = (fx: Fx) => join(fx.home, ".local/state/remudero/janitor-decisions.tsv");
+/** The removals the helper decided, as `action path`, from complete seven-column rows only. */
+function decided(path: string): string[] {
+  return readFileSync(path, "utf8").split("\n").map(line => line.split("\t"))
+    .filter(row => row.length === 7 && row[2] === "decided" && row[4]!.startsWith("preserve-retire: DECIDED "))
+    .map(row => row[4]!.slice("preserve-retire: DECIDED ".length));
+}
+/** A git that runs `text` first when its arguments match `pattern`. */
+function gitShim(fx: Fx, pattern: string, text: string) {
+  const native = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(fx.bin, "git"), `#!/bin/bash\ncase " $* " in ${pattern}) ${text} ;; esac\nexec '${native}' "$@"\n`, { mode: 0o755 });
+}
+
+test("W1-T10958: successful journaling does not bypass six-hour active-work reference and parent-folder protections", () => {
+  const fx = setup({ idle_hours: 6 });
+  try {
+    const recent = clone(fx, "Remudero/recent"), idle = clone(fx, "Remudero/idle");
+    touch(join(recent, "README"), NOW - 5 * HOUR);
+    touch(join(idle, "README"), NOW - 7 * HOUR);
+    const live = clone(fx, "rmd-work/live"), open = clone(fx, "rmd-work/open");
+    writeFileSync(fx.lsof, join(open, "README") + "\n");
+    // A lender stays for its active borrower.
+    const lender = clone(fx, "Remudero/lender");
+    const borrower = clone(fx, "Remudero/borrower", "--reference", lender);
+    touch(join(borrower, "README"), NOW - HOUR);
+    // A parent stays while the worktree inside its store stays, even though that worktree's removal was decided.
+    const parent = clone(fx, "Remudero/parent"), child = join(fx.home, "Remudero/child");
+    git(parent, "worktree", "add", "--quiet", "-b", "child", child);
+    // An active store loses only its idle worktree and that worktree's record; a marked store loses neither.
+    const store = clone(fx, "Remudero/store"), done = join(fx.home, "Remudero/done");
+    git(store, "worktree", "add", "--quiet", "-b", "done", done);
+    touch(join(store, "README"), NOW - HOUR);
+    const marked = clone(fx, "Remudero/marked"), beside = join(fx.home, "Remudero/beside"), gone = join(fx.home, "Remudero/gone");
+    for (const path of [beside, gone]) git(marked, "worktree", "add", "--quiet", "-b", path.split("/").pop()!, path);
+    rmSync(gone, { recursive: true });
+    writeFileSync(join(marked, ".rmd-janitor-keep"), "");
+    gitShim(fx, `*" worktree remove "*"${child} "*`, 'echo "fixture removal refused" >&2; exit 1');
+
+    const r = helper(fx, ["--apply"], { LIVE_PATH: `node ${live}/run.js` });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    for (const path of [recent, live, open, lender, borrower, parent, child, store, marked, beside]) assert.equal(existsSync(path), true, path + r.stdout);
+    for (const path of [idle, done]) assert.equal(existsSync(path), false, path + r.stdout);
+    assert.equal(existsSync(join(store, ".git/worktrees/done")), false);
+    assert.equal(existsSync(join(marked, ".git/worktrees/gone")), true, "a marked store keeps its stale worktree record");
+    // Every removal has its own decision, and no protected path has one.
+    const rows = decided(journalPath(fx));
+    assert.deepEqual(rows.filter(row => row.startsWith("retire ")).sort(),
+      [`retire clone ${idle}`, `retire worktree ${child}`, `retire worktree ${done}`], r.stdout);
+    assert.deepEqual(rows.filter(row => row.startsWith("worktree-prune ")).sort(),
+      [`worktree-prune ${parent}/.git`, `worktree-prune ${store}/.git`], r.stdout);
+    const discards = rows.filter(row => row.startsWith("discard copy "));
+    assert.equal(discards.length, 1, "only the kept parent's copy goes; a child whose removal started keeps its copy");
+    assert.match(discards[0]!, /Remudero__parent@/);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test("W1-T10958: a helper whose journal is broken at the start copies nothing, retires nothing and exits 3", () => {
+  const fx = setup();
+  try {
+    const repo = clone(fx, "Remudero/idle");
+    mkdirSync(journalPath(fx));
+    const broken = helper(fx);
+    assert.equal(broken.status, 3, broken.stderr + broken.stdout);
+    assert.match(broken.stdout, /preserve-retire: FAILED decision journal not durable; .*Is a directory/);
+    assert.doesNotMatch(broken.stdout, /summary|RETIRED|PRESERVED/);
+    assert.equal(existsSync(repo), true);
+    assert.equal(existsSync(join(fx.home, "Remudero-preserved")), false, "hourly refusals must not accumulate copies");
+    rmSync(journalPath(fx), { recursive: true });
+    writeFileSync(journalPath(fx), "torn row without its newline");
+    const restored = helper(fx);
+    assert.equal(restored.status, 0, restored.stderr + restored.stdout);
+    assert.equal(existsSync(repo), false, restored.stdout);
+    assert.deepEqual(decided(journalPath(fx)), [`pass ${fx.home}`, `retire clone ${repo}`], "both decisions are recorded");
+    assert.equal(readFileSync(journalPath(fx), "utf8").split("\n")[0], "torn row without its newline", "a decision never joins onto a torn row");
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test("W1-T10958: a journal that breaks after the copies are saved stops every later removal and the janitor pass", () => {
+  const fx = setup();
+  try {
+    const repo = clone(fx, "Remudero/idle");
+    const build = join(fx.home, "Remudero/run-notes/node_modules");
+    mkdirSync(build, { recursive: true });
+    const old = join(fx.home, "Remudero-preserved/Remudero__old@20260101T000000Z");
+    mkdirSync(old, { recursive: true });
+    writeFileSync(join(old, "manifest.json"), JSON.stringify({ preserved_at: NOW - 30 * 24 * HOUR }));
+    pythonAccountProbe(fx);
+    const journal = join(fx.root, "decisions.tsv");
+    // Retirement lists the store's worktrees just before it decides: swap the journal file there.
+    gitShim(fx, '*" worktree list --porcelain -z "*', `[ -e '${journal}.moved' ] || { mv '${journal}' '${journal}.moved'; : > '${journal}'; }`);
+    const r = janitor(fx, true);
+    assert.equal(r.status, 2, r.stderr + r.stdout);
+    assert.match(r.stdout, /preserve-retire: PRESERVED/);
+    assert.match(r.stdout, /preserve-retire: FAILED decision journal not durable; .*replaced during the pass/);
+    assert.match(r.stdout, /removed-complete=no .*preservation-status=journal-failed preservation-retired=unknown/);
+    assert.match(r.stderr, /REFUSE: preserve-retire decision journal failed/);
+    assert.doesNotMatch(r.stdout, /preserve-retire: (?:summary|RETIRED|REMOVED|EXPIRED|HOLD)/, "a journal failure is not one more held path");
+    for (const path of [repo, build, old]) assert.equal(existsSync(path), true, path + r.stdout);
+
+    rmSync(join(fx.bin, "git"));
+    rmSync(preserved(fx, "Remudero/idle"), { recursive: true });  // this clock is fixed, so the next copy has the same name
+    const again = janitor(fx, true);
+    assert.equal(again.status, 0, again.stderr + again.stdout);
+    for (const path of [repo, build, old]) assert.equal(existsSync(path), false, path + again.stdout);
+    const rows = decided(journal);
+    for (const row of [`retire clone ${repo}`, `remove ${build}`, `expire copy ${old}`]) assert.equal(rows.filter(x => x === row).length, 1, row);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test("W1-T10958: every helper removal refuses on its own when its decision is not durable", () => {
+  const fx = setup();
+  try {
+    const repo = clone(fx, "work/repo");
+    git(repo, "repack", "-a", "-d", "-q");
+    const stale = join(fx.home, "work/stale");
+    git(repo, "worktree", "add", "--quiet", "-b", "stale", stale);
+    rmSync(stale, { recursive: true });
+    writeFileSync(join(fx.bin, "codex"), `#!/bin/bash\necho "$*" >> '${fx.root}/codex.calls'\n`, { mode: 0o755 });
+    const probe = `import importlib.util, json, os, sqlite3, sys, time
+helper, home, journal = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("pr", helper); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.account_home = lambda: home
+now = int(time.time()) + 172800
+def put(rel, text="x"):
+    path = os.path.join(home, rel); os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f: f.write(text)
+    return path
+root = os.path.join(home, "work")
+record = m.Repo(os.path.join(root, "repo"), "clone"); m.resolve_git(record)
+plain = os.path.dirname(put("work/plain/data"))
+dump = put("work/idle.log"); old = put("work/old.log.gz"); os.utime(old, (0, 0))
+build = os.path.dirname(put("work/node_modules/index.js"))
+incoming = os.path.dirname(put("kept/.incoming-old/data")); os.utime(incoming, (0, 0))
+stamped = os.path.dirname(put("stamped/old@20000101T000000Z/manifest.json", json.dumps({"preserved_at": 0})))
+session = put(".codex/sessions/rollout-a.jsonl")
+con = sqlite3.connect(os.path.join(home, m.CODEX_STATE_DB))
+con.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INT, is_pinned INT, archived_at INT)")
+con.execute("INSERT INTO threads VALUES ('thread-1', NULL, 1, 0, 1)"); con.commit(); con.close()
+cfg = dict(m.DEFAULTS, home=home, roots=[root], repack_min_packs=1, codex_archived_days=0, dump_min_mb=0)
+sessions = dict(cfg, roots=[], codex_session_days=1)
+calls = os.path.join(os.path.dirname(home), "codex.calls")
+actions = [
+    ("retire", lambda: m.remove(m.Repo(plain, "clone"), [root], [], []), lambda: os.path.exists(plain)),
+    ("prune", lambda: m.prune_worktrees([record.store], [record]), lambda: os.path.exists(os.path.join(record.store, "worktrees/stale"))),
+    ("compress", lambda: m.compress(dump), lambda: os.path.exists(dump) and not os.path.exists(dump + ".gz") and not os.path.exists(dump + ".gz.incoming")),
+    ("build", lambda: m.rmtree_writable(build), lambda: os.path.exists(build)),
+    ("incoming", lambda: m.expire(dict(cfg, preserve_root=os.path.dirname(incoming)), now), lambda: os.path.exists(incoming)),
+    ("stamped", lambda: m.expire(dict(cfg, preserve_root=os.path.dirname(stamped)), now), lambda: os.path.exists(stamped)),
+    ("dump", lambda: m.housekeeping(dict(cfg, repack_min_packs=99), [], [], m.process_snapshot(), now, True), lambda: os.path.exists(old)),
+    ("session", lambda: m.housekeeping(sessions, [], [], m.process_snapshot(), now, True), lambda: os.path.exists(session)),
+    ("thread", lambda: m.purge_archived_threads(dict(cfg, codex_archived_days=1), now, True, str), lambda: not os.path.exists(calls)),
+]
+def rows():
+    with open(journal) as f: return sum("\\tdecided\\t" in line for line in f)
+for name, action, intact in actions:
+    assert intact(), (name, "fixture")
+    if os.path.exists(journal): os.rename(journal, journal + ".aside")
+    os.mkdir(journal)
+    try: action()
+    except m.JournalFailure as error: assert "Is a directory" in str(error), (name, error)
+    else: raise AssertionError(name + " went ahead without a decision")
+    assert intact(), (name, "changed without a decision")
+    os.rmdir(journal)
+    if os.path.exists(journal + ".aside"): os.rename(journal + ".aside", journal)
+    before = rows() if os.path.exists(journal) else 0
+    action()
+    assert not intact(), (name, "positive control")
+    assert rows() > before, (name, "no decision row")
+    print("refused-then-done", name)
+# Repacking keeps every object, so judge it by whether git ran at all.
+ran = []; native = m.run
+m.run = lambda cmd, *a, **kw: (ran.append(cmd) if "repack" in cmd else None, native(cmd, *a, **kw))[1]
+repack = lambda: m.housekeeping(cfg, [], [record], None, now, True)
+os.rename(journal, journal + ".aside"); os.mkdir(journal)
+try: repack()
+except m.JournalFailure: assert ran == []
+else: raise AssertionError("repacked without a decision")
+os.rmdir(journal); os.rename(journal + ".aside", journal); repack()
+assert len(ran) == 1; print("refused-then-done repack")
+# The journal opens, but the flush fails or a real file-size limit accepts only part of the row.
+import resource
+last = os.path.dirname(put("work/last/data"))
+retire = lambda: m.remove(m.Repo(last, "clone"), [root], [], [])
+def refused(reason):
+    try: retire()
+    except m.JournalFailure as error: assert reason in str(error), error
+    else: raise AssertionError("retired without a durable decision: " + reason)
+    assert os.path.exists(last), reason
+flush = os.fsync
+def refuse(fd): raise OSError(5, "fixture flush refused")
+os.fsync = refuse; refused("fixture flush refused"); os.fsync = flush
+limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (os.path.getsize(journal) + 40, limits[1]))
+refused("partial write")
+resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+retire(); assert not os.path.exists(last); print("refused-then-done last")
+`;
+    mkdirSync(join(fx.home, ".codex"), { recursive: true });
+    const r = spawnSync("python3", ["-I", "-B", "-c", probe, HELPER, fx.home, journalPath(fx)], {
+      encoding: "utf8", timeout: 120_000, env: { ...GIT_ENV, PATH: `${fx.bin}:${process.env.PATH}` } });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal((r.stdout.match(/refused-then-done /g) ?? []).length, 11, r.stdout);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test("W1-T10958: a published worktree and its dependency link stay when the janitor cannot record their removal", () => {
+  const fx = setup(null);
+  const gh = ghFailing();
+  try {
+    const main = clone(fx, "Remudero/main"), done = join(fx.home, "Remudero/done");
+    writeFileSync(join(main, ".gitignore"), "node_modules\n"); writeFileSync(join(main, "package.json"), "{}\n");
+    git(main, "worktree", "add", "--quiet", "-b", "done", done);
+    for (const name of [".gitignore", "package.json"]) writeFileSync(join(done, name), readFileSync(join(main, name)));
+    git(done, "add", "."); git(done, "commit", "--quiet", "-m", "published work"); git(done, "push", "--quiet", "origin", "done");
+    mkdirSync(join(fx.root, "shared-deps"));
+    symlinkSync(join(fx.root, "shared-deps"), join(done, "node_modules"));
+    age(join(fx.home, "Remudero"), 7);
+    lutimesSync(join(done, "node_modules"), new Date(Date.now() - 7 * HOUR * 1000), new Date(Date.now() - 7 * HOUR * 1000));
+    utimesSync(join(main, ".git/worktrees/done/HEAD"), new Date(Date.now() - 7 * HOUR * 1000), new Date(Date.now() - 7 * HOUR * 1000));
+    const stat = execFileSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).trim();
+    const du = execFileSync("sh", ["-c", "command -v du"], { encoding: "utf8" }).trim();
+    // Fixtures cannot backdate ctime; report the aged mtime in its place.
+    writeFileSync(join(fx.bin, "stat"), `#!/bin/bash
+case "$2" in '%m %c') shift 2; exec '${stat}' -f '%m %m' "$@" ;; '%Y %Z') shift 2; exec '${stat}' -c '%Y %Y' "$@" ;; esac
+exec '${stat}' "$@"
+`, { mode: 0o755 });
+    writeFileSync(join(fx.bin, "lsof"), '#!/bin/bash\ncase " $* " in *" -d cwd "*) exit 0 ;; esac\nexit 1\n', { mode: 0o755 });
+    const journal = join(fx.root, "decisions.tsv");
+    const breaking = `#!/bin/bash\n[ "$2" != '${done}' ] || { rm '${journal}'; mkdir '${journal}'; }\nexec '${du}' "$@"\n`;
+    writeFileSync(join(fx.bin, "du"), breaking, { mode: 0o755 });
+    cpSync(gh, fx.bin, { recursive: true });
+    const failed = janitor(fx, true);
+    assert.equal(existsSync(journal) && lstatSync(journal).isDirectory(), true, "the pass reached the removal\n" + failed.stdout);
+    assert.equal(failed.status, 2, failed.stderr + failed.stdout);
+    assert.match(failed.stderr, /REFUSE: decision log unwritable/);
+    assert.equal(existsSync(done), true, failed.stdout);
+    assert.equal(lstatSync(join(done, "node_modules")).isSymbolicLink(), true, "the dependency link is not touched either");
+    rmSync(join(fx.bin, "du")); rmSync(journal, { recursive: true });
+    const repaired = janitor(fx, true);
+    assert.equal(repaired.status, 0, repaired.stderr + repaired.stdout);
+    assert.equal(existsSync(done), false, repaired.stdout);
+    assert.match(readFileSync(journal, "utf8"), /\tdecided\tremoval_decided\tDECIDED remove worktree 7h [^\n]*Remudero\/done /);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); rmSync(join(gh, ".."), { recursive: true, force: true }); }
 });

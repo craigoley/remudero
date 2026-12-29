@@ -34,7 +34,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
   briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
-  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
+  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome, LADDER_RESULTS_REACH_MS,
 } from "./flow-remedy-gardener.js";
 import type { LedgerRecord } from "./retro.js";
 import { loadPlanForLayout } from "./plan.js";
@@ -126,8 +126,11 @@ export interface FixLaneSources extends FixLaneEvidence {
   escalate?: (escalation: Escalation) => string | null;
 }
 
-/** How far back a pass looks: a remedy's effect window. */
-export const FIX_LANE_WINDOW_MS = 14 * 24 * 3_600_000;
+/** How far back a pass prices and reports hand actions: a remedy's effect window. */
+const FIX_LANE_PRICED_MS = 14 * 24 * 3_600_000;
+/** How far back a pass reads hand actions from GitHub: every day a merged remedy's result is measured over (W1-T19791).
+ *  With the priced days alone, the first days before a merge had lost theirs by the time the week after it was over. */
+export const FIX_LANE_WINDOW_MS = LADDER_RESULTS_REACH_MS;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const FLEET_ACTOR = /remudero-fleet/i;
@@ -663,12 +666,16 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
 }
 
 /** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. An event recorded
- *  after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event. */
+ *  after its PR ended blocked nothing. GitHub's word that a PR ended is the last one. With only the ledger's, a PR the sweep
+ *  read again after the event was reopened. OBSERVED 2026-12-28: a sweep pass still held a PR six minutes after its close, and
+ *  the row it wrote then charged a stand-down on the closed PR up to the time of reading. */
 function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
-  const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
-  const reopened = outcomes.get(e.pr)?.state === "open" || (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at);
+  const outcome = outcomes.get(e.pr), outcomeAt = Date.parse(outcome?.at ?? "");
+  const endedOnGitHub = outcome !== undefined && outcome.state !== "open" && Number.isFinite(outcomeAt) ? outcomeAt : undefined;
+  const ended = endedOnGitHub ?? terminal.get(e.pr);
+  const reopened = outcome?.state === "open" || (endedOnGitHub === undefined && (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at));
   if (ended !== undefined && ended < e.at && !reopened) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
@@ -698,7 +705,14 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const sweeps = sweepRowsByPr(records.filter(r => r.step === "sweep.disposed" && Number(r.pr_number) > 0 && Number.isFinite(tsOf(r))).sort((a, b) => tsOf(a) - tsOf(b)));
   const byClass = new Map<string, number>();
   const read = interventions.ok ? [...interventions.interventions].filter(i => Number.isFinite(Date.parse(i.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : [];
-  const classified = read.map(i => ({ i, ...interventionCauseOf(events, sweeps, i) }));
+  const everyAction = read.map(i => ({ i, at: Date.parse(i.at), ...interventionCauseOf(events, sweeps, i) }));
+  const pricedFrom = now - FIX_LANE_PRICED_MS;
+  const classified = everyAction.filter(({ at }) => at >= pricedFrom);
+  // The older ones count where a recent one would, at their charge's start, but only in the results of merged remedies.
+  const earlierCharges = everyAction.filter(({ i, at }) => at < pricedFrom && i.kind !== HAND_BUILD_ACTION).map(({ i, at, cause, key }) => {
+    const start = cause?.at ?? at, end = cause ? start : Math.min(Math.max(start, terminal.get(i.pr) ?? start), now);
+    return { key, start, end, hours: (end - start) / HOUR + OPERATOR_INTERVENTION_HOURS };
+  });
   // W1-T12836: a hand build answers a BUILD run the fleet ended, not a fix-lane defect, so it is recorded and never priced here.
   const list = classified.filter(({ i }) => i.kind !== HAND_BUILD_ACTION);
   const episodes: Episode[] = [];
@@ -736,7 +750,8 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const thresholds = markEligibility(blocked, now);
   episodes.push(...blocked.filter(e => e.eligible));
   const inventory = ladderOf(FIX_LANE_LADDER, episodes, records, tasks, now, thresholds);
-  return { ...inventory, interventions: { read: interventions, byClass, total: list.length, fresh } };
+  // Hand actions that could not be read are unknown, not zero, so no remedy is judged on this pass.
+  return { ...inventory, earlierCharges, ...(interventions.ok ? {} : { remedies: [] }), interventions: { read: interventions, byClass, total: list.length, fresh } };
 }
 
 /** The `target` a PR-surface intervention row carries: the PR, and the commit or event it was read from. */
@@ -960,7 +975,7 @@ const PROMPT_SCORING_INTERVAL = 7 * DAY;
 function promptLessonTranscripts(deps: GardenerDeps, records: readonly LedgerRecord[], now: number) {
   const window = records.filter(row => {
     const ts = Date.parse(row.ts ?? "");
-    return ts >= now - FIX_LANE_WINDOW_MS && ts <= now;
+    return ts >= now - FIX_LANE_PRICED_MS && ts <= now;
   });
   let taskTypes: Map<string, string> | undefined;
   return fixTranscriptsFromLedger(window, id => {
@@ -992,7 +1007,7 @@ function tendFixPromptLessons(deps: GardenerDeps, repo: string, records: readonl
   let lastScoredAt = state.lastScoredAt;
   const due = lastScoredAt === null || now - Date.parse(lastScoredAt) >= PROMPT_SCORING_INTERVAL;
   const hasReplay = due && records.some(row => row.step === "fix.commit_refused" && typeof row.reason === "string" &&
-    fixRefusalLesson(row.reason) !== undefined && tsOf(row) >= now - FIX_LANE_WINDOW_MS && tsOf(row) <= now);
+    fixRefusalLesson(row.reason) !== undefined && tsOf(row) >= now - FIX_LANE_PRICED_MS && tsOf(row) <= now);
   let replay: FixTranscript[] = [];
   if (hasReplay) {
     try {
@@ -1007,7 +1022,7 @@ function tendFixPromptLessons(deps: GardenerDeps, repo: string, records: readonl
   }
   if (replay.some(t => t.commitRefusedReason !== "unclassified")) {
     lastScoredAt = at;
-    const expiresAt = fixedClock(now + FIX_LANE_WINDOW_MS).iso();
+    const expiresAt = fixedClock(now + FIX_LANE_PRICED_MS).iso();
     for (const model of new Set(replay.map(t => t.model))) {
       const prior = lessons.filter(entry => entry.promotion.scope.repo === repo && entry.promotion.scope.model === model);
       if (prior.some(({ promotion }) => ["canary", "observing", "promoted"].includes(promotion.state))) continue;

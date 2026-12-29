@@ -941,12 +941,14 @@ interface SelectorShadowChecks {
   reattributed: Record<string, { at: number; reasons: Record<string, SelectorShadowUnattributedReasonStored> }>;
   /** Each repair-checked run's files today's selector selects in every arm that missed them. */
   repaired: Record<string, { at: number; files: string[] }>;
+  /** Definitively unresolved heads, kept with their miss rather than retried after the answer TTL. */
+  unresolvedBases: Record<string, string>;
 }
 type SelectorShadowUnattributedReasonStored = NonNullable<SelectorShadowFailure["unattributed"]>;
 
-/** The kept answers younger than the TTL; an unreadable file is an empty one, so every run is asked again. */
+/** Fresh check answers and durable unresolved-base reasons; an unreadable file makes every run eligible again. */
 function readSelectorShadowChecks(deps: GardenerDeps, nowMs: number): SelectorShadowChecks {
-  const empty: SelectorShadowChecks = { reattributed: {}, repaired: {} };
+  const empty: SelectorShadowChecks = { reattributed: {}, repaired: {}, unresolvedBases: {} };
   const fresh = (at: unknown): at is number => typeof at === "number" && at <= nowMs && nowMs - at < SELECTOR_SHADOW_CHECK_TTL_MS;
   try {
     const raw = readFileIfExists(join(deps.stateDir, SELECTOR_SHADOW_CHECKS_FILE));
@@ -963,6 +965,9 @@ function readSelectorShadowChecks(deps: GardenerDeps, nowMs: number): SelectorSh
     for (const [id, entry] of Object.entries(parsed.repaired ?? {})) {
       const files = entry?.files;
       if (fresh(entry?.at) && Array.isArray(files) && files.every((f) => typeof f === "string")) checks.repaired[id] = { at: entry.at, files };
+    }
+    for (const [id, reason] of Object.entries(parsed.unresolvedBases ?? {})) {
+      if (typeof reason === "string" && reason !== "") checks.unresolvedBases[id] = reason;
     }
     return checks;
   } catch (error) {
@@ -983,7 +988,7 @@ function writeSelectorShadowChecks(deps: GardenerDeps, checks: SelectorShadowChe
     Object.fromEntries(Object.entries(entries).filter(([id]) => all.has(Number(id))));
   try {
     writeAtomic(join(deps.stateDir, SELECTOR_SHADOW_CHECKS_FILE),
-      JSON.stringify({ reattributed: held(checks.reattributed), repaired: held(checks.repaired) }) + "\n");
+      JSON.stringify({ reattributed: held(checks.reattributed), repaired: held(checks.repaired), unresolvedBases: held(checks.unresolvedBases) }) + "\n");
   } catch (error) {
     deps.log("selector-shadow.checks_unwritten", { error: errorText(error) });
   }
@@ -1265,7 +1270,7 @@ export function selectorShadowRepairedObservation(
 /** Operator decision 2026-11-03: a stored miss stops counting only when today's selector, re-run on that
  *  run's own diff, selects the file. Bounded per pass; an unanswerable check leaves the miss charged. */
 async function repairSelectorShadowMisses(
-  deps: GardenerDeps, selector: SelectorShadowPassSelector, all: Map<number, SelectorShadowObservation>,
+  deps: GardenerDeps, replay: SelectorShadowReplay, selector: SelectorShadowPassSelector, all: Map<number, SelectorShadowObservation>,
   checks: SelectorShadowChecks, nowMs: number,
 ): Promise<number> {
   const isCharged = (o: SelectorShadowObservation): boolean => o.failures.some((f) =>
@@ -1282,7 +1287,8 @@ async function repairSelectorShadowMisses(
     all.set(observation.runId, again);
     repaired += 1;
   }
-  const charged = [...all.values()].filter((o) => isCharged(o) && checks.repaired[String(o.runId)] === undefined)
+  const charged = [...all.values()].filter((o) => isCharged(o) && checks.repaired[String(o.runId)] === undefined &&
+    checks.unresolvedBases[String(o.runId)] === undefined)
     .slice(0, SELECTOR_SHADOW_REATTRIBUTE_PER_PASS);
   {
     for (const observation of charged) {
@@ -1290,6 +1296,16 @@ async function repairSelectorShadowMisses(
         ...(observation.baseSha === undefined ? {} : { baseSha: observation.baseSha }),
         ...(observation.prNumber === undefined ? {} : { prNumber: observation.prNumber }) };
       try {
+        if (run.baseSha === undefined) {
+          const resolved = await resolveSelectorShadowPullFromHead(replay.owner, replay.repo, run.headSha, replay.readJson);
+          if ("reason" in resolved) {
+            checks.unresolvedBases[String(observation.runId)] = resolved.reason;
+            deps.log("selector-shadow.repair_unchecked", { ci_run_id: observation.runId, reason: resolved.reason });
+            continue;
+          }
+          run.baseSha = resolved.baseSha;
+          run.prNumber = resolved.prNumber;
+        }
         const today = await selector.selectAtMain(run, observation.failures.map((f) => f.file));
         const again = selectorShadowRepairedObservation(observation, today.record);
         const files = again.failures.filter((f, i) => f.unattributed !== observation.failures[i]?.unattributed).map((f) => f.file);
@@ -1369,7 +1385,7 @@ async function accumulateSelectorShadow(
         replayPass = { error: errorText(error) };
       }
       // After the replay, so a miss it just stored is asked about today's selector in the same pass.
-      repaired = await repairSelectorShadowMisses(deps, selector, all, checks, nowMs);
+      repaired = await repairSelectorShadowMisses(deps, replay, selector, all, checks, nowMs);
     } finally {
       await selector.dispose();
     }
