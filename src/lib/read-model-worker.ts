@@ -1759,6 +1759,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       reader?.close();
     }
   }
+  /** The lanes' owner reads readiness from the status body while the heavy lane sleeps, so one slow build never sends it there. */
+  const staysFast = (unit: ViewUnit): boolean => unit.view.name === READ_MODEL_STATUS_VIEW;
   let costReadError: string | undefined;
   function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
@@ -1777,7 +1779,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         if (isRunCount(saved.healthyRun)) unit.healthyRun = saved.healthyRun;
         if (saved.raisedRun === true) unit.raisedRun = true;
         unit.restoredColdCost = true;
-        unit.heavy = Math.max(saved.costMs, saved.coldCostMs ?? 0) > soloMs;
+        unit.heavy = !staysFast(unit) && Math.max(saved.costMs, saved.coldCostMs ?? 0) > soloMs;
         unit.storedCost = raw;
         unit.storedCostIno = slots[0]?.ino;
         if (opts.lane === "fast" && unit.heavy) opts.post({ type: "view_lane", view: unit.view.name,
@@ -2289,7 +2291,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       unit.startedAt = undefined;
       unit.peakMs = undefined;
     }
-    if (opts.lane && ready && yielded > 0 && laneCostMs > soloMs !== (opts.lane === "heavy")) {
+    if (opts.lane && !staysFast(unit) && ready && yielded > 0 && laneCostMs > soloMs !== (opts.lane === "heavy")) {
       unit.heavy = opts.lane === "fast";
       opts.post({ type: "view_lane", ...named, heavy: unit.heavy, dueAt: unit.dueAt, costMs: peakMs,
         ...(unit.coldCostMs === undefined ? {} : { coldCostMs: unit.coldCostMs }), ...(unit.stopped ? { stopped: true as const } : {}) });

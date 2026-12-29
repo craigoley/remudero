@@ -38,6 +38,7 @@ function requiredReview(t: TestContext, {
       const options = reviewOptionsFromFlags(flags);
       assert.equal(options.executionMode, "semantic");
       assert.equal(options.judgeAtOwnStart, true);
+      assert.equal(options.askedByFixPid, process.pid, "the child is told which process holds the branch for it");
       const postedHead = publication === "other-head" ? otherHead : headSha;
       if (publication !== "absent") appendLedger(ledgerPath, {
         run_id: "review-PR7-1", task_id: "PR-7", step: "review.posted", context: REVIEW_CONTEXT,

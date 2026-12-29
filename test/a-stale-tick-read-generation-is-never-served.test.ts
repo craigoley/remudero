@@ -26,12 +26,12 @@ function harness(nowMs: number) {
   let clockMs = nowMs;
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const published = freezeReadGeneration<ReadGeneration<Facts>>({ generation: 1, source: "worker",
-    publishedAtMs: PUBLISHED_AT_MS, facts: { openPrs: [9162, 9166] } });
+    readStartedAtMs: PUBLISHED_AT_MS, facts: { openPrs: [9162, 9166] } });
   const reads: number[] = [];
   let generation = 1;
   const read = async (input: { openPrs: number[] }): Promise<ReadGeneration<Facts>> => {
     reads.push(clockMs);
-    return freezeReadGeneration({ generation: ++generation, source: "worker", publishedAtMs: clockMs, facts: input });
+    return freezeReadGeneration({ generation: ++generation, source: "worker", readStartedAtMs: clockMs, facts: input });
   };
   const bound = { clock: clockFromMillisFn(() => clockMs), log: (step: string, extra?: Record<string, unknown>) => {
     rows.push({ step, extra });
@@ -72,13 +72,26 @@ test("an aged generation with no read plane leaves the consumer on its own live 
 
 test("the default bound reads the real clock, so a generation stamped an hour ago is refused", async () => {
   const published = freezeReadGeneration<ReadGeneration<Facts>>({ generation: 4, source: "inline",
-    publishedAtMs: Date.now() - HOUR_MS, facts: { openPrs: [1] } });
+    readStartedAtMs: Date.now() - HOUR_MS, facts: { openPrs: [1] } });
   assert.equal(freshReadGeneration(published, { consumer: "refresh_merged" }), undefined);
   assert.equal(freshReadGeneration(undefined, { consumer: "refresh_merged" }), undefined);
-  const fresh = { ...published, publishedAtMs: Date.now() };
+  const fresh = { ...published, readStartedAtMs: Date.now() };
   assert.equal(freshReadGeneration(fresh, { consumer: "refresh_merged" }), fresh);
   const served = await onePassPerGeneration(() => fresh, undefined, () => ({}))();
   assert.equal(served, fresh.facts);
+});
+
+test("W1-T16939 criterion 3: a generation is aged from its settle time when present and from its read start when not", () => {
+  const h = harness(PUBLISHED_AT_MS + TICK_READ_MAX_AGE_MS);
+  const settled = { ...h.published, settledAtMs: PUBLISHED_AT_MS + 1 };
+  const bound = { consumer: "full_sweep", clock: h.bound.clock };
+
+  assert.equal(freshReadGeneration(h.published, bound), h.published, "the read without a settle stamp is at the age limit");
+  h.setNow(PUBLISHED_AT_MS + TICK_READ_MAX_AGE_MS + 1);
+  assert.equal(freshReadGeneration(settled, bound), settled, "the settled read is at the age limit");
+  assert.equal(freshReadGeneration(h.published, bound), undefined, "the read without a settle stamp is past the age limit");
+  h.setNow(PUBLISHED_AT_MS + TICK_READ_MAX_AGE_MS + 2);
+  assert.equal(freshReadGeneration(settled, bound), undefined, "the settled read is now past the age limit");
 });
 
 test("the read plane stamps each generation with the instant its read began, worker and inline alike", async () => {
@@ -92,9 +105,9 @@ test("the read plane stamps each generation with the instant its read began, wor
   try {
     const first = await plane.read({ n: 1 });
     assert.equal(first.source, "inline");
-    assert.equal(first.publishedAtMs, PUBLISHED_AT_MS + 1_000, "the inline read's own start, not the failed attempt's");
+    assert.equal(first.readStartedAtMs, PUBLISHED_AT_MS + 1_000, "the inline read's own start, not the failed attempt's");
     const second = await plane.read({ n: 2 });
-    assert.equal(second.publishedAtMs, PUBLISHED_AT_MS + 62_000);
+    assert.equal(second.readStartedAtMs, PUBLISHED_AT_MS + 62_000);
     assert.ok(Object.isFrozen(second));
   } finally { await plane.stop(); }
   const worker = startReadPlane({
@@ -109,7 +122,8 @@ test("the read plane stamps each generation with the instant its read began, wor
     clockMs = PUBLISHED_AT_MS + HOUR_MS;
     const read = await worker.read({ n: 3 });
     assert.equal(read.source, "worker");
-    assert.equal(read.publishedAtMs, PUBLISHED_AT_MS + HOUR_MS);
+    assert.equal(read.readStartedAtMs, PUBLISHED_AT_MS + HOUR_MS);
+    assert.equal("publishedAtMs" in read, false);
   } finally { await worker.stop(); }
 });
 
