@@ -131,7 +131,7 @@ function scanTest(file: string, source: string): Finding[] {
 }
 
 function census(root: string): { files: string[]; findings: Finding[] } {
-  const files = execFileSync("git", ["ls-files", "-z", "test", ".github/workflows"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+  const files = execFileSync("git", ["ls-files", "-z", "test", ".github/workflows"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(Boolean);
   const findings: Finding[] = [];
   for (const file of files) {
     if (!(file.startsWith("test/") ? /\.[cm]?ts$/ : /\.ya?ml$/).test(file)) continue;

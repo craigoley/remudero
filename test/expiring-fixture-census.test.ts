@@ -625,7 +625,7 @@ test("W1-T3272: main returns a blocking exit code when its census reports an exp
 
 /** The real test corpus, read the way the CLI reads it. */
 function realTestFiles(): string[] {
-  return execFileSync("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  return execFileSync("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean);
 }
 
 test("W1-T3272: a report NAMES the already-expired population, which is state rather than a transition", () => {

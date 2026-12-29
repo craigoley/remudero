@@ -533,9 +533,8 @@ export function providerWindowConsumption(
   if (before.provider !== after.provider) {
     return { provider: before.provider, percentConsumed: null, reason: "provider-mismatch" };
   }
-  // W1-T2828: refuse known cross-account subtraction. TRAP: name + resetsAt can match across
-  // accounts sharing a weekly reset, falsely attributing their delta to one worker.
-  // An absent label proves no mismatch; unlabeled hosts must still attribute ordinary spend.
+  // W1-T2828: reject cross-account deltas: name + resetsAt can match accounts sharing a reset.
+  // Missing labels prove no mismatch; unlabeled hosts still attribute spend.
   if (
     before.accountLabel !== undefined &&
     after.accountLabel !== undefined &&
@@ -968,8 +967,7 @@ export function claudeCapacityFromUsage(
   return {
     provider: "claude",
     readable: true,
-    // Same shape as the Codex path's own label (capacityFromBucket), so a reader comparing two
-    // rows never has to know which provider produced which format.
+    // Match capacityFromBucket's Codex label so readers can compare providers.
     ...(accountLabel ? { accountLabel } : {}),
     windows: [
       { name: "session (5h)", usedPercent: snapshot.session.percentUsed, resetsAt: snapshot.session.resetsAt },
@@ -1055,8 +1053,7 @@ const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
   frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
 };
 const SAFE_CODEX_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
-// Same deployment-id grammar as Codex. The Azure deployment id reaches a URL path, so accepting
-// a broader string would make a configuration typo an outbound-target bug.
+// Use Codex's deployment-id grammar: Azure embeds it in a URL, so typos could change the target.
 const SAFE_OPENWEIGHT_MODEL_ID = SAFE_CODEX_MODEL_ID;
 const SAFE_CODEX_MODEL_LABEL = /^[A-Za-z0-9][A-Za-z0-9 ._()+:@-]{0,95}$/;
 const SAFE_CODEX_EFFORT = /^[a-z][a-z0-9-]{0,31}$/;
@@ -1174,9 +1171,8 @@ export function openWeightCandidatesForCapability(
   tier: CodexModelTier,
   requestedEffort: string | undefined,
 ): string[] {
-  // W1-T3607: `cash` is canonical; `openweight` is read only as a fallback for a caller that built a
-  // CapabilityLadder-shaped object directly (mounts.ts's loader already mirrors both, so this only
-  // matters for a table that bypassed it).
+  // W1-T3607: prefer canonical `cash`; `openweight` supports direct CapabilityLadder callers.
+  // mounts.ts already mirrors both fields.
   const byEffort = capabilities?.cash?.[tier] ?? capabilities?.openweight?.[tier];
   if (!byEffort) return FALLBACK_OPENWEIGHT_MODELS[tier];
   return (requestedEffort && byEffort[requestedEffort]) || byEffort.medium || FALLBACK_OPENWEIGHT_MODELS[tier];
@@ -1201,13 +1197,10 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   "claude-haiku-5-5": { totalTokens: 1_000_000, readAt: "2026-10-07" },
   "gpt-oss-120b": { totalTokens: 131_072, readAt: "2026-09-15" },
   "gpt-5-nano": { totalTokens: 272_000, readAt: "2026-09-15" },
-  // A DELIBERATE FLOOR, NOT A MEASURED CEILING. Microsoft's published gpt-5.6 rates are
-  // labelled "short context" and disclose neither the window nor a long-context rate, and the
-  // account's per-request TPM ceiling refuses an oversized probe before the model can answer one.
-  // So the window is recorded LOW on purpose: a request above it refuses pre-transport rather than
-  // silently entering a tier whose price is unknown, which is the direction that keeps
-  // `dailyCapUsd` honest. Raise it only when a long-context rate has been read AND priced.
-  // Azure's 922K input limit is lower than the combined window; reserve 8K for output.
+  // Deliberately low floor: gpt-5.6's published "short context" rates disclose neither window nor
+  // long-context price; per-request TPM blocks oversized probes. Refuse above this floor before
+  // transport to protect `dailyCapUsd`; raise only after reading and pricing a long-context rate.
+  // Azure limits input to 922K; reserve 8K for output.
   "gpt-6-luna": { totalTokens: 922_000, readAt: "2026-09-24" },
   "gpt-6.1-sol": { totalTokens: 922_000, readAt: "2026-10-02" },
   // Microsoft Learn, models sold directly by Azure (updated 2026-11-24): 1,050,000 total, 922,000 input,
@@ -1531,8 +1524,7 @@ export function selectOpenWeightModel(
   });
   const model = holds[0];
   if (!model) throw new OpenWeightRequestTooLargeError({ estimatedTokens, capability, considered: safe, learnedLimit });
-  // The tail is every OTHER candidate that also holds this prompt — the fit gate has already
-  // removed the ones that cannot, so a caller walking this list can never widen the context rule.
+  // The tail contains only other fitting candidates; walking it cannot widen the context rule.
   return { model, effort: requestedEffort ?? "default", capability, estimatedTokens, alternatives: holds.slice(1),
     ...(capacityShortfalls.length > 0 ? { capacityShortfalls } : {}) };
 }
@@ -2195,10 +2187,8 @@ export async function readCodexRuntimeWithTimeoutHedge(
 ): Promise<CodexRuntimeResult> {
   const timeoutMs = deps.timeoutMs ?? 10_000;
   const hedgeDelayMs = codexCapacityHedgeDelay(timeoutMs);
-  // The primary installs its timeout while it constructs the app-server exchange. Schedule the
-  // hedge from before that setup, not after it returns: synchronous setup work (notably coverage
-  // instrumentation) must not consume the hedge's entire head start and let the primary timeout
-  // settle first.
+  // Schedule the hedge before app-server setup installs the primary timeout: synchronous work
+  // (notably coverage instrumentation) must not consume its head start and let that timeout win.
   const primaryStartedAt = deps.clock.now();
   const primaryAbort = new AbortController();
   let primaryHedgeEligible = true;
@@ -2319,8 +2309,7 @@ export function readCodexRuntimeOffThread(
   return new Promise((resolve) => {
     let probe: Worker;
     try {
-      // W1-T12516: the preload is THIS harness install's tsx, resolved from this module. A bare
-      // `tsx` resolves from the process cwd, which is the target checkout, and that may carry no tsx.
+      // W1-T12516: resolve this harness's tsx; the target checkout cwd may have none.
       const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
       probe = workerFactory(new URL("./codex-capacity-probe.mjs", import.meta.url), {
         name: threadName("codexProbe"), workerData: { bin, codexHome: codexHome(config), timeoutMs },

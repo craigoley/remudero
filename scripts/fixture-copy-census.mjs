@@ -250,7 +250,7 @@ export function countFixtureCopies(root) {
   const testDir = join(root, "test");
   const inspected = listFixtureCopyFiles(root);
   if (existsSync(join(root, ".git"))) {
-    const tracked = execFileSync("git", ["ls-files", "-z", "--", ":(glob)test/**/*.test.ts"], { cwd: root, encoding: "utf8" })
+    const tracked = execFileSync("git", ["ls-files", "-z", "--", ":(glob)test/**/*.test.ts"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
       .split("\0")
       .filter((p) => p && !p.startsWith("test/fixtures/") && !p.endsWith(`/${FIXTURE_COPY_CENSUS_FILENAME}`))
       .map((p) => p.slice("test/".length))

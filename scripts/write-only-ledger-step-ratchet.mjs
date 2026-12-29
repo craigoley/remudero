@@ -22,8 +22,11 @@
 //
 // FALSIFIER: test/ci/gates/a-new-ledger-step-nothing-reads-fails-ci.test.ts.
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parseSync } from "@swc/core";
 // By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
@@ -336,6 +339,99 @@ function analyzeFile({ path, text }) {
   return rec;
 }
 
+/** The parts of an expression the scan looks at once its file is analyzed, as plain data; any other part keeps its type alone. */
+function kept(node) {
+  if (!node) return node;
+  const { type } = node;
+  const items = (list) => list?.map((item) => (item ? { expression: kept(item.expression) } : null));
+  if (WRAPPERS.has(type)) return { type, expression: kept(node.expression) };
+  switch (type) {
+    case "Identifier": return { type, value: node.value, ctxt: node.ctxt };
+    case "StringLiteral": return { type, value: node.value };
+    case "RegExpLiteral": return { type, pattern: node.pattern };
+    case "TemplateLiteral": return { type, quasis: node.quasis.map(({ cooked }) => ({ cooked })), expressions: node.expressions.map(kept) };
+    case "BinaryExpression": return { type, operator: node.operator, left: kept(node.left), right: kept(node.right) };
+    case "ConditionalExpression": return { type, consequent: kept(node.consequent), alternate: kept(node.alternate) };
+    case "ArrayExpression": return { type, elements: items(node.elements) };
+    case "NewExpression":
+    case "CallExpression": return { type, callee: kept(node.callee), arguments: items(node.arguments) };
+    case "MemberExpression": return { type, object: kept(node.object), property: kept(node.property) };
+    case "Computed": return { type, expression: kept(node.expression) };
+    case "OptionalChainingExpression": return { type, base: kept(node.base) };
+    default: return { type };
+  }
+}
+
+/** What one file's text says, as plain data that JSON carries unchanged: it depends on the path, the text and this script. */
+function fileFacts(source) {
+  const rec = analyzeFile(source);
+  const entries = (map) => [...map].map(([key, expr]) => [key, kept(expr)]);
+  return {
+    path: rec.path, bindings: entries(rec.bindings), exports: entries(rec.exports), imports: [...rec.imports],
+    destructured: [...rec.destructured], functions: [...rec.functions], topFunctions: [...rec.topFunctions], params: [...rec.params],
+    // A call that is handed nothing static passes no step on, and an argument that is not static is only a place in the list.
+    calls: rec.calls.filter(({ args }) => args.some((arg) => !arg.spread && isStatic(arg.expression))).map(({ callee, args }) => ({
+      callee: kept(callee), args: args.map((arg) => (arg.spread ? { spread: true } : { expression: isStatic(arg.expression) ? kept(arg.expression) : null })),
+    })),
+    emits: rec.emits.map(([shape, expr]) => [shape === STEP_RE, kept(expr)]),
+    reads: rec.reads.map(([mode, expr, arg]) => [mode, kept(expr), kept(arg) ?? null]),
+  };
+}
+
+/** The record the scan works on: a fresh one each time, because the scan adds to it. */
+function recordOf(facts) {
+  return {
+    path: facts.path, bindings: new Map(facts.bindings), exports: new Map(facts.exports), imports: new Map(facts.imports),
+    destructured: new Map(facts.destructured), functions: new Set(facts.functions), topFunctions: new Map(facts.topFunctions),
+    params: new Map(facts.params), calls: facts.calls, emits: facts.emits.map(([bare, expr]) => [bare ? STEP_RE : DOTTED_STEP_RE, expr]),
+    reads: facts.reads, lits: new Set(), prefixes: new Set(), suffixes: new Set(),
+  };
+}
+
+const sha256 = (...parts) => parts.reduce((hash, part) => hash.update(part), createHash("sha256")).digest("hex");
+const factsKey = ({ path, text }) => sha256(path, "\0", text);
+
+/** This script's own text and its parser's version: facts another scanner wrote are never read. */
+export function scannerVersion(script = readFileSync(fileURLToPath(import.meta.url))) {
+  return sha256(script, "\0", createRequire(import.meta.url)("@swc/core/package.json").version);
+}
+
+/**
+ * W1-T19878: the facts file, or null when it is missing, damaged or another scanner's; null means every file is parsed.
+ * Its first line names the scanner and the digest of all that follows, one `<key> <facts>` line for each file.
+ */
+export function readFacts(file) {
+  let bytes;
+  try {
+    bytes = readFileSync(file);
+  } catch {
+    return null; // Reason: no file to read and one that can't be read have the same remedy, the full scan.
+  }
+  const eol = bytes.indexOf(10);
+  const body = bytes.subarray(eol + 1);
+  if (eol < 0 || bytes.toString("utf8", 0, eol) !== `${scannerVersion()} ${sha256(body)}`) return null;
+  return new Map(body.toString("utf8").split("\n").filter(Boolean).map((line) => [line.slice(0, 64), line.slice(65)]));
+}
+
+/** Write the facts of `sources` to `file`, whole or not at all; a file `known` already holds is not parsed again. */
+export function writeFacts(file, sources, known = null) {
+  let parsed = 0;
+  const lines = sources.filter(({ path }) => !REGISTRY_FILES.has(path)).map((source) => {
+    const key = factsKey(source);
+    const facts = known?.get(key) ?? (parsed++, JSON.stringify(fileFacts(source)));
+    return `${key} ${facts}\n`;
+  });
+  const body = lines.join("");
+  const part = `${file}.part-${process.pid}`;
+  try {
+    writeFileSync(part, `${scannerVersion()} ${sha256(body)}\n${body}`, { mode: 0o644 });
+    renameSync(part, file);
+  } finally {
+    rmSync(part, { force: true });
+  }
+  return { files: lines.length, parsed };
+}
+
 function readValue(mode, value, rec) {
   if (mode === "raw") {
     const text = typeof value === "string" ? value : value.pattern;
@@ -362,10 +458,14 @@ function readValue(mode, value, rec) {
 
 /**
  * Every step `sources` emit, each one's readers outside its writer files, and the write-only steps.
- * `sources` is `[{ path, text }]` and the ledger step registry is excluded.
+ * `sources` is `[{ path, text }]` and the ledger step registry is excluded. `known` is {@link readFacts}'s answer: a file it
+ * holds is not parsed, and every step is still decided here from all the files.
  */
-export function scanLedgerSteps(sources) {
-  const recs = sources.filter(({ path }) => !REGISTRY_FILES.has(path)).map(analyzeFile);
+export function scanLedgerSteps(sources, known = null) {
+  const recs = sources.filter(({ path }) => !REGISTRY_FILES.has(path)).map((source) => {
+    const line = known?.get(factsKey(source));
+    return recordOf(line === undefined ? fileFacts(source) : JSON.parse(line));
+  });
   const byPath = new Map(recs.map((rec) => [rec.path, rec]));
   const declarers = new Map();
   for (const rec of recs) {
@@ -644,11 +744,19 @@ export function main(argv, { log = console.log } = {}) {
   try {
     const { values } = parseArgs({
       args: argv,
-      options: { root: { type: "string", default: "." }, base: { type: "string", default: DEFAULT_BASE_REF }, baseline: { type: "string", default: BASELINE_PATH } },
+      options: { root: { type: "string", default: "." }, base: { type: "string", default: DEFAULT_BASE_REF }, baseline: { type: "string", default: BASELINE_PATH },
+        facts: { type: "string" }, "write-facts": { type: "string" } },
     });
     const root = resolve(values.root);
+    const known = values.facts ? readFacts(resolve(values.facts)) : null;
+    if (values["write-facts"]) {
+      // From the disk, without git: a repository's own config can name a command that git runs.
+      const listed = readdirSync(join(root, "src"), { recursive: true }).map((name) => `src/${name.replaceAll("\\", "/")}`).filter((p) => SOURCE_RE.test(p)).sort();
+      log(JSON.stringify(writeFacts(resolve(values["write-facts"]), listed.map((path) => ({ path, text: readText(join(root, path), path) })), known)));
+      return 0;
+    }
     const paths = gitText(root, ["ls-files", "-z", "--", "src"], "cannot list src/").split("\0").filter((p) => SOURCE_RE.test(p));
-    const scan = scanLedgerSteps(paths.map((path) => ({ path, text: readText(join(root, path), path) })));
+    const scan = scanLedgerSteps(paths.map((path) => ({ path, text: readText(join(root, path), path) })), known);
     if (scan.emitted.size === 0) {
       log(`${GATE}: REFUSING — the scan found no emitted ledger step in src/; a zero is a census that stopped seeing its corpus, not a clean sheet.`);
       return 2;
@@ -670,7 +778,7 @@ export function main(argv, { log = console.log } = {}) {
     // edits not committed yet leave HEAD at the base, so they are asked for too; the scan above already read them.
     const beyondBase = () => mergeBase !== head || git(["diff", "--quiet", "HEAD", "--", "src", values.baseline], { cwd: root }).status !== 0;
     if (baseBaseline === null || (verdict.unrecorded.length + verdict.stale.length > 0 && beyondBase())) {
-      const baseWriteOnly = scanLedgerSteps(readTreeSources(root, mergeBase)).writeOnly;
+      const baseWriteOnly = scanLedgerSteps(readTreeSources(root, mergeBase), known).writeOnly;
       verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
     }
     log(formatReport({ scan, verdict, baselinePath: values.baseline, base: baseBaseline === null ? null : mergeBase }));
