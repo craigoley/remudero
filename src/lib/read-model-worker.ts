@@ -3010,7 +3010,7 @@ export function threadViews(opts: {
   // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
   const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
-  // When each view's last comparison turn began, and the heavy threads whose time ended but that have not exited yet.
+  // When each view's last comparison turn began, and the threads of ended turns that have not exited yet.
   const turnAt = new Map<string, number>(), leaving = new Set<Worker>();
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
@@ -3219,7 +3219,7 @@ export function threadViews(opts: {
     const limitMs = wake?.rebuild ? READ_MODEL_HEAVY_IDLE_MS : READ_MODEL_COMPARE_AWAKE_MS;
     if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= limitMs) return void measure(running, wake);
     if (!wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
-    leaving.add(running); // before the turn's last reading: the same watch looks for the next turn
+    if (comparison) leaving.add(running); // only a turn's thread: the next turn can follow it in the same watch
     Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined, wokeFor: undefined });
     const row = { lane: heavy.name, idleMs, units: heavyUnits.size };
     handed.clear();
