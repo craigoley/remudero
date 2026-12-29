@@ -2381,7 +2381,8 @@ export async function readClaudeProviderCapacity(
 /** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
  * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
  * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
-function capabilityTableSearchPaths(cwd: string, installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))))): string[] {
+const INSTALL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+function capabilityTableSearchPaths(cwd: string, installRoot = INSTALL_ROOT): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
@@ -3029,7 +3030,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   const providers = args.mountProvider
     ? [args.mountProvider]
     : routingPolicy.routableProviders.filter((provider) => provider !== "cash");
-  const capabilities = resolveWorkerCapabilities(args.cwd);
+  // A pinned reviewer's checkout is the code under review, often months old, so its table can miss the pinned model: the running code's table routes.
+  const capabilities = args.sandboxIntent === "disposable-review" && args.mountProvider !== undefined
+    ? resolveWorkerCapabilities(INSTALL_ROOT) ?? resolveWorkerCapabilities(args.cwd) : resolveWorkerCapabilities(args.cwd);
   const trialRoute = routeModelTrial({ taskId: args.taskId, model: args.model, workerClass: workerClassOf(args), capabilities,
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
