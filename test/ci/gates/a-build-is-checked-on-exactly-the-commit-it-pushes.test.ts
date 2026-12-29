@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "#src/lib/left-out-files.js";
+import { leftOutFilesAProofNeeds, leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "#src/lib/left-out-files.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { defaultProofRunnerAsync, failingWithoutLeftOutFiles } from "#src/lib/pr-open.js";
 import { renderPreopenGatePrompt, withFiledProofCheck, type PreopenGateResult } from "#src/lib/preopen-gate.js";
@@ -98,6 +98,7 @@ async function build(t: TestContext, opts: { proof?: string; isNew?: boolean } =
         : { status: 1, stdout: "verdict:    no-match" };
     },
     prOpenRefusalIssues: { create: () => "", list: () => [] },
+    implementScopeAmendment: () => ({ kind: "refused", reason: "fixture", detail: "the record is not amended here" }),
     prCreateExec: (_command: string, args: string[]) => { created.push(args); afterOpen = readFileSync(join(worktree, LEFT_OUT), "utf8"); return ""; },
   } as unknown as Parameters<typeof runTask>[1]));
   const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
@@ -265,4 +266,23 @@ test("W1-T18788: a proof of a file that is not there fails only when the commit 
   assert.equal(await failingWithoutLeftOutFiles(async () => stopped, () => [LEFT_OUT])(PROOF, undefined, repo.dir), stopped);
   const suite = await failingWithoutLeftOutFiles(async () => ({ status: 4 }), () => [LEFT_OUT])("unit test: the reader finds it", undefined, repo.dir);
   assert.equal(suite.status, 4);
+});
+
+test("the files a proof needs are the fewest left-out files it passes with", async (t) => {
+  const repo = withEveryChange(t);
+  for (const name of ["a", "b", "c", "d"]) put(repo.dir, `${name}.txt`, name);
+  const before = statusOf(repo);
+  let leftOut: readonly string[] = [];
+  await withoutLeftOutFiles(repo.dir, git(repo.dir), async ({ paths }) => { leftOut = paths; });
+  const reads = (path: string) => existsSync(join(repo.dir, path)) ? readFileSync(join(repo.dir, path), "utf8") : undefined;
+  const needs = (proofPasses: () => boolean, askable: (path: string) => boolean = () => true) =>
+    leftOutFilesAProofNeeds(repo.dir, git(repo.dir), leftOut, askable, async () => proofPasses());
+  assert.deepEqual((await needs(() => reads("edited.txt") === "new\n" && reads("c.txt") === "c"))?.sort(), ["c.txt", "edited.txt"]);
+  assert.deepEqual(await needs(() => reads("d.txt") === "d"), ["d.txt"]);
+  assert.equal(await needs(() => reads("c.txt") === "c", (path) => path !== "c.txt"), undefined, "it needs a file that may not be asked for");
+  assert.equal(await needs(() => reads("data/deleted.txt") === undefined), undefined, "a file the worker deleted has nothing to save");
+  assert.equal(await needs(() => true, () => false), undefined, "no file may be asked for");
+  assert.equal(statusOf(repo), before, "every uncommitted change is back");
+  put(repo.dir, ".git/MERGE_HEAD", `${repo.git("rev-parse", "HEAD")}\n`);
+  assert.equal(await needs(() => true), undefined, "with a merge open the files stay in place, so nothing is known");
 });

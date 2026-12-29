@@ -39,6 +39,7 @@ import {
   FOUNDRY_CLAUDE_PRICES,
   OPENWEIGHT_PRICES,
 } from "../../lib/worker-provider.js";
+import { watchClaudeSignIn } from "../../lib/claude-sign-in-alarm.js";
 import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRoutingStatus, type ProviderReadabilityDue, type ProviderRoutingWriteInput } from "../../lib/provider-routing-status.js";
 import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
@@ -113,7 +114,7 @@ import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
-  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
+  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync, readRunBranchActivity,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
@@ -1205,6 +1206,10 @@ export function daemonHoldRelease(o: {
       } catch {
         return undefined; // unreadable: the hold stays and the next pass asks again
       }
+    },
+    branchMovedAtMs: async (task, branch) => {
+      const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
+      return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
     },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
@@ -3469,9 +3474,12 @@ export async function daemonCommand(
         checkFreshness: withProviderReadabilityWatch(testRunnerOnItsOwnCheckout(repoRoot)
           ? withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot))
           : withEscalationSpoolDrain(withLiveEditLadders(withPendingCommitTasks(daemonFreshnessReads(repoRoot, process.env, { loadedCodeSha: daemonLoadedCodeSha }).checkFreshness, asyncGit(repoRoot)), { ...liveEditLadderWiring(config), ...freshnessRestartLadder(policy.values.freshnessRestart) }), spoolDrain ?? escalationSpoolDrainWiring(config)),
-          () => watchProviderReadability({ root: config.root, log, home: process.env.HOME ?? homedir(),
-            raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)),
-            close: deps.raiseEscalation ? undefined : (url, comment) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment) }),
+          async () => {
+            const home = process.env.HOME ?? homedir();
+            const close = deps.raiseEscalation ? undefined : (url: string, comment: string) => ghIssueGateway(target.owner, target.repo).closeWithComment?.(url, comment);
+            await watchClaudeSignIn({ realHome: home, log, raise: raiseDuplicate, close, clock: clockFromMillisFn(deps.now) }); // W1-T19822: never throws
+            await watchProviderReadability({ root: config.root, log, home, raise: (due) => raiseDuplicate(providerUnreadableEscalation(due)), close });
+          },
           { clock: clockFromMillisFn(deps.now), onFault: (error) => log("provider.readability_watch_failed", { reason: String((error as Error)?.message ?? error).slice(0, 300) }) }),
         taskExpedite: catalogTaskExpedite(() => activePlanRef.current, currentOpsCatalog),
         taskEndsIncidents: catalogTaskEndsIncidents(() => activePlanRef.current, currentOpsCatalog),
@@ -4071,6 +4079,7 @@ export function createDaemonRetirement(log: (step: string, extra?: Record<string
       const retiring = (...args: Parameters<RestartAdmission>): boolean => allows("light_pass_admission") && admit(...args);
       Object.defineProperty(retiring, "heldBy", { get: () => (retired ? `retired: ${RETIRED_DETAIL}` : admit.heldBy) });
       if (admit.recycleWait) Object.defineProperty(retiring, "recycleWait", { value: true });
+      if (admit.decided) Object.defineProperty(retiring, "decided", { value: true });
       return { ...scope, admit: retiring as RestartAdmission };
     },
     admissionHold: (fallback) => (retired ? { control: "STOP", detail: `retired: ${RETIRED_DETAIL}` } : fallback()),
