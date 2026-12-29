@@ -76,6 +76,35 @@ test("W1-T3409: a reachable imported call clears the no-caller finding", () => {
   );
 });
 
+test("W1-T19629 criterion 1: confirmed call evidence survives adoption preprocessing", () => {
+  const target = "./lib/confirmed.js";
+  withFindings(
+    {
+      "src/lib/confirmed.ts": "export function confirmed(): string { return 'ready'; }\nexport function unused(): void {}\n",
+      "src/run-task.ts": [
+        `import { confirmed } from ${JSON.stringify(target)};`,
+        'console.log(`status: ${confirmed()}`);',
+      ].join("\n"),
+    },
+    (findings) => assert.deepEqual([...findings], ["unused"], "confirmed caller survives adoption preprocessing"),
+  );
+});
+
+test("W1-T19629 criterion 3: an export named only in JSDoc remains a no-caller finding", () => {
+  const target = "./lib/documented.js";
+  withFindings(
+    {
+      "src/lib/documented.ts": "export function documented(): void {}\n",
+      "src/run-task.ts": [
+        `import { documented } from ${JSON.stringify(target)};`,
+        "/** Example: `documented()` */",
+        "export {};",
+      ].join("\n"),
+    },
+    (findings) => assert.deepEqual([...findings], ["documented"]),
+  );
+});
+
 test("W1-T18215 criterion 1: a called imported function used as a nullish fallback clears the no-caller finding", () => {
   withFindings(
     {

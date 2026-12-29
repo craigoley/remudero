@@ -678,7 +678,7 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     membershipDecision: "confirm display-only exemption or render retention",
   },
   "goal.unmeasured": {
-    readers: ["src/lib/goals.ts"],
+    readers: ["src/lib/goal-observation.ts"],
     reason: "The observation is dropped from the goal series.",
     membershipDecision: "trace the reader source, then decide live retention or archive coverage",
   },
