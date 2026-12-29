@@ -373,3 +373,49 @@ test("W1-T18498 criterion 2: a comparison wake is no Console read, and a read du
   r.check();
   assert.deepEqual(r.ended(), [{ lane: "heavy", idleMs: READ_MODEL_HEAVY_IDLE_MS, units: 4 }], "and ends as a read lane does");
 });
+
+test("W1-T19830 criterion 1: a view that uses its whole turn takes no time from the next view, which gets its own turn right after", async (t) => {
+  const r = await asleep(t, "compare-turns", { stuck: "auto", workstreams: "auto", now: "auto" }, [["now", true]], true);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the first turn built its view");
+  assert.deepEqual(r.handed(), ["workstreams"], "one view is handed over, not every unproven one");
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "the first turn reached its limit");
+  await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  r.check();
+  await until(() => r.handed().length === 2, "the next view's turn starts at the next watch, not an hour later");
+  assert.deepEqual(r.handed(), ["workstreams", "stuck"]);
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  await until(() => r.ended().length === 2, "the second turn had its own three minutes");
+  assert.deepEqual(r.ended().map((row) => [row.reason, row.awakeMs, row.views]), [
+    ["comparison time limit", READ_MODEL_COMPARE_AWAKE_MS, ["workstreams"]], ["comparison time limit", READ_MODEL_COMPARE_AWAKE_MS, ["stuck"]]]);
+});
+
+test("W1-T19830 criterion 2: each view's turn comes once an hour, the longest-waiting view first, and never beside a thread that is still leaving", async (t) => {
+  const r = await asleep(t, "compare-turn-order", { stuck: "auto", workstreams: "auto" }, [], true);
+  const turn = async (count: number): Promise<void> => {
+    r.check();
+    await until(() => r.handed().length === count, `turn ${count} built its view`);
+    r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+    r.check();
+    // The thread was asked to stop a moment ago and cannot have exited: this watch must not start the next turn beside it.
+    r.check();
+    assert.equal(r.said("fixture.started").filter((row) => row.lane === "heavy").length, count + 1, "no thread was started beside the leaving one");
+    await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  };
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  await turn(1);
+  await turn(2);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "both had their turn, so the lane sleeps");
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - 2 * READ_MODEL_COMPARE_AWAKE_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "one millisecond short of the first view's hour");
+  r.advance(1);
+  await turn(3);
+  await turn(4);
+  assert.deepEqual(r.handed(), ["workstreams", "stuck", "workstreams", "stuck"]);
+});
