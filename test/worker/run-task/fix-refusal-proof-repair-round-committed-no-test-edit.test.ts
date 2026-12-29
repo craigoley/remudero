@@ -72,7 +72,7 @@ async function replay(t: import("node:test").TestContext, fresh: "green" | "red"
         if (fresh === "unreadable") throw new Error("review unavailable");
         return fresh === "red" ? review : { ...review, state: "success", capped: false,
           headSha: fresh === "different-head" ? "another-head" : headSha,
-          verdictWithheld: fresh === "withheld",
+          verdictWithheld: fresh === "withheld" ? "review unavailable" : undefined,
           criteria: [{ ...review.criteria[0], proof_exec: "executed_pass" }] };
       },
       push: () => assert.fail("no push before a worker"), waitForCiGreen: async () => "red",

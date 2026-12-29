@@ -8356,7 +8356,7 @@ export function formerBoundStandIn(reached: () => boolean,
   return fixCommandHelpers(fixCommandHost()).formerBoundStandIn(reached, log, say);
 }
 
-export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
+async function healedStaleProofReview(opts: FixRungOptions): Promise<Awaited<ReturnType<RunTaskCommandHost["runFixRung"]>> | undefined> {
   // Gate-log evidence can outlive the proof failure. Re-review the claimed head before
   // asking a worker to edit tests; any unresolved or unreadable verdict falls through.
   const review = opts.initialReview;
@@ -8378,6 +8378,11 @@ export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskComman
       opts.deps.log("fix.pre_dispatch_review_error", { head_sha: review.headSha, error: String(error) });
     }
   }
+}
+
+export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
+  const healed = await healedStaleProofReview(opts);
+  if (healed) return healed;
   const prepared = asyncFixRungOptions(opts, hostWorktreeGitAsync);
   return runFixRungFromModule(prepared, fixRungAcceptanceHost(prepared, fixCommandHost()));
 }
