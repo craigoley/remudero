@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
@@ -32,8 +32,7 @@ function sweepDeps(ledgerPath: string, runId: string): SweepDeps {
   };
 }
 
-test("W1-T19825: sweep.repeat_escalated no longer recurs", async (scope) => {
-  const { path } = writeLedger([], { scope });
+async function interruptBeforeCheckpoint(path: string): Promise<void> {
   await runSweep([target], sweepDeps(path, "first-poll"), policy);
   await assert.rejects(runSweep([target], {
     ...sweepDeps(path, "interrupted"),
@@ -42,6 +41,11 @@ test("W1-T19825: sweep.repeat_escalated no longer recurs", async (scope) => {
       appendLedger(ledgerPath, row);
     },
   }, policy), /interrupted before disposition checkpoint/);
+}
+
+test("W1-T19825: sweep.repeat_escalated no longer recurs", async (scope) => {
+  const { path } = writeLedger([], { scope });
+  await interruptBeforeCheckpoint(path);
 
   const beforeRestart = readLedgerLines(path);
   assert.equal(beforeRestart.filter(row => row.step === "sweep.repeat_escalated").length, 1);
@@ -53,6 +57,18 @@ test("W1-T19825: sweep.repeat_escalated no longer recurs", async (scope) => {
   const checkpoint = afterRestart.findLast(row => row.step === "sweep.disposed");
   assert.equal(checkpoint?.repeat_streak, 3);
   assert.equal(checkpoint?.repeat_escalated, true);
+});
+
+test("W1-T19825: the pending escalation survives rotation before restart", async (scope) => {
+  const { path } = writeLedger([], { scope });
+  await interruptBeforeCheckpoint(path);
+  assert.equal(rotateLedger(path, { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
+
+  await runSweep([target], sweepDeps(path, "restarted-after-rotation"), policy);
+  const rows = readLedgerLines(path);
+  assert.equal(rows.filter(row => row.step === "sweep.repeat_escalated" &&
+    row.run_id === "restarted-after-rotation").length, 0);
+  assert.equal(rows.findLast(row => row.step === "sweep.disposed")?.repeat_escalated, true);
 });
 
 test("W1-T19825: the symptom is still recorded when its failure occurs", async (scope) => {
