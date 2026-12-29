@@ -2887,7 +2887,7 @@ export function readModelLaneViews(
   const selectedRegistryObserver = selectedRegistryObserverFromIntent(data.selectedRegistryIntent, log);
   const views: Array<ReadModelView | ReadModelViewFactory> = [
     { name: NAV_BADGE_VIEW_NAME, create: () => createNavBadgeReadModelView(ledgerSource) },
-    { name: "repositories", create: () => createRepositoriesReadModelView(ledgerSource, selectedRegistryObserver) },
+    { name: "repositories", create: () => createRepositoriesReadModelView(ledgerSource, selectedRegistryObserver, catalogs) },
     { name: CODE_HEALTH_VIEW_NAME, demand: true, create: () => createCodeHealthView({
       ...(data.stateDir ? { stateDir: data.stateDir } : {}), keys: () => demand.keys(CODE_HEALTH_VIEW_NAME),
     }) },
