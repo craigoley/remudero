@@ -8079,7 +8079,7 @@ function riskStopFixRead(lines: ReadonlyArray<Record<string, unknown>>, pr: Open
     return { refused: "the head is not on this task's own run branch, so no fix worker may push to it" };
   }
   const spent = riskStopFixSpent(lines, pr, runId);
-  return spent === undefined ? { reasons } : { refused: spent };
+  return spent === undefined ? { reasons: [...(standingRiskStop(lines, pr)?.opinion?.faults ?? []), ...reasons] } : { refused: spent };
 }
 
 /** W1-T18283 — why the PR's one round is used, or `undefined` while it is not. A taken row counts from the moment it is
@@ -8156,6 +8156,8 @@ function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Ope
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
     taskId, stoppedBy: decision.served_model, ...(change === undefined ? {} : { change }),
+    // Low risk, and stopped only because the judge was unsure: no fault is claimed yet that a fix round could act on.
+    ...(decision.verdict === "low" && said === undefined ? { beforeFix: true } : {}),
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
     dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
@@ -8176,11 +8178,11 @@ function nameOverdueStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, un
 }
 
 /** W1-T19179 — start the settlement of this head's standing stop beside the pass. */
-function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): string {
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, beforeFix: boolean): string {
   const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
   if (stop === undefined) return "";
   const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
-  deps.settleStandingStop!(stop, {
+  deps.settleStandingStop!({ ...stop, beforeFix }, {
     readNotes: (taskId) => {
       if (notes === undefined) throw new Error("the task notes are not wired");
       return notes.readNotes(taskId);
@@ -8190,7 +8192,7 @@ function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown
       : fence(pr, pr.headSha, before, async () => { await deps.close(pr, why); }),
   });
   return stop.opinion?.label === "confirmed" ? "; a second company's model confirms the fault, so the task is built again or dropped"
-    : "; a second company's model is asked whether the fault is real";
+    : `; a second company's model is asked whether the fault is real${beforeFix ? ", before a fix round" : ""}`;
 }
 
 /** The share of a risk-judge reason the stall report repeats; the full text stays on its decision row. */
@@ -33955,11 +33957,14 @@ async function runSweepPinned(
         const riskStopFixRefused = riskStopFix === undefined ? undefined : "refused" in riskStopFix ? riskStopFix.refused
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
-        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
+        const askBeforeFix = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
+          !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) && standingRiskStop(ledgerLines, pr)?.beforeFix === true;
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askBeforeFix;
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
-          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
+          (askBeforeFix || riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr, askBeforeFix) : "";
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
