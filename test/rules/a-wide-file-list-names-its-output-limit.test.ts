@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { parse, type AnyNode } from "acorn";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+// @ts-ignore the executable .mjs module has no declaration file.
+import * as precheck from "#scripts/census-precheck.mjs";
 
 function javascriptOf(source: string): string {
   try {
@@ -126,6 +128,16 @@ test("a wide read is found without a limit, through a helper too, and a bounded 
     'function git(args: string[]) { return execFileSync("git", args, { cwd: root }); }\ngit(["status"]);',
     'handedIn(["ls-files"]);',
   ]) assert.equal(found(line), false, line);
+
+  // The author hears of it before the push: the census precheck asks this suite when a changed file reads the file list.
+  const suite = "test/rules/a-wide-file-list-names-its-output-limit.test.ts";
+  type Row = { testFile: string; trigger(input: { changed: string[]; readHead(path: string): string | null }): boolean };
+  const row = (precheck.PRECHECK_PATH_TRIGGERED_SUITES as Row[]).find((it) => it.testFile === suite);
+  const asks = (path: string, text: string): boolean | undefined =>
+    row?.trigger({ changed: [path], readHead: (file) => file === path ? text : file === suite ? "here" : null });
+  assert.equal(asks("src/lib/a.ts", 'execFileSync("git", ["ls-files"]);'), true, "a changed file that reads the list asks it");
+  assert.equal(asks("src/lib/a.ts", 'execFileSync("git", ["status"]);'), false, "a changed file that reads no list does not");
+  assert.equal(asks("plan/a.yaml", '"ls-files"'), false, "a file that is not code does not");
 });
 
 const tracked = execFileSync("git", ["ls-files", "-z", "--", "src", "scripts", "test"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
