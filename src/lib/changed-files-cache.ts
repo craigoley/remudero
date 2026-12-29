@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 
 import { systemClock, type Clock } from "./clock.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, ghTextAsync } from "./github-transport.js";
+import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
 
 const SCHEMA = 1;
 /** PRIMARY CONTROL: GitHub's paginated pull-files endpoint returns at most 3,000 files.
@@ -114,9 +115,14 @@ export function createChangedFilesCache(
       const args = ["api", "--paginate", `repos/${owner}/${repo}/pulls/${prNumber}/files`, "--jq", bound ? ".[].filename | @json" : ".[].filename"];
       const bounds = { maxBuffer: 1 << 26, timeout: DEFAULT_GH_CALL_TIMEOUT_MS };
       // Open caches can observe different heads while the same URL is in flight.
-      const stdout = immutable && options.ghBin === undefined
-        ? await ghTextAsync(args, { ...bounds, fresh: true })
+      const read = async (): Promise<string> => immutable && options.ghBin === undefined
+        ? ghTextAsync(args, { ...bounds, fresh: true })
         : (await execFileRouted(options.ghBin ?? "gh", args, { ...bounds, encoding: "utf8" })).stdout;
+      // Restart pagination once after a child timeout. Only a complete attempt can populate the cache.
+      const stdout = await read().catch((error: unknown) => {
+        if (!(error instanceof LoopBoundedChildTimeout)) throw error;
+        return read();
+      });
       // JSON strings preserve filenames containing newlines or edge whitespace.
       const lines = bound ? stdout.split("\n").filter(l => l.length > 0).map(l => JSON.parse(l) as unknown)
         : stdout.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
