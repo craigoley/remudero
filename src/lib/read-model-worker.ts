@@ -3012,6 +3012,8 @@ export function threadViews(opts: {
   // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
   const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
+  // When each view's last comparison turn began, and the threads of ended turns that have not exited yet. A read never waits for them.
+  const turnAt = new Map<string, number>(), leaving = new Set<Worker>();
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
   const unitOf = (id: string): { view: string; instance?: string } => {
@@ -3136,6 +3138,7 @@ export function threadViews(opts: {
     });
     spawned.on("error", (error) => opts.log("read_model.views_failed", { lane: lane.name, error: String(error?.message ?? error) }));
     spawned.on("exit", (code) => {
+      leaving.delete(spawned);
       if (lane.worker !== spawned || closed) return;
       lane.worker = undefined;
       if (lane === heavy) handed.clear();
@@ -3218,6 +3221,7 @@ export function threadViews(opts: {
     const limitMs = wake?.rebuild ? READ_MODEL_HEAVY_IDLE_MS : READ_MODEL_COMPARE_AWAKE_MS;
     if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= limitMs) return void measure(running, wake);
     if (!wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
+    if (comparison) leaving.add(running); // only a turn's thread: the next turn can follow it in the same watch
     Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined, wokeFor: undefined });
     const row = { lane: heavy.name, idleMs, units: heavyUnits.size };
     handed.clear();
@@ -3285,6 +3289,7 @@ export function threadViews(opts: {
       askOldSavesAt = undefined;
       fast.worker?.postMessage({ type: "old_saves" } satisfies ReadModelViewsInput);
     }
+    if (!heavy.worker && leaving.size > 0) return; // the boards stay queued until the thread of the last turn is gone
     const ids = oldSaves.splice(0).filter((id) => !handed.has(id));
     if (ids.length > 0 && heavy.worker) return handHeavy(ids);
     if (ids.length === 0 || restartHeavy(ids, "board saved by other code") !== undefined) return;
@@ -3293,16 +3298,21 @@ export function threadViews(opts: {
   /**
    * W1-T18498: once an hour, starts an ended lane on the units of its sampled views that are not proven ready. W1-T19222: a lane
    * that runs for other views is handed them too. It is no read: `lastReadAt` stays.
+   * W1-T19830: an ended lane takes one view per turn, the longest-waiting first, each with its own time limit. In a shared turn a
+   * slow view used the time up, and the view after it was never compared. A turn waits until the thread before it is gone.
    */
   const compareUnproven = (): void => {
     const now = clock.now();
     if (closed || comparison || (!heavy.idle && !heavy.worker) || now < compareDueAt) return;
-    const ids = [...heavyUnits].filter((id) => {
+    const due = [...heavyUnits].filter((id) => {
       const { view } = unitOf(id);
-      return !handed.has(id) && shadowSampled(viewModes[view]) && shownReadiness({ body: () => status }, view)?.ready !== true;
+      return !handed.has(id) && now - (turnAt.get(view) ?? -Infinity) >= READ_MODEL_COMPARE_EVERY_MS
+        && shadowSampled(viewModes[view]) && shownReadiness({ body: () => status }, view)?.ready !== true;
     });
-    if (ids.length === 0) return;
-    compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
+    if (due.length === 0 || (!heavy.worker && leaving.size > 0)) return;
+    const views = [...new Set(due.map((id) => unitOf(id).view))].sort((a, b) => (turnAt.get(a) ?? 0) - (turnAt.get(b) ?? 0));
+    const turn = new Set(heavy.worker ? views : views.slice(0, 1)), ids = due.filter((id) => turn.has(unitOf(id).view));
+    for (const view of turn) turnAt.set(view, now);
     if (heavy.worker) return handHeavy(ids);
     if (restartHeavy(ids, "comparison") !== undefined) return;
     comparison = { startedAt: now, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map(), legacyOpen: 0 };
