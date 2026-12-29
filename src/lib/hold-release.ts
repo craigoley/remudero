@@ -10,6 +10,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { heldQueuedShards, heldShardDir, heldShardPaths } from "./hold-readiness.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import type { PlanDestinationRepository } from "./plan-destination.js";
+import { VIEW_RETIREMENTS, type LatestViewRetirementReport } from "./view-retirement-gate.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -23,7 +24,9 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  *
  * An entry is a core pull request or a task id that must merge, or `open:run-<this task>-<ms>`: a build finished by hand,
  * held until its own pull request opens. An open pull request already keeps the fleet from starting that task, and a build
- * that rests for a day gets a row. Every entry must be met. A record with no such field waits for a person, a boot, a date or a measurement, and is never touched here.
+ * that rests for a day gets a row. `gate:view-retirement` waits until serve reports the record's own old routes safe to retire
+ * (W1-T18500); the task is one of the retirements in serve's table or the entry is malformed. Every entry must be met. A record
+ * with no such field waits for a person, a boot, a date or a measurement, and is never touched here.
  * A pull request that closed unmerged is reported, never read as met. A release is an edit of the record on the sealed landing.
  */
 
@@ -38,10 +41,15 @@ export const QUIET_BUILD_MS = 24 * 60 * 60_000;
 export type HoldCondition =
   | { kind: "pull_request"; number: number; name: string }
   | { kind: "task"; id: string; name: string }
-  | { kind: "own_build"; id: string; branch: string; name: string };
+  | { kind: "own_build"; id: string; branch: string; name: string }
+  | { kind: "view_retirement"; id: string; name: string };
+/** The entry that names serve's report; it always means the record's own task. */
+const VIEW_RETIREMENT_CONDITION = "gate:view-retirement";
+/** bound kind: contract — serve reports at least once a day, so an older answer says that serve stopped measuring. */
+const VIEW_RETIREMENT_MAX_AGE_MS = 2 * 86_400_000;
 export type HoldConditionReading = "met" | "waiting" | "closed" | "unreadable";
-/** `pullRequest` is the open pull request that met an own-build condition. */
-export interface HoldConditionAnswer { reading: HoldConditionReading; pullRequest?: number }
+/** `pullRequest` is the open pull request that met an own-build condition; `measured` is what a report that met one says. */
+export interface HoldConditionAnswer { reading: HoldConditionReading; pullRequest?: number; measured?: string }
 export interface HoldPullRequest { state: string; branch: string; draft: boolean; ownRepository: boolean }
 export type OpenPullRequests = readonly { number: number; headRefName?: string }[];
 /** What a condition is read from: core's git history, the open rows the daemon already holds, and one pull request by number. */
@@ -50,7 +58,10 @@ export interface HoldConditionSources {
   /** `undefined`: the daemon's last list read failed. */
   openPullRequests: () => OpenPullRequests | undefined;
   pullRequest: (number: number) => Promise<HoldPullRequest | undefined>;
+  /** Serve's newest answer for one retirement; `undefined`: none is kept, or it cannot be read. */
+  viewRetirement?: (task: string) => Promise<LatestViewRetirementReport | undefined>;
   git?: Git;
+  clock?: Clock;
 }
 type Shard = Record<string, unknown>;
 type Git = (cwd: string, args: string[], opts?: { maxBuffer?: number }) => Promise<string>;
@@ -67,6 +78,7 @@ export function holdConditions(shard: Shard): HoldCondition[] | { malformed: str
     // Only the task's own open pull request keeps the fleet from starting it, so another task's branch proves nothing.
     if (build && build[2] === shard.id) conditions.push({ kind: "own_build", id: build[2]!, branch: build[1]!, name });
     else if (pull) conditions.push({ kind: "pull_request", number: Number(pull[1]), name });
+    else if (name === VIEW_RETIREMENT_CONDITION && VIEW_RETIREMENTS.some(({ task }) => task === shard.id)) conditions.push({ kind: "view_retirement", id: String(shard.id), name });
     else if (/^[A-Z][A-Z0-9]*-T[1-9]\d*$/.test(name)) conditions.push({ kind: "task", id: name, name });
     else return { malformed: name };
   }
@@ -89,7 +101,18 @@ async function taskOnMain(git: Git, core: string, id: string): Promise<boolean> 
   return false;
 }
 
+/** Only a fresh `met` ends the hold. A time after now is not a measurement either. */
+async function readViewRetirement(task: string, from: HoldConditionSources): Promise<HoldConditionAnswer> {
+  const report = await from.viewRetirement?.(task);
+  if (report === undefined) return { reading: "unreadable" };
+  const age = (from.clock ?? systemClock).now() - Date.parse(report.asOf);
+  if (report.answer !== "met" || !(age >= 0 && age <= VIEW_RETIREMENT_MAX_AGE_MS)) return { reading: "waiting" };
+  const { views, paths } = VIEW_RETIREMENTS.find((entry) => entry.task === task)!;
+  return { reading: "met", measured: `reported ${report.asOf}: since ${report.windowStart} serve answered ${views.join(", ")} without a break, the Console read each of them, and it read none of ${paths.join(", ")}. Still to check by the builder, after the removal: serve's memory and loop lag over 24 hours are no worse` };
+}
+
 export async function readHoldCondition(condition: HoldCondition, from: HoldConditionSources): Promise<HoldConditionAnswer> {
+  if (condition.kind === "view_retirement") return readViewRetirement(condition.id, from);
   const git = from.git ?? hostWorktreeGitAsync;
   try {
     if (condition.kind === "pull_request" ? await pullRequestOnMain(git, from.coreCheckout, condition.number)
@@ -150,7 +173,6 @@ export interface HoldReleasePorts extends HoldConditionSources {
   /** `about` names the facts the question rests on: the same facts are the same question, also after a restart. */
   report: (escalation: Escalation, about: string) => Promise<unknown>;
   log: (step: string, extra?: Record<string, unknown>) => void;
-  clock?: Clock;
 }
 
 /**
@@ -302,9 +324,9 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
     }
     const readings = new Map<string, HoldConditionReading>(), met: string[] = [];
     for (const condition of conditions) {
-      const { reading, pullRequest } = await readHoldCondition(condition, from);
+      const { reading, pullRequest, measured } = await readHoldCondition(condition, from);
       readings.set(condition.name, reading);
-      met.push(pullRequest === undefined ? condition.name : `${condition.name} as remudero#${pullRequest}`);
+      met.push(measured !== undefined ? `${condition.name} ${measured}` : pullRequest === undefined ? condition.name : `${condition.name} as remudero#${pullRequest}`);
     }
     const read = Object.fromEntries(readings);
     const closed = [...readings].filter(([, reading]) => reading === "closed").map(([name]) => name);
