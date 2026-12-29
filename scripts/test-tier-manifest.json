@@ -3870,7 +3870,6 @@
     "test/host-update-tmp-paths.test.ts": 990,
     "test/host-view.test.ts": 2700,
     "test/host-worker-budget-is-sized-to-the-host.test.ts": 10,
-    "test/hot-file-gardener.test.ts": 2200,
     "test/html-comments-are-not-changeset-claims.test.ts": 360,
     "test/human-gate-change-management.test.ts": 25,
     "test/human-gate-classification.test.ts": 10,

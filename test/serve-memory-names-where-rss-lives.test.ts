@@ -334,7 +334,7 @@ function fleet(t: { after: (fn: () => void) => void }, serveMemory: ServeDeps["s
   return { deps, rows };
 }
 
-test("W1-T5355: serve's sample names each worker heap, every instance analytics cache, the goal board and the unattributed remainder", async (t) => {
+test("W1-T19741 criterion 3: a serve-sampled worker heap is subtracted from the remainder, not left in it", async (t) => {
   const timer = manualTimer();
   const thread = Object.assign(fakeThread(7, heapOf(900 * MB)), { cpuUsage: async () => ({ user: 7_000, system: 300 }) });
   const projector: TrackedWorker = { kind: "read-model-worker:spawn", thread };
@@ -368,5 +368,6 @@ test("W1-T5355: serve's sample names each worker heap, every instance analytics 
   assert.equal(byName.get("analytics:site")?.kind, "refreshable", "the site instance's analytics cache is named and sheddable");
   assert.equal(byName.get("goal-board")?.kind, "measured");
   assert.ok((byName.get("goal-board")?.bytes ?? 0) > 0, "the goal board serve built is sized");
-  assert.equal(samples[0].unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB, "the worker heap is attributed, not left in the remainder");
+  assert.ok(Number.isSafeInteger(samples[0].swap_bytes), "serve's own swap reading must be a safe integer");
+  assert.equal(samples[0].unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external - 900 * MB + (samples[0].swap_bytes as number), "the worker heap is attributed, not left in the remainder");
 });

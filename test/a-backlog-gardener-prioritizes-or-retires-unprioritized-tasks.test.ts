@@ -9,7 +9,7 @@ import { applyBacklogActions, backlogGardenSpec, backlogInventory, type BacklogS
 import { fixedClock } from "#src/lib/clock.js";
 import { runGardenAsync } from "#src/lib/gardener.js";
 import { REGISTERED_GARDEN_NAMES, gardenSchedule } from "#src/lib/garden-registry.js";
-import type { MainCommit } from "#src/lib/hot-file-gardener.js";
+import type { MainCommit } from "#src/lib/main-history.js";
 import type { PlanInventory } from "#src/lib/plan-gardener.js";
 import type { Task } from "#src/lib/plan.js";
 import { GARDEN_BRANCH_RE } from "#src/run-task.js";

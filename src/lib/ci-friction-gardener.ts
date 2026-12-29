@@ -29,6 +29,7 @@ import {
   ciFrictionCauseState,
   ciFrictionRemedyRationale,
   ciFrictionRungOrigin,
+  conflictRemedyFile,
   locateCiFrictionOwner,
   ownerSearchTerms,
   reviewStatusWithoutMechanism,
@@ -995,6 +996,22 @@ const minutesBetween = (fromIso: unknown, toIso: unknown): number | undefined =>
   return Number.isFinite(ms) && ms > 0 ? ms / 60_000 : undefined;
 };
 
+/** The paths of a merge-conflict fix round's evidence, for a fix row's `conflicted_files`. `undefined` when the round
+ *  carries no conflict evidence (any other mode). */
+export function conflictedFilePaths(evidence: { files?: ReadonlyArray<string | { path?: unknown }> } | undefined): string[] | undefined {
+  if (evidence === undefined) return undefined;
+  const paths = (evidence.files ?? []).map((f) => (typeof f === "string" ? f : f.path)).filter((p): p is string => typeof p === "string" && p !== "");
+  return [...new Set(paths)];
+}
+
+/** W1-T19903: a merge-conflict round is lost to the files it met, in equal parts. A round that recorded none keeps the one
+ *  cause every conflict used to share, so its minutes are still counted. */
+function conflictCauses(r: LedgerRecord): CiLogCauseChecks[] | undefined {
+  if (r.mode !== "merge-conflict" || !Array.isArray(r.conflicted_files)) return undefined;
+  const files = conflictedFilePaths({ files: r.conflicted_files as string[] })!;
+  return files.length === 0 ? undefined : files.map((name) => ({ cause: { kind: "conflict", name }, checks: [] }));
+}
+
 function causeFromDispatchMode(mode: unknown): CiFrictionCause {
   return mode === "merge-conflict" ? { kind: "conflict", name: "merge-conflict" } : { kind: "check", name: typeof mode === "string" ? mode : "unknown" };
 }
@@ -1445,7 +1462,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       const round = typeof r.round === "number" ? r.round : undefined;
       const roundPr = prByRun.get(r.run_id) ?? (typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined);
       const retryEvidence = retriesByPrHead.get(`${roundPr}@${String(r.head_sha)}`);
-      const split = r.mode === "ci-log" ? ciLogCauses(r, redByHead, retryEvidence?.recovered ?? new Set<string>()) : undefined;
+      const split = r.mode === "ci-log" ? ciLogCauses(r, redByHead, retryEvidence?.recovered ?? new Set<string>()) : conflictCauses(r);
       const list = byRun.get(r.run_id) ?? [];
       const elapsed = typeof r.elapsed_ms === "number" && r.elapsed_ms > 0 ? r.elapsed_ms / 60_000 : undefined;
       const named = Array.isArray(r.ci_failures)
@@ -1651,13 +1668,19 @@ export function pathTimesFromLog(text: string, pick: "oldest" | "newest"): Map<s
   return out;
 }
 
+/** What a record's title says its cause cost when it was filed, in PR minutes. */
+const filedMinutes = (title: string | undefined): number | undefined => {
+  const cost = /\bcost (\d+(?:\.\d+)?) PR minute/.exec(title ?? "")?.[1];
+  return cost === undefined ? undefined : Number(cost);
+};
+
 /** Read every task whose `origin:` names a ci-friction cause from `refName`, and when each one's build
  *  merged: the commit whose body carries its `Remudero-Task:` line, else the commit that set it `merged`. */
 export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, refName = "origin/main", onUnreadable: (path: string, reason: string) => void = () => {},
   catalog: "public" | "destination" = "public"): Array<CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated> {
   let listed = "";
   try {
-    listed = git(["grep", "-l", "-E", "^[[:space:]]*origin:[[:space:]]*[\"']?ci-friction:", refName, "--", shardsDir]);
+    listed = git(["grep", "-l", "-E", "^[[:space:]]*origin:[[:space:]]*[\"']?(ci-friction|hot-file):", refName, "--", shardsDir]);
   } catch (e) {
     // `git grep` exits 1 on no match, which is an empty plan; any other failure is a real one.
     if ((e as { status?: number }).status !== 1) throw e;
@@ -1696,7 +1719,8 @@ export function readCiFrictionPlanTasks(git: CiFrictionGit, shardsDir: string, r
       if (typeof task.origin !== "string" || parseCiFrictionOrigin(task.origin) === undefined) continue;
       const retired = (task as { retirement?: unknown }).retirement !== undefined;
       const reopensAt = retired ? retirementReopensAt(text) : undefined;
-      tasks.push({ id: task.id, origin: task.origin, status: String(task.status ?? "queued"), retired, files: [...(task.files ?? [])], path, ...(reopensAt ? { reopensAt } : {}) });
+      tasks.push({ id: task.id, origin: task.origin, status: String(task.status ?? "queued"), retired, files: [...(task.files ?? [])], path, ...(reopensAt ? { reopensAt } : {}),
+        ...(filedMinutes(task.title) === undefined ? {} : { filedMinutes: filedMinutes(task.title) }) });
     }
   }
   // A destination commit naming a task is its filing, not its build: only its `status: merged` flip dates the build.
@@ -2477,17 +2501,22 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
   const origin = ciFrictionRungOrigin(key, rung);
   const testPath = newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
   const census = key === "fix_refusal:census-precheck";
+  const conflict = price.cause.kind === "conflict";
   const spending = isPreopenCause(key) ? "spending another model round" : "dispatching a fix round";
   // The shared machine-filing path (operator ruling 2026-09-29): the header, verify and risk are its.
   return renderMachineShard({
     taskId,
     title: `THE CI FRICTION GARDENER'S COSTLIEST OPEN CAUSE — ${key} cost ${price.minutes} PR minute(s) across ${price.rounds} round(s) on ${price.prs} pull request(s)${rung > 1 ? `, and rung ${rung - 1}'s remedy did not move it` : ""}`,
     origin,
-    // One owner file: the most implicated. The rationale names every candidate the search found.
-    files: [owner.files[0]!, testPath],
+    // One owner file: the most implicated. The rationale names every candidate the search found. A conflict names the scripts
+    // that open its file too: four builds of W1-T10603 stopped because its record left them out.
+    files: [...(conflict ? owner.files : [owner.files[0]!]), testPath],
+    ...(conflict ? { spans: true } : {}),
     cost: price.minutes,
     costPopulation: priced.map((p) => p.minutes),
-    acceptance: [
+    acceptance: conflict ? [{
+      claim: `two branches that each add one entry to ${price.cause.name} merge without a conflict, and the merged file holds both entries`,
+      proof: `unit test: ${taskId}: two branches that each add an entry merge without a conflict` }] : [
       // The build must pass the named regression; a declaration alone is not repair evidence.
       // A claim a review can judge from the diff: one recorded round through the owner path. "No longer spends a
       // fix round" promised the after-window outcome, which only the gardener's measurement can show, so reviews
@@ -2497,7 +2526,13 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
         : `${replayedRoundClaim(draft.rounds, key)}, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without ${spending}`,
         proof: `unit test: ${ciFrictionRemedyTestTitle(taskId, key)}` },
     ],
-    invariants: { declared: [census ? {
+    invariants: { declared: [conflict ? {
+      slug: "existing-content-still-read",
+      statement: `the change is in how ${price.cause.name} is laid out or merged, not in what it holds: everything it holds today is still there for the scripts that read it.`,
+      claim: `everything ${price.cause.name} holds today still reaches the scripts that read it, with the same content`,
+      proof: `unit test: ${taskId}: the file's present content still reaches its readers`,
+      guard: true, // its readers get the present content today
+    } : census ? {
       slug: "healthy-findings-still-refused",
       statement: "a finding a healthy census run reports is still refused by the existing predicate; only the diagnosed runner failure is prevented.",
       claim: "a branch finding from a healthy census run is still refused publication by the existing predicate",
@@ -2517,9 +2552,14 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       guard: true, // W1-T14924: an unhealed failure dispatches its fix round today
     }] },
     note: `Filed by the ci-friction gardener (W1-T4435) at rung ${rung}. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person. After its build merges, the gardener measures ${key}'s share of all ${isPreopenCause(key) ? "pre-open" : "fix"} rounds in equal windows before and after; a share that does not fall reopens the cause at rung ${rung + 1}.` +
-      (census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
+      (conflict ? " The regression must merge two real git branches that each add an entry; the after-window measurement shows whether the conflicts stopped."
+        : census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
         : " The regression must replay one recorded round of this cause through the real owner path; the after-window measurement, not the regression, shows the cause's share fell."),
-    rationale: [...ciFrictionDraftRationale(draft, key), "", ...(census ? [
+    rationale: [...ciFrictionDraftRationale(draft, key), "", ...(conflict ? [
+      "NO REMEDY IS PRESCRIBED. Read how the scripts above open the file, then choose the smallest layout or merge rule that lets both entries land.",
+      "Adding entries at the end of the file is not one: two branches that both append there still conflict.",
+      "If the remedy needs a file this record does not declare, ask for that scope instead of leaving the reader unchanged.",
+    ] : census ? [
       "The regression must execute the diagnosed failure through the real owner path, not assert a reporter label or text.",
       "It must retain a control that a healthy branch finding is still refused by the existing predicate.",
       "The class-wide cost observations and after-window measurement remain unchanged; the healthy predicate is not a repair target.",
@@ -2594,7 +2634,8 @@ export interface CiFrictionCauseLine {
   cause: string;
   minutes: number;
   /** `below_cost`: the cause costs less than one of this gardener's own fixes ({@link ciFrictionRemedyCostFloor}). */
-  state: CiFrictionCauseState["state"] | "delegated" | "escalated" | "below_cost";
+  /** `reported`: a file that merge conflicts cost time on, and that no fix is filed for. */
+  state: CiFrictionCauseState["state"] | "reported" | "escalated" | "below_cost";
   rung?: number;
   task?: string;
   effect?: string;
@@ -2820,7 +2861,7 @@ function evidenceWithScript(evidence: CiFrictionOwnershipEvidence | undefined, o
 
 /**
  * Walk the costliest causes in price order and decide each one's place on the ladder. A merge conflict
- * is the hot-file gardener's (W1-T4803) and is never drafted here. The first cause that needs a draft or
+ * is drafted under rules of its own ({@link conflictRemedyFile}). The first cause that needs a draft or
  * a person is the pass's `next`; a draft whose owner cannot be located goes to a person rather than
  * becoming a docs record.
  */
@@ -2846,17 +2887,24 @@ export function ciFrictionLadder(input: {
     const key = ciFrictionCauseKey(price.cause);
     const line: CiFrictionCauseLine = { cause: key, minutes: price.minutes, state: "draft" };
     if (rank < LADDER_DEPTH) ladder.push(line);
-    if (price.cause.kind === "conflict") {
-      line.state = "delegated";
+    const conflict = price.cause.kind === "conflict";
+    if (conflict && !conflictRemedyFile(price.cause.name)) {
+      line.state = "reported";
       continue;
     }
-    const s = reopenedCiFrictionCause(ciFrictionCauseState(key, input.tasks, remedyRounds, input.nowMs, input.receipts), input.tasks, remedyRounds, input.receipts);
+    const tasks = conflict ? conflictTasks(input.tasks, price.minutes) : input.tasks;
+    const s = reopenedCiFrictionCause(ciFrictionCauseState(key, tasks, remedyRounds, input.nowMs, input.receipts), tasks, remedyRounds, input.receipts);
     line.state = s.state;
     if ("task" in s) line.task = s.task.id;
     if ("effect" in s) line.effect = s.effect.reason;
     if (s.state !== "draft" && s.state !== "escalate") continue;
-    if (ciFrictionBelowCost(key, input.costFloor)) {
+    // A conflict costs little, so an unmeasured price is no reason to file for it.
+    if (ciFrictionBelowCost(key, input.costFloor) || (conflict && input.costFloor?.causes[key] === undefined)) {
       line.state = "below_cost";
+      continue;
+    }
+    if (conflict && s.state === "escalate") {
+      line.state = "reported";
       continue;
     }
     line.rung = s.rung;
@@ -2891,6 +2939,10 @@ export function ciFrictionLadder(input: {
     const details = remedyRounds.filter((r) => r.causeKey === key && r.detail).map((r) => r.detail!);
     const located = locateCiFrictionOwner(key, details, input.ownerSearch);
     const owner = located && !located.files.every(isCiFrictionTestFile) ? located : undefined;
+    if (!owner && conflict) {
+      line.state = "reported";
+      continue;
+    }
     if (!owner && !pagesAPerson) continue;
     const testAlone = located && !owner ? `; the failing test ${located.failingTest ?? located.files[0]} imports no src/ or scripts/ module at runtime (no located runtime import)` : "";
     const evidence = evidenceWithScript(input.ownerSearch.evidence?.(key, details, owner), owner, input.ownerSearch);
@@ -2923,6 +2975,19 @@ export function ciFrictionLadder(input: {
   }
   return { next, ladder };
 }
+
+/** The plan's records as one conflict cause reads them: a retired one opens again only at twice the cost it was filed at,
+ *  and one that names no cost stays retired. A date never reopens it. */
+function conflictTasks<T extends CiFrictionRemedyTask & RetirementDated & { filedMinutes?: number }>(tasks: readonly T[], minutes: number): T[] {
+  return tasks.map((task) => {
+    if (!task.retired) return task;
+    const doubled = task.filedMinutes !== undefined && minutes >= 2 * task.filedMinutes;
+    return { ...task, reopensAt: doubled ? "1970-01-01T00:00:00.000Z" : undefined };
+  });
+}
+
+/** The scorecard lists this many files that merge conflicts cost time on; `conflict_files_total` counts them all. */
+const CONFLICT_FILES_REPORTED = 25;
 
 function draftCandidates(inv: CiFrictionInventory): CiFrictionGardenAction[] {
   const n = inv.next;
@@ -3095,6 +3160,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       appendCiFrictionTrendRow(ciFrictionGardenLogPath(deps.stateDir), clock.iso(), inv.priced);
       deps.log(CI_FRICTION_STAGE_STEP, { name: "scorecard" satisfies CiFrictionStage, started_at: fixedClock(startedAt).iso(),
         duration_ms: Math.max(0, clock.now() - startedAt) });
+      const conflicts = inv.priced.filter((p) => p.cause.kind === "conflict");
       return {
         ownership_reconsiderations: plan.actions.flatMap(action => action.decision.kind === "draft" && action.decision.reconsideration ? [action.decision.reconsideration] : []),
         prevention_sources: inv.preventionSources?.registrations ?? [],
@@ -3106,6 +3172,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         untracked: inv.next ? inv.next.origin.slice("ci-friction:".length) : null,
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung, decision: inv.next.decision.kind } : null,
         ladder: inv.ladder,
+        // A source file is listed with its cost, though no fix is ever filed for it: `fileable` says which is which.
+        conflict_files: conflicts.slice(0, CONFLICT_FILES_REPORTED).map((p) => ({ file: p.cause.name, minutes: p.minutes, rounds: p.rounds, prs: p.prs, fileable: conflictRemedyFile(p.cause.name) })),
+        conflict_files_total: conflicts.length,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
         priced: inv.priced,
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}),
@@ -3229,7 +3298,7 @@ export function replayCiFriction(input: {
     toMs: input.toMs,
     stepMs: input.stepMs,
     rounds: remedyRounds,
-    // Conflicts are the hot-file gardener's, exactly as the live ladder skips them.
+    // The live ladder files for a conflict under rules of its own, which this replay does not model.
     price: (_visible, nowMs) => priceCiFrictionCauses(rounds.filter((r) => r.at !== undefined && Date.parse(r.at) <= nowMs), undefined, nowMs)
       .filter((p) => p.cause.kind !== "conflict")
       .map((p) => ({ key: ciFrictionCauseKey(p.cause), minutes: p.minutes })),

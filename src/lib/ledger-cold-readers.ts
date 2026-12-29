@@ -38,6 +38,10 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 }
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the board line says unknown" },
+  { file: "src/lib/operator-interventions.ts", site: "createShareHistory", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the day's share is not published" },
   { file: "src/cli/commands/review.ts", site: "proofReuseAgreementHistory", cold: "refuses",
     reason: "a cold archive in the listing empties the history, so every proof is audited" },
   { file: "src/lib/view-retirement-gate.ts", site: "startViewRetirementGate", cold: "refuses",
@@ -84,7 +88,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
-    "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),
   ...declare("full-history", UNION_READ, {
     "scripts/core-boot-causes.mts": "main",
