@@ -4,9 +4,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { test, mock } from "node:test";
-import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "./helpers/git-repo.js";
-import { decideDispatchClaim, dispatchClaimRef, parseClaimAnchorMessage } from "../src/lib/dispatch-claim.js";
-import { claimCommand, COMMANDS, dispatchClaimReserverFor, plannedOnOriginMain } from "../src/run-task.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
+import { decideDispatchClaim, dispatchClaimRef, parseClaimAnchorMessage } from "#src/lib/dispatch-claim.js";
+import { claimCommand, COMMANDS, dispatchClaimReserverFor, plannedOnOriginMain } from "#src/run-task.js";
 
 // W1-T5859: `rmd claim <task-id>` takes the same git-ref CAS claim the fleet's lanes take, so a
 // hand-build is visible to dispatch before its branch or PR is. Driven against a REAL bare remote.

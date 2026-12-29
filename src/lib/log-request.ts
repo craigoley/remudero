@@ -22,6 +22,7 @@ import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
+import { routedStarts } from "./spawn-helper.js";
 import { SERVE_HEAP_PROFILE_FAILED_STEP, SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
 
 type Row = Record<string, unknown>;
@@ -978,7 +979,9 @@ function loopBlockersFold(): Fold {
 }
 
 interface LogRequestWindow { sinceMs: number; untilMs: number }
-export interface LogRequestRead { files: number; unread: number; coldArchives: number }
+export interface LogRequestRead { files: number; unread: number; coldArchives: number;
+  /** When the first and the last archive that could not be read were cut: which part of the window is missing (W1-T19762). */
+  unreadCuts?: readonly [first: string, last: string] }
 export interface LogRequestAnswer extends LogRequestResult { read: LogRequestRead & { rows: number; replayed: number; undated: number; newest?: string } }
 
 interface RequestFold { wants(row: Row): number | undefined; add(row: Row, ms: number, replay: boolean, line: string): void; answer(read: LogRequestRead): LogRequestAnswer }
@@ -995,15 +998,16 @@ export function logRequestFolds(requests: readonly LogRequest[]): { windows: Log
     windows: requests.map(requestWindow),
     add(row, line) {
       let replay: boolean | undefined;
-      for (const fold of folds) {
-        const ms = fold.wants(row);
+      // W1-T19727: a summary row of started programs counts as the starts it stands for.
+      for (const one of routedStarts(row)) for (const fold of folds) {
+        const ms = fold.wants(one);
         if (ms === undefined) continue;
         if (replay === undefined) {
           const print = createHash("sha256").update(line).digest().toString("latin1", 0, 12);
           replay = lines.has(print);
           if (!replay) lines.add(print);
         }
-        fold.add(row, ms, replay, line);
+        fold.add(one, ms, replay, line);
       }
     },
     answers: (readOf) => folds.map((fold, i) => fold.answer(readOf(requests[i]!))),
@@ -1046,15 +1050,23 @@ function requestFold(request: LogRequest): RequestFold {
 
 const cell = (text: string): string => text.replace(/[\\|]/g, "\\$&");
 
+/** The first thing a reader sees when rows are missing: how many files, and which part of the window they hold (W1-T19762). */
+function missingRows({ files, unread, unreadCuts, coldArchives }: LogRequestRead): string[] {
+  const all = files + unread + coldArchives;
+  if (unread + coldArchives === 0) return [];
+  const why = [...(unread === 0 ? [] : [`${unread} could not be read${unreadCuts === undefined ? "" : ` (cut from ${unreadCuts[0]} to ${unreadCuts[1]})`}`]),
+    ...(coldArchives === 0 ? [] : [`${coldArchives} ${coldArchives === 1 ? "is" : "are"} in cold storage`])];
+  return [`**This count is incomplete.** Of ${all} log files in its window, ${why.join(" and ")}. The true counts can be higher. Ask again under a new name.`, ""];
+}
+
 /** The answer page. The request is quoted, so a reader needs no second file. */
 export function renderLogAnswer(id: string, requestText: string, answer: LogRequestAnswer, at: string): string {
   const { read } = answer;
-  const lines = [`# Answer to ${id}`, "", `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
+  const lines = [`# Answer to ${id}`, "", ...missingRows(read), `Answered ${at}.`, "", "```json", requestText.trim(), "```", "",
     `- Ledger files read: ${read.files}`, `- Files that could not be read: ${read.unread}`,
     `- Older archives moved to cold storage and not read: ${read.coldArchives}`,
     `- Rows used: ${read.rows}`, `- Replayed copies skipped: ${read.replayed}`, `- Rows with no time, skipped: ${read.undated}`,
     `- Newest row used: ${read.newest ?? "none"}`, ...answer.facts.map((f) => `- ${f}`)];
-  if (read.unread > 0 || read.coldArchives > 0) lines.push("", "**This count is incomplete.** Some of the window could not be read.");
   if (read.rows === 0) lines.push("", "No row matched. Check the step names before you read this as zero.");
   for (const t of answer.tables) {
     lines.push("", `## ${t.title}`, "", `| ${t.columns.map(cell).join(" | ")} |`, `|${" --- |".repeat(t.columns.length)}`,
@@ -1069,6 +1081,21 @@ export const renderLogRefusal = (id: string, why: string, at: string): string =>
 
 /** What a request file may be called, for the guide and for the page a file with another name gets. */
 export const LOG_REQUEST_NAME_RULE = "A name is 3 to 100 letters, digits, hyphens and underscores, starts with a letter or digit, and ends in .json.";
+
+/** W1-T19739: the form that asks for task ids instead of an answer from the logs, and the most ids one request gets. */
+export const TASK_ID_REQUEST_FORM = "reserve_ids";
+export const TASK_ID_REQUEST_MOST = 10;
+const TASK_ID_GUIDE = `## Get task ids
+
+Commit \`requests/<name>.json\` with only these fields:
+
+\`\`\`json
+{"instance": "core", "form": "${TASK_ID_REQUEST_FORM}", "count": 2}
+\`\`\`
+
+\`count\` goes up to ${TASK_ID_REQUEST_MOST}, and is 1 when you leave it out. The answer names each \`W1-T\` id and its holder, usually within five minutes.
+The core daemon reserves them on origin, so two threads never get the same id. To get more ids, use a new name.
+`;
 
 /** The guide kept at the top of the branch, written from this file so it never drifts from what is accepted. */
 export function logRequestGuide(): string {
@@ -1087,7 +1114,9 @@ Waiting requests are answered in up to three shared reads of the logs, by how fa
 the last week, then older ones. **Ask for a day or less when you can.** A longer window needs more free memory, and it waits or starts
 again when the host runs short. To ask again, use a new name.
 
-Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\` and \`since\`. Most take \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
+To get task ids instead of an answer from the logs, see the end of this page.
+
+Every request to the logs has \`instance\` (such as \`core\`, \`console\` or \`site\`; each is answered from its own logs), \`form\`, \`since\`, \`steps\` (up to 20 ledger steps) and, if you like, \`until\` and \`where\`
 (exact values of the text fields below; group \`by\` any other field instead).
 
 | form | answers | extra fields |
@@ -1122,6 +1151,7 @@ For rows, text prints only from this word field list: ${[...LOG_REQUEST_WORD_FIE
 Other non-identifying code-listed fields print only numbers or true/false. The fields form shows only code-listed schema names, so a map's data keys stay private.
 For count, count_by and numbers, \`per\` is hour or day (UTC); \`each\` names a list field and asks about each element instead of the row.
 Element field names are relative to an object element; a number or true/false element is \`value\`. A non-list contributes no elements.
-Use the host desk for a fact about the host.
-`;
+Use the host desk for a fault that needs the rows themselves, or for a fact about the host.
+
+${TASK_ID_GUIDE}`
 }
