@@ -90,3 +90,25 @@ test("W1-T19252: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(snapshot(control.replace("// kept", "// x")).tokens, original.tokens,
     "a changed string must fail"), assert.AssertionError);
 });
+
+test("W1-T19944: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/cli/commands/review.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return; // Released once this compression reaches main.
+  const base = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  t.diagnostic(`comments: ${base.commentLines} -> ${actual.commentLines} lines, ` +
+    `${base.commentBytes} -> ${actual.commentBytes} bytes`);
+  assertSameTokens(actual.tokens, base.tokens, "executable tokens must remain unchanged");
+  assert.equal(actual.syntaxDigest, base.syntaxDigest, "parsed syntax must remain unchanged");
+  assert.ok(actual.commentLines < base.commentLines, "comment lines must decrease");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes must decrease");
+});
+
+test("W1-T19944: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/cli/commands/review.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  assertSameTokens(actual.tokens, snapshot(before).tokens, "executable tokens must remain unchanged");
+});
