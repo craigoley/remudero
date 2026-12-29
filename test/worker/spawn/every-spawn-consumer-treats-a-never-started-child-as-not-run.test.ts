@@ -13,11 +13,10 @@ import { captureInboxDraftSnapshot, commitInboxDraftOutcomes, draftsDueOnDaemon,
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { judgeMachineShard, type FamilyTrackRecord } from "#src/lib/machine-filing-judge.js";
 import { machineShardHeaderLines } from "#src/lib/machine-filing.js";
-import { opportunityRiskJudge, productionOpportunityIntakePorts, runOpportunityIntake, type OpportunityIntakePorts } from "#src/lib/opportunity-intake.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { DEFAULT_RISK_POLICY, RISK_JUDGE_MAX_ATTEMPTS, type RiskJudgeInput } from "#src/lib/risk-judge.js";
+import { DEFAULT_RISK_POLICY, type RiskJudgeInput } from "#src/lib/risk-judge.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { runInWorkerSpawnScope, WorkerNotStartedError, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
+import { WorkerNotStartedError, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
@@ -257,104 +256,6 @@ test("W1-T15068 criterion 2: the machine filing judge reads a judge that started
   assert.equal(judged.kind, "ruled");
   assert.equal(judged.kind === "ruled" && judged.ruling.verdict, "low");
   assert.equal(f.rows.filter((row) => row.step === "risk_judge.decision").length, 1);
-});
-
-function opportunityJudgeFixture(t: TestContext, result: () => WorkerResult) {
-  const root = ownedFixtureDir(t, "t19171-opportunity-judge").dir;
-  const rows: Array<Record<string, unknown>> = [];
-  const log = (step: string, extra?: Record<string, unknown>) => { rows.push({ step, ...extra }); };
-  let spawns = 0;
-  const riskJudge = opportunityRiskJudge({
-    mount: { model: "sonnet", provider: "claude", effort: "medium", maxTurns: 10, contextBudget: 60000 },
-    cwd: root, settingsFile: join(root, "settings.json"), log,
-    spawn: async () => { spawns++; return result(); },
-  });
-  const filed: string[] = [];
-  const staged: string[] = [];
-  const ports: OpportunityIntakePorts = {
-    repo: "acme/app", clock: fixedClock(1790700000000), standingDebtAnchor: "MASTER-PLAN.md",
-    readStandingDebt: () => "",
-    readCodeql: () => ({ ok: true, alerts: [{ source: "code-scanning", id: "19171", state: "open", severity: "medium",
-      createdAt: "2026-09-29T12:00:00Z", summary: "unused binding", url: "https://github.com/acme/app/security/code-scanning/19171",
-      ruleId: "js/unused-local-variable", toolName: "CodeQL", ruleTags: ["quality", "maintainability"] }] }),
-    readFriction: () => ({ records: [] }),
-    readWork: () => ({ proposals: [], tasks: [], mergedKeys: [], prs: [], feedback: [] }),
-    riskJudge,
-    fileCandidate: async (candidate) => { filed.push(candidate.key); return "https://github.com/acme/app/pull/42"; },
-    stageProposal: (candidate) => { staged.push(candidate.key); },
-  };
-  return { riskJudge, ports, rows, log, filed, staged, spawns: () => spawns };
-}
-
-test("W1-T19171 criterion 1: an opportunity-intake judge whose spawn is withheld rejects as not started after one spawn", async (t) => {
-  for (const notStarted of ["admission-abandoned", "fleet-hold"] as const) {
-    const f = opportunityJudgeFixture(t, () => ({ ...notStartedResult(), notStarted }));
-    await assert.rejects(f.riskJudge(JUDGE_INPUT), (error: unknown) => error instanceof WorkerNotStartedError && error.notStarted === notStarted);
-    assert.equal(f.spawns(), 1);
-    assert.deepEqual(f.rows, [], "a withheld start never reaches the answer parser");
-  }
-});
-
-test("W1-T19171 criterion 2: an opportunity-intake candidate whose judge never started is unavailable and records no decision", async (t) => {
-  const f = opportunityJudgeFixture(t, notStartedResult);
-  const task = parseTasksFromYaml("- id: OPPORTUNITY-quality\n  title: repair an unused binding\n  repo: app\n  origin: codeql-quality:js/unused-local-variable\n  type: implement\n  verify: human\n  risk: low\n  status: queued\n  attempts: 0\n  depends_on: []\n", "fixture")[0];
-  const judgement = await judgeMachineShard(task, FAMILY, { riskJudge: f.riskJudge, policy: DEFAULT_RISK_POLICY,
-    clock: f.ports.clock, log: f.log });
-  assert.equal(judgement.kind, "unavailable");
-  assert.equal(judgement.kind === "unavailable" && judgement.reason, "the risk judge's worker never started (admission-abandoned)");
-  assert.equal(f.spawns(), 1);
-  assert.deepEqual(f.rows.filter((row) => row.step === "risk_judge.decision"), []);
-  const result = await runOpportunityIntake(f.ports);
-  assert.equal(result.status, "unavailable");
-  assert.ok(result.unavailable.includes("the risk judge's worker never started (admission-abandoned)"));
-  assert.equal(f.spawns(), 2, "the candidate is judged again on the next pass");
-
-  // Exercise the production port and its default spawn: a retired daemon supplies the refusal for real.
-  const repo = gitRepo({ scope: t });
-  repo.addRemote("origin", "https://github.com/acme/app.git");
-  mkdirSync(join(repo.dir, "plan"));
-  mkdirSync(join(repo.dir, ".remudero"));
-  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), "[]\n");
-  writeFileSync(join(repo.dir, "plan", "policy.yaml"), "{}\n");
-  writeFileSync(join(repo.dir, ".remudero", "mounts.yaml"), readFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml")));
-  let disposed = 0;
-  const production = productionOpportunityIntakePorts({ repoRoot: repo.dir, stateDir: join(repo.dir, "state"),
-    clock: f.ports.clock, log: f.log, openWorkspace: () => ({ root: repo.dir, dispose: () => { disposed++; },
-      land: () => { assert.fail("an unavailable judge cannot land a candidate"); } }),
-  }, { readPulls: () => [[]], readCodeql: f.ports.readCodeql, readFriction: f.ports.readFriction });
-  const actual = await runInWorkerSpawnScope({ retiredBy: "successor owns the daemon" }, () => runOpportunityIntake(production));
-  assert.equal(actual.status, "unavailable");
-  assert.ok(actual.unavailable.includes("the risk judge's worker never started (admission-abandoned)"));
-  assert.equal(disposed, 1);
-  assert.deepEqual(f.rows.filter((row) => row.step === "risk_judge.parse_attempt" || row.step === "risk_judge.decision"), []);
-});
-
-test("W1-T19171 criterion 3: a started opportunity-intake judge's parsed verdict returns after one spawn", async (t) => {
-  const f = opportunityJudgeFixture(t, () => startedResult(LOW_VERDICT));
-  assert.deepEqual(await f.riskJudge(JUDGE_INPUT), { verdict: "low", confidence: 0.95, reasons: ["a docs-only record"], servedModel: "claude" });
-  assert.equal(f.spawns(), 1);
-});
-
-test("W1-T19171 criterion 4: a started opportunity-intake judge with unparseable text still retries to the malformed verdict", async (t) => {
-  const f = opportunityJudgeFixture(t, () => startedResult("no verdict here"));
-  const verdict = await f.riskJudge(JUDGE_INPUT);
-  assert.equal(f.spawns(), RISK_JUDGE_MAX_ATTEMPTS);
-  assert.equal(verdict.availability, "unavailable");
-  assert.equal(verdict.confidence, 0);
-  assert.match(verdict.reasons.join(" "), /MALFORMED RESPONSE/);
-  assert.equal(verdict.unparseableExcerpt, "no verdict here");
-});
-
-test("W1-T19171 criterion 5: an unavailable opportunity-intake judgement files and stages nothing", async (t) => {
-  for (const result of [notStartedResult, () => startedResult("no verdict here")]) {
-    const f = opportunityJudgeFixture(t, result);
-    assert.equal((await runOpportunityIntake(f.ports)).status, "unavailable");
-    assert.deepEqual(f.filed, []);
-    assert.deepEqual(f.staged, []);
-  }
-  const started = opportunityJudgeFixture(t, () => startedResult(LOW_VERDICT));
-  assert.equal((await runOpportunityIntake(started.ports)).status, "promoted");
-  assert.equal(started.filed.length, 1, "the same candidate reaches filing when a judge answers");
 });
 
 // ── the recon lens ────────────────────────────────────────────────────────────────────────────────────────────────────

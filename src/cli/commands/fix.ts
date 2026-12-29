@@ -32,7 +32,7 @@ import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypeche
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
-import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
+import { requireGhVersion, ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
@@ -9297,6 +9297,7 @@ export async function fixCommand(
     return 2;
   }
 
+  await requireGhVersion();
   const config = deps.config ?? loadConfig();
   const ledgerPath = ledgerPathFor(config);
   const self = deps.self ?? resolveOwnerRepo();
