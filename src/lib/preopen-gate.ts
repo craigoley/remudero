@@ -48,6 +48,7 @@ import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
+import { LEDGER_COLD_READERS_FILE } from "./ledger-cold-readers.js";
 import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
 import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
@@ -1534,6 +1535,13 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
         : "If a failing step needs one of these and your task declares it, commit it. If your task does not, make that change inside a declared file.",
       "If that is not possible, name the file and what needs it in your REPORT, so the task's `files:` can be corrected.",
     ]),
+    ...(failedSteps.some((step) => Object.hasOwn(failedDetail, step) && failedDetail[step].includes(LEDGER_COLD_READERS_FILE)) ? [
+      "",
+      `One file is an exception to "only the files your task declares": the harness also commits NEW rows in ${LEDGER_COLD_READERS_FILE}.`,
+      "If a step above names an undeclared reader that your change adds, add one whole `{ file, site, cold, reason }` row for it to",
+      "LEDGER_COLD_READER_REGISTRY, with plain string values. Read what the reader does with a cold archive and say that truthfully.",
+      "Never change an existing row or add a name to a `declare(...)` list: the harness refuses the whole file then.",
+    ] : []),
     "",
     "Fix each one in your own change (never by lowering a baseline your change did not move). Then run",
     "`rmd preflight --fast --light` until it passes: it is the check the harness runs again after you. Do not run it",
