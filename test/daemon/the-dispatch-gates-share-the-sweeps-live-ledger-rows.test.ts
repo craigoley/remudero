@@ -61,8 +61,9 @@ async function gates(t: TestContext, stateDir: string, path: string) {
   };
 }
 
-/** The same answers from gates that start now and from a separate read of the file. */
-async function expected(t: TestContext, stateDir: string, path: string) {
+/** The same answers from gates that start now and from a separate read of the file. `held` is a breaker memory that has
+ *  watched every step, as a running gate's has: it still counts a run whose row a rotation removed. */
+async function expected(t: TestContext, stateDir: string, path: string, held: ReturnType<typeof createDispatchBreakerCache>) {
   const lines = readLedgerLines(path);
   const cache = createDispatchBreakerCache();
   const fresh = (await gates(t, stateDir, path)).dispatch();
@@ -70,7 +71,11 @@ async function expected(t: TestContext, stateDir: string, path: string) {
     const detail = evaluateDispatchBreakerCorroboratedDetailed(path, answer.id, cache, []);
     assert.deepEqual([answer.tripped, answer.fresh], [detail.state === "tripped", detail.freshCount], `${answer.id}: a gate that starts now reads the file`);
   }
-  return { dispatch: fresh, flow: deriveQueueGovernorTrailingFlow(lines, NOW) };
+  const dispatch = fresh.map((answer) => {
+    const detail = evaluateDispatchBreakerCorroboratedDetailed(path, answer.id, held, []);
+    return { ...answer, tripped: detail.state === "tripped", fresh: detail.freshCount };
+  });
+  return { dispatch, flow: deriveQueueGovernorTrailingFlow(lines, NOW) };
 }
 
 const tripped = (answers: ReadonlyArray<{ id: string; tripped: boolean }>) => answers.filter((a) => a.tripped).map((a) => a.id);
@@ -119,8 +124,9 @@ test("W1-T18962 criterion 1: both gates decide on the sweep's rows, never read t
 test("W1-T18962 criterion 2: a row added between two checks, a half-written line and a rotation give the decisions of a fresh read", async (t) => {
   const f = fixture(t, [...Array.from({ length: 4 }, () => start("W1-TA")), opened(1)]);
   const g = await gates(t, f.stateDir, f.path);
+  const held = createDispatchBreakerCache();
   const agree = async (step: string) => {
-    const want = await expected(t, f.stateDir, f.path);
+    const want = await expected(t, f.stateDir, f.path, held);
     const dispatch = g.dispatch();
     const flow = g.flow();
     assert.deepEqual(dispatch, want.dispatch, `breaker, ${step}`);
@@ -157,6 +163,7 @@ test("W1-T18962 criterion 2: a row added between two checks, a half-written line
   writeFileSync(f.path, encode([...kept, merged(4), start("W1-TC")]));
   const rotated = await agree("after a rotation");
   assert.deepEqual(repeated(rotated.dispatch), TASKS, "the kept start is not charged again and the new one is");
+  assert.equal(rotated.dispatch.find((a) => a.id === "W1-TB")?.fresh, 1, "a start the rotation removed still counts for the streak");
 });
 
 test("W1-T18962 criterion 3: when the shared copy cannot be read each gate reads the file itself, and refuses to answer if it cannot", async (t) => {
