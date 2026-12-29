@@ -25,7 +25,14 @@ function runner(t: TestContext, version: string, expressions: string[], versionE
   t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
   const script = `
     import * as transport from '#src/lib/github-transport.js';
+    import { Worker, SHARE_ENV } from 'node:worker_threads';
     const args = ['auth', 'status'];
+    await transport.requireGhVersion();
+    await new Promise((resolve, reject) => {
+      const worker = new Worker("import('#src/lib/github-transport.js').then((transport) => transport.requireGhVersion())", { eval: true, env: SHARE_ENV });
+      worker.once('error', reject);
+      worker.once('exit', (code) => code === 0 ? resolve() : reject(new Error('version worker exited ' + code)));
+    });
     ${expressions.map((expression) => `{
       const answer = await transport.${expression};
       if (answer?.exitCode) throw new Error(answer.stderr);

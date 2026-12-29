@@ -37,7 +37,19 @@ export const GH_MINIMUM_VERSION = { version: "2.48.0", flag: "--slurp" } as cons
 
 // Defer the one version read until the first real transport call. Importing this module from a
 // daemon or serve route must not synchronously spawn a child process.
-let ghVersionReading: { version: string; reason: string } | undefined;
+export interface GhVersionReading { version: string; reason: string; }
+const GH_VERSION_READING_ENV = "RMD_GH_VERSION_READING";
+function inheritedGhVersionReading(): GhVersionReading | undefined {
+  try {
+    const value: unknown = JSON.parse(process.env[GH_VERSION_READING_ENV] ?? "null");
+    if (value && typeof value === "object" && "version" in value && typeof value.version === "string" &&
+        "reason" in value && typeof value.reason === "string") return value as GhVersionReading;
+  } catch { /* malformed process state is treated as not initialized */ }
+  return undefined;
+}
+const inheritedReading = inheritedGhVersionReading();
+let ghVersionReading: GhVersionReading | undefined = inheritedReading;
+let ghVersionReadingAsync: Promise<GhVersionReading> | undefined;
 let ghVersionUnknownReported = false;
 
 class GhVersionRefusal extends RmdError {
@@ -48,35 +60,60 @@ class GhVersionRefusal extends RmdError {
   }
 }
 
+class GhVersionInitializationRequired extends RmdError {
+  constructor() {
+    super("github", 1, "gh version was not initialized; await requireGhVersion() before a synchronous gh call");
+    this.name = "GhVersionInitializationRequired";
+  }
+}
+
 /** Unknown is recorded once and never treated as old; a known old version always refuses. */
-function requireGhVersion(): void {
-  if (ghVersionReading === undefined) {
-    if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
-      ghVersionReading = { version: "unknown", reason: "offline test sentinel" };
-    } else {
-      try {
-        const output = execFileSync("gh", ["--version"], {
-          encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 4096,
-        });
-        ghVersionReading = { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(output)?.[1] ?? "unknown", reason: "unreadable version string" };
-      } catch (error) {
-        const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "no exit code";
-        ghVersionReading = { version: "unknown", reason: `version read failed (${code})` };
-      }
-    }
-  }
-  if (ghVersionReading.version === "unknown" && !ghVersionUnknownReported) {
+function checkGhVersionReading(reading: GhVersionReading): void {
+  ghVersionReading = reading;
+  process.env[GH_VERSION_READING_ENV] = JSON.stringify(reading);
+  if (reading.version === "unknown" && !ghVersionUnknownReported) {
     ghVersionUnknownReported = true;
-    process.stderr.write(`gh version unknown: ${ghVersionReading.reason}; continuing without a version refusal\n`);
+    process.stderr.write(`gh version unknown: ${reading.reason}; continuing without a version refusal\n`);
   }
-  const versionParts = ghVersionReading.version.split(".").map(Number);
+  const versionParts = reading.version.split(".").map(Number);
   const minimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
   const difference = versionParts.findIndex((part, index) => part !== minimumParts[index]);
-  const ghVersionOld = ghVersionReading.version !== "unknown" && difference >= 0 &&
+  const ghVersionOld = reading.version !== "unknown" && difference >= 0 &&
     versionParts[difference] < minimumParts[difference];
-  if (ghVersionOld) {
-    throw new GhVersionRefusal();
+  if (ghVersionOld) throw new GhVersionRefusal();
+}
+
+function requireGhVersionSync(): void {
+  if (ghVersionReading === undefined &&
+      (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN)) {
+    checkGhVersionReading({ version: "unknown", reason: "offline test sentinel" });
   }
+  if (ghVersionReading === undefined) {
+    throw new GhVersionInitializationRequired();
+  }
+  checkGhVersionReading(ghVersionReading);
+}
+
+/** Initialize once before asynchronous runner work; read-plane workers receive this value at startup. */
+export async function requireGhVersion(): Promise<GhVersionReading> {
+  if (ghVersionReading !== undefined) {
+    checkGhVersionReading(ghVersionReading);
+    return ghVersionReading;
+  }
+  ghVersionReadingAsync ??= new Promise((resolve) => {
+    if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
+      resolve({ version: "unknown", reason: "offline test sentinel" });
+      return;
+    }
+    execFile("gh", ["--version"], { encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, maxBuffer: 4096 }, (error, stdout) => {
+      resolve(error
+        ? { version: "unknown", reason: `version read failed (${String((error as NodeJS.ErrnoException).code ?? "no exit code")})` }
+        : { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(String(stdout))?.[1] ?? "unknown", reason: "unreadable version string" });
+    });
+  });
+  const reading = await ghVersionReadingAsync;
+  checkGhVersionReading(reading);
+  return reading;
 }
 
 const DEFAULT_GH_MAX_BUFFER = 1 << 24;
@@ -321,20 +358,20 @@ function presentUnexpiredTokenSync(args: readonly string[], env?: NodeJS.Process
 /** W1-T10279: broker upstream spawn; return stdout, stderr and exit code for pacing/caching.
  * This module owns every `gh` spawn (gh-transport census). */
 export function ghRunForBroker(args: string[], opts: { cwd?: string; maxBuffer: number }): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve) => {
+  return (async () => {
     let env: NodeJS.ProcessEnv | undefined;
     try {
-      requireGhVersion();
+      await requireGhVersion();
       env = ghCredentialEnv("gh", args, undefined);
     } catch (err) {
       // W1-T11926: the broker's caller reads a failed call from stderr, so the named sources go there.
-      return resolve({ stdout: "", stderr: (err as Error).message, exitCode: 1 });
+      return { stdout: "", stderr: (err as Error).message, exitCode: 1 };
     }
-    execFile("gh", args, { cwd: opts.cwd, encoding: "utf8", maxBuffer: opts.maxBuffer, timeout: DEFAULT_GH_CALL_TIMEOUT_MS, env }, (err, stdout, stderr) => {
+    return await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => execFile("gh", args, { cwd: opts.cwd, encoding: "utf8", maxBuffer: opts.maxBuffer, timeout: DEFAULT_GH_CALL_TIMEOUT_MS, env }, (err, stdout, stderr) => {
       const code = (err as { code?: unknown } | null)?.code;
       resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: err ? (typeof code === "number" ? code : 1) : 0 });
-    });
-  });
+    }));
+  })();
 }
 
 /** The broker socket for this read, or `undefined` for today's direct, floored path. A write by
@@ -377,7 +414,7 @@ async function ghBrokeredAsync(args: readonly string[], readOpts: GhJsonReadOpti
 export function ghExec(args: string[], opts: ExecFileSyncOptionsWithStringEncoding): string;
 export function ghExec(args: string[], opts?: ExecFileSyncOptions): Buffer;
 export function ghExec(args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
-  requireGhVersion();
+  requireGhVersionSync();
   admitInstallationReadSync(args);
   // W1-T10279: with a live broker the same one spawn runs the broker client in place of `gh`, unfloored.
   const socket = ghBrokerSocketFor(args, opts.env, typeof opts.cwd === "string" ? opts.cwd : undefined);
@@ -399,7 +436,7 @@ export function ghExec(args: string[], opts: ExecFileSyncOptions = {}): string |
 export function ghExecFile(file: string, args: string[], opts: ExecFileSyncOptionsWithStringEncoding): string;
 export function ghExecFile(file: string, args: string[], opts?: ExecFileSyncOptions): Buffer;
 export function ghExecFile(file: string, args: string[], opts: ExecFileSyncOptions = {}): string | Buffer {
-  if (basename(file) === "gh") requireGhVersion();
+  if (basename(file) === "gh") requireGhVersionSync();
   if (basename(file) === "gh") admitInstallationReadSync(args);
   const isGh = basename(file) === "gh";
   refuseSentinelGhToken(file, args, opts.env);
@@ -427,7 +464,7 @@ export function ghJson(
   env?: NodeJS.ProcessEnv,
   opts: { fresh?: boolean } = {},
 ): unknown {
-  if (exec === execFileSync) requireGhVersion();
+  if (exec === execFileSync) requireGhVersionSync();
   // W1-T3297: injected exec reaches no network and must not spend a shared window.
   const isApiCall = args[0] === "api";
   const execArgs = isApiCall && !args.includes("-i") ? [...args, "-i"] : args;
@@ -605,16 +642,18 @@ export async function ghJsonAsync(
 }
 
 async function ghStdoutAsync(args: string[], execArgs: string[], execAsync: typeof execFileAsync, readOpts: GhJsonReadOptions = {}): Promise<string> {
-  if (execAsync === execFileAsync) requireGhVersion();
-  const run = async (): Promise<string> => (await withGhKillEscalation(
-    execAsync("gh", execArgs, {
-      encoding: "utf8",
-      maxBuffer: DEFAULT_GH_MAX_BUFFER,
-      timeout: DEFAULT_GH_CALL_TIMEOUT_MS,
-    }),
-    execArgs,
-    DEFAULT_GH_CALL_TIMEOUT_MS,
-  )).stdout;
+  const run = async (): Promise<string> => {
+    if (execAsync === execFileAsync) await requireGhVersion();
+    return (await withGhKillEscalation(
+      execAsync("gh", execArgs, {
+        encoding: "utf8",
+        maxBuffer: DEFAULT_GH_MAX_BUFFER,
+        timeout: DEFAULT_GH_CALL_TIMEOUT_MS,
+      }),
+      execArgs,
+      DEFAULT_GH_CALL_TIMEOUT_MS,
+    )).stdout;
+  };
   // Only real transport coalesces; injected executors may have independent side effects.
   if (execAsync !== execFileAsync) {
     await admitInstallationReadAsync(args);
@@ -690,12 +729,12 @@ export async function ghTextAsync(
   opts: { maxBuffer?: number; timeout?: number; env?: NodeJS.ProcessEnv; fresh?: true; encoding?: "latin1"; signal?: AbortSignal } = {},
   execAsync: GhAsyncExecutor = execFileAsync,
 ): Promise<string> {
-  if (execAsync === execFileAsync) requireGhVersion();
   const maxBuffer = opts.maxBuffer ?? DEFAULT_GH_MAX_BUFFER;
   const timeout = opts.timeout ?? DEFAULT_GH_CALL_TIMEOUT_MS;
   const env = opts.env;
   const encoding: BufferEncoding = opts.encoding ?? "utf8";
   const read = async (): Promise<string> => {
+    if (execAsync === execFileAsync) await requireGhVersion();
     opts.signal?.throwIfAborted();
     const execOpts = { encoding, maxBuffer, timeout, ...(opts.signal === undefined ? {} : { signal: opts.signal }),
       ...(env === undefined ? {} : { env }) };
@@ -756,7 +795,6 @@ export async function ghLinesAsync(
   onLine: (line: string) => void,
   opts: { timeout?: number } = {},
 ): Promise<void> {
-  requireGhVersion();
   const timeout = opts.timeout ?? DEFAULT_GH_CALL_TIMEOUT_MS;
   await admitInstallationReadAsync(args);
   refuseSentinelGhToken("gh", args, undefined);
@@ -768,6 +806,7 @@ export async function ghLinesAsync(
   }
   await applyGhReadCadenceAsync(args);
   await presentUnexpiredTokenAsync(args);
+  await requireGhVersion();
   const child = spawn("gh", args, { stdio: ["ignore", "pipe", "pipe"], env: ghCredentialEnv("gh", args, undefined) });
   // Not spawn's own `timeout`: a child that never started never exits, and that timer then holds the process open.
   // W1-T9651: bounded by loop-available time, so a held loop never kills a log that already finished.
@@ -2521,9 +2560,8 @@ export function ghInteractiveRead(
   args: readonly string[],
   opts: ExecFileSyncOptions & { deps?: GhReadCadenceDeps } = {},
 ): Promise<string | Buffer> {
-  requireGhVersion();
   const { deps = {}, ...execOpts } = opts;
-  return routeInteractiveGhRead(args, deps).then((route) => {
+  return requireGhVersion().then(() => routeInteractiveGhRead(args, deps)).then((route) => {
     const env = { ...(execOpts.env ?? deps.env ?? process.env), ...route.envOverlay };
     return ghExecFile("gh", [...args], { ...execOpts, env });
   });

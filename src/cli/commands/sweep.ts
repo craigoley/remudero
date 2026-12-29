@@ -16,7 +16,7 @@ import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
-import { ghJsonAsync } from "../../lib/github-transport.js";
+import { requireGhVersion, ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
 import { liveInflightRuns } from "../../lib/report-commands.js";
 import { worktreeRemove, worktreeRemoveAsync, releaseReviewWorktree, runWorktreeReapRung, type WorktreeReapSummary } from "../../lib/worker.js";
@@ -964,6 +964,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     console.error(badArg + "\n" + USAGE);
     return 2;
   }
+  await requireGhVersion();
   const dryRun = rest.includes("--dry-run");
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
