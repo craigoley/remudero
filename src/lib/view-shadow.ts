@@ -1214,19 +1214,6 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         if (own.lastSampleMs === null || now - own.lastSampleMs >= VIEW_SHADOW_SAMPLE_MS) {
           own.sinceMs ??= now; own.lastSampleMs = now; own.samples++; state.streakSamples++;
         }
-      } else if (project !== undefined && projects?.pages) {
-        const pages = [...projects.pages.values()];
-        const current = new Set(pages);
-        const previous = Object.hasOwn(state.projects ?? {}, project) ? state.projects![project] : undefined;
-        state.projects = {
-          ...Object.fromEntries(Object.entries(state.projects ?? {}).filter(([name]) => current.has(name))),
-          [project]: {
-            samples: (previous?.samples ?? 0) + 1,
-            sinceMs: previous?.sinceMs ?? now,
-            hourly: countHour(previous?.hourly, now, pages.filter(name => name === project).length),
-          },
-        };
-        state.streakSamples++;
       } else {
         const keys = keysOf(stateKey, state, now);
         if (!keys.has(key)) (state.streakKeys ??= []).push(key);
@@ -1234,6 +1221,19 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         retireKeys(stateKey, state, now);
         state.streakSamples++;
         state.hourly = countHour(state.hourly, now, keys.size);
+        if (project !== undefined && projects?.pages) {
+          const pages = [...projects.pages.values()];
+          const current = new Set(pages);
+          const previous = Object.hasOwn(state.projects ?? {}, project) ? state.projects![project] : undefined;
+          state.projects = {
+            ...Object.fromEntries(Object.entries(state.projects ?? {}).filter(([name]) => current.has(name))),
+            [project]: {
+              samples: (previous?.samples ?? 0) + 1,
+              sinceMs: previous?.sinceMs ?? now,
+              hourly: countHour(previous?.hourly, now, pages.filter(name => name === project).length),
+            },
+          };
+        }
       }
       if (diffs.some((d) => d.classification === "real")) {
         const classes = Object.fromEntries(SHADOW_CLASSIFICATIONS.map((c) => [c, diffs.filter((d) => d.classification === c).length]));
@@ -1244,7 +1244,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         opts.log(VIEW_SHADOW_DIFF_STEP, { view, key, ...(required === undefined ? {} : { qualificationGeneration: required }), classes, ...(legacy.inputs ? { inputs: legacy.inputs } : {}), ...(legacy.paired ? { paired: legacy.paired } : {}), diffs: diffs.map((d) => (d.classification === "real" ? { ...d, ...sides(d.path) } : d)) });
       }
       summarize(view, state, now, { diffs });
-      persist(stateKey, state, population ? { reset: reset || populationChanged, ...(reset || populationChanged ? { replace: state.population!.pages.map(page => page.logicalKey) } : {}) } : { reset, ...(reset || projects !== undefined ? {} : { add: key, atMs: now }) });
+      persist(stateKey, state, population ? { reset: reset || populationChanged, ...(reset || populationChanged ? { replace: state.population!.pages.map(page => page.logicalKey) } : {}) } : { reset, ...(reset ? {} : { add: key, atMs: now }) });
       return { view, key, diffs };
     },
     readiness: () => {
