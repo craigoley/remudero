@@ -51,7 +51,6 @@ const NOT_STARTED: Readonly<Record<string, string>> = {
   knowledgeGardener: "W1-T19766",
   opportunityIntake: "W1-T19766",
   opportunityOutcomes: "W1-T19766",
-  onSpawnInfraBlocked: "W1-T19777",
 };
 
 /** Optional members at the top level of `export interface DaemonDeps`. */
