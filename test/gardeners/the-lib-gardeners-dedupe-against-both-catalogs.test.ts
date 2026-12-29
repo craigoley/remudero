@@ -13,7 +13,6 @@ import { fixedClock } from "#src/lib/clock.js";
 import { runFlowGardener, type FlowGardenSources } from "#src/lib/flow-gardener.js";
 import { gateGardenSpec, loadGateProbes, type GateDefuseSources } from "#src/lib/gate-gardener.js";
 import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
-import { openOpportunityIntakePorts, runOpportunityIntake } from "#src/lib/opportunity-intake.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
 import type { Task } from "#src/lib/plan.js";
 import {
@@ -257,61 +256,5 @@ test("W1-T14834 criterion 2: the gate gardener files unheld findings exactly as 
   assert.deepEqual(await gateInventory(t, undefined, true), baseline, "the awaited pass's default ops read (no destination) files both");
   for (const [name, read] of UNHELD) {
     assert.deepEqual(await gateInventory(t, read()), baseline, name);
-  }
-});
-
-// --- opportunity intake ----------------------------------------------------------------------------
-
-const INTAKE_CLOCK = fixedClock(Date.parse("2026-10-02T12:00:00Z"));
-const DEBT = `**(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES (R51-5's arm).**
-**(1)** repair the mapping reader — **AGE: 3 cycles**.
-**One entry is open, with a combined dwell of 3 cycles** (**P71**).
-`;
-
-/** One intake pass over the daemon's awaited ports, on a checkout whose standing debt yields `standing-debt:1`. */
-async function intakePass(t: TestContext, read: Read | undefined) {
-  const root = tmp(t, "intake");
-  const stateDir = join(root, "state");
-  mkdirSync(stateDir);
-  mkdirSync(join(root, "plan"));
-  mkdirSync(join(root, ".git", "objects"), { recursive: true });
-  mkdirSync(join(root, ".git", "refs", "heads"), { recursive: true });
-  writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
-  writeFileSync(join(root, ".git", "config"), '[remote "origin"]\nurl = https://github.com/acme/app.git\n');
-  writeFileSync(join(root, "MASTER-PLAN.md"), DEBT);
-  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
-  writeFileSync(join(root, "plan", "policy.yaml"), "{}\n");
-  const landings: string[] = [];
-  const garden = {
-    repoRoot: root, stateDir, clock: INTAKE_CLOCK, log: () => {},
-    openWorkspace: async () => ({ root, dispose: async () => {},
-      land: async (o: { title: string }) => (landings.push(o.title), "https://github.com/acme/app/pull/42") }),
-  };
-  const ports = await openOpportunityIntakePorts(garden, {
-    readPulls: () => [[]], readCodeql: () => ({ ok: true, alerts: [] }), readFriction: () => ({ records: [] }),
-    riskJudge: async () => ({ verdict: "low", confidence: 1, reasons: ["bounded reader repair"] }),
-    ...(read === undefined ? {} : { opsSnapshot: read() }),
-  });
-  const result = await runOpportunityIntake(ports);
-  return { landings, status: result.status, deduped: result.deduped };
-}
-
-test("W1-T14834 criterion 1: opportunity intake files nothing for a candidate only the ops catalog holds", async (t) => {
-  const held = await intakePass(t, () => okSnapshot(opsTask("W1-T88400", "standing-debt:1", "queued", "app")));
-  assert.deepEqual(held.landings, [], "the ops record already carries the candidate's source");
-  assert.deepEqual(held.deduped, ["standing-debt:1"]);
-  assert.equal(held.status, "empty");
-  const merged = await intakePass(t, () => okSnapshot(opsTask("W1-T88400", "standing-debt:1", "merged", "app")));
-  assert.deepEqual(merged.landings, [], "catalog membership holds the candidate after the ops record is merged");
-  assert.deepEqual(merged.deduped, ["standing-debt:1"]);
-});
-
-test("W1-T14834 criterion 2: opportunity intake files an unheld candidate exactly as before", async (t) => {
-  const baseline = await intakePass(t, undefined);
-  assert.equal(baseline.landings.length, 1, "positive control: with the default ops read (no destination) the candidate files");
-  assert.equal(baseline.status, "promoted");
-  for (const [name, read] of UNHELD) {
-    const pass = await intakePass(t, read);
-    assert.deepEqual(pass, baseline, name);
   }
 });

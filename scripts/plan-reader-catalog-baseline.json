@@ -23,7 +23,6 @@
   { "file": "src/lib/measurement-cadence.ts", "catalog": "gap", "reason": "Knowledge measurement joins ledger rows to public task file lists. Ops coverage is deferred for that advisory report." },
   { "file": "src/lib/now-view.ts", "catalog": "two-catalog", "reason": "Each instance plan is read as its daemon reads it, and the board rows come from the served catalog context, which carries the ops records." },
   { "file": "src/lib/onboard/synthesize.ts", "catalog": "public-by-design", "reason": "Onboarding drafts and validates the target repository's initial plan." },
-  { "file": "src/lib/opportunity-intake.ts", "catalog": "gap", "task": "W1-T14834" },
   { "file": "src/lib/opportunity-outcomes.ts", "catalog": "gap", "reason": "The read-only improvement effect report follows the selected repository plan. Ops effect attribution is deferred." },
   { "file": "src/lib/ops-catalog-source.ts", "catalog": "public-by-design", "reason": "The matched filename is the monolith in a pinned ops tree. This reader supplies the ops half of catalog composition." },
   { "file": "src/lib/panel-graph.ts", "catalog": "gap", "task": "W1-T14835", "reason": "Inbox referents can read both catalogs. The console graph and trace still use the public plan." },
