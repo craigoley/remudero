@@ -51,8 +51,8 @@ function pullRow(prNumber: number, headSha: string, repo: string): Record<string
     created_at: touched, head: { ref: `run-W1-T${prNumber}-1`, sha: headSha, repo: { full_name: `o/${repo}` } } };
 }
 
-function generation(publishedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
-  return { generation: 1, source: "inline", publishedAtMs,
+function generation(readStartedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
+  return { generation: 1, source: "inline", readStartedAtMs,
     facts: { openPrViews: views, ...(openPrError === undefined ? {} : { openPrError }) } as unknown as TickReadFacts };
 }
 

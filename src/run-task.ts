@@ -29555,7 +29555,7 @@ export function buildOpenPrViews(owner: string, repo: string, ledgerPath: string
 /** W1-T7734 — THE SWEEP'S SAME-PASS RE-READ OF ONE PR. The act-time guard caught a moved head; this reads that PR (and its rollup) once more THROUGH THE
  * DAEMON'S PACER, rebuilds its `OpenPrView` with the same producer a whole pass uses, and carries the board-wide facts one PR's read cannot recompute.
  * `undefined` is a PR that is no longer open. A failed read THROWS, so the sweep names the error and stands down. */
-/** W1-T7734: stamps the facts a pass is served with the publish time of the generation they came from, so
+/** W1-T7734: stamps the facts a pass is served with the read start of the generation they came from, so
  *  `sweep.disposed` can record how old the view was when a PR was acted on. A read taken for this pass alone
  *  (no published generation was served) is stamped with the moment it was requested. */
 export function servedTickRead<T extends object>(
@@ -29567,7 +29567,7 @@ export function servedTickRead<T extends object>(
     const requestedAtMs = systemClock.now();
     const facts = await serve();
     if (facts === undefined) return undefined;
-    return { ...facts, servedPublishedAtMs: before !== undefined && facts === before.facts ? before.publishedAtMs : requestedAtMs };
+    return { ...facts, servedPublishedAtMs: before !== undefined && facts === before.facts ? before.readStartedAtMs : requestedAtMs };
   };
 }
 
