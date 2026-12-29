@@ -42205,7 +42205,7 @@ const COMMANDS: readonly CommandSpec[] = [
   {
     name: "inspect",
     syntax: "rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name> | --repo-root <absolute-dir> task-record <task-id>",
-    summary: "Read an explicit state directory without CLI housekeeping, audit writes, credential refresh or self-sync.",
+    summary: "Inspect ledger history, skill effectiveness or task identity without writing state.",
     detail: "Explicit read-only entry point for ledger-grep, skill effectiveness and task-record. Task-record reads the public plan from an existing absolute --repo-root and reports only catalog identity. Requires an existing absolute --state-dir; never provisions HOME config or state. Runs before CLI invocation logging, temp cleanup, credential refresh and source freshness. Unknown verbs, lifecycle writes and unsupported flags are refused before dispatch. Ledger diagnostics read the complete archive-plus-live union and refuse incomplete history. Ordinary command behavior is unchanged.",
   },
   {
