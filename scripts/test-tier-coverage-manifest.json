@@ -1257,7 +1257,6 @@
     "test/host-update-reclaim.test.ts": 4410,
     "test/host-update-tmp-paths.test.ts": 706,
     "test/host-worker-budget-is-sized-to-the-host.test.ts": 2462,
-    "test/hot-file-gardener.test.ts": 2681,
     "test/html-comments-are-not-changeset-claims.test.ts": 670,
     "test/human-gate-change-management.test.ts": 3076,
     "test/human-gate-classification.test.ts": 1485,

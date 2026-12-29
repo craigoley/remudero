@@ -445,7 +445,6 @@ import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
 import { flowGardenSpec } from "./lib/flow-remedy-gardener.js";
 import { FIX_LANE_WINDOW_MS, fixLaneGardenSpec, readOperatorInterventions, type FixLaneSources, type InterventionRead } from "./lib/fix-lane-gardener.js";
-import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from "./lib/hot-file-gardener.js";
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, recordScopeVoidedApproval, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
@@ -10258,6 +10257,7 @@ function* fixCensusSnapshotSteps(
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !/^(?:GIT_|NODE_TEST_CONTEXT$|RMD_SELF_SYNC_DONE$)/.test(key)));
   env[CENSUS_SNAPSHOT_ENV] = path;
+  env[LEDGER_STEP_FACTS_ENV] = repairLedgerStepFacts() ?? "";
   const scriptsRoot = repoRoot;
   // Pinned to scripts/census-precheck.mjs's CENSUS_SUITE_CHILD_TIME_BOUND_MS: a budget reporting any other value refuses.
   const childTimeBoundMs = 120_000;
@@ -15124,19 +15124,6 @@ function gardenPlanOrigins(repoRoot: string, stateRoot: string, opsSnapshot: () 
     ...catalogOrigins(loadPlan(resolveRepoLayout(repoRoot).planMonolith), opsSnapshot()),
     ...stagedTaskFileOrigins(stateRoot).map((s) => s.origin),
   ];
-}
-
-/** W1-T14833: a garden pass that reads the ops snapshot once per firing, before its synchronous `planOrigins` port runs. */
-function withOpsSnapshot(
-  stateDir: string,
-  build: (opsSnapshot: () => OpsCatalogSnapshot | undefined) => { pass: () => void | Promise<void>; due: () => boolean | Promise<boolean> },
-): (() => Promise<void>) & { due: () => boolean | Promise<boolean> } {
-  let snapshot: OpsCatalogSnapshot | undefined;
-  const inner = build(() => snapshot);
-  return Object.assign(async () => {
-    snapshot = await readOpsSnapshotForDedupe(stateDir);
-    await inner.pass();
-  }, { due: inner.due });
 }
 
 /** Prepare the plan destination's id population before a garden calls its synchronous minter. */
@@ -26994,7 +26981,7 @@ export function gardenTaskDestination(stateRoot: string, repoDir: string, owner:
  *  the selector-shadow checkout. Not listed: `gate` (it also lands .github/workflows/ci-gate.yml), and the gardens that
  *  edit task files they do not file, reserve no id, or land other files: plan, backlog, redesign, queue-judge, test,
  *  config, export, knowledge, machine-judge, review-replay, fix-lane. */
-const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
+const TASK_FILES_ONLY_GARDENS: ReadonlySet<GardenName> = new Set(["ci-friction", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts", "efficiency"]);
 
 /** One pass of one garden; it logs its own failure under the garden's own step name and never throws. */
 export type RegisteredGardenPass = (() => void | Promise<void>) & { due?: () => boolean | Promise<boolean> };
@@ -27608,7 +27595,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     case "overseer":
       return async () => {
         try {
-          const pass = runGardenerOverseer(productionGardenerOverseerPorts({ stateDir, repoRoot, owner, repo, fetch: ghJson, log, escalate: raiseDuplicate }));
+          const ports = productionGardenerOverseerPorts({ stateDir, repoRoot, owner, repo, fetch: ghJson, log, escalate: raiseDuplicate });
+          let pass;
+          try {
+            pass = runGardenerOverseer(ports);
+          } catch (error) {
+            if (!(error instanceof Error) || !/^overseer ledger union incomplete: [1-9]\d* file\(s\) unread$/.test(error.message)) throw error;
+            // The ledger read failed before the overseer changed state or delivered effects.
+            pass = runGardenerOverseer(ports);
+          }
           if (pass.ran) {
             try { log("improvement_effects.pass", await reconcileManagedImprovementEffects({ stateDir, repoRoot, repository: `${owner}/${repo}`, log })); }
             catch (error) {
@@ -27619,24 +27614,6 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
           log("gardener_overseer.overseer_failed", { error: String((e as Error)?.message ?? e) });
         }
       };
-    // W1-T4803: the files merge conflicts strand pull requests on, ranked by PR minutes; the
-    // costliest one no task restructures is filed as one plan-only proposal.
-    case "hot-file": {
-      const d = deps("hot-file", raiseDuplicate);
-      // W1-T14833: a finding already filed in the ops catalog is held too; the snapshot is read once per firing.
-      return withOpsSnapshot(stateDir, (opsSnapshot) => {
-        const sources: HotFileGardenSources = {
-          ledgerRecords: () => readCiFrictionLedgerRecords(stateDir),
-          mainHistory: (sinceIso) => readMainHistory(repoRoot, sinceIso),
-          // W1-T12222: a file that waits for the landing holds its finding, so its origin counts as filed.
-          planOrigins: () => gardenPlanOrigins(repoRoot, config.root, opsSnapshot),
-          mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
-          fileExists: (file) => existsSync(join(repoRoot, file)),
-        };
-        const pass = gardenPass(hotFileGardenSpec(d, sources), d);
-        return { pass, due: pass.due! };
-      });
-    }
     // Operator ruling 2026-09-29: the LLM judge in the middle of machine-filed work. W1-T5361 moved it off
     // the daemon loop; a pass that throws is still ledgered as machine_judge.failed.
     // Paced (gardenPacingDue): a pass that judged nothing new widens the wait, and a changed plan tree or operator release is due at once.
@@ -42847,6 +42824,7 @@ import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT
 import { stagedInstall, type StagedInstallFailure } from "./lib/staged-install.js";
 import { hashInstallInputs, installHashMarkerPath } from "./lib/install-hash.js";
 import { isTaskShardName } from "./lib/task-shard-name.js";
+import { LEDGER_STEP_FACTS_ENV, repairLedgerStepFacts } from "./lib/ledger-step-facts.js";
 import { awaitMainEntryFromStore, materializeMainEntryFromStore, runningTreeBuild, type OwnTreeFillOptions, type StoreLog } from "./lib/child-entry-store.js";
 // W1-T9738: moved to the engine module, so a suite that drives it never imports this file; re-exported for callers here.
 import { buildEngineAfterStore } from "./lib/engine-tree.js";

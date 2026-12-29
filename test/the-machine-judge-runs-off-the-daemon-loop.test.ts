@@ -24,7 +24,7 @@ test("W1-T5361: the daemon starts no in-process machine-filing judge; the judge 
   // Checked first, so a tree without the registered judge never starts a single garden below.
   assert.equal(registry.isRegisteredGardenName(JUDGE), true, "the judge is a registered garden");
   const names = registry.REGISTERED_GARDEN_NAMES as readonly string[];
-  assert.equal(names.indexOf(JUDGE), names.indexOf("hot-file") - 1, "it keeps the slot the in-process starter held, just before hot-file");
+  assert.equal(names.indexOf(JUDGE), names.indexOf("host-resource") - 1, "it keeps the slot the in-process starter held, just before host-resource");
   const schedule = registry.gardenSchedule(JUDGE as registry.RegisteredGardenName);
   assert.equal(schedule.intervalFor(60_000), 60_000, "the judge keeps the daemon's poll interval");
   assert.equal(schedule.minIntervalMs, 0);

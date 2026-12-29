@@ -23,7 +23,7 @@
  *  4. THE GATES, before any request: a subscription-backed case runs only while `replayIdleGate` reads
  *     the fleet idle with every measured usage window below {@link IDLE_LIMIT_PCT}%; a cash-backed case
  *     reserves against the {@link EVALUATOR_CASH_CAP_USD} per {@link EVALUATOR_CAP_WINDOW_DAYS}-day
- *     evaluator cap. A refusal writes one {@link REVIEW_CALIBRATION_RESULT_STEP} row, `outcome: "refused"`, with its reason.
+ *     evaluator cap, and starts only while the day's cash allowance still holds that reservation. A refusal writes one {@link REVIEW_CALIBRATION_RESULT_STEP} row, `outcome: "refused"`, with its reason.
  *  5. THE SCORE ({@link scoreCalibrationModel}): per model, the false-FAIL rate on controls and the
  *     detection rate on escaped defects, each with a Wilson interval and its case count, the cost and
  *     duration of its cases, and the incumbent's re-run agreement as the noise floor. One
@@ -49,7 +49,7 @@ import { buildEvalCard, protocolHash, type EvalCard, type EvalCardTrial } from "
 import { replayIdleGate, type ReplayIdleSignal } from "./golden-corpus.js";
 import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
-import { isFoundryClaudeDeployment, providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { isFoundryClaudeDeployment, providerEligibility, readOpenWeightAllowance, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
 import { settledVerdict, unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
@@ -431,6 +431,23 @@ export function calibrationRunFromRow(row: Record<string, unknown>): Calibration
   };
 }
 
+/** What a deployment may still spend today, and the start of the next day's allowance. */
+export interface CalibrationCashRoom { remainingUsd: number; resetAt: string }
+
+/** W1-T19921: why the day's allowance can't hold one more cash case, or undefined when it can. A review started without the
+ *  room is refused before its model is asked, and that would use up one of the case's {@link MAX_CASE_ATTEMPTS} attempts. */
+function dayAllowanceRefusal(deps: Pick<ReviewerCalibrationPorts, "cashRoom" | "cashCaseReserveUsd">, model: CalibrationModel): string | undefined {
+  if (deps.cashRoom === undefined) return undefined;
+  try {
+    const { remainingUsd, resetAt } = deps.cashRoom(model.model);
+    return remainingUsd >= deps.cashCaseReserveUsd ? undefined
+      : `the day's cash allowance has $${remainingUsd.toFixed(2)} left for ${model.model}, less than the $${deps.cashCaseReserveUsd.toFixed(2)} a case reserves; it starts again at ${resetAt}`;
+  } catch (error) {
+    // The review child reads the same allowance and would refuse for the same reason, so no attempt is spent on it.
+    return `the day's cash allowance could not be read: ${String((error as Error)?.message ?? error)}`;
+  }
+}
+
 /** Case/model pairs in one epoch that have a verdict or have used all their attempts. */
 export function finishedCalibrationPairs(runs: readonly CalibrationRun[]): Set<string> {
   const finished = new Set<string>();
@@ -701,6 +718,8 @@ export interface ReviewerCalibrationPorts {
   log: (row: Record<string, unknown>) => void;
   /** The most one cash-backed case may spend, reserved against the evaluator cap before it starts. */
   cashCaseReserveUsd: number;
+  /** W1-T19921: what the day's cash allowance still holds for a deployment, and when the next day's starts. Absent, it is not asked. */
+  cashRoom?: (deployment: string) => CalibrationCashRoom;
   /** Pacing: the most cases one pass starts. An epoch completes over passes. */
   casesPerPass: number;
   /** W1-T16293: the open model-divergence incidents. Absent, or with no `capacity`, no model is under an incident. */
@@ -851,6 +870,13 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
         refuse(`the evaluator cap would be exceeded: $${cashSpent.toFixed(2)} spent in ${EVALUATOR_CAP_WINDOW_DAYS} days ` +
           `+ $${deps.cashCaseReserveUsd.toFixed(2)} reserved > $${EVALUATOR_CASH_CAP_USD}`, { epoch: current.epoch, billing, provider: model.provider, model: model.model });
         continue;
+      } else {
+        const dayRefusal = dayAllowanceRefusal(deps, model);
+        if (dayRefusal !== undefined) {
+          blocked.add(billing);
+          refuse(dayRefusal, { epoch: current.epoch, billing, provider: model.provider, model: model.model });
+          continue;
+        }
       }
       if (billing === "cash") cashSpent += deps.cashCaseReserveUsd;
       const startedAt = deps.clock.now();
@@ -1018,6 +1044,10 @@ export function calibrationPorts(w: CalibrationWiring): ReviewerCalibrationPorts
     }),
     log: w.log,
     cashCaseReserveUsd: w.cashCaseReserveUsd,
+    cashRoom: (deployment) => {
+      const { deployments, resetAt } = readOpenWeightAllowance(w.config, { deployments: [deployment], atIso: w.clock.iso() });
+      return { remainingUsd: deployments[0]!.remainingUsd, resetAt };
+    },
     casesPerPass: w.casesPerPass,
     divergenceIncidents: async () => readDivergenceIncidents(w.stateDir),
     ...(w.readCapacity === undefined ? {} : { capacity: (provider: WorkerProviderId) => w.readCapacity!(w.config, provider) }),
