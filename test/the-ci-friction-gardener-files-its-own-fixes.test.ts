@@ -264,7 +264,7 @@ test("W1-T4435: the costliest untracked cause becomes a drafted task", async () 
   assert.equal(ciFrictionCauseKey(untracked.cause), "main_merge:src/lib/shared.ts");
   assert.equal(landed.length, 1);
   assert.equal("review" in landed[0]!, false, "never held or drafted — reviewed and auto-merges like every fleet PR");
-  assert.match(landed[0]!.body, /^\*\*Judged by its outcome\.\*\* The ci-friction gardener's `draft` changes are judged by whether this PR merges/);
+  assert.match(landed[0]!.body, /^\*\*Judged by its effect\.\*\* The ci-friction gardener's `draft` changes are judged by whether the filed work helps/);
 
   const relPath = landed[0]!.paths.find((p) => p.startsWith("roadmap/tasks.d/"))!;
   assert.match(relPath, /^roadmap\/tasks\.d\/W1-T9001-main-merge/);

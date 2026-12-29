@@ -46,6 +46,18 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.stuck", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "pr.stuck.resolved", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "sweep.fix.prepare_timing", { stage: "head-lookup", elapsed_ms: 5 }),
+  row(pr, "sweep.review_eligible", { review_key: `k${pr}` }),
+  row(pr, "review.replay_input", { pr_url: url(pr) }),
+  row(pr, "review.stood_down", { pr_url: url(pr), reason: "head moved" }),
+  row(pr, "sweep.fix_deferred_review_in_flight", { head: head(pr), review_run: "r" }),
+  row(pr, "sweep.check_requeued", { check_name: "ci" }),
+  row(pr, "sweep.check_requeue.deferred", { check_name: "lint", outcome: "deferred" }),
+  row(pr, "automerge.rearmed_after_disarm", { pr_url: url(pr) }),
+  row(pr, "automerge.arm_failed", { pr_url: url(pr), error: "e" }),
+  row(pr, "automerge.clean_status_direct_merge", { pr_url: url(pr) }),
+  row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
+  row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
+  row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
 ];
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });

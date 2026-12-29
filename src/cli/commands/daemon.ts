@@ -113,7 +113,7 @@ import { loadPolicy, policyPath, type FreshnessRestartValues, type Policy } from
 import { refreshReviewPublisherToken as refreshInstallationToken } from "../../lib/review.js";
 import { feedbackStatusOnMain } from "../../lib/auto-triage.js";
 import {
-  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
+  bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync, readRunBranchActivity,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
@@ -1205,6 +1205,10 @@ export function daemonHoldRelease(o: {
       } catch {
         return undefined; // unreadable: the hold stays and the next pass asks again
       }
+    },
+    branchMovedAtMs: async (task, branch) => {
+      const listed = await readRunBranchActivity(task, gitClaimRunnerAsync(o.coreCheckout));
+      return listed.ok ? listed.branches.find(({ ref }) => ref === `refs/heads/${branch}`)?.atMs ?? null : undefined;
     },
     staged: () => new Set(stagedTaskFiles(o.stateRoot).map(({ relPath }) => relPath)),
     land: (at, inputs, pin) => landOpsPlanTaskFiles({ repoRoot: o.coreCheckout, stateRoot: o.stateRoot, log: o.log, ...landing }, at, inputs, pin),
@@ -2931,6 +2935,7 @@ export async function daemonCommand(
     stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+    taskIds: { repoRoot, entry: fileURLToPath(new URL(`../../run-task${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)) },
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
   }));
   // W1-T2277: digest cadence, self-target only (config.root). Without it the rung is dead code (#1066).
@@ -4070,6 +4075,7 @@ export function createDaemonRetirement(log: (step: string, extra?: Record<string
       const retiring = (...args: Parameters<RestartAdmission>): boolean => allows("light_pass_admission") && admit(...args);
       Object.defineProperty(retiring, "heldBy", { get: () => (retired ? `retired: ${RETIRED_DETAIL}` : admit.heldBy) });
       if (admit.recycleWait) Object.defineProperty(retiring, "recycleWait", { value: true });
+      if (admit.decided) Object.defineProperty(retiring, "decided", { value: true });
       return { ...scope, admit: retiring as RestartAdmission };
     },
     admissionHold: (fallback) => (retired ? { control: "STOP", detail: `retired: ${RETIRED_DETAIL}` } : fallback()),

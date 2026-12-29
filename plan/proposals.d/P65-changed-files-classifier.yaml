@@ -3,6 +3,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze, and it has not shipped.
+# R160: 22 task-trailered merges (#25192-#25241) are credited in neither ship list, and two more (W1-T19744 #25199,
+# W1-T19756 #25224) carry trailers the resolver refuses against a sibling run's branch; the classifier has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open

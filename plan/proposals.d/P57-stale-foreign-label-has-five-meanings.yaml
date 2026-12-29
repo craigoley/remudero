@@ -9,6 +9,8 @@
 # W1-T19175, W1-T16452, W1-T17181, W1-T19085, W1-T19185, W1-T17069, W1-T18616, W1-T18639, W1-T17915, W1-T17039, W1-T17395).
 # R156: run W1-T2867-1798418124329 is refused against filing PR #4047 again (R149's reading), so the task was dispatched
 # once more on a trailer the label calls stale/foreign. W1-T18231's sibling refusal against #24921 is the same label (P62).
+# R159: ten task-run trailers across nine tasks (W1-T16475, W1-T19559, W1-T19584, W1-T19606, W1-T19561, W1-T19563, W1-T19094,
+# W1-T10295 twice, W1-T10735) are refused against PRs a later run of the same task merged; all nine tasks shipped.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open
