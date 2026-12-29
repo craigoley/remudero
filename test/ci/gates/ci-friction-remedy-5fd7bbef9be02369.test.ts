@@ -14,7 +14,7 @@ const AUTO_RULE = "test/rules/the-open-dependency-alerts-stay-cleared.test.ts";
 const NEW_RULE = "test/rules/a-new-dependency-lock-rule.test.ts";
 
 // @source-text-subject: replay the worker declarations before the historical manual registration repair.
-function unregisteredRuleRound(t: TestContext, rule = AUTO_RULE) {
+function unregisteredRuleRound(t: TestContext, rule = AUTO_RULE, registered = false) {
   const repo = gitRepo({ scope: t, kind: "automatic-rule-census" });
   const write = (path: string, text: string) => {
     mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
@@ -24,16 +24,20 @@ function unregisteredRuleRound(t: TestContext, rule = AUTO_RULE) {
   const source = readFileSync(join(REPO_ROOT, workerPath), "utf8");
   const worker = source.replace(/  \{ testFile: "test\/rules\/the-open-dependency-alerts-stay-cleared\.test\.ts",[\s\S]*?    remedy: [^\n]*\},\n/, "");
   assert.notEqual(worker, source, "remove the manual registration added after the missing-registration failure");
-  write(workerPath, worker);
+  write(workerPath, registered ? worker.replace("export const PRECHECK_PARITY = {",
+    `export const PRECHECK_PARITY = {\n  "${rule}": { modeled: evaluateAdmittedCensusSuites },`) : worker);
   write("src/lib/rule-suites.ts", readFileSync(join(REPO_ROOT, "src/lib/rule-suites.ts"), "utf8"));
   const fillers = Array.from({ length: 20 }, (_, i) => `test/filler-${i}-census.test.ts`);
   for (const path of fillers) write(path, "");
   const baseline = [...fillers, ...Object.keys(precheck.PRECHECK_EXTRA_CI_CENSUSES)
     .filter((path) => !Object.hasOwn(precheck.PRECHECK_PARITY, path))];
   write(precheck.PRECHECK_PARITY_BASELINE, JSON.stringify({ ciOnly: baseline }));
-  repo.git("add", "--all");
-  repo.git("commit", "--quiet", "-m", "seed rule census population");
-  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const seed = () => {
+    repo.git("add", "--all");
+    repo.git("commit", "--quiet", "-m", "seed rule census population");
+    repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  };
+  if (!registered) seed();
   // PR #22954's missing registration, reduced to the rule's dependency-lock predicate.
   write(rule, `import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -44,6 +48,7 @@ test("dependency lock stays healthy", () => {
   assert.ok(major > 11 || (major === 11 && (minor > 0 || patch >= 8)));
 });\n`);
   write("package-lock.json", '{"packages":{"node_modules/minimatch":{"version":"11.0.8"}}}');
+  if (registered) seed();
   repo.git("add", "--all");
   const calls: string[][] = [];
   return {
@@ -56,7 +61,7 @@ test("dependency lock stays healthy", () => {
       console.log = console.error = (...args) => { output.push(args.join(" ")); };
       try {
         const status = precheck.main(["--root", repo.dir, countsOnly ? "--counts-only" : "--skip-when-unread"], {
-          admitted: () => [],
+          admitted: () => registered ? [{ testFile: rule, walks: [""], structural: true }] : [],
           runSuites: ({ root, files }: { root: string; files: string[] }) => {
             const target = files.filter((file) => file === rule);
             if (target.length === 0) return [];
@@ -89,17 +94,31 @@ test("W1-T19829: check:test:test/every-ci-census-is-asked-before-the-push.test.t
 });
 
 test("W1-T19829: a failure the remedy does not heal still gets its fix round", (t) => {
-  const round = unregisteredRuleRound(t, NEW_RULE);
+  // A carried, registered rule must reach its unhealthy arm even without automatic discovery.
+  const round = unregisteredRuleRound(t, NEW_RULE, true);
   round.unhealthy();
+  const counted = round.check(true);
+  assert.equal(counted.status, 0, counted.output);
+  assert.deepEqual(counted.calls, [], "the fixture must clear counts before running suites");
   const measured = round.check();
   assert.equal(measured.status, 1, measured.output);
-  assert.deepEqual(measured.calls, [[NEW_RULE]], "a new failing rule has no inherited base failure");
+  assert.deepEqual(measured.calls, [[NEW_RULE], [NEW_RULE]], "the unhealthy head and healthy base both execute");
+  assert.doesNotMatch(measured.output, /census-parity:|census suites NOT STARTED/);
   assert.ok(measured.output.includes(`census-suite: ${NEW_RULE} fails`), measured.output);
   const censuses = [...measured.output.matchAll(/^ {2}([a-z][\w-]*): /gm)].map((row) => row[1]!);
   assert.deepEqual(censuses, ["census-suite"]);
   assert.equal(censusRefusalRepairable({ censuses }, {
     harnessCommits: true, leftEdits: true, action: "commit",
   }), true);
+});
+
+test("a newly discovered failing rule is refused without an absent merge-base suite", (t) => {
+  const round = unregisteredRuleRound(t, NEW_RULE);
+  round.unhealthy();
+  const measured = round.check();
+  assert.equal(measured.status, 1, measured.output);
+  assert.deepEqual(measured.calls, [[NEW_RULE]], "a new failing rule has no inherited base failure");
+  assert.ok(measured.output.includes(`census-suite: ${NEW_RULE} fails`), measured.output);
 });
 
 // @source-text-subject: the worker's registration source is the input to the parity parser.
