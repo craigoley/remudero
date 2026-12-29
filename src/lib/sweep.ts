@@ -14034,12 +14034,9 @@ function judgeLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState"
   return readLiveHeadSha === undefined ? {} : { readLiveHead: async () => readLiveHeadSha(pr) };
 }
 
-/** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
-function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
-  { readLiveHead?: () => Promise<string | undefined> } {
-  const read = postRefreshHeadReader(deps);
-  return read === undefined ? {} : { readLiveHead: () => read(pr) };
-}
+/** W1-T16834 — the live head reads a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired.
+ *  W1-T19925: each asks for a fresh answer. A saved one is up to a minute old, and #25351 was closed 24 s after its push. */
+const parkedPrLiveHead = judgeLiveHead;
 
 export interface RefreshAdmissionCandidate {
   pr: OpenPrView;
