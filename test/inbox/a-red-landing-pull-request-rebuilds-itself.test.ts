@@ -54,6 +54,7 @@ function landingFixture() {
   const control = {
     preflight: async (): Promise<PlanPrPreflightResult> => GREEN, preflights: 0,
     listedHead: undefined as string | undefined, closeFails: false,
+    afterList: undefined as (() => Promise<void>) | undefined,
   };
   const patches: Array<{ url: string; body: string }> = [];
   const closes: string[] = [];
@@ -115,6 +116,15 @@ function landingFixture() {
     targetRepository: { owner: "acme", repo: "remudero" },
     log: (step: string, extra?: Row) => void rows.push({ step, ...extra }),
     gh,
+    ghAsync: async (args) => {
+      const answer = gh(args);
+      if (args[0] === "pr" && args[1] === "list") {
+        const afterList = control.afterList;
+        control.afterList = undefined;
+        await afterList?.();
+      }
+      return answer;
+    },
     git,
     clock: fixedClock(NOW_MS),
     planPrPreflight: async () => {
@@ -289,6 +299,86 @@ test("W1-T13210 criterion 3: a rebuild that would produce the red head's tree is
   assert.equal(rebuilt.pushed, true);
   assertRebuiltOnMain(f, [A, B]);
   assert.equal(f.prs.length, 1);
+});
+
+test("W1-T13383 criterion 1: an empty pass retries a failed close and writes the closed row when it succeeds", async () => {
+  const f = landingFixture();
+  await f.land([A]);
+  const url = f.prs[0]!.url;
+  const head = f.branchSha()!;
+  f.moveMain(A);
+  f.prs[0]!.mergeable = "CONFLICTING";
+  f.control.closeFails = true;
+  await f.land([]);
+  assert.deepEqual(f.staged(), []);
+  assert.equal(f.openPrs().length, 1);
+
+  await f.land([]); // A second refusal must leave the retry durable, without repeating its waiting row.
+  assert.equal(f.waitingRows().length, 1);
+  const saved = Object.values(JSON.parse(readFileSync(join(f.root, "state/task-files-landing-waiting.json"), "utf8"))) as Row[];
+  f.control.closeFails = false;
+  f.green(head);
+  f.prs[0]!.mergeable = "MERGEABLE"; // A later check verdict does not undo the empty queue.
+  const pushes = f.pushes();
+  const closed = await f.land([]);
+  assert.deepEqual(f.closes, [url]);
+  assert.equal(saved.find((r) => r.pr_url === url)?.close_pending, true);
+  assert.equal(f.openPrs().length, 0);
+  assert.equal(closed.prUrl, undefined);
+  const rows = f.rows.filter((r) => r.step === "task_files_landing.closed");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.pr_url, url);
+  assert.equal(rows[0]!.head_sha, head);
+  await f.land([]);
+  assert.deepEqual(f.closes, [url], "a successful close clears its retry");
+  assert.equal(f.pushes(), pushes, "closing an empty pull request pushes no commit");
+});
+
+test("W1-T13383 criterion 2: a failed close never closes a pull request a waiting edit names", async () => {
+  const f = landingFixture();
+  await f.land([A]);
+  const url = f.prs[0]!.url;
+  f.moveMain(A);
+  f.prs[0]!.mergeable = "CONFLICTING";
+  f.control.closeFails = true;
+  await f.land([]);
+  const saved = Object.values(JSON.parse(readFileSync(join(f.root, "state/task-files-landing-waiting.json"), "utf8"))) as Row[];
+  assert.equal(saved.find((r) => r.pr_url === url)?.close_pending, true);
+
+  f.control.closeFails = false;
+  f.control.afterList = async () => {
+    // Another landing pass attaches B while the empty pass awaits GitHub's listing of the old head.
+    await f.land([B]);
+    assert.deepEqual(f.staged(), [{ relPath: pathOf(B), prUrl: url }]);
+  };
+  await f.land([]);
+  await f.land([]);
+  assert.deepEqual(f.closes, []);
+  assert.equal(f.openPrs()[0]!.url, url);
+  assert.deepEqual(f.staged(), [{ relPath: pathOf(B), prUrl: url }]);
+  assertRebuiltOnMain(f, [B]);
+});
+
+test("an empty close retry leaves a changed head alone and forgets a pull request already closed", async (t) => {
+  for (const changed of ["head", "closed"] as const) {
+    await t.test(changed, async () => {
+      const f = landingFixture();
+      await f.land([A]);
+      f.moveMain(A);
+      f.prs[0]!.mergeable = "CONFLICTING";
+      f.control.closeFails = true;
+      await f.land([]);
+      f.control.closeFails = false;
+      if (changed === "head") f.control.listedHead = f.mainSha();
+      else f.prs[0]!.state = "CLOSED";
+      await f.land([]);
+      await f.land([]);
+      assert.deepEqual(f.closes, []);
+      const saved = Object.values(JSON.parse(readFileSync(join(f.root, "state/task-files-landing-waiting.json"), "utf8"))) as Row[];
+      assert.equal(saved.some((r) => r.close_pending === true), false);
+      assert.equal(f.openPrs().length, changed === "head" ? 1 : 0);
+    });
+  }
 });
 
 test("W1-T13210 criterion 4: a rebuild loses no edit, a person's close sets its files aside as before, and one landing pull request is open at most", async (t) => {

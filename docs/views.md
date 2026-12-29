@@ -64,7 +64,12 @@ when never observed). `unknown` means evidence could not be read or cannot estab
 seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
 coverage and missing mode history never establish a measured zero. Reports contain `asOf` and
 `windowStart` so their window can be checked. These rows describe evidence; they change no
-switch, remove no route and release no hold.
+switch and remove no route.
+
+A held record of one of these tasks can name the report as its condition:
+`dispatch_hold_until: ["gate:view-retirement"]`. The daemon then ends the hold when the newest report of that task
+is `met` and not older than two days. Any other answer, or no readable report, keeps it. The daemon reads the
+report from `state/view-retirement-evidence.json` and measures nothing itself.
 
 ## Source freshness (Phase 4)
 
@@ -152,6 +157,7 @@ reads no file and no SQLite.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
+  - Each such view gets a wake of its own, one after the other, with its own three minutes: a slow view takes no time from the next (W1-T19830).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).

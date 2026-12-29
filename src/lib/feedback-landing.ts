@@ -3502,15 +3502,19 @@ function preflightFindingRefusal(f: PlanPrPreflightResult["failures"][number]): 
   return [`[${f.check}] ${f.firstLine}`, ...detail.map((line) => `  ${line}`)].join("\n");
 }
 
+function landingWaitStates(stateRoot: string): Record<string, Record<string, unknown>> {
+  try {
+    return JSON.parse(readFileSync(join(stateRoot, TASK_FILES_WAITING_REL_PATH), "utf8"));
+  } catch {
+    // No record yet, or an unreadable one: the state counts as new, so its row is written again rather than lost.
+    return {};
+  }
+}
+
 /** W1-T13210: whether `state` differs from the last waiting state recorded for `branch`, recording it when it does. */
 function landingWaitChanged(stateRoot: string, branch: string, state: Record<string, unknown>): boolean {
   const path = join(stateRoot, TASK_FILES_WAITING_REL_PATH);
-  let seen: Record<string, unknown> = {};
-  try {
-    seen = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  } catch {
-    // No record yet, or an unreadable one: the state counts as new, so its row is written again rather than lost.
-  }
+  const seen = landingWaitStates(stateRoot);
   const next = JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
   if (isDeepStrictEqual(seen[branch], next)) return false;
   mkdirSync(dirname(path), { recursive: true });
@@ -3805,7 +3809,9 @@ function* taskFilesLandingSteps(
   let queued = (): StagedTaskFile[] => readStagedTaskFiles(stateRoot);
   let giveBackIds: (() => Generator<LandingAsk, void, AskReply>) | undefined;
   try {
-    if (inputs.length === 0 && readStagedTaskFiles(stateRoot).length === 0) return result;
+    const waitingStates = landingWaitStates(stateRoot);
+    const hasPendingClose = Object.values(waitingStates).some((state) => state?.close_pending === true);
+    if (inputs.length === 0 && readStagedTaskFiles(stateRoot).length === 0 && !hasPendingClose) return result;
     const net = landingNet(opts.git ?? defaultGit(root), opts.gh ?? defaultGh(), opts);
     const shardDir = ciLearningShardRelDir(root);
     const kind: LandingKind = {
@@ -3815,6 +3821,8 @@ function* taskFilesLandingSteps(
       commitMessage: taskFilesCommitMessage,
       prBody: () => "",
     };
+    const pendingClose = waitingStates[kind.branch];
+    const closePending = pendingClose?.close_pending === true;
     const lane = opts.lane ?? `${kind.family}-landing`;
     // W1-T12212: one queue per repository. A file that names no repository is never the plan destination's.
     const repository = kind.targetRepository === undefined ? undefined : repoKey(kind.targetRepository);
@@ -4267,7 +4275,7 @@ function* taskFilesLandingSteps(
       }
       return result;
     };
-    if (opts.stageOnly || staged.length === 0) return wait();
+    if (opts.stageOnly || (staged.length === 0 && !closePending)) return wait();
 
     /** W1-T13209: a file names `prUrl` only while that pull request's head holds it; any other goes back to waiting. */
     const settle = (prUrl: string, held: ReadonlySet<string>): void => {
@@ -4295,7 +4303,7 @@ function* taskFilesLandingSteps(
      * W1-T13210: wait behind an open landing pull request, with one row for each change of what the lane waits on:
      * the pull request and its head, its checks, and how many edits wait. A row a pass would bury the change.
      */
-    const waitBehind = (pr: OpenLandingPr, judged: LandingPrChecks, extra: { unchanged?: true; reason?: string } = {}): TaskFilesLandingResult => {
+    const waitBehind = (pr: OpenLandingPr, judged: LandingPrChecks, extra: { unchanged?: true; reason?: string; close_pending?: true } = {}): TaskFilesLandingResult => {
       wait();
       const state = {
         pr_url: pr.url, head_sha: pr.headRefOid, checks: judged.checks, failing_checks: judged.failing, waiting: result.waiting.length, ...extra,
@@ -4399,13 +4407,18 @@ function* taskFilesLandingSteps(
       let open: OpenLandingPr[];
       try {
         // A cached listing could still show no checks, so the read that authorizes replacing that head is fresh.
-        const fresh = rebuilding?.missingChecksReason === undefined ? undefined : { fresh: true as const };
+        const fresh = closePending || rebuilding?.missingChecksReason !== undefined ? { fresh: true as const } : undefined;
         open = JSON.parse(yield* net.gh(sealListingArgs(kind.prHead, landingRepoArgs(kind)), fresh)) as OpenLandingPr[];
       } catch (e) {
         const reason = `the open pull requests of ${kind.branch} cannot be read, so the landing waits: ${String((e as Error)?.message ?? e)}`;
         return wait(reason);
       }
       const pr = open[0];
+      const retryEmptyClose = closePending && pr?.url === pendingClose.pr_url && pr?.headRefOid === pendingClose.head_sha;
+      if (staged.length === 0 && closePending && !retryEmptyClose) {
+        landingWaitChanged(stateRoot, kind.branch, {});
+        return wait(); // The remembered head is no longer open; a replacement is another writer's work.
+      }
       if (rebuilding !== undefined) {
         // The second read of a rebuild: it goes on only while GitHub still shows the head this pass judged.
         if (pr?.url === rebuilding.url && pr.headRefOid === rebuilding.headRefOid) {
@@ -4427,7 +4440,7 @@ function* taskFilesLandingSteps(
       if (rebuilding === undefined && pr.headRefOid !== undefined) {
         const timing = yield* landingCheckTiming(net, opts, kind.branch, repository, pr, judged.checks);
         const missingChecksReason = timing?.status === "stalled" ? timing.reason : undefined;
-        if (judged.checks === "red" || judged.checks === "conflicting" || missingChecksReason !== undefined ||
+        if (retryEmptyClose || judged.checks === "red" || judged.checks === "conflicting" || missingChecksReason !== undefined ||
           [...answered.keys()].some((path) => held.has(path))) {
           rebuilding = { ...pr, ...judged, headRefOid: pr.headRefOid, paths: held, missingChecksReason };
           return undefined;
@@ -4444,7 +4457,8 @@ function* taskFilesLandingSteps(
      * main or was set aside by a rule of its own, so the lane closes the pull request, and no waiting file names it.
      */
     const nothingToRebuild = function* (): Generator<LandingAsk, TaskFilesLandingResult, AskReply> {
-      if (rebuilding === undefined || queued().length > 0) return hold();
+      if (rebuilding === undefined || queued().length > 0 ||
+        readStagedTaskFiles(stateRoot).some((file) => file.prUrl === rebuilding?.url)) return hold();
       if (rebuilding.missingChecksReason !== undefined) {
         const sealedAfter = yield* sealed();
         if (sealedAfter) return sealedAfter;
@@ -4454,8 +4468,9 @@ function* taskFilesLandingSteps(
         assertLiveWriteAllowed("gh-transport", `closing the landing PR ${rebuilding.url}`);
         yield* net.gh(["pr", "close", rebuilding.url, "--comment", `Closed by the task-files landing: ${reason}.`, ...landingRepoArgs(kind)]);
       } catch (e) {
-        return hold(`closing ${rebuilding.url} failed: ${String((e as Error)?.message ?? e)}`);
+        return waitBehind(rebuilding, rebuilding, { close_pending: true, reason: `closing ${rebuilding.url} failed: ${String((e as Error)?.message ?? e)}` });
       }
+      landingWaitChanged(stateRoot, kind.branch, {});
       opts.log?.("task_files_landing.closed", {
         branch: kind.branch, pr_url: rebuilding.url, head_sha: rebuilding.headRefOid, checks: rebuilding.checks, failing_checks: rebuilding.failing, reason,
         ...(rebuilding.missingChecksReason === undefined ? {} : { rebuild_reason: rebuilding.missingChecksReason }),

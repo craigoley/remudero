@@ -3517,6 +3517,7 @@ export interface LedgerRowsForOptions {
 
 export interface LedgerRowsForSyncOptions extends Pick<LedgerRowsForOptions, "refuseIncomplete"> {
   requireArchives?: boolean;
+  rotationRecords?: LedgerRotationHook;
 }
 
 export interface LedgerRowsForSyncResult extends LedgerRowsForResult {
@@ -3666,6 +3667,7 @@ export function ledgerRowsForSync(
     ...keyedUnionOptions(query),
     corpusSnapshot: corpus,
     refuseIncomplete: opts.refuseIncomplete ?? false,
+    rotationRecords: opts.rotationRecords,
     selectRotation: (entry) => {
       if (!open.has(entry.path)) return false;
       archivesOpened.push(entry.path);

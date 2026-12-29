@@ -1,9 +1,10 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { measuredRemedies, type MeasuredRemedy } from "./after-check.js";
+import { measuredRemedies, mostlyLeftOut, outsideCauses, spansLeftOut, type MeasuredRemedy, type OutsideCause } from "./after-check.js";
 import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
-import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
+import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, ciFrictionRemedyEffect, isDocOnlyRemedy, isPreopenCause, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
+import { compareWithUntouched, type UntouchedComparison } from "./remedy-effect.js";
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { execFileSync } from "node:child_process";
@@ -71,7 +72,7 @@ export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_faile
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
 const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
   "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
-  "gardener_origin", "lane", "exit_class", "untracked", "executionMs"] as const;
+  "gardener_origin", "lane", "exit_class", "untracked", "executionMs", "results"] as const;
 const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
 /** A cause is its name, or an object that names its kind too. */
 const CAUSE_FIELDS = ["kind", "name"] as const;
@@ -1124,6 +1125,15 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
       reason: `${fellAsFar} of ${compared} steps of a similar size that nobody fixed fell as far` });
   }
 
+  // W1-T19791: the remedies the flow and fix-lane gardeners measured against causes that nobody fixed, as their scorecards say.
+  for (const gardener of ["flow-remedy", "fix-lane"]) for (const { taskId, verdict, before, after, compared, fellAsFar } of ladderVerdicts(events.get(gardener) ?? [])) {
+    const id = `effect:v3:${taskId}`;
+    if (hasVerdict(id)) continue;
+    issue({ id, gardener, actionClass: "draft", verdict, kind: "effect" });
+    recordTelemetry(`${OVERSEER_NAME}.effect_verdict`, { gardener, class: "draft", task_id: taskId, verdict, before, after,
+      reason: `${fellAsFar} of ${compared} causes of a similar size that nobody fixed fell as far` });
+  }
+
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
   for (const run of churnRuns(state, cadences)) {
@@ -1199,11 +1209,38 @@ export function startGardenerOverseer(deps: GardenerOverseerPorts, intervalMs: n
   return { stop: () => clearInterval(timer) };
 }
 
+/** The verdicts a PR-hour ladder's scorecards carry. A result with no verdict had too little to compare, and is left out. */
+function ladderVerdicts(cards: readonly GardenerEvent[]): Array<Omit<MeasuredRemedy, "origin">> {
+  return cards.flatMap(({ row }) => (Array.isArray(row.results) ? row.results : []).flatMap((r: unknown) =>
+    isRecord(r) && typeof r.task_id === "string" && (r.verdict === "credit" || r.verdict === "debit")
+      ? [{ taskId: r.task_id, verdict: r.verdict, before: Number(r.before), after: Number(r.after), compared: Number(r.compared), fellAsFar: Number(r.fellAsFar) }] : []));
+}
+
+/** W1-T19791: the rounds of a remedy's cause beside those of every cause no remedy aimed at, over the windows its share was judged on. */
+function untouchedRounds(rounds: readonly RemedyRound[], key: string, mergedAtMs: number, nowMs: number, remedies: readonly CiFrictionRemedyTask[]): UntouchedComparison {
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  const aimedAt = new Set(remedies.flatMap((r) => {
+    const at = Date.parse(r.mergedAt ?? "");
+    return at > mergedAtMs - span && at <= nowMs ? [parseCiFrictionOrigin(r.origin)?.key] : [];
+  }));
+  const costs = new Map<string, { before: number; after: number }>();
+  for (const r of rounds) {
+    const at = Date.parse(r.at ?? "");
+    const side = at >= nowMs - span && at <= nowMs ? "after" : at < mergedAtMs && at >= mergedAtMs - span ? "before" : undefined;
+    if (side === undefined || isPreopenCause(r.causeKey) !== isPreopenCause(key)) continue;
+    const held = costs.get(r.causeKey) ?? { before: 0, after: 0 };
+    held[side]++;
+    costs.set(r.causeKey, held);
+  }
+  return compareWithUntouched(costs.get(key) ?? { before: 0, after: 0 }, [...costs].filter(([k]) => k !== key && !aimedAt.has(k)).map(([, c]) => c));
+}
+
 /**
  * What a merged ci-friction `draft` did to its cause, judged on the REMEDY's build — not the filing PR's
  * merge, which only adds a plan record. Undecided until the filed task's build has merged and its
  * equal before/after windows hold enough evidence (`ciFrictionRemedyEffect`). A docs-only record is a
  * debit as soon as it merges: it changes no code path, so the filing bought nothing.
+ * W1-T19791: a fall that half of the untouched causes of a similar size matched is no credit but a debit.
  */
 export function ciFrictionEffectReading(
   pr: { gardener: string; url: string; mergedAt: string },
@@ -1211,6 +1248,8 @@ export function ciFrictionEffectReading(
   remedyFor: (origin: string) => CiFrictionRemedyTask | undefined,
   rounds: () => readonly RemedyRound[],
   nowMs: number,
+  remedies: () => readonly CiFrictionRemedyTask[] = () => [],
+  outside: () => readonly OutsideCause[] = () => [],
 ): EffectReading | undefined {
   if (pr.gardener !== "ci-friction") return undefined;
   const filing = rows.find((r) => r.step === "ci-friction.scorecard" && r.pr_url === pr.url);
@@ -1223,10 +1262,18 @@ export function ciFrictionEffectReading(
   if (isDocOnlyRemedy(remedy)) {
     return { before: 0, after: 0, se: 0, verdict: "debit", taskId: remedy.id, reason: `${remedy.id} was built as a docs-only record, which changes no code path` };
   }
-  const effect = ciFrictionRemedyEffect(rounds(), parsed.key, mergedAtMs, nowMs);
+  // W1-T19792: rounds in hours with a known outside cause are left out for every cause alike.
+  const spans = spansLeftOut(outside(), (affects) => parseCiFrictionOrigin(affects)?.key === parsed.key, remedy.id);
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  if (mostlyLeftOut(spans, mergedAtMs - span, mergedAtMs) || mostlyLeftOut(spans, nowMs - span, nowMs)) return undefined;
+  const counted = spans.length === 0 ? rounds() : rounds().filter((r) => !spans.some((s) => Date.parse(r.at ?? "") >= s.fromMs && Date.parse(r.at ?? "") < s.toMs));
+  const effect = ciFrictionRemedyEffect(counted, parsed.key, mergedAtMs, nowMs);
   if (effect.verdict !== "credit" && effect.verdict !== "debit") return undefined;
+  const untouched = effect.verdict === "credit" ? untouchedRounds(counted, parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
+  const matched = untouched?.verdict === "debit";
   const share = (w: { k: number; n: number }) => (w.n > 0 ? w.k / w.n : 0);
-  return { before: share(effect.before), after: share(effect.after), se: 0, verdict: effect.verdict, taskId: remedy.id, reason: `${remedy.id}: ${effect.reason}` };
+  return { before: share(effect.before), after: share(effect.after), se: 0, verdict: matched ? "debit" : effect.verdict, taskId: remedy.id,
+    reason: `${remedy.id}: ${effect.reason}${untouched ? `; ${untouched.fellAsFar} of ${untouched.compared} causes of a similar size that nobody fixed fell as far` : ""}` };
 }
 
 /** A gardener's PR URL: its owner, repository and number. */
@@ -1286,7 +1333,7 @@ export function productionGardenerOverseerPorts(opts: {
     });
   };
   // An unreadable plan or ledger leaves the effect UNMEASURED, under a row naming why — never a verdict.
-  const remedyFor = (origin: string): CiFrictionRemedyTask | undefined => {
+  const remediesOnce = (): CiFrictionRemedyTask[] => {
     if (!remedies) {
       let publicRemedies: CiFrictionRemedyTask[] = [];
       try {
@@ -1296,8 +1343,9 @@ export function productionGardenerOverseerPorts(opts: {
       }
       remedies = [...publicRemedies, ...destinationRemedies(publicRemedies)];
     }
-    return remedies.find((t) => t.origin === origin);
+    return remedies;
   };
+  const remedyFor = (origin: string): CiFrictionRemedyTask | undefined => remediesOnce().find((t) => t.origin === origin);
   const roundsOnce = (): RemedyRound[] => {
     if (!rounds) {
       try {
@@ -1368,7 +1416,7 @@ export function productionGardenerOverseerPorts(opts: {
         return undefined;
       }
     },
-    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now()),
+    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce, () => outsideCauses(opts.stateDir)),
     measuredRemedies: () => measuredRemedies(opts.stateDir, fixedClock(clock.now() - REMEDY_VERDICT_DAYS * DAY_MS).iso().slice(0, 10))
       .flatMap((remedy) => (remedy.origin.startsWith("scout:") ? [{ ...remedy, gardener: "scout", actionClass: SCOUT_FILING }] : [])),
     closeIssue: opts.closeIssue ?? ((url, comment) => {

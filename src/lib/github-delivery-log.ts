@@ -3,7 +3,7 @@
  *
  * Serve's main thread cannot time a request it was too blocked to see arrive (W1-T14808), but GitHub records every
  * delivery it sent: its status code and how long serve took to answer. An unref'd pass, off the request path, pages
- * that log and writes one `github.delivery` row per delivery it has not ledgered yet. The newest delivery id ledgered
+ * that log and ledgers each delivery once ({@link deliveryRows}). The newest delivery id ledgered
  * is the cursor, kept in the state dir.
  *
  * W1-T14967: the log read is the GitHub App's OWN webhook (`GET /app/hook/deliveries`), authenticated by an App JWT.
@@ -244,6 +244,48 @@ function deliveryFailed(row: Record<string, unknown>): boolean {
     || (typeof row.duration_ms === "number" && row.duration_ms >= GITHUB_TIMEOUT_MS);
 }
 
+/** A delivery that serve answered 2xx in time, on GitHub's first try: nothing is owed for it and nothing is unusual in it. */
+function ordinarilyAnswered(row: Record<string, unknown>): boolean {
+  return typeof row.status_code === "number" && row.status_code >= 200 && row.status_code < 300 && !deliveryFailed(row) && row.redelivery !== true;
+}
+
+/** Answered deliveries of one kind in a summary row; a duration GitHub did not give is null. */
+type AnsweredGroup = [event: string | null, action: string | null, repositoryId: number | null, statusCode: number, durationsMs: (number | null)[]];
+
+/**
+ * W1-T19728 — the rows of one pass. INVARIANT an-open-delivery-keeps-its-own-row: a delivery that failed, timed out, was refused,
+ * has no status or is a redelivery is a row of its own, and comes first, so a serve that stops between two rows has written what
+ * is still owed. The answered ones follow as one row with the count and every duration. That row names the newest of them as its
+ * `delivery_id`, as the row of that one delivery did, so a reader that asks when serve last answered reads old and new rows alike.
+ */
+function deliveryRows(hookId: string, fresh: ReadonlyArray<Record<string, unknown>>): Record<string, unknown>[] {
+  const rows = fresh.map((delivery) => deliveryRow(hookId, delivery));
+  const answered = rows.filter(ordinarilyAnswered);
+  const open = rows.filter((row) => !ordinarilyAnswered(row));
+  const newest = answered.at(-1);
+  if (newest === undefined) return open;
+  const by = new Map<string, AnsweredGroup>();
+  for (const row of answered) {
+    const kind = [row.event ?? null, row.action ?? null, row.repository_id ?? null, row.status_code];
+    const key = JSON.stringify(kind);
+    const group = by.get(key) ?? [...kind, []] as unknown as AnsweredGroup;
+    group[4].push(typeof row.duration_ms === "number" ? row.duration_ms : null);
+    by.set(key, group);
+  }
+  return [...open, { hook_id: hookId, delivery_id: newest.delivery_id, status_code: newest.status_code, redelivery: false, deliveries: answered.length,
+    first_delivery_id: answered[0]!.delivery_id, first_delivered_at: answered[0]!.delivered_at, delivered_at: newest.delivered_at, by: [...by.values()] }];
+}
+
+/** The deliveries that a `github.delivery` row stands for, each in the form of a row of its own without its id. Any other row
+ *  stands for itself. */
+export function loggedDeliveries(row: Record<string, unknown>): Record<string, unknown>[] {
+  if (row.step !== GITHUB_DELIVERY_STEP || !Array.isArray(row.by)) return [row];
+  const { by, deliveries: _deliveries, delivery_id: _id, delivered_at: _at, first_delivery_id: _firstId, first_delivered_at: _first, ...shared } = row;
+  return (by as AnsweredGroup[]).flatMap(([event, action, repositoryId, statusCode, durations]) => durations.map((ms) => ({ ...shared,
+    ...(event === null ? {} : { event }), ...(action === null ? {} : { action }), ...(repositoryId === null ? {} : { repository_id: repositoryId }),
+    status_code: statusCode, ...(ms === null ? {} : { duration_ms: ms }) })));
+}
+
 /** Folds one github.delivery or github.delivery.redelivered row of the App hook into the memory. */
 function absorb(memory: RedeliveryMemory, step: unknown, row: Record<string, unknown>): void {
   const deliveryId = typeof row.delivery_id === "string" && /^\d+$/.test(row.delivery_id) ? row.delivery_id : undefined;
@@ -386,7 +428,7 @@ export async function runGithubDeliveryLogPass(deps: DeliveryLogPassOptions): Pr
         deps.log(GITHUB_DELIVERY_READ_FAILED_STEP, { hook_id: hookId, status_class: "cursor", ...(typeof code === "string" ? { code } : {}) });
         return { ledgered: 0, failed: true };
       }
-      for (const delivery of fresh) deps.log(GITHUB_DELIVERY_STEP, deliveryRow(hookId, delivery));
+      for (const row of deliveryRows(hookId, fresh)) deps.log(GITHUB_DELIVERY_STEP, row);
     }
     if (deps.redelivery === undefined) return { ledgered: fresh.length, failed: false };
     const redelivered = await redeliverFailed(deps, api, deps.redelivery, fresh);
