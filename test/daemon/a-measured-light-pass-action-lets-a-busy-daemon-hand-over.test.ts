@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runDaemon, type DaemonDeps, type DaemonFreshness } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
-import { detachSweepAction } from "#src/lib/sweep.js";
+import { detachSweepAction, LIGHT_PASS_WALK_LIMIT_MS } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
@@ -53,11 +53,14 @@ async function decide(ageMs: number): Promise<{ decision: Row; begun: string[] }
   return { decision, begun };
 }
 
-test("W1-T17813 criterion 2: invariant:unmeasured-action-still-waits — with no finished light-pass action to measure, a busy daemon still waits", async () => {
+// W1-T19780 replaces criteria 2 and 3 of W1-T17813: since W1-T19778 a walk is left behind at its limit, so an action no finished
+// one covers has a longest wait after all, and one past the limit may change nothing any more.
+test("W1-T19780: with no finished light-pass action to measure, the walk limit is the longest wait and a busy daemon hands over", async () => {
   const { decision, begun } = await decide(0);
-  assert.equal(decision.action, "defer");
-  assert.match(String(decision.reason), /no measured length covers the light-pass-action in flight/);
-  assert.deepEqual(begun, []);
+  assert.equal(decision.action, "restart", String(decision.reason));
+  assert.match(String(decision.reason), /^busy, but a safe handover is available/);
+  assert.match(String(decision.reason), new RegExp(`predicted wait ${LIGHT_PASS_WALK_LIMIT_MS} ms fits its limit`));
+  assert.deepEqual(begun, ["b".repeat(40)]);
 });
 
 test("W1-T17813 criterion 1: a busy daemon hands over while a light-pass action no older than a finished one is in flight", async () => {
@@ -69,9 +72,15 @@ test("W1-T17813 criterion 1: a busy daemon hands over while a light-pass action 
   assert.deepEqual(begun, ["b".repeat(40)]);
 });
 
-test("W1-T17813 criterion 3: invariant:overlong-action-still-waits — a light-pass action older than every finished one still makes the handover unsafe", async () => {
-  const { decision, begun } = await decide(3_600_000);
-  assert.equal(decision.action, "defer");
-  assert.match(String(decision.reason), /no measured length covers the light-pass-action in flight/);
-  assert.deepEqual(begun, []);
+test("W1-T19780: an action older than every finished one waits no longer than the rest of the walk limit", async () => {
+  const { decision } = await decide(LIGHT_PASS_WALK_LIMIT_MS - 300_000);
+  assert.equal(decision.action, "restart", String(decision.reason));
+  const wait = Number(/predicted wait (\d+) ms/.exec(String(decision.reason))?.[1]);
+  assert.ok(wait > 0 && wait <= 300_000, `the predicted wait was ${wait}`);
+});
+
+test("W1-T19780: a light-pass action past the walk limit is not work a restart waits for", async () => {
+  const { decision } = await decide(LIGHT_PASS_WALK_LIMIT_MS);
+  assert.equal(decision.action, "restart", String(decision.reason));
+  assert.doesNotMatch(String(decision.reason), /^busy/);
 });

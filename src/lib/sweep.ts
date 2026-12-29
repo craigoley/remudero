@@ -3,7 +3,7 @@ import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from ".
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope as wrapUntrusted } from "./untrusted-envelope.js";
-import { onlyDurationTailStops } from "./reviewer-duration-tail.js";
+import { withheldBesideTailStops } from "./reviewer-duration-tail.js";
 import { closeRepairTurn, openRepeatReviewHold, repeatReviewEndedRow, repeatReviewHeldRow, repeatReviewHold,
   type RepairLaneView } from "./repeat-review-hold.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
@@ -79,7 +79,7 @@ import {
   BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason,
   baseReproductionFiles, ciContradictedProbeFiles, decideBaseReproduction, failingRuleSuitesFromCiFailures, failingTestFilesFromCiFailures,
   isMainGreenOnItsOwnHead, mainFailingTestFiles, mainFormerlyFailingTestFiles, RULE_CHECKS_CHECK,
-  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, standingClearProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
+  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, standingProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
   assessRefreshClearance, GITHUB_COMPARE_FILES_LISTED, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshClearanceKey,
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
@@ -184,8 +184,8 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunMode, riskJudgmentAtHead } from "./risk-judgment-gate.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type OutsideRunMode, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { outsideRunMode, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -201,6 +201,7 @@ import type { MergedRiskStop } from "./risk-stop-check.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
+import { currentLeavableWork, holdWhileOwned, LeavableWork, refuseIfLeftBehind, trackEffect } from "./left-behind-work.js";
 import {
   ACTIONS_INCIDENT_HOLD_BACKSTOP_MS,
   ACTIONS_INCIDENT_HOLD_ESCALATED_STEP,
@@ -4519,7 +4520,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     // W1-T54 (#533/#534): read rmd dep-review's dep-review.decided row for terminal-vs-hold dedup. The exit code combines hold and escalation.
     // Read the PR's own row when the list omitted its author.
-    outsideRunMode: (pr) => pr.authorLogin === undefined ? readOutsideRunModeAsync(pr.prUrl, (args) => readJsonImpl(args)) : outsideRunMode(pr.prUrl, pr.authorLogin),
+    outsideRunMode: (pr) => pr.authorLogin === undefined ? readOutsideRunModeAsync(pr.prUrl, (args) => readJsonImpl(args)) : rulingRule(pr),
     depReview: async (pr, refresh, ownRed) => {
       await observePr(pr, "review");
       await depReviewCommand(String(pr.prNumber), ["--repo", repo, ...dependabotReviewArgs(refresh, ownRed),
@@ -12235,6 +12236,18 @@ export function ciShardRedNamingNoOwnedFile(
   return first;
 }
 
+/** {@link ciShardRedNamingNoOwnedFile}, unless main passed that same check in its newest finished run: main then has no such
+ *  error, so the pull request caused it. Main's own state is not asked alone, because it reads undetermined while its head still
+ *  runs. MEASURED 2026-12-24..29: six pull requests were held on seven heads; #25242 waited over 70 minutes on its own error. */
+export function unownedShardRedMainMayShare(
+  failures: readonly CiFailure[], changedFiles: readonly string[] | undefined, main: MainLatestRun | undefined,
+): { check: string; path: string } | undefined {
+  if (main?.state === "green") return undefined;
+  const red = ciShardRedNamingNoOwnedFile(failures, changedFiles);
+  if (red === undefined || main === undefined) return red;
+  return main.observedChecks?.includes(red.check) === true && !main.failingChecks.includes(red.check) ? undefined : red;
+}
+
 /** The rollup a still-pending PR's evidence is read from: each red required check, plus the matrix
  *  checks of every red aggregator among them, so the failing shard's own log is the one read. */
 export function earlyRedEvidenceRollup<T extends RollupCheckEntry>(
@@ -13943,6 +13956,8 @@ export const BASE_RED_MAIN_GREEN_CAUSE = "base-red-main-green";
 export const BASE_FIXED_MAIN_CAUSE = "base-fixed-main";
 /** W1-T13156 — the hand-off cause of a no-commit CI fix whose failed run was cut from a main that has since moved. */
 export const NO_COMMIT_MOVED_MAIN_CAUSE = "no-commit-fix-moved-main";
+/** The hand-off cause of a design hold on a head behind main whose one main adoption a light pass cannot press itself. */
+export const DESIGN_HOLD_MAIN_CAUSE = "design-hold-main";
 const LIGHT_REFRESH_HANDOFF_HOLD = "the branch refresh waits for the light pass's refresh admission";
 /** W1-T17068 — why a head whose press the value test skipped stands down. */
 const REFRESH_SKIP_HOLD = "the branch refresh waits for this head's CI to end";
@@ -14014,7 +14029,7 @@ function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveSta
 
 export interface RefreshAdmissionCandidate {
   pr: OpenPrView;
-  arm: RefreshArm | typeof OWN_TASK_RECORD_MISSING_CAUSE;
+  arm: RefreshArm | typeof OWN_TASK_RECORD_MISSING_CAUSE | typeof DESIGN_HOLD_MAIN_CAUSE;
   heldSinceMs: number;
   row: LedgerLine;
   refresh: () => Promise<string>;
@@ -20540,6 +20555,16 @@ export type LightPassProgress = (event: { readonly step: LightPassWaitStep; read
  *  src/cli/commands/daemon.ts), and a context reaches the pass through every one of them. */
 const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
 
+/**
+ * BACKSTOP (W1-T19778): a light pass waits this long for one pull request's walk and then goes on without it. In the 24 h
+ * before the walk that never settled, 1,794 passes took 38 s at the median, 111 s at p90 and 383 s at most (2026-12-28),
+ * so this is three times the longest. Nothing that works is stopped: an effect that runs is waited for, and the next
+ * pass walks the pull request again.
+ */
+export const LIGHT_PASS_WALK_LIMIT_MS = 20 * 60_000;
+/** The row a pass writes for each pull request it goes on without. */
+export const WALK_LEFT_BEHIND_STEP = "sweep.light_pass.walk_left_behind";
+
 /** W1-T17033: runs `start`, so the light pass it starts tells `progress` each wait it enters. */
 export function withLightPassProgress<T>(progress: LightPassProgress, start: () => T): T {
   return lightPassProgressScope.run(progress, start);
@@ -20677,7 +20702,7 @@ export interface SweepDeps {
   settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
    *  the judge about. Omitted, only the PRs a run handed off are asked about. */
-  outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin">) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+  outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin" | "headRefName">) => RulingRule | undefined | Promise<RulingRule | undefined>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** Bind a hosted fix to its task record, or name the branch that left the task unbound. */
   fixTaskContextFor?: (pr: OpenPrView) => { digest: string | undefined } | { unbound: string };
@@ -20786,7 +20811,9 @@ export interface SweepDeps {
   fixDispatchFleetHold?: () => string | undefined;
   /** W1-T13750: the stuck-state registry's probe for a fix-dispatch cause it names; undefined for any other cause. */
   fixDispatchCauseProbe?: (cause: string, reading?: { pressure: FixHostPressure; activeWorkers: number }) => Promise<"clear" | "present" | undefined>;
-  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true };
+  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
+    /** W1-T19780: a restart is decided ({@link startEligibilityRefreshes} then asks nothing new). */
+    readonly decided?: true };
   /** W1-T11148: the head diff (reviewer's source) and the plan-lane bound's readings; absent: code lane, review-width bound. */
   readPrHeadDiff?: (pr: OpenPrView) => Promise<string>;
   readPlanLaneCapacity?: (policy: SweepPolicy) => PlanLaneCapacityReading;
@@ -20842,6 +20869,8 @@ export interface SweepDeps {
      *  W1-T15702: `childRunId` is the admission holder's `run_id` the child adopts, which identifies that entry. */
     | { admitted: true; release?: () => void; handOff?: (childRunId?: string) => void }
     | { admitted: false; reason: string };
+  /** W1-T19778: how long a light pass waits for one walk; absent, {@link LIGHT_PASS_WALK_LIMIT_MS}. A test seam. */
+  lightPassWalkLimitMs?: number;
   /** W1-T15998: set only by a light pass, on a red or conflicting head ({@link fixClaimTurns}). */
   fixClaimTurn?: FixClaimTurn;
   /** Shared by the sweep and its hosted children before either charges a fix admission. */
@@ -21496,9 +21525,10 @@ export function reviewWithheldLadder(
   const exhausted = withheld.exclusionUnhonoured ||
     (withheld.eligible !== undefined && withheld.eligible.every((provider) => evaluated.has(provider)));
   if (!exhausted && tried.length === 0) return undefined;
-  // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
-  // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
-  if (exhausted && onlyDurationTailStops(withheld.attempts)) return undefined;
+  // PR-21708: a duration-tail stop is no evaluation. The next review of the same input doubles its own tail bound (and arms
+  // none at the clock bound), so re-admitting it converges on a verdict. A hold needs two withheld verdicts beside those
+  // stops: W1-T19818, #25228 was held for good after three such stops and its first finished review.
+  if (exhausted && withheldBesideTailStops(withheld.attempts) < 2) return undefined;
   const named = withheld.attempts.map((attempt, i) => withheldAttemptText(attempt, i + 1)).join("; ");
   return {
     rung: exhausted ? 4 : 2, attempts: withheld.attempts, excludeProviders: tried,
@@ -22185,6 +22215,8 @@ export function riskJudgeHandedOffHead(
         judge,
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
+          // W1-T19778: another walk may be asking for this head's ruling now, so a late one is not written.
+          if (step === "risk_judge.decision") refuseIfLeftBehind("a safety ruling");
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
           if (step === "risk_judge.decision" && pr.checksState === "pending") row.asked_beside_checks = true;
           if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
@@ -22222,7 +22254,7 @@ export function handedOffHeadAwaitingJudgment(
 
 /** W1-T19157 — {@link handedOffHeadAwaitingJudgment}, or that nothing but the merge gate's own rule for a pull request no run
  *  handed off holds this head: every head the gate holds as not judged is one the sweep asks the judge about. */
-async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin">,
+async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin" | "headRefName">,
   lines: ReadonlyArray<Record<string, unknown>>, outsideRuns: SweepDeps["outsideRunMode"]): Promise<string | undefined> {
   if (outsideRuns === undefined || riskJudgmentAtHead(lines, pr).state !== "not-covered") return handedOffHeadAwaitingJudgment(pr, lines);
   const mode = await outsideRuns(pr);
@@ -25149,6 +25181,7 @@ export function detachSweepAction(
     () => undefined,
   );
   detachedSweepActions.set(held, registration);
+  currentLeavableWork()?.track(held); // W1-T19778: a walk owns its pull request until the action it handed off has ended
   void held.finally(() => {
     detachedSweepActions.delete(held);
     if (registration.actionKind === "light-pass-action") lightPassActionLengths.push(Math.max(1, systemClock.now() - registration.startedAtMs));
@@ -25208,7 +25241,7 @@ async function drainDetachedSweepActionsWithin(
   const detachedDrainBoundMs = Math.max(0, opts.boundMs);
   const released = new Set<Promise<void>>();
   const waitingActions = () => [...detachedSweepActions].filter(([work, action]) => {
-    if (!opts.freshness || action.phase === "worker" || action.phase === "admission") return true;
+    if (!opts.freshness || isRestartInterruptible(action)) return true;
     if (!released.has(work)) {
       released.add(work);
       opts.onRelease?.({
@@ -25216,6 +25249,7 @@ async function drainDetachedSweepActionsWithin(
         ageMs: Math.max(0, systemClock.now() - action.startedAtMs), phase: action.phase,
         reason: action.phase === "best-effort"
           ? "best-effort cadence is redone after restart"
+          : outlastsWalkLimit(action) ? "a walk left behind at its limit is redone after restart"
           : "pushed fix CI wait is re-derived after restart",
       }, work);
     }
@@ -25265,7 +25299,14 @@ export function detachedSweepActionCount(): number {
  * {@link restartDrainInventory} lists and the freshness drain awaits (one predicate, so busy and the drain cannot
  * disagree about what a restart loses). Best-effort cadences and CI waits are released at once and lose nothing. */
 function isRestartInterruptible(action: DetachedSweepActionRegistration): boolean {
-  return action.phase === "worker" || action.phase === "admission";
+  return (action.phase === "worker" || action.phase === "admission") && !outlastsWalkLimit(action);
+}
+
+/** W1-T19780: a light-pass action older than a walk may last. Its walk was left behind at that age ({@link LIGHT_PASS_WALK_LIMIT_MS}),
+ *  so it may change nothing any more, and a restart has nothing to wait for: the successor walks the head again. On 2026-12-28 two
+ *  such actions hung for two hours and put off every restart decision of that time. */
+function outlastsWalkLimit(action: DetachedSweepActionRegistration): boolean {
+  return action.actionKind === "light-pass-action" && systemClock.now() - action.startedAtMs >= LIGHT_PASS_WALK_LIMIT_MS;
 }
 
 export function restartInterruptibleDetachedActionCount(): number {
@@ -26446,10 +26487,12 @@ export interface FixAdmissionWaiter { prNumber: number; sinceMs: number } // W1-
 
 /** W1-T9498: the rss+swap (MiB) of each live, started worker tree of a class in this container; undefined when the
  *  residency cannot be read, and then every reservation is charged its whole estimate.
- *  W1-T13879: `pendingFix` counts the live fix trees with no residency reading yet (absent reads 0), and
+ *  W1-T13879: `pendingFix` counts the fix trees without sufficient residency evidence (absent reads 0), and
  *  `readFixMemoryCalm` is the lazy host memory calm reader the typical-beside-live rung asks (absent: not calm). */
 export type FixAdmissionResidents = ({ readonly [K in FixAdmissionClass]: readonly number[] } & {
   readonly pendingFix?: number;
+  /** Pending fixes whose admission charge has yet to be released. */
+  readonly pendingFixGrowth?: number;
   readonly readFixMemoryCalm?: () => boolean;
   /** W1-T15115: every live fix and review entry of this container, the readable and the unread. Absent (an injected
    *  reading): no live child is charged, and each reservation is charged as before this field existed. */
@@ -26653,8 +26696,8 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
 
 /** W1-T9498: this container's live fix and review worker trees, measured as the shadow budget does (rss+swap, once per process). Only own unreleased reservations count
  * ({@link ownContainerWorkLive}); an unreadable tree is left out, charging its reservation whole; an unreadable store is undefined.
- * W1-T13879: `pendingFix` counts owned fix entries with unreadable trees, plus readable ones below the class typical at an age before most reach peak (survival above
- * 1 - typicalQuantile, or unmeasured). The reading also carries the host calm reader; both ride non-enumerable.
+ * W1-T13879: `pendingFix` counts fix entries whose trees are unreadable or below the class typical before most reach peak (survival above
+ * 1 - typicalQuantile, or unmeasured). `pendingFixGrowth` excludes entries whose growth charge was released. These and the host calm reader are non-enumerable.
  * W1-T15115: `live` (non-enumerable) lists every live entry, fixes marked `chargeReleased` when a lock under `<root>/state/fix-admission` says charge_released. An
  * entry naming this process (`selfPid`) is left out of `live`, and a run child's own fix entry is read apart as `ownFix`. */
 export function productionFixAdmissionResidents(
@@ -26676,31 +26719,32 @@ export function productionFixAdmissionResidents(
   const residents = residentsOf(readFile, live.map((entry) => entry.path), undefined, { includeRss: true });
   const out: { fix: number[]; review: number[] } = { fix: [], review: [] };
   let pendingFix = 0;
+  let pendingFixGrowth = 0;
   let typicalMib: number | undefined;
-  live.forEach((entry, i) => {
-    const resident = residents[i]!;
-    if (!("unread" in resident)) out[entry.workerClass as FixAdmissionClass].push(resident.mib);
-    if (entry.workerClass !== "fix") return;
-    if ("unread" in resident) {
-      pendingFix++;
-      return;
-    }
-    typicalMib ??= readTypical("fix").estimateMib;
-    if (resident.mib >= typicalMib) return;
-    const survival = readSurvival("fix", entry.ageMs);
-    if ("unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile) pendingFix++;
-  });
   let released: ReadonlySet<number> | undefined;
   const children = live.flatMap((entry, i): LiveHostedChild[] => {
     const resident = residents[i]!;
     const workerClass = entry.workerClass as FixAdmissionClass;
+    if (!("unread" in resident)) out[workerClass].push(resident.mib);
     const recorded = recordedEntryPids(readFile, entry.path);
-    if (recorded.includes(selfPid)) return [];
+    const isSelf = recorded.includes(selfPid);
     let chargeReleased = false;
     if (workerClass === "fix") {
-      const pids = released ??= readChargeReleasedPids();
-      chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
+      if (!isSelf) {
+        const pids = released ??= readChargeReleasedPids();
+        chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
+      }
+      let pending = "unread" in resident;
+      if (!("unread" in resident) && resident.mib < (typicalMib ??= readTypical("fix").estimateMib)) {
+        const survival = readSurvival("fix", entry.ageMs);
+        pending = "unmeasured" in survival || survival.factor > 1 - ESTIMATE_LEARNING.typicalQuantile;
+      }
+      if (pending) {
+        pendingFix++;
+        if (!chargeReleased) pendingFixGrowth++;
+      }
     }
+    if (isSelf) return [];
     return [{ id: entry.id, workerClass, ageMs: entry.ageMs, ...("unread" in resident ? {} : {
       residentMib: resident.mib, ...(resident.rssMib === undefined ? {} : { rssMib: resident.rssMib }),
     }), chargeReleased }];
@@ -26711,7 +26755,8 @@ export function productionFixAdmissionResidents(
   const ownFix = ownResident === undefined ? undefined : "unread" in ownResident ? {} :
     { residentMib: ownResident.mib, rssMib: ownResident.rssMib };
   Object.defineProperties(out, {
-    pendingFix: { value: pendingFix }, readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
+    pendingFix: { value: pendingFix }, pendingFixGrowth: { value: pendingFixGrowth },
+    readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
     ownFix: { value: ownFix },
     childEntryOf: { value: existsSync(join(root, "state"))
       ? (ownerRunId: string) => fixChildEntryId(join(root, "state"), ownerRunId) : undefined },
@@ -27438,7 +27483,7 @@ export function createSweepFixAdmissionController(input: {
     // W1-T19471 — FITS MEASURED GROWTH. One fix at its whole estimate beside what the live children still grow by together, only while nothing is reserved here and
     // no live fix is short of its typical peak at an age before most reach it, so starts never pile up on a reading that does not hold them yet. The fits rung keeps
     // each child's whole estimate, 5.8 GiB p50 on 2026-12-26 and 27, when free memory fell 2.5 GiB p50 in the next 10 min.
-    if (live && liveChildren !== undefined && input.readTypical && input.readSurvival && (live.pendingFix ?? 0) === 0) {
+    if (live && liveChildren !== undefined && input.readTypical && input.readSurvival && (live.pendingFixGrowth ?? live.pendingFix ?? 0) === 0) {
       const growthMib = liveHostedGrowthMib(liveChildren, estimates, input.readTypical, input.readSurvival);
       if (growthMib !== undefined && left + unclaimedOwnMib - growthMib >= fix.estimateMib) {
         charge.admissionRung = "fits-measured-growth";
@@ -28946,6 +28991,9 @@ async function runSweepPinned(
   const memoryHeldSummaries = memoryHeld.map((pr) =>
     lightPassMemoryWaitSummary(pr, sweepDeps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
   openPrs = openPrs.filter((pr) => !memoryHeld.includes(pr));
+  const olderWalkHeld = openPrs.filter(heldByOlderWalk);
+  memoryHeldSummaries.push(...olderWalkHeld.map((pr) => olderWalkSummary(pr, sweepDeps)));
+  openPrs = openPrs.filter((pr) => !olderWalkHeld.includes(pr));
   const dispatchCauseProgress = new Map<number, FixProgressResult>();
   const withDispatchCauseProgress = (pr: OpenPrView, evidence: FixDispatchEvidence): FixDispatchEvidence => {
     const progress = dispatchCauseProgress.get(pr.prNumber);
@@ -31428,6 +31476,7 @@ async function runSweepPinned(
       if (!abandon.signal.aborted) fixAdmissionSince.delete(fixKey);
       releaseFixCapacity(pr);
     };
+    void currentLeavableWork()?.left.then(release); // W1-T19778: a walk that hangs keeps no claim from the next one
     return {
       ok: true,
       fixKey, abandon, control: { signal: abandon.signal, admissionSinceMs: fixAdmissionSince.get(fixKey) },
@@ -32531,7 +32580,7 @@ async function runSweepPinned(
           trailerReason = "identity trailer commit deferred to full sweep";
         } else if (rehomeFlights.has(key)) trailerReason = "identity trailer commit already in flight";
         else {
-          rehomeFlights.add(key);
+          const freeRehome = holdWhileOwned(rehomeFlights, key);
           try {
             const history = readLedger(deps.ledgerPath);
             const sameHead = (r: (typeof history)[number]) => r.from_pr === pr.prNumber && r.head_sha === pr.headSha;
@@ -32598,7 +32647,7 @@ async function runSweepPinned(
             trailerReason = `identity trailer commit refused: ${failure}`;
             appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: failure });
           } finally {
-            rehomeFlights.delete(key);
+            freeRehome();
           }
         }
         if (waitForGate) {
@@ -33241,6 +33290,7 @@ async function runSweepPinned(
     }
     // W1-T15108: the hold's one main adoption is unspent and this pass cannot take it; no close-and-rebuild runs on it.
     let designAdoptionDeferred = false;
+    let designAdoptionHandedOff = false;
     let terminalDesignHold: { amended: boolean; mainAdoption?: true; mainAdoptionDecision: DesignHoldMainAdoptionDecision; revision?: string; observedRevision?: string; semantic?: { standingOn: string; observed: string }; roundId: string; producer: Record<string, unknown> } | undefined;
     // W1-T10339: a PR with no task trailer is judged on its BODY, so the body is an input a stand-down read.
     const standDownBodySha = carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body);
@@ -33346,6 +33396,9 @@ async function runSweepPinned(
               now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
               designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
             const adoptionDeferred = designAdoptionDeferred;
+            // A light pass presses nothing, and under steady dispatch the next full pass can be hours away: name the head for this surface's admission.
+            designAdoptionHandedOff = adoptionDeferred && handsRefreshToLightAdmission &&
+              designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, true) === "due";
             const unspentAdoption = `its one main adoption is unspent but this pass cannot take it (${mainAdoptionDecision}` +
               `${mainTipUnread === undefined ? "" : `; the head's compare with main's tip could not be read: ${mainTipUnread}`}) — ` +
               "waiting for a pass that takes main before a close and rebuild (W1-T15108)";
@@ -34071,6 +34124,11 @@ async function runSweepPinned(
       design_hold_main_adoption_decision: terminalDesignHold.mainAdoptionDecision,
       ...(terminalDesignHold.revision === undefined ? {} : { progress_contract_revision: terminalDesignHold.revision }),
       ...(terminalDesignHold.semantic === undefined ? {} : { progress_task_semantic_revision: terminalDesignHold.semantic.standingOn }) };
+    if (terminalDesignHold && designAdoptionHandedOff) extraDisposedFields = { ...extraDisposedFields,
+      [LIGHT_REFRESH_HANDOFF_FIELD]: { cause: DESIGN_HOLD_MAIN_CAUSE,
+        refresh_row: { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.disposed", pr_number: pr.prNumber, head_sha: pr.headSha,
+          disposition: "wait", acted: true, needs_design_hold: true, needs_design_round_id: terminalDesignHold.roundId,
+          design_hold_main_adoption_decision: "due", main_sha: mainTipSha, cause: DESIGN_HOLD_MAIN_CAUSE } } };
     // W1-T11171: every conflicted row names its blocked cost, so the order the walk used is readable off the ledger.
     if (disposition === "conflicted") extraDisposedFields = { ...extraDisposedFields,
       ...conflictBlockedCost(pr, ledgerLines, deps.conflictDependents?.(pr) ?? 0, passClockMs()) };
@@ -34443,12 +34501,12 @@ async function runSweepPinned(
                   pr_number: pr.prNumber, head_sha: pr.headSha, rearm_count: rearmAfterDisarm, bound: MAX_REARMS_AFTER_DISARM_PER_HEAD,
                   ...rearmIncidentFields });
               }
-              armsInFlight.add(armKey);
+              const freeArm = holdWhileOwned(armsInFlight, armKey);
               let armResult: Awaited<ReturnType<SweepDeps["arm"]>>;
               try {
                 armResult = armedIdleDue ? await deps.arm(pr, "armed-idle", openPrs) : await deps.arm(pr, undefined, openPrs);
               } finally {
-                armsInFlight.delete(armKey);
+                freeArm();
               }
               // W1-T1117: `deps.arm` may return the bare name it always could, or the richer outcome-plus-failureClass object. Unwrap once, here.
               const armOutcomeName = typeof armResult === "object" && armResult !== null ? armResult.outcome : armResult;
@@ -35569,8 +35627,8 @@ async function runSweepPinned(
               }
               // W1-T15123: a ci-shard tsc red naming only files this PR did not change is not the PR's own red — a fix round cannot touch the
               // named file, so it would spend a strike on nothing. One row per head names the check and the unowned path; no round opens.
-              // While main is green its types check, so this PR broke that file: its own red, which a fix round can repair.
-              const unownedShardRed = isBlockedCi(pr) && mainLatestRun?.state !== "green" ? ciShardRedNamingNoOwnedFile(ciFailuresForFix, pr.changedFiles) : undefined;
+              // Where main's newest finished run passed that same check, this PR broke the file: its own red, which a fix round can repair.
+              const unownedShardRed = isBlockedCi(pr) ? unownedShardRedMainMayShare(ciFailuresForFix, pr.changedFiles, mainLatestRun) : undefined;
               if (unownedShardRed !== undefined) {
                 if (!ledgerLines.some((line) => line.step === CI_SHARD_UNOWNED_RED_STEP && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
                     line.check_name === unownedShardRed.check)) {
@@ -35600,9 +35658,9 @@ async function runSweepPinned(
                 if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
-                // W1-T18996: a later main cannot have caused a red this head already had, so a finished probe that was clear or only timed out is not run again.
+                // W1-T18996, W1-T19709: a later main cannot have caused a red this head already had, so a finished probe that was clear, only timed out or showed one file passing is not run again.
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
-                  ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                  ? standingProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
                 // Main moved while this head's probe runs: wait for that answer. One that does not stand is asked again after it.
                 const runningAt = standing === undefined && reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
@@ -35974,7 +36032,7 @@ async function runSweepPinned(
                     row.pr_number === pr.prNumber && row.head_sha === pr.headSha && row.main_sha === mainTipSha);
                   const alreadyAttempted = receipt !== undefined;
                   if (receipt === undefined) {
-                    inFlightConflictRegenerations.add(regenerationKey);
+                    const freeRegeneration = holdWhileOwned(inFlightConflictRegenerations, regenerationKey);
                     try {
                       let result: ConflictRegenerationOutcome;
                       try { result = await (cleanMerge ? deps.regenerateConflict(pr, mainTipSha, mode) : deps.regenerateConflict(pr, mainTipSha)); }
@@ -35989,7 +36047,7 @@ async function runSweepPinned(
                       appendLine(deps.ledgerPath, written);
                       receipt = written;
                     } finally {
-                      inFlightConflictRegenerations.delete(regenerationKey);
+                      freeRegeneration();
                     }
                   }
                   if (receipt.outcome === "pushed" || receipt.outcome === "lease-mismatch") {
@@ -36626,7 +36684,7 @@ async function runSweepPinned(
                   standDownReason = "a Dependabot arm retry is already in flight for this head";
                   break;
                 }
-                armsInFlight.add(key);
+                const freeArm = holdWhileOwned(armsInFlight, key);
                 try {
                   if (deps.readArmFacts) {
                     const fresh = await deps.readArmFacts(pr);
@@ -36649,7 +36707,7 @@ async function runSweepPinned(
                   depReviewOutcome = "arm";
                   if (!acted) standDownReason = `Dependabot arm retry withheld: ${armOutcome}`;
                 } finally {
-                  armsInFlight.delete(key);
+                  freeArm();
                 }
               } else if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
@@ -37790,7 +37848,7 @@ async function runSweepPinned(
         verification.delete(pr.prNumber);
         if (tier === "deterministic") {
           const key = `${deps.ledgerPath}:${pr.prNumber}:${pr.headSha}:${baseSha}`;
-          inFlightConflictRegenerations.add(key);
+          const freeRegeneration = holdWhileOwned(inFlightConflictRegenerations, key);
           const recheck = async () => currentHold(observed, freshRows(), false) ?? await owned.recheck?.();
           try {
             const mode = conflictNoWorkerMode(pr, rows, baseSha, true);
@@ -37811,7 +37869,7 @@ async function runSweepPinned(
             return { outcome: result.outcome === "fell-through" ? "no-op" : "deferred",
               reason: result.reason ?? result.outcome };
           } finally {
-            inFlightConflictRegenerations.delete(key);
+            freeRegeneration();
           }
         }
         const stale = await wedge(observed, rows);
@@ -38507,7 +38565,7 @@ function lightPassRefreshHandOffs(
     const row = handed?.refresh_row;
     const cause = handed?.cause;
     const arm = cause === BASE_RED_MAIN_GREEN_CAUSE ? "base-red" as const : cause === BASE_FIXED_MAIN_CAUSE ? "base-fixed" as const
-      : cause === NO_COMMIT_MOVED_MAIN_CAUSE ? "fix-rung" as const : undefined;
+      : cause === NO_COMMIT_MOVED_MAIN_CAUSE ? "fix-rung" as const : cause === DESIGN_HOLD_MAIN_CAUSE ? DESIGN_HOLD_MAIN_CAUSE : undefined;
     if (arm === undefined || row === null || typeof row !== "object") return [];
     return [{ pr, arm, heldSinceMs: since(handed?.held_since), row: { ...(row as LedgerLine), run_id: runId } }];
   });
@@ -38552,9 +38610,11 @@ export async function runLightPassRefreshAdmission(
       const ownRecord = handed.arm === OWN_TASK_RECORD_MISSING_CAUSE;
       // W1-T13156: a no-commit fix's one record is its `sweep.disposed` receipt, which the fan-out reads as spent.
       const noCommit = handed.row.cause === NO_COMMIT_MOVED_MAIN_CAUSE;
+      const designHold = handed.arm === DESIGN_HOLD_MAIN_CAUSE;
       if (!ownRecord && !noCommit && refreshed.has(`${pr.prNumber}@${pr.headSha}`)) continue;
       const row = { ...handed.row, surface: "light" };
-      const forcedBy = ownRecord ? OWN_TASK_RECORD_MISSING_CAUSE : noCommit ? NO_COMMIT_MOVED_MAIN_CAUSE : REFRESH_ADMISSION_FORCED_BY;
+      const forcedBy = ownRecord ? OWN_TASK_RECORD_MISSING_CAUSE : noCommit ? NO_COMMIT_MOVED_MAIN_CAUSE
+        : designHold ? DESIGN_HOLD_MAIN_CAUSE : REFRESH_ADMISSION_FORCED_BY;
       await admission.enter({ ...handed, row, settle: () => {}, refresh: async () => {
         let outcome: string;
         try {
@@ -38566,7 +38626,12 @@ export async function runLightPassRefreshAdmission(
         } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
         // The one record per head and cause. W1-T9232's refresh has no value test of its own, so a value-skip there
         // pressed nothing and spends nothing; a base-red value-skip is recorded once per head, as the full pass records it.
-        if (noCommit) {
+        if (designHold) {
+          // The adoption's one record per pull request. A press a live review or this head's running CI holds spends nothing.
+          if (outcome !== REFRESH_VALUE_SKIP && outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) {
+            appendLine(deps.ledgerPath, { ...row, outcome, [DESIGN_HOLD_MAIN_ADOPTION_FIELD]: outcome, forced_by: forcedBy });
+          }
+        } else if (noCommit) {
           if (outcome !== REFRESH_VALUE_SKIP) appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
           if (outcome === "updated") appendLine(deps.ledgerPath, noCommitRefreshedRow(row));
         } else if (ownRecord ? outcome !== REFRESH_VALUE_SKIP : refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
@@ -39087,6 +39152,10 @@ export function holdReviewIntake(detail: string): () => void {
 
 /** `passed`: the head was already green with a passed review when the waiting action began. */
 const lightPassMemoryWaits = new Map<string, { sinceMs: number; passed: boolean }>();
+/** W1-T19778: walks a pass went on without while an effect of theirs still ran, by pull request. Each owns its pull request
+ *  until it is left or settles, whatever the head, so no second walk acts beside it. */
+const walksStillActing = new Map<string, { work: LeavableWork; sinceMs: number }>();
+const heldByOlderWalk = (pr: OpenPrView): boolean => walksStillActing.has(pr.prUrl);
 const passedAndGreen = (pr: OpenPrView): boolean => pr.reviewState === "success" && pr.checksState === "green";
 
 /** Whether an action still waiting for memory holds this head. W1-T18797: a head that has passed since that action began
@@ -39107,12 +39176,12 @@ export function lightPassMemoryWaitPorts(): Pick<AdmissionPorts, "sleep"> {
   };
 }
 
-function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number): SweepSummary {
+function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number, stillWaiting?: string): SweepSummary {
   const nowMs = deps.now ? deps.now() : systemClock.now();
-  const reason = sinceMs === undefined
+  const reason = stillWaiting ?? (sinceMs === undefined
     ? "light-pass action detached while waiting for memory admission"
     : `light-pass action for this head is still waiting for memory admission (detached ` +
-      `${Math.round(Math.max(0, nowMs - sinceMs) / 1000)}s ago) — not re-admitted until it settles`;
+      `${Math.round(Math.max(0, nowMs - sinceMs) / 1000)}s ago) — not re-admitted until it settles`);
   if (sinceMs !== undefined && !deps.dryRun) {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
       step: "sweep.disposed", pr_number: pr.prNumber, pr_url: pr.prUrl, disposition: "wait", acted: false, reason,
@@ -39125,6 +39194,13 @@ function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: n
   byDisposition.wait = 1;
   return { total: 1, byDisposition, actionsTaken: 0, actionsFailed: 0, noneCount: 0,
     actions: [{ prNumber: pr.prNumber, prUrl: pr.prUrl, taskId: pr.taskId, disposition: "wait", reason, acted: false }] };
+}
+
+/** The answer for a pull request that an older walk still owns: the one of a head held for memory, with its own reason. */
+function olderWalkSummary(pr: OpenPrView, deps: SweepDeps): SweepSummary {
+  const sinceMs = walksStillActing.get(pr.prUrl)!.sinceMs;
+  return lightPassMemoryWaitSummary(pr, deps, sinceMs, `an earlier light pass went on without this pull request's walk ` +
+    `${Math.round(Math.max(0, systemClock.now() - sinceMs) / 1000)}s ago and an action of it still runs — not walked again until that ends`);
 }
 
 /** W1-T11149: a review in its judge or posting phase waits on its LLM or GitHub, not the CPU, so the CPU bound skips it. */
@@ -39631,9 +39707,10 @@ async function runSweepLightPassCore(
   memoryPass: SharedHostMemoryPass,
   stageTiming?: LightPassStageTiming,
 ): Promise<SweepSummary[]> {
-  const memoryHeld = openPrs.filter(heldByMemoryWait);
+  const memoryHeld = openPrs.filter((pr) => heldByMemoryWait(pr) || heldByOlderWalk(pr));
   if (memoryHeld.length > 0) {
-    const held = memoryHeld.map((pr) => lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
+    const held = memoryHeld.map((pr) => heldByOlderWalk(pr) ? olderWalkSummary(pr, deps)
+      : lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
       memoryPass, stageTiming)];
   }
@@ -40064,6 +40141,9 @@ async function runSweepLightPassCore(
   stageTiming?.mark("fan_out_start");
   // Started here and awaited below, once this pass's refill is armed: a slot freed while a slow walk runs is refilled then.
   let fanOutRunning = true;
+  // W1-T19778: a pass its daemon went on without starts no walk, and the walks it has running are left with it.
+  const passWork = currentLeavableWork();
+  refuseIfLeftBehind("a light pass's walks");
   const fanOut = Promise.all(
     openPrs.map((pr) => {
       const baseActionable: NonNullable<SweepDeps["actionable"]> = (d, current = pr) => {
@@ -40224,6 +40304,7 @@ async function runSweepLightPassCore(
         scopedDeps.postReview = passPostReview;
         scopedDeps.detachReviewWait = (work) => {
           detachedNumbers.add(pr.prNumber);
+          trackEffect(work); // W1-T19778: the walk owns its pull request until this review has ended
           void work.finally(releases.get(pr.prNumber)).catch((error) => {
             deps.log?.("sweep.post_review.failed", {
               pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error),
@@ -40236,13 +40317,18 @@ async function runSweepLightPassCore(
         ? planMergeSequence.get(planMerges[planMergeTurn.index - 1]!.prNumber)?.done : undefined;
       const heldAtSelection = planMergeTurn !== undefined
         ? heldPlanPrFromLedger(selectionLedgerLines, pr) : undefined;
-      if (deps.lightPassProgress) nameLightPassWaits(scopedDeps, pr.prNumber, note);
+      let waitingOn: LightPassWaitStep = "walk";
+      const noteWalk: LightPassProgress = (event) => {
+        waitingOn = event.step;
+        note(event);
+      };
+      if (deps.lightPassProgress) nameLightPassWaits(scopedDeps, pr.prNumber, noteWalk);
       const sweepOne = async (): Promise<SweepSummary> => {
         if (previousPlanMerge !== undefined) {
-          note({ prNumber: pr.prNumber, step: "plan_merge_turn" });
+          noteWalk({ prNumber: pr.prNumber, step: "plan_merge_turn" });
           await previousPlanMerge;
         }
-        note({ prNumber: pr.prNumber, step: "walk" });
+        noteWalk({ prNumber: pr.prNumber, step: "walk" });
         return runSweep([pr], scopedDeps, policy);
       };
       let onMemoryWait!: () => void;
@@ -40250,7 +40336,14 @@ async function runSweepLightPassCore(
       // 2026-11-28: the action's own start, not its detach. Stamped at the detach, an action that began before a
       // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
       const startedAtMs = systemClock.now();
-      const runAction = () => memoryWaitScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne);
+      const walk = new LeavableWork();
+      const runAction = () => walk.run(() => memoryWaitScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne));
+      const giveUpTurns = (): void => {
+        fixClaimTurn?.done();
+        planMergeTurn?.finish();
+        if (pr.prNumber === lastPlanMergeNumber) releasePlanMerge();
+        if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
+      };
       const settled = (stageTiming ? stageTiming.run(`pr:${pr.prNumber}`, runAction) : runAction()).then(async (summary) => {
         if (heldAtSelection !== undefined && !deps.dryRun) {
           const disposed = readLedger(deps.ledgerPath).findLast((l) => l.step === "sweep.disposed" &&
@@ -40261,15 +40354,36 @@ async function runSweepLightPassCore(
             ...(typeof disposed?.arm_outcome === "string" ? { arm_outcome: disposed.arm_outcome } : {}) });
         }
         return summary;
-      }).finally(() => {
-        fixClaimTurn?.done();
-        planMergeTurn?.finish();
-        if (pr.prNumber === lastPlanMergeNumber) releasePlanMerge();
-        if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
+      }).finally(giveUpTurns);
+      const walkLimitMs = deps.lightPassWalkLimitMs ?? LIGHT_PASS_WALK_LIMIT_MS;
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      const overdue = new Promise<"overdue">((resolve) => {
+        limit = setTimeout(() => resolve("overdue"), walkLimitMs);
+        limit.unref();
+        void passWork?.left.then(() => resolve("overdue"));
       });
-      return Promise.race([settled, memoryWait]).then((first) => {
+      return Promise.race([settled, memoryWait, overdue]).then((first) => {
+        clearTimeout(limit);
         note({ prNumber: pr.prNumber, step: "settled" });
         stageTiming?.prSettled(pr.prNumber, systemClock.now() - startedAtMs);
+        if (first === "overdue") {
+          walk.leave(`its light pass went on after ${Math.round((systemClock.now() - startedAtMs) / 1000)}s`, { afterRunning: true });
+          const stillActing = walk.refusal() === undefined;
+          deps.log?.(WALK_LEFT_BEHIND_STEP, { pr_number: pr.prNumber, head_sha: pr.headSha, limit_ms: walkLimitMs,
+            waited_ms: Math.round(systemClock.now() - startedAtMs), waiting_on: waitingOn,
+            still_acting: stillActing });
+          fixClaimTurn?.done();
+          if (stillActing) {
+            const acting = { work: walk, sinceMs: systemClock.now() };
+            walksStillActing.set(pr.prUrl, acting);
+            const free = (): void => { if (walksStillActing.get(pr.prUrl) === acting) walksStillActing.delete(pr.prUrl); };
+            void walk.left.then(giveUpTurns).then(free);
+            settled.then(free, free);
+          } else {
+            giveUpTurns(); // what the walk does later is refused, and the race above has taken its rejection
+          }
+          return lightPassMemoryWaitSummary(pr, deps, undefined, "the light pass went on without this pull request's walk, which did not settle in time");
+        }
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
         const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
@@ -40599,7 +40713,8 @@ async function runSweepLightPassCore(
     };
     // W1-T17014: a refill is that pull request's action too, so its loop time and wall time count to its key.
     const refillStartedAtMs = systemClock.now();
-    const refillOne = () => runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy);
+    // W1-T19778: a refill outlives its pass, so it is no part of what the daemon leaves with that pass.
+    const refillOne = () => new LeavableWork().run(() => runSweep([next], refillDeps(next, release, recheckOrdinaryRoom, markStarted, startTimer), policy));
     void (stageTiming ? stageTiming.run(`pr:${next.prNumber}`, refillOne) : refillOne()).then(
       () => {
         stageTiming?.prSettled(next.prNumber, systemClock.now() - refillStartedAtMs, true);
@@ -40615,6 +40730,7 @@ async function runSweepLightPassCore(
   };
   // A lane released by another pass wakes this refill with this pass's catalog snapshots.
   refillFreedLanes = AsyncLocalStorage.bind(async () => {
+    if (passWork?.refusal() !== undefined) return; // W1-T19778: a pass that was left admits nothing more
     if (refillRunning) {
       refillAgain = true;
       return;
@@ -40818,11 +40934,14 @@ function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number,
 /** W1-T17608: ask for the refresh-before-review when a head turns review-eligible, not when a slot opens (asked inside `rmd review`, it cost ~1,267 minutes in 7 days).
  * Each due head's ask runs detached like a W1-T17501 base probe: the pass waits one macrotask and a later pass reads the rest. The ruling is the review lane's own;
  * `rmd review` still asks at its start. */
-export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log">,
+export async function startEligibilityRefreshes(prs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log" | "continueReviewAdmissions" | "restartAdmission">,
   policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes,
   nextInLine: ReadonlySet<string> = new Set()): Promise<void> {
   const ask = deps.refreshHeadAtEligibility;
   if (ask === undefined || deps.dryRun) return;
+  // W1-T19780: once a restart is decided no review starts here, and each new ask would lengthen the wait for the restart.
+  if (deps.continueReviewAdmissions?.restartDecided?.() === true || deps.restartAdmission?.decided === true) return;
   let started = false;
   for (const pr of prs) {
     const next = nextInLine.has(lightPassHeadKey(pr));

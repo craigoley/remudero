@@ -71,15 +71,15 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { realRiskJudge, resolveRiskJudgeMount } from "../../lib/risk-judge.js";
-import { riskJudgmentAtHead, riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
-import type { OutsideRunMode } from "../../lib/risk-judge.js";
+import { riskJudgmentAtHead, riskJudgmentHold, type RulingRule } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
 import { ghUnauthorizedError, holdReviewRunLive, keepReviewClaimRenewed, renewReviewClaimOnGitHub, renewReviewPublisherToken, reviewClaimTakenOverBy, type ReviewIssueGateway,
   type ReviewTokenRenewal } from "../../lib/review.js";
 import { countingProofWaits, REVIEW_DECISION_STEP, REVIEWER_CHECKOUT_VANISHED_REASON, reviewHeartbeat, reviewOutboxEntryPath, reviewProofWaits, watchReviewerCheckout } from "../../lib/review.js";
-import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/review.js";
+import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv, SYNTHETIC_TASK_ID_PREFIX } from "../../lib/review.js";
+import { readSyntheticRecord } from "../../lib/synthetic-tasks.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
@@ -599,7 +599,7 @@ const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated
  *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
  *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
  *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
-type OutsideRunModeRead = (prUrl: string) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+type OutsideRunModeRead = (prUrl: string) => RulingRule | undefined | Promise<RulingRule | undefined>;
 async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
   injected?: () => ReadonlyArray<Record<string, unknown>>, readMode: OutsideRunModeRead = readOutsideRunModeAsync): Promise<string | undefined> {
   const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
@@ -607,7 +607,8 @@ async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmW
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
     lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: RISK_HOLD_STEPS,
-      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
+      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha,
+      onUnreadLive: (path) => { throw new Error(`unread: ${path}`); } });
   } catch (error) {
     const reason = `the ledger could not be read for the risk judge's ruling: ${String((error as Error)?.message ?? error)}`;
     return reason;
@@ -2647,6 +2648,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     .catch((error: unknown): ProofDiscriminationRecordRead =>
       ({ kind: "ineligible", reason: `record unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` }));
   markDecisionStep("prepare-decision");
+  const syntheticRecord = task.id.startsWith(SYNTHETIC_TASK_ID_PREFIX) ? readSyntheticRecord(dirname(args.ledgerPath), task.id) : undefined;
   const preparedDecision = await preparePromisedReviewDecision({
     input: { headSha, diff, report, implementationReport: args.implementationReport, body: inputBody, acceptance: criteria, declaredFiles: task.files, ownership, moverRemoval: args.moverRemoval,
       sharedReviewHistory: initialStatusHistory.kind === "readable" ? {
@@ -2655,6 +2657,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       } : undefined, ...narrative },
     // W1-T16881: a review with no lane store (a feedback landing) bounds its prior-verdict archive scan by this lifetime.
     headCheckoutDir: args.headCheckoutDir, task, ledgerPath: args.ledgerPath, prUrl, prCreatedAt,
+    ...(syntheticRecord?.state === "found" ? { synthetic: syntheticRecord.record } : {}),
     runId: args.runId, onStep: markDecisionStep,
   });
   const comparison = proofReuseRead === undefined ? undefined :
@@ -5012,7 +5015,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     headTaskRepos, reviewerCheckout: repoRoot });
   if (taskId) {
     const resolved = await resolvePlanCriteriaAtHeadAsync(body, subjectRepoDir, "plan/tasks.yaml", view.headRefOid, undefined,
-      keepsUnseenDependency)
+      keepsUnseenDependency, calibrationCase)
       .then(recordHeadSuccess, recordHeadFailure);
     criteria = resolved.criteria;
     if (resolved.source) source = resolved.source;

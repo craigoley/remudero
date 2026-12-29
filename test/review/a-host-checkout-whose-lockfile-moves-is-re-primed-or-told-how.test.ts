@@ -446,8 +446,11 @@ test("W1-T11468 criterion 5: invariant:only-this-worktree-is-replaced — only t
   const oldSeed = marker(other).seed;
   const oldFile = join(oldSeed, "node_modules/playwright/package.json"), oldMode = statSync(oldFile).mode;
   chmodSync(oldFile, 0o755);
+  // The seed's chmod is visible in the checkout through the shared inode.
+  const beforeUnverifiedPrime = tree(join(other, "node_modules"));
   const refusedUnverified = s.prime(other, "--proof");
   assert.notEqual(refusedUnverified.status, 0, "a materialization its seed cannot verify is not replaced");
-  assert.equal(tree(join(other, "node_modules")), before.other, "the other checkout is byte-identical");
+  assert.equal(tree(join(other, "node_modules")), beforeUnverifiedPrime, "the refused prime leaves the checkout byte-identical");
   chmodSync(oldFile, oldMode);
+  assert.equal(tree(join(other, "node_modules")), before.other, "restoring the seed mode restores the original checkout snapshot");
 });

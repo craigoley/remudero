@@ -5,7 +5,7 @@ import { quantileOf } from "./daemon-memory-policy.js";
 import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
 import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldDueAtMs, heldNoticeReason, readStarvationEpisodes, starvationEpisodes, type EpisodeHistory, type HeldAttempt } from "./escalation-debounce.js";
-import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
+import { appendLedger, matchesRepoScopedTask, heldDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
 import type { Plan, Task } from "./plan.js";
 import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.js";
@@ -1455,6 +1455,8 @@ export interface NoTaskStartedInfo extends NoTaskStartedBound {
   freeLanes: number;
   dispatchable: number;
   endStep: string | null;
+  /** W1-T19777: rounds in a row, up to now, in which no lane could start the worker program. */
+  failedStarts?: number;
 }
 
 /** W1-T14608: the first task started after a no-start page. */
@@ -2523,7 +2525,7 @@ export async function escalateClaimStallCleared(
 const NO_START_ESCALATED_STEP = "dispatch.no_start.escalated";
 const NO_START_CLEARED_STEP = "dispatch.no_start.cleared";
 
-/** W1-T16768: the newest start in `starts` (the shared `queueDispatchRunStarts` rows) strictly after `afterMs`, by `ts`: the
+/** W1-T16768: the newest start in `starts` (the shared `heldDispatchRunStarts` rows) strictly after `afterMs`, by `ts`: the
  *  issue garden's `newestQueueDispatchStartAfter` test, so the two modules answer one question one way. */
 function newestStartAfter(starts: ReadonlySet<Record<string, unknown>>, afterMs: number): Record<string, unknown> | undefined {
   if (!Number.isFinite(afterMs)) return undefined;
@@ -2543,8 +2545,8 @@ function newestStartAfter(starts: ReadonlySet<Record<string, unknown>>, afterMs:
  * succeeded.
  */
 export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimStallCtx): Promise<void> {
-  const rows = await claimStallRows(ctx, [NO_START_ESCALATED_STEP, NO_START_CLEARED_STEP, "run.start", "dispatch.claim"]);
-  const starts = new Set(queueDispatchRunStarts(rows));
+  const rows = await claimStallRows(ctx, [NO_START_ESCALATED_STEP, NO_START_CLEARED_STEP, "run.start", "dispatch.claim", "daemon.spawn_infra_blocked"]);
+  const starts = new Set(heldDispatchRunStarts(rows));
   let lastEscalatedIdx = -1;
   let lastStartIdx = -1;
   rows.forEach((row, i) => {
@@ -2574,18 +2576,22 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
     ? `the p90 of the fleet's newest ${info.samples} gaps between started tasks`
     : `the fleet's claim-silence window (${info.samples} measured claim-to-verdict builds; fewer than 8 gaps between started tasks)`;
   const ended = info.endStep ?? "no recorded step";
+  const failed = info.failedStarts ?? 0;
+  // The reason itself stays in the log: the issue can be public, and the reason names paths of the host.
+  const cause = failed === 0 ? "" : ` The worker program could not start in the newest ${failed} round(s) of tries. Each ` +
+    "`daemon.spawn_infra_blocked` row holds the reason.";
   const issueUrl = tryEscalate(
     {
       class: "BLOCKED",
       taskId: "daemon",
       runId: ctx.runId,
       summary: `fleet has started no task for ${minutes(info.sinceLastStartMs)} with ${info.freeLanes} free lane(s) and ` +
-        `${info.dispatchable} dispatchable task(s); the newest tick ended on ${ended}`,
+        `${info.dispatchable} dispatchable task(s); ${failed === 0 ? `the newest tick ended on ${ended}` : "its worker program can't start"}`,
       detail:
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`.${cause} The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
@@ -2616,6 +2622,7 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
     samples: info.samples,
     free_lanes: info.freeLanes,
     dispatchable: info.dispatchable,
+    failed_starts: failed,
     end_step: info.endStep,
     issue_url: issueUrl,
     delivered: issueUrl !== null,

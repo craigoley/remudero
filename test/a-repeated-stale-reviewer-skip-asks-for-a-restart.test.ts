@@ -176,7 +176,6 @@ const okResult = (id: string): RunResult => ({ taskId: id, runId: id + "-run", m
 test("the daemon reports needing a human, not another restart, when it boots already having asked for one over this sha", async () => {
   const plan = fixturePlan();
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  let needsHumanCalls = 0;
   let sweepCalls = 0;
 
   const s = await runDaemon(plan, {
@@ -191,9 +190,6 @@ test("the daemon reports needing a human, not another restart, when it boots alr
     ],
     checkStop: () => (++sweepCalls >= 2 ? "test done" : undefined),
     sweep: async () => ({ reviewerCodeStale: { oldSha: OLD_SHA, newSha: NEW_SHA } }),
-    onStaleReviewerNeedsHuman: () => {
-      needsHumanCalls++;
-    },
   });
 
   // Never restarts again -- (design v): the daemon just keeps polling until the ordinary
@@ -201,8 +197,7 @@ test("the daemon reports needing a human, not another restart, when it boots alr
   assert.equal(s.stopReason, "stopped");
   assert.equal(lines.filter((l) => l.step === "daemon_selfrestart_for_freshness").length, 0, "no second restart");
   assert.equal(lines.filter((l) => l.step === "review.stale_reviewer_restart_requested").length, 0, "not asked again");
-  assert.ok(lines.some((l) => l.step === "review.stale_reviewer_needs_human"), "escalated as needing a human");
-  assert.equal(needsHumanCalls, 1, "the hook fires once per stuck sha, not once per tick");
+  assert.equal(lines.filter((l) => l.step === "review.stale_reviewer_needs_human").length, 1, "the row the inbox gate reads is written once per stuck sha, not once per tick");
 });
 
 test("the daemon renders a held review queue on the board before it ever restarts", async () => {

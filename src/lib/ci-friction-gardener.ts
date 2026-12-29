@@ -159,9 +159,6 @@ export function readCiFrictionHandFixes(
 const roundTestFile = (round: CiFrictionRound): string | undefined =>
   round.cause.kind === "check" ? /^test:(test\/[\w./-]+\.test\.[mc]?[jt]s)(?::flaky)?$/.exec(round.cause.name)?.[1] : undefined;
 
-/** W1-T13525: distinct pull requests whose diff one pass reads, as the flake gardener bounds its changed-path reads. */
-export const CI_FRICTION_OWN_RED_READS_PER_PASS = 300;
-
 /** A cause left with no round because each was its own pull request's red, and the paths each diff reached. */
 export interface CiFrictionOwnRedDrop { cause: string; prs: number[]; reached: Record<string, string[]> }
 export interface CiFrictionOwnRedRead {
@@ -186,8 +183,7 @@ export function withoutOwnRedRounds(
     if (!search.readPrChangedPaths) return undefined;
     if (reads.has(pr)) return reads.get(pr);
     let paths: readonly string[] | undefined;
-    if (reads.size >= CI_FRICTION_OWN_RED_READS_PER_PASS) unread.push({ pr, reason: "past the per-pass diff read bound" });
-    else try {
+    try {
       paths = search.readPrChangedPaths(pr, headSha);
     } catch (error) {
       unread.push({ pr, reason: String((error as Error)?.message ?? error) });
@@ -1919,8 +1915,7 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
   let workflowDocs: Array<{ file: string; document: ReturnType<typeof parseDocument> }> | undefined;
   const identity = (name: string) => kebabSlug(ciCheckFamily(name), 200);
   const addedBy = new Map<string, number | undefined>();
-  let squashes: { revision: string; byPr: Map<number, string> } | undefined;
-  const squashDiffs = new Map<string, string[]>();
+  let squashes: { revision: string; byPr: Map<number, string[]> } | undefined;
   let history: { revision: string } & ReturnType<typeof readAdditions> | undefined;
   return {
     pin: () => gitCiFrictionOwnerSearch(git, refName),
@@ -1948,22 +1943,18 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
     },
     readPrChangedPaths: (pr) => {
       const source = pinned();
-      // W1-T13525: a merged pull request's squash commit is its whole diff, and it is already local: one `git log` finds
-      // every squash in the window by its `(#N)` subject and `diff-tree` names a commit's paths, where the compare
-      // read the flake gardener uses is one GitHub call per pull request. An unmerged PR has no commit: unread.
+      // One history read names every squash's changed paths. Disable rename detection so both the old and new
+      // paths remain reachable; a pull request with no squash in the window stays unread.
       if (squashes?.revision !== source) {
-        const byPr = new Map<number, string>();
-        for (const line of git(["log", CI_FRICTION_HISTORY_SINCE, "--format=%H%x01%s", source]).split("\n")) {
-          const [sha, subject] = line.split("\x01");
-          const number = /\(#(\d+)\)\s*$/.exec(subject ?? "")?.[1];
-          if (sha && number !== undefined) byPr.set(Number(number), sha);
+        const byPr = new Map<number, string[]>();
+        for (const block of git(["log", CI_FRICTION_HISTORY_SINCE, "--name-only", "--no-renames", "--format=%x01%s", source]).split("\x01").filter(Boolean)) {
+          const [subject = "", ...paths] = block.split("\n").filter(Boolean);
+          const number = /\(#(\d+)\)\s*$/.exec(subject)?.[1];
+          if (number !== undefined) byPr.set(Number(number), paths);
         }
         squashes = { revision: source, byPr };
       }
-      const sha = squashes.byPr.get(pr);
-      if (sha === undefined) return undefined;
-      if (!squashDiffs.has(sha)) squashDiffs.set(sha, git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha]).split("\n").filter(Boolean));
-      return squashDiffs.get(sha);
+      return squashes.byPr.get(pr);
     },
     workflowGaps: () => [...workflowGaps].map(([family, reason]) => ({ family, reason })),
     workflowOwner: (family) => {
