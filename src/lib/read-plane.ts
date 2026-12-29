@@ -573,23 +573,29 @@ export function startReadPlane<I, O>(options: {
     read(input) {
       const id = ++generation;
       const captured = structuredClone(input);
+      idle.ownRead.begin(String(id));
       const run = async (): Promise<ReadGeneration<O>> => {
-        if (stopped) throw new Error("read plane stopped");
-        const readStartedAtMs = now();
         try {
-          const held = start();
-          const facts = await new Promise<O>((resolve, reject) => {
-            pending.set(id, { resolve, reject });
-            held.postMessage({ generation: id, input: captured });
-          });
-          return freezeReadGeneration({ generation: id, source: "worker", readStartedAtMs, settledAtMs: now(), facts });
-        } catch (error) {
-          pending.delete(id);
-          if (stopped) throw error;
-          options.log("read_plane.inline", { generation: id, reason: String(error) });
-          const inlineReadStartedAtMs = now();
-          const facts = await options.inline(captured);
-          return freezeReadGeneration({ generation: id, source: "inline", readStartedAtMs: inlineReadStartedAtMs, settledAtMs: now(), facts });
+          if (stopped) throw new Error("read plane stopped");
+          const readStartedAtMs = now();
+          try {
+            const held = start();
+            const facts = await new Promise<O>((resolve, reject) => {
+              pending.set(id, { resolve, reject });
+              held.postMessage({ generation: id, input: captured });
+            });
+            return freezeReadGeneration({ generation: id, source: "worker", readStartedAtMs, settledAtMs: now(), facts });
+          } catch (error) {
+            pending.delete(id);
+            if (stopped) throw error;
+            options.log("read_plane.inline", { generation: id, reason: String(error) });
+            const inlineReadStartedAtMs = now();
+            idle.ownRead.fallbackAnswered(String(id));
+            const facts = await options.inline(captured);
+            return freezeReadGeneration({ generation: id, source: "inline", readStartedAtMs: inlineReadStartedAtMs, settledAtMs: now(), facts });
+          }
+        } finally {
+          idle.ownRead.end(String(id));
         }
       };
       const result = tail.then(run);
