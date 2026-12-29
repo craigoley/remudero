@@ -1275,8 +1275,10 @@ function checkpointBreakdowns(
     else if (terminal.verdict) add(CHECKPOINT_SUCCESS_VERDICTS.has(terminal.verdict) && terminal.success !== false ? "success" : "failure");
     else add("unknown");
   }
-  const outcomeDenominator = [...counts.values()].reduce((sum, value) => sum + value, 0);
-  const outcomeBuckets = ["success", "failure", "ended-before-worker", "missing-terminal-receipt", "unknown"]
+  const endedBeforeWorker = counts.get("ended-before-worker") ?? 0;
+  const outcomeDenominator = [...counts.entries()].reduce((sum, [key, value]) =>
+    sum + (key === "ended-before-worker" ? 0 : value), 0);
+  const outcomeBuckets = ["success", "failure", "missing-terminal-receipt", "unknown", "ended-before-worker"]
     .filter((key) => (counts.get(key) ?? 0) > 0)
     .map((key) => ({ key, label: key, count: counts.get(key)!, denominator: outcomeDenominator }));
   if (outcomes?.status === "measured") {
@@ -1297,7 +1299,7 @@ function checkpointBreakdowns(
     .filter(([, count]) => count > 0)
     .map(([key, count]) => ({ key, label: key, count, denominator: workDenominator }));
   const dimensions: AnalyticsBreakdownDimension[] = [
-    { key: "outcome", label: "Outcome", state: outcomeDenominator > 0 ? "observed" : "empty", denominator: outcomeDenominator, buckets: outcomeBuckets },
+    { key: "outcome", label: "Outcome", state: outcomeDenominator + endedBeforeWorker > 0 ? "observed" : "empty", denominator: outcomeDenominator, buckets: outcomeBuckets },
     { key: "work-category", label: "Work category", state: workDenominator > 0 ? "observed" : "empty", denominator: workDenominator, buckets: categoryBuckets },
   ];
   return {

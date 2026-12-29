@@ -1349,6 +1349,7 @@
     "actions_minutes.notice": "W1-T18358: says when the run-out notice was raised or closed; the open issue and the state file carry it.",
     "actions_minutes.report": "W1-T18358: the count of each pass, to compare with GitHub's bill; the landing reads the verdict file, not this row.",
     "actions_minutes.unread": "W1-T18358: names a repository that could not be read; the pass itself tries it again within the hour.",
+    "analytics.checkpoint_written": "W1-T11977: records checkpoint bytes, write duration, collection counts and producer thread for operator measurement; refresh and resume read the checkpoint itself, so no production decision reads this diagnostic receipt.",
     "auto_triage.main_fetch_failed": "W1-T17580: names the feedback root whose main could not be fetched before a would-be fire, and why, for the operator; the pass keeps that root's previous view and nothing decides on this row.",
     "automerge.mode_undeclared": "W1-T18118: tells the operator that an arm ran as live because no instance registry declares its repository; the arm already took that answer in the same call, so nothing reads this row.",
     "automerge.squash_task_line": "W1-T19223: whether a direct merge added the task line its commits lacked, or why it left the line out. The merge has already happened; the record's after_check and operators read it.",

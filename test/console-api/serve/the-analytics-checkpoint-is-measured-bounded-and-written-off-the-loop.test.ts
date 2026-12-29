@@ -10,7 +10,6 @@ import {
   endAnalyticsWorkers,
   readAnalyticsCheckpoint,
   writeAnalyticsCheckpoint,
-  type AnalyticsSnapshot,
 } from "#src/lib/analytics-route.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { ledgerRowsForSync } from "#src/lib/ledger-union.js";
@@ -183,7 +182,7 @@ test("W1-T11977 criterion 4: a bounded checkpoint resumes to every field of an i
   assert.deepEqual(published(migrated.snapshot), published(full));
 });
 
-test("a bounded checkpoint preserves the resumed outcome denominator for runs ended before worker assignment", async (t) => {
+test("a bounded checkpoint excludes runs ended before worker assignment from the outcome denominator", async (t) => {
   const ledger = writeLedger([
     start("early", old),
     row("early", "verdict", { ts: old, verdict: "failed", success: false, worker_assigned: false }),
@@ -201,14 +200,39 @@ test("a bounded checkpoint preserves the resumed outcome denominator for runs en
   assert.equal(resumed.scan?.mode, "resume");
   const outcome = resumed.snapshot.dimensions.find(({ key }) => key === "outcome");
   assert.ok(outcome);
-  assert.equal(outcome.denominator, 3);
+  assert.equal(outcome.denominator, 1);
   assert.deepEqual(outcome.buckets.map(({ key, count, denominator }) => ({ key, count, denominator })), [
-    { key: "failure", count: 1, denominator: 3 },
-    { key: "ended-before-worker", count: 2, denominator: 3 },
+    { key: "failure", count: 1, denominator: 1 },
+    { key: "ended-before-worker", count: 2, denominator: 1 },
   ]);
   assert.deepEqual(resumed.snapshot.drilldowns.filter(({ dimension }) => dimension === "outcome"),
     outcome.buckets.map((bucket) => ({ ...bucket, dimension: "outcome" })));
   const full = await deriveAnalyticsSnapshotFromLedger(ledger.dir, clock);
-  assert.equal(full.dimensions.find(({ key }) => key === "outcome")?.denominator, 1,
-    "the existing full-rescan denominator differs from the preserved resume denominator");
+  assert.deepEqual(published(resumed.snapshot), published(full));
+});
+
+test("bounded outcome buckets keep full-scan ordering and stay observed with only pre-worker endings", async (t) => {
+  for (const mixed of [false, true]) {
+    await t.test(mixed ? "mixed outcomes" : "only pre-worker endings", async (t) => {
+      const ledger = writeLedger([
+        start("early", old),
+        row("early", "verdict", { ts: old, verdict: "failed", success: false, worker_assigned: false }),
+        ...(mixed ? [start("pending"), row("unknown", "verdict")] : []),
+      ], { scope: t });
+      const { checkpoint } = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock);
+      assert.equal(checkpoint.state.breakdowns.foldedOutcomes?.["ended-before-worker"], 1);
+      writeAnalyticsCheckpoint(ledger.dir, checkpoint);
+      const saved = readAnalyticsCheckpoint(ledger.dir);
+      assert.ok(saved);
+      const resumed = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock, undefined, saved);
+      assert.equal(resumed.scan?.mode, "resume");
+      const outcome = resumed.snapshot.dimensions.find(({ key }) => key === "outcome");
+      assert.ok(outcome);
+      assert.equal(outcome.state, "observed");
+      assert.equal(outcome.denominator, mixed ? 2 : 0);
+      assert.deepEqual(outcome.buckets.map(({ key }) => key), mixed
+        ? ["missing-terminal-receipt", "unknown", "ended-before-worker"] : ["ended-before-worker"]);
+      assert.deepEqual(published(resumed.snapshot), published(await deriveAnalyticsSnapshotFromLedger(ledger.dir, clock)));
+    });
+  }
 });
