@@ -490,6 +490,10 @@ function failedPassCount(failures: readonly GardenerEvent[]): number {
   return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
 }
 
+function plannedWaitMs(row: Row): number {
+  return row.step === "garden.pass" && typeof row.wait_ms === "number" && row.wait_ms > 0 ? row.wait_ms : 0;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -509,7 +513,8 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
     return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
-    const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
+    // W1-T19794: a garden that keeps its own pace said on its last pass how long it waits; the silence starts after that.
+    const lastActivity = events.reduce((m, e) => Math.max(m, e.at + plannedWaitMs(e.row)), mtimeMs ?? Number.NEGATIVE_INFINITY);
     const silenceMs = nowMs - lastActivity;
     if (silenceMs > SILENCE_CADENCES * cadence) return { cadence, health: { kind: "silence", failures: 0, owned: false, silenceMs } };
   }

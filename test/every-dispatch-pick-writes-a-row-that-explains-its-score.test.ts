@@ -165,11 +165,9 @@ test("W1-T9325: a fallback pick logs dispatch.pick_scored with basis priority-fi
 });
 
 test("W1-T9325: a runner-up serialized by packing keeps its score and reason", async () => {
-  for (const observed of [false, true]) {
-    const tasks = [task("X"), task("Y", { files: [observed ? "src/Y.ts" : "src/X.ts"] }), task("Z")];
-    const h = harness(tasks, fixedContext(tasks), 2, {
-      observedByTask: observed ? new Map([["Y", { files: ["src/X.ts"] }]]) : undefined,
-    });
+  {
+    const tasks = [task("X"), task("Y", { files: ["src/X.ts"] }), task("Z")];
+    const h = harness(tasks, fixedContext(tasks), 2);
     try {
       await h.ready;
       assert.deepEqual(h.started, ["X", "Z"]);

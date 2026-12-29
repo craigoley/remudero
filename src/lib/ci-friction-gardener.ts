@@ -159,9 +159,6 @@ export function readCiFrictionHandFixes(
 const roundTestFile = (round: CiFrictionRound): string | undefined =>
   round.cause.kind === "check" ? /^test:(test\/[\w./-]+\.test\.[mc]?[jt]s)(?::flaky)?$/.exec(round.cause.name)?.[1] : undefined;
 
-/** W1-T13525: distinct pull requests whose diff one pass reads, as the flake gardener bounds its changed-path reads. */
-export const CI_FRICTION_OWN_RED_READS_PER_PASS = 300;
-
 /** A cause left with no round because each was its own pull request's red, and the paths each diff reached. */
 export interface CiFrictionOwnRedDrop { cause: string; prs: number[]; reached: Record<string, string[]> }
 export interface CiFrictionOwnRedRead {
@@ -186,8 +183,7 @@ export function withoutOwnRedRounds(
     if (!search.readPrChangedPaths) return undefined;
     if (reads.has(pr)) return reads.get(pr);
     let paths: readonly string[] | undefined;
-    if (reads.size >= CI_FRICTION_OWN_RED_READS_PER_PASS) unread.push({ pr, reason: "past the per-pass diff read bound" });
-    else try {
+    try {
       paths = search.readPrChangedPaths(pr, headSha);
     } catch (error) {
       unread.push({ pr, reason: String((error as Error)?.message ?? error) });
@@ -388,9 +384,22 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "ci-friction.remedy_below_ladder", "ci-friction.remedy_in_ladder", "ci-friction.remedy_released",
 ];
 
-/** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
+/** Bump whenever the retained steps, row fields or head witnesses change: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "5";
+export const CI_FRICTION_DIGEST_VERSION = "6";
+
+/** Only sweep attribution and red checks, and scorecard cost, filing and reconsiderations, have history readers. */
+function ciFrictionHistoryRow(row: Record<string, unknown>): Record<string, unknown> {
+  const sweep = row.step === "sweep.disposed";
+  if (!sweep && row.step !== "ci-friction.scorecard") return row;
+  const fields = sweep ? ROUND_SWEEP_FIELDS
+    : ["step", "ts", "pr_url", "untracked", "cost_floor", "ownership_reconsiderations"];
+  const kept: Record<string, unknown> = {};
+  for (const field of fields) if (row[field] !== undefined) kept[field] = row[field];
+  if (sweep && !(Array.isArray(row.red_checks) && row.red_checks.some(check => typeof check === "string")) &&
+      typeof row.reason === "string" && checkNamedInReason(row.reason) !== undefined) kept.reason = row.reason;
+  return kept;
+}
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -416,7 +425,24 @@ export interface CiFrictionRotationDigests {
 export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepFsDeps): CiFrictionRotationDigests {
   const wanted = new Set(CI_FRICTION_LEDGER_STEPS);
   return {
-    steps: ledgerRotationDigests(stateDir, (rows) => rows.filter((row) => wanted.has(row.step as string)),
+    steps: ledgerRotationDigests(stateDir, (rows) => {
+      const heads = new Set<string>();
+      const urls = new Set<string>();
+      return rows.flatMap(row => {
+        if (!wanted.has(row.step as string)) return [];
+        const kept = ciFrictionHistoryRow(row);
+        if (typeof kept.head_sha === "string") {
+          const pr = typeof kept.pr_number === "number" ? kept.pr_number : prNumberFromUrl(kept.pr_url);
+          const newPr = pr !== undefined && !heads.has(kept.head_sha);
+          const newUrl = typeof kept.pr_url === "string" && !urls.has(kept.head_sha);
+          if (row.step === "sweep.disposed" && !newPr && !newUrl && kept.reason === undefined &&
+              !(Array.isArray(kept.red_checks) && kept.red_checks.some(check => typeof check === "string"))) return [];
+          if (pr !== undefined) heads.add(kept.head_sha);
+          if (typeof kept.pr_url === "string") urls.add(kept.head_sha);
+        }
+        return [kept];
+      });
+    },
       { holder: "ci-friction-steps", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
     witnesses: ledgerRotationDigests(stateDir, ciFrictionHeadWitnesses,
       { holder: "ci-friction-head-witnesses", reducerVersion: CI_FRICTION_DIGEST_VERSION }, fsDeps).rotationRecords,
@@ -425,8 +451,8 @@ export function ciFrictionRotationDigests(stateDir: string, fsDeps?: LedgerGrepF
 
 /**
  * The gardener's whole ledger history. Archived rotations are answered from durable digests, so a pass after
- * the first decompresses only rotations cut since the last one; the rows are the full union's, unchanged, or only what
- * `cut` returns of each.
+ * the first decompresses only rotations cut since the last one. Sweep and scorecard rows retain only their readers'
+ * fields; `cut` can narrow them further. Live rows take the same shape before replay dedupe.
  */
 export function readCiFrictionLedgerRecords(
   stateDir: string,
@@ -434,9 +460,10 @@ export function readCiFrictionLedgerRecords(
   digests: CiFrictionRotationDigests = ciFrictionRotationDigests(stateDir),
   cut?: (row: Record<string, unknown>) => Record<string, unknown>,
 ): LedgerRecord[] {
-  const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1]): LedgerRecord[] => {
-    const held = cut === undefined ? undefined : cutLedgerRows(cut);
-    const read = reader(stateDir, { ...options, ...held?.options });
+  const checked = (options: Parameters<typeof readLedgerUnionRecordsSync>[1], project = (row: Record<string, unknown>) => row): LedgerRecord[] => {
+    const held = cutLedgerRows(cut ?? (row => row));
+    const accept = (row: Record<string, unknown>) => held.options.where(project(row));
+    const read = reader(stateDir, { ...options, ...held.options, where: accept });
     if (!read.ok) {
       const reason = read.archiveCount === 0
         ? "no ledger rotations"
@@ -445,9 +472,10 @@ export function readCiFrictionLedgerRecords(
           : "incomplete ledger union";
       throw new Error(`ci-friction ledger union unreadable: ${reason}`);
     }
-    return (held?.rows ?? read.rows) as LedgerRecord[];
+    for (const row of read.rows) accept(row);
+    return held.rows as LedgerRecord[];
   };
-  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps });
+  const rows = checked({ step: CI_FRICTION_LEDGER_STEPS, requireArchives: true, refuseIncomplete: true, rotationRecords: digests.steps }, ciFrictionHistoryRow);
   const byRun = runPrIndex(rows);
   const byHead = headPrIndex(rows);
   const missing = new Set<string>();
@@ -1887,8 +1915,7 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
   let workflowDocs: Array<{ file: string; document: ReturnType<typeof parseDocument> }> | undefined;
   const identity = (name: string) => kebabSlug(ciCheckFamily(name), 200);
   const addedBy = new Map<string, number | undefined>();
-  let squashes: { revision: string; byPr: Map<number, string> } | undefined;
-  const squashDiffs = new Map<string, string[]>();
+  let squashes: { revision: string; byPr: Map<number, string[]> } | undefined;
   let history: { revision: string } & ReturnType<typeof readAdditions> | undefined;
   return {
     pin: () => gitCiFrictionOwnerSearch(git, refName),
@@ -1916,22 +1943,18 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
     },
     readPrChangedPaths: (pr) => {
       const source = pinned();
-      // W1-T13525: a merged pull request's squash commit is its whole diff, and it is already local: one `git log` finds
-      // every squash in the window by its `(#N)` subject and `diff-tree` names a commit's paths, where the compare
-      // read the flake gardener uses is one GitHub call per pull request. An unmerged PR has no commit: unread.
+      // One history read names every squash's changed paths. Disable rename detection so both the old and new
+      // paths remain reachable; a pull request with no squash in the window stays unread.
       if (squashes?.revision !== source) {
-        const byPr = new Map<number, string>();
-        for (const line of git(["log", CI_FRICTION_HISTORY_SINCE, "--format=%H%x01%s", source]).split("\n")) {
-          const [sha, subject] = line.split("\x01");
-          const number = /\(#(\d+)\)\s*$/.exec(subject ?? "")?.[1];
-          if (sha && number !== undefined) byPr.set(Number(number), sha);
+        const byPr = new Map<number, string[]>();
+        for (const block of git(["log", CI_FRICTION_HISTORY_SINCE, "--name-only", "--no-renames", "--format=%x01%s", source]).split("\x01").filter(Boolean)) {
+          const [subject = "", ...paths] = block.split("\n").filter(Boolean);
+          const number = /\(#(\d+)\)\s*$/.exec(subject)?.[1];
+          if (number !== undefined) byPr.set(Number(number), paths);
         }
         squashes = { revision: source, byPr };
       }
-      const sha = squashes.byPr.get(pr);
-      if (sha === undefined) return undefined;
-      if (!squashDiffs.has(sha)) squashDiffs.set(sha, git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha]).split("\n").filter(Boolean));
-      return squashDiffs.get(sha);
+      return squashes.byPr.get(pr);
     },
     workflowGaps: () => [...workflowGaps].map(([family, reason]) => ({ family, reason })),
     workflowOwner: (family) => {

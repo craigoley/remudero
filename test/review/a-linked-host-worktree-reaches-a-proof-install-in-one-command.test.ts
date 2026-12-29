@@ -54,11 +54,11 @@ test('a refusal over a readonly-links worktree names the proof-install command, 
 
   const proof = materializeDependencySeed(checkout, f.options(true));
   assert.equal(proof.status, 'materialized');
-  assert.equal(proof.status === 'materialized' && proof.method, 'private-copy');
+  assert.equal(proof.status === 'materialized' && proof.method, 'hardlink-copy');
   assert.equal(lstatSync(join(checkout, 'node_modules/tsx')).isSymbolicLink(), false);
-  assert.equal(JSON.parse(readFileSync(join(checkout, 'node_modules/.rmd-dependency-seed.json'), 'utf8')).method, 'private-copy');
+  assert.equal(JSON.parse(readFileSync(join(checkout, 'node_modules/.rmd-dependency-seed.json'), 'utf8')).method, 'hardlink-copy');
   assert.equal(authorDependencyProvenance(checkout).state, 'present');
-  // A second proof prime now finds a private copy of its own and leaves it alone.
+  // A second proof prime recognizes its own hardlink install and leaves it alone.
   assert.deepEqual(materializeDependencySeed(checkout, f.options(true)), { status: 'present' });
 });
 

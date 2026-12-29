@@ -4,8 +4,8 @@
  * The auto-authored Acceptance fallback grepped `acceptanceAuthorTimeCheck`, a function main already has. So
  * `proof-discrimination` read it as passing at the merge base on every untasked PR that reached it, and such a PR gets
  * zero stale allowance. Each of the three authoring sites (PR open, the fix rung's body repair, and the retro repair)
- * now greps a line the PR's own diff adds. The static grep stays as the last resort, and every site ledgers
- * `acceptance.fallback.diff_anchor_unavailable` when it falls back to it.
+ * now greps a line the PR's own diff adds. Removal-only diffs use a grep-absent proof when head text is
+ * readable, and refuse when it is not. Other missing anchors keep the static grep fallback.
  *
  * The fixtures are real git repositories with `origin/main` seeded. The test never mocks git's own output.
  */
@@ -228,13 +228,11 @@ test("W1-T4263: the retro acceptance repair fallback is dialect-valid and diff-a
   assert.ok(parsed && parsed.kind === "grep", "the proof carries an executable dialect");
 });
 
-test("W1-T4263: with no usable diff anchor every site keeps the static fallback and ledgers diff_anchor_unavailable", async () => {
+test("W1-T4263: deletion-only PR open refuses when no removed line qualifies for a head absence proof", async () => {
   // PR open: the branch only deletes, so no added line exists.
   const openLogged: Logged = [];
   const deleting = repoWithChange(deletesTheFile);
-  assert.equal(parseAcceptanceBlock(openedBody(deleting, openLogged))[0].proof, STATIC_PROOF, "PR open keeps the static grep");
-  const openRow = openLogged.find((l) => l.step === DIFF_ANCHOR_UNAVAILABLE_STEP);
-  assert.deepEqual([openRow?.extra?.site, openRow?.extra?.reason], ["pr-open", "no-safe-candidate"]);
+  assert.throws(() => openedBody(deleting, openLogged), /no removed line qualifies for a grep-absent proof at head/);
 
   // Body repair: the checkout diff cannot be read at all, through the fix rung's real wiring.
   const repairLogged: Logged = [];

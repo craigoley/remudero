@@ -182,7 +182,6 @@ test/daemon.test.ts	daemon-headroom-on- # pre-existing at W1-T2786 re-key — W1
 test/daemon.test.ts	daemon-headroom-policy- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-headroom-timeaware- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-idle- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/daemon.test.ts	daemon-lifetime-cap-throw- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-no-orphan-sweep- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-orphan-sweep- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-orphan-sweep-throw- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
@@ -193,9 +192,6 @@ test/daemon.test.ts	daemon-resume- # pre-existing at W1-T2786 re-key — W1-T277
 test/daemon.test.ts	daemon-spawn-infra- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-spawn-infra-backoff- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-spawn-infra-backoff-cap- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/daemon.test.ts	daemon-spawn-infra-dedup- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/daemon.test.ts	daemon-spawn-infra-dedup2- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/daemon.test.ts	daemon-spawn-infra-escalation-throws- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-stop- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-stop-pre- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/daemon.test.ts	daemon-sweep-retrigger-bound- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { daemonCommand } from "../src/run-task.js";
 import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
+import type { Escalation } from "#src/lib/escalate.js";
+import { sharedClaudeCredentialDir } from "#src/lib/worker-home.js";
 
 // ── W1-T126's MISSING PRODUCER: THE REACHABILITY SEAM ─────────────────────────────────────────
 //
@@ -59,15 +61,37 @@ test("REACHABILITY: daemonCommand WIRES checkFreshness into the deps it hands ru
     // And it is CALLABLE and returns the loop's own contract — not merely present.
     const verdict = await captured.checkFreshness!();
     assert.equal(verdict.stale, false, "under the CI guard it fails safe rather than bouncing the daemon");
-
-    // runInstall stays deliberately unwired — serviceFreshnessGate already runs ensureInstallFresh
-    // on every boot, which is the path a restart is guaranteed to take.
-    assert.equal(captured.runInstall, undefined, "runInstall is intentionally NOT wired");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;
     if (oldCi === undefined) delete process.env.CI;
     else process.env.CI = oldCi;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19822: the running daemon raises an emptied Claude store at its next look", async () => {
+  const { home, planPath } = fixtureHome();
+  const store = sharedClaudeCredentialDir(home);
+  mkdirSync(store, { recursive: true });
+  writeFileSync(join(store, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0 } }));
+  const old = { HOME: process.env.HOME, CI: process.env.CI };
+  Object.assign(process.env, { HOME: home, CI: "1" });
+  const raised: Escalation[] = [];
+  try {
+    await daemonCommand(["--allow-self-target", "--plan", planPath, "--max", "0"], {
+      raiseEscalation: (escalation) => { raised.push(escalation); return "https://example.test/issues/1"; },
+      runDaemon: async (_plan, deps): Promise<DaemonSummary> => {
+        await deps.checkFreshness!();
+        return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+      },
+    });
+    assert.equal(raised.filter((e) => e.taskId.startsWith("CLAUDE-SIGN-IN:ended:")).length, 1);
+  } finally {
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     rmSync(home, { recursive: true, force: true });
   }
 });
