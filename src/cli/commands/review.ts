@@ -380,10 +380,18 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
   let claimed = false;
   let underDaemonsClaim = false;
   try {
+    // Read off the event loop, and first: a status that cannot be read ends the claim here, before anything is posted.
+    const readFresh: GhApiFetcher = (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true });
+    let firstRead: { status: unknown } | undefined = { status: await readFresh(combinedStatusRestArgs(owner, repo, headSha)) };
     const claim = await postReviewPending({
       owner, repo, sha: headSha, taskId, runId, ledgerPath, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
+      // A later question is asked of GitHub again: it is whether a rival has published since.
+      fetchStatus: (args) => {
+        const bound = firstRead;
+        firstRead = undefined;
+        return bound === undefined ? readFresh(args) : bound.status;
+      },
       fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), standDownOnMovedHead: true,
-      fetchStatus: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }),
     });
     claimed = claim.posted;
     // W1-T12053: a kept verdict was posted or is still held, so nothing is left to re-check.
