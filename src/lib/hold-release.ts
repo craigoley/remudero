@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { Escalation } from "./escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -22,8 +22,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  *   dispatch_hold_until: ["remudero#13218", "W1-T17778"]
  *
  * An entry is a core pull request or a task id that must merge, or `open:run-<this task>-<ms>`: a build finished by hand,
- * held until its own pull request opens. An open pull request already keeps the fleet from starting that task. Every entry
- * must be met. A record with no such field waits for a person, a boot, a date or a measurement, and is never touched here.
+ * held until its own pull request opens. An open pull request already keeps the fleet from starting that task, and a build
+ * that rests for a day gets a row. Every entry must be met. A record with no such field waits for a person, a boot, a date or a measurement, and is never touched here.
  * A pull request that closed unmerged is reported, never read as met. A release is an edit of the record on the sealed landing.
  */
 
@@ -31,6 +31,9 @@ export const HOLD_RELEASE_STEP = "dispatch_hold.release";
 
 /** bound kind: calibrated — a hold keeps its pull request's review pending, so the owner waits up to this long for it. */
 export const HOLD_RELEASE_INTERVAL_MS = 600_000;
+
+/** bound kind: calibrated — a held build whose branch rests this long gets a row a day. It ends no hold: that takes an edit of the record. */
+export const QUIET_BUILD_MS = 24 * 60 * 60_000;
 
 export type HoldCondition =
   | { kind: "pull_request"; number: number; name: string }
@@ -136,6 +139,8 @@ export interface HoldReleasePorts extends HoldConditionSources {
   destination: () => PlanDestinationRepository | undefined;
   /** When the daemon read the list `openPullRequests` answers with. A long tick leaves it old (W1-T18530). */
   openPullRequestsReadAtMs: () => number | undefined;
+  /** The time of the newest commit on this core branch, `null` when origin has no such branch, `undefined` when it cannot be read. */
+  branchMovedAtMs: (task: string, branch: string) => Promise<number | null | undefined>;
   /** One direct read of that list, asked only when the daemon's own is older than the interval. `undefined`: it failed. */
   readOpenPullRequests: () => Promise<OpenPullRequests | undefined>;
   /** The paths an earlier pass handed to the landing and that main does not hold yet. */
@@ -216,6 +221,23 @@ function closedBuildReport(task: string, number: number): Escalation {
   };
 }
 
+/**
+ * W1-T19787: a hold for a build by hand has no clock, so a build that was given up would hold its task for ever, unseen. One
+ * row a day while it rests, for whoever watches the queue: no question, because its owner can't know whether a thread still
+ * works on it. The branch name carries when the build began, which counts for a branch that was never pushed.
+ */
+async function noteQuietBuild(deps: HoldReleasePorts, settled: Map<string, string>, task: string, branch: string): Promise<void> {
+  const nowMs = (deps.clock ?? systemClock).now(), key = `${task} ${branch}`;
+  if (nowMs < Number(settled.get(key) ?? 0)) return;
+  const movedMs = await deps.branchMovedAtMs(task, branch);
+  if (movedMs === undefined) { deps.log(HOLD_RELEASE_STEP, { hold_task: task, outcome: "build_unread", branch }); return; }
+  const lastMs = Math.max(...[Number(branch.slice(branch.lastIndexOf("-") + 1)), movedMs ?? 0].filter((ms) => ms <= nowMs));
+  const quiet = nowMs - lastMs >= QUIET_BUILD_MS;
+  settled.set(key, String((quiet ? nowMs : lastMs) + QUIET_BUILD_MS));
+  if (!quiet) return;
+  deps.log(HOLD_RELEASE_STEP, { hold_task: task, outcome: "build_quiet", branch, pushed: movedMs !== null, last_sign_of_life: fixedClock(lastMs).iso() });
+}
+
 /** A task whose hold ended for its own open pull request is buildable again once that one closes unmerged: say so once. */
 async function reportClosedBuilds(deps: HoldReleasePorts, at: PlanDestinationRepository, git: Git, settled: Map<string, string>): Promise<void> {
   const open = deps.openPullRequests();
@@ -292,7 +314,11 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
       if (settled.get(task) !== known) await deps.report(closedPrerequisiteReport(task, closed), text);
       continue;
     }
-    if ([...readings.values()].some((reading) => reading !== "met")) { answer("waiting", { conditions: read }); continue; }
+    if ([...readings.values()].some((reading) => reading !== "met")) {
+      answer("waiting", { conditions: read });
+      for (const c of conditions) if (c.kind === "own_build" && readings.get(c.name) === "waiting") await noteQuietBuild(deps, settled, task, c.branch);
+      continue;
+    }
     const day = (deps.clock ?? systemClock).iso().slice(0, 10);
     const reason = `${day}: every condition is met (${met.join(", ")})`;
     // The same bytes refuse again on each main, so the owner hears of them once.

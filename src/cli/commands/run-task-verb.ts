@@ -1056,6 +1056,7 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   noMerge?: boolean;
   /** W1-T17007: a generated wipe-test subject's record text; the review reads it in place of the base's copy. */
   sealedSubjectRecord?: string;
+  onArmWorktreeProvisioned?: (worktreePath: string) => void;
   readHeadShaForProvenance?: (prUrl: string) => string;
   /** W1-T4797: test seam for the pre-push diff-coverage precheck; production reads the real ones. */
   coveragePrecheckPorts?: CoveragePrecheckPorts;
@@ -4437,6 +4438,7 @@ export async function runTask(
     noMerge?: boolean;
     /** W1-T17007: see {@link RunTaskBodyOptions.sealedSubjectRecord}. */
     sealedSubjectRecord?: string;
+    onArmWorktreeProvisioned?: RunTaskBodyOptions["onArmWorktreeProvisioned"];
     /** W1-T1268: inject claim reserve/release for contention and cleanup tests. Production uses
      *  {@link dispatchClaimReserverFor} on `repoDir` with `refs/rmd-dispatch/` CAS; release covers refusals and the finally. */
     claimReserver?: DispatchClaimReserverAsync;
@@ -5944,6 +5946,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       refuseSamePackageLockfileMismatch: true,
     });
+    if (opts.onArmWorktreeProvisioned) opts.onArmWorktreeProvisioned(worktreePath);
   } catch (caught) {
     removeRunLock(worktreePath); // W1-T5280: no arm below hands this worktree on
     // W1-T4356: a refusal over a checkout the refresh had to leave behind names why it was left.

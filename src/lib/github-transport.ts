@@ -26,6 +26,7 @@ import {
   takeGithubHttpReadConditionalTally,
 } from "./github-http-read.js";
 import { sameHost } from "./host-identity.js";
+import { leftBehindReason, refuseIfLeftBehind, trackEffect } from "./left-behind-work.js";
 import { assertLiveWriteAllowed, LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedError } from "./live-write-guard.js";
 
 /** PRIMARY CONTROL: every GitHub CLI invocation gets a wall-clock ceiling unless a caller narrows it. */
@@ -582,6 +583,7 @@ async function ghStdoutAsync(args: string[], execArgs: string[], execAsync: type
     const inProcess = ghHttpReadFor(execArgs);
     return inProcess === undefined ? run() : inProcess.send();
   })().catch((err: unknown) => { noteInstallationRefusal(err); throw err; });
+  if (ghArgvIsWrite(args)) trackEffect(request); // W1-T19778: the work running here owns its pull request until this ends
   if (key === undefined) return request;
   asyncReadInFlight.set(key, request);
   try {
@@ -679,6 +681,7 @@ export async function ghTextAsync(
     }
     return inProcess.paged ? stdout : rememberHeaders(stdout);
   })().catch((err: unknown) => { noteInstallationRefusal(err); throw err; });
+  if (ghArgvIsWrite(args)) trackEffect(request); // W1-T19778: the work running here owns its pull request until this ends
   if (key === undefined) return request;
   asyncReadInFlight.set(key, request);
   try {
@@ -818,7 +821,13 @@ function installationCoreRead(args: readonly string[]): boolean {
     (args[0] !== "api" || parseGhApiArgv(args).endpoint !== "graphql");
 }
 
+/** W1-T19778: every `gh` call passes here first, so a write asked for by work that was left behind never starts. */
+function refuseLeftBehindGhWrite(args: readonly string[]): void {
+  if (leftBehindReason() !== undefined && ghArgvIsWrite(args)) refuseIfLeftBehind(`gh ${args.slice(0, 2).join(" ")}`);
+}
+
 function admitInstallationReadSync(args: readonly string[]): void {
+  refuseLeftBehindGhWrite(args);
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
   const admitted = budget.claimRead();
@@ -835,6 +844,7 @@ function refundInstallationRead(args: readonly string[]): void {
 const standDownFor = (reading: GhBudgetReading): never => { throw new GhPaceFloorStandDownError(reading); };
 
 async function admitInstallationReadAsync(args: readonly string[]): Promise<void> {
+  refuseLeftBehindGhWrite(args);
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
   for (;;) {

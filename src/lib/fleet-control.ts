@@ -267,12 +267,11 @@ export function fleetAdmissionHold(root: string): { control: "STOP" | "PAUSE"; d
   return { control, detail, revision };
 }
 
-/** W1-T12457: the reason, actor and expiry `rmd pause` prints for one held instance; `undefined` when not PAUSED. */
+/** W1-T12457: the reason and actor `rmd pause` prints for one held instance; `undefined` when not PAUSED. */
 export function pauseHoldSummary(root: string): string | undefined {
   if (!isPaused(root)) return undefined;
   const info = readFlag(pauseFilePath(root));
-  const expires = info?.indefinite || info?.expiresAt === null ? "never (indefinite)" : info?.expiresAt ?? "not recorded";
-  return `reason: ${info?.reason || "not recorded"}; set by: ${pauseActor(root)}; expires: ${expires}`;
+  return `reason: ${info?.reason || "not recorded"}; set by: ${pauseActor(root)}; ends: only when someone resumes it`;
 }
 
 /** W3-T5: quiet-hours on/off writes/clears an independent preference; returns its new state. */
@@ -1000,17 +999,12 @@ export async function checkSharedPauseFresh(root: string, deps: SharedPauseGitDe
 function sharedPauseReadDetail(ls: SharedPauseLsRemote, anchor: SharedPauseAnchorInfo | null): string | undefined {
   if (ls.status === 0 && ls.sha) {
     if (anchor) {
-      // W1-T4429: reason/expiry ride along when the anchor carries them (design (i)) — a bare
-      // "set by pid ..." told an operator WHO but never WHY or UNTIL WHEN.
+      // W1-T4429: the reason rides along when the anchor carries it. No end is printed: a pause ends
+      // only when someone resumes it.
       const reasonPart = anchor.reason ? ` — reason: ${anchor.reason}` : "";
-      const untilPart = anchor.indefinite
-        ? " — INDEFINITE (escalates, never lapses)"
-        : anchor.expiresAt
-          ? ` — until ${anchor.expiresAt}`
-          : "";
       return (
         `PAUSE held on ${sharedPauseRef()} — set by pid ${anchor.pid}@${anchor.host} at ` +
-        `${anchor.timestamp}${reasonPart}${untilPart}; actor: ${describeActorEvidence(anchor.actor_evidence)} — run \`rmd resume --fleet\` to clear`
+        `${anchor.timestamp}${reasonPart}; actor: ${describeActorEvidence(anchor.actor_evidence)} — run \`rmd resume --fleet\` to clear`
       );
     }
     return (
@@ -1025,54 +1019,6 @@ function sharedPauseReadDetail(ls: SharedPauseLsRemote, anchor: SharedPauseAncho
     );
   }
   return undefined;
-}
-
-// ── W1-T4429: TIERED, SELF-HEALING ESCALATION (design (ii)) ────────────────────────────────────
-//
-// NEVER ONE HARD CUTOFF. A pause whose setter is gone must not silently stand forever (the
-// MEASURED four-hour stall this task exists to close), but it must also never vanish out from
-// under a genuinely deliberate, still-live hold. Three tiers, evaluated fresh every time (no
-// internal state — a caller ledgers a TRANSITION, this function only classifies "as of now"):
-//   - `orphaned`    — the setter's own process is confirmed dead.
-//   - `needs_human` — the hold has stood past HALF its own remaining window; a human is paged,
-//                     the hold is NOT yet touched.
-//   - `lapsed`      — the hold has run out its full window; THIS is the one tier a caller may act
-//                     on by clearing the hold (see daemon.ts's `stepPauseHoldGovernor`).
-// An `indefinite` hold (design (ii): "--indefinite only escalates, never lapses") has no expiry to
-// measure `needs_human`/`lapsed` against, so it can only ever read `orphaned` or `held`.
-
-export type PauseTier = "held" | "orphaned" | "needs_human" | "lapsed";
-
-/** Pure input for one hold at one instant; supports fabricated timelines without I/O. */
-export interface PauseTierInput {
-  /** SharedPauseAnchorInfo.timestamp or local requestedAt. */
-  setAt: string;
-  /** `null` for an indefinite hold; see {@link SharedPauseMintInfo.expiresAt}. */
-  expiresAt: string | null;
-  indefinite: boolean;
-  /** Unknown liveness (e.g. another host) is never evidence of a dead/orphaned setter. */
-  setterAlive: boolean | "unknown";
-  now: Date;
-}
-
-/** Pure W1-T4429 design (ii) classifier: caller supplies now and recovered hold values.
- * daemon.ts's stepPauseHoldGovernor acts on tier transitions; see tier semantics above. */
-export function evaluatePauseTier(input: PauseTierInput): PauseTier {
-  const { setAt, expiresAt, indefinite, setterAlive, now } = input;
-  const nowMs = now.getTime();
-  if (!indefinite && expiresAt) {
-    const expiryMs = Date.parse(expiresAt);
-    if (Number.isFinite(expiryMs)) {
-      if (nowMs >= expiryMs) return "lapsed";
-      const setAtMs = Date.parse(setAt);
-      if (Number.isFinite(setAtMs)) {
-        const halfwayMs = setAtMs + (expiryMs - setAtMs) / 2;
-        if (nowMs >= halfwayMs) return "needs_human";
-      }
-    }
-  }
-  if (setterAlive === false) return "orphaned";
-  return "held";
 }
 
 // ── CONSOLE WRITE-ACTION MARKERS (fb-1784988460437-9daa9b) ──────────────────────

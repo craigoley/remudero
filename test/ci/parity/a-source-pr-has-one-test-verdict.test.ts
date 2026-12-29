@@ -33,6 +33,7 @@ const FLAGS = ["0", "1"] as const;
 // rather than refused: the assertions read the call log, never the stub's exit code.
 const NODE_STUB = `#!/usr/bin/env bash
 echo "node $*" >> "$CALL_LOG"
+[ -z "\${LEFT_OUT+x}" ] || echo "LEFT_OUT reached: node $*" >> "$CALL_LOG"
 case "$*" in
   *--import\\ tsx\\ -e*) printf 'test/x.test.ts\\n' > affected-suites-selected.txt ;;
   *--select-candidates*) cat "$3"; echo "test-tier-manifest: plan-reading shard summary candidate_count=1" >&2 ;;
@@ -90,6 +91,14 @@ test("W1-T19753: while the coverage lane leaves tests out, a SOURCE PR runs the 
     assert.doesNotMatch(r.calls, /main-owns-red/, "a green shard asks nothing of main");
     assert.doesNotMatch(r.out, /W1-T3207: coverage-ratchet owns/);
   }
+});
+
+// Two suites run this step's own text. Given the lane's answer, they failed on every pull request, and on main's tree too.
+test("W1-T19779: the tests a shard starts never see the shard's own LEFT_OUT answer", () => {
+  const r = runTest("2", { LEFT_OUT: "true", STUB_TEST_EXIT: "1", STUB_MAINS_EXIT: "0" });
+  assert.match(r.calls, /--run fast --shard 2\/8/);
+  assert.match(r.calls, /main-owns-red/, "the step itself still knows its answer");
+  assert.doesNotMatch(r.calls, /LEFT_OUT reached/);
 });
 
 test("W1-T19753: a failed fast shard passes only when main-owns-red answers yes, and only on that lane", () => {
