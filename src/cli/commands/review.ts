@@ -36,9 +36,14 @@ import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthEvidence, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { decideGatePosture, type GatePostureRuntime } from "../../lib/gate-posture.js";
-import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { CALIBRATION_HEAD_FLAG, calibrationPorts, isCalibrationCaseOf, readCalibrationAttemptRows, reviewerModelPin, scoreReviewersAgainstKnownAnswers,
+  REVIEW_CALIBRATION_CASE_STEP, REVIEW_CALIBRATION_RESULT_STEP } from "../../lib/reviewer-calibration.js";
 import { recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
+import { codexCandidatesForCapability, codexCapabilityBelow, readCodexCapacity } from "../../lib/worker-provider.js";
+import { compareReviewerReplay, indexReviewerHistory, readReviewerReplayCases, readReviewerStartRows, REVIEWER_ECONOMY_ESCALATED, REVIEWER_ECONOMY_MODEL,
+  reviewerStartTier, type EconomyReplayCase, type EconomyReplaySample, type ReviewerHistoryReader } from "../../lib/reviewer-start-tier.js";
+import { resolveProviderRoutingPolicy } from "../../lib/provider-routing-policy.js";
 import { reviewerPreferenceAt } from "../../lib/reviewer-accuracy-preference.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -69,7 +74,7 @@ import {
   landReviewFindingsAsync, planDestinationCheckoutPresent, queuedRecordHome, reviewFindingsRelPath, type LandFeedbackResult,
 } from "../../lib/feedback-landing.js";
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
-import { resolveMount, type Mount } from "../../lib/mounts.js";
+import { resolveClaudeModelAlias, resolveMount, type Mount } from "../../lib/mounts.js";
 import { realRiskJudge, resolveRiskJudgeMount } from "../../lib/risk-judge.js";
 import { riskJudgmentAtHead, riskJudgmentHold, type RulingRule } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
@@ -92,7 +97,7 @@ import { holdReviewOfHead, isDispatchedRunBranch } from "../../lib/sweep.js";
 import { headLacksOwnTaskRecord, OWN_TASK_RECORD_MISSING_CAUSE } from "../../lib/sweep.js";
 import { readRuntimeImageSha, REVIEW_REQUEUED_STEP, reviewerImageDecisionDigest } from "../../lib/sweep.js";
 import { REVIEW_RUN_SETTLED_STEPS, REVIEWER_START_FAILED_OUTCOME, withheldEvaluatorsForInput } from "../../lib/sweep.js";
-import { ghJson, renderWorkerSettings, cashDivertSpawnFields, spawnWorker, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
+import { ghJson, renderWorkerSettings, cashDivertSpawnFields, readClaudeProviderCapacity, spawnWorker, workerHeadroomTiming, workerLedgerFields, workerTranscript, excludeNodeModulesFromGit, linkWorktreeNodeModules, resolveNodeModulesSource, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment, WorkerAbandonedError, workerSpawnRetiredBy, WorkerSpawnRetiredError, worktreeRemoveAsync } from "../../lib/worker.js";
 import { codexManagedDenyReadPaths, underManagedDenyRead } from "../../lib/codex-prompt-only-cwd.js";
 import { engineModules, listEngines, workerWritableRoots } from "../../lib/engine-tree.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
@@ -305,7 +310,7 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
 const REVIEWER_RUN_ID = /^(?:dep-)?review-PR\d+-/;
 /** The rows a record-only judge marks `record_only: true` under their shadow names: its withhold, which PR-21708 counts at
  *  the input, and its reviewer calls and duration-tail stops, which train the duration tail. */
-const RECORD_ONLY_MARKED_STEPS = new Set(["review.semantic_incomplete", "review.reviewer", REVIEWER_TAIL_STOPPED_STEP]);
+const RECORD_ONLY_MARKED_STEPS = new Set(["review.semantic_incomplete", "review.reviewer", REVIEWER_TAIL_STOPPED_STEP, "review.stood_down"]);
 
 /** W1-T14177 (INVARIANT one-live-review-owner) — postReviewPending's refusal because ANOTHER live REVIEWER holds this
  * head's claim. The run's latest claim or {@link REVIEW_RUN_SETTLED_STEPS} row decides whether it settled.
@@ -1537,18 +1542,22 @@ interface ProofAuditActivity {
   unavailable?: string;
 }
 
-/** The prior eligible rows' `agree` flags, oldest first; empty, so every proof is audited, when any of the history is out of reach.
- *  W1-T19704: each archive's rows of this step are kept once, so a review unpacks only an archive no review has read. */
-async function proofReuseAgreementHistory(ledgerPath: string): Promise<{ agree: boolean }[]> {
-  const stateDir = dirname(ledgerPath);
-  const steps = [PROOF_REUSE_SHADOW_STEP];
+/** Each archive's matching rows are kept once. A caller without the entire local history must keep its safe default. */
+async function proofReuseAgreementHistory(stateDir: string, steps = [PROOF_REUSE_SHADOW_STEP], prUrl?: string) {
   let unread = false;
   const onUnread = () => { unread = true; };
-  const rows = await readLedgerUnionRecords(stateDir, { step: steps, rotationLines: ledgerLineDigests(stateDir, { holder: "proof-reuse-agreement", version: "1", steps }),
-    onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread });
-  if (unread) return []; // The unread file may hold a disagreement.
+  const holder = steps.length === 1 && steps[0] === PROOF_REUSE_SHADOW_STEP ? "proof-reuse-agreement" : `review-history:${steps[0]}`;
+  const rows = await readLedgerUnionRecords(stateDir, { step: steps, rotationLines: ledgerLineDigests(stateDir, { holder, version: "1", steps }),
+    onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread,
+    ...(prUrl === undefined ? {} : { where: (row: Record<string, unknown>) => row.pr_url === prUrl }) });
   // Checked after the read, so an archive moved to cold storage during it counts too.
-  if (ledgerColdReach(listedLedgerFiles(stateDir, { readdirSync }).cold, undefined) !== undefined) return [];
+  if (unread || ledgerColdReach(listedLedgerFiles(stateDir, { readdirSync }).cold, undefined) !== undefined) return undefined;
+  return rows;
+}
+
+export const readReviewHistory: ReviewerHistoryReader = proofReuseAgreementHistory;
+
+function proofReuseAgreements(rows: readonly Record<string, unknown>[]) {
   // Compaction can put older rows in a newer rotation. Equal timestamps retain their ledger order.
   return rows.filter(row => row.eligible === true)
     .sort((a, b) => String(a.ts ?? "").localeCompare(String(b.ts ?? "")))
@@ -1570,7 +1579,8 @@ async function proofReuseLogRow(comparison: ProofReuseComparison, input: ProofRe
     return { ...identity, host, agree: proofConcludedNothing(host as ProofExecOutcome) ? undefined : HOSTED_VERDICT_AS_HOST[outcome.verdict] === host };
   });
   const agreed = proofs.filter(proof => proof.agree).length;
-  const history = ledgerPath === undefined ? [] : await proofReuseAgreementHistory(ledgerPath);
+  const history = ledgerPath === undefined ? []
+    : proofReuseAgreements(await proofReuseAgreementHistory(dirname(ledgerPath)) ?? []);
   return { ...row, ...hosted, criteria_source: record.criteria_source,
     ...(activity?.reused.size ? {} : { would_save_ms: input.hostProofMs }), audit_share: activity?.share,
     recorded_audit_share: proofReuseAuditShare(history),
@@ -2246,6 +2256,9 @@ export async function runReview(host: ReviewCommandHost, args: {
   comparedHeadSha?: string;
   /** W1-T12145: a calibration case review. Its shadow judge never starts, so a case spends nothing outside the pass's idle gate and evaluator cap. */
   calibrationCase?: boolean;
+  /** The comparison command's shadow can request the candidate before enablement. */
+  economyReplay?: "mount-tier" | "economy-first";
+  recordOnly?: boolean;
   planLintRetryHead?: string;
   reviewReplaySetupInput?: ReviewReplayInput;
   /** W1-T9970 test seam: the reviewer's image; `null` is off-container. Default {@link readRuntimeImageSha}. */
@@ -2892,6 +2905,7 @@ export async function runReview(host: ReviewCommandHost, args: {
     preliminaryProofs.criteria.every((criterion) => criterion.proof_exec === "executed_pass") && recordNotesOnlyDiff(diff);
   const attemptReviewer = reviewerDue && !recordNotesSkip;
   const preliminaryProofMs = systemClock.now() - preliminaryStartedAt;
+  let economyStartFields: { review_attempt_id: string; start_capability: "economy" } | undefined;
   let reviewerSubtype: string | undefined;
   // W1-T14872: the reviewer checkout disappeared under the judge (watchReviewerCheckout, below).
   let checkoutVanished = false;
@@ -3004,6 +3018,30 @@ export async function runReview(host: ReviewCommandHost, args: {
         const priorTailStops = withheldEvaluatorsForInput({ prUrl, headSha, reviewInputDigest: inputDigest }, withheldRows)
           .attempts.filter((attempt) => attempt.cause === REVIEWER_DURATION_TAIL).length;
         const reviewerSpawn = args.reviewerSpawnWorker ?? ledgeredNonDispatchSpawn("review");
+        const capabilities = reviewMounts(repoRoot, resolveInstallRoot(args.config)).capabilities;
+        const lowerTier = codexCapabilityBelow(capabilities, reviewerSpawnMount!.model);
+        const baseline = resolveClaudeModelAlias(reviewerSpawnMount!.model, capabilities);
+        const routingRisk = task.declaredContract === undefined ? task.risk : task.declaredContract.risk;
+        const start = args.shadow && !args.recordOnly
+          ? { start: args.economyReplay ?? "mount-tier" } as const
+          : reviewerStartTier({ taskRisk: routingRisk, ledgerRows: await readReviewerStartRows(args.ledgerPath, baseline, prUrl, readReviewHistory)
+            .catch((error: unknown) => {
+              say(`Reviewer economy evidence unreadable: ${String(error)}`);
+              return [];
+            }), prUrl, headSha });
+        const tryEconomy = start.start === "economy-first" && lowerTier !== undefined;
+        const economyAttemptId = tryEconomy ? args.reviewAttemptId ?? `review-PR${reviewPrNumber(prUrl)}-${randomUUID()}` : undefined;
+        // Give the shared router capacity for the measured model only. Its second read uses the original mount and config.
+        const readReviewerCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["readCodex"]> = (config, request) => {
+          if (request.codexCapability !== lowerTier || lowerTier === undefined) return readCodexCapacity(config, request);
+          const candidates = config.workerProviders?.codexModels?.[lowerTier] ??
+            codexCandidatesForCapability(capabilities, lowerTier, request.requestedEffort);
+          if (!candidates.includes(REVIEWER_ECONOMY_MODEL)) return Promise.resolve({
+            provider: "codex", readable: false, windows: [], detail: "Luna is outside the configured economy candidates",
+          });
+          return readCodexCapacity({ ...config, workerProviders: { ...config.workerProviders,
+            codexModels: { ...config.workerProviders?.codexModels, [lowerTier]: [REVIEWER_ECONOMY_MODEL] } } }, request);
+        };
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
         const reviewerPreference = reviewerSpawnMount!.provider === undefined && !args.shadow && task.risk !== undefined
@@ -3018,6 +3056,8 @@ export async function runReview(host: ReviewCommandHost, args: {
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
         // W1-T4615: assigned before the provider call, so every later stream event names the routed model.
         let reviewerAssignment: WorkerSelectionAssignment | undefined;
+        let economyAdmitted = false;
+        let escalationRecorded = false;
         const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs, tailDoublings: number): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3033,6 +3073,10 @@ export async function runReview(host: ReviewCommandHost, args: {
               onSelectionAssignment: (assignment) => {
                 if (stop.signal.aborted) return;
                 reviewerAssignment = assignment;
+                if (economyAdmitted && economyAttemptId !== undefined && economyStartFields === undefined &&
+                  assignment.selected.provider === "codex" && assignment.selected.model === REVIEWER_ECONOMY_MODEL) {
+                  economyStartFields = { review_attempt_id: economyAttemptId, start_capability: "economy" };
+                }
                 clearTimeout(timer);
                 const model = assignment.selected.model;
                 const boundMs = model === undefined ? undefined
@@ -3076,6 +3120,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           let priorSignal: string | undefined;
           for (;;) {
             reviewerAssignment = undefined as WorkerSelectionAssignment | undefined;
+            economyAdmitted = false;
             reviewer = await reviewerSpawnWorker({
               cwd: snapshot.cwd,
               permissionMode: "bypassPermissions",
@@ -3088,6 +3133,9 @@ export async function runReview(host: ReviewCommandHost, args: {
               ...(args.crossLabExclusion ? { crossLabExclusion: true } : {}),
               effort: reviewerSpawnMount!.effort,
               maxTurns: reviewerSpawnMount!.maxTurns,
+              ...(tryEconomy ? { economyFirst: { codexCapability: lowerTier,
+                onDecision: (reason) => { economyAdmitted = reason === "economy-first"; } },
+                providerRouting: { readCodex: readReviewerCodex } } : {}),
               maxBudgetUsd: args.budgetUsd,
               config: args.config,
               queryFn: args.reviewerQueryFn, // W1-T2205: absent ⇒ the real SDK query(), unchanged.
@@ -3109,6 +3157,16 @@ export async function runReview(host: ReviewCommandHost, args: {
               promptTemplate,
               prompt, // NEVER resumeSessionId, NEVER forkSession — fresh by construction.
             }, priorTailStops + (extraSample ? 1 : 0));
+            const routedModel = reviewer.routedModel ?? reviewer.servedModel ?? reviewer.model;
+            if (economyAdmitted && economyAttemptId !== undefined && reviewer.provider === "codex" && routedModel === REVIEWER_ECONOMY_MODEL) {
+              economyStartFields ??= { review_attempt_id: economyAttemptId, start_capability: "economy" };
+            }
+            if ("escalation" in start && start.escalation !== undefined && !escalationRecorded) {
+              log(REVIEWER_ECONOMY_ESCALATED, { ...reviewerRowIdentity(prUrl, headSha),
+                prior_attempt_id: start.escalation.priorAttemptId, from_model: start.escalation.fromModel,
+                to_model: reviewer.servedModel ?? routedModel, cause: start.escalation.cause });
+              escalationRecorded = true;
+            }
             await assertReviewerSnapshotIntegrity(host, snapshot.cwd, headSha, { lastCall: reviewerLast.call });
             if (priorSignal !== undefined && reviewer.exit?.kind === "signal") {
               log("review.reviewer.signal_ended_twice", {
@@ -3171,6 +3229,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             ? { exclusion_unhonoured: reviewerAssignment.routing.exclusion_unhonoured } : {}),
           // W1-T6: the advisory reviewer is a BRAIN-PLANE call — same telemetry shape as a worker call, so ledger lines are queryable uniformly.
           ...reviewerFields,
+          ...economyStartFields,
           ...calibrationSpend,
           ...(reviewerFields.selection_assignment_id ? {}
             : reviewerAssignment ? { selection_assignment_id: reviewerAssignment.id }
@@ -3178,7 +3237,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           ...(reviewerFields.routed_model || !reviewerAssignment ? {} : { routed_model: reviewerAssignment.selected.model }),
         });
         // W1-T12145: a calibration case starts no shadow judge; its spend would skip the pass's idle gate and cap.
-        if (!args.calibrationCase) await runShadowJudge({
+        if (!args.calibrationCase && args.economyReplay === undefined) await runShadowJudge({
           surface: "review", key: `${prUrl}:${headSha}:${decisionDigest}`,
           primaryMount: args.reviewerMount!, primaryDecision: candidateSemantic,
           primaryServedModel: reviewer.servedModel ?? reviewer.routedModel ?? null,
@@ -3294,7 +3353,8 @@ export async function runReview(host: ReviewCommandHost, args: {
             undefined, { checkoutPath: reviewerLast.checkoutPath, ...(reviewerLast.call === undefined ? {} : { lastCall: reviewerLast.call }) });
           log(reviewerSnapshotErrorStep(removed), reviewerSnapshotErrorRow(removed));
         }
-        log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
+        log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason,
+          ...economyStartFields, ...(economyStartFields ? { economy_outcome: "incomplete" } : {}) });
         say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${reason}`);
         reportPhase("posted");
         return {
@@ -3355,6 +3415,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const noteIncompleteSemantic = (semanticRefusal: string): void => {
     log("review.semantic_incomplete", { reason: semanticRefusal, head_sha: headSha, pr_url: prUrl,
       reviewer_outcome: outcome, review_decision_digest: decisionDigest,
+      ...economyStartFields,
+      ...(economyStartFields && semanticRefusal === "required-semantic-incomplete-verdicts" ? { economy_outcome: "incomplete" } : {}),
       // W1-T13945: the evaluator that withheld, so a repeat withhold at this input is re-run on another provider.
       ...(evaluatorProvenance.provider !== null ? { provider: evaluatorProvenance.provider } : {}),
       ...(evaluatorProvenance.routedModel ? { routed_model: evaluatorProvenance.routedModel } : {}),
@@ -3469,10 +3531,17 @@ export async function runReview(host: ReviewCommandHost, args: {
   let decisionDisposition: "computed" | "conflict" = "computed";
 
   // W1-T10269: the shadow's would-be terminal. It reached publication and publishes nothing.
+  const economyOutcome = economyStartFields === undefined ? {} : {
+    ...economyStartFields,
+    economy_outcome: outcome !== "success" || criteria.some((_, i) => semantic?.[i] === undefined) ? "incomplete"
+      : criteria.some((_, i) => computed.criteria[i]?.floorMet !== undefined &&
+        computed.criteria[i]!.floorMet !== semantic?.[i]) ? "floor-contradicted" : "complete",
+  };
   if (args.shadow) {
     // W1-T15448: each criterion's met value, so a live-and-shadow pair names the criteria the two reviews read differently.
     log(REVIEWER_SHADOW_VERDICT_STEP, { state: verdict.state, head_sha: headSha, pr_url: prUrl, reviewer_outcome: outcome,
-      review_decision_digest: decisionDigest, criteria: verdict.criteria.map((c) => ({ claim: c.claim, met: c.met })) });
+      review_decision_digest: decisionDigest, criteria: verdict.criteria.map((c) => ({ claim: c.claim, met: c.met })),
+      ...(args.recordOnly && economyStartFields ? { ...economyOutcome, record_only: true } : {}) });
     // W1-T15438 A: the shadow stops before the task-id hold below, so an unreadable reservation's withhold rides along.
     return { ...verdict, headSha, reviewerOutcome: outcome, verdictWithheld: shadowVerdictWithheld(verdict),
       reviewDecisionDigest: decisionDigest, decisionDisposition, evaluatorProvenance,
@@ -3851,6 +3920,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     ...(runtimeImageSha !== undefined ? { runtime_image_sha: runtimeImageSha } : {}),
     review_decision_digest: decisionDigest,
     decision_verdict: verdict,
+    ...(task.risk === undefined ? {} : { task_risk: task.declaredContract === undefined ? task.risk : task.declaredContract.risk }),
+    ...economyOutcome,
     evaluator_provenance: evaluatorProvenance,
     ...(reviewerCodeFreshness?.status === "fresh" ? { reviewer_code_sha: reviewerCodeFreshness.codeSha } : {}),
     ...(reviewerCodeFreshness !== undefined ? { reviewer_code_provenance: reviewerCodeFreshness } : {}),
@@ -4194,6 +4265,8 @@ export async function readMoverRemoval(args: {
  * criteria resolution offline. Spread overrides onto existing production bindings so coverage
  * does not acquire an unreachable default branch or wrapper. */
 export interface ReviewCommandDeps {
+  economyReplay?: { entry: EconomyReplayCase; tier: "mount-tier" | "economy-first" };
+
   gatePosture?: GatePostureRuntime & { spawn?: typeof spawnWorker };
   /** W1-T15005: test seam for the claim's process-local liveness key; the outer command releases it in finally. */
   onReviewClaim?: (release: () => void) => void;
@@ -4641,12 +4714,82 @@ export function comparisonRestartSignal(rest: string[], root: () => string, rele
   return recycleYieldSignal(root(), { release });
 }
 
+async function reviewerEconomyCommand(host: ReviewCommandHost, config: Config, calibrate: boolean): Promise<number> {
+  const mounts = reviewMounts(repoRoot, resolveInstallRoot(config));
+  const baseline = resolveClaudeModelAlias(resolveMount(mounts, "reviewer", "low").model, mounts.capabilities);
+  const ledgerPath = ledgerPathFor(config);
+  const stateDir = dirname(ledgerPath);
+  if (calibrate) {
+    const runId = `REVIEWER-CALIBRATION-${randomUUID()}`;
+    const ports = calibrationPorts({
+      stateDir, config, clock: systemClock, checkoutDir: repoRoot, ownStartFlag: host.JUDGE_AT_OWN_START_FLAG,
+      spawnReview: (_, [pr, ...flags]) => reviewCommand(host, pr!, flags, { loadConfig: () => config }),
+      optionFlags: opts => reviewOptionFlags(host, opts),
+      async readUsage(config) {
+        const capacity = await readClaudeProviderCapacity(config);
+        return capacity.readable && capacity.windows.length > 0 ? { billingMode: "subscription",
+          weekly: capacity.windows.map(window => ({ label: window.name, percentUsed: window.usedPercent,
+            ...(typeof window.resetsAt === "string" ? { resetsAt: window.resetsAt } : {}) })) } : undefined;
+      },
+      readCapacity: (config, provider) => provider === "codex" ? readCodexCapacity(config)
+        : provider === "claude" ? readClaudeProviderCapacity(config) : Promise.resolve(undefined),
+      reservePercent: resolveProviderRoutingPolicy(config.root, config).reservePercent,
+      headroomTiming: () => workerHeadroomTiming(systemClock.now()),
+      splitPriorRows(rows) {
+        const byStep = indexReviewerHistory(rows);
+        return { cases: byStep.get(REVIEW_CALIBRATION_CASE_STEP) ?? [], results: byStep.get(REVIEW_CALIBRATION_RESULT_STEP) ?? [] };
+      },
+      log: row => appendLedger(ledgerPath, { run_id: runId, task_id: "REVIEWER-CALIBRATION",
+        lane: "measurement-cadence", ...row, step: String(row.step) }),
+      cashCaseReserveUsd: 1,
+      casesPerPass: 2,
+    });
+    const result = await scoreReviewersAgainstKnownAnswers({ ...ports, models: async () => [
+      { provider: "claude", model: baseline }, { provider: "codex", model: REVIEWER_ECONOMY_MODEL },
+    ] });
+    console.log(JSON.stringify(result, null, 2));
+    return result.ran > 0 ? 0 : 2;
+  }
+  const cases = await readReviewerReplayCases(stateDir, 10, readReviewHistory);
+  const replay = await compareReviewerReplay(cases, async (entry, tier): Promise<EconomyReplaySample> => {
+    const started = systemClock.now();
+    const since = systemClock.iso();
+    const [owner, repo, , number] = new URL(entry.prUrl).pathname.split("/").slice(1);
+    const attemptId = `review-PR${number}-${randomUUID()}`;
+    const code = await reviewCommand(host, number!, ["--repo", `${owner}/${repo}`, REVIEWER_SHADOW_FLAG,
+      CALIBRATION_HEAD_FLAG, entry.headSha], {
+      loadConfig: () => config, executionMode: "semantic", reviewAttemptId: attemptId, economyReplay: { entry, tier },
+    });
+    const rows = await readCalibrationAttemptRows(stateDir, attemptId, since);
+    const calls = rows.filter(row => row.step === reviewerShadowStep("review.reviewer", true));
+    const verdict = rows.findLast(row => row.step === reviewerShadowStep(REVIEWER_SHADOW_VERDICT_STEP, true));
+    const ranExpected = calls.length > 0 && (tier === "mount-tier" || calls.every(row => row.provider === "codex" &&
+      (row.served_model ?? row.routed_model ?? row.model) === REVIEWER_ECONOMY_MODEL));
+    const criteria = (code === 0 || code === 2) && ranExpected && verdict?.reviewer_outcome === "success" && verdict.state !== "pending"
+      ? verdict.criteria as EconomyReplaySample["criteria"] : undefined;
+    return { criteria, durationMs: systemClock.now() - started };
+  });
+  const enabled = replay.passes ? await readReviewerStartRows(ledgerPath, baseline, "", readReviewHistory, replay) : [];
+  console.log([
+    `| Replay (${replay.replay_size} heads, ${replay.compared_criteria} criterion comparisons) | Disagreement | Withheld | Duration (ms) |`,
+    "| --- | --- | --- | --- |",
+    `| Mount tier | ${replay.mount_disagreement_rate ?? "unmeasured"} | ${replay.mount_withheld} | ${replay.mount_duration_ms.join(", ")} |`,
+    `| Luna | ${replay.luna_disagreement_rate ?? "unmeasured"} | ${replay.luna_withheld} | ${replay.luna_duration_ms.join(", ")} |`,
+  ].join("\n"));
+  if (!replay.passes) console.log("Reviewer economy replay did not pass.");
+  else if (enabled.length === 0) console.log("Reviewer economy remains disabled. A fresh passing calibration is required.");
+  return enabled.length > 0 ? 0 : 2;
+}
+
 export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}, exit?: ReviewExit): Promise<number> {
   // W1-T15438 C4: a record-only review reads the sha of the code this process loaded FIRST, before any await, and
   // carries the value: a checkout fast-forwarded during any later read is then recorded as moved, never as the judge.
   if (exit === undefined && flagValue(rest, REVIEW_RECORD_ONLY_FLAG) !== undefined) {
     const loaded = (deps.loadedCodeSha ?? codeShaAtLoad)();
     deps = { ...deps, loadedCodeSha: () => loaded };
+  }
+  if (exit === undefined && (prArg === "economy-replay" || prArg === "economy-calibrate")) {
+    return reviewerEconomyCommand(host, (deps.loadConfig ?? loadConfig)(), prArg === "economy-calibrate");
   }
   if (exit === undefined) {
     let releaseReview: (() => void) | undefined;
@@ -4801,6 +4944,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   }
   const startPhasesStep = reviewerShadowStep("review.start_phases", shadow);
   const inputDigest = reviewInputDigest(view.headRefOid, body);
+  if (deps.economyReplay && (view.headRefOid !== deps.economyReplay.entry.headSha ||
+    inputDigest !== deps.economyReplay.entry.inputDigest)) {
+    console.log(`rmd review: PR #${view.number} has different replay inputs`);
+    return 2;
+  }
   // W1-T15439: a decision judged elsewhere, posted here after this host's own claims and guards. Never with a shadow.
   const postRecordPath = flagValue(rest, REVIEW_POST_RECORD_FLAG);
   let recordedDecision: ReviewDecisionRecord | undefined;
@@ -4880,7 +5028,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (step === "review.semantic_incomplete") semanticIncomplete = String(extra.reason);
     // W1-T15438: the record-only row is the posting host's evidence, not a shadow row, so it keeps its name.
     const whole = (step === REVIEW_RECORDED_STEP ? deps.appendLedgerWhole ?? appendLedgerWhole : appendLedgerWhole)(ledgerPath, {
-      run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP ? step : reviewerShadowStep(step, shadow), lane: "review",
+      run_id: runId, task_id: reviewKey, step: step === REVIEW_RECORDED_STEP || step === REVIEWER_ECONOMY_ESCALATED ? step : reviewerShadowStep(step, shadow), lane: "review",
       ...(reviewAttemptId === undefined ? {} : { review_attempt_id: reviewAttemptId, review_input_digest: inputDigest }), ...extra,
       // PR-21708: a record-only judge's withhold is a real review attempt; a comparison shadow's is only a diagnostic.
       ...(recordOnlyPath !== undefined && RECORD_ONLY_MARKED_STEPS.has(step) ? { record_only: true } : {}),
@@ -5547,11 +5695,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             openTaskIds,
             ...(moverRemoval === undefined ? {} : { moverRemoval }),
             ...(shadow ? { shadow: true } : {}),
+            ...(recordOnlyPath === undefined ? {} : { recordOnly: true }),
             ...(judgesMovedHead ? { comparedHeadSha: view.headRefOid } : {}),
             ...(recordOnlyPath === undefined && !judgesMovedHead ? {} : { diffSource: pinnedPrDiffSource({ owner, repo,
               baseSha: prBaseSha(raw), headSha: view.headRefOid,
               repoRoot, ...(deps.pinnedDiffExec === undefined ? {} : { exec: deps.pinnedDiffExec }) }) }),
-            ...(calibrationCase ? { calibrationCase: true } : {}),
+            ...(calibrationCase && !deps.economyReplay ? { calibrationCase: true } : {}),
+            ...(deps.economyReplay ? { economyReplay: deps.economyReplay.tier } : {}),
             ...(recordedDecision !== undefined ? { recordedDecision } : {}),
             opsCatalogApi: deps.taskLookup?.api,
             opsRecordIsCurrent: opsRecord !== undefined && opsRecord.lastGood === undefined,
