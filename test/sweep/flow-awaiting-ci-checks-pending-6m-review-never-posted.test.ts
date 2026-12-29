@@ -110,6 +110,11 @@ test("W1-T15997: the capped hold keeps the CI ceiling and binds only its own inp
   const headSha = "b".repeat(40);
   assert.equal((await f.pass({ headSha, reviewInputDigest: reviewInputDigest(headSha, BODY) })).disposition, "post-review");
   assert.equal(f.reviews.at(-1)?.headSha, headSha);
+  const reviewed = f.reviews.length;
+  const settled = await f.pass({ checksState: "green", checksPendingSince: undefined });
+  assert.equal(settled.review_view_settled, "capped-hold-without-status", "the same input takes its own hold once CI ends");
+  assert.equal(settled.disposition, "blocked-ambiguous");
+  assert.equal(f.reviews.length, reviewed, "the held input is not reviewed again");
   const revisedInput = reviewInputDigest(HEAD, `${BODY}\nEdited proof`);
   const green = await f.pass({ checksState: "green", checksPendingSince: undefined, reviewInputDigest: revisedInput });
   assert.equal(green.disposition, "post-review", "a finished-CI head with no review keeps its own route");

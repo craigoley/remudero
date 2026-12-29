@@ -87,6 +87,8 @@ test("W1-T19643 criterion 1: a capped hold settles a view that reads no review",
     const f = fixture(t);
     assert.equal(deriveDisposition(f.pr, DEFAULT_SWEEP_POLICY).disposition, "post-review");
     const older = await f.hold();
+    // The two holds are told apart by their time, so the second waits for the next millisecond.
+    while (Date.now() <= Date.parse(older)) await new Promise(resolve => setImmediate(resolve));
     const deliveredAt = await f.hold();
     assert.notEqual(older, deliveredAt);
     await f.hold(OTHER_INPUT);
