@@ -755,7 +755,7 @@ export interface ArmDeps<A extends boolean = false> {
   requireSweepLedger?: true;
   /** `gh pr merge --auto --squash` — arms the deferred merge; throws on refusal. W1-T1111: NO
    *  `--delete-branch` (see the original ArmDeps.armAuto doc, preserved in git history, for why). */
-  armAuto: (prUrl: string) => MaybeAsync<void, A>;
+  armAuto: (prUrl: string, expectedHead?: string) => MaybeAsync<void, A>;
   /** `gh pr merge --squash` — the clean-status completion. W1-T1050: NO `--delete-branch`. */
   mergeDirect: (prUrl: string, expectedHead?: string) => MaybeAsync<void, A>;
   /** `gh pr merge --disable-auto` — withdraws an early arm, W1-T125. */
@@ -812,7 +812,7 @@ export interface ArmDeps<A extends boolean = false> {
   mergeQueue?: (prUrl: string) => MaybeAsync<boolean, A>;
   /** W1-T4405 — OPTIONAL. `gh pr merge <url>`: on a queue branch this ENQUEUES the PR (the queue
    *  owns the merge method), where the REST merge endpoint would be refused as a queue bypass. */
-  enqueue?: (prUrl: string) => MaybeAsync<void, A>;
+  enqueue?: (prUrl: string, expectedHead?: string) => MaybeAsync<void, A>;
   /** W1-T4581 — explicit stack parents must all be merged before either arm or direct-merge path. */
   stackPrerequisite?: (prUrl: string) => MaybeAsync<StackPrerequisiteCheck, A>;
   /** W1-T15506 — OPTIONAL. Does this PR's head carry commits of another OPEN PR, not on main, whose head has no passing
@@ -859,9 +859,9 @@ export function realArmDeps(
         return [];
       }
     },
-    armAuto: (prUrl) => {
+    armAuto: (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `arming auto-merge on ${prUrl}`);
-      const head = securityMergeHead(prUrl, readSecurity);
+      const head = securityMergeHead(prUrl, readSecurity) ?? expectedHead;
       const write = () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return runGh(["pr", "merge", prUrl, "--auto", "--squash", ...(head ? ["--match-head-commit", head] : [])], {
@@ -903,9 +903,9 @@ export function realArmDeps(
     // Cached for MERGE_QUEUE_READ_TTL_MS (see cachedMergeQueueSteps): the sweep re-attempts arms every pass,
     // and two REST reads per attempt would spend the core budget on a setting that changes almost never.
     mergeQueue: (prUrl) => runStepsSync(cachedMergeQueueSteps(prUrl, ghJson)),
-    enqueue: (prUrl) => {
+    enqueue: (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `adding ${prUrl} to the merge queue`);
-      const head = securityMergeHead(prUrl, readSecurity);
+      const head = securityMergeHead(prUrl, readSecurity) ?? expectedHead;
       const write = () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return runGh(["pr", "merge", prUrl, ...(head ? ["--match-head-commit", head] : [])], { encoding: "utf8", stdio: "pipe" });
@@ -984,9 +984,9 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
       return ghTextAsync(args);
     }, recordClosingReferenceToLedger(loadConfigImpl))),
     sleep: async (ms) => { if (ms > 0) await delay(ms); },
-    armAuto: async (prUrl) => {
+    armAuto: async (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `arming auto-merge on ${prUrl}`);
-      const head = await securityMergeHeadAsync(prUrl);
+      const head = await securityMergeHeadAsync(prUrl) ?? expectedHead;
       await observeSelectedMode(qualification, "arm", () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return ghTextAsync(["pr", "merge", prUrl, "--auto", "--squash", ...(head ? ["--match-head-commit", head] : [])]);
@@ -1007,9 +1007,9 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     judgeWriteOnlyBaseline: writeOnlyBaselineJudge(loadConfigImpl),
     // Left out under the test runner: a suite spreading these deps with some fakes would start a real check.
     ...(isTestRunner() ? {} : mergedHeadDeps(loadConfigImpl)),
-    enqueue: async (prUrl) => {
+    enqueue: async (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `adding ${prUrl} to the merge queue`);
-      const head = await securityMergeHeadAsync(prUrl);
+      const head = await securityMergeHeadAsync(prUrl) ?? expectedHead;
       await observeSelectedMode(qualification, "queue", () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return ghTextAsync(["pr", "merge", prUrl, ...(head ? ["--match-head-commit", head] : [])]);
@@ -2632,7 +2632,7 @@ function* attemptArmSteps(
   if (ownFilesHeld && "outcome" in ownFilesHeld) return ownFilesHeld;
   // One place names them on the row, whichever way below arms or merges.
   if (ownFilesHeld) passContext.passed = ownFilesHeld.passed;
-  if (yield* step(() => deps.mergeQueue?.(prUrl))) return yield* attemptQueueArmSteps(prUrl, deps);
+  if (yield* step(() => deps.mergeQueue?.(prUrl))) return yield* attemptQueueArmSteps(prUrl, deps, priorHeadSha);
   // W1-T5615: A PLAN PR IS NEVER ARMED. GitHub merges an armed PR the moment its checks go green,
   // behind or not, and those checks linted a plan that may not be the one landing: #8996 and
   // #8997 were armed 3 ms apart from one base, and the second merged behind the first with a
@@ -2659,7 +2659,7 @@ function* attemptArmSteps(
     yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
     const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
     if (heldBeforeWrite) return heldBeforeWrite;
-    yield* step(() => deps.armAuto(prUrl));
+    yield* step(() => deps.armAuto(prUrl, priorHeadSha));
     // `gh pr merge --auto` merges a PR that is already mergeable at once, and exits 0 as it does for an arm (cli/cli
     // v2.63.2 merge.go, isImmediatelyMergeable). Read which it was, so the merge is recorded now and releases what waits on it.
     const outcome = (yield* mergedByArmSteps(prUrl, deps)) ? "direct-merged" : "armed";
@@ -3270,12 +3270,13 @@ function* attemptPlanPrMergeSteps(
 function* attemptQueueArmSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "armAuto" | "isMerged" | "say"> & Partial<Pick<ArmDeps<true>, "enqueue" | "contributorAdmission" | "ledgerLines" | "taskHold">>,
+  priorHeadSha?: string,
 ): Steps<ArmAttemptResult> {
   try {
-    yield* step(() => deps.contributorAdmission?.(prUrl));
+    yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
     const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
     if (heldBeforeWrite) return heldBeforeWrite;
-    yield* step(() => deps.armAuto(prUrl));
+    yield* step(() => deps.armAuto(prUrl, priorHeadSha));
     deps.say(`automerge.queued (W1-T4405): auto-merge armed on a merge-queue branch — the queue merges it: ${prUrl}`);
     return { outcome: "armed" };
   } catch (e) {
@@ -3288,10 +3289,10 @@ function* attemptQueueArmSteps(
     const enqueue = deps.enqueue;
     if (armFailureAction(msg) === "direct-merge" && enqueue) {
       try {
-        yield* step(() => deps.contributorAdmission?.(prUrl));
+        yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
         const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
         if (heldBeforeWrite) return heldBeforeWrite;
-        yield* step(() => enqueue(prUrl));
+        yield* step(() => enqueue(prUrl, priorHeadSha));
         deps.say(`automerge.enqueued (W1-T4405): already green — added to the merge queue, never merged around it: ${prUrl}`);
         return { outcome: "armed" };
       } catch (e2) {
