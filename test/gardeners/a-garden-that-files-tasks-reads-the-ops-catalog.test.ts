@@ -90,7 +90,7 @@ test("every registered garden that files tasks reads the ops catalog or is a nam
     return rest.slice(0, rest.slice(1).search(/\n {4}case "|\n {2}\}\n/) + 1);
   };
   const filers = REGISTERED_GARDEN_NAMES.filter(name => /[mM]intTaskId|TaskIdMinter/.test(caseOf(name)));
-  assert.ok(filers.includes("fix-lane") && filers.includes("hot-file"), `the filers were found: ${filers.join(", ")}`);
+  assert.ok(filers.includes("fix-lane") && filers.includes("ci-friction"), `the filers were found: ${filers.join(", ")}`);
   // The flake-incident garden runs inside the selector-shadow pass; the queue judge edits records and mints none.
   for (const name of [...filers, "flake-incident", "queue-judge"]) {
     const own = REGISTERED_GARDEN_NAMES.includes(name as never) ? caseOf(name) : "";
