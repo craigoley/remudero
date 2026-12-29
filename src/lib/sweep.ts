@@ -13956,6 +13956,8 @@ export const BASE_RED_MAIN_GREEN_CAUSE = "base-red-main-green";
 export const BASE_FIXED_MAIN_CAUSE = "base-fixed-main";
 /** W1-T13156 — the hand-off cause of a no-commit CI fix whose failed run was cut from a main that has since moved. */
 export const NO_COMMIT_MOVED_MAIN_CAUSE = "no-commit-fix-moved-main";
+/** The hand-off cause of a design hold on a head behind main whose one main adoption a light pass cannot press itself. */
+export const DESIGN_HOLD_MAIN_CAUSE = "design-hold-main";
 const LIGHT_REFRESH_HANDOFF_HOLD = "the branch refresh waits for the light pass's refresh admission";
 /** W1-T17068 — why a head whose press the value test skipped stands down. */
 const REFRESH_SKIP_HOLD = "the branch refresh waits for this head's CI to end";
@@ -14027,7 +14029,7 @@ function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveSta
 
 export interface RefreshAdmissionCandidate {
   pr: OpenPrView;
-  arm: RefreshArm | typeof OWN_TASK_RECORD_MISSING_CAUSE;
+  arm: RefreshArm | typeof OWN_TASK_RECORD_MISSING_CAUSE | typeof DESIGN_HOLD_MAIN_CAUSE;
   heldSinceMs: number;
   row: LedgerLine;
   refresh: () => Promise<string>;
@@ -33283,6 +33285,7 @@ async function runSweepPinned(
     }
     // W1-T15108: the hold's one main adoption is unspent and this pass cannot take it; no close-and-rebuild runs on it.
     let designAdoptionDeferred = false;
+    let designAdoptionHandedOff = false;
     let terminalDesignHold: { amended: boolean; mainAdoption?: true; mainAdoptionDecision: DesignHoldMainAdoptionDecision; revision?: string; observedRevision?: string; semantic?: { standingOn: string; observed: string }; roundId: string; producer: Record<string, unknown> } | undefined;
     // W1-T10339: a PR with no task trailer is judged on its BODY, so the body is an input a stand-down read.
     const standDownBodySha = carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body);
@@ -33388,6 +33391,9 @@ async function runSweepPinned(
               now - Date.parse(holdAt) < HELD_ESCALATION_SLO_MS &&
               designHoldMainAdoptionDeferred(mainAdoptionDecision, pr, ledgerLines, behindBy);
             const adoptionDeferred = designAdoptionDeferred;
+            // A light pass presses nothing, and under steady dispatch the next full pass can be hours away: name the head for this surface's admission.
+            designAdoptionHandedOff = adoptionDeferred && handsRefreshToLightAdmission &&
+              designHoldMainAdoptionDecision(pr, ledgerLines, behindBy, mainTipSha, true) === "due";
             const unspentAdoption = `its one main adoption is unspent but this pass cannot take it (${mainAdoptionDecision}` +
               `${mainTipUnread === undefined ? "" : `; the head's compare with main's tip could not be read: ${mainTipUnread}`}) — ` +
               "waiting for a pass that takes main before a close and rebuild (W1-T15108)";
@@ -34113,6 +34119,11 @@ async function runSweepPinned(
       design_hold_main_adoption_decision: terminalDesignHold.mainAdoptionDecision,
       ...(terminalDesignHold.revision === undefined ? {} : { progress_contract_revision: terminalDesignHold.revision }),
       ...(terminalDesignHold.semantic === undefined ? {} : { progress_task_semantic_revision: terminalDesignHold.semantic.standingOn }) };
+    if (terminalDesignHold && designAdoptionHandedOff) extraDisposedFields = { ...extraDisposedFields,
+      [LIGHT_REFRESH_HANDOFF_FIELD]: { cause: DESIGN_HOLD_MAIN_CAUSE,
+        refresh_row: { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.disposed", pr_number: pr.prNumber, head_sha: pr.headSha,
+          disposition: "wait", acted: true, needs_design_hold: true, needs_design_round_id: terminalDesignHold.roundId,
+          design_hold_main_adoption_decision: "due", main_sha: mainTipSha, cause: DESIGN_HOLD_MAIN_CAUSE } } };
     // W1-T11171: every conflicted row names its blocked cost, so the order the walk used is readable off the ledger.
     if (disposition === "conflicted") extraDisposedFields = { ...extraDisposedFields,
       ...conflictBlockedCost(pr, ledgerLines, deps.conflictDependents?.(pr) ?? 0, passClockMs()) };
@@ -38549,7 +38560,7 @@ function lightPassRefreshHandOffs(
     const row = handed?.refresh_row;
     const cause = handed?.cause;
     const arm = cause === BASE_RED_MAIN_GREEN_CAUSE ? "base-red" as const : cause === BASE_FIXED_MAIN_CAUSE ? "base-fixed" as const
-      : cause === NO_COMMIT_MOVED_MAIN_CAUSE ? "fix-rung" as const : undefined;
+      : cause === NO_COMMIT_MOVED_MAIN_CAUSE ? "fix-rung" as const : cause === DESIGN_HOLD_MAIN_CAUSE ? DESIGN_HOLD_MAIN_CAUSE : undefined;
     if (arm === undefined || row === null || typeof row !== "object") return [];
     return [{ pr, arm, heldSinceMs: since(handed?.held_since), row: { ...(row as LedgerLine), run_id: runId } }];
   });
@@ -38594,9 +38605,11 @@ export async function runLightPassRefreshAdmission(
       const ownRecord = handed.arm === OWN_TASK_RECORD_MISSING_CAUSE;
       // W1-T13156: a no-commit fix's one record is its `sweep.disposed` receipt, which the fan-out reads as spent.
       const noCommit = handed.row.cause === NO_COMMIT_MOVED_MAIN_CAUSE;
+      const designHold = handed.arm === DESIGN_HOLD_MAIN_CAUSE;
       if (!ownRecord && !noCommit && refreshed.has(`${pr.prNumber}@${pr.headSha}`)) continue;
       const row = { ...handed.row, surface: "light" };
-      const forcedBy = ownRecord ? OWN_TASK_RECORD_MISSING_CAUSE : noCommit ? NO_COMMIT_MOVED_MAIN_CAUSE : REFRESH_ADMISSION_FORCED_BY;
+      const forcedBy = ownRecord ? OWN_TASK_RECORD_MISSING_CAUSE : noCommit ? NO_COMMIT_MOVED_MAIN_CAUSE
+        : designHold ? DESIGN_HOLD_MAIN_CAUSE : REFRESH_ADMISSION_FORCED_BY;
       await admission.enter({ ...handed, row, settle: () => {}, refresh: async () => {
         let outcome: string;
         try {
@@ -38608,7 +38621,12 @@ export async function runLightPassRefreshAdmission(
         } catch (error) { outcome = `error: ${String((error as Error)?.message ?? error)}`; }
         // The one record per head and cause. W1-T9232's refresh has no value test of its own, so a value-skip there
         // pressed nothing and spends nothing; a base-red value-skip is recorded once per head, as the full pass records it.
-        if (noCommit) {
+        if (designHold) {
+          // The adoption's one record per pull request. A press a live review or this head's running CI holds spends nothing.
+          if (outcome !== REFRESH_VALUE_SKIP && outcome !== UPDATE_BRANCH_HELD_BY_REVIEW) {
+            appendLine(deps.ledgerPath, { ...row, outcome, [DESIGN_HOLD_MAIN_ADOPTION_FIELD]: outcome, forced_by: forcedBy });
+          }
+        } else if (noCommit) {
           if (outcome !== REFRESH_VALUE_SKIP) appendLine(deps.ledgerPath, { ...row, outcome, no_commit_refresh_outcome: outcome, forced_by: forcedBy });
           if (outcome === "updated") appendLine(deps.ledgerPath, noCommitRefreshedRow(row));
         } else if (ownRecord ? outcome !== REFRESH_VALUE_SKIP : refreshRowOwed(skipped, pr, outcome)) appendLine(deps.ledgerPath, { ...row, outcome, forced_by: forcedBy });
