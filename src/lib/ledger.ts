@@ -708,6 +708,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T13470: a capture once per head and check id, an escalation once per head; archived, each would repeat.
   "security.codeql_configuration_warning_captured",
   "security.codeql_configuration_warning_escalated",
+  "security.codeql_summary_wording_captured",
+  "security.codeql_summary_wording_escalated",
   "security.producer_redispatched", // W1-T13787: keep recent claims live; older claims are read from rotations.
   "automerge.rearmed_after_disarm",
   "automerge.rearm_exhausted",
@@ -1199,6 +1201,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
  * loosens nothing. Every other retained step stays, a new one from its first day: a dropped hold, strike or spent limit
  * reads as permission. OBSERVED 2026-12-27 12:07Z: 3,080 rows of every step went by age alone. */
 export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
+  ["security.codeql_summary_wording_captured", "the summary observer checks archives for each head and check id"],
+  ["security.codeql_summary_wording_escalated", "the summary observer checks archives before claiming the head's escalation"],
   ["implement.preopen_gate", "its readers take the archives as well as the live file"],
   ["review.unwired_advisory", "an advisory line a person reads; no code decides from it"],
   ["daemon.freshness_decision", "restartCycleRow measures a restart from it; the host watchdog reads only the newest one, and without it waits less, never longer"],

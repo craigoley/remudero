@@ -162,7 +162,7 @@ import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
 import { isOwnerMergeOnlyHead, observeContributorAdmission, readOutsideRunModeAsync, readPrAuthorAsync, type BeforeReviewRefresh } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
-import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
+import { CODEQL_CONFIGURATION_NOT_FOUND, CODEQL_SUMMARY_WORDING_UNRECOGNIZED } from "./code-scanning-merge-policy.mjs";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
 import { readSecurityMergeDecision } from "./code-scanning-merge-adapter.mjs";
 // @ts-expect-error — pure ESM argv mapping shared with the dependency-free producer.
@@ -177,7 +177,7 @@ import { sameHost } from "./host-identity.js";
 import { fileDigestsOnThread } from "./file-digests.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
-import { appendLedger, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
+import { appendLedger, appendLedgerWhole, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX } from "./ledger-path.js";
 import { appendOperatorNote, loadOperatorNoteRows, loadOperatorNotesForTask, operatorNoteStore, type OperatorNoteEntry } from "./operator-notes.js";
 import {
@@ -16230,10 +16230,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // W1-T13470 / W1-T12281 — a policy-only red waits for trusted CodeQL evidence. The configuration warning has its own observer.
     disposition: "wait",
     blocker: "security-unknown-hold",
-    when: (pr) => codeqlResultWait(pr) || codeqlConfigurationWarningWait(pr) || securityApiUnavailableWait(pr),
+    when: (pr) => codeqlResultWait(pr) || codeqlConfigurationWarningWait(pr) || codeqlSummaryWordingWait(pr) || securityApiUnavailableWait(pr),
     reason: (pr) => codeqlResultWait(pr)
       ? `security-merge-policy unknown at this head: ${pr.securityMergePolicy?.reason} — waiting for trusted CodeQL evidence at this head`
       : pr.securityMergePolicy?.reason === SECURITY_API_UNAVAILABLE ? SECURITY_API_UNAVAILABLE_WAIT_REASON
+      : pr.securityMergePolicy?.reason === CODEQL_SUMMARY_WORDING_UNRECOGNIZED ? CODEQL_SUMMARY_WORDING_WAIT_REASON
       : CODEQL_CONFIGURATION_WAIT_REASON,
   },
   {
@@ -22706,6 +22707,8 @@ export function withCodeqlAlertEvidence(pr: Pick<OpenPrView, "headSha" | "codeql
  */
 export const CODE_SCANNING_CONFIGURATION_WARNING_STEP = "security.codeql_configuration_warning_captured";
 export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.codeql_configuration_warning_escalated";
+const CODEQL_SUMMARY_WORDING_CAPTURED_STEP = "security.codeql_summary_wording_captured";
+const CODEQL_SUMMARY_WORDING_ESCALATED_STEP = "security.codeql_summary_wording_escalated";
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
@@ -22717,6 +22720,9 @@ const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at t
 const CODEQL_CONFIGURATION_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_CONFIGURATION_NOT_FOUND} — ` +
   "GitHub's CodeQL check reports a missing configuration, a GitHub-side state no source edit clears — " +
   "waiting for GitHub's refresh, no fix round and no strike";
+const CODEQL_SUMMARY_WORDING_WAIT_REASON = `security-merge-policy unknown at this head: ${CODEQL_SUMMARY_WORDING_UNRECOGNIZED} — ` +
+  "GitHub's CodeQL summary uses a layout the parser does not read, and no source edit changes that layout — " +
+  "waiting for parser support and a fresh CodeQL completion, no fix round and no strike";
 
 /** W1-T13470 — the adapter's receipt for the configuration-not-found shape: GitHub's check text only. */
 export interface CodeqlConfigurationWarningReceipt {
@@ -22727,11 +22733,20 @@ export interface CodeqlConfigurationWarningReceipt {
 export interface SecurityMergeObservation {
   headSha?: string;
   decision: { state: string; mergeAllowed: boolean; reason: string };
-  observation?: { checksComplete?: boolean; latest?: { id?: number }; configurationWarning?: CodeqlConfigurationWarningReceipt };
+  observation?: {
+    checksComplete?: boolean;
+    latest?: { id?: number };
+    configurationWarning?: CodeqlConfigurationWarningReceipt;
+    unrecognizedSummary?: CodeqlConfigurationWarningReceipt;
+  };
 }
 
 export function codeqlConfigurationWarningWait(pr: OpenPrView): boolean {
   return codeqlEvidenceWait(pr, CODEQL_CONFIGURATION_NOT_FOUND);
+}
+
+function codeqlSummaryWordingWait(pr: OpenPrView): boolean {
+  return codeqlEvidenceWait(pr, CODEQL_SUMMARY_WORDING_UNRECOGNIZED);
 }
 
 /** W1-T15960 — this head's CodeQL result is absent or still being analysed. */
@@ -22756,6 +22771,77 @@ function codeqlRunCompletedAgain(body: unknown, headSha: string, since: number, 
   if (!Array.isArray(runs) || !Number.isFinite(since) || !Number.isFinite(standing)) return undefined;
   return runs.find((run) => run?.head_sha === headSha && run.status === "completed" && Number.isSafeInteger(run.id) &&
     Date.parse(run.updated_at) > since && Date.parse(run.updated_at) <= standing);
+}
+
+async function observeCodeqlSummaryWording(deps: SweepDeps, pr: OpenPrView, waitReason: string): Promise<string> {
+  if (!deps.readSecurityMergeObservation) return waitReason;
+  const steps = [CODEQL_SUMMARY_WORDING_CAPTURED_STEP, CODEQL_SUMMARY_WORDING_ESCALATED_STEP];
+  const atHead = (line: Record<string, unknown>) => line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
+  const withReceipts = async <T>(decide: (rows: ReadonlyArray<Record<string, unknown>>) => T): Promise<T> => {
+    mkdirSync(dirname(deps.ledgerPath), { recursive: true });
+    const lock = new DatabaseSync(`${deps.ledgerPath}${LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX}`, { timeout: 0 });
+    try {
+      // Like the producer dispatch, make the receipt lookup and append one claim across sweep processes.
+      lock.exec("BEGIN IMMEDIATE");
+      if (deps.readLedger) return decide(deps.readLedger(deps.ledgerPath).filter(atHead));
+      const history = await ledgerRowsFor(dirname(deps.ledgerPath), { steps, prNumbers: [pr.prNumber] }, { refuseIncomplete: true });
+      if (!history.ok) throw new Error("CodeQL summary receipt history is unreadable");
+      return decide(history.rows.filter(atHead));
+    } finally {
+      lock.close();
+    }
+  };
+  let note = waitReason;
+  try {
+    const observed = await deps.readSecurityMergeObservation(pr);
+    if (observed.headSha !== pr.headSha) return `${note} — the fresh security decision did not answer this head`;
+    const decision = `${observed.decision.state}: ${observed.decision.reason}`;
+    const receipt = observed.observation?.unrecognizedSummary;
+    if (!receipt || observed.decision.state !== "unknown" || observed.decision.reason !== CODEQL_SUMMARY_WORDING_UNRECOGNIZED) {
+      return `${note} — the fresh read answers ${decision}`;
+    }
+    const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl,
+      head_sha: pr.headSha, check_id: receipt.checkId, decision, receipt };
+    const append = (line: LedgerLine) => {
+      if (deps.appendLine) deps.appendLine(deps.ledgerPath, line);
+      else if (!appendLedgerWhole(deps.ledgerPath, line)) throw new Error("CodeQL summary receipt was not written whole");
+    };
+    const { first, escalated } = await withReceipts((rows) => {
+      const captures = rows.filter((line) => line.step === CODEQL_SUMMARY_WORDING_CAPTURED_STEP);
+      if (!captures.some((line) => line.check_id === receipt.checkId)) {
+        const ts = clockFromMillisFn(deps.now ?? Date.now).iso();
+        append({ ...row, step: CODEQL_SUMMARY_WORDING_CAPTURED_STEP, ts });
+        note += ` — captured check ${receipt.checkId}'s summary verbatim`;
+      }
+      return { first: captures[0], escalated: rows.some((line) => line.step === CODEQL_SUMMARY_WORDING_ESCALATED_STEP) };
+    });
+    if (escalated) return `${note} — already escalated at this head`;
+    if (!first || !deps.readCodeqlWorkflowRuns) return note;
+    const run = codeqlRunCompletedAgain(await deps.readCodeqlWorkflowRuns(pr), pr.headSha,
+      Date.parse(String(first.ts)), Date.parse(receipt.completedAt ?? ""));
+    if (!run) return note;
+    const owner = pr.taskId && pr.taskId !== UNFILED_RUN_SENTINEL ? pr.taskId : "security-policy";
+    const reason = `CodeQL run ${run.id} completed again at ${pr.headSha.slice(0, 7)} of #${pr.prNumber}, and check ${receipt.checkId} ` +
+      "still has an unrecognised summary layout. Inspect the captured summary and update the parser. The security policy remains unknown.";
+    const claimed = await withReceipts((rows) => {
+      if (rows.some((line) => line.step === CODEQL_SUMMARY_WORDING_ESCALATED_STEP)) return false;
+      append({ ...row, step: CODEQL_SUMMARY_WORDING_ESCALATED_STEP, owner, reason, workflow_run_id: run.id,
+        workflow_run_attempt: run.run_attempt ?? null });
+      return true;
+    });
+    if (!claimed) return `${note} — already escalated at this head`;
+    note += ` — recorded the escalation to ${owner}`;
+    await deps.escalate({ ...pr, taskId: owner }, reason, { taskId: owner, prNumber: pr.prNumber, prUrl: pr.prUrl, question: reason, criterion: "",
+      reviewerRequirement: reason, specText: "", strikeHistory: pr.strikeHistory ?? [],
+      resolutions: [
+        { label: "update the CodeQL summary parser", detail: "Use the captured check receipt to reproduce GitHub's layout." },
+        { label: "verify a parser update", detail: "After parser support ships, re-run CodeQL at this head to refresh the policy status." },
+      ] });
+    return note;
+  } catch (error) {
+    const reason = String(error);
+    return `${note} — CodeQL summary observation did not finish (${reason})`;
+  }
 }
 
 /** W1-T13663 — this head's CodeQL runs read whole, none open now and none whose attempt BEGAN (created_at, or a re-run's
@@ -31754,7 +31840,8 @@ async function runSweepPinned(
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
           (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true)))) ||
         // W1-T12840: this pass read an open escalation at this head, so a person is already asked.
-        (blockerRow.blocker === "review-failed" && typeof extraDisposedFields?.open_escalation_hold_since === "string");
+        (blockerRow.blocker === "review-failed" && typeof extraDisposedFields?.open_escalation_hold_since === "string") ||
+        (disposition === "wait" && blockerRow.blocker === "security-unknown-hold" && codeqlSummaryWordingWait(pr));
       const stageStandDown = disposition === "stale" && acted ? "CLOSED" : standDownReason;
       await reportStuckStage(pr, blockerRow, repairStarted, stageStandDown, escalationHandled, shownReason);
     }
@@ -33978,6 +34065,7 @@ async function runSweepPinned(
         // W1-T11776: and a missing or unfinished CodeQL result, settled only once the decision allows the merge or blocks it.
         if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
           if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
+          else if (codeqlSummaryWordingWait(pr)) reason = await observeCodeqlSummaryWording(deps, pr, reason);
           else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
           else if (codeqlResultWait(pr)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
             (decision) => decision.mergeAllowed || decision.state === "blocked");
