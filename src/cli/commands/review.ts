@@ -324,11 +324,12 @@ const RECORD_ONLY_MARKED_STEPS = new Set(["review.semantic_incomplete", "review.
  * A claim without a row can be a takeover GitHub accepted before append. Handoff claims,
  * idempotent no-ops, lifecycle and outbox refusals follow their own paths. */
 export function pendingClaimHeldByAnotherRun(
-  result: { posted: boolean; reason?: string; lifecycle?: unknown; outbox?: unknown }, runId: string,
+  result: { posted: boolean; reason?: string; lifecycle?: unknown; outbox?: unknown; heldByRun?: string; claimUnverified?: true }, runId: string,
   ledger: ReadonlyArray<Record<string, unknown>>, headSha: string,
 ): string | undefined {
   if (result.posted || result.lifecycle !== undefined || result.outbox !== undefined) return undefined;
-  const holder = /\(owned by run ([^)]+)\)/.exec(result.reason ?? "")?.[1];
+  if (result.claimUnverified === true) return result.reason;
+  const holder = result.heldByRun ?? /\(owned by run ([^)]+)\)/.exec(result.reason ?? "")?.[1];
   if (holder === undefined || holder === runId || !REVIEWER_RUN_ID.test(holder)) return undefined;
   const newest = ledger.findLast((line) => line.run_id === holder && line.head_sha === headSha &&
     (line.step === "review.pending_posted" || (typeof line.step === "string" && REVIEW_RUN_SETTLED_STEPS.has(line.step))));
@@ -379,11 +380,9 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
   let claimed = false;
   let underDaemonsClaim = false;
   try {
-    // Read off the event loop: the default reader inside postReviewPending is synchronous, and the daemon runs this.
-    const status = await ghJsonAsync(combinedStatusRestArgs(owner, repo, headSha), undefined, undefined, { fresh: true });
     const claim = await postReviewPending({
       owner, repo, sha: headSha, taskId, runId, ledgerPath, prUrl, reviewInputDigest, reviewEngineRevision: REVIEW_ENGINE_REVISION,
-      fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), fetchStatus: () => status, standDownOnMovedHead: true,
+      fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), standDownOnMovedHead: true,
     });
     claimed = claim.posted;
     // W1-T12053: a kept verdict was posted or is still held, so nothing is left to re-check.
@@ -5475,6 +5474,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         : deps.fetchPendingStatus === undefined && isTestRunner() ? undefined
         : await readFreshStatusForClaim(owner, repo, view.headRefOid, readFresh);
       claimHeld ??= checkedStatus?.reason;
+      let initialStatus = checkedStatus;
       const claim = claimHeld !== undefined ? undefined : await postReviewPendingDep({
         owner,
         repo,
@@ -5490,7 +5490,11 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         standDownOnMovedHead: true,
         // The command's own start: a pass that arrives while the first GitHub read waits its turn is a fresh one.
         keepPassPosted: { sinceMs: noPassWhenChosen === true ? 0 : commandStartedAt, trusted: () => passRecordedOnGitHub(view.url, view.headRefOid, inputDigest, deps.readReviewEvidenceRecord) },
-        fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
+        fetchStatus: checkedStatus === undefined ? undefined : (args) => {
+          const bound = initialStatus;
+          initialStatus = undefined;
+          return bound === undefined ? readFresh(args) : bound.combined;
+        },
       });
       claimPosted = claim?.posted === true;
       if (claim?.outbox !== undefined) keptVerdict = claim;
