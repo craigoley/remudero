@@ -54,7 +54,7 @@ const COVERED_EXT_RE = /\.(ts|mjs|js|json|ya?ml|md)$/;
 /** Tracked, extension-covered files under `root` carrying at least one raw NUL byte, each paired
  *  with the byte offset of its first occurrence — the "name the offending path" half of the gate. */
 function rawNulViolations(root: string): { path: string; offset: number }[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8" });
+  const listing = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 1 << 28 });
   const tracked = listing.split("\0").filter(Boolean);
   const violations: { path: string; offset: number }[] = [];
   for (const rel of tracked) {
@@ -90,7 +90,7 @@ test("PROPERTY the five previously-blind sources are individually clean", () => 
     "test/property-parsers.test.ts",
   ];
   const stillTracked = new Set(
-    execFileSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\n").filter(Boolean),
+    execFileSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean),
   );
   for (const path of previouslyBlind) {
     assert.equal(stillTracked.has(path), true, `${path} is no longer tracked — update this test's list`);
@@ -106,7 +106,7 @@ test("PROPERTY the tracked attachment PNG still contains a NUL and still passes 
     "plan/feedback/attachments/fb-1784433603527-48134e/shot.png",
   ];
   const tracked = new Set(
-    execFileSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\n").filter(Boolean),
+    execFileSync("git", ["ls-files"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean),
   );
   for (const png of pngs) {
     assert.equal(tracked.has(png), true, `${png} is no longer tracked — update this test's PNG list`);
