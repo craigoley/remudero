@@ -3853,6 +3853,18 @@ export function readModelBodyKey(view: string, key = ""): string {
   return `${view}\u0000${key}`;
 }
 
+/** Keep the committed project keys available for warm qualification without exposing them in status responses. */
+function preparePublicStatus(entry: ReadModelBodyEntry, readinessChanged = false): void {
+  if (entry.view !== READ_MODEL_STATUS_VIEW) return;
+  const data = entry.body.data as { shadow?: ShadowReadiness[] } | undefined;
+  for (const readiness of data?.shadow ?? []) {
+    if (readiness.projectPages === undefined) continue;
+    delete readiness.projectPages;
+    readinessChanged = true;
+  }
+  if (readinessChanged) entry.etag = viewEtag(entry.view, entry.version, entry.body.stale, data);
+}
+
 /** Serve's side: warm bodies now, one worker on `start()`, respawned with back-off if it dies. */
 export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWorkerHandle {
   const clock = opts.clock ?? systemClock;
@@ -3886,7 +3898,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       readiness.ready = false;
       changed = true;
     }
-    if (changed) status.etag = viewEtag(status.view, status.version, status.body.stale, data);
+    preparePublicStatus(status, changed);
     return loaded;
   };
   const warm = loadWarmBodies();
@@ -4140,6 +4152,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
         opts.log?.("read_model.qualification_unknown", { view: INBOX_VIEW_NAME, reason: matches ? "population message arrived without its complete page batch" : "population message does not match configured scope or generation" });
       }
     } else if (msg.type === "body") {
+      preparePublicStatus(msg.entry);
       bodies.set(readModelBodyKey(msg.entry.view, msg.entry.key), msg.entry);
       posted.add(readModelBodyKey(msg.entry.view, msg.entry.key));
       for (const listener of bodyListeners) listener(msg.entry);

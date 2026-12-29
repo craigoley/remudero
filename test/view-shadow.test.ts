@@ -1044,6 +1044,11 @@ function projectTicker(t: TestCtx) {
       ticker.tick();
       return status.find(row => row.view === "projects")!;
     },
+    warmReadiness() {
+      const worker = createReadModelWorker({ stateDir, clock, instances: [{ name: "core", ledgerDir: stateDir }, { name: "site", ledgerDir: stateDir }] });
+      const data = worker.body("read-model")!.body.data as { shadow: ShadowReadiness[] };
+      return data.shadow.find(row => row.view === "projects")!;
+    },
     restart(names: string[]) {
       ticker.release();
       status = [];
@@ -1086,6 +1091,10 @@ test("W1-T19902 criterion 2: the worker still requires a committed project page 
   assert.equal(status.requiredSamples, 2 * 1440);
   assert.equal(status.ready, false);
   assert.match(status.reason, /project site/);
+  assert.deepEqual(status.projectPages, ["instance=core", "instance=site"]);
+  const warm = f.warmReadiness();
+  assert.equal(warm.reason, status.reason);
+  assert.equal(Object.hasOwn(warm, "projectPages"), false);
 
   f.restart(["core"]);
   const remaining = f.readiness();
