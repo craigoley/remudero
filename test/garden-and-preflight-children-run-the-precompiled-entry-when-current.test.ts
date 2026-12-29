@@ -34,6 +34,7 @@ const MARKER = "RUN-TASK-BUNDLE-RAN";
 const CAP = `--max-old-space-size=${GARDEN_CHILD_HEAP_LIMIT_MB}`;
 
 interface BuildModule {
+  WORKER_ENTRIES: readonly string[];
   OUT_DIR: string;
   buildChildEntries(opts: { root: string; entries: { name: string; source: string }[] }): Promise<unknown>;
 }
@@ -178,20 +179,22 @@ test("W1-T8778: each switched spawn ledgers its entry kind and reason", async ()
  * Makes `worker_threads.Worker` throw, counting every construction, for the span of `during`. The count is the
  * evidence: a pass that catches its own error would hide a throw, but it cannot hide having asked for a Worker.
  */
-async function withThrowingWorker<T>(during: () => Promise<T>): Promise<{ result: T; constructed: number }> {
+async function withThrowingWorker<T>(during: () => Promise<T>): Promise<{ result: T; constructed: number; urls: string[] }> {
   const cjs = createRequire(import.meta.url)("node:worker_threads") as { Worker: unknown };
   const original = cjs.Worker;
   let constructed = 0;
+  const urls: string[] = [];
   const mutable = cjs;
   mutable.Worker = class ThrowingWorker {
-    constructor() {
+    constructor(url: string | URL) {
       constructed++;
+      urls.push(String(url));
       throw new Error("W1-T8778: a verb switched to the precompiled entry started a worker");
     }
   };
   syncBuiltinESMExports();
   try {
-    return { result: await during(), constructed };
+    return { result: await during(), constructed, urls };
   } finally {
     mutable.Worker = original;
     syncBuiltinESMExports();
@@ -219,15 +222,23 @@ test("W1-T8778: every switched verb starts no self-URL worker", async (t) => {
   };
 
   const constructedBy: Record<string, number> = {};
+  let configAsked: string[] = [];
   for (const name of REGISTERED_GARDEN_NAMES) {
     const ran = await withThrowingWorker(async () => {
       const timeout = new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 30_000).unref());
       return await Promise.race([runRegisteredGardenPass(name, [], ctx).then(() => "ran", (e: unknown) => `threw: ${String((e as Error)?.message ?? e)}`), timeout]);
     });
     constructedBy[name] = ran.constructed;
+    if (name === "config") configAsked = ran.urls;
     assert.notEqual(ran.result, "timeout", `${name}: the pass must end for the proof to have seen all of it`);
   }
-  assert.deepEqual(Object.entries(constructedBy).filter(([, n]) => n > 0), [], "no registered garden pass asks for a Worker");
+  // Config measures on its own module's worker. A bundled process starts that one from the worker bundle its build
+  // made (bundledWorkerUrl, WORKER_ENTRIES), so it is no source a bundle would have to load. Nothing else may ask.
+  const configModule = "src/lib/config-gardener.ts";
+  const build = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as BuildModule;
+  assert.ok(build.WORKER_ENTRIES.includes(configModule), "the build makes a worker bundle for config's measurement");
+  assert.deepEqual([...new Set(configAsked)], [pathToFileURL(join(REPO_ROOT, configModule)).href], "config asks for its measurement worker only");
+  assert.deepEqual(Object.entries(constructedBy).filter(([name, n]) => n > 0 && name !== "config"), [], "no other registered garden pass asks for a Worker");
   assert.equal(Object.keys(constructedBy).length, REGISTERED_GARDEN_NAMES.length, "every registered garden was driven");
 
   // The fast preflight's own code path, every spawn faked so only run-task's in-process work runs.
@@ -252,7 +263,7 @@ test("W1-T8778: every switched verb starts no self-URL worker", async (t) => {
       return (error as Error).message.startsWith("W1-T8778") ? "threw" : "wrong error";
     }
   });
-  assert.deepEqual(control, { result: "threw", constructed: 1 });
+  assert.deepEqual(control, { result: "threw", constructed: 1, urls: ["0"] });
 });
 
 /** Run the REAL default `ledgerGateLog` in a child whose HOME holds a fixture config naming `root`. */

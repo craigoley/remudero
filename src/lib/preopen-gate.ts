@@ -22,7 +22,7 @@
  * A typecheck blocked by a build-info write can recover when the compiler exits successfully in the same sandbox.
  */
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -44,7 +44,7 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope } from "./untrusted-envelope.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
-import { RMD_TMP_PREFIX } from "./tmp.js";
+import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
 import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
@@ -950,7 +950,7 @@ export function defaultRunGate(
   const deadlineAt = startedAt + backstopMs;
   const harnessRoot = containment.harnessRoot ?? HARNESS_ROOT;
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}preopen-gate-home-`));
-  const cleanup = () => rmSync(home, { recursive: true, force: true });
+  const cleanup = () => dropGateHome(home);
   const run = (sandbox: GateContainment): Promise<GateRun> => {
     if (sandbox.mode !== "sandboxed") return Promise.resolve({ exitCode: null, error: `the gate could not be contained: ${sandbox.reason}`, containment: "unmeasured" });
     const summaryFile = join(home, GATE_SUMMARY_NAME);
