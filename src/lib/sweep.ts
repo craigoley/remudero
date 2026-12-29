@@ -41809,6 +41809,10 @@ function reviewerCodeAdmissionDue(pr: OpenPrView, policy: SweepPolicy, now: numb
   if (derived.reason === CONTRADICTORY_REASON && pr.checksState === "green" &&
       pr.requiredContextsUnreadable !== true && pr.isPlanFiling !== true && pr.isDraft !== true &&
       (pr.unmetCriteria?.length ?? 0) === 0) return true;
+  // The one re-run W1-T18106 asked for: a light pass picks its reviews before that remedy names one, as above.
+  if (disposition === "blocked-ambiguous" && isCappedArmEscalation(pr) && nothingFailedAt(pr) && pr.isPlanFiling !== true && pr.isDraft !== true) {
+    return nothingFailedRerun(pr, lines, reviewOutcomeKeyForPr(pr)) === "asked";
+  }
   if (disposition === "wait") return (pr as SweepPrView).requeuePendingUnreviewed === true;
   return disposition === "mergeable" && reviewerCodeRequeueStanding(pr, lines).queued;
 }
