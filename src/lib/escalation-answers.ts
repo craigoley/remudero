@@ -723,7 +723,7 @@ async function raiseRefusalAlarms(
   for (const row of history.sort((a, b) => String(a.ts ?? "").localeCompare(String(b.ts ?? "")))) observeRefusal(groups, row);
   const active = [...groups.values()].filter(group => group.alarm !== undefined);
   let open: OpenIssue[] = [];
-  if (groups.size > 0 || current.some(row => row.step === "escalation_answer.ignored" && row.reason !== "bot")) {
+  if (groups.size > 0 || current.some(row => row.step === "escalation_answer.ignored" && row.reason !== "bot" && row.reason !== "reaction-not-admin")) {
     try {
       if (!issues.listOpen) throw new Error("refusal alarm gateway cannot read open issues");
       open = await issues.listOpen("needs-human");
@@ -784,7 +784,7 @@ export const ESCALATION_ANSWER_HISTORY_SLICE: EscalationTriageSlice = {
 };
 
 /** W1-T19176: refusals no decision reads, so each origin is ledgered once. */
-const LEDGERED_ONCE_REASONS = new Set<unknown>(["bot", "fleet-authored", "fleet-acknowledgement-unattributed"]);
+const LEDGERED_ONCE_REASONS = new Set<unknown>(["bot", "fleet-authored", "fleet-acknowledgement-unattributed", "reaction-not-admin"]);
 
 /**
  * A {@link LEDGERED_ONCE_REASONS} refusal is read only for its origin ({@link rememberBotIgnored}); {@link observeRefusal}
@@ -984,6 +984,7 @@ export async function readEscalationAnswers(
         }
       }
       const adminReactions = new Set<EscalationIssueReaction>();
+      const adminReadRefused = new Set<EscalationIssueReaction>();
       const legacyAnswerAt = legacyReactionAnswers.get(`${taskId}:${issue.number}`);
       // W1-T19176: the old writer posted +1 after recording a reaction answer and kept neither its id nor its author,
       // so a +1 from then on may be the fleet's own, under any human login it once ran as.
@@ -999,7 +1000,9 @@ export async function readEscalationAnswers(
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
           if (isUnattributedAcknowledgement(reaction)) continue; // no permission read, no admin authority
           try {
-            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
+            const admin = await gateway.isRepoAdmin(reaction.authorLogin, issue.url);
+            if (admin === true) adminReactions.add(reaction);
+            else if (admin === false) adminReadRefused.add(reaction);
           } catch (error) {
             unreadable++;
             reactionPermissionFailures.push({
@@ -1077,6 +1080,23 @@ export async function readEscalationAnswers(
       for (const reaction of reactions) {
         const origin = `issue#${issue.number}:reaction:${reaction.id}`;
         const authority = adminReactions.has(reaction) ? "repository-admin" : undefined;
+        if (adminReadRefused.has(reaction)) {
+          ignored++;
+          if (botIgnored.has(origin)) continue;
+          rememberBotIgnored(botIgnored, origin);
+          writeLedger(deps.ledgerPath, {
+            run_id: runId,
+            task_id: taskId,
+            step: "escalation_answer.ignored",
+            origin,
+            author_login: reaction.authorLogin,
+            author_type: reaction.authorType,
+            issue_url: issue.url,
+            pass_id: passId,
+            reason: "reaction-not-admin",
+          });
+          continue;
+        }
         if (authority === undefined && reactionRefusal(reaction) !== undefined) continue;
         const answer = reactionAnswerText(reaction.content, issue.body ?? "");
         if (!answer) continue;

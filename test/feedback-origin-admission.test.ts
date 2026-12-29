@@ -488,9 +488,11 @@ test("W1-T7754 publication: the actual cross-root CLI forwards shadow context in
   const origin = gitRepo({ bare: true, kind: "crossroot-publication-origin" }), seed = gitRepo({ kind: "crossroot-publication-seed" });
   seed.addRemote("origin", origin.dir); seed.git("push", "--quiet", "origin", "main");
   const checkout = gitRepo({ cloneFrom: origin.dir, kind: "crossroot-publication-checkout" });
-  const root = tmpRoot(), f = sourceFixture(), state = tmpRoot();
+  const root = mkdtempSync(join(tmpdir(), "rmd-feedback-origin-")), f = sourceFixture(), state = tmpRoot();
   const config = { root: state, claudeBin: "/unused", contributorAdmission: f.settings };
-  writeFileSync(join(root, "plan/feedback/fb-crossroot.yaml"), stringifyYaml({ id: "fb-crossroot", ts: new Date(NOW).toISOString(),
+  const crossrootFeedbackDir = join(root, "plan", "feedback");
+  mkdirSync(crossrootFeedbackDir, { recursive: true });
+  writeFileSync(join(crossrootFeedbackDir, "fb-crossroot.yaml"), stringifyYaml({ id: "fb-crossroot", ts: new Date(NOW).toISOString(),
     raw: "private source", origin: "issue#4", status: "new", attachments: [], contribution: { subject: f.subject } }));
   const result = await withLiveWritesAllowed(() => feedbackReconcileCommand(["--root", `source=${root}`, "--checkout", checkout.dir, "--apply"], config,
     args => { if (args[0] === "pr" && args[1] === "list") return "[]";

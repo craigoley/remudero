@@ -17,9 +17,16 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const requireFromHere = createRequire(import.meta.url);
 const build = requireFromHere(join(REPO_ROOT, "scripts", "build-child-entries.mjs")) as {
   CHILD_ENTRIES: readonly { name: string; source: string }[];
+  WORKER_ENTRIES: readonly string[];
   OUT_DIR: string;
-  buildChildEntries(options: { outDir: string; layoutDir: string; workers: string[] }): Promise<{
+  buildChildEntries(options: {
+    outDir: string;
+    layoutDir: string;
+    entries?: { name: string; source: string }[];
+    workers: string[];
+  }): Promise<{
     entries: { name: string; bundle: string }[];
+    workers: { module: string; bundle: string }[];
   }>;
 };
 const esbuild = requireFromHere("esbuild") as typeof import("esbuild");
@@ -229,6 +236,26 @@ test("W1-T16054 criterion 2: data paths and absolute URLs pass, as does every ch
     assert.equal(exempted, 0, "no bundle carries a createRequire() load of a TypeScript source, exempt or not");
   } finally {
     rmSync(outdir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19676 criterion 1: every declared worker bundle passes the same census", async (t) => {
+  assert.ok(build.WORKER_ENTRIES.length > 0, "the build script names its worker entries");
+  const outdir = mkdtempSync(join(tmpdir(), "rmd-worker-specifiers-"));
+  t.after(() => rmSync(outdir, { recursive: true, force: true }));
+  const manifest = await build.buildChildEntries({
+    outDir: outdir,
+    layoutDir: build.OUT_DIR,
+    entries: [],
+    workers: [...build.WORKER_ENTRIES],
+  });
+  assert.deepEqual(manifest.workers.map((worker) => worker.module), build.WORKER_ENTRIES);
+  for (const worker of manifest.workers) {
+    const text = readFileSync(join(outdir, worker.bundle), "utf8");
+    assert.ok(text.length > 0, `${worker.module} bundled`);
+    assert.deepEqual(computedRelativeImports(text), [], `${worker.module}'s bundle has computed relative imports`);
+    assert.deepEqual(censusTypeScriptRequires(text), { refused: [], exempted: [] },
+      `${worker.module}'s bundle requires TypeScript source`);
   }
 });
 

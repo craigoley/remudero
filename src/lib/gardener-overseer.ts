@@ -1,7 +1,8 @@
+import { QUIET_FAILURE_LINE, quietFailureEscalation, quietFailureText, readQuietFailures } from "./gardener-quiet-failures.js";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { measuredRemedies, type MeasuredRemedy } from "./after-check.js";
+import { measuredRemedies, mostlyLeftOut, outsideCauses, spansLeftOut, type MeasuredRemedy, type OutsideCause } from "./after-check.js";
 import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, ciFrictionRemedyEffect, isDocOnlyRemedy, isPreopenCause, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { compareWithUntouched, type UntouchedComparison } from "./remedy-effect.js";
@@ -67,6 +68,7 @@ export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
  *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
 export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+const OVERSEER_LINE_PATTERN = new RegExp(`${OVERSEER_STEP_PATTERN.source}|${QUIET_FAILURE_LINE}`);
 
 /** W1-T18785: every field a pass reads of a row, beside the two price lists. The rows of 14 days were 367 MB of text on
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
@@ -111,6 +113,8 @@ export function overseerRowCut(): (row: Row) => Row {
     const kept = cut(row, OVERSEER_ROW_FIELDS);
     const said = passErrorLine(row.stderr);
     if (said !== undefined) kept.stderr = said;
+    const quiet = isRecord(row.gardener_origin) ? quietFailureText(row) : undefined;
+    if (quiet !== undefined) kept.quiet = { same: once(quiet.same), shown: once(quiet.shown) };
     for (const list of ["ladder", "priced"]) {
       if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
       else if (row[list] !== undefined) kept[list] = row[list];
@@ -294,6 +298,12 @@ interface IssuedVerdict {
   sequence?: number;
 }
 
+interface QuietFailureEpisode {
+  since: string;
+  foundAt: string;
+  issueUrl: string | null;
+}
+
 interface FilingClassEpisode {
   since: string;
   blockedAt: string;
@@ -312,6 +322,8 @@ export interface OverseerState {
   filingClasses?: Record<string, FilingClassEpisode>;
   /** W1-T19132: the one open finding about measurement runs that do not finish, and the lost runs it last told. */
   measurementRun?: { since: string; runs: number; issueUrl: string | null };
+  /** W1-T19801: each step that fails in every pass of a passing gardener, by gardener and step, until a pass goes without it. */
+  quietFailures?: Record<string, Record<string, QuietFailureEpisode>>;
   lastScorecardAt?: string;
   nextVerdictSequence?: number;
   pendingTelemetry?: Array<{ step: string; extra: Record<string, unknown> }>;
@@ -377,6 +389,8 @@ function readOverseerState(path: string): OverseerState {
       (c.issueUrl !== null && typeof c.issueUrl !== "string")))) ||
     (parsed.measurementRun !== undefined && (!isRecord(parsed.measurementRun) || !isDate(parsed.measurementRun.since) ||
       !isCount(parsed.measurementRun.runs) || (parsed.measurementRun.issueUrl !== null && typeof parsed.measurementRun.issueUrl !== "string"))) ||
+    (parsed.quietFailures !== undefined && (!isRecord(parsed.quietFailures) || Object.values(parsed.quietFailures).some((steps) => !isRecord(steps) ||
+      Object.values(steps).some((c) => !isRecord(c) || !isDate(c.since) || !isDate(c.foundAt) || (c.issueUrl !== null && typeof c.issueUrl !== "string"))))) ||
     (parsed.pendingTelemetry !== undefined && (!Array.isArray(parsed.pendingTelemetry) || parsed.pendingTelemetry.some((t: unknown) => !isRecord(t) || typeof t.step !== "string" || !isRecord(t.extra)))) ||
     Object.values(parsed.prs).some((p) => !isRecord(p) || typeof p.gardener !== "string" || typeof p.actionClass !== "string" ||
       typeof p.url !== "string" || !isDate(p.openedAt) || (p.info !== undefined &&
@@ -967,6 +981,38 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     recordTelemetry(`${OVERSEER_NAME}.filing_class_blocked`, { check, gardens, refusals: c.refusals, first_refusal_at: since, issue_url: issueUrl });
   }
 
+  // W1-T19801: a step that fails in every pass of a gardener whose passes succeed is one finding per gardener and step. It is
+  // told once, and the first complete pass that goes without the row closes it.
+  state.quietFailures ??= {};
+  const quiet = readQuietFailures(rows, (step) => step.endsWith(".pass") || classifyGardenerStep(step)?.kind === "pass",
+    (step) => classifyGardenerStep(step) !== undefined);
+  for (const [gardener, steps] of Object.entries(state.quietFailures)) {
+    for (const [step, episode] of Object.entries(steps)) {
+      if (!quiet.recovered(gardener, step)) continue;
+      if (episode.issueUrl !== null && deps.closeIssue) {
+        if (closedThisPass) continue;
+        closedThisPass = true;
+        try {
+          deps.closeIssue(episode.issueUrl, `The ${gardener} gardener finished a pass without \`${step}\`. Closing automatically; a relapse opens its own issue.`);
+        } catch (error) {
+          deps.log(`${OVERSEER_NAME}.clear_failed`, { gardener, step_name: step, issue_url: episode.issueUrl, error: String((error as Error)?.message ?? error) });
+          continue;
+        }
+      }
+      delete steps[step];
+      recordTelemetry(`${OVERSEER_NAME}.quiet_failure_cleared`, { gardener, step_name: step, since: episode.since, issue_url: episode.issueUrl });
+    }
+    if (Object.keys(steps).length === 0) delete state.quietFailures[gardener];
+  }
+  for (const failure of quiet.findings) {
+    const steps = (state.quietFailures[failure.gardener] ??= {});
+    if (steps[failure.step] !== undefined) continue;
+    const issueUrl = deps.escalate?.(quietFailureEscalation(failure)) ?? null;
+    const since = fixedClock(failure.since).iso();
+    steps[failure.step] = { since, foundAt: clock.iso(), issueUrl };
+    recordTelemetry(`${OVERSEER_NAME}.quiet_failure`, { gardener: failure.gardener, step_name: failure.step, passes: failure.passes, since, said: failure.texts.slice(0, 5), issue_url: issueUrl });
+  }
+
   // W1-T19132: the measurement run is no garden, so nothing here can heal it: one finding, told again when another run is
   // lost (the escalation's own dedup keeps that on the open issue), closed by the first run that finishes.
   const measured = deps.measurementRuns?.();
@@ -1249,6 +1295,7 @@ export function ciFrictionEffectReading(
   rounds: () => readonly RemedyRound[],
   nowMs: number,
   remedies: () => readonly CiFrictionRemedyTask[] = () => [],
+  outside: () => readonly OutsideCause[] = () => [],
 ): EffectReading | undefined {
   if (pr.gardener !== "ci-friction") return undefined;
   const filing = rows.find((r) => r.step === "ci-friction.scorecard" && r.pr_url === pr.url);
@@ -1261,9 +1308,14 @@ export function ciFrictionEffectReading(
   if (isDocOnlyRemedy(remedy)) {
     return { before: 0, after: 0, se: 0, verdict: "debit", taskId: remedy.id, reason: `${remedy.id} was built as a docs-only record, which changes no code path` };
   }
-  const effect = ciFrictionRemedyEffect(rounds(), parsed.key, mergedAtMs, nowMs);
+  // W1-T19792: rounds in hours with a known outside cause are left out for every cause alike.
+  const spans = spansLeftOut(outside(), (affects) => parseCiFrictionOrigin(affects)?.key === parsed.key, remedy.id);
+  const span = Math.min(Math.max(0, nowMs - mergedAtMs), CI_FRICTION_EFFECT_MAX_WINDOW_MS);
+  if (mostlyLeftOut(spans, mergedAtMs - span, mergedAtMs) || mostlyLeftOut(spans, nowMs - span, nowMs)) return undefined;
+  const counted = spans.length === 0 ? rounds() : rounds().filter((r) => !spans.some((s) => Date.parse(r.at ?? "") >= s.fromMs && Date.parse(r.at ?? "") < s.toMs));
+  const effect = ciFrictionRemedyEffect(counted, parsed.key, mergedAtMs, nowMs);
   if (effect.verdict !== "credit" && effect.verdict !== "debit") return undefined;
-  const untouched = effect.verdict === "credit" ? untouchedRounds(rounds(), parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
+  const untouched = effect.verdict === "credit" ? untouchedRounds(counted, parsed.key, mergedAtMs, nowMs, remedies()) : undefined;
   const matched = untouched?.verdict === "debit";
   const share = (w: { k: number; n: number }) => (w.n > 0 ? w.k / w.n : 0);
   return { before: share(effect.before), after: share(effect.after), se: 0, verdict: matched ? "debit" : effect.verdict, taskId: remedy.id,
@@ -1375,7 +1427,7 @@ export function productionGardenerOverseerPorts(opts: {
     readRows: () => {
       const since = fixedClock(clock.now() - OVERSEER_LEDGER_WINDOW_MS).iso();
       const held = cutLedgerRows(overseerRowCut());
-      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_STEP_PATTERN,
+      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_LINE_PATTERN,
         rotationWindowMs: OVERSEER_LEDGER_WINDOW_MS, minRotations: 2, refuseIncomplete: true });
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
       return held.rows;
@@ -1410,7 +1462,7 @@ export function productionGardenerOverseerPorts(opts: {
         return undefined;
       }
     },
-    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce),
+    effectReading: (pr, rows) => ciFrictionEffectReading(pr, rows, remedyFor, roundsOnce, clock.now(), remediesOnce, () => outsideCauses(opts.stateDir)),
     measuredRemedies: () => measuredRemedies(opts.stateDir, fixedClock(clock.now() - REMEDY_VERDICT_DAYS * DAY_MS).iso().slice(0, 10))
       .flatMap((remedy) => (remedy.origin.startsWith("scout:") ? [{ ...remedy, gardener: "scout", actionClass: SCOUT_FILING }] : [])),
     closeIssue: opts.closeIssue ?? ((url, comment) => {

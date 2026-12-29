@@ -5,6 +5,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { bodyCreditedMerges, CI_FRICTION_PAYBACK_MS, ciFrictionRecordVerdict, ciFrictionRemedyCostFloor, type CiFrictionMergedPr, ciFrictionRecencyWeight, gitCiFrictionOwnerSearch, isCiFrictionTestFile, type CiFrictionPlanState } from "./ci-friction-gardener.js";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_EFFECT_SETTLE_WINDOW_MS, CI_FRICTION_ESCALATE_RUNG, type CiFrictionRemedyTask, type OwnerSearch, type RemedyEffect } from "./ci-friction-remedy.js";
+import { mostlyLeftOut, outsideCauses, outsideSpans, spansLeftOut, type OutsideCause } from "./after-check.js";
 import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
 import { compareWithUntouched, measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS, runBranchTaskId, type HoursCharge, type UntouchedComparison } from "./remedy-effect.js";
@@ -56,6 +57,8 @@ export interface Inventory {
   remedies?: { taskId: string; key: string; mergedAt?: string }[];
   /** W1-T19791: cost older than this ladder prices, which only {@link ladderResults} counts. */
   earlierCharges?: (HoursCharge & { hours: number })[];
+  /** W1-T19795: the results of the remedies whose cause has its own rules, which are not in `remedies`. */
+  ruledResults?: LadderResult[];
 }
 /** W1-T12548: why the ladder cannot file this draft in this pass, or undefined when it can. */
 export type LadderFileable = (action: FlowAction) => string | undefined;
@@ -69,6 +72,18 @@ export interface FlowGardenSources {
   draftShard?: (action: FlowAction, taskId: string) => string;
   escalate?: (escalation: Escalation) => string | null;
   admission?: AdmissionFlowInput;
+}
+
+/** W1-T19795: what a ladder does differently for one kind of cause. A cause without rules keeps the ladder's own way. */
+export interface CauseRules {
+  /** The module the remedy of this rung starts from; no text search runs. */
+  ownerFile?: (rung: number) => string | undefined;
+  /** Why this cause is a question for the operator, never a task. */
+  question?: string;
+  /** What the remedy's builder does first, and what the remedy may not do. */
+  task: string;
+  /** How its effect is measured, in place of the share of PR-hours. */
+  measuredBy: string;
 }
 
 /**
@@ -105,6 +120,10 @@ export interface LadderKind {
   rowFields?: Readonly<Record<string, readonly string[]>>;
   /** W1-T17728: the class a stored origin's key belongs to today, so a remedy filed under an older key keeps its class. */
   classKey?: (key: string) => string;
+  /** W1-T19795: a cause with its own rules, or undefined. */
+  causeRules?: (key: string) => CauseRules | undefined;
+  /** W1-T19795: the effect of a remedy whose cause has rules; the ladder's scorecard results leave such a remedy out. */
+  effectOf?: (key: string, mergedMs: number, nowMs: number) => RemedyEffect;
 }
 
 function flowCauseLabel(cause: string): string {
@@ -219,6 +238,16 @@ export function recordAdmissionFlowProposal(deps: GardenerDeps, action: FlowActi
 const originOf = (kind: LadderKind, key: string, rung: number) => `${kind.prefix}:${key}${rung > 1 ? `#r${rung}` : ""}`;
 const parseOrigin = (kind: LadderKind, origin: string) =>
   new RegExp(`^${kind.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:(.+?)(?:#r(\\d+))?$`).exec(origin);
+/** The cause and the rung that a filing's origin names, under the key this ladder prices the cause by today. */
+function classifiedOrigin(kind: LadderKind, origin: unknown) {
+  const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
+  if (!parsed) return;
+  // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
+  const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
+  const key = kind.classKey?.(settled) ?? settled;
+  const rung = Number(parsed[2] ?? 1);
+  return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
+}
 
 // The round suffix follows either run id. Stored origins can already have the old SHA and number placeholders.
 const FIX_RUN = /\b(?:DAEMON-(?:\d+\b|<sha>)|work-fix-dispatch-(?:[\w-]+?-(?:<sha>|<n>)-(?:[a-f0-9]{4}\b|<n>)|\w+(?:-\w+)*))(?::(?:\d+|<n>):(?:\d+\b|<sha>|<n>))?/g;
@@ -633,13 +662,20 @@ function hoursByCause(charges: readonly (HoursCharge & { hours?: number })[], fr
   return hours;
 }
 
+/** W1-T19792: a charge as the time it lasted and, apart from it, the hours priced on top, so that cutting the time moves neither. */
+function heldAndPriced(c: HoursCharge & { hours?: number }): Array<HoursCharge & { hours?: number }> {
+  const lasted = (c.end - c.start) / 3_600_000, priced = (c.hours ?? 0) - lasted;
+  return [{ key: c.key, start: c.start, end: c.end }, ...(priced > 0 ? [{ key: c.key, start: c.start, end: c.start, hours: priced }] : [])];
+}
+
 /**
  * W1-T19791: a merged remedy's cause over the week before its merge and the week after it is live, beside every cause that
  * no remedy merged for between those two weeks' ends. A second remedy of the same cause in that time leaves both unmeasured.
  * A remedy is measured for a week after its windows end, so its verdict does not move with later weeks. A cause that is
  * gone still counts: that is the best result, and the ladder no longer lists it.
  */
-export function ladderResults(charges: readonly (HoursCharge & { hours?: number })[], remedies: readonly { taskId: string; key: string; mergedAt?: string }[], now: number): LadderResult[] {
+export function ladderResults(charges: readonly (HoursCharge & { hours?: number })[], remedies: readonly { taskId: string; key: string; mergedAt?: string }[], now: number,
+  leftOut: (key: string, taskId: string) => readonly OutsideCause[] = () => []): LadderResult[] {
   const span = CI_FRICTION_EFFECT_SETTLE_WINDOW_MS;
   const merged = remedies.flatMap(r => {
     const at = Date.parse(r.mergedAt ?? "");
@@ -651,7 +687,11 @@ export function ladderResults(charges: readonly (HoursCharge & { hours?: number 
     const near = merged.filter(o => o.taskId !== taskId && o.at > at - span && o.at < due);
     if (near.some(o => o.key === key)) return [];
     const aimedAt = new Set([key, ...near.map(o => o.key)]);
-    const before = hoursByCause(charges, at - span, at), after = hoursByCause(charges, live, due);
+    // W1-T19792: hours with a known outside cause are left out for every cause alike.
+    const spans = leftOut(key, taskId);
+    if (mostlyLeftOut(spans, at - span, at) || mostlyLeftOut(spans, live, due)) return [];
+    const measured = outsideSpans(spans.length === 0 ? charges : charges.flatMap(heldAndPriced), spans);
+    const before = hoursByCause(measured, at - span, at), after = hoursByCause(measured, live, due);
     const costs = (cause: string) => ({ before: before.get(cause) ?? 0, after: after.get(cause) ?? 0 });
     return [{ task_id: taskId, cause: key, ...compareWithUntouched(costs(key), [...before.keys()].filter(k => !aimedAt.has(k)).map(costs)) }];
   });
@@ -677,15 +717,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
   const costs = ordinaryFlow ? flowCostFloor(eligible, records, tasks, now) : undefined;
   const ladder: Inventory["ladder"] = [];
   let next: FlowAction | undefined;
-  const classifyOrigin = (origin: unknown) => {
-    const parsed = typeof origin === "string" ? parseOrigin(kind, origin) : undefined;
-    if (!parsed) return;
-    // Admission uses typed, opaque keys. Free-text origins have already passed the original classifier.
-    const settled = kind.shadowAdmission ? parsed[1]! : volatileReasonValues(parsed[1]!);
-    const key = kind.classKey?.(settled) ?? settled;
-    const rung = Number(parsed[2] ?? 1);
-    return { key, rung, origin: originOf(kind, key, rung), lineage: parsed[1]! };
-  };
+  const classifyOrigin = (origin: unknown) => classifiedOrigin(kind, origin);
   const siblings = tasks.flatMap(task => {
     const classified = classifyOrigin(task.origin);
     return classified ? [{ task, ...classified }] : [];
@@ -716,6 +748,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     let effect: RemedyEffect | undefined;
     let prior: Prior | undefined;
     let unverifiable: string | undefined;
+    const rules = kind.causeRules?.(price.key);
     const openSibling = mine.some(({ task }) => !task.retired && !task.mergedAt);
     if (openSibling) state = "in_progress";
     else if (top?.retired && !top.mergedAt) {
@@ -731,6 +764,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
         // W1-T9060: ONE measurement for every ladder. An `unmeasurable` effect is never `resolved`: it keeps measuring, and
         // once the after-window is full it escalates "effect unverifiable" to a person.
         effect = kind.shadowAdmission ? admissionEffect(records, price.key, merge, now)
+          : rules && kind.effectOf ? kind.effectOf(price.key, merge, now)
           : measureRemedy({ id: top.id, origin: originOf(kind, price.key, rung) }, prHoursMetric(kind.name, kind.prefix, charges), merge, now).effect;
         const afterFull = now - merge >= CI_FRICTION_EFFECT_MAX_WINDOW_MS;
         state = effect.verdict === "credit" ? "resolved" : effect.verdict === "debit" ? "draft" : "measuring";
@@ -745,6 +779,7 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     if (receipts.has(origin) && !mine.some(t => t.origin === origin)) state = "in_progress";
     if (!openSibling && escalated.has(origin)) state = "escalated";
     if (state === "draft" && rung >= (kind.shadowAdmission ? 2 : CI_FRICTION_ESCALATE_RUNG)) state = "escalate";
+    if (state === "draft" && rules?.question !== undefined) state = "escalate";
     if ((state === "draft" || state === "escalate") && costs?.below(price.key)) state = "below_cost";
     const causeEpisodes = !next && (state === "draft" || state === "escalate") ? eligible.filter(e => e.key === price.key) : undefined;
     const action: FlowAction | undefined = causeEpisodes ? {
@@ -752,12 +787,12 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
       charges: causeEpisodes.flatMap(e => e.charges),
       ...(ordinaryFlow ? { eligibilityCounts: flowEligibilityCounts(causeEpisodes) } : {}),
       population: candidates.map(p => p.hours), reason: `${price.key} cost ${price.hours.toFixed(2)} PR-hours; owner ${price.owners.join(", ")}`,
-      ...(state === "escalate" ? { escalation: unverifiable ?? `${rung - 1} remedy rungs did not reduce the share of PR-hours` } : {}) } : undefined;
+      ...(state === "escalate" ? { escalation: rules?.question ?? unverifiable ?? `${rung - 1} remedy rungs did not reduce the share of PR-hours` } : {}) } : undefined;
     const skipped = action && state === "draft" ? fileable?.(action) : undefined;
     ladder.push({ cause: price.key, state: skipped === undefined ? state : "skipped", rung, effect, ...(skipped === undefined ? {} : { reason: skipped }) });
     if (action && skipped === undefined) next = action;
   }
-  const remedies = siblings.map(({ task, key }) => ({ taskId: task.id, key, mergedAt: task.mergedAt }));
+  const remedies = siblings.filter(({ key }) => kind.causeRules?.(key) === undefined).map(({ task, key }) => ({ taskId: task.id, key, mergedAt: task.mergedAt }));
   return { episodes, charges, priced, candidates, ladder, next, remedies, ...(costs ? { costFloor: costs.floor } : {}) };
 }
 
@@ -800,6 +835,11 @@ function hitsOutsideTestPaths(text: string, term: string): number {
 
 /** The owner choice, factored out of {@link draftShard} so a ladder can read the owner file before it drafts. */
 function chooseOwner(action: FlowAction, search: OwnerSearch, kind: LadderKind): { owner?: { file: string; line: string }; files: { file: string; hits: number }[] } {
+  const named = kind.causeRules?.(action.price.key)?.ownerFile?.(action.rung);
+  if (named !== undefined) {
+    if (!search.fileExists(named)) throw new Error(`${kind.stem} gardener: no source owner found for ${action.price.key}: ${named} is gone`);
+    return { files: [{ file: named, hits: 0 }] };
+  }
   const [blocker, ...reason] = action.price.key.split(":");
   // W1-T18469: a rule suite's owner is the code it checks. Its name in a text search finds lists of suites instead.
   const suite = ruleSuiteOfCause(action.price.key);
@@ -851,6 +891,7 @@ export function draftShard(action: FlowAction, taskId: string, search: OwnerSear
   const { owner, files } = chooseOwner(action, search, kind);
   const stem = slug(flowCauseLabel(action.price.key), 80);
   const testPath = newTestPath(`${kind.stem}-${stem}`, [files[0]!.file], "flow-remedy-gardener");
+  const rules = kind.causeRules?.(action.price.key);
   const evidence = new Map<number, { hours: number; reason: string }>();
   for (const c of action.charges) {
     const prior = evidence.get(c.pr);
@@ -866,13 +907,13 @@ export function draftShard(action: FlowAction, taskId: string, search: OwnerSear
       claim: `a PR held by a blocker other than ${flowCauseLabel(action.price.key)} is still held after the change`,
       proof: `grep: test("${taskId}: ${kind.stem}-${stem} leaves other blockers held" in ${testPath}`,
       guard: true }] }, // W1-T14924: preserves every other blocker's hold
-    note: `Filed by ${kind.stem} at rung ${action.rung}; measure the cause's share of PR-hours after the build merges.`,
-    rationale: [action.reason, kind.ownerLine(action),
+    note: `Filed by ${kind.stem} at rung ${action.rung}; ${rules ? rules.measuredBy : "measure the cause's share of PR-hours after the build merges."}`,
+    rationale: [action.reason, kind.ownerLine(action), ...(rules ? [rules.task] : []),
       `Source owner: ${owner?.line ?? files[0]!.file}. Top five PRs by observed hours, with original blocker reasons:`,
-      ...[...evidence].sort((a, b) => b[1].hours - a[1].hours || a[0] - b[0]).slice(0, 5)
+      ...[...evidence].sort((a, b) => b[1].hours - a[1].hours || (rules ? b[0] - a[0] : a[0] - b[0])).slice(0, 5)
         .map(([pr, e]) => kind.evidenceLine(pr, e.hours, e.reason)),
       ...(action.prior ? [`Previous remedy ${action.prior.task.id}: ${action.prior.task.files.join(", ")}; ${action.prior.effect?.reason}. Take a structurally different remedy.`] : []),
-      "Effect compares this cause's share of total PR-hours in equal windows before and after its build merge; a debit reopens one rung up.",
+      rules?.measuredBy ?? "Effect compares this cause's share of total PR-hours in equal windows before and after its build merge; a debit reopens one rung up.",
     ],
   }).text;
 }
@@ -938,7 +979,8 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     fingerprint: inv => `${inv.candidates.map(p => `${p.key}:${p.hours}`).join(",")}|${inv.next?.origin ?? ""}`,
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
-      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now());
+      const outside = outsideCauses(deps.stateDir);
+      const results = [...ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now(), (key, taskId) => spansLeftOut(outside, affects => classifiedOrigin(kind, affects)?.key === key, taskId)), ...inv.ruledResults ?? []];
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
         priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),
