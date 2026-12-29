@@ -998,14 +998,16 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "host_resource.clone_gc_disabled",
     meaning:
-      "The install clone's .git/gc.log has stayed with the same reason across beats that span 30 minutes, so " +
-      "automatic gc does not run. One escalation was raised. `since` is the beat that first showed the reason.",
+      "A gc_tree_ row reported a persistent .git/gc.log with the same reason for 30 minutes. One escalation was raised for `tree`. " +
+      "Beats without gc_tree_ rows use gc_verdict and report `install_dir`. `since` is the beat that started the timer for this reason.",
     writer: ["observeCloneHealth"],
     outcomes: ["raised"],
   },
   {
     step: "host_resource.clone_gc_recovered",
-    meaning: "A beat read gc_verdict=ok after a gc.log escalation was raised. The episode ends.",
+    meaning:
+      "A known gc_tree_ row showed no persistent gc.log, ending the episode for `tree`. On beats without gc_tree_ rows, " +
+      "gc_verdict=ok ends an escalated install-clone episode and reports `install_dir`.",
     writer: ["observeCloneHealth"],
     outcomes: ["recovered"],
   },
