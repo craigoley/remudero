@@ -18,7 +18,7 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { RmdError } from "./errors.js";
 import { inboxGardenerMode } from "./inbox-retirement.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir, setPriority as osSetPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -401,12 +401,14 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
  * ADAPTIVE PACING for a garden whose result depends on something no cheap local probe can see (GitHub's CI
  * runs, a model's verdicts). Each pass records whether it found anything new. While passes keep finding
  * nothing, the garden waits half its quiet span before the next one, so the wait grows with the
- * quiet and has no fixed ceiling, and a pass that finds something snaps it back to every poll. A cheap
+ * quiet, up to {@link GARDEN_LONGEST_WAIT_MS}, and a pass that finds something snaps it back to every poll. A cheap
  * `inputs` stamp (a commit, a file's mtime) snaps it back without waiting for a pass at all.
  * OBSERVED 2026-10-09 on the fleet host: selector-shadow passed 42 times an hour (about 35 s each), and 5
  * of them saw a new CI run; machine-judge passed 43 times an hour and ledgered nothing at all.
  */
 export const GARDEN_QUIET_BACKOFF_DIVISOR = 2;
+/** Operator ruling 2026-12-28: gardeners set their own pace, and none of them waits longer than this. */
+export const GARDEN_LONGEST_WAIT_MS = 6 * 60 * 60_000;
 
 export interface GardenPacing {
   lastPassAt: string;
@@ -436,11 +438,16 @@ export function readGardenPacing(stateDir: string, name: PacedGardenName, reposi
   }
 }
 
+/** How long a paced garden waits after its last pass: half its quiet span, and never more than the operator allows. */
+export function gardenQuietWaitMs(pacing: GardenPacing): number {
+  const quiet = Math.max(0, Date.parse(pacing.lastPassAt) - Date.parse(pacing.lastNewAt));
+  return Math.min(quiet / GARDEN_QUIET_BACKOFF_DIVISOR, GARDEN_LONGEST_WAIT_MS);
+}
+
 /** Whether the paced garden is due: no record, changed inputs, or half its quiet span has passed. */
 function gardenQuietSpanDue(pacing: GardenPacing, clock: Clock): boolean {
   const last = Date.parse(pacing.lastPassAt); // expiring-fixture: exempt -- written by recordGardenPacing from the injected clock; tests derive it from that clock.
-  const quiet = Math.max(0, last - Date.parse(pacing.lastNewAt));
-  return clock.now() - last >= quiet / GARDEN_QUIET_BACKOFF_DIVISOR;
+  return clock.now() - last >= gardenQuietWaitMs(pacing);
 }
 
 export function gardenPacingDue(stateDir: string, name: RegisteredGardenName, opts: { clock?: Clock; inputs?: () => string; repository?: string } = {}): boolean {
@@ -476,6 +483,54 @@ export function recordGardenPacing(stateDir: string, name: PacedGardenName, foun
   const pacing: GardenPacing = { lastPassAt: at, lastNewAt: found || prior === undefined ? at : prior.lastNewAt,
     ...(opts.inputs === undefined ? {} : { inputs: opts.inputs }) };
   writeAtomic(gardenPacingPath(stateDir, name, opts.repository), JSON.stringify(pacing) + "\n");
+}
+
+/** W1-T19794: the gardens that keep their own pace: a pass that finds nothing new makes the next one wait longer, also when
+ *  main moved. Operator ruling 2026-12-28; stuck-state, host-resource and gate stay out of it by the same ruling. These four
+ *  were chosen by replaying their recorded passes; plan, backlog, redesign and machine-judge stay out, since tasks wait on them. */
+export const OWN_PACE_GARDENS: ReadonlySet<RegisteredGardenName> = new Set<RegisteredGardenName>(["ci-friction", "hot-file", "config", "scout"]);
+
+/** Rows a pass writes whether or not it learned anything. A row that is not listed counts as a finding, so a new one never
+ *  slows its garden down unseen. */
+const ROUTINE_GARDEN_ROWS: ReadonlySet<string> = new Set([
+  "github_app.token_refreshed", "run_child.main_thread_cpu",
+  "ci-friction.stage", "ci-friction.own_red_dropped", "ci-friction.own_red_unread", "ci-friction.pass", "ci-friction.plan_destination",
+  "config.mount_recommendations_unread", "config.randomised_recommendations_unread",
+  "scout.repeats_read",
+]);
+
+/** Whether a row says its pass found something new. A scorecard is written by every pass, so it counts only with a filing,
+ *  or with one that was refused or failed and has to be tried again. */
+export function gardenRowIsFinding(step: string, row: Record<string, unknown> = {}): boolean {
+  if (!step.endsWith(".scorecard")) return !ROUTINE_GARDEN_ROWS.has(step);
+  return typeof row.pr_url === "string" || [row.waiting, row.filing_failed, row.landing_refused, row.mint_timed_out].some((told) => told !== undefined);
+}
+
+/** W1-T19794: the switch that gives every garden, or with `-<name>` one garden, the pace its inputs alone set. */
+export const GARDEN_OWN_PACE_OFF = "GARDEN_OWN_PACE_OFF";
+
+/** Whether `name` keeps its own pace: it is one of {@link OWN_PACE_GARDENS} and no switch file turns that off. */
+export function gardenKeepsOwnPace(stateDir: string, name: RegisteredGardenName): boolean {
+  return OWN_PACE_GARDENS.has(name) && ![GARDEN_OWN_PACE_OFF, `${GARDEN_OWN_PACE_OFF}-${name}`].some((off) => existsSync(join(stateDir, off)));
+}
+
+/** Whether the garden's own pace holds a pass whose inputs changed: its last passes found nothing and half that quiet
+ *  span has not passed yet. */
+export function gardenOwnPaceHolds(stateDir: string, name: RegisteredGardenName, clock: Clock = systemClock): boolean {
+  if (!gardenKeepsOwnPace(stateDir, name)) return false;
+  const pacing = readGardenPacing(stateDir, name);
+  return pacing !== undefined && !gardenQuietSpanDue(pacing, clock);
+}
+
+/** What a `garden.pass` row says about the pace: whether the pass found something, and how long the garden waits after it. */
+export interface GardenPaceFields { found: boolean; wait_ms?: number }
+
+/** W1-T19794: the pace a garden's newest pass recorded, or undefined when that pass, begun at `startedMs`, recorded none.
+ *  `wait_ms` is there only for a garden that keeps its own pace, since no other one waits. */
+export function gardenPaceFields(stateDir: string, name: RegisteredGardenName, startedMs: number): GardenPaceFields | undefined {
+  const pacing = readGardenPacing(stateDir, name);
+  if (pacing === undefined || Date.parse(pacing.lastPassAt) < startedMs) return undefined;
+  return { found: pacing.lastNewAt === pacing.lastPassAt, ...(gardenKeepsOwnPace(stateDir, name) ? { wait_ms: Math.round(gardenQuietWaitMs(pacing)) } : {}) };
 }
 
 /** Persistent low-yield pacing at the same production pass/probe boundary. Capture inputs BEFORE
@@ -541,6 +596,8 @@ export interface GardenOffLoopWiring {
    *  new work, and a garden pass that starts under it is new work the recycle then waits for. Absent, or a read that
    *  throws, schedules passes as before; an operator PAUSE is never a recycle PAUSE. */
   recyclePaused?: () => boolean;
+  /** W1-T19794: what the pass that just ended left in its pacing record ({@link gardenPaceFields}), for its `garden.pass` row. */
+  pace?: (startedMs: number) => GardenPaceFields | undefined;
 }
 
 export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: number, wiring: GardenOffLoopWiring): { stop: () => void } {
@@ -648,6 +705,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       const executionMs = deferred || admittedMs === undefined ? null : Math.max(0, finishedMs - admittedMs);
       const cpuFields = cpu === undefined ? {} : { cpuMs: cpu.cpuMs, descendantCpuMs: cpu.descendantCpuMs };
       wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit, ...cpuFields,
+        ...(exit === 0 ? wiring.pace?.(startedMs) : {}),
         ...(deferred ? { reason: outcome.reason } : {}), ...(error === undefined ? {} : { error }),
         ...(report ? { signal: report.signal, output_retention: report.retained.evidence,
           stderr: report.retained.chunks.join("") } : failedExit) });

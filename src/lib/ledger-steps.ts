@@ -705,10 +705,11 @@ const SEED_ROWS: readonly SeedRow[] = [
       "One webhook delivery GitHub sent to serve, read from GitHub's own delivery log for the App's webhook (W1-T14881, " +
       "W1-T14967; hook_id \"app\"): " +
       "hook_id, delivery_id, guid, event, action, repository_id, status_code (500 with duration_ms near 10000 is " +
-      "GitHub's own timeout), duration_ms, delivered_at and redelivery. No payload and no headers. It is the record of " +
+      "GitHub's own timeout), duration_ms, delivered_at and redelivery. No payload and no headers. W1-T19728: the deliveries of a " +
+      "pass that serve answered in time are one row with their count, every duration by kind, and the first and newest id. It is the record of " +
       "how serve answered GitHub; W1-T14979: its own pass reads the failed rows back to redeliver each one once.",
     writer: ["runGithubDeliveryLogPass"],
-    outcomes: ["one row per delivery, any status_code"],
+    outcomes: ["one row per delivery not answered 2xx in time", "one row per pass for the answered ones"],
   },
   {
     step: "github.delivery.read_failed",

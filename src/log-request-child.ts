@@ -1,14 +1,16 @@
 // W1-T18063: the log request child, started by `logRequestChildRunner`. It reads a list of requests from stdin, folds
 // the ledger union once for all of them, prints their answers as one JSON list and ends. It holds no credential, writes nothing, and gives way when memory runs low.
 import { readdirSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { fixedClock } from "./lib/clock.js";
 import type { LedgerColdExcluded } from "./lib/ledger-cold-index.js";
 import { listedLedgerFiles, openLedgerUnion, rotationStampIso } from "./lib/ledger-union.js";
 import { LOG_REQUEST_CHILD_FLAG, LOG_REQUEST_MEMORY_EXIT, LOG_REQUEST_SMALL_STOP_BYTES, LOG_REQUEST_STOP_BYTES, logRequestHeadroom } from "./lib/log-request-answers.js";
 import { logRequestFolds, logRequestSteps, parseLogRequest, REPEAT_ERROR_ENDS, type LogRequest, type LogRequestAnswer } from "./lib/log-request.js";
+import { publicWords } from "./lib/public-words.js";
 
 const MEMORY_CHECK_MS = 500;
 
@@ -50,7 +52,7 @@ export async function answerLogRequests(stateDir: string, requests: readonly Log
  * to read has gone. The folds skip a line they have seen and take rows in any order, so a merged archive counts nothing twice.
  */
 async function oneRead(stateDir: string, requests: readonly LogRequest[], signal?: AbortSignal): Promise<LogRequestAnswer[]> {
-  const folds = logRequestFolds(requests);
+  const folds = logRequestFolds(requests, (texts) => publicWords(texts, dirname(fileURLToPath(import.meta.url))));
   const read: string[] = [];
   let unread: string[] = [];
   let cold: LedgerColdExcluded | undefined;

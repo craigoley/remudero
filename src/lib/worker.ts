@@ -184,7 +184,7 @@ import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
 import { recordAbandonedOutput } from "./abandoned-output-record.js";
-import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
+import { hostMemoryStallPct, recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
   messagesUntilAbandoned,
@@ -4462,6 +4462,7 @@ export function openUsageProbeSession(
       earlyRefresh = () => refreshClaudeFleetCredentialEarly({
         realHome,
         renew: (stagingDir) => renewClaudeCredentialNatively(stagingDir, undefined, { claudeExecutable: context.claudeExecutable }),
+        hostStallPct: () => hostMemoryStallPct(),
       });
     }
     if (!usageHasEnvironmentAuthentication(options.env)) {
@@ -6203,7 +6204,8 @@ export type NodeModulesLinkOutcome =
   | "already-present"
   | "no-source"
   | "failed"
-  // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's: the worktree
+  // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's and its install does
+  // not hold the worktree's locked packages: the worktree
   // was cut from `origin/main` at HEAD while its `node_modules` came from `repoDir`, which may sit arbitrarily far behind.
   | "linked-lockfile-mismatch";
 
@@ -6336,6 +6338,17 @@ function samePackageNodeModulesSource(repoDir: string, worktreePath: string, dep
   }
 }
 
+/** {@link installHoldsLockedPackages}, where a lock file that does not parse proves nothing. A changed script in package.json moves the
+ * input hash and no package: on 2026-12-29 one such merge kept every build from publishing an engine until the shared install was refreshed. */
+function holdsLockedPackages(worktreePath: string, modules: string): boolean {
+  try {
+    return installHoldsLockedPackages(worktreePath, modules);
+  } catch (error) {
+    void error; // unread or torn: the caller's answer stays the mismatch the hashes gave it
+    return false;
+  }
+}
+
 /** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
  * here is what emptied the shared `node_modules` under the live daemon on 2026-07-29, so the commit-msg hook's own "run `npm
  * ci` first" advice must not be taken. Best-effort by contract: every outcome is a RETURN VALUE, never a throw, because
@@ -6392,7 +6405,7 @@ export function linkWorktreeNodeModules(
   try {
     // Both reads catch failures internally (see hashInstallInputs' contract). A missing file hashes as empty on both sides,
     // producing a MATCH — the safest verdict with nothing to compare.
-    mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir);
+    mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir) && !holdsLockedPackages(worktreePath, physicalSource);
   } catch {
     // The hash function is documented non-throwing, so a throw means an injected fake broke that contract. Treat it as
     // "cannot tell" and preserve the pre-fix outcome: never invent a mismatch a real read did not observe.

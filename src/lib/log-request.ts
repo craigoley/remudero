@@ -8,7 +8,7 @@
  *
  * INVARIANT no-free-text: a request names steps, fields and exact values. It holds no code, pattern, path or shell. An
  * answer holds text only from {@link LOG_REQUEST_TEXT_FIELDS}, from {@link LOG_REQUEST_WORD_FIELDS} when the value is one word,
- * and `reason` and `error` only as a counted class. The `fields` form prints names, never values. The names
+ * and `reason` and `error` only as a counted class, a rare one cut to the words that this public repository's code holds. The `fields` form prints names, never values. The names
  * that `loop_blockers`, `main_thread_cpu` and `serve_heap` print pass {@link frameName} and {@link framePlace} first, and those of
  * `container_cpu` {@link printable}.
  */
@@ -19,6 +19,7 @@ import { CONTAINER_CPU_LINES, CONTAINER_CPU_STEP, ENDED_CHILDREN } from "./conta
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
 import { framePlace } from "./frame-place.js";
+import { loggedDeliveries } from "./github-delivery-log.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
@@ -66,6 +67,18 @@ export const LOG_REQUEST_WORD_FIELDS: ReadonlySet<string> = new Set([
 const WORD = /^[\w.:/#+=<>~$()[\]-]{1,100}$/;
 /** A word that names who acted, or a path in someone's home folder. No listed field holds one today; one that comes to stays out. */
 const NAMES_A_PERSON = /(?:^|[^a-z])(?:operator|user|actor|login|member|person|author):|\/(?:home|users)\//i;
+/** How a class that is too rare to print reads (W1-T19737): its words that also stand in the code of this public repository, else "other". */
+export type RareLabel = (cls: string) => string;
+const RARE = "other";
+/** Who acted, a mention, a home folder and this repository's owner, as a reason can hold them (W1-T19737). Each is masked before a reason
+ *  becomes a class, because a reason seen often prints as it is, and the public code holds the owner's name as well. */
+const PRIVATE_IN_REASON: ReadonlyArray<readonly [RegExp, string]> = [
+  [/((?:operator|user|actor|login|member|person|author):)(?=[^\s:])[^\s,;)]+/gi, "$1<who>"],
+  [/\b((?:operator|user|actor|login|member|person|author) )(['"`])[^'"`]*\2/gi, "$1<who>"],
+  [/(^|[\s(,;'"`])@[a-z\d][a-z\d-]*(?!\/)/gi, "$1<who>"],
+  [/\/(?:home|users)\/[^\s/'"`]+/gi, "<home>"],
+  [/\bcraigoley\b/gi, "<owner>"],
+];
 /** The words of a list that an answer prints; the others are counted. */
 const LIST_WORDS = 5;
 const MATCH_FIELDS = ["run_id", "task_id", "pr_number", "head_sha"] as const;
@@ -302,7 +315,7 @@ function printable(value: string): string {
 /** A free-text reason as its class: ids, shas and numbers collapse, the detail drops, and what is left is cut. An
  *  error phrase that went with the dropped part is put back in square brackets, so it is never folded away. */
 export function logRequestClass(text: string): string {
-  const cls = reasonClass(text).replace(/\s+/g, " ").slice(0, CLASS_CHARS);
+  const cls = reasonClass(PRIVATE_IN_REASON.reduce((said, [found, mask]) => said.replace(found, mask), text)).replace(/\s+/g, " ").slice(0, CLASS_CHARS);
   const shown = cls === "" || EMAIL.test(cls) || automationRedactionViolation(cls) !== undefined ? "(withheld)" : detached(cls);
   const kept = knownErrors(shown);
   const lost = knownErrors(text).filter((e) => !kept.includes(e));
@@ -396,7 +409,7 @@ function spread(values: readonly number[]): string[] {
 class GroupCounts {
   readonly #counts = new Map<string, number>();
   /** With `per`, the first value of every tuple is the row's hour or day. */
-  constructor(fields: readonly string[], readonly per?: string) { this.fields = per === undefined ? fields : [per, ...fields]; }
+  constructor(fields: readonly string[], readonly label: RareLabel, readonly per?: string) { this.fields = per === undefined ? fields : [per, ...fields]; }
   readonly fields: readonly string[];
   add(row: Row, period?: string): void {
     const own = period === undefined ? this.fields : this.fields.slice(1);
@@ -417,8 +430,9 @@ class GroupCounts {
       let rare = false;
       const shown = values.map((v, i) => {
         if (!isClassField(this.fields[i]!) || !foldsAway(v, totals[i]!.get(v) ?? 0)) return v;
-        rare = true;
-        return "other";
+        const text = this.label(v);
+        rare ||= text === RARE;
+        return text;
       });
       if (rare) other += n;
       const key = JSON.stringify(shown);
@@ -458,15 +472,15 @@ const periodOf = (request: LogRequest, ms: number): string => fixedClock(ms).iso
 const inOrder = (request: LogRequest, rows: string[][], countAt: number): string[][] =>
   request.per === undefined ? rows : rows.sort((a, b) => a[0]!.localeCompare(b[0]!) || Number(b[countAt]) - Number(a[countAt]));
 
-function countByFold(request: LogRequest): Fold {
-  const groups = new GroupCounts(request.by, request.per);
+function countByFold(request: LogRequest, label: RareLabel): Fold {
+  const groups = new GroupCounts(request.by, label, request.per);
   return {
     add: (row, ms) => groups.add(row, request.per === undefined ? undefined : periodOf(request, ms)),
     result: () => { const t = groups.table(`Rows by ${[...(request.per === undefined ? [] : [request.per]), ...request.by].join(", ")}`); return { facts: t.facts, tables: [t.table] }; },
   };
 }
 
-function numbersFold(request: LogRequest): Fold {
+function numbersFold(request: LogRequest, label: RareLabel): Fold {
   const by = request.by;
   const groups = new Map<string, number[]>();
   let absent = 0;
@@ -489,7 +503,12 @@ function numbersFold(request: LogRequest): Fold {
       let other = 0;
       for (const { cells, values } of read) {
         let rare = false;
-        const shown = cells.map((v, i) => { if (!classAt.includes(i) || !foldsAway(v, seen.get(`${i} ${v}`)!)) return v; rare = true; return "other"; });
+        const shown = cells.map((v, i) => {
+          if (!classAt.includes(i) || !foldsAway(v, seen.get(`${i} ${v}`)!)) return v;
+          const text = label(v);
+          rare ||= text === RARE;
+          return text;
+        });
         if (rare) other += values.length;
         const key = JSON.stringify(shown);
         kept.set(key, [...(kept.get(key) ?? []), ...values]);
@@ -537,7 +556,7 @@ function timelineFold(request: LogRequest): Fold {
 }
 
 /** W1-T19735: the matching rows themselves, as their times and the asked fields. A rare class reads "other" as everywhere. */
-function rowsFold(request: LogRequest): Fold {
+function rowsFold(request: LogRequest, label: RareLabel): Fold {
   const columns = ["step", ...(request.fields.length === 0 ? TIMELINE_FIELDS : request.fields).filter((f) => f !== "step")];
   const classes = columns.map((f) => (isClassField(f) ? new Map<string, number>() : undefined));
   const first = request.order === "oldest" ? 1 : -1;
@@ -554,7 +573,12 @@ function rowsFold(request: LogRequest): Fold {
     result() {
       cut();
       let other = 0;
-      const rows = kept.map((k) => k.cells.map((v, i) => { if (classes[i] === undefined || !foldsAway(v, classes[i].get(v)!)) return v; other++; return "other"; }));
+      const rows = kept.map((k) => k.cells.map((v, i) => {
+        if (classes[i] === undefined || !foldsAway(v, classes[i].get(v)!)) return v;
+        const text = label(v);
+        if (text === RARE) other++;
+        return text;
+      }));
       const used = columns.map((_, i) => request.fields.length > 0 || rows.some((cells) => cells[i] !== "(none)"));
       const made = table(`The ${request.order} rows (UTC)`, ["time", ...columns.filter((_, i) => used[i])],
         rows.map((cells, at) => [fixedClock(kept[at]!.ms).iso(), ...cells.filter((_, i) => used[i])]), LOG_REQUEST_LONG_TABLE_ROWS);
@@ -643,7 +667,7 @@ function sizesFold(): Fold {
   };
 }
 
-function nextFold(request: LogRequest): Fold {
+function nextFold(request: LogRequest, label: RareLabel): Fold {
   const then = request.then!;
   const firsts: Array<{ key: string; ms: number; n: number }> = [];
   const later = new Map<string, Array<{ ms: number; n: number; value: string }>>();
@@ -678,7 +702,7 @@ function nextFold(request: LogRequest): Fold {
       if (then.by !== undefined) {
         const rareClass = (v: string, c: number) => isClassField(then.by!) && foldsAway(v, c);
         const shown = new Map<string, number>();
-        for (const [v, c] of values) { const label = rareClass(v, c) ? "other" : v; shown.set(label, (shown.get(label) ?? 0) + c); }
+        for (const [v, c] of values) { const text = rareClass(v, c) ? label(v) : v; shown.set(text, (shown.get(text) ?? 0) + c); }
         if (isClassField(then.by)) facts.push(`Rows whose reason or error class was too rare to print ("other"): ${shown.get("other") ?? 0}`);
         const made = classTable(`The next row by ${then.by}`, [then.by, "rows"],
           [...shown].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([v, c]) => [v, String(c)]), isClassField(then.by) ? [0] : [], 1);
@@ -1069,15 +1093,22 @@ interface RequestFold {
  * replay that rotation carried forward, and counts once in each fold. The seen lines are shared, so a second request for the
  * same rows adds no copy of them. Only aggregates, listed values and 12 bytes per line are ever kept.
  */
-export function logRequestFolds(requests: readonly LogRequest[]): { windows: LogRequestWindow[]; add(row: Row, line: string): void; answers(readOf: (request: LogRequest) => LogRequestRead): LogRequestAnswer[] } {
-  const folds = requests.map(requestFold);
+export function logRequestFolds(requests: readonly LogRequest[], publicWords: (texts: readonly string[]) => Map<string, string> = () => new Map()): { windows: LogRequestWindow[]; add(row: Row, line: string): void; answers(readOf: (request: LogRequest) => LogRequestRead): LogRequestAnswer[] } {
+  let labels = new Map<string, string>();
+  let unlabelled = new Set<string>();
+  const label: RareLabel = (cls) => {
+    const text = labels.get(cls);
+    if (text === undefined) unlabelled.add(cls);
+    return text === undefined ? RARE : `rare: ${text}`;
+  };
+  const folds = requests.map((request) => requestFold(request, label));
   const lines = new Set<string>();
   return {
     windows: requests.map(requestWindow),
     add(row, line) {
       let replay: boolean | undefined;
-      // W1-T19727: a summary row of started programs counts as the starts it stands for, but is one row in the log.
-      const starts = routedStarts(row);
+      // W1-T19727, W1-T19728: a summary row counts as the starts or the webhook deliveries it stands for, but is one row in the log.
+      const starts = routedStarts(row).flatMap(loggedDeliveries);
       for (const fold of folds) for (const one of fold.asWritten ? [row] : starts) {
         const ms = fold.wants(one);
         if (ms === undefined) continue;
@@ -1089,7 +1120,15 @@ export function logRequestFolds(requests: readonly LogRequest[]): { windows: Log
         fold.add(one, ms, line, replay);
       }
     },
-    answers: (readOf) => folds.map((fold, i) => fold.answer(readOf(requests[i]!))),
+    answers(readOf) {
+      const answer = (): LogRequestAnswer[] => folds.map((fold, i) => fold.answer(readOf(requests[i]!)));
+      unlabelled = new Set();
+      const first = answer();
+      if (unlabelled.size === 0) return first;
+      // One look through the code for all rare classes of the read, and only when there is one.
+      labels = publicWords([...unlabelled]);
+      return labels.size === 0 ? first : answer();
+    },
   };
 }
 
@@ -1098,8 +1137,8 @@ function requestWindow(request: LogRequest): LogRequestWindow {
   return { sinceMs: request.sinceMs, untilMs: request.untilMs === undefined ? Infinity : request.untilMs + (request.then?.withinMs ?? 0) };
 }
 
-function requestFold(request: LogRequest): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold, serve_heap: serveHeapFold, rows: rowsFold, fields: fieldsFold, sizes: sizesFold }[request.form](request);
+function requestFold(request: LogRequest, label: RareLabel): RequestFold {
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold, serve_heap: serveHeapFold, rows: rowsFold, fields: fieldsFold, sizes: sizesFold }[request.form](request, label);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -1234,7 +1273,7 @@ Example:
  "then": {"steps": ["pr.terminal"], "match": "pr_number", "within_minutes": 120, "by": "state"}}
 \`\`\`
 
-Text fields you can name: ${text.join(", ")}. \`reason\` and \`error\` come back only as counted classes, and a class seen fewer than ${LOG_REQUEST_RARE_CLASS_ROWS} times reads "other" unless it names a known error.
+Text fields you can name: ${text.join(", ")}. \`reason\` and \`error\` come back only as counted classes, and a class seen fewer than ${LOG_REQUEST_RARE_CLASS_ROWS} times reads "other" unless it names a known error or shares words with this repository's code: then it starts with "rare:", those words follow, and "…" stands for the rest.
 These text fields can be named too, also as the last part of a nested name, and print when the value is one word: ${[...LOG_REQUEST_WORD_FIELDS].join(", ")}. These lists of words print as well: ${[...LIST_FIELDS].join(", ")}.
 Any number or true/false field can be named too, as \`outer.inner\` when it is nested. A name that points at a person, an account or a key is refused.
 

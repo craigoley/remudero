@@ -282,7 +282,7 @@ const ABSENT_LINE_MAX_LENGTH = 512;
  * by construction, so it discriminates only when the reverted file no longer holds it anywhere: grep matches
  * substrings, so a surviving copy inside a longer line disqualifies it too.
  */
-function removedLineAbsentCriterion(diff: string | undefined, readFile: DiffAnchorFileReader): AcceptanceCriterion | undefined {
+export function removedLineAbsentCriterion(diff: string | undefined, readFile: DiffAnchorFileReader): AcceptanceCriterion | undefined {
   for (const { path, line: removed } of removedDiffEntries(diff)) {
     const line = removed?.trim() ?? "";
     if (line.length < DIFF_ANCHOR_MIN_LENGTH || line.length > ABSENT_LINE_MAX_LENGTH || /\sin\s|[\0\uFFFD]/i.test(line)) continue;
