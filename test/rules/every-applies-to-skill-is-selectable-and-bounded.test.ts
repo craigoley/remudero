@@ -19,7 +19,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 /** Run git over the repo; a host with no git on PATH (the census snapshot round runs git-free) answers `undefined`. */
 function gitOrAbsent(args: string[]): string | undefined {
   try {
-    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8" });
+    return execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; // git is absent from PATH: fall back to the tree
     throw error;
