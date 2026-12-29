@@ -235,7 +235,7 @@ test("W1-T8778: every switched verb starts no self-URL worker", async (t) => {
   // Config measures on its own module's worker. A bundled process starts that one from the worker bundle its build
   // made (bundledWorkerUrl, WORKER_ENTRIES), so it is no source a bundle would have to load. Nothing else may ask.
   const configModule = "src/lib/config-gardener.ts";
-  const build = (await import(SCRIPT)) as BuildModule;
+  const build = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as BuildModule;
   assert.ok(build.WORKER_ENTRIES.includes(configModule), "the build makes a worker bundle for config's measurement");
   assert.deepEqual([...new Set(configAsked)], [pathToFileURL(join(REPO_ROOT, configModule)).href], "config asks for its measurement worker only");
   assert.deepEqual(Object.entries(constructedBy).filter(([name, n]) => n > 0 && name !== "config"), [], "no other registered garden pass asks for a Worker");
