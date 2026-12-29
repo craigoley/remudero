@@ -52,7 +52,7 @@ test("past the stuck-PR horizon a snapshot is stale and FIFO stands, naming why"
 });
 
 test("the read plane serves the repair consumer a generation the tick bound would refuse", () => {
-  const published = { generation: 7, source: "worker" as const, publishedAtMs: NOW - 12 * MIN, settledAtMs: NOW - 11.4 * MIN, facts: {} };
+  const published = { generation: 7, source: "worker" as const, readStartedAtMs: NOW - 12 * MIN, settledAtMs: NOW - 11.4 * MIN, facts: {} };
   const clock = { now: () => NOW, date: () => new Date(NOW), iso: () => new Date(NOW).toISOString() };
   assert.equal(freshReadGeneration(published, { consumer: "auto_triage_repair", clock }), undefined, "the tick bound alone refuses it");
   assert.equal(freshReadGeneration(published, { consumer: "auto_triage_repair", clock, maxAgeMs: DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS }), published);
