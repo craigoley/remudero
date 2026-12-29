@@ -16501,7 +16501,7 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     when: (pr) => isCappedArmEscalation(pr),
     blocker: "plan-proof-unrunnable",
     reason: (pr) =>
-      `every required check is green and remudero-review reports ${pr.reviewState === "pending" ? "a capped pending hold" : "success"}, but the verdict ledgered ` +
+      `every required check is green and remudero-review reports ${pr.reviewState === "success" ? "success" : "a capped pending hold"}, but the verdict ledgered ` +
       "for this head is CAPPED (zero proofs executed) with no operator override — so auto-merge " +
       "refuses and no future pass at this head can decide differently. Escalating once rather than " +
       "standing down silently forever: this PR looks mergeable on GitHub and is not. Resolve it by " +
@@ -19200,7 +19200,7 @@ export interface CappedRoutingDiagnosis {
 export function isCappedArmEscalation(pr: Pick<OpenPrView, "checksState" | "reviewState" | "armRefusalIsTerminal"> &
   { reviewCappedPassHeld?: true }): boolean {
   return pr.checksState === "green" && ((pr.reviewState === "success" && pr.armRefusalIsTerminal === true) ||
-    (pr.reviewState === "pending" && pr.reviewCappedPassHeld === true));
+    ((pr.reviewState === "pending" || pr.reviewState === "none") && pr.reviewCappedPassHeld === true));
 }
 
 export function cappedRouteReadsDisposition(
@@ -21798,8 +21798,7 @@ function promiseHarvestRetryView(
   view: SweepPrView, lines: ReadonlyArray<Record<string, unknown>>, sample: () => HostLoadSample = sampleHostLoad,
   now: number = systemClock.now(), heartbeats?: ReviewClaimHeartbeats,
 ): SweepPrView {
-  const cappedHeld = cappedPassHeldForInput(view, lines);
-  if (cappedHeld) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
+  if (cappedPassHoldForInput(view, lines) !== undefined) return { ...view, reviewCappedPassHeld: true, reviewPendingOwnerDead: undefined,
     reviewPendingOwnerGone: undefined, reviewPendingOwnerGoneReason: undefined, reviewPendingOwnerPidProven: undefined };
   if (view.reviewCappedPassHeld !== undefined) view = { ...view, reviewCappedPassHeld: undefined };
   // W1-T13380: the sweep runs each review in process, so this process's code sha is the next review's (as W1-T13193's producer).
@@ -21832,19 +21831,22 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
- *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
-function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
-  if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
+/** The run's newest exact-input status receipt supplies the digest omitted by the capped hold.
+ *  The publisher records the hold before posting pending, so a later publication refusal disproves delivery. */
+function cappedPassHoldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): Record<string, unknown> | undefined {
+  const missingStatus = pr.reviewState === "none" && pr.rollupUnreadable !== true;
+  const awaitingChecks = pr.reviewState === "none" && pr.checksState === "pending";
+  if (pr.reviewInputDigest === undefined || !(pr.reviewState === "pending" || missingStatus || awaitingChecks)) return undefined;
   const key = reviewOutcomeTaskIdFor(pr);
-  if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
+  if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return undefined;
   const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
     reviewRowNamesPr(row, key, pr.prUrl) && row.head_sha === pr.headSha && row.review_input_digest === pr.reviewInputDigest);
   if (newest === undefined || typeof newest.run_id !== "string" ||
-      (newest.step === "review.posted" && newest.state !== "pending")) return false;
-  return lines.some(row => row.step === "review.capped_pass_held" && row.run_id === newest.run_id &&
-    row.head_sha === pr.headSha && reviewRowNamesPr(row, key, pr.prUrl));
+      (newest.step === "review.posted" && newest.state !== "pending")) return undefined;
+  const outcome = lines.findLast(row => row.run_id === newest.run_id && row.head_sha === pr.headSha &&
+    reviewRowNamesPr(row, key, pr.prUrl) && (row.step === "review.capped_pass_held" ||
+      (missingStatus && row.attempted_state === "pending" && (row.step === "review.post_refused" || row.step === "review.post_failed"))));
+  return outcome?.step === "review.capped_pass_held" ? outcome : undefined;
 }
 
 function completedRefusalRetryView(pr: SweepPrView, prior: PriorActions): SweepPrView {
@@ -24654,7 +24656,7 @@ function nothingFailedRerun(pr: OpenPrView, lines: ReadonlyArray<Record<string, 
   const asked = lines.findIndex((row) => row.step === REVIEW_REQUEUED_STEP && row.reason === NOTHING_FAILED_RERUN && row.review_key === reviewKey);
   if (asked < 0) return "none";
   const after = lines.slice(asked + 1);
-  return cappedPassHeldForInput(pr, after) || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
+  return cappedPassHoldForInput(pr, after) !== undefined || postedRowsForInput(pr, after).some((row) => reviewPostOutcome(row) !== "claim") ? "ended" : "asked";
 }
 
 /** A refusal blocks only the exact attempted head and red set, never a newly observed defect.
@@ -32225,9 +32227,12 @@ async function runSweepPinned(
     if (pr.planResequenceHeld !== undefined) {
       log("sweep.plan_resequence_close.held", { pr_number: pr.prNumber, task_id: pr.taskId, reason: pr.planResequenceHeld });
     }
-    // W1-T12994/W1-T13706: a delivered failure settles a view that reads pending or none, before anything reads the review state.
-    const settledView = reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
-      ledgerLines, reviewOutcomeKeyForPr(pr));
+    // Settle a stale review reading before deriving its disposition.
+    const cappedHold = pr.reviewState === "none" && pr.rollupUnreadable !== true ? cappedPassHoldForInput(pr, ledgerLines) : undefined;
+    const settledView = typeof cappedHold?.ts === "string"
+      ? { view: { ...pr, reviewState: "pending" as const }, basis: "capped-hold-without-status", deliveredAt: cappedHold.ts }
+      : reviewViewSettledFromDeliveredFailure(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)),
+        ledgerLines, reviewOutcomeKeyForPr(pr));
     if (settledView !== undefined) pr = settledView.view;
     pr = reviewAttemptsSettledFromDeliveredSuccess(pr, prior.reviewDelivered.has(reviewOutcomeKeyForPr(pr)), ledgerLines) ?? pr;
     const hostGapRefusal = prior.reviewHostGapRefusals.get(reviewOutcomeKeyForPr(pr));
