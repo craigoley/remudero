@@ -653,6 +653,7 @@ import {
 // (readGhRateLimitRemaining, unrelated cadence, unchanged) — reads BOTH gh api rate_limit
 // buckets off one exec call for runDaemon's own `readGhQuota` dep, wired below.
 import {
+  DAEMON_GONE_AFTER_MS,
   goneDaemonLastSeen,
   isBucketExhausted,
   readGhRateLimitBuckets,
@@ -37556,8 +37557,11 @@ function unreadStateRefusal(verb: string, id: string, root: string, nowMs: numbe
   const live = readLedgerLines(ledgerPathFor({ root })); // ledger-read-intent: live — an archive is read below, only to clear a refusal.
   if (goneDaemonLastSeen(live, nowMs) === undefined) return undefined;
   // Rotation keeps old boot rows and archives the ticks, so just after one a live daemon's newest row is in the newest archive.
-  const rotated = readLedgerUnionRecordsSync(join(root, "state"), { order: "newest-first", maxRotations: 1,
-    where: (row) => typeof row.step === "string" && row.step.startsWith("daemon.") }).rows;
+  const { rows: rotated, coldExcluded } = readLedgerUnionRecordsSync(join(root, "state"), { order: "newest-first", maxRotations: 1,
+    where: (row) => typeof row.step === "string" && row.step.startsWith("daemon.") });
+  // An archive moved off this host may hold the last day's ticks, so it is no evidence that the daemon is gone.
+  if (coldExcluded !== undefined &&
+      (coldExcluded.throughTs === undefined || nowMs - Date.parse(coldExcluded.throughTs) <= DAEMON_GONE_AFTER_MS)) return undefined;
   const lastSeen = goneDaemonLastSeen(rotated, nowMs);
   return lastSeen === undefined ? undefined
     : `rmd ${verb}: cannot release '${id}': no daemon reads the state root ${root} (its last daemon row is ${lastSeen}) — nothing released. ` +

@@ -27,9 +27,10 @@ const HOUR = 60 * 60_000;
 
 type Row = Record<string, unknown>;
 const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+const coldThrough = (ts: string): string => `${JSON.stringify({ archive: "ledger.moved.ndjson.gz", last_ts: ts })}\n`;
 const daemonRow = (ts: string, step = "daemon.tick"): Row => ({ ts, run_id: "DAEMON-1", step });
 
-function host(t: TestContext, rows: Row[], opts: { ask?: string; reframed?: boolean; goneCheckout?: boolean; rotations?: LedgerRotationFixture[] } = {}) {
+function host(t: TestContext, rows: Row[], opts: { ask?: string; reframed?: boolean; goneCheckout?: boolean; rotations?: LedgerRotationFixture[]; coldIndex?: string } = {}) {
   const { dir: home } = ownedFixtureDir(t, "unread-state-root");
   const root = join(home, "Remudero");
   const stateDir = join(root, "state");
@@ -40,6 +41,10 @@ function host(t: TestContext, rows: Row[], opts: { ask?: string; reframed?: bool
   const ledger = writeLedger(rows, { dir: stateDir, rotations: opts.rotations });
   writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [{ id: opts.ask ?? ASKS[0], summary: "s", evidenceAnchors: [],
     ...(opts.reframed ? { reframeHistory: [{ feedback: "split it", at: "2026-12-20T00:00:00.000Z" }] } : {}) }] }));
+  if (opts.coldIndex !== undefined) {
+    mkdirSync(join(stateDir, "ledger-cold"));
+    writeFileSync(join(stateDir, "ledger-cold", "index.ndjson"), opts.coldIndex);
+  }
   if (opts.goneCheckout) {
     writeFileSync(join(stateDir, "daemon-target.json"),
       JSON.stringify({ owner: "acme", repo: "widgets", isSelf: false, checkoutRoot: join(home, "deleted-checkout") }));
@@ -101,6 +106,8 @@ test("W1-T19008 criterion 1: an approve into a state root no daemon reads is ref
     assertRefused(await h.approve(id), h.root, lastSeen, id);
     h.assertNothingWritten(id);
   }
+  const movedLongAgo = host(t, [daemonRow(lastSeen)], { coldIndex: coldThrough(ago(48 * HOUR)) });
+  assertRefused(await movedLongAgo.approve(PARKED), movedLongAgo.root, lastSeen, "an archive moved off the host before the last day");
 });
 
 test("W1-T19008 criterion 2: a breaker release into a state root no daemon reads is refused", async (t) => {
@@ -130,21 +137,23 @@ test("W1-T19008 criterion 4: invariant:live-and-fresh-state-unchanged", async (t
 
   const escalated = { step: "dispatch.circuit_broken.escalated", task_id: PARKED, repo: "remudero", issue_url: ISSUE_URL };
   const oldBoot = daemonRow(ago(90 * HOUR), "daemon.boot");
-  const states: Array<{ name: string; rows: Row[]; rotations?: LedgerRotationFixture[] }> = [
+  const states: Array<{ name: string; rows: Row[]; rotations?: LedgerRotationFixture[]; coldIndex?: string }> = [
     { name: "no daemon row", rows: [] },
     { name: "a recent daemon row", rows: [oldBoot, daemonRow(ago(23 * HOUR))] },
     // Rotation retains the boot row and archives the ticks.
     { name: "a recent daemon row in the newest archive", rows: [oldBoot], rotations: [{ at: ago(HOUR), rows: [oldBoot, daemonRow(ago(HOUR))], gz: true }] },
+    { name: "an archive of the last day moved off the host", rows: [oldBoot], coldIndex: coldThrough(ago(HOUR)) },
+    { name: "an unreadable index of the moved archives", rows: [oldBoot], coldIndex: "torn\n" },
   ];
-  for (const { name, rows, rotations } of states) {
+  for (const { name, rows, rotations, coldIndex } of states) {
     for (const id of [PARKED, ...ASKS]) {
-      const h = host(t, rows, { ask: id === PARKED ? undefined : id, rotations });
+      const h = host(t, rows, { ask: id === PARKED ? undefined : id, rotations, coldIndex });
       const { code, said } = await h.approve(id);
       assert.equal(code, 0, `${name}, ${id}: ${said}`);
       assert.match(said, new RegExp(`${PARKED} RELEASED`), `${name}, ${id}`);
       assert.equal(h.rows("ratify.approved").filter((row) => row.released === "verify-human").length, 1, `${name}, ${id}`);
     }
-    const h = host(t, [...rows, escalated], { rotations });
+    const h = host(t, [...rows, escalated], { rotations, coldIndex });
     const { code, said, gh } = await h.release();
     assert.equal(code, 0, `${name}, release: ${said}`);
     assert.equal(h.rows("dispatch.breaker_released").length, 1, name);
