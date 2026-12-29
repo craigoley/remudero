@@ -658,7 +658,7 @@ const LEDGER_RESIDUE_BASELINE: Readonly<Record<string, {
     membershipDecision: "decide whether archive coverage suffices or decision retention is required",
   },
   "gardener_overseer.effect_verdict": {
-    readers: ["src/lib/opportunity-outcomes.ts"],
+    readers: ["src/lib/digest.ts"],
     reason: "No decision changes: the reader opens the archives, at a rotation-read cost.",
     membershipDecision: "decide whether archive coverage suffices or decision retention is required",
   },

@@ -162,7 +162,6 @@ import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus a
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
 export { readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync };
-import { tsImport } from "tsx/esm/api";
 import { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type LifetimeIndexFailure } from "./lib/lifetime-identity-index.js";
 import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCredit, loadCreditOverrides, SERVE_KEEPS_CREDITS_IN_MEMORY,
@@ -264,7 +263,7 @@ import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapp
 import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
@@ -281,7 +280,7 @@ import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, p
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
 import {
   architectModel,
@@ -440,7 +439,7 @@ import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } 
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
-import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
+import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
 import { exportGardenSpec } from "./lib/export-gardener.js";
 import { CI_FRICTION_HALF_LIFE_MS, ciFrictionCauseKey, ciFrictionRoundMatchesCause, ciFrictionCostReading, ciFrictionRoundsFromLedger, ciFrictionGardenSpec, readCiFrictionHandFixes, readCiFrictionLedgerRecords, readGateFireRateReport, gitCiFrictionOwnerSearch, readCiFrictionPlanState, readCiFrictionPlanTimeline, renderCiFrictionReplay, replayCiFriction, type CiFrictionGardenSources, type CiFrictionGit } from "./lib/ci-friction-gardener.js";
@@ -27049,7 +27048,7 @@ export async function readFixLanePrOpenings(
 export function filterFixLaneInterventions(result: InterventionRead, openings: FixLanePrOpenings): InterventionRead {
   if (!result.ok) return result;
   if (!openings.ok) return openings;
-  return { ok: true, interventions: result.interventions.filter(i => {
+  return { ...result, interventions: result.interventions.filter(i => {
     if (i.kind !== "push" && i.kind !== "update-branch") return true;
     const openedAt = openings.times.get(i.pr);
     return openedAt === undefined || Date.parse(i.at) >= openedAt;
@@ -27408,8 +27407,13 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     // measurements. The ratchets are ES modules, so the garden starts once they have loaded.
     case "gate": {
       const d = deps("gate");
+      const ports: Parameters<typeof gateGardenSpec>[2] = {
+        mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),
+      };
+      ports.ghJson = (args) => retryPollRead(() => ghJsonAsync(args), { log });
+      ports.ghText = (args) => retryPollRead(() => ghTextAsync(args), { log });
       return loadGateProbes(repoRoot).then(
-        (probes) => gardenPass(gateGardenSpec(d, probes, { mintTaskId: ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions) }), d),
+        (probes) => gardenPass(gateGardenSpec(d, probes, ports), d),
         (e: unknown) => {
           log("gate.gardener_failed", { error: String((e as Error)?.message ?? e) });
           return noPass;
@@ -27448,31 +27452,20 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
       );
     }
     // W1-T4113: worker configuration tends itself — budgets, mounts and the learnings cap, each a
-    // canary it judges and rolls back. The headroom sweep is an ES module, so it starts once loaded.
+    // canary it judges and rolls back.
     case "config": {
       const d = deps("config");
-      return tsImport(pathToFileURL(join(repoRoot, "scripts", "mount-headroom-sweep.mjs")).href, import.meta.url).then(
-        (): RegisteredGardenPass => {
-          const workerEnv = buildWorkerEnv({}, process.env, { allowApiKey: config.overflow === "api_key" });
-          // Leave the build seam absent: production must use the heap-bounded measurement worker.
-          const sweep = mountRecommendationSource({ sweepScript: join(repoRoot, "scripts", "mount-headroom-sweep.mjs"), stateDir, mountsFile: mountsPath(repoRoot), billingMode: billingMode(Object.keys(workerEnv)), log });
-          // W1-T12143: a concluded randomised winner is the only adopt-mount evidence (configCandidates drops the
-          // sweep's); a `provider: codex` row it writes runs this host's workerProviders.codexModel.
-          const randomised = randomisedRecommendationSource({ stateDir, mountsFile: mountsPath(repoRoot), log, codexModel: config.workerProviders?.codexModel });
-          const mountRecommendations = async () => (await Promise.all([randomised(), sweep()])).flat();
-          return withDue(async () => {
-            try {
-              await runConfigGarden(configGardenSpec(d, { mountRecommendations }), d, { mountRecommendations });
-            } catch (e) {
-              log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
-            }
-          }, () => configCanariesDue(stateDir) || gardenPassDue(configGardenSpec(d, { mountRecommendations }), atOwnPace(d)));
-        },
-        (e: unknown) => {
-          log("config.gardener_failed", { error: String((e as Error)?.message ?? e) });
-          return noPass;
-        },
-      );
+      // W1-T12143: a concluded randomised winner is the only adopt-mount evidence; a `provider: codex` row it
+      // writes runs this host's workerProviders.codexModel.
+      const mountRecommendations = randomisedRecommendationSource({ stateDir, mountsFile: mountsPath(repoRoot), log, codexModel: config.workerProviders?.codexModel });
+      const spec = configGardenSpec(d, { mountRecommendations });
+      return withDue(async () => {
+        try {
+          await runConfigGarden(spec, d, { mountRecommendations });
+        } catch (e) {
+          log(`${CONFIG_GARDEN_NAME}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
+        }
+      }, () => configCanariesDue(stateDir) || gardenPassDue(spec, atOwnPace(d)));
     }
     case "model-adoption": {
       const d = deps("model-adoption");
@@ -29055,6 +29048,7 @@ export async function serveCommand(
     return 2;
   }
 
+  await requireGhVersion();
   const config = loadConfig();
   let port: number;
   let hosts: string[];
@@ -29545,7 +29539,7 @@ export function openPrMintTexts(owner: string, repo: string, fetch: GhApiFetcher
  * healthy. See lib/open-prs-rest.ts. */
 export function buildOpenPrViews(owner: string, repo: string, ledgerPath: string, deps: NonNullable<Parameters<typeof openPrViewSteps>[3]> = {}): ClassifiedOpenPrView[] {
   const fetch = deps.fetch ?? ghJson;
-  return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, deps, {
+  return runStepsSync(openPrViewSteps(owner, repo, ledgerPath, { ...deps, readCredited: deps.readCredited ?? readMergeCreditedTaskIds }, {
     read: fetch,
     openPrRows: () => paceGhEntry(deps.pacer, isGhRateLimitError, () => fetchOpenPrsWithPostedIds(owner, repo, fetch, leftToPersonRecorder(ledgerPath, "listing"))),
     ciFailures: deps.fetchCiFailureEvidence ?? fetchCiFailures,

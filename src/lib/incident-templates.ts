@@ -288,6 +288,8 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("ledger-rotation-full",
     "the live ledger holds {protected_bytes} bytes no rotation may drop, over its limit of {limit_bytes}; largest steps: {steps}",
     ["protected_bytes", "limit_bytes", "steps"]),
+  invariant("ledger-archives-reread",
+    "log archives are unpacked again and again; packed GiB an hour by reader: {readers}; line: {line}", ["readers", "line"]),
   invariant("light-pass-left-work",
     "core went on without {pieces} piece(s) of light pass work that never settled; last: waited {minutes} min on {waits}",
     ["pieces", "minutes", "waits"]),

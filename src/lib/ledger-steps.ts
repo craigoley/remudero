@@ -1137,6 +1137,26 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["waived"],
   },
   {
+    step: "review.reviewer.economy_enabled",
+    meaning: "Luna passed the low-risk shadow replay and the latest known-answer calibration margins. " +
+      "Records both evaluators' disagreement, withholding and duration measurements, the calibration bounds and case counts.",
+    writer: ["readReviewerStartRows"],
+    outcomes: ["enabled"],
+  },
+  {
+    step: "review.reviewer.economy_disabled",
+    meaning: "The reviewer returns to its mount tier after a newer calibration misses a margin or Luna is named in a divergence incident.",
+    writer: ["readReviewerStartRows"],
+    outcomes: ["calibration-outside-margin", "evaluator-divergence"],
+  },
+  {
+    step: "review.reviewer.economy_escalated",
+    meaning: "The mount-tier reviewer took over after a same-head economy attempt was withheld, incomplete or contradicted by the floor. " +
+      "Names the prior attempt and the models on both sides.",
+    writer: ["runReview"],
+    outcomes: ["withheld", "incomplete", "floor-contradicted"],
+  },
+  {
     step: "review.reviewer.tail_stopped",
     meaning:
       "The routed reviewer's duration passed its model's observed bound and triggered a spawn abort. " +
