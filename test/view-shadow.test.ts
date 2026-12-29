@@ -32,6 +32,7 @@ import {
   type ShadowEvidence,
   type ShadowLatest,
   type ShadowRequest,
+  type ShadowReadiness,
   type ViewShadowState,
 } from "#src/lib/view-shadow.js";
 import { buildReadModelViewRoutes, viewKey, type ViewBodyEntry, type ViewDefinition } from "#src/lib/views.js";
@@ -1009,4 +1010,132 @@ test("W1-T18763 criterion 2: a body that misses a second rebuild is compared, an
   minute(true, "running");
   minute(false);
   assert.deepEqual([minute(false), state().streakSamples], [{ classes: ["real"], skipped: undefined }, 0]);
+});
+
+function projectTicker(t: TestCtx) {
+  const stateDir = scratch(t, "shadow-projects"), clock = steppedClock();
+  writeFileSync(join(stateDir, "ledger.ndjson"), "");
+  switchViewsOn(stateDir, ["projects"], "auto");
+  const view: ReadModelView = {
+    name: "projects", version: 1, perInstance: true,
+    materialize: ({ instances }) => instances.map(({ state }) => ({ key: viewKey(new URLSearchParams({ instance: state.instance })), data: 2, sources: [] })),
+  };
+  let status: ShadowReadiness[] = [];
+  const start = (names: string[]) => {
+    const ticker = createReadModelTicker({
+      stateDir, clock, oracle: "off", views: [view, readModelStatusView],
+      instances: names.map(name => ({ name, ledgerDir: stateDir })),
+      post: msg => {
+        if (msg.type === "body" && msg.entry.view === "read-model") status = (msg.entry.body.data as { shadow?: ShadowReadiness[] }).shadow ?? [];
+      },
+    });
+    ticker.tick();
+    return ticker;
+  };
+  let ticker = start(["core", "site"]);
+  closesFirst(t, "project ticker released", () => ticker.release());
+  return {
+    clock,
+    sample(instance: string, data = 2) {
+      assert.equal(ticker.shadow({ view: "projects", key: `instance=${instance}`, requests: 0, legacy: { data, asOfMs: clock.now() } }), true);
+    },
+    readiness() {
+      clock.advance(1_000);
+      ticker.tick();
+      return status.find(row => row.view === "projects")!;
+    },
+    restart(names: string[]) {
+      ticker.release();
+      status = [];
+      ticker = start(names);
+    },
+  };
+}
+
+test("W1-T19902 criterion 1: surplus matching hours and samples cannot qualify another project", (t) => {
+  const f = projectTicker(t);
+  f.sample("site");
+  for (let hour = 0; hour < 72; hour++) {
+    f.sample("core");
+    f.clock.advance(VIEW_SHADOW_SAMPLE_MS);
+    f.sample("core");
+    f.clock.advance(HOUR - VIEW_SHADOW_SAMPLE_MS);
+  }
+  const short = f.readiness();
+  assert.equal(short.ready, false);
+  assert.match(short.reason, /project site/);
+  for (let hour = 0; hour < 72; hour++) {
+    f.sample("site");
+    f.clock.advance(HOUR);
+  }
+  assert.equal(f.readiness().ready, true);
+  f.sample("site", 1);
+  assert.equal(f.readiness().ready, false);
+  assert.match(f.readiness().reason, /project core/);
+});
+
+test("W1-T19902 criterion 2: the worker still requires a committed project page after its sample ages out", (t) => {
+  const f = projectTicker(t);
+  f.sample("site");
+  for (let hour = 0; hour < 72; hour++) {
+    f.sample("core");
+    f.clock.advance(HOUR);
+  }
+  const status = f.readiness();
+  assert.equal(status.keys, 2);
+  assert.equal(status.requiredSamples, 2 * 1440);
+  assert.equal(status.ready, false);
+  assert.match(status.reason, /project site/);
+
+  f.restart(["core"]);
+  const remaining = f.readiness();
+  assert.equal(remaining.keys, 1);
+  assert.equal(remaining.ready, true, remaining.reason);
+  f.restart(["core", "new-project"]);
+  const joined = f.readiness();
+  assert.equal(joined.keys, 2);
+  assert.equal(joined.ready, false);
+  assert.match(joined.reason, /project new-project/);
+});
+
+test("W1-T19902 criterion 3: the per-project rule leaves shared and paged view readiness as before", () => {
+  const snapshotKey = "a".repeat(64), scope = { instance: "core", repository: "owner/repo" };
+  const old: ViewShadowState = {
+    requests: 0, firstRequestMs: T0 - 3 * DAY, samples: 1440,
+    diffs: { legacy_horizon: 0, timing: 0, dedupe: 0, real: 0 },
+    streakSamples: 1440, streakSinceMs: T0 - DAY, lastRealMs: null,
+    hourly: { samples: 1440, hours: 72, newestHour: Math.floor(T0 / HOUR), newestMs: T0 },
+  };
+  let unreadable = false;
+  const shadow = createViewShadow({
+    clock: fixedClock(T0), log: () => {}, evidence: () => NONE, qualifications: { inbox: "policy" },
+    projectPages: { projects: () => {
+      if (unreadable) throw new Error("view_body unavailable");
+      return new Map([["instance=core", "core"]]);
+    } },
+    populations: () => ({
+      inbox: { policy: "policy", generation: "current", snapshotKey, scope, pages: [{ key: "", logicalKey: "page", incarnation: "life", section: "all", index: 0 }] },
+    }),
+    populationViews: ["inbox"],
+    store: { load: () => ({
+      projects: old,
+      shared: { ...old, streakSamples: 72 },
+      ['\u0000qualification:["inbox","policy"]']: {
+        ...old, view: "inbox", qualificationGeneration: "policy",
+        population: { generation: "current", scope, pages: [{ logicalKey: "page", incarnation: "life", samples: 1439, sinceMs: T0 - DAY, lastSampleMs: T0 }] },
+      },
+    }), save: () => {} },
+  });
+  const result = Object.fromEntries(shadow.readiness().map(row => [row.view, row]));
+  assert.equal(result.shared!.ready, true);
+  assert.match(result.shared!.reason, /72 different hours/);
+  assert.equal(result.inbox!.ready, false);
+  assert.match(result.inbox!.reason, /current page page still needs its own full day/);
+  assert.equal(result.projects!.ready, false);
+  assert.match(result.projects!.reason, /project core/);
+
+  unreadable = true;
+  const failed = shadow.readiness().find(row => row.view === "projects")!;
+  assert.equal(failed.ready, false);
+  assert.match(failed.reason, /cannot read committed project pages: view_body unavailable/);
 });
