@@ -244,6 +244,7 @@ parentPort.on("message", (msg) => {
     parentPort.postMessage({ type: "view_lane", view, ...(instance ? { instance } : {}), heavy: true, dueAt: 0, costMs: 2000 });
   }
   if (msg.view === "stick") parentPort.postMessage({ type: "view_lane", view: "stuck", heavy: true, dueAt: 0, costMs: 2000 });
+  if (msg.view === "old") { parentPort.postMessage({ type: "old_saves", units: [{ view: "now", instance: "core" }] }); say("fixture.old"); }
   if (msg.view === "ready") { parentPort.postMessage(body("read-model", "", { shadow: JSON.parse(msg.key).map(([view, ready]) => ({ view, ready, reason: "", samples: 1, lastRealMs: null })) })); say("fixture.status"); }
 });
 say("fixture.started");
@@ -418,4 +419,24 @@ test("W1-T19830 criterion 2: each view's turn comes once an hour, the longest-wa
   await turn(3);
   await turn(4);
   assert.deepEqual(r.handed(), ["workstreams", "stuck", "workstreams", "stuck"]);
+});
+
+test("W1-T19830 criterion 2: a board that other code saved is rebuilt after a turn, not beside its leaving thread", async (t) => {
+  const r = await asleep(t, "rebuild-after-turn", { workstreams: "auto" }, []);
+  const started = (): number => r.said("fixture.started").filter((row) => row.lane === "heavy").length;
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the turn built its view");
+  r.lanes.want("old", "");
+  await until(() => r.said("fixture.old").length === 1, "the old board is queued during the turn");
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "the watch that ends the turn starts no rebuild beside its thread");
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "nor does the next watch, while that thread is still leaving");
+  await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  assert.equal(started(), 2, "control: only the first start and the turn ran so far");
+  r.check();
+  await until(() => r.handed().length === 2, "the queued board is rebuilt now");
+  assert.deepEqual(r.handed(), ["workstreams", "now@core"]);
 });

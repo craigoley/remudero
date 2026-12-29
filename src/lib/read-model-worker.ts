@@ -3010,7 +3010,7 @@ export function threadViews(opts: {
   // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
   const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
-  // When each view's last comparison turn began, and the threads of ended turns that have not exited yet.
+  // When each view's last comparison turn began, and the threads of ended turns that have not exited yet. A read never waits for them.
   const turnAt = new Map<string, number>(), leaving = new Set<Worker>();
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
@@ -3287,6 +3287,7 @@ export function threadViews(opts: {
       askOldSavesAt = undefined;
       fast.worker?.postMessage({ type: "old_saves" } satisfies ReadModelViewsInput);
     }
+    if (!heavy.worker && leaving.size > 0) return; // the boards stay queued until the thread of the last turn is gone
     const ids = oldSaves.splice(0).filter((id) => !handed.has(id));
     if (ids.length > 0 && heavy.worker) return handHeavy(ids);
     if (ids.length === 0 || restartHeavy(ids, "board saved by other code") !== undefined) return;
