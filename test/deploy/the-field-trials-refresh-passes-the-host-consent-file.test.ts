@@ -47,7 +47,7 @@ exec ${JSON.stringify(process.execPath)} -p '(require("node:fs").statSync(proces
   const flowUrl = pathToFileURL(join(REPO_ROOT, "src/lib/field-trials-flow.ts")).href;
   writeFileSync(driver, `import { fieldTrialsCommand, buildFieldTrialsFlowSnapshot } from ${JSON.stringify(flowUrl)};
 import { writeFileSync } from 'node:fs';
-writeFileSync(process.env.TEST_SNAPSHOT_KEY, JSON.stringify(process.env.RMD_OPENWEIGHT_API_KEY ?? null));
+writeFileSync(process.env.TEST_SNAPSHOT_KEY, JSON.stringify(process.env.RMD_OPENWEIGHT_API_KEY ?? ''));
 // Credential delivery is recorded above; the offline flow must not use the synthetic key.
 process.env.RMD_OPENWEIGHT_API_KEY = '';
 const args = process.argv.slice(2);
@@ -59,20 +59,23 @@ process.exitCode = await fieldTrialsCommand(['--offline', '--source', 'core=o/r'
 `);
   writeFileSync(join(bin, "docker"), `#!/bin/bash
 if [[ "$1" == inspect ]]; then echo test-image; exit 0; fi
+if [[ "$1" == exec && "$6" == code-copy ]]; then
+  # The script's own command, in the daemon's environment. There is no installation here, so the copy fails.
+  unset RMD_OPENWEIGHT_API_KEY
+  if [[ "\${TEST_DAEMON_CASH_KEY+x}" == x ]]; then export RMD_OPENWEIGHT_API_KEY="$TEST_DAEMON_CASH_KEY"; fi
+  exec "$3" "$4" "$5" "$6" "$TEST_ROOT/absent-install" "$TEST_ROOT/absent-copy"
+fi
 if [[ "$1" == exec && "$*" == *printenv* ]]; then
-  if [[ "$4" == RMD_OPENWEIGHT_API_KEY ]]; then
-    [[ "\${TEST_DAEMON_CASH_KEY+x}" == x ]] || exit 1
-    printf '%s\\n' "$TEST_DAEMON_CASH_KEY"; exit 0
-  fi
   if [[ "$TEST_NO_CREDENTIALS" == 1 ]]; then exit 1; fi
   echo test-credential; exit 0
 fi
 printf '%s\\n' "$*" >> "$TEST_CALLS"
 case "$*" in *private-routing-daily-review.mjs*|*private-field-trials-case-files.mjs*) exit 0;; esac
 prev=""
-if [[ "$1" == run ]]; then unset RMD_OPENWEIGHT_API_KEY; fi
+# Like docker, a container gets a variable of the caller only when --env names it.
+if [[ "$1" == run ]]; then caller_key="$RMD_OPENWEIGHT_API_KEY"; unset RMD_OPENWEIGHT_API_KEY; fi
 for arg in "$@"; do
-  if [[ "$prev" == --env && "$arg" == RMD_OPENWEIGHT_API_KEY=* ]]; then export "$arg"; fi
+  if [[ "$prev" == --env && "$arg" == RMD_OPENWEIGHT_API_KEY ]]; then export RMD_OPENWEIGHT_API_KEY="$caller_key"; fi
   if [[ "$arg" == *dst=/field-trials/consent.json* ]]; then src="\${arg#*src=}"; mounted="\${src%%,*}"; fi
   if [[ "$prev" == --consent ]]; then consent="$arg"; fi
   prev="$arg"
@@ -108,6 +111,8 @@ test("W1-T19831 criterion 1: the snapshot container receives the cash key from t
   assert.equal(run.snapshotKey, cashKey, "the snapshot process receives the daemon's value, not the host's");
   assert.ok(run.calls.some(call => call.startsWith("run ") && call.includes("--source core=")), "the snapshot uses its own container");
   assert.ok(!run.result.stdout.includes(cashKey) && !run.result.stderr.includes(cashKey), "the key stays out of refresh output");
+  assert.match(run.result.stdout, /no copy of the code, .*absent-install/, "the failed copy's own answer is still printed");
+  assert.ok(run.calls.every(call => !call.includes(cashKey)), "the key stays out of docker's arguments");
 });
 
 test("the refresh still completes when the daemon has no cash key", () => {
