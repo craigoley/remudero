@@ -1,4 +1,4 @@
-/** The one-shot startup disk rung delegates temp and worker-home cleanup before worktree creation. */
+/** The one-shot startup disk rung delegates three cleanups before worktree creation. */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { logDiskReclaimRung } from "#src/run-task.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { LOOSE_OBJECT_FLOOR, reapGitObjectsAsync } from "#src/lib/object-reaper.js";
 import { sweepStaleTempDirs } from "#src/lib/tmp.js";
 import { sweepStaleWorkerHomes } from "#src/lib/worker-home.js";
 import type { Config } from "#src/lib/config.js";
@@ -32,12 +33,16 @@ test("runTaskBody calls logDiskReclaimRung — AFTER logWorktreeReapBootSurvey, 
   const reapBootIdx = runTaskSrc.indexOf("logWorktreeReapBootSurvey(", bodyIdx);
   assert.ok(reapBootIdx > bodyIdx, "runTaskBody must call logWorktreeReapBootSurvey — its sibling debris-reclaim rung");
 
-  const diskReclaimIdx = runTaskSrc.indexOf("logDiskReclaimRung(", bodyIdx);
+  const diskReclaimIdx = runTaskSrc.indexOf("await logDiskReclaimRung(", bodyIdx);
   assert.ok(diskReclaimIdx > bodyIdx, "runTaskBody must call logDiskReclaimRung — the W1-T411 rung");
   assert.ok(diskReclaimIdx > reapBootIdx, "the disk-reclaim rung must run AFTER logWorktreeReapBootSurvey");
 
   const worktreeAddIdx = runTaskSrc.indexOf("await worktreeAddAsync(", bodyIdx);
   assert.ok(worktreeAddIdx > diskReclaimIdx, "the disk-reclaim rung must run BEFORE this run's own worktreeAdd");
+  const startup = runTaskSrc.slice(reapBootIdx, worktreeAddIdx);
+  assert.match(startup, /const objectSweep = opts\.reapStartupObjects === undefined \? undefined : \{\s*repoDir,/);
+  assert.match(startup, /ownInflightLock: basename\(inflightLockPath\(join\(config.root, "state", "inflight"\), taskId\)\)/);
+  assert.match(startup, /await logDiskReclaimRung\(config, log, \{ objectSweep \}\)/);
 });
 
 // ── 2. NO NEW PREDICATE: no age/liveness arithmetic of its own, full delegation ────────────
@@ -193,19 +198,33 @@ describe("ledger safety — real sweeps, real fixtures, none reach state/ledger.
 // ── 5. ONE LEDGER LINE, and it is not decision-relevant ─────────────────────────────────────
 
 describe("one ledger line, summarising the whole rung, and it is not decision-relevant", () => {
-  it("the start-of-run disk step reports both sweeps in one clone-free ledger row", async () => {
+  it("W1-T18235: the disk step runs the three remaining cleanups and surveys no clone", async () => {
     const lines: Array<[string, Record<string, unknown>]> = [];
-    await logDiskReclaimRung(CONFIG, (s, f) => lines.push([s, f]), {
+    const repoDir = join(CONFIG.root, "repos", "managed");
+    const lock = "task.lock";
+    const result = await logDiskReclaimRung(CONFIG, (s, f) => lines.push([s, f]), {
       sweepTempDirs: () => tempSummary({ removed: ["rmd-a", "rmd-b"] }),
       sweepWorkerHomes: () => homeSummary({ removed: ["worker-home-1"] }),
+      objectSweep: {
+        repoDir,
+        ownInflightLock: lock,
+        reap: async (dir, inflight, deps) => {
+          assert.equal(dir, repoDir);
+          assert.equal(inflight, join(CONFIG.root, "state", "inflight"));
+          assert.equal(deps.ownInflightLock, lock);
+          assert.equal(deps.dryRun, false, "the shipped object policy arms the sweep");
+          return { pruned: 3, looseBefore: 9000 };
+        },
+      },
     });
+    assert.deepEqual(result, { tempDirsRemoved: 2, workerHomesRemoved: 1, objectsPruned: 3, objectsWouldPrune: 0 });
     assert.equal(lines.length, 1, "exactly one ledger line for the whole rung, not one per sweep");
     const [step, fields] = lines[0];
     assert.equal(step, "run.disk_reclaim");
     assert.deepEqual(fields, {
       tmp_dirs_removed: 2,
       worker_homes_removed: 1,
-      objects_pruned: 0,
+      objects_pruned: 3,
       objects_would_prune: 0,
     });
     assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), false, "the summary line must not be decision-relevant");
@@ -219,4 +238,38 @@ describe("one ledger line, summarising the whole rung, and it is not decision-re
     });
     assert.deepEqual(lines, [], "a pass that reclaims nothing writes no ledger line");
   });
+});
+
+test("W1-T18235: the object cleanup still reads a missing lsof as in use", async (t) => {
+  const fixture = fixtureBase();
+  t.after(fixture.cleanup);
+  const repoDir = join(fixture.root, "repos", "managed");
+  const emptyBin = join(fixture.root, "empty-bin");
+  mkdirSync(emptyBin);
+  const savedPath = process.env.PATH;
+  process.env.PATH = emptyBin;
+  let refusal: string | undefined;
+  try {
+    const result = await logDiskReclaimRung({ ...CONFIG, root: fixture.root }, () => {}, {
+      sweepTempDirs: () => tempSummary(),
+      sweepWorkerHomes: () => homeSummary(),
+      objectSweep: {
+        repoDir,
+        reap: async (dir, inflight, deps) => {
+          const result = await reapGitObjectsAsync(dir, inflight, {
+            ...deps,
+            looseObjectCount: () => LOOSE_OBJECT_FLOOR + 1,
+            listWorktrees: () => [],
+            runPrune: () => assert.fail("a missing lsof must refuse pruning"),
+          });
+          refusal = result.refusedBecause;
+          return result;
+        },
+      },
+    });
+    assert.equal(result.objectsPruned, 0);
+    assert.match(refusal ?? "", /^1 open handle/);
+  } finally {
+    process.env.PATH = savedPath;
+  }
 });

@@ -1618,7 +1618,7 @@ import {
   emissionsReport,
   EMISSIONS_ALLOWLIST,
 } from "./lib/emissions.js";
-import { runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
+import { reapGitObjectsAsync, runRepositoryMaintenance, maintenanceStores, activeWorkerProbes, defaultListInflightLocks, fleetPruneInputs, type MaintenanceContext } from "./lib/object-reaper.js";
 
 /** W1-T3092: bumped when the object reap OPERATION changes shape, so a stale ratification refuses
  *  rather than authorising something the operator never read. "2" (operator ruling 2026-10-06):
@@ -25159,6 +25159,10 @@ export const DISK_RECLAIM_DEFAULT_SWEEPS = {
   sweepWorkerHomes: sweepStaleWorkerHomesAsync,
 } as const;
 
+function readObjectReapPolicy(policy?: ReturnType<typeof loadDefaultPolicy>["values"]["objectReap"]) {
+  return policy ?? loadDefaultPolicy().values.objectReap;
+}
+
 /** One cadence over the canonical and managed object stores; policy is injectable. */
 export async function runRepositoryMaintenanceRung(
   config: Config,
@@ -25167,7 +25171,7 @@ export async function runRepositoryMaintenanceRung(
   policy?: ReturnType<typeof loadDefaultPolicy>["values"]["objectReap"],
   issues?: AsyncIssueGateway,
 ): Promise<void> {
-  const limits = policy ?? loadDefaultPolicy().values.objectReap;
+  const limits = readObjectReapPolicy(policy);
   // W1-T10750: the gateway is resolved at first use, so a store that never escalates never reads the repo identity.
   const operator = {
     open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
@@ -25192,9 +25196,9 @@ export async function runRepositoryMaintenanceRung(
   }
 }
 
-/** W1-T411: Run the temp and worker-home reapers on one-shot boot. Each sweep
+/** W1-T411: Run the temp, worker-home and managed object reapers on one-shot boot. Each sweep
  * owns its roots and reclaim checks, and a failure in one leaves the others running.
- * Emit one `run.disk_reclaim` summary only when a sweep reclaimed something. */
+ * Emit one `run.disk_reclaim` row for reclaim counts, a survey estimate or an object sweep error. */
 export async function logDiskReclaimRung(
   config: Parameters<ReturnType<typeof runTaskCommandHelpers>["logDiskReclaimRung"]>[0],
   log: Parameters<ReturnType<typeof runTaskCommandHelpers>["logDiskReclaimRung"]>[1],
@@ -43297,6 +43301,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
       const result = await runTask(arg, {
         allowStale: rest.includes("--allow-stale"),
         rerun: rest.includes("--rerun"),
+        reapStartupObjects: reapGitObjectsAsync,
       });
       console.log("\n" + JSON.stringify(result, null, 2));
       // c8 ignore next
@@ -44232,7 +44237,9 @@ function runTaskCommandHost(): RunTaskCommandHost {
     hostWorktreeGitResult,
     dispatchClaimReserverAsyncFor,
     WORKTREE_REAP_BOOT_CONTRACT_VERSION,
+    OBJECT_REAP_CONTRACT_VERSION,
     DISK_RECLAIM_DEFAULT_SWEEPS,
+    readObjectReapPolicy,
     createDaemonGatewayFactory,
     readRegistrationChanges,
     commitWorkerEdits,

@@ -1,4 +1,4 @@
-// Dispatch-time reaping is retired; policy and recovery belong to the cadence rung.
+// Daemon dispatch leaves object reaping and recovery to the maintenance cadence.
 import assert from "node:assert/strict";
 import { chmodSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,7 +43,7 @@ const quietDeps = {
   looseObjectCount: () => LOOSE_OBJECT_FLOOR + 1,
 };
 
-// The cadence rung loads shipped policy; dispatch does not load the retired object policy.
+// The cadence rung loads shipped policy for daemon runs.
 
 test("the maintenance rung loads shipped policy when the daemon root has no plan", async () => {
   const root = scratch();
@@ -62,14 +62,12 @@ test("the maintenance rung loads shipped policy when the daemon root has no plan
   assert.equal(existsSync(join(store.dir, ".git", "gc.log")), false);
 });
 
-test("dispatch does not load retired object policy, probe handles or invoke a reaper", async () => {
+test("daemon dispatch does not load object policy or invoke the startup reaper", async () => {
   const calls: string[] = [];
   const rows: string[] = [];
   const out = await logDiskReclaimRung({ root: scratch() } as never, (s) => rows.push(s), {
     ...noSweeps,
     objectPolicy: () => { calls.push("policy"); throw new Error("retired policy must not load"); },
-    objectOpenFileCount: () => { calls.push("handles"); return 0; },
-    reapObjects: () => { calls.push("reap"); return { pruned: 50, looseBefore: 9000 }; },
   });
   assert.deepEqual(calls, [], "dispatch invokes no object-maintenance seams");
   assert.deepEqual(rows, [], "dispatch emits no object-maintenance decisions");

@@ -47,7 +47,7 @@ async function ticksWhile<T>(pending: () => Promise<T>): Promise<{ value: T; tic
   }
 }
 
-// The legacy probe remains bounded; dispatch no longer wires it.
+// The object reaper uses the awaited, bounded probe.
 
 test("the awaited open-handle probe keeps a timer firing while lsof is pending", async () => {
   const dir = scratch("probe-tick");
@@ -129,7 +129,7 @@ test("W1-T18235: the clone module exports only the open-files check", () => {
   assert.deepEqual(Object.keys(cloneLib).sort(), ["defaultOpenFileCount", "defaultOpenFileCountAsync"]);
 });
 
-test("W1-T18235: the object cleanup still reads a missing lsof as in use", async (t) => {
+test("both open-file probes fail closed when lsof is missing", async (t) => {
   const dir = scratch("probe-missing");
   const emptyBin = scratch("probe-empty-bin");
   t.after(() => {
