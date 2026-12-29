@@ -3070,7 +3070,9 @@ export function isRepairTurnDisposition(disposition: string): boolean {
 /** W1-T9808: a latched restart's admission predicate. A call without `surface` is a probe: no hold row, no count. */
 export type RestartAdmission = ((
   kind: "review" | "plan-review" | "fix-dispatch" | "dispatch-refill", surface?: "light" | "light-refill" | "full-sweep", lengthMs?: number,
-) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true };
+) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
+  /** W1-T19780: a restart is decided, not only likely, so a pass starts no question a restart would have to wait for. */
+  readonly decided?: true };
 
 /** W1-T9808: may this light pass open its fix lanes? Not on a review-only pass but boot after the claim sweep, nor when the latch refuses. */
 export function lightPassFixAdmitted(scope?: LightPassScope): boolean {
@@ -3918,7 +3920,7 @@ function heapHeldLightPass<S extends LightPassScope | undefined>(
   const current = () => signalAdmissionHolds.get(deps) ?? prior;
   const admit: RestartAdmission = Object.assign(
     (...args: Parameters<RestartAdmission>) => current()?.(...args) !== false && !heldForOverdueRestart(deps, args[0]),
-    { recycleWait: scope?.admit?.recycleWait },
+    { recycleWait: scope?.admit?.recycleWait, decided: scope?.admit?.decided },
   );
   Object.defineProperty(admit, "heldBy", { get: () => signalAdmissionHolds.get(deps)?.heldBy ??
     (heldForOverdueRestart(deps, "review") ? OVERDUE_RESTART_HELD_BY : prior?.heldBy) });
@@ -7552,7 +7554,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     windowDeadlineMs: number };
   // W1-T12231: predict the drain deadline from each in-flight kind's age and measured lengths (`deriveDrainWait`, deployer.ts), largest wait, capped by
   // `maxDrainWaitMs`; no samples keeps today's limit as `no_history`. The old sweepWallClockBoundMs deadline abandoned long rounds.
-  type DrainPrediction = { kind: string; wait_ms: number; source: DerivedDrainWait["source"] | "no_history"; samples: number;
+  type DrainPrediction = { kind: string; wait_ms: number; source: DerivedDrainWait["source"] | "no_history" | "bounded"; samples: number;
     lanes: ReadonlyArray<{ run_id: string; age_s: number; remaining_s?: number; basis?: string }> };
   type DrainDeadline = { deadlineMs: number; source: "derived" | "no_history" | "limit"; derivedWaitMs: number;
     predictions: DrainPrediction[]; ledgerUnreadable?: string; uncapped?: true };
@@ -7583,9 +7585,16 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       });
       const lengths = kind === "review" ? reviewRunLengthsMs(lines) : kind === "fix-dispatch" ? fixRoundLengthsMs(lines)
         : kind === "light-pass-action" ? lightPassActionLengthsMs() : [];
-      if (lengths.length === 0) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
+      const derived = lengths.length === 0 ? undefined : deriveDrainWait(lengths, lanes, Math.ceil(sweepWallClockBoundMs / 1000));
+      // W1-T19780: a light-pass action no finished one covers still ends: its walk is left behind at the walk limit, so the
+      // rest of that limit is the longest wait. Read as unmeasured, it put off 1,031 of 1,264 restart decisions on 2026-12-28.
+      if (kind === "light-pass-action" && derived?.source !== "observed") {
+        const bounded = lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS,
+          remaining_s: Math.max(0, Math.ceil(LIGHT_PASS_WALK_LIMIT_MS / 1000 - lane.ageS)), basis: "walk_limit" }));
+        return { kind, wait_ms: 1000 * Math.max(0, ...bounded.map((lane) => lane.remaining_s)), source: "bounded", samples: lengths.length, lanes: bounded };
+      }
+      if (derived === undefined) return { kind, wait_ms: sweepWallClockBoundMs, source: "no_history", samples: 0,
         lanes: lanes.map((lane) => ({ run_id: lane.runId, age_s: lane.ageS })) };
-      const derived = deriveDrainWait(lengths, lanes, Math.ceil(sweepWallClockBoundMs / 1000));
       return { kind, wait_ms: derived.waitS * 1000, source: derived.source, samples: derived.samples, lanes: derived.lanes };
     });
     const derivedWaitMs = Math.max(0, ...predictions.map((prediction) => prediction.wait_ms));
@@ -7669,8 +7678,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const likelyAdmission: RestartAdmission = Object.assign(
     (...args: Parameters<RestartAdmission>) => restartAdmission(...args),
     { heldBy: "restart likely, and the work would outlast the predicted restart and its drain" });
+  const decidedAdmission: RestartAdmission = Object.assign(
+    (...args: Parameters<RestartAdmission>) => restartAdmission(...args), { decided: true as const });
   const latchedAdmission = (): RestartAdmission | undefined =>
-    signalAdmissionHolds.get(deps) ?? (restartWindow ? restartAdmission : restartLikely() ? likelyAdmission : undefined);
+    signalAdmissionHolds.get(deps) ?? (restartWindow ? decidedAdmission : restartLikely() ? likelyAdmission : undefined);
   // W1-T18477: a restart that is only LIKELY has not closed merging, so it drops no posted pass; a decided one does.
   // Declared before the lane starts: a pass left from before the boot is read at once.
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;

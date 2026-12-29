@@ -20797,7 +20797,9 @@ export interface SweepDeps {
   fixDispatchFleetHold?: () => string | undefined;
   /** W1-T13750: the stuck-state registry's probe for a fix-dispatch cause it names; undefined for any other cause. */
   fixDispatchCauseProbe?: (cause: string, reading?: { pressure: FixHostPressure; activeWorkers: number }) => Promise<"clear" | "present" | undefined>;
-  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true };
+  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
+    /** W1-T19780: a restart is decided ({@link startEligibilityRefreshes} then asks nothing new). */
+    readonly decided?: true };
   /** W1-T11148: the head diff (reviewer's source) and the plan-lane bound's readings; absent: code lane, review-width bound. */
   readPrHeadDiff?: (pr: OpenPrView) => Promise<string>;
   readPlanLaneCapacity?: (policy: SweepPolicy) => PlanLaneCapacityReading;
@@ -25224,7 +25226,7 @@ async function drainDetachedSweepActionsWithin(
   const detachedDrainBoundMs = Math.max(0, opts.boundMs);
   const released = new Set<Promise<void>>();
   const waitingActions = () => [...detachedSweepActions].filter(([work, action]) => {
-    if (!opts.freshness || action.phase === "worker" || action.phase === "admission") return true;
+    if (!opts.freshness || isRestartInterruptible(action)) return true;
     if (!released.has(work)) {
       released.add(work);
       opts.onRelease?.({
@@ -25232,6 +25234,7 @@ async function drainDetachedSweepActionsWithin(
         ageMs: Math.max(0, systemClock.now() - action.startedAtMs), phase: action.phase,
         reason: action.phase === "best-effort"
           ? "best-effort cadence is redone after restart"
+          : outlastsWalkLimit(action) ? "a walk left behind at its limit is redone after restart"
           : "pushed fix CI wait is re-derived after restart",
       }, work);
     }
@@ -25281,7 +25284,14 @@ export function detachedSweepActionCount(): number {
  * {@link restartDrainInventory} lists and the freshness drain awaits (one predicate, so busy and the drain cannot
  * disagree about what a restart loses). Best-effort cadences and CI waits are released at once and lose nothing. */
 function isRestartInterruptible(action: DetachedSweepActionRegistration): boolean {
-  return action.phase === "worker" || action.phase === "admission";
+  return (action.phase === "worker" || action.phase === "admission") && !outlastsWalkLimit(action);
+}
+
+/** W1-T19780: a light-pass action older than a walk may last. Its walk was left behind at that age ({@link LIGHT_PASS_WALK_LIMIT_MS}),
+ *  so it may change nothing any more, and a restart has nothing to wait for: the successor walks the head again. On 2026-12-28 two
+ *  such actions hung for two hours and put off every restart decision of that time. */
+function outlastsWalkLimit(action: DetachedSweepActionRegistration): boolean {
+  return action.actionKind === "light-pass-action" && systemClock.now() - action.startedAtMs >= LIGHT_PASS_WALK_LIMIT_MS;
 }
 
 export function restartInterruptibleDetachedActionCount(): number {
@@ -40889,11 +40899,14 @@ function eligibilityRefreshDue(pr: OpenPrView, policy: SweepPolicy, now: number,
 /** W1-T17608: ask for the refresh-before-review when a head turns review-eligible, not when a slot opens (asked inside `rmd review`, it cost ~1,267 minutes in 7 days).
  * Each due head's ask runs detached like a W1-T17501 base probe: the pass waits one macrotask and a later pass reads the rest. The ruling is the review lane's own;
  * `rmd review` still asks at its start. */
-export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log">,
+export async function startEligibilityRefreshes(prs: readonly OpenPrView[],
+  deps: Pick<SweepDeps, "refreshHeadAtEligibility" | "dryRun" | "log" | "continueReviewAdmissions" | "restartAdmission">,
   policy: SweepPolicy, now: number, lines: ReadonlyArray<Record<string, unknown>>, outcomes: ReviewAdmissionOutcomes,
   nextInLine: ReadonlySet<string> = new Set()): Promise<void> {
   const ask = deps.refreshHeadAtEligibility;
   if (ask === undefined || deps.dryRun) return;
+  // W1-T19780: once a restart is decided no review starts here, and each new ask would lengthen the wait for the restart.
+  if (deps.continueReviewAdmissions?.restartDecided?.() === true || deps.restartAdmission?.decided === true) return;
   let started = false;
   for (const pr of prs) {
     const next = nextInLine.has(lightPassHeadKey(pr));
