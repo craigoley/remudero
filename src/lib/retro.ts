@@ -2760,61 +2760,6 @@ export function renderProceduralCandidates(candidates: ProceduralCandidate[]): s
 // Operator requirement: follow-up research, actions and tasks "get added to the plan". run-task.ts ledgers each
 // `## Follow-ups` entry as `report.followups`; this mines them into proposals (§12 rule 27, W1-T2456).
 
-export interface StandingRetroDebt {
-  entries: { number: number; text: string; ageCycles: number }[];
-  openCount: number;
-  dwellCycles: number;
-}
-
-const COUNT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
-  "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
-const TENS_WORDS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
-
-/**
- * A count below a hundred, in digits or words; -1 otherwise, matching no corpus.
- * W1-T18132: the word list stopped at twenty, failing every retro past it.
- */
-function countFromWords(written: string): number {
-  if (/^\d+$/.test(written)) return Number(written);
-  const [first, second, ...more] = written.toLowerCase().split(/[- ]/);
-  const tens = TENS_WORDS.indexOf(first!);
-  if (more.length > 0) return -1;
-  if (tens < 0) return second === undefined ? COUNT_WORDS.indexOf(first!) : -1;
-  const ones = second === undefined ? 0 : COUNT_WORDS.indexOf(second);
-  return ones > 9 || ones < 0 || (second !== undefined && ones === 0) ? -1 : (tens + 2) * 10 + ones;
-}
-
-/** Read the numbered standing corpus, including tombstones, and verify its declared totals. */
-export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
-  const header = "**(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES";
-  const start = masterPlan.indexOf(header);
-  if (start < 0 || masterPlan.indexOf(header, start + header.length) >= 0) {
-    throw new Error("standing-debt section missing or ambiguous");
-  }
-  const section = masterPlan.slice(start);
-  const summary = /\*\*([A-Za-z]+(?:[- ][A-Za-z]+)?|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d{1,3}(?:,\d{3})+|\d+) cycles?\*\*/.exec(section);
-  if (!summary) throw new Error("standing-debt count or format changed");
-  const declaredCount = countFromWords(summary[1]!);
-  const body = section.slice(0, summary.index);
-  const markers = [...body.matchAll(/\*\*\((\d+)\)\*\*/g)];
-  if (markers.length === 0) throw new Error("standing-debt numbered corpus missing");
-  const entries: StandingRetroDebt["entries"] = [];
-  for (let i = 0; i < markers.length; i++) {
-    const marker = markers[i]!;
-    if (Number(marker[1]) !== i + 1) throw new Error("standing-debt numbered identity changed");
-    const text = body.slice(marker.index! + marker[0].length, markers[i + 1]?.index ?? body.length).trim();
-    if (/^struck by R\d+\b/.test(text)) continue;
-    const ages = [...text.matchAll(/\*\*AGE: (\d+) cycles?\b/g)];
-    if (ages.length !== 1) throw new Error(`standing-debt entry ${i + 1} age missing or ambiguous`);
-    entries.push({ number: i + 1, text, ageCycles: Number(ages[0]![1]) });
-  }
-  const dwellCycles = entries.reduce((total, entry) => total + entry.ageCycles, 0);
-  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2]!.replaceAll(",", ""))) {
-    throw new Error("standing-debt entries do not match declared count and dwell");
-  }
-  return { entries, openCount: entries.length, dwellCycles };
-}
-
 /** One followup entry off a `report.followups` event, with provenance and a stable `entryId`. */
 export interface FollowupCandidate {
   entryId: string;
