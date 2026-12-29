@@ -1,25 +1,39 @@
 import assert from "node:assert/strict";
-import { renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { gitCiFrictionOwnerSearch, withoutOwnRedRounds, type CiFrictionRound } from "#src/lib/ci-friction-gardener.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
-test("W1-T19804: a pass over more than 300 pull requests leaves none unread", () => {
+test("W1-T19804: a pass over more than 300 pull requests leaves none unread", (t) => {
   const file = "test/thing.test.ts";
+  const repo = gitRepo({ scope: t });
+  mkdirSync(join(repo.dir, "test"));
+  writeFileSync(join(repo.dir, file), "// seed\n");
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "seed failing test");
   const rounds: CiFrictionRound[] = Array.from({ length: 302 }, (_, i) => ({
     pr: i + 1, cause: { kind: "check", name: `test:${file}` }, minutes: 40,
   }));
+  for (const { pr } of rounds) {
+    writeFileSync(join(repo.dir, file), `// changed by PR ${pr}\n`);
+    repo.git("add", ".");
+    repo.git("commit", "-qm", `fix: change test (#${pr})`);
+  }
+  const calls: string[][] = [];
+  const search = gitCiFrictionOwnerSearch(args => { calls.push([...args]); return repo.git(...args); }, "main");
   const reads: number[] = [];
   const result = withoutOwnRedRounds([...rounds, rounds[0]!], {
-    readSource: () => "",
-    readPrChangedPaths: (pr) => { reads.push(pr); return [file]; },
+    ...search,
+    readPrChangedPaths: (pr, head) => { reads.push(pr); return search.readPrChangedPaths!(pr, head); },
   });
   assert.deepEqual(reads, rounds.map(r => r.pr), "read each PR once, including those beyond 300");
   assert.deepEqual(result.kept, []);
   assert.deepEqual(result.unread, []);
   assert.deepEqual(result.dropped[0]?.prs, reads);
+  assert.equal(calls.filter(args => args[0] === "log" && args.includes("--name-only")).length, 1,
+    "the production reader supplies every PR's changed paths in one history read");
 });
 
 test("W1-T19804: one git read names the changed files of every squash commit in the window", (t) => {
