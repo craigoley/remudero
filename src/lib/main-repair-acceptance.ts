@@ -117,8 +117,11 @@ export function* diffAnchorCandidates(
     if (byteLine === undefined && /\sin\s/i.test(line)) continue;
     if (!/\.[^/]+$/.test(path) || /\s/.test(path) || path.includes("..")) continue;
     if (addedLineIsComment(path, line, lineNumber, textAt(path))) continue;
-    const pattern = byteLine === undefined ? escapeGrepLiteral(line) : byteGrepPattern(byteLine);
+    let pattern = byteLine === undefined ? escapeGrepLiteral(line) : byteGrepPattern(byteLine);
     const dialect = byteLine === undefined ? "grep" : "byte grep";
+    // W1-T9277: a line that is one quoted string reads as a wrapped pattern; the text inside the quotes finds it too.
+    const bare = wrappedGrepPattern(`${dialect}: ${pattern} in ${path}`)?.bare;
+    if (bare !== undefined && bare.length >= DIFF_ANCHOR_MIN_LENGTH) pattern = bare;
     const proof = `${dialect}: ${pattern} in ${path}`;
     if (parseWhitelistedProof(proof) === null || breMetacharsIn(pattern).blocking.length > 0) continue;
     if (wrappedGrepPattern(proof) !== undefined) continue;

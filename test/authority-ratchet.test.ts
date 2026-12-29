@@ -195,7 +195,7 @@ function undeclaredChildCallers(rows: readonly CallerRowShape[], files: readonly
 }
 
 function trackedAllSrcFiles(): string[] {
-  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", "src/"], { encoding: "utf8" })
+  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", "src/"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\0")
     .filter(Boolean);
 }
