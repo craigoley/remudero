@@ -12,9 +12,8 @@
  * throughout because the newest head's required checks were always pending.
  *
  * THE FIX. `.github/workflows/main-tripwire.yml` — a new, non-required, per-commit workflow,
- * grouped so a push can NEVER supersede another push's tripwire run — runs the suites this
- * merge's own pushed range affects (W1-T4404's selector, used for real here, never in the required
- * `ci` lane it stays SHADOW in) against the MERGED tree. `src/lib/main-health-rung.ts` reads a RED
+ * grouped so a push can NEVER supersede another push's tripwire run — runs the test files this
+ * merge's own pushed range touched (and nothing after them, W1-T19754) against the MERGED tree. `src/lib/main-health-rung.ts` reads a RED
  * tripwire on main's newest head as main red at once, without waiting on the (possibly still-
  * pending, possibly minutes-away) full required run — the asymmetry is one-directional: a GREEN
  * tripwire is never read as evidence of green, only the full required run may report that.
@@ -26,8 +25,8 @@
  * the ref-keyed shape before asserting the shipped, sha-keyed shape never does that.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -44,6 +43,7 @@ import {
 import type { GhApiFetcher } from "../src/lib/open-prs-rest.js";
 import { mainHealthFromRollup, type RollupCheckEntry } from "../src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+import { gitRepo } from "./helpers/git-repo.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW_PATH = join(REPO_ROOT, ".github", "workflows", "main-tripwire.yml");
@@ -51,7 +51,7 @@ const WORKFLOW_PATH = join(REPO_ROOT, ".github", "workflows", "main-tripwire.yml
 type WorkflowJob = {
   name?: string;
   "timeout-minutes"?: number;
-  steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+  steps?: Array<{ name?: string; uses?: string; if?: string; run?: string }>;
 };
 
 type WorkflowDoc = {
@@ -64,39 +64,6 @@ type WorkflowDoc = {
 function loadWorkflow(): WorkflowDoc {
   return parseYaml(readFileSync(WORKFLOW_PATH, "utf8")) as WorkflowDoc;
 }
-
-test("W1-T4690: the budgeted pass runs in its own process group and the whole group ends at the budget", () => {
-  const body = loadWorkflow().jobs["main-tripwire"]!.steps!.find((step) => step.run?.includes("TRIPWIRE_REMAINING_S"))?.run ?? "";
-  const program = /node --import tsx --input-type=module <<'NODE'\n([\s\S]*?)\nNODE/.exec(body)?.[1];
-  assert.ok(program, "the actual workflow must use the process-group supervisor");
-  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}tripwire-group-`));
-  const pidFile = join(dir, "child.pid");
-  const grandchildFile = join(dir, "grandchild.pid");
-  let child: number | undefined;
-  let grandchild: number | undefined;
-  try {
-    const command = `sh -c 'echo $$ > "${pidFile}"; trap "" TERM; sleep 300 & echo $! > "${grandchildFile}"; wait'`;
-    const output = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program], {
-      cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, TRIPWIRE_RUN_LIST: command, TRIPWIRE_REMAINING_S: "1" },
-    });
-    child = Number(readFileSync(pidFile, "utf8").trim());
-    assert.ok(Number.isSafeInteger(child) && child > 1);
-    assert.match(output, /entire test process group was stopped/);
-    grandchild = Number(readFileSync(grandchildFile, "utf8").trim());
-    for (const pid of [child, grandchild]) {
-      assert.ok(Number.isSafeInteger(pid) && pid > 1);
-      // Linux may briefly retain a dead orphan as a zombie until PID 1 reaps it.
-      const status = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
-      assert.ok(status.status === 1 || /^Z/.test(status.stdout.trim()), `process ${pid} is still running: ${status.stdout}`);
-    }
-    assert.throws(() => execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", program], {
-      cwd: REPO_ROOT, env: { ...process.env, TRIPWIRE_RUN_LIST: "exit 124", TRIPWIRE_REMAINING_S: "30" }, stdio: "pipe",
-    }), (error: unknown) => (error as { status?: number }).status === 124, "a command's own exit 124 must stay red");
-  } finally {
-    for (const pid of [child, grandchild]) if (pid !== undefined) { try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 // ── GitHub's own queueing rule, minimally reproduced ────────────────────────────────────────────
 //
@@ -190,42 +157,75 @@ test("W1-T4472: the tripwire is never added to the required gate — a non-requi
     raw,
     /main-tripwire/,
     "ci-gate.yml's REQUIRED list must never name main-tripwire — it is a best-effort subset run " +
-      "(a plan/docs-only push affects zero suites; an unmodelled change falls back to the fast " +
-      "tier only), and requiring it would deadlock merges on a check built to sometimes run nothing",
+      "(only the merge's own test files), and it is no evidence that main is green",
   );
 });
 
-test("W1-T4472: the selection step always includes every touched test file and falls back to the fast tier on a full-run trigger", () => {
-  const doc = loadWorkflow();
-  const job = doc.jobs["main-tripwire"];
-  assert.ok(job, "main-tripwire.yml must declare the main-tripwire job");
-  const selectStep = (job!.steps ?? []).find((s) => s.run?.includes("main-tripwire-select.mjs"));
-  assert.ok(selectStep?.run, "expected a step that generates and runs the selection script");
-  const body = selectStep!.run!;
+/** Runs the real step bodies in a real repository, up to the first `if:` that is false, with stub npm, npx and test runner. */
+function runTripwire(before: Record<string, string>, after: Record<string, string | null>, runnerExit = 0) {
+  const repo = gitRepo({ kind: "t19754", seedCommit: false });
+  const commit = (files: Record<string, string | null>) => {
+    for (const [path, body] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
+      if (body === null) rmSync(join(repo.dir, path));
+      else writeFileSync(join(repo.dir, path), body);
+    }
+    repo.git("add", "-A");
+    repo.git("commit", "--quiet", "--allow-empty", "-m", "merge");
+    return repo.git("rev-parse", "HEAD");
+  };
+  const base = commit(before);
+  const head = commit(after);
+  const temp = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t19754-`));
+  const log = join(temp, "calls");
+  const output = join(temp, "output");
+  writeFileSync(log, "");
+  writeFileSync(output, "");
+  for (const name of ["npm", "npx", "node"]) {
+    writeFileSync(join(temp, name), `#!/usr/bin/env bash\necho "${name} $*" >> "${log}"\n${name === "node" ? `cat tripwire-touched.txt >> "${log}"; echo "# tests 1"; exit ${runnerExit}` : ""}\n`, { mode: 0o755 });
+  }
+  let status = 0;
+  const said: string[] = [];
+  for (const step of loadWorkflow().jobs["main-tripwire"]!.steps ?? []) {
+    const touched = /^touched=(.*)$/m.exec(readFileSync(output, "utf8"))?.[1];
+    assert.ok(step.if === undefined || step.if === "steps.range.outputs.touched != '0'", `unexpected if: ${step.if}`);
+    if (step.if !== undefined && touched === "0") continue;
+    if (step.run === undefined) {
+      if (step.uses?.startsWith("actions/setup-node@")) said.push("setup-node");
+      continue;
+    }
+    const body = step.run.replaceAll("${{ github.event.before }}", base).replaceAll("${{ github.sha }}", head);
+    const r = spawnSync("bash", ["-e", "-c", body], { cwd: repo.dir, encoding: "utf8",
+      env: { ...process.env, PATH: `${temp}:${process.env.PATH}`, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(temp, "summary") } });
+    said.push(r.stdout);
+    status = r.status ?? 1;
+    if (status !== 0) break;
+  }
+  return { status, calls: readFileSync(log, "utf8"), out: said.join("\n") };
+}
 
-  assert.match(body, /affectedSelectionOrFull/, "must call the real (non-shadow-only) selector library");
-  assert.match(body, /readAffectedSuitesInput/);
-  assert.match(
-    body,
-    /touchedTests/,
-    "must compute the range's own touched test files, not rely on the selector alone",
-  );
-  assert.match(
-    body,
-    /tripwire-touched\.txt/,
-    "touched test files must be written to their own list — always run, and run first",
-  );
-  assert.match(
-    body,
-    /selection\.fullRun/,
-    "must branch on a full-run trigger",
-  );
-  assert.match(
-    body,
-    /tierFiles\(testFiles, manifest\)/,
-    "a full-run trigger must fall back to the fast tier (test-tier-manifest.mjs's own tiering), " +
-      "never the full ~37-41 minute run this workflow exists to avoid",
-  );
+test("W1-T19754: the quick check runs the merge's own test files and nothing after them", () => {
+  const before = { "test/old.test.ts": "1", "test/deleted.test.ts": "1", "test/helpers/h.ts": "1", "src/a.ts": "1" };
+  const after = { "test/old.test.ts": "2", "test/deep/new.test.ts": "1", "test/deleted.test.ts": null, "test/helpers/h.ts": "2", "src/a.ts": "2" };
+  const ran = runTripwire(before, after);
+  assert.equal(ran.status, 0, ran.out);
+  assert.deepEqual(ran.calls.trim().split("\n"), [
+    "npm ci",
+    "npx playwright install chromium",
+    "node scripts/test-with-retry.mjs node scripts/test-tier-manifest.mjs --run-candidates tripwire-touched.txt --shard 1/1",
+    "test/deep/new.test.ts",
+    "test/old.test.ts",
+  ]);
+  const red = runTripwire(before, after, 1);
+  assert.equal(red.status, 1, "a touched test that fails turns the quick check red");
+  assert.match(red.out, /::error::main-tripwire: a test file this merge itself touched failed \(exit 1\)/);
+});
+
+test("W1-T19754: a merge that changed no test file installs nothing", () => {
+  const ran = runTripwire({ "src/a.ts": "1", "test/gone.test.ts": "1" }, { "src/a.ts": "2", "test/gone.test.ts": null });
+  assert.equal(ran.status, 0, ran.out);
+  assert.equal(ran.calls, "");
+  assert.doesNotMatch(ran.out, /setup-node/);
 });
 
 // ── src/lib/main-health-rung.ts: a red tripwire reads main red at once ─────────────────────────
@@ -349,22 +349,10 @@ test("a tripwire cancelled at its job timeout is no evidence that main is red", 
   }
 });
 
-test("the tripwire runs the touched files first and reports an exhausted budget as neutral, not a timeout", () => {
-  const doc = loadWorkflow();
-  const runStep = (doc.jobs["main-tripwire"]!.steps ?? []).find((s) => s.run?.includes("tripwire-suites.txt") && s.run?.includes("timeout"));
-  assert.ok(runStep?.run, "expected the run step to bound the selected suites with timeout");
-  const body = runStep!.run!;
-  assert.ok(body.indexOf("run_list tripwire-touched.txt") < body.indexOf("run_list tripwire-suites.txt"), "touched files run before the rest");
-  assert.match(body, /if \(result.timeout\)[\s\S]*?process.exit\(0\)/, "only the supervisor timeout receipt makes an exhausted budget neutral");
-  const budget = Number(runStep!.env?.TRIPWIRE_BUDGET_S);
-  const jobTimeoutS = Number(doc.jobs["main-tripwire"]!["timeout-minutes"]) * 60;
-  assert.ok(budget > 0 && budget < jobTimeoutS - 120, "the budget ends well inside the job timeout, leaving room for setup");
-});
-
 test("the tripwire installs Chromium the way the ci job does, before any suite runs", () => {
   const steps = loadWorkflow().jobs["main-tripwire"]!.steps ?? [];
   const install = steps.findIndex((s) => s.run?.trim() === "npx playwright install chromium");
-  const firstRun = steps.findIndex((s) => s.run?.includes("run_list tripwire-touched.txt"));
+  const firstRun = steps.findIndex((s) => s.run?.includes("--run-candidates tripwire-touched.txt"));
   assert.ok(install >= 0, "a touched browser suite (e.g. workflow-playwright-install) failed here on 2026-09-29 for want of Chromium");
   assert.ok(install < firstRun, "Chromium is installed before the touched files run");
   assert.ok(!steps[install]!.run!.includes("--with-deps"), "the same no-apt install ci.yml uses");

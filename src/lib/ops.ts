@@ -493,18 +493,6 @@ export function priorEscalatedAlertIds(lines: Array<Record<string, unknown>>): S
   return new Set([...opened].filter(([id, ts]) => !retired.has(id) || ts > retired.get(id)!).map(([id]) => id));
 }
 
-/** Escalation history for one repository's open alerts, under the bare ids the alert lane matches. */
-export function alertLaneHistory(
-  lines: Array<Record<string, unknown>>, open: RawAlert[], owner: string, repo: string,
-): Array<Record<string, unknown>> {
-  const bareIds = new Map(open.map((alert) => [repoAlertTaskId(owner, repo, alert), alertTaskId(alert)]));
-  return lines.flatMap((row) => {
-    if (row.step !== "escalation.issue_opened" && row.step !== "ops.alert_escalation_retired") return [row];
-    const taskId = typeof row.task_id === "string" ? bareIds.get(row.task_id) : undefined;
-    return taskId === undefined ? [] : [{ ...row, task_id: taskId }];
-  });
-}
-
 async function retireAlertEscalations(
   owner: string, repo: string, deps: OpsPollDeps, lines: Array<Record<string, unknown>>, open: RawAlert[], readFailures: ReadonlyMap<AlertSource, string>,
 ): Promise<void> {

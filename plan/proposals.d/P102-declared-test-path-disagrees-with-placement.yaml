@@ -10,6 +10,8 @@
 # Distinct from P46 (a premise rots between filing and dispatch): no input changed; two callers ask one question differently.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R159: W1-T10053 (#25131) reports its declared test/codex-home-reads-are-attributed-per-run.test.ts lives under test/worker/,
+# and W1-T10276 (#25145) asks to reconcile an explicit CI gate path with `rmd test-place`, which computes test/worker/.
 id: P102
 title: 'A filed test path and the placement tool disagree, so a fix round adds a duplicate test'
 status: open

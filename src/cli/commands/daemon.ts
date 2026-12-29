@@ -2931,6 +2931,7 @@ export async function daemonCommand(
     stateDir: join(config.root, "state"), owner: target.owner, repo: target.repo, primary: target.isSelf,
     entry: fileURLToPath(new URL(`../../log-request-child${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)),
     execArgv: runsBundled() ? [...process.execArgv, "--import", import.meta.resolve("tsx")] : undefined,
+    taskIds: { repoRoot, entry: fileURLToPath(new URL(`../../run-task${import.meta.url.endsWith(".ts") ? ".ts" : ".js"}`, import.meta.url)) },
     gh: (args) => ghJsonAsync(args), clock: systemClock, log,
   }));
   // W1-T2277: digest cadence, self-target only (config.root). Without it the rung is dead code (#1066).

@@ -25,10 +25,10 @@ import {
   classifyActionsIncident,
   createActionsStatusReader,
   unreadableActionsIncident,
-} from "../src/lib/actions-incident.js";
-import { clockFromMillisFn } from "../src/lib/clock.js";
-import { DECISION_RELEVANT_LEDGER_STEPS, appendLedger } from "../src/lib/ledger.js";
-import { readLedgerLines } from "../src/lib/status.js";
+} from "#src/lib/actions-incident.js";
+import { clockFromMillisFn } from "#src/lib/clock.js";
+import { DECISION_RELEVANT_LEDGER_STEPS, appendLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import {
   CHECK_REQUEUE_DEFERRED_STEP,
   CHECK_REQUEUE_STEP,
@@ -39,8 +39,8 @@ import {
   type FixDispatchEvidence,
   type OpenPrView,
   type SweepDeps,
-} from "./helpers/sweep-test.js";
-import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+} from "#test/helpers/sweep-test.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const T0 = Date.parse("2026-10-05T20:50:00Z");
 const HEAD = "c0ffee5939aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
