@@ -1,3 +1,4 @@
+// @census-reads: src/ test/every-live-ledger-decision-step-survives-rotation.test.ts — every ledger step read under src, the retained steps, itself.
 import assert from "node:assert/strict";
 import { globSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

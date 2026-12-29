@@ -1,6 +1,6 @@
 /**
- * The ci-friction ladder end to end: the gardener walks the costliest causes, leaves merge conflicts to
- * the hot-file gardener, drafts the first open cause against the code that owns it, sends a cause with
+ * The ci-friction ladder end to end: the gardener walks the costliest causes, reports a merge conflict on
+ * no named file, drafts the first open cause against the code that owns it, sends a cause with
  * no locatable owner (or a spent ladder) to a person instead of a docs record, and replays the past
  * week from the ledger union and main's plan history read-only.
  */
@@ -60,7 +60,7 @@ test("the ladder skips conflicts and held causes and drafts the first open cause
     nowMs: NOW,
   });
   assert.deepEqual(ladder.map((l) => [l.cause, l.state, l.task]), [
-    ["conflict:merge-conflict", "delegated", undefined],
+    ["conflict:merge-conflict", "reported", undefined],
     ["check:held", "in_progress", "W1-T1"],
     ["fix_refusal:the-worker-changed-nothing", "draft", undefined],
     ["check:later", "draft", undefined],
@@ -234,7 +234,7 @@ test("the replay walks the past window and names where each draft would point", 
   assert.equal(lines[0]!.next, undefined, "nothing had happened yet at the first step");
   assert.deepEqual(lines[1]!.next, { key: "check:reviewer-unmet", state: "draft", rung: 1 });
   assert.deepEqual(lines[1]!.owner, ["src/run-task.ts"]);
-  assert.equal(lines[1]!.causes.some((c) => c.key === "conflict:merge-conflict"), false, "conflicts are the hot-file gardener's");
+  assert.equal(lines[1]!.causes.some((c) => c.key === "conflict:merge-conflict"), false, "a conflict on no named file has nothing to change");
   const text = renderCiFrictionReplay(lines);
   assert.match(text, /nothing to draft/);
   assert.match(text, /draft check:reviewer-unmet \(rung 1\) → src\/run-task\.ts/);

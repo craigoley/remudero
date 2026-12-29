@@ -125,7 +125,6 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/branch-reaper.ts": { count: 5, reason: "CHECKOUT: the reaper's injected exec(\"git\", …) steps run in the managed checkout" },
   "src/lib/ci-friction-gardener.ts": { count: 2, reason: "CHECKOUT: gardener reads of the repo root (-C repoRoot/deps.repoRoot, run(\"git\", …))" },
   "src/lib/ci-parity.ts": { count: 20, reason: "CHECKOUT: parity reads of the repo root (cwd: repoRoot) and runIsolatedLocalMergeRoute's own sandbox clone" },
-  "src/lib/clone-reaper.ts": { count: 2, reason: "CHECKOUT: defaultOriginOf(Async) read a reaped clone's origin (-C dir)" },
   "src/lib/commit-message.ts": { count: 1, reason: "CHECKOUT: readRangeCommitMessages reads the repo root (cwd: repoRoot)" },
   "src/lib/composition-root.ts": { count: 2, reason: "CHECKOUT (W1-T6122's file): realReviewWorktree's repoDir reads/adds against the managed checkout" },
   "src/lib/containment.ts": {
@@ -170,7 +169,7 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/field-trials-site-import.ts": { count: 1, reason: "FRESH CLONE (W1-T10832, operator's yes 2026-11-23): siteClone clones remudero-site into new scratch, which has no worktree to pin yet; it applies hostWorktreeGitEnv by hand" },
   "src/lib/hand-worktree.ts": { count: 4, reason: "CHECKOUT: findDonor/duplicateWork/createHandWorktree run against the source checkout (-C repoDir)" },
   "src/lib/host-resource-gardener.ts": { count: 1, reason: "CHECKOUT: gitHeartbeatSource reads the repo root" },
-  "src/lib/hot-file-gardener.ts": { count: 1, reason: "CHECKOUT: readMainHistory reads the repo root" },
+  "src/lib/main-history.ts": { count: 1, reason: "CHECKOUT: readMainHistory reads the repo root" },
   "src/lib/image-drift.ts": { count: 1, reason: "CHECKOUT: defaultGit reads the managed checkout (-C repoDir)" },
   "src/lib/inbox.ts": {
     count: 2,

@@ -171,17 +171,6 @@ function goodRaw(): Record<string, unknown> {
     launchd: {
       throttleIntervalS: { value: 60, origin: "net-new", min: 10, max: 3600 },
     },
-    scratchReap: {
-      enabled: { value: false, origin: "net-new" },
-      maxAgeHours: {
-        value: 24,
-        origin: "lifted:src/lib/worker-scratch.ts (DEFAULT_SCRATCH_SWEEP_MAX_AGE_MS = 24h)",
-        min: 4,
-        max: 168,
-      },
-    },
-    // W1-T406: the one-shot run-task boot rung for reapStaleWorktrees — ships off, same
-    // shape as scratchReap.enabled above.
     worktreeReapBoot: {
       enabled: { value: false, origin: "net-new" },
     },
@@ -241,7 +230,7 @@ function assertRowsInBounds(node: unknown, path: string): void {
         );
       }
     } else if (typeof value === "boolean") {
-      // headroom.enabled / autoTriage.enabled / scratchReap.enabled — a boolean has no range.
+      // headroom.enabled / autoTriage.enabled — a boolean has no range.
     } else if (Array.isArray(value)) {
       // headroom.curve / githubEventWake.aggregateCheckNames — each array's member shape is
       // enforced by its own loader; only a non-empty, reviewable shape is re-checked here.
@@ -271,6 +260,12 @@ function assertRowsInBounds(node: unknown, path: string): void {
 
 // ── acceptance 1: lifts the CURRENT source values, rejects the 30000 regression ────────────
 
+test("W1-T18235: the shipped policy loads and names no clone cleanup", () => {
+  const raw = parseYaml(readFileSync(SHIPPED, "utf8")) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(raw, "scratchReap"), false);
+  assert.equal(Object.hasOwn(loadPolicy(SHIPPED).values, "scratchReap"), false);
+});
+
 test("the SHIPPED plan/policy.yaml loads, and every row's value sits within its OWN declared bound — shape and bounds, never a hand-written figure (W1-T374)", () => {
   const p = loadPolicy(SHIPPED);
   // SHAPE: every section this policy is documented to carry is actually present — a missing one
@@ -282,7 +277,7 @@ test("the SHIPPED plan/policy.yaml loads, and every row's value sits within its 
     "sweepWallClockBoundMs",
     "fixSpawnWallClockBoundMs",
     "keychainProvisionLockWaitMs",
-    "sweep", "drain", "retro", "autoTriage", "boardReview", "measurementCadence", "digestCadence", "intakeCadence", "ciLearningCadence", "wipeTestCadence", "headroom", "launchd", "scratchReap", "worktreeReapBoot", "objectReap", "githubEventWake",
+    "sweep", "drain", "retro", "autoTriage", "boardReview", "measurementCadence", "digestCadence", "intakeCadence", "ciLearningCadence", "wipeTestCadence", "headroom", "launchd", "worktreeReapBoot", "objectReap", "githubEventWake",
     "armCalibrationBands", "workerRuleHeadlines", "freshnessRestart",
     "fix", // W1-T12710
   ];
@@ -532,8 +527,6 @@ test("every LIFTED field records origin=lifted:<source-site> — the net-new fie
   const p: Policy = loadPolicy(SHIPPED);
   // impl-DJ: the three `autoTriage.*` fields join `launchd.throttleIntervalS` as net-new — there is
   // no source literal to lift them from, because the rung they configure did not exist before.
-  // impl-EK: `scratchReap.enabled` joins them for the same reason — there was no prior
-  // literal gating a clone reap, because no clone reap existed.
   // W1-T320: `sweep.tmpMaxAgeMs` joins them too — it is NOT a straight lift of
   // src/lib/tmp.ts's DEFAULT_TEMP_SWEEP_MAX_AGE_MS (24h): the shipped policy value is a
   // deliberate retuning (well below 24h — see this field's plan/policy.yaml comment for the
@@ -544,7 +537,6 @@ test("every LIFTED field records origin=lifted:<source-site> — the net-new fie
     "autoTriage.enabled",
     "autoTriage.minIntervalMinutes",
     "autoTriage.maxPerDay",
-    "scratchReap.enabled",
     // W1-T406: `worktreeReapBoot.enabled` joins them too — the one-shot boot rung it gates
     // did not exist before this task, so there is no prior literal to cite as its source.
     "worktreeReapBoot.enabled",

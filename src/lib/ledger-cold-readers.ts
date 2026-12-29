@@ -37,13 +37,22 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
     names.split(" ").map((site) => ({ file, site: site === "(module)" ? "" : site, cold, reason })));
 }
 
+/** Where a reader is declared. The census names it, and the pre-open repair looks for it in the failure. */
+export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
+
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the board line says unknown" },
+  { file: "src/lib/operator-interventions.ts", site: "createShareHistory", cold: "refuses",
+    reason: "shareRowsReadable refuses a read with coldExcluded, so the day's share is not published" },
   { file: "src/cli/commands/review.ts", site: "proofReuseAgreementHistory", cold: "refuses",
     reason: "a cold archive in the listing empties the history, so every proof is audited" },
   { file: "src/lib/view-retirement-gate.ts", site: "startViewRetirementGate", cold: "refuses",
     reason: "onColdExcluded reports unknown when excluded history overlaps the seven-day window or its extent is unreadable" },
   { file: "src/lib/dispatch-claim.ts", site: "ownRunIdsSince", cold: "refuses",
     reason: "onColdExcluded marks the read unread, and it throws" },
+  { file: "src/lib/worker-provider.ts", site: "applyClaudeRefusalHold", cold: "refuses",
+    reason: "an unread archive makes refusal history incomplete, so Claude capacity is unreadable" },
   { file: "src/lib/fix-routing-learner.ts", site: "onAcceptedRecord", cold: "full-history",
     reason: "the dispatch history and evidence reads: every archive, however old the dispatch, with no cold check" },
   { file: "src/lib/host-alarm-rows.ts", site: "readBackupRows", cold: "refuses",
@@ -84,7 +93,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   ...declare("never-reaches", STAT_ONLY, {
     "src/lib/ci-friction-gardener.ts": "cheapFingerprint",
     "src/lib/flow-remedy-gardener.ts": "cheapFingerprint",
-    "src/lib/hot-file-gardener.ts": "cheapFingerprint",
   }),
   ...declare("full-history", UNION_READ, {
     "scripts/core-boot-causes.mts": "main",
@@ -346,5 +354,5 @@ export function ledgerColdReaderFindings(root: string, registry: readonly Ledger
 export function assertLedgerColdReaderCensusClean(root: string, registry?: readonly LedgerColdReaderRow[]): void {
   const findings = ledgerColdReaderFindings(root, registry);
   if (findings.length === 0) return;
-  throw new Error(`ledger cold-reader census (declare each in src/lib/ledger-cold-readers.ts):\n${findings.join("\n")}`);
+  throw new Error(`ledger cold-reader census (declare each in ${LEDGER_COLD_READERS_FILE}):\n${findings.join("\n")}`);
 }

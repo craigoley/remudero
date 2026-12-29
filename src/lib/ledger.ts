@@ -674,6 +674,7 @@ export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.sta
  * HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier: test/ledger-rotation.test.ts.
  * W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
+  "provider.refusal_hold", // Claude eligibility must retain unexpired refusals through rotation.
   // deployTickCadenceMs derives freshness rebuild handoff deadlines; deploy rows retain their health window.
   "deploy.pulled",
   "deploy.skip",
@@ -722,6 +723,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "incident.sampled", // rotated away, a still-burning incident reads as new and is re-filed.
   // W1-T8264: sre-lane.ts routeOperatorInterventions dedupes by this row, or re-routes the hand action.
   "operator.intervention",
+  "intervention.share", // the SRE lane publishes each day once, by finding that day's row
   "verify_human.mechanical_ruling", // W1-T10371: verifyHumanCadence reads these rows (priorMechanicalKeys) so a ruled shard is not re-written.
   // W1-T3646: the advisory repair lease; `priorRepairLease` reads it before a second fix lane claims a PR.
   "repair.lease_posted",
