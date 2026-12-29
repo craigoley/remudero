@@ -1166,6 +1166,12 @@
       "grepHint": "PR #20348 follow-up retry: the unknown outcome did not reproduce"
     },
     {
+      "path": "docs/forensics/product-case-run-receipts-split.md",
+      "title": "Product case run receipt test boundaries",
+      "summary": "Inspected at `d3bdfa2a3769f8de8a4e82d79c79562eb2e3d37b`; HEAD and the locally cached",
+      "grepHint": "Product case run receipt test boundaries"
+    },
+    {
       "path": "docs/forensics/promise-source-w1-t15163.md",
       "title": "The PR 21137 promise source: which input left it unavailable, and where the W1-T15163 record lives",
       "summary": "Read-only finding for W1-T15687. Nothing in `src/` changed. Measured on 2026-12-11 against core",
