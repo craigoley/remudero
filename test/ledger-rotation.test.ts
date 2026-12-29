@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -2525,4 +2526,24 @@ test("W1-T964: removing the pinning fails the idempotency test", () => {
     `the child must fail ON the idempotency test, not merely exit nonzero for some other reason\n` +
       `stdout:\n${childResult!.stdout}\nstderr:\n${childResult!.stderr}`,
   );
+});
+
+test("W1-T17667 criterion 5: ledger rotation reappend stays on the ledger file", (t) => {
+  const dir = tmpDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const other = join(dir, "other.ndjson");
+  writeFileSync(other, "");
+  writeFileSync(ledgerPath, (JSON.stringify({ step: "fixture", detail: "x".repeat(1000) }) + "\n").repeat(300));
+  assert.throws(() => appendLedger(ledgerPath,
+    { step: "review.posted", run_id: "boundary", task_id: "W1-T17667" }, {
+      ceilingBytes: 1e12,
+      fstat: () => {
+        assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 50_000, smoothingWindowMs: 0 }).rotated, true);
+        renameSync(ledgerPath, join(dir, "rotated-live.ndjson"));
+        symlinkSync(other, ledgerPath);
+        return { mtimeMs: 0 };
+      },
+    }), { code: "ELOOP" });
+  assert.equal(readFileSync(other, "utf8"), "");
 });

@@ -4,9 +4,10 @@
  * answers from the shared `gh` PATH shim, never the network.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { recordFieldTrialsRefresh } from "#src/lib/field-trials-refresh.js";
 import { test } from "node:test";
 import {
   authorClassOf, emptyRepoStore, ghApiFetch, GITHUB_PAGE_SIZE, ingestFieldTrialsGithub, observedCurrentHeadGreen, pageOf, parseGithubStore, pullOf,
@@ -661,4 +662,21 @@ test('a failed head producer stays pending while scarce allocation rotates and t
     }
     refuseRun = false;
   }
+});
+
+test("W1-T17667 criterion 6: field-trial snapshot writes stay beside the configured snapshot", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-field-trials-boundary-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outDir = join(root, "snapshot");
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, outDir, "dir");
+  const input = { outDir: `${outDir}/`, ledgerPath: join(root, "ledger.ndjson"), asOf: "2026-12-29T00:00:00Z",
+    scriptBlob: "fixture", steps: [], snapshotAsOf: null };
+  assert.throws(() => recordFieldTrialsRefresh(input), /snapshot directory must be a real directory/);
+  assert.deepEqual(readdirSync(outside), []);
+  unlinkSync(outDir);
+  mkdirSync(outDir);
+  const saved = recordFieldTrialsRefresh(input);
+  assert.deepEqual(JSON.parse(readFileSync(join(outDir, "field-trials-refresh-v1.json"), "utf8")), saved);
 });

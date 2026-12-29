@@ -9,7 +9,7 @@ import { type WorkerStateSensor, type ReviewRunResult, type MaterializationError
 import { buildBaseProofDirAsync, hostWorktreeGitAtTopLevelAsync, type BaseProofDir } from "../../lib/check-proof.js";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { checksStateFromRollup, currentReviewSignal, reportReviewPhase, withheldReviewRefusalRow, readHostedFixProofResults, type HostedFixProofReader } from "../../lib/sweep.js";
 import { MOVER_BRANCH_PREFIX, movedFromCommit, parseMoverReceipts, verifyMoverRemoval, type MoverOpsRead, verifyMoverRemovalPublic, type MoverRemovalVerdict, parseReviewerHistoryEvidence, parseWhitelistedProof, reviewRowNamesPr, resolveProofTestPath, resolveNameFilteredCandidatesAsync, publicTaskHoldDescription, taskHoldRefusal, type TaskHoldReading, type ProofExecOutcome } from "../../lib/review.js";
 // @ts-expect-error executable gate module has no declaration file.
@@ -22,8 +22,8 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { prepareCodeMapLine } from "../../lib/code-map.js";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -468,13 +468,27 @@ export const REVIEW_EXIT_CAUSE_FLAG = "--exit-cause-file";
 /** W1-T17843: the file beside the exit cause where a fresh-tree review child writes its current phase, one whole line at a time. */
 export const reviewPhaseFileFor = (exitCauseFile: string): string => `${exitCauseFile}.phase`;
 
+function writeReviewSidecar(directory: string, name: "cause" | "cause.phase", content: string): void {
+  if (!lstatSync(resolve(directory)).isDirectory()) throw new Error("review sidecar directory is not a real directory");
+  const fd = openSync(join(directory, name), constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.nlink !== 1) throw new Error("review sidecar must be a private regular file");
+    ftruncateSync(fd, 0);
+    writeFileSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** W1-T17843: a fresh-tree child has no observer in its own process, so its phases go to its parent's file. No flag, no writer. */
 function reviewPhaseFileWriter(rest: string[]): ((phase: string) => void) | undefined {
-  const exitCauseFile = flagValue(rest, REVIEW_EXIT_CAUSE_FLAG);
+  const exitCauseFile = flagValue(rest.slice(rest.lastIndexOf(REVIEW_EXIT_CAUSE_FLAG)), REVIEW_EXIT_CAUSE_FLAG);
   if (exitCauseFile === undefined) return undefined;
   return (phase) => {
     try {
-      writeFileSync(reviewPhaseFileFor(exitCauseFile), `${phase}\n`);
+      if (basename(exitCauseFile) !== "cause") throw new Error("invalid review exit filename");
+      writeReviewSidecar(dirname(exitCauseFile), "cause.phase", `${phase}\n`);
     } catch (e) {
       // The parent keeps the last phase it read, which holds the slot until this process ends, as before.
       console.error(`rmd review: phase ${phase} was not written: ${String((e as Error)?.message ?? e)}`);
@@ -496,11 +510,16 @@ export type ReviewExitCause = (typeof REVIEW_EXIT_CAUSES)[number];
 type ReviewExit = { step: (typeof REVIEW_EXIT_STEPS)[number]; as: (cause: ReviewExitCause) => void; release?: () => void };
 
 function writeReviewExitCause(rest: string[], cause: ReviewExitCause, error?: unknown): void {
-  const path = flagValue(rest, REVIEW_EXIT_CAUSE_FLAG);
+  const path = flagValue(rest.slice(rest.lastIndexOf(REVIEW_EXIT_CAUSE_FLAG)), REVIEW_EXIT_CAUSE_FLAG);
   if (path === undefined) return;
   const errorClass = error === undefined ? "" : `\t${error instanceof Error ? error.constructor.name : typeof error}`;
   try {
-    writeFileSync(path, `${cause}${errorClass}\n`);
+    const directory = dirname(path);
+    if (basename(path) !== "cause" || !/^rmd-review-exit-[a-zA-Z0-9]+$/.test(basename(directory))
+      || realpathSync(dirname(directory)) !== realpathSync(tmpdir())) {
+      throw new Error("invalid fresh-tree review exit destination");
+    }
+    writeReviewSidecar(directory, "cause", `${cause}${errorClass}\n`);
   } catch (e) {
     console.error(`rmd review: exit cause ${cause} was not written: ${String((e as Error)?.message ?? e)}`);
   }
@@ -838,6 +857,17 @@ export function reviewerDependencyFolder(
     // An unreadable candidate store offers no replacement; the folder stays the denied one, named as such.
   }
   return { root, source: "denied" };
+}
+
+export function writeMaterializedReviewEvidence(checkout: string, kind: "input" | "proofs", payload: unknown): string {
+  const root = realpathSync(checkout);
+  const gitDir = join(root, ".git");
+  if (!lstatSync(resolve(checkout)).isDirectory() || !lstatSync(gitDir).isDirectory()) {
+    throw new Error("review evidence requires a real checkout and Git directory");
+  }
+  const filename = kind === "input" ? "rmd-review-input.json" : "rmd-review-proofs.json";
+  writeFileSync(join(gitDir, filename), JSON.stringify(payload), { flag: "wx", mode: 0o600 });
+  return join(checkout, ".git", filename);
 }
 
 /** Clone the exact proof checkout with independent Git metadata and shared immutable objects.
@@ -2965,13 +2995,11 @@ export async function runReview(host: ReviewCommandHost, args: {
           node_modules_source: snapshot.dependencySource,
           origin_main: snapshot.originMain,
         });
-        const evidencePath = join(snapshot.cwd, ".git", "rmd-review-input.json");
-        writeFileSync(evidencePath, JSON.stringify({
+        const evidencePath = writeMaterializedReviewEvidence(snapshot.cwd, "input", {
           headSha, diff, report, reportIsSubstitute: args.reportIsSubstitute === true,
           ...(args.implementationReport === undefined ? {} : { implementationReport: args.implementationReport }),
-        }), { mode: 0o600 });
-        const proofEvidencePath = join(snapshot.cwd, ".git", "rmd-review-proofs.json");
-        writeFileSync(proofEvidencePath, JSON.stringify({
+        });
+        const proofEvidencePath = writeMaterializedReviewEvidence(snapshot.cwd, "proofs", {
           headSha, phase: "pre-semantic", mergeVerdict: false,
           baseProvided: args.baseCheckoutDir !== undefined, baseIsCheckout: args.baseIsCheckout === true,
           executions: proofExecutions().map(({ cwd, ...execution }) => ({ ...execution,
@@ -2979,7 +3007,7 @@ export async function runReview(host: ReviewCommandHost, args: {
           capped: preliminaryProofs!.capped, floorDegraded: preliminaryProofs!.floorDegraded,
           criteria: preliminaryProofs!.criteria.map((criterion, index) => ({ index: index + 1,
             proof: criterion.proof, proof_exec: criterion.proof_exec, floorMet: criterion.floorMet, reason: criterion.reason })),
-        }), { mode: 0o600 });
+        });
         // W1-T15816: a config that declares a preview surface gets base/head screenshots of the touched routes, stored
         // beside the review input; any other config yields undefined and the prompt is unchanged. Never throws.
         const visualEvidence = await reviewVisualEvidence({
