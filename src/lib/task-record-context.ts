@@ -69,6 +69,10 @@ export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
   };
 }
 
+export function taskRecordIsBlind(task: Task, contract: TaskRecordContract | undefined): boolean {
+  return contract?.taskCatalog === "public" && contract.absentInWorktree === true && (task.acceptance?.length ?? 0) === 0;
+}
+
 export interface TaskRecordContextInput {
   taskId: string;
   recordPath: string | undefined;

@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
-import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, taskRecordIsBlind, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
@@ -2687,6 +2687,7 @@ export interface DispatchTaskRecord<T extends Task> {
   workerRecordPath: string | undefined;
   recordPath: string | undefined;
   recordAbsent: boolean;
+  recordBlind: boolean;
   opsContract: TaskRecordContract | undefined;
   /** Standalone record notices keep the absence-only form for a task with no record details. */
   recordContract: TaskRecordContract | undefined;
@@ -2743,14 +2744,16 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   }
 
   const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
-  const workerContract = taskRecordContractForWorker(task, recordPath, opsContract);
+  const contract = taskRecordContractForWorker(task, recordPath, opsContract);
+  const recordBlind = taskRecordIsBlind(task, contract);
+  const workerContract = recordBlind && task.type === "implement" ? undefined : contract;
   const hasPublicRecordContent = workerContract !== undefined && (workerContract.criteria.length > 0 ||
     workerContract.taskNarrative?.design !== undefined || typeof workerContract.taskNarrative?.amendment === "string" ||
     workerContract.taskFalsifier !== undefined);
   const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? workerContract : undefined);
   // The implement prompt also lists proof titles in its file-scope guidance.
   const promptTask = workerContract ? { ...task, acceptance: workerContract.criteria } : task;
-  return { workerRecordPath, recordPath, recordAbsent, opsContract, recordContract, workerContract, promptTask };
+  return { workerRecordPath, recordPath, recordAbsent, recordBlind, opsContract, recordContract, workerContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -6142,7 +6145,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     const resumeAtPreopen = restoredCheckpoint?.resumePhase === "preopen";
     // ── Recon (read-only).
-    if (!resumeAtPreopen) say("recon worker");
     // W1-T37 / MASTER-PLAN §8A Tier 2: recon gets the cached plan index and retrieves the plan body on demand.
     const planIndex = loadPlanIndex(resolveRepoLayout(join(dirname(planPath), "..")).masterPlan);
     const planIndexBlock = planIndex ? renderPlanIndex(planIndex) : "";
@@ -6160,8 +6162,17 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (unresolvedRecord) {
       log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
     }
-    const { workerRecordPath, recordPath, recordAbsent, workerContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, recordBlind, workerContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
+    if (task.type === "implement" && recordBlind) {
+      log("verdict", { verdict: "blocked", reason: "task_record_blind", task_id: taskId, cost_usd: costUsd, ...terminalVerdictFields(null) });
+      say(`task_record_blind: ${taskId} has no worker-tree record or dispatch criteria`);
+      if (!checkpoint && scopeRecovery?.status !== "verified") {
+        reclaimRunWorktree(repoDir, worktreePath, "task_record_blind", log, retireQualifiedWorktree);
+      }
+      return { taskId, runId, merged: false, costUsd, verdict: "blocked" };
+    }
+    if (!resumeAtPreopen) say("recon worker");
     const absentFields = taskRecordAbsentFields(taskId, workerContract, workerRecordPath);
     if (absentFields) logTaskRecordAbsence(taskId, absentFields, log, say);
     const reconRecordContext = workerContract?.pointerUnopenable

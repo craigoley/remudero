@@ -130,7 +130,10 @@ test("W1-T17210 criterion 3: a resolvable or ops-inline record renders as before
 
 test("W1-T17210 criterion 4: a failing ledger append on the absent path is attempted and does not fail the dispatch", async t => {
   const fx = fixture(t);
-  writeFileSync(fx.planPath, RECORD);
+  writeFileSync(fx.planPath, RECORD + `  acceptance:
+    - claim: the worker receives the fixture contract
+      proof: "unit test: the worker receives the fixture contract"
+`);
   const repoDir = join(fx.root, "repos", "remudero");
   mkdirSync(dirname(repoDir), { recursive: true });
   originWithClone(repoDir, { scope: t, seed: { "plan/tasks.yaml": "[]\n", "src/fixture.ts": "" } });

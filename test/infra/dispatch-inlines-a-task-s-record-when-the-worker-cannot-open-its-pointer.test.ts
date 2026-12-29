@@ -24,10 +24,11 @@ const summary = `- id: ${taskId}
   files: [README.md]
   origin: test
 `;
-const record = summary + `  acceptance:
+const inlinePlan = summary + `  acceptance:
     - claim: the worker receives its contract
       proof: "unit test: a worker receives the record"
-    - claim: private check
+`;
+const record = inlinePlan + `    - claim: private check
       proof: "unit test: private check"
       holdout: true
   design: Ship the record with the brief.
@@ -65,7 +66,7 @@ test("a task with no resolvable record path is inlined, never rendered empty", (
   const { dir } = ownedFixtureDir(t, "unresolved-task-record");
   const planPath = join(dir, "planner", "plan", "tasks.yaml");
   fs.mkdirSync(dirname(planPath), { recursive: true });
-  fs.writeFileSync(planPath, summary);
+  fs.writeFileSync(planPath, inlinePlan);
   const worktree = join(dir, "worker");
   fs.mkdirSync(join(worktree, "plan"), { recursive: true });
   fs.writeFileSync(join(worktree, "plan", "tasks.yaml"), "[]\n");
@@ -82,7 +83,7 @@ test("an unopenable public record is reported as inline delivery", async (t) => 
   const { dir } = ownedFixtureDir(t, "task-record-delivery");
   const planPath = join(dir, "plan", "tasks.yaml");
   fs.mkdirSync(dirname(planPath));
-  fs.writeFileSync(planPath, summary);
+  fs.writeFileSync(planPath, inlinePlan);
   originWithClone(join(dir, "repos", "remudero"), { scope: t });
   const prompts: string[] = [];
 

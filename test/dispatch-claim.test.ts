@@ -560,6 +560,9 @@ const CLAIM_BEHAVIORAL_PLAN = (id: string) =>
     "  files: [src/lib/daemon.ts]",
     "  origin: architect",
     "  status: queued",
+    "  acceptance:",
+    "    - claim: the dispatch releases its claim on exit",
+    '      proof: "unit test: the dispatch releases its claim on exit"',
     "",
   ].join("\n");
 
