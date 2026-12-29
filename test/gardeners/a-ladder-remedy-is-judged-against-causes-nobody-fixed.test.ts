@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { CiFrictionRemedyTask, RemedyRound } from "#src/lib/ci-friction-remedy.js";
 import { fixedClock } from "#src/lib/clock.js";
-import { fixLaneGardenSpec } from "#src/lib/fix-lane-gardener.js";
-import { flowGardenSpec, ladderResults } from "#src/lib/flow-remedy-gardener.js";
+import { fixLaneGardenSpec, type FixLaneInventory, type InterventionRead } from "#src/lib/fix-lane-gardener.js";
+import { flowGardenSpec, ladderResults, type LadderResult } from "#src/lib/flow-remedy-gardener.js";
 import { gardenEffectsPath, readGardenEffects } from "#src/lib/gardener.js";
 import { ciFrictionEffectReading, overseerRowCut, runGardenerOverseer } from "#src/lib/gardener-overseer.js";
 import { compareWithUntouched } from "#src/lib/remedy-effect.js";
@@ -47,6 +47,37 @@ test("W1-T19791 criterion 3: hours a hand action adds to a charge count, also wh
   const hand = (key: string, at: number, hours: number) => ({ key, start: at, end: at, hours });
   const charges = [hand("own", MERGED - DAY, 4), hand("own", MERGED - 2 * DAY, 4), hand("own", MERGED + 2 * DAY, 4), ...others(0)];
   assert.deepEqual(ladderResults(charges, [remedy], NOW).map((r) => [r.before, r.after, r.verdict]), [[8, 4, "credit"]]);
+
+  // Priced hours count for the untouched causes too: with 30 more before the merge, those fell as far as the fixed one.
+  const helped = others(0).map((c) => c.start < MERGED ? { ...c, hours: (c.end - c.start) / HOUR + 30 } : c);
+  const [matched] = ladderResults([...hours("own", 10, 5), ...helped], [remedy], NOW);
+  assert.deepEqual([matched!.fellAsFar, matched!.verdict], [6, "debit"]);
+
+  // Through the fix lane's own read of GitHub, which answers for the days it is asked for. The push most of a week before the
+  // merge ended nothing: its pull request waited six hours more. Every day of both weeks is still read when they are over.
+  const pushes = [MERGED - 6.75 * DAY, MERGED - DAY, MERGED + 2 * DAY];
+  const lane = (now: number, readable = true) => {
+    const interventions = (_prs: readonly number[], sinceMs: number): InterventionRead => !readable ? { ok: false, reason: "rate limited" }
+      : { ok: true, interventions: pushes.flatMap((at, i) => at < sinceMs ? [] : [{ pr: i + 1, at: iso(at), kind: "push" as const, actor: "a", detail: "a fix" }]) };
+    const ledgerRecords = pushes.map((at, i) => ({ step: "pr.terminal", ts: iso(at + (i === 0 ? 6 * HOUR : 0)), run_id: "r", task_id: "W1-T9", pr_number: i + 1 }));
+    const clock = fixedClock(now);
+    const inventoryOf = (origin: string) => {
+      const spec = fixLaneGardenSpec({ stateDir: box(), repoRoot: box(), clock, log: () => {}, openWorkspace: () => { throw new Error("no landing"); } },
+        { owner: "acme", repo: "demo", mintTaskId: () => "W1-T2", ledgerRecords: () => ledgerRecords, prOutcomes: () => new Map(), interventions,
+          planState: () => ({ tasks: [{ id: "W1-T1", origin, status: "merged", retired: false, files: ["src/a.ts"], mergedAt: iso(MERGED) }] }) });
+      const inv = spec.inventory();
+      return { inv, results: spec.scorecard(inv, { actions: [], acting: [] }).results as LadderResult[] | undefined };
+    };
+    const key = inventoryOf("").inv.priced[0]?.key ?? "none";
+    return inventoryOf(`fix-lane:${key}`);
+  };
+  for (const now of [MERGED + 7.5 * DAY, NOW, MERGED + 14 * DAY]) {
+    assert.deepEqual(lane(now).results!.map((r) => [r.before, r.after]), [[14, 4]], iso(now));
+  }
+  // Actions older than two weeks are in no price and no count.
+  const { inv } = lane(NOW);
+  assert.deepEqual([inv.charges.length, (inv as FixLaneInventory).interventions.total], [2, 2]);
+  assert.equal(lane(NOW, false).results, undefined, "hand actions that could not be read are not zero");
 });
 
 test("W1-T19791 criterion 4: too little evidence gives no verdict", () => {

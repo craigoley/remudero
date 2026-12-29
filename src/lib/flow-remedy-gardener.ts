@@ -54,6 +54,8 @@ export interface Inventory {
   next?: FlowAction; ladder: Array<{ cause: string; state: string; rung: number; effect?: RemedyEffect; reason?: string }>;
   /** W1-T19791: this ladder's filed remedies by the cause each aims at, for {@link ladderResults}. */
   remedies?: { taskId: string; key: string; mergedAt?: string }[];
+  /** W1-T19791: cost older than this ladder prices, which only {@link ladderResults} counts. */
+  earlierCharges?: (HoursCharge & { hours: number })[];
 }
 /** W1-T12548: why the ladder cannot file this draft in this pass, or undefined when it can. */
 export type LadderFileable = (action: FlowAction) => string | undefined;
@@ -615,6 +617,8 @@ export interface LadderResult extends UntouchedComparison { task_id: string; cau
 
 /** A merge is live only after a restart, so the week after it starts this much later, as in the after-check. */
 const LADDER_LIVE_AFTER_MS = 12 * 3_600_000;
+/** How far back {@link ladderResults} looks: from the start of the week before a merge to the last moment it is measured. */
+export const LADDER_RESULTS_REACH_MS = 3 * CI_FRICTION_EFFECT_SETTLE_WINDOW_MS + LADDER_LIVE_AFTER_MS;
 
 /** PR-hours of each cause in `[from, to)`. A charge can hold more hours than it lasted: a hand action is priced on top of the
  *  wait, or alone. Those hours count at its start. */
@@ -934,7 +938,7 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
     fingerprint: inv => `${inv.candidates.map(p => `${p.key}:${p.hours}`).join(",")}|${inv.next?.origin ?? ""}`,
     candidates: inv => inv.next ? [inv.next] : [],
     scorecard: inv => {
-      const results = ladderResults(inv.charges, inv.remedies ?? [], clock.now());
+      const results = ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now());
       const scorecard = { causes: inv.priced.length, total_pr_hours: inv.priced.reduce((sum, p) => sum + p.hours, 0),
         priced: inv.priced.map(({ key, hours }) => ({ key: briefCause(key), hours })),
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung } : null, ladder: inv.ladder.map(rung => ({ ...rung, cause: briefCause(rung.cause) })),
