@@ -36,8 +36,6 @@ import { OPS_PR_RED_STALLED_STEP, OPS_PR_WATCH_UNREADABLE_STEP, opsPullRequestWa
 import { governorIncidentFromLedgerRow, governorTiersFromLedger, sreGovernorVerdict, SRE_GOVERNOR_STEP, type SreGovernorControls, type SreGovernorIncident, type SreGovernorVerdict } from "./sre-governor.js";
 import { runSreLanePass, sreLaneOffPath, type SreLaneInput } from "./sre-lane.js";
 import { daemonSreGovernorEnforcer, receiptFromLedgerRow, type SreGovernorEnforcer, type SreRunbookReceipt } from "./sre-runbooks.js";
-import { startGarden, type GardenerDeps, type PrState } from "./gardener.js";
-import { knowledgeGardenSpec, type GardenWorkspace } from "./knowledge-gardener.js";
 import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.js";
 import { LeavableWork } from "./left-behind-work.js";
 import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
@@ -58,8 +56,6 @@ import type {
   WipeTestCadenceRunResult,
 } from "./measurement-cadence.js";
 import { buildMeasurementCadenceRow, wipeTestCadenceEvidenceFields } from "./measurement-cadence.js";
-import { runOpportunityIntake, openOpportunityIntakePorts, type OpportunityIntakePorts } from "./opportunity-intake.js";
-import { reconcileOpportunityOutcomesAsync, openOpportunityOutcomePorts, type OpportunityOutcomePorts } from "./opportunity-outcomes.js";
 import type { BoardReviewCadenceDecision, BoardReviewReport } from "./board-review.js";
 import type { ReviewClaimHeartbeats } from "./review.js";
 import type { DigestCadenceRunResult } from "./digest.js";
@@ -2181,8 +2177,6 @@ export interface DaemonDeps {
    * state root: the registry (W1-T4227) names no instance `state_dir`, and the SRE lane runs on this daemon's root; that default has no repo to escalate
    * under. */
   sreGovernor?: SreGovernorEnforcer;
-  /** W1-T4095: the knowledge gardener scores, prunes and consolidates the knowledge base on its own timer, one reviewed PR per pass. */
-  knowledgeGardener?: GardenerDeps<GardenWorkspace, PrState | Promise<PrState>>;
   /** W1-T4110/W1-T4941: registered gardens, including the backlog gardener, start off the loop through `rmd garden run <name>` on independent timers. */
   gardens?: ReadonlyArray<(intervalMs: number) => { stop: () => void }>;
   /** W1-T4088: answers operator replies on inbox threads, on its own timer beside the main loop. */
@@ -2253,8 +2247,6 @@ export interface DaemonDeps {
   runBenchmarkCohortPass?: () => Promise<BenchmarkCohortPassResult>;
   /** W1-T2923: one scheduler over repository-intake rungs. The check is pure here; run-task.ts owns markers, policy and all effects. */
   checkIntakeRungs?: () => readonly IntakeRungDecision[];
-  opportunityIntake?: OpportunityIntakePorts;
-  opportunityOutcomes?: OpportunityOutcomePorts;
   /** Run one enabled intake rung selected by {@link checkIntakeRungs}. */
   runIntakeRung?: (decision: Extract<IntakeRungDecision, { fire: true }>) => Promise<IntakeRungRunResult> | IntakeRungRunResult;
   /** The board-review rung: its unit is the whole open board, with its own policy row and marker. Check-and-run is paired because #2952 merged the rung and
@@ -6844,10 +6836,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       : waitsFor[0] === "boot_review_pass" ? "boot review pass has not settled" : "first full pass has not settled";
   const deferBootCadence = (cadence: string, waitsFor: readonly BootWait[] = ["first_full_pass"]): void =>
     log("daemon.boot_gate.deferred", { cadence, reason: bootWaitReason(waitsFor), waits_for: waitsFor, bound_ms: bootGateBoundMs });
-  const gardens = [
-    ...(deps.knowledgeGardener ? [startGarden(knowledgeGardenSpec({ ...deps.knowledgeGardener, prState: undefined }), deps.knowledgeGardener, pollIntervalMs)] : []),
-    ...(bootGateHolds ? [] : (deps.gardens ?? [])).map((start) => start(pollIntervalMs)),
-  ];
+  const gardens = (bootGateHolds ? [] : (deps.gardens ?? [])).map((start) => start(pollIntervalMs));
   gardenerRef.stop = () => {
     const failures: unknown[] = [];
     for (const garden of gardens) {
@@ -8939,24 +8928,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             return hold.control !== "HEAP";
           }
           log("intake_cadence.fired", { rung: decision.rung, reason: decision.reason });
-          if (decision.rung === "codeqlQuality" && (deps.opportunityOutcomes || deps.knowledgeGardener)) {
-            try {
-              const outcomePorts = deps.opportunityOutcomes ?? ((yield openOpportunityOutcomePorts({ ...deps.knowledgeGardener!, prState: undefined })) as Awaited<ReturnType<typeof openOpportunityOutcomePorts>>);
-              const outcomes = (yield reconcileOpportunityOutcomesAsync(outcomePorts)) as Awaited<ReturnType<typeof reconcileOpportunityOutcomesAsync>>;
-              log("opportunity_outcomes.reconciled", { outcomes });
-            } catch (error) {
-              log("opportunity_outcomes.failed", { reason: String(error) });
-            }
-          }
-          if (decision.rung === "codeqlQuality" && (deps.opportunityIntake || deps.knowledgeGardener)) {
-            try {
-              const intakePorts = deps.opportunityIntake ?? ((yield openOpportunityIntakePorts({ ...deps.knowledgeGardener!, prState: undefined })) as Awaited<ReturnType<typeof openOpportunityIntakePorts>>);
-              const result = (yield runOpportunityIntake(intakePorts)) as Awaited<ReturnType<typeof runOpportunityIntake>>;
-              log("opportunity_intake.ran", { ...result, rung: decision.rung });
-            } catch (error) {
-              log("opportunity_intake.failed", { reason: String(error) });
-            }
-          } else if (deps.runIntakeRung) {
+          if (deps.runIntakeRung) {
             try {
               log("intake_cadence.ran", (yield deps.runIntakeRung(decision)) as Awaited<ReturnType<NonNullable<typeof deps.runIntakeRung>>>);
             } catch (e) {

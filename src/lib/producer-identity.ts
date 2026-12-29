@@ -100,6 +100,7 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   INCIDENT: producer("incident", "Incident Ingest"),
   "REVIEWER-HEALTH": producer("reviewer-health", "Reviewer Health"),
   "REVIEWER-CALIBRATION": producer("reviewer-calibration", "Reviewer Calibration"), // W1-T12145
+  "REVIEWER-ECONOMY": producer("reviewer-economy", "Reviewer Economy"),
   inbox: producer("inbox", "Inbox"),
   "inbox-bakeoff": producer("inbox-bakeoff", "Inbox Bake-off"),
   "inbox-gardener": producer("inbox-gardener", "Inbox Gardener"),

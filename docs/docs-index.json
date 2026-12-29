@@ -1910,6 +1910,12 @@
       "grepHint": "Trace fix-round task-trailer sourcing and the PR-body fallback point"
     },
     {
+      "path": "docs/recon/fix-seed-settle-map.md",
+      "title": "Taskless fix-seed settlement and boot confirmation",
+      "summary": "",
+      "grepHint": "Taskless fix-seed settlement and boot confirmation"
+    },
+    {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
       "title": "W1-T16119 acceptance proof and move receipt",
       "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",

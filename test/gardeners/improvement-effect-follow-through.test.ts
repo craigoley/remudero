@@ -9,8 +9,8 @@ import * as outcomes from "#src/lib/opportunity-outcomes.js";
 const observedNow = Date.now();
 const at = (minutes: number): string => new Date(observedNow + minutes * 60_000).toISOString();
 
-function fixture() {
-  const repository = "acme/atlas", baselineSha = "a".repeat(40), mergeSha = "b".repeat(40), now = fixedClock(observedNow);
+function fixture(repository = "acme/atlas") {
+  const baselineSha = "a".repeat(40), mergeSha = "b".repeat(40), now = fixedClock(observedNow);
   const finding = { id: "42", ruleId: "quality-rule", status: "open" as const, severity: "medium" as const, category: "maintainability", path: "src/example.ts", title: "Repeated work", effortMinutes: null };
   const scans: CodeHealthScan[] = ["quality", "coverage"].map(kind => ({ kind: kind as "quality" | "coverage", repository, scanId: `${kind}:before`, componentIds: [`${kind}:before`], analyzedSha: baselineSha, observedAt: at(-1440), state: "complete", scopeHash: `${kind}:same-scope`, toolVersion: "tool1", rulesVersion: "rules1", configHash: "config1", exclusions: [], reason: null,
     checks: [{ id: `${kind}-check`, met: kind === "coverage", reason: "Original measured check" }], findings: kind === "quality" ? [finding] : [] }));
@@ -18,8 +18,8 @@ function fixture() {
   const snapshot = (value: CodeHealthProjectionInput, id: string): CodeHealthStoredSnapshot => ({ version: "code-health-snapshot-v1", snapshotId: id.repeat(64), contentHash: "c".repeat(64), previousSnapshotId: null, input: value });
   const before = snapshot(input, "d"), next = structuredClone(input); next.currentSha = next.analyzedSha = mergeSha; next.observedAt = at(-59);
   next.scans = next.scans.map(scan => ({ ...scan, scanId: `${scan.kind}:after`, componentIds: [`${scan.kind}:after`], analyzedSha: mergeSha, observedAt: at(-60), findings: scan.findings.map(row => ({ ...row, status: "fixed", fixedAt: at(-120), fixedSha: mergeSha })) }));
-  const source = { repository, threadId: "thread:improvement:one", opportunityId: `${repository}/codeql-quality:quality-rule`, snapshotId: before.snapshotId, ruleId: "quality-rule", expectedEffect: "Confirm the linked findings are fixed with the same analysis.", taskIds: ["W1-T99999"], planPrUrl: "https://github.com/acme/atlas/pull/1", tasksFiled: true, sourceVerified: true, filedAt: at(-1380) };
-  const evidence = { before, after: snapshot(next, "e"), merges: [{ taskId: "W1-T99999", repository, url: "https://github.com/acme/atlas/pull/2", mergeSha, headSha: mergeSha, mergedAt: at(-120), credit: "trailer" as const }], ancestry: [{ base: baselineSha, head: mergeSha, isAncestor: true }], collectionFailure: false };
+  const source = { repository, threadId: "thread:improvement:one", opportunityId: `${repository}/codeql-quality:quality-rule`, snapshotId: before.snapshotId, ruleId: "quality-rule", expectedEffect: "Confirm the linked findings are fixed with the same analysis.", taskIds: ["W1-T99999"], planPrUrl: `https://github.com/${repository}/pull/1`, tasksFiled: true, sourceVerified: true, filedAt: at(-1380) };
+  const evidence = { before, after: snapshot(next, "e"), merges: [{ taskId: "W1-T99999", repository, url: `https://github.com/${repository}/pull/2`, mergeSha, headSha: mergeSha, mergedAt: at(-120), credit: "trailer" as const }], ancestry: [{ base: baselineSha, head: mergeSha, isAncestor: true }], collectionFailure: false };
   return { source, evidence, now };
 }
 function reconcile(...args: unknown[]) {
@@ -88,7 +88,7 @@ test("improvement effects reach the native producer and cannot inherit a saved h
     const row = { candidate, proposalId: "improvement:one", sourceIds: [source.snapshotId], improvement: source, key: `${repository}/improvement:one`, at: now.iso(), state: "measured-helped", reason: "old saved classification", leadTimeMs: null, failureRework: null };
     writeFileSync(join(dir, "opportunity-outcomes.json"), JSON.stringify([row]));
     writeFileSync(join(dir, "merge-credit.json"), JSON.stringify({ "W1-T99999": { trailer: { source: "trailer", prUrl: evidence.merges[0]!.url, prNumber: 2, prState: "MERGED" } } }));
-    const work = { proposals: [], tasks: [{ id: "W1-T99999", repo: "atlas" }], prs: [], mergedKeys: [], feedback: [] };
+    const work = { proposals: [], tasks: [{ id: "W1-T99999", repo: "atlas" }] };
     const intake = { repo: repository, readWork: () => work } as unknown as import("#src/lib/opportunity-intake.js").OpportunityIntakePorts;
     let includeExactCredit = false;
     const calls: string[] = [];
@@ -100,7 +100,7 @@ test("improvement effects reach the native producer and cannot inherit a saved h
         body: includeExactCredit ? "Remudero-Task: W1-T99999" : "Another task", head: { sha: evidence.merges[0]!.headSha, ref: "ordinary-branch" }, base: { repo: { full_name: repository } } };
     };
     const history: Record<string, unknown>[] = [];
-    const run = () => reconcileOpportunityOutcomes(productionOpportunityOutcomePorts({ stateDir: dir, clock: now, log: (step: string, extra?: Record<string, unknown>) => { history.push({ step, ...extra }); } } as import("#src/lib/gardener.js").GardenerDeps, { intake, fetch, readRows: () => [] }))[0]!;
+    const run = () => reconcileOpportunityOutcomes(productionOpportunityOutcomePorts({ stateDir: dir, clock: now, log: (step: string, extra?: Record<string, unknown>) => { history.push({ step, ...extra }); } }, { intake, fetch }))[0]!;
     const refused = run(); assert.notEqual(refused.state, "measured-helped"); assert.equal(refused.effect?.verdict, "insufficient_evidence");
     includeExactCredit = true;
     const helped = run(); assert.equal(helped.state, "measured-helped"); assert.equal(helped.effect?.verdict, "helped"); assert.equal(helped.effect?.evidence.baselineSnapshotId, before.snapshotId); assert.equal(helped.effect?.evidence.afterSnapshotId, after.snapshotId);
@@ -228,6 +228,88 @@ test("asynchronous follow-up withholds benefit on failed evidence and awaits cle
     if (improvement) assert.equal(result[0]!.effect?.verdict, "insufficient_evidence");
     assert.notEqual(result[0]!.effect?.verdict, "helped");
   }
+});
+
+test("W1-T19766 criterion 3: the saved improvements of every repository are still measured", async () => {
+  const { join } = await import("node:path");
+  const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
+  const { withTempDir } = await import("#src/lib/tmp.js");
+  const { codeHealthRepositoryStateDir, publishCodeHealthSnapshot } = await import("#src/lib/code-health-store.js");
+  const { createRepositoriesSourcePublisher } = await import("#src/lib/repositories-view.js");
+  const clock = fixedClock(observedNow);
+  await withTempDir("managed-improvement-effects", async (root) => {
+    const stateDir = join(root, "state");
+    const fetchResponses = new Map<string, unknown>();
+    const scopes = ["atlas", "beta"].map((instanceId) => {
+      const repository = `acme/${instanceId}`;
+      const { source, evidence } = fixture(repository);
+      const merge = evidence.merges[0]!;
+      const unchanged = instanceId === "beta";
+      const creditSource = unchanged ? "head-branch" : "trailer";
+      const controlRoot = join(root, instanceId);
+      const nativeState = join(controlRoot, "state");
+      mkdirSync(nativeState, { recursive: true });
+      const planPath = join(controlRoot, "tasks.yaml");
+      writeFileSync(planPath, JSON.stringify([{ id: merge.taskId, title: "Simplify repeated work", repo: instanceId,
+        type: "implement", verify: "auto", files: ["src/example.ts"], depends_on: [] }]));
+      writeFileSync(join(nativeState, "merge-credit.json"), JSON.stringify({
+        [merge.taskId]: { [creditSource]: { source: creditSource, prUrl: merge.url, prNumber: 2, prState: "MERGED" } },
+      }));
+      const codeHealthDir = codeHealthRepositoryStateDir(stateDir, repository);
+      const baseline = publishCodeHealthSnapshot({ stateDir: codeHealthDir, input: evidence.before.input, expectedSnapshotId: null, clock });
+      assert(baseline.state === "published");
+      source.snapshotId = baseline.snapshotId;
+      if (unchanged) evidence.after.input.scans[0]!.findings = evidence.before.input.scans[0]!.findings;
+      const followUp = publishCodeHealthSnapshot({ stateDir: codeHealthDir, input: evidence.after.input, expectedSnapshotId: baseline.snapshotId, clock });
+      assert(followUp.state === "published");
+
+      const projectionDir = outcomes.improvementOutcomeStateDir(stateDir, repository, instanceId);
+      mkdirSync(projectionDir, { recursive: true });
+      const projection = join(projectionDir, "opportunity-outcomes.json");
+      const proposalId = "improvement:one";
+      const candidate = { source: "codeql-quality", repo: repository, key: proposalId, observedAt: at(-121),
+        anchor: `https://github.com/${repository}/security/code-scanning`, availability: "available", freshness: "fresh",
+        population: { affected: 1, denominator: 1, unit: "saved conversations" },
+        impact: { value: 1, unit: "targeted rule findings" }, remedy: source.expectedEffect, authority: "operator", related: {} } as const;
+      outcomes.reconcileOpportunityOutcomes({
+        clock: fixedClock(Date.parse(at(-121))),
+        readSources: () => [{ candidate, proposalId, sourceIds: [source.snapshotId], improvement: source }],
+        readEvidence: () => ({}),
+        save: (rows) => writeFileSync(projection, JSON.stringify(rows)),
+      });
+      fetchResponses.set(`repos/${repository}/pulls/2`, { merged: true, html_url: merge.url, merged_at: merge.mergedAt,
+        merge_commit_sha: merge.mergeSha, body: unchanged ? "" : `Remudero-Task: ${merge.taskId}`,
+        head: { sha: merge.headSha, ref: unchanged ? `run-${merge.taskId}-123` : "ordinary-branch" },
+        base: { repo: { full_name: repository } } });
+      const baselineSha = evidence.before.input.analyzedSha;
+      fetchResponses.set(`repos/${repository}/compare/${baselineSha}...${merge.mergeSha}`,
+        { status: "ahead", merge_base_commit: { sha: baselineSha } });
+      return { instanceId, repository, controlRoot, planPath, projection, afterSnapshotId: followUp.snapshotId, unchanged };
+    });
+    mkdirSync(join(stateDir, "read-model"), { recursive: true });
+    const publishRepositories = createRepositoriesSourcePublisher({ stateDir, instances: () => scopes.map(scope => ({
+      instanceId: scope.instanceId,
+      evidenceRepository: scope.repository,
+      options: { root: scope.controlRoot, controlRoot: scope.controlRoot, planPath: scope.planPath },
+    })) });
+    assert(publishRepositories());
+    const summary = await outcomes.reconcileManagedImprovementEffects({ stateDir, repoRoot: root, repository: "acme/core", clock, log: () => {},
+      fetch: ([command, path]) => {
+        assert.equal(command, "api");
+        assert(path && fetchResponses.has(path), `unexpected evidence request: ${path}`);
+        return fetchResponses.get(path);
+      },
+    });
+    assert.deepEqual(summary, { state: "reported", expectedScopes: 2, publishedScopes: 2 });
+    for (const { projection, repository, afterSnapshotId, unchanged } of scopes) {
+      const [saved]: outcomes.OpportunityOutcome[] = JSON.parse(readFileSync(projection, "utf8"));
+      assert.equal(saved?.improvement?.repository, repository);
+      assert.equal(saved?.effect?.stage, "measured");
+      assert.equal(saved?.effect?.verdict, unchanged ? "unchanged" : "helped");
+      assert.equal(saved?.effect?.evidence.afterSnapshotId, afterSnapshotId);
+    }
+    assert.equal("openOpportunityOutcomePorts" in outcomes, false, "managed measurement survives removal of the native outcome port");
+  });
 });
 
 test("managed follow-up preserves history when configured scope or projection metadata is unreadable", async () => {
