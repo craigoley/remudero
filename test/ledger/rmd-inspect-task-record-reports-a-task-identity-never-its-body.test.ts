@@ -96,6 +96,46 @@ test("test/ledger/rmd-inspect-task-record-reports-a-task-identity-never-its-body
   assert.equal(result.stderr, "");
 });
 
+test("task-record help prints its usage and exits successfully", async t => {
+  const f = fixture(t);
+  const result = await f.run(...f.taskArgs, "--help");
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, "rmd inspect --state-dir <absolute-dir> --repo-root <absolute-dir> task-record <task-id>\n");
+  assert.equal(result.stderr, "");
+});
+
+test("task-record forwards non-YAML warnings raised while reading the public plan", async t => {
+  const f = fixture(t);
+  const forwarded: unknown[][] = [];
+  const originalEmitWarning = process.emitWarning;
+  process.emitWarning = ((warning: unknown, ...options: unknown[]) => {
+    forwarded.push([warning, ...options]);
+  }) as typeof process.emitWarning;
+  try {
+    const planWithWarning = {
+      ...taskPlan,
+      readPublic(path: string) {
+        process.emitWarning("inspection warning", { code: "INSPECTION_TEST" });
+        return taskPlan.readPublic(path);
+      },
+    };
+    const stdout = t.mock.method(console, "log", () => {});
+    const stderr = t.mock.method(console, "error", () => {});
+    try {
+      const status = await dispatchReadOnlyInspection(f.taskArgs, planWithWarning);
+      assert.equal(status, 1);
+      assert.deepEqual(forwarded, [["inspection warning", { code: "INSPECTION_TEST" }]]);
+      assert.equal(stdout.mock.calls.map(call => call.arguments.join(" ") + "\n").join(""), "outcome: absent\nscope: no secondary catalog configured; not evidence of catalog absence\n");
+      assert.equal(stderr.mock.calls.length, 0);
+    } finally {
+      stdout.mock.restore();
+      stderr.mock.restore();
+    }
+  } finally {
+    process.emitWarning = originalEmitWarning;
+  }
+});
+
 test("W1-T18480 criterion 2: an off destination reads absent with its scope stated, never as catalog absence", async t => {
   const f = fixture(t);
   const result = await f.run(...f.taskArgs);
