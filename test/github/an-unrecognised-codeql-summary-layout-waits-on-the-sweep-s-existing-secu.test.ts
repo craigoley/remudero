@@ -149,10 +149,11 @@ test("W1-T19308 criterion 3: a repeat pass at the same head writes no second cap
   });
   assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 4096 }).rotated, true);
   assert.deepEqual(h.rows(CAPTURED), first, "rotation carries the receipt");
-  assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 512 }).rotated, true);
-  assert.deepEqual(h.rows(CAPTURED), [], "under pressure the receipt is available through the archive");
+  assert.equal(rotateLedger(h.deps.ledgerPath, { ceilingBytes: 512, smoothingWindowMs: 0 }).rotated, true);
+  assert.equal(h.rows("ledger.rotation_over_limit").at(-1)?.limit_bytes, 512);
+  assert.deepEqual(h.rows(CAPTURED), first, "the receipt survives even over the rotation limit");
   await h.pass();
-  assert.deepEqual(h.rows(CAPTURED), []);
+  assert.deepEqual(h.rows(CAPTURED), first, "the repeat pass adds no capture");
   assert.match(h.rows("sweep.disposed").at(-1)?.reason as string, /no fix round and no strike$/);
   assert.deepEqual(h.escalations, []);
 });
