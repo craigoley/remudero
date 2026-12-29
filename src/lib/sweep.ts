@@ -16531,10 +16531,11 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // Escalate once per PR and head before `mergeable`, with positive `armRefusalIsTerminal` evidence.
     // An unreadable ledger leaves that evidence unknown. Executed proof or an explicit override can restore the arm route.
     disposition: "blocked-ambiguous",
-    when: (pr) => isCappedArmEscalation(pr),
+    when: (pr) => isCappedArmEscalation(pr) ||
+      (pr.reviewState === "none" && pr.checksState === "green" && (pr as SweepPrView).reviewCappedPassHeld === true),
     blocker: "plan-proof-unrunnable",
     reason: (pr) =>
-      `every required check is green and remudero-review reports ${pr.reviewState === "pending" ? "a capped pending hold" : "success"}, but the verdict ledgered ` +
+      `every required check is green and remudero-review reports ${pr.reviewState === "none" ? "a capped hold" : pr.reviewState === "pending" ? "a capped pending hold" : "success"}, but the verdict ledgered ` +
       "for this head is CAPPED (zero proofs executed) with no operator override — so auto-merge " +
       "refuses and no future pass at this head can decide differently. Escalating once rather than " +
       "standing down silently forever: this PR looks mergeable on GitHub and is not. Resolve it by " +
@@ -21866,9 +21867,9 @@ function promiseHarvestRetryView(
 }
 
 /** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
- *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
+ *  A list read before that pending post shows no review; the hold binds while checks run and after they turn green. */
 function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
+  const unseen = pr.reviewState === "none" && (pr.checksState === "pending" || pr.checksState === "green");
   if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
   const key = reviewOutcomeTaskIdFor(pr);
   if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;

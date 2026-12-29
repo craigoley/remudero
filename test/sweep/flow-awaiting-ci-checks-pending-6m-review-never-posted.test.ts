@@ -111,6 +111,8 @@ test("W1-T15997: the capped hold keeps the CI ceiling and binds only its own inp
   assert.equal((await f.pass({ headSha, reviewInputDigest: reviewInputDigest(headSha, BODY) })).disposition, "post-review");
   assert.equal(f.reviews.at(-1)?.headSha, headSha);
   const green = await f.pass({ checksState: "green", checksPendingSince: undefined });
-  assert.equal(green.disposition, "post-review", "a finished-CI head with no review keeps its own route");
+  assert.equal(green.disposition, "blocked-ambiguous", "the original input keeps its settled capped hold after CI finishes");
+  assert.equal(green.blocker, "plan-proof-unrunnable");
+  assert.equal(f.reviews.length, 2, "only the original pending pass and head-b posted reviews");
   assert.equal(f.arms.length, 0);
 });
