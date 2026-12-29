@@ -44,8 +44,8 @@ function view(headSha: string): OpenPrView {
   };
 }
 
-function generation(publishedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
-  return { generation: 1, source: "inline", publishedAtMs,
+function generation(readStartedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
+  return { generation: 1, source: "inline", readStartedAtMs,
     facts: { openPrViews: views, ...(openPrError ? { openPrError } : {}) } as unknown as TickReadFacts };
 }
 
