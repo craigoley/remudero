@@ -14,12 +14,23 @@ const probe = `
   const logs=[];
   const lease=acquireTestSlot('real-nested-child',{slots:1,waitBoundMs:0,log:line=>logs.push(JSON.parse(line))});
   lease.refresh(); lease.release();
-  console.log(JSON.stringify({outcome:lease.outcome,note:lease.note,concurrency:lease.concurrency,logs,cacheDir:getCompileCacheDir(),disableCompileCache:process.env.NODE_DISABLE_COMPILE_CACHE}));
+  console.log(JSON.stringify({
+    outcome: lease.outcome, note: lease.note, concurrency: lease.concurrency, logs,
+    cacheDir: getCompileCacheDir(), disableCompileCache: process.env.NODE_DISABLE_COMPILE_CACHE,
+    coverageDir: process.env.NODE_V8_COVERAGE, parentPid: process.ppid,
+  }));
 `;
-function child(environment: NodeJS.ProcessEnv) {
-  return JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", probe], {
+const probeArgs = ["--import", "tsx", "--input-type=module", "-e", probe];
+
+function probeEnvironment(environment: NodeJS.ProcessEnv) {
+  // Keep Node from passing the suite's coverage session to the fixture processes.
+  return { ...process.env, ...environment, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: "" };
+}
+
+function child(environment: NodeJS.ProcessEnv, args = probeArgs) {
+  return JSON.parse(execFileSync(process.execPath, args, {
     cwd: ROOT, encoding: "utf8", timeout: 15_000,
-    env: { ...process.env, ...environment, NODE_TEST_CONTEXT: undefined },
+    env: probeEnvironment(environment),
   }));
 }
 function owner(t: { after: (fn: () => void) => void }) {
@@ -40,23 +51,29 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
     ...parentEnvironment,
     ...lease.childEnvironment,
     NODE_DISABLE_COMPILE_CACHE: cacheDisabled ? parentEnvironment.NODE_DISABLE_COMPILE_CACHE : undefined,
-    NODE_V8_COVERAGE: "",
-    NODE_TEST_CONTEXT: undefined,
   };
   const result = child(ordinaryChildEnvironment);
+  assert.equal(result.parentPid, process.pid, "the direct probe must be a child of the owner");
   assert.equal(result.outcome, "acquired");
   assert.equal(result.disableCompileCache, cacheDisabled ? "1" : undefined);
   assert.match(result.note, /inherited live parent test slot/);
   assert.equal(result.concurrency, lease.concurrency);
   assert.deepEqual(result.logs, []);
   assert.equal(readFileSync(claim.path, "utf8"), bytes);
-  const grandchild = execFileSync(process.execPath, ["--input-type=module", "-e", `
+  const { pid: relayPid, parentPid: relayParentPid, admission: grandchildResult } = child(ordinaryChildEnvironment, ["--input-type=module", "-e", `
     import { execFileSync } from 'node:child_process';
-    process.stdout.write(execFileSync(process.execPath, ${JSON.stringify(["--import", "tsx", "--input-type=module", "-e", probe])}, {encoding:'utf8'}));
-  `], { cwd: ROOT, encoding: "utf8", timeout: 15_000, env: ordinaryChildEnvironment });
-  const grandchildResult = JSON.parse(grandchild);
+    const admission = JSON.parse(execFileSync(process.execPath, ${JSON.stringify(probeArgs)}, {encoding:'utf8'}));
+    console.log(JSON.stringify({pid:process.pid,parentPid:process.ppid,admission}));
+  `]);
+  assert.equal(relayParentPid, process.pid, "the relay must be a child of the owner");
+  assert.equal(grandchildResult.parentPid, relayPid, "the nested probe must be a child of the relay");
+  assert.equal(grandchildResult.outcome, "acquired");
   assert.equal(grandchildResult.disableCompileCache, cacheDisabled ? "1" : undefined);
   assert.match(grandchildResult.note, /inherited live parent test slot/);
+  assert.equal(grandchildResult.concurrency, lease.concurrency);
+  assert.deepEqual(grandchildResult.logs, []);
+  assert.ok(existsSync(claim.path), "the grandchild must not remove the live owner's record");
+  assert.equal(readFileSync(claim.path, "utf8"), bytes, "the grandchild must not change the live owner's record");
   if (cacheDisabled) {
     assert.deepEqual(readdirSync(dir), ["slot-1.json"], "disabled compile cache must not create a cache directory");
     assert.equal(result.cacheDir, undefined);
@@ -69,13 +86,21 @@ function assertNestedAdmission(t: Parameters<typeof owner>[0], parentEnvironment
     assert.equal(grandchildResult.cacheDir && dirname(grandchildResult.cacheDir), cacheDir,
       "the grandchild must use the slot's compile cache");
   }
-  assert.equal(readFileSync(claim.path, "utf8"), bytes);
   return { child: result, grandchild: grandchildResult };
 }
 
-test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", (t) => {
-  const admission = assertNestedAdmission(t, process.env);
-  assert.equal(admission.child.outcome, "acquired");
+test("W1-T13384 criterion 1: the real admission probe clears inherited V8 coverage", (t) => {
+  const { dir, lease } = owner(t);
+  const probeCoverage = process.env.NODE_V8_COVERAGE || join(dir, "coverage");
+  const result = child({ ...lease.childEnvironment, NODE_V8_COVERAGE: probeCoverage });
+  assert.match(result.note, /inherited live parent test slot/);
+  assert.equal(result.coverageDir, "", "the fixture must not write into the active coverage session");
+});
+
+test("W1-T13916 criterion 1: author static admission: real child and grandchild borrow one live owner without releasing it", async (t) => {
+  await t.test("W1-T13384 criterion 2: real child and grandchild borrow one live owner without releasing it", (t) => {
+    assertNestedAdmission(t, process.env);
+  });
 });
 
 test("W1-T14820 pins the cause of the intermittent failure", async (t) => {
@@ -166,8 +191,8 @@ test("author static admission: a real sibling is not an ancestor and cannot borr
     process.stdin.resume(); process.stdin.on('end',()=>{lease.release();process.exit(0)});
   `;
   const peer = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-    cwd: ROOT, env: { ...process.env, RMD_TEST_SLOT_DIR: dir, NODE_TEST_CONTEXT: undefined,
-      [TEST_SLOT_PARENT_ENV]: undefined, NODE_V8_COVERAGE: "" }, stdio: ["pipe", "pipe", "pipe"],
+    cwd: ROOT, env: probeEnvironment({ RMD_TEST_SLOT_DIR: dir, [TEST_SLOT_PARENT_ENV]: undefined }),
+    stdio: ["pipe", "pipe", "pipe"],
   });
   t.after(() => { peer.stdin.end(); if (peer.exitCode === null) peer.kill(); rmSync(dir, { recursive: true, force: true }); });
   const environment = await new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
@@ -208,7 +233,7 @@ test("author static admission: an actual child detects a removed or replaced par
         }
         console.log(JSON.stringify(errors));
       });
-    `], { cwd: ROOT, env: { ...process.env, ...lease.childEnvironment, NODE_TEST_CONTEXT: undefined }, stdio: ["pipe", "pipe", "pipe"] });
+    `], { cwd: ROOT, env: probeEnvironment(lease.childEnvironment!), stdio: ["pipe", "pipe", "pipe"] });
     t.after(() => { if (peer.exitCode === null) peer.kill(); });
     let output = "", stderr = "";
     peer.stderr.on("data", (data) => { stderr += String(data); });
