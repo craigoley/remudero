@@ -3996,7 +3996,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       }
 
       worktreePath = join(worktreesDir(config), `ratchet-${task.id}-${pr.prNumber}-${nowMsImpl()}`);
-      await createFixRungWorktree(repoDir, worktreePath, branch);
+      const recoveredHead = await createFixRungWorktree(repoDir, worktreePath, branch);
+      if (recoveredHead) {
+        log("sweep.fix.checkout_recovered", {
+          site: "rung.ratchet_repair",
+          pr_number: pr.prNumber,
+          task_id: task.id,
+          branch: recoveredHead.branch,
+          local_sha: recoveredHead.localSha,
+          origin_sha: recoveredHead.originSha,
+          recovery_ref: recoveredHead.recoveryRef,
+        });
+      }
       const before = readBaselineRatchetWorktreeStateForBuild(worktreePath);
       if (!before) return decline("worktree_unreadable", { branch });
       if (before.headSha !== observedHeadSha || before.changedPaths.length > 0) {
