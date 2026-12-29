@@ -505,6 +505,59 @@ export const SPAWN_ROUTED_STEP = "spawn.routed";
 const hundredths = (ms: number): number => Math.round(ms * 100) / 100;
 
 type RowLog = (step: string, extra?: Record<string, unknown>) => void;
+export function createRoutedSpawnWindow(log: RowLog, seams: {
+  clock?: Clock;
+  setInterval?: typeof setInterval;
+  clearInterval?: typeof clearInterval;
+} = {}): { note: RowLog; flush(): void; stop(): void } {
+  const { now } = seams.clock ?? monotonicClock();
+  let since = now();
+  let calls = 0, helper = 0, direct = 0, syncMs = 0, maxSyncMs = 0;
+  let commands: Record<string, number> = Object.create(null);
+  let reasons: Record<string, number> = Object.create(null);
+  let stopped = false;
+  const count = (counts: Record<string, number>, value: unknown): void => {
+    const name = String(value);
+    const key = Object.hasOwn(counts, name) || Object.keys(counts).filter((key) => key !== "other").length < 16 ? name : "other";
+    counts[key] = (counts[key] ?? 0) + 1;
+  };
+  const flush = (): void => {
+    const end = now();
+    const row = { calls, helper, direct, sync_ms: syncMs, sync_ms_max: maxSyncMs, window_ms: end - since, commands, reasons };
+    calls = helper = direct = syncMs = maxSyncMs = 0;
+    commands = Object.create(null);
+    reasons = Object.create(null);
+    since = end;
+    if (row.calls === 0) return;
+    try { log(SPAWN_ROUTED_STEP, row); } catch (error) {
+      void error; // Observability must not fail a spawn or retain an already flushed window.
+    }
+  };
+  const timer = (seams.setInterval ?? setInterval)(flush, 60_000);
+  timer.unref();
+  return {
+    note(step, extra) {
+      if (step !== SPAWN_ROUTED_STEP) return log(step, extra);
+      if (stopped) return;
+      calls++;
+      if (extra?.via === "helper") helper++;
+      if (extra?.via === "direct") direct++;
+      const ms = Number(extra?.sync_ms ?? 0);
+      syncMs += ms;
+      maxSyncMs = Math.max(maxSyncMs, ms);
+      count(commands, extra?.command);
+      if (extra?.reason !== undefined) count(reasons, extra.reason);
+    },
+    flush,
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      (seams.clearInterval ?? clearInterval)(timer);
+      flush();
+    },
+  };
+}
+
 /** One kind of start in a summary row: command, git command, what asked, how many, and their loop ms, summed and longest. */
 type StartGroup = [command: string, kind: string | null, askedBy: string | null, starts: number, syncMs: number, maxSyncMs: number];
 
@@ -664,7 +717,7 @@ export const SPAWN_HELPER_SWITCH = "RMD_SPAWN_HELPER";
  * W1-T13664 — the one boot routine the daemon and serve share: starts a helper while this process is still small and
  * installs it, unless the switch is exactly "off". One `<step>` row either way (`started`, and the reason when not); a
  * start that throws leaves the direct path with that named row. {@link keepSpawnHelper} starts it again, and
- * {@link summarizeRoutedStarts} writes its ordinary starts down once a minute. Returns the helper it installed, if any.
+ * {@link summarizeRoutedStarts} writes daemon starts down once a minute; serve supplies its own window. Returns the installed helper.
  */
 export function bootSpawnHelper(
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -680,7 +733,7 @@ export function bootSpawnHelper(
   }
   try {
     installedSpawnHelper()?.stop();
-    const summary = summarizeRoutedStarts(log);
+    const summary = step === "serve.spawn_helper" ? { log, flush: () => {} } : summarizeRoutedStarts(log);
     const helper = keepSpawnHelper(step, { log: summary.log }, start);
     const stop = helper.stop;
     summariesAtExit.add(summary.flush);
