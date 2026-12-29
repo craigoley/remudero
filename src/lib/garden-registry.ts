@@ -495,7 +495,7 @@ export const OWN_PACE_GARDENS: ReadonlySet<RegisteredGardenName> = new Set<Regis
 const ROUTINE_GARDEN_ROWS: ReadonlySet<string> = new Set([
   "github_app.token_refreshed", "run_child.main_thread_cpu",
   "ci-friction.stage", "ci-friction.own_red_dropped", "ci-friction.own_red_unread", "ci-friction.pass", "ci-friction.plan_destination",
-  "config.mount_recommendations_unread", "config.randomised_recommendations_unread",
+  "config.randomised_recommendations_unread",
   "scout.repeats_read",
 ]);
 
