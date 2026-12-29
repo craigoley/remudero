@@ -58,6 +58,8 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
   row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
   row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
+  row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
+  row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
 ];
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });
@@ -86,12 +88,7 @@ const answers = (rows: Row[], pr: number) => {
 };
 
 test("W1-T18004 criterion 1: a merged pull request's spent rows leave the live file and the archive holds them", t => {
-  const rows = [
-    ...spent(1),
-    row(1, "security.codeql_summary_wording_captured", { pr_url: url(1), check_id: 10 }),
-    row(1, "security.codeql_summary_wording_escalated", { pr_url: url(1), check_id: 10 }),
-    ended(1, "merged"), ...spent(2), swept(2),
-  ];
+  const rows = [...spent(1), ended(1, "merged"), ...spent(2), swept(2)];
   assert.deepEqual(spentRowsOf(rows, 1), [...MERGED_PR_SPENT_STEPS].sort(), "the fixture covers every spent step");
   const { live, archived } = rotate(t, rows);
   assert.deepEqual(spentRowsOf(live, 1), []);
