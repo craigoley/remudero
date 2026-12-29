@@ -73,11 +73,11 @@ export function extractTaskTrailerId(body: string): string | undefined {
   return matches.length ? matches[matches.length - 1][1] : undefined;
 }
 
-/** Read the last body trailer for PR attribution, ignoring synthetic ids for other PRs. */
+/** Read the last body trailer for PR attribution. Callers with a PR number reject foreign synthetic ids. */
 export function reviewTaskTrailerId(body: string, prNumber: number | undefined): string | undefined {
   const taskId = extractTaskTrailerId(body);
   const synthetic = /^PR-(\d+)$/.exec(taskId ?? "");
-  return synthetic && Number(synthetic[1]) !== prNumber ? undefined : taskId;
+  return prNumber !== undefined && synthetic && Number(synthetic[1]) !== prNumber ? undefined : taskId;
 }
 
 /** A positive record from the plan-only filing flows (`pr.opened` with `plan_only: true`). W1-T14902 moved it, with

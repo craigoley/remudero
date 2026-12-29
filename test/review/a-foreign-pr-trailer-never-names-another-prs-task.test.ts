@@ -42,6 +42,7 @@ test("test/review/a-foreign-pr-trailer-never-names-another-prs-task.test.ts", as
     const entry = await boardEntry(ledger, body, branch);
     assert.equal(entry.taskId, undefined);
     const review = await reviewSubject(body, branch);
+    assert.equal(review.taskId, undefined);
     assert.equal(review.untasked, true);
     assert.equal(reviewLedgerKeyFor(review.taskId, NUMBER), "PR-13305");
     assert.equal((await reviewSubject(body, RUN_BRANCH)).taskId, "W1-T10345");
