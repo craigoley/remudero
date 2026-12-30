@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 test("W1-T9766: dropping the issue rows frees only their own bytes", { timeout: 180_000 }, (t) => {
-  const scratch = mkdtempSync(join(tmpdir(), "board-issue-retention-"));
+  const scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-issue-retention-`));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const script = join(REPO_ROOT, "scripts/daemon-heap-census.mts");
   function reading(channel: string) {
