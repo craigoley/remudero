@@ -21826,10 +21826,16 @@ export function buildIntakeRungsDaemonHooks(deps: {
             const failed = recordDependabotBlockFailure(dependabot, error);
             blocked = { rows: [failed], feedbackCreated: 0 };
           }
+          const counts = new Map([
+            ["dependabot_blocked.unblocked", 0],
+            ["dependabot_blocked.still_blocked", 0],
+            ["dependabot_blocked.unresolved", 0],
+          ]);
+          for (const row of blocked.rows) counts.set(row.step, (counts.get(row.step) ?? 0) + 1);
           return {
-            dependabot_unblocked: blocked.rows.filter((row) => row.step === "dependabot_blocked.unblocked").length,
-            dependabot_still_blocked: blocked.rows.filter((row) => row.step === "dependabot_blocked.still_blocked").length,
-            dependabot_unresolved: blocked.rows.filter((row) => row.step === "dependabot_blocked.unresolved").length,
+            dependabot_unblocked: counts.get("dependabot_blocked.unblocked") ?? 0,
+            dependabot_still_blocked: counts.get("dependabot_blocked.still_blocked") ?? 0,
+            dependabot_unresolved: counts.get("dependabot_blocked.unresolved") ?? 0,
             dependabot_feedback_created: blocked.feedbackCreated,
           };
         };

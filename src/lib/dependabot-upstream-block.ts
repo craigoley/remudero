@@ -10,11 +10,11 @@ import type { DependabotAlert, DependabotAlertsRead } from "./ops.js";
 
 type Ecosystem = "npm" | "pip";
 type Version = { parts: number[]; pre: (number | string)[] };
-const npmVersion = /^v?(\d+(?:\.\d+){0,2})(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z.-]+)?$/i;
+const npmVersionPattern = /^v?(\d+(?:\.\d+){0,2})(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z.-]+)?$/i;
 const pipVersion = /^(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\+[\da-z.-]+)?$/i;
 
 function versionOf(ecosystem: Ecosystem, text: string): Version {
-  const match = text.match(ecosystem === "npm" ? npmVersion : pipVersion);
+  const match = text.match(ecosystem === "npm" ? npmVersionPattern : pipVersion);
   if (!match) throw new Error(`unparseable ${ecosystem} version: ${text}`);
   const parts = match[1].split(".").map(Number);
   const pre = !match[2] ? [] : ecosystem === "pip" ? [match[2].toLowerCase(), Number(match[3])]
@@ -640,15 +640,16 @@ async function checkAlerts(options: CheckOptions): Promise<CheckResult> {
   const registry = registryReads(options.registry ?? readRegistry, state.pip);
   const rows: BlockRow[] = [];
   let feedbackCreated = 0;
-  const record = (row: BlockRow, alert?: DependabotAlert): void => {
+  const record = (row: BlockRow, finding?: Finding, feedbackId?: string): void => {
     const key = String(row.alert ?? "list");
     const previous = state.outcomes[key];
     const outcome: SavedOutcome = { step: row.step, reason: row.reason };
-    if (alert && row.step !== "dependabot_blocked.unresolved") {
+    if (finding) {
+      const { alert, blocker, lockedRange, newest } = finding;
       outcome.fingerprint = JSON.stringify([alert.state, alert.updatedAt, alert.vulnerableRange, alert.firstPatchedVersion]);
-      outcome.blocker = JSON.stringify([row.blocker, row.locked_version, row.locked_range]);
-      outcome.newest = String(row.newest_release);
-      if (typeof row.feedback_id === "string") outcome.feedbackId = row.feedback_id;
+      outcome.blocker = JSON.stringify([blocker.name, blocker.version, lockedRange]);
+      outcome.newest = newest.version;
+      outcome.feedbackId = feedbackId;
     }
     if (JSON.stringify(previous) === JSON.stringify(outcome)) return;
     appendRow(options, row);
@@ -693,7 +694,7 @@ async function checkAlerts(options: CheckOptions): Promise<CheckResult> {
       if (!finding) {
         delete state.outcomes[alert.number];
       } else if (!finding.move) {
-        record(findingRow(finding), alert);
+        record(findingRow(finding), finding);
       } else {
         const key = JSON.stringify([finding.lock.file, finding.blocker.key, finding.move.release.version]);
         const group = groups.get(key) ?? [];
@@ -729,7 +730,7 @@ async function checkAlerts(options: CheckOptions): Promise<CheckResult> {
         continue;
       }
       for (const finding of findings) {
-        record(findingRow(finding, id), finding.alert);
+        record(findingRow(finding, id), finding, id);
       }
     }
     return { rows, feedbackCreated };
