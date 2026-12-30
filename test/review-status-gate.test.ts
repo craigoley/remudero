@@ -8,7 +8,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import {
   acquireReviewStatusLock,
   claimReviewDecision,
-  reviewDecisionDigest,
+  preparePromisedReviewDecision,
   type ReviewVerdict,
   decideReviewStatusPost,
   execGhStatusPost,
@@ -1040,8 +1040,9 @@ test("a pending-entry lifecycle retry retains closure and last-moment input fres
 test("W1-T10952: compatible decisions replay under the claim lock and changed runtime contexts own a fresh decision", async () => {
   const dir = tmpDir(), ledgerPath = join(dir, "ledger.ndjson"), oldPath = process.env.PATH;
   const material = { headSha: "sha1", diff: "diff", report: "report", acceptance: [] };
+  const decision = () => preparePromisedReviewDecision({ input: material, task: { id: "W1-T10952" }, ledgerPath, prUrl: PR_URL });
   try {
-    const digest = reviewDecisionDigest(material);
+    const digest = (await decision()).decisionDigest;
     const opts = { ledgerPath, taskId: "W1-T10952", prUrl: PR_URL, digest };
     const first = await claimReviewDecision(opts);
     assert.equal(first.kind, "owned");
@@ -1055,7 +1056,7 @@ test("W1-T10952: compatible decisions replay under the claim lock and changed ru
     assert.equal(replay.kind, "replay");
     if (replay.kind === "replay") assert.deepEqual(replay.terminal.verdict, verdict);
     process.env.PATH = `${oldPath}:/rmd-review-context-changed`;
-    const changed = await claimReviewDecision({ ...opts, digest: reviewDecisionDigest(material) });
+    const changed = await claimReviewDecision({ ...opts, digest: (await decision()).decisionDigest });
     try { assert.equal(changed.kind, "owned", "a different actual execution context cannot replay success"); }
     finally { if (changed.kind === "owned") changed.release(); }
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;

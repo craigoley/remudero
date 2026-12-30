@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,13 +9,16 @@ import { appendLedger } from "#src/lib/ledger.js";
 import {
   REVIEW_ENGINE_REVISION,
   claimReviewDecision,
+  buildProofEnv,
   execWhitelistedProof,
   execWhitelistedProofAsync,
   memoizeProofExecutor,
   memoizeAsyncProofExecutor,
+  preparePromisedReviewDecision,
   type WhitelistedProof,
   parseAcceptanceBlock,
   reviewDecisionDigest,
+  reviewContractDigest,
   reviewInputDigest,
   type ReviewVerdict,
 } from "#src/lib/review.js";
@@ -405,17 +409,34 @@ test("a proof that changes its own source inputs", () => {
       assert.equal(changing.uniqueRuns(), 2, "a source changed by the actual proof child cannot lend a receipt");
     }
     const material = { headSha: HEAD_4042, body: PR_BODY_4042, diff: "diff", report: "report", acceptance: parseAcceptanceBlock(PR_BODY_4042) };
-    const digest = reviewDecisionDigest(material);
-    assert.equal(reviewDecisionDigest(material), digest);
+    const decision = () => preparePromisedReviewDecision({ input: material, task: { id: "W1-T10952" },
+      ledgerPath: join(root, "ledger.ndjson"), prUrl: PR_4042 });
+    const digest = (await decision()).decisionDigest;
+    const contract = { taskId: "W1-T10952", acceptance: material.acceptance };
+    const contractDigest = reviewContractDigest(contract);
+    assert.equal((await decision()).decisionDigest, digest);
+    assert.equal(reviewContractDigest(contract), contractDigest);
     process.env.PATH = `${oldPath}:/rmd-review-context-control`;
-    assert.notEqual(reviewDecisionDigest(material), digest, "decision replay binds the actual runtime context");
+    assert.notEqual((await decision()).decisionDigest, digest, "production decision preparation binds the actual runtime context");
+    assert.notEqual(reviewContractDigest(contract), contractDigest, "semantic stability cannot borrow a contract from a different execution context");
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-    const changedEngine = await import(writeMutantModule("review-compatible-source.ts",
-      REVIEW_SOURCE + "\n// changed reviewer source\n")) as typeof import("#src/lib/review.js");
-    assert.notEqual(changedEngine.reviewDecisionDigest(material), digest, "a newly loaded reviewer binds its own source bytes");
-    const unknownEngine = await import(writeMutantModule("review-unknown-source.ts",
-      REVIEW_SOURCE.replace('"../../scripts/build-child-entries.mjs"', '"../../scripts/missing-review-source.mjs"'))) as typeof import("#src/lib/review.js");
-    assert.notEqual(unknownEngine.reviewDecisionDigest(material), unknownEngine.reviewDecisionDigest(material),
+    // A fresh native session must load each alternate engine; the suite itself keeps its literal module imports.
+    const engineDigests = (modulePath: string): string[] => JSON.parse(execFileSync(process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", `
+const review = await import(process.argv[1]);
+const material = JSON.parse(process.argv[2]);
+console.log(JSON.stringify([review.reviewDecisionDigest(material), review.reviewDecisionDigest(material)]));
+`, modulePath, JSON.stringify(material)],
+      { cwd: REPO_ROOT, env: buildProofEnv({ ...process.env, HOME: root, TMPDIR: root }), encoding: "utf8", timeout: 60_000 }));
+    const canonicalEngine = engineDigests(join(REPO_ROOT, "src/lib/review.ts"));
+    assert.equal(canonicalEngine[0], canonicalEngine[1]);
+    const changedEngine = engineDigests(writeMutantModule("review-compatible-source.ts", REVIEW_SOURCE + "\n// changed reviewer source\n"));
+    assert.equal(changedEngine[0], changedEngine[1], "the newly loaded source is reusable within its own compatible context");
+    assert.notEqual(changedEngine[0], canonicalEngine[0], "a newly loaded reviewer binds its own source bytes");
+    const unknownEngine = engineDigests(writeMutantModule("review-unknown-source.ts",
+      REVIEW_SOURCE.replace('proofSourceIdentity(join(REVIEW_ROOT, "src"), false)',
+        'proofSourceIdentity(join(REVIEW_ROOT, "missing-review-source"), false)')));
+    assert.notEqual(unknownEngine[0], unknownEngine[1],
       "an unavailable source identity cannot replay approval even in the same process");
   } finally {
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;

@@ -103,7 +103,7 @@ export type PostableReviewState = ReviewState;
 export type ReviewStatusWriteState = PostableReviewState | "error";
 
 /** Content identity, including uncommitted edits. Owned output caches are not source inputs. */
-function proofSourceIdentity(root: string): string | undefined {
+function proofSourceIdentity(root: string, includeDirectoryIdentity = true): string | undefined {
   try {
     const hash = createHash("sha256"), top = realpathSync(root);
     const walk = (dir: string): void => {
@@ -117,8 +117,11 @@ function proofSourceIdentity(root: string): string | undefined {
       }
     };
     walk(top);
-    const st = statSync(top, { bigint: true });
-    return hash.update(`${st.dev}:${st.ino}`).digest("hex");
+    if (includeDirectoryIdentity) {
+      const st = statSync(top, { bigint: true });
+      hash.update(`${st.dev}:${st.ino}`);
+    }
+    return hash.digest("hex");
   } catch (error) {
     // Unreadable, changing or linked sources have no reusable receipt; execute and retain their own diagnostics.
     return undefined;
@@ -135,15 +138,19 @@ function proofDependencyIdentity(cwd: string): string {
     })]);
 }
 
-// Pin source at load, using the same path-independent content identity as engine entries (ADR 0007).
+// Pin source at load. Engine content remains path-independent across ADR 0007 entry points.
 const REVIEW_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const REVIEW_SOURCE_REVISION = (() => {
   try {
-    const build = createRequire(import.meta.url)("../../scripts/build-child-entries.mjs") as { sourceHash(root: string, version: string): string };
-    const source = build.sourceHash(REVIEW_ROOT, "reviewer-context-v1"), self = fileURLToPath(import.meta.url);
+    const source = proofSourceIdentity(join(REVIEW_ROOT, "src"), false), self = fileURLToPath(import.meta.url);
+    if (source === undefined) throw new Error("reviewer source is unavailable");
+    const hash = createHash("sha256").update(source);
+    for (const name of ["package.json", "package-lock.json", "tsconfig.json", "scripts/build-child-entries.mjs"]) {
+      hash.update(name).update(readFileSync(join(REVIEW_ROOT, name)));
+    }
     // An alternate source module cannot borrow the canonical engine's identity.
-    return self.endsWith(".ts") && self !== join(REVIEW_ROOT, "src/lib/review.ts")
-      ? createHash("sha256").update(source).update(readFileSync(self)).digest("hex") : source;
+    if (self.endsWith(".ts") && self !== join(REVIEW_ROOT, "src/lib/review.ts")) hash.update(readFileSync(self));
+    return hash.digest("hex");
   } catch (error) {
     // Missing source support and unreadable source both forbid replay; each digest gets a new identity below.
     return undefined;
@@ -240,7 +247,9 @@ export function reviewDecisionDigest(input: ReviewDecisionDigestInput): string {
       ? { id: finding.id, file: finding.file, kind: finding.kind } : finding) } : {}),
     ...narrative,
   });
-  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION).update(reviewExecutionContext()).digest("hex")}`;
+  // Explicit revisions address historical engines; production uses this engine's observed context by default.
+  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION)
+    .update(input.engineRevision === undefined ? reviewExecutionContext() : "").digest("hex")}`;
 }
 
 /** Head-resolved task prose; malformed narrative must remain distinguishable from absence. */
@@ -291,7 +300,8 @@ export function reviewContractDigest(input: ReviewContractDigestInput): string {
     engineRevision,
     ...narrative,
   });
-  return `contract-v1:${createHash("sha256").update(encoded, "utf8").update(reviewExecutionContext()).digest("hex")}`;
+  return `contract-v1:${createHash("sha256").update(encoded, "utf8")
+    .update(input.engineRevision === undefined ? reviewExecutionContext() : "").digest("hex")}`;
 }
 
 /** W1-T5714: recompute untasked body contracts; reuse the semantic form only if its digest matches the recorded one. */
