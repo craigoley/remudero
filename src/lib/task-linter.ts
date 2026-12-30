@@ -2735,7 +2735,11 @@ export function machineAuthorVerifyViolation(task: Task): LintViolation | undefi
       message:
         `task ${task.id} carries a risk ruling that does NOT match the record it rides on — ` +
         "the pin is stale, so this shard was edited after it was judged. A ruling clears the " +
-        "record it judged and no other; re-judge the record as it now stands (Law 5, W1-T2977).",
+        "record it judged and no other. To repark it, in the same change set set verify: human " +
+        "and delete the risk_ruling block; the machine-filing judge rules again after merge. " +
+        "Never recompute the pin. machine-filing-admission can still refuse the repark: it lands " +
+        "only where that check admits a parked record. If isParkedMachineProposal does not " +
+        "recognise its origin, take it to the operator (Law 5, W1-T2977).",
     };
   }
 
