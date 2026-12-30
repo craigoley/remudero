@@ -71,6 +71,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "the projector forgets an archive that leaves the listing, so a move would drop its rows" },
   { file: "src/lib/plan-gardener.ts", site: "record", cold: "refuses",
     reason: "onColdExcluded holds the census, so the day is not recorded" },
+  { file: "src/lib/plain-language-gardener.ts", site: "readSessions", cold: "full-history",
+    reason: "counts 30 days of worker.assignment rows with no cold check, so a moved archive lowers the count" },
   { file: "src/lib/progress-watchdog-drain-memo.ts", site: "nowMs", cold: "full-history",
     reason: "progress watchdog: reads every archive for drain rows, with no cold check" },
   { file: "src/lib/review.ts", site: "priorPostedReviewRow", cold: "full-history",
