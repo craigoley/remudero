@@ -779,10 +779,12 @@ import {
   ghAlertGateway,
   pollAlerts,
   readCodeScanningAlerts,
+  readDependabotAlertsAsync,
   renderAlertsSummary,
   type AlertGateway,
 } from "./lib/ops.js";
 import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
+import { checkBlockedDependabotAlerts } from "./lib/dependabot-upstream-block.js";
 import {
   decideAlertDisposition,
   loadAlertPolicy,
@@ -21721,6 +21723,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
   pollIssues?: typeof pollIssues;
   pollAlerts?: typeof pollAlerts;
   readCodeScanningAlerts?: typeof readCodeScanningAlerts;
+  readDependabotAlerts?: typeof readDependabotAlertsAsync;
   alertFix?: typeof alertFixCommand;
   inbox?: typeof inboxCommand;
   buildBatchedGithub?: typeof buildBatchedGithub;
@@ -21812,6 +21815,20 @@ export function buildIntakeRungsDaemonHooks(deps: {
       }
       if (rung === "codeqlQuality") {
         const { owner, repo } = resolveOwnerRepo();
+        // An injected CodeQL source isolates this rung from live alert reads unless a Dependabot source is supplied.
+        const readDependabot = deps.readDependabotAlerts ?? (deps.readCodeScanningAlerts ? undefined : readDependabotAlertsAsync);
+        const recheckDependabot = async () => {
+          const blocked = await checkBlockedDependabotAlerts({
+            owner, repo, alerts: readDependabot?.(owner, repo), root: repoRoot,
+            statePath: join(config.root, "state", "dependabot-upstream-blocks.json"), ledgerPath, runId, now: at,
+          });
+          return {
+            dependabot_proposals: blocked.proposals,
+            dependabot_unblocked: blocked["dependabot_blocked.unblocked"],
+            dependabot_still_blocked: blocked["dependabot_blocked.still_blocked"],
+            dependabot_unresolved: blocked["dependabot_blocked.unresolved"],
+          };
+        };
         const source = (deps.readCodeScanningAlerts ?? readCodeScanningAlerts)(owner, repo);
         if (!source.ok) {
           appendLedger(ledgerPath, {
@@ -21823,7 +21840,8 @@ export function buildIntakeRungsDaemonHooks(deps: {
             reason: "code-scanning read failed",
             error: source.error.replace(/\s+/g, " ").slice(0, 300),
           });
-          return { rung, status: "refused", reason: "code-scanning read failed" };
+          const dependabot = await recheckDependabot();
+          return { rung, status: "refused", reason: "code-scanning read failed", ...(readDependabot ? dependabot : {}) };
         }
         const result = reconcileCodeqlQualityProposals(
           join(config.root, "state", "inbox-proposals.json"),
@@ -21865,6 +21883,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
           proposal_created: result.createdProposalId ?? null,
           proposals_updated: result.updatedProposalIds.length,
           proposals_retired: result.retiredProposalIds.length,
+          ...await recheckDependabot(),
         };
       }
       if (rung === "inbox") {
