@@ -2461,10 +2461,11 @@ the columns `Date`, `ResourceId`, `MeterName` and `CostInUsd` (or `CostInBilling
 `BillingCurrency` of USD); a file without them is refused by name.
 
 **Where the file lands.** Copy the newest CSV to `<state>/cost-exports/` on the daemon host (the
-daemon's state directory; subdirectories are read too). Moving the file there is a manual step: this
-task does not automate the export's delivery to the host. The measurement cadence then reconciles the
-newest `.csv` there (by modification time) for the newest day in it before today, once per day and
-file, and writes `cash.invoice.reconcile_failed` with the reason when it cannot. To run it by hand:
+daemon's state directory; subdirectories are read too). The measurement cadence then reconciles the
+newest `.csv` there (by modification time), once per day and file, and writes
+`cash.invoice.reconcile_failed` with the reason when it cannot. It takes the newest day before today,
+but never the file's own newest day: Azure writes the file in the middle of that day, so its bill is
+not whole yet. To run it by hand for any day:
 
 ```bash
 rmd cash-reconcile --day 2026-11-16 --export <state>/cost-exports/<file>.csv
