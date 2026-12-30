@@ -28,7 +28,6 @@ import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { parse as parseYaml } from "yaml";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { configPath, loadConfig } from "./config.js";
@@ -412,8 +411,11 @@ function readPolicyCpuPsiLowPct(): number | undefined {
   if (policyCpuPsiLowPct) return policyCpuPsiLowPct.value;
   let value: unknown;
   try {
-    const policy = parseYaml(readFileSync(fileURLToPath(new URL("../../plan/policy.yaml", import.meta.url)), "utf8")) as { sweep?: { reviewCapacity?: { cpuPsiLowPct?: { value?: unknown } } } } | null;
-    value = policy?.sweep?.reviewCapacity?.cpuPsiLowPct?.value;
+    // Keep the policy read local and dependency-free: test-slot is in worker entry graphs, where
+    // an external `yaml` import would need to exist beside every generated bundle.
+    const text = readFileSync(fileURLToPath(new URL("../../plan/policy.yaml", import.meta.url)), "utf8");
+    const line = /^\s+cpuPsiLowPct:\s*\{\s*value:\s*([0-9]+(?:\.[0-9]+)?)/m.exec(text);
+    value = line ? Number(line[1]) : undefined;
   } catch (error) {
     // No readable policy row: no low line, so the stage is judged on memory alone, as a host with no reading is.
     void error;
