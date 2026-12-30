@@ -1,4 +1,5 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
+import { isRecoveryEscalationCause, reconcilePrRecoveries, type RecoveryObservation } from "./pr-recovery-record.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
@@ -11401,12 +11402,11 @@ export type SecondCancellationFinding =
   | { alarm: true; kind: Extract<CancelledCheckEscalationKind, "cancelled-twice" | "rerun-unconfirmed">; reason: string }
   | { alarm: false; reason: string };
 
-/** W1-T19416 — "a re-run was asked for" and "the newest result read is CANCELLED" are not two cancellations: the result may be the
- *  one the re-run answered. `attempts` is every attempt on the head, undefined when unreadable. A newest attempt that is not cancelled
- *  opens nothing. A cancelled attempt later than the job the re-run was asked for alarms at once: a second cancellation when an earlier
- *  attempt of the same producer was cancelled too, else a re-run that ended without a result. Anything else waits
- *  {@link RERUN_RESULT_WAIT_MS} from the request, then alarms and says what is missing; no readable request time is a wait that is over.
- *  Two entries that started at the same instant are one attempt, listed again under a new job id. */
+/** W1-T19416: a re-run request and its cancelled result may describe one cancellation. `attempts` covers the head;
+ * undefined means unreadable. A non-cancelled newest attempt opens nothing. Cancellation after the requested job
+ * alarms immediately: cancelled-twice if an earlier same-producer attempt cancelled, otherwise rerun-unconfirmed.
+ * Other cases wait {@link RERUN_RESULT_WAIT_MS}, then name missing evidence; unreadable request time expires immediately.
+ * Equal start times identify one attempt despite different job ids. */
 export function secondCancellationFinding(
   checkName: string,
   attempts: readonly RollupCheckEntry[] | undefined,
@@ -20575,17 +20575,13 @@ export type LightPassWaitStep = "list_read" | "selection" | "claim_heartbeats" |
   "plan_merge_turn" | "refill" | "final_settle" | "settled";
 export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
 
-/** W1-T17033 — the progress callback of the light pass started inside {@link withLightPassProgress}. A context, not an
- *  argument: the daemon's wiring wraps `sweepLight` in hooks that forward the scope alone (the retirement guard in
- *  src/cli/commands/daemon.ts), and a context reaches the pass through every one of them. */
+/** W1-T17033: context carries light-pass progress through daemon.ts retirement hooks that forward only scope
+ * to `sweepLight`; an argument would be lost. See {@link withLightPassProgress}. */
 const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
 
-/**
- * BACKSTOP (W1-T19778): a light pass waits this long for one pull request's walk and then goes on without it. In the 24 h
- * before the walk that never settled, 1,794 passes took 38 s at the median, 111 s at p90 and 383 s at most (2026-12-28),
- * so this is three times the longest. Nothing that works is stopped: an effect that runs is waited for, and the next
- * pass walks the pull request again.
- */
+/** BACKSTOP (W1-T19778): bound each light-pass PR walk; retry it next pass. Await any running effect.
+ * On 2026-12-28, 1,794 passes took 38 s median, 111 s p90 and 383 s maximum; this allowance exceeds
+ * three times that maximum. */
 export const LIGHT_PASS_WALK_LIMIT_MS = 20 * 60_000;
 /** The row a pass writes for each pull request it goes on without. */
 export const WALK_LEFT_BEHIND_STEP = "sweep.light_pass.walk_left_behind";
@@ -29133,6 +29129,63 @@ export async function runSweep(
   }
 }
 
+let recoveryHistoryReader: EscalationTriageHistoryReader | undefined;
+
+const RECOVERY_ACTION: Record<Disposition, string> = {
+  mergeable: "arm or merge",
+  "blocked-fixable": "repair the current head",
+  "refused-escalate": "route the review refusal",
+  stale: "close the stale pull request",
+  "blocked-ambiguous": "route the unresolved blocker",
+  "dep-review": "review the dependency update",
+  "post-review": "review the current head",
+  conflicted: "repair the merge conflict",
+  wait: "recheck the blocker",
+  "held-draft": "wait for ready-for-review",
+  "review-reused": "repost the existing review",
+  "discriminate-only": "rerun proof discrimination",
+};
+
+function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
+  const key = prUrlKey(pr.prUrl)?.toLowerCase();
+  const suffix = `#${pr.prNumber}`;
+  return key?.endsWith(suffix) ? { repo: key.slice(0, -suffix.length), pr_number: pr.prNumber } : undefined;
+}
+
+function recoveryObservations(
+  rows: readonly Record<string, unknown>[],
+  observed: Map<string, RecoveryObservation>,
+  listed: ReadonlySet<string>,
+): RecoveryObservation[] {
+  for (const row of rows) {
+    if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
+      const key = prUrlKey(row.pr_url)?.toLowerCase();
+      const pr = typeof row.pr_url === "string" && typeof row.pr_number === "number"
+        ? recoveryPrIdentity({ prUrl: row.pr_url, prNumber: row.pr_number }) : undefined;
+      const at = (row.state === "merged" ? row.merged_at : row.closed_at) ?? row.ts;
+      const atMs = typeof at === "string" ? Date.parse(at) : NaN;
+      if (!key || !pr || (row.state === "closed" && listed.has(key)) || !Number.isFinite(atMs)) continue;
+      const prior = observed.get(key);
+      if (!prior || prior.state === "open" || atMs > prior.atMs) {
+        observed.set(key, { ...pr, state: row.state, atMs, evidence: `${row.step} ${row.pr_url} ${row.state} at ${at}` });
+      }
+    }
+    // The issue birth writes the rendered escalation's exact head and cause in triage_subject.
+    if (row.step !== "escalation.issue_opened" || typeof row.issue_url !== "string" ||
+        !Array.isArray(row.labels) || !row.labels.includes(NEEDS_HUMAN_LABEL)) continue;
+    const subject = row.triage_subject as Partial<Escalation> | undefined;
+    if (subject === undefined || !isRecoveryEscalationCause(subject.cause) || typeof subject.headSha !== "string") continue;
+    const key = prUrlKey(`${subject.summary ?? ""}\n${subject.detail ?? ""}`)?.toLowerCase();
+    const pr = key === undefined ? undefined : observed.get(key);
+    if (pr?.state !== "open" || !pr.failures || subject.headSha.toLowerCase() !== pr.head_sha.toLowerCase()) continue;
+    const failure = pr.failures.find(failure => failure.failureClass === subject.cause);
+    if (failure) failure.escalated ??= row.issue_url;
+    else pr.failures.push({ failureClass: subject.cause, owner: "operator", action: "answer escalation",
+      sinceMs: Date.parse(String(row.ts)), evidence: row.issue_url, escalated: row.issue_url });
+  }
+  return [...observed.values()];
+}
+
 async function runSweepPinned(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -29155,6 +29208,15 @@ async function runSweepPinned(
   const endedEarly = (): SweepSummary => ({ total: openPrs.length, byDisposition: ZERO_COUNTS(), actionsTaken: 0,
     actionsFailed: 0, actions: [], noneCount: 0 });
   if (endsForRestart("start")) return endedEarly();
+  const recoveryListed = new Set([...(sweepDeps.snapshotOpenPrs ?? []), ...openPrs]
+    .map(pr => prUrlKey(pr.prUrl)?.toLowerCase()).filter(key => key !== undefined));
+  const recoveryObserved = new Map<string, RecoveryObservation>();
+  for (const pr of openPrs) {
+    const identity = recoveryPrIdentity(pr);
+    if (identity) recoveryObserved.set(`${identity.repo}#${pr.prNumber}`, {
+      ...identity, state: "open", head_sha: pr.headSha, evidence: pr.prUrl,
+    });
+  }
   if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface !== "light") {
     await sweepDeps.reconcilePrimaryShadowAlert?.();
   }
@@ -31985,6 +32047,22 @@ async function runSweepPinned(
         blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
+    const recoveryPr = recoveryPrIdentity(pr);
+    if (recoveryPr) {
+      const recoveryKey = `${recoveryPr.repo}#${pr.prNumber}`;
+      const backstop = policy.stageBackstops[blocker];
+      const sloMs = blockerDeadlineOf(blocker) ?? (backstop === undefined ? undefined : backstop.minutes * 60_000);
+      recoveryObserved.set(recoveryKey, armOutcome === "direct-merged" ? {
+        ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
+      } : {
+        ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
+        ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
+          failures: [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
+            sinceMs: Date.parse(blockerRow.blocker_since), sloMs, evidence: shownReason,
+            ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }],
+        }),
+      });
+    }
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
       const escalationHandled = (disposition === "blocked-ambiguous" || disposition === "refused-escalate") &&
@@ -34012,9 +34090,11 @@ async function runSweepPinned(
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
         // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
-        const askBeforeFix = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
-          !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) && standingRiskStop(ledgerLines, pr)?.beforeFix === true;
-        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askBeforeFix;
+        const askFirst = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
+          standingRiskStop(ledgerLines, pr)?.beforeFix === true;
+        // W1-T20006: while another round runs on this head it is not asked yet, and its own round is not due either (#25560).
+        const askBeforeFix = askFirst && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`);
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askFirst;
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
@@ -34284,6 +34364,13 @@ async function runSweepPinned(
     // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
     // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
     let standDownReason: string | undefined = dedupStandDownReason;
+    let passHold: { reason: string; holdClass: ReviewHoldClass } | undefined;
+    const standDownFor = (d: Disposition, fallback = "deferred to full sweep (light pass)"): string => {
+      let holdClass: ReviewHoldClass | undefined = deps.repairAdmissionSurface === "light" ? "other" : undefined;
+      const reason = deps.standDownReasonFor?.(d, (recorded) => { holdClass = recorded; }) ?? fallback;
+      if (holdClass !== undefined) passHold = { reason, holdClass };
+      return reason;
+    };
     const standDownForNewPathRefusal = () => {
       if (!newPathHold) return false;
       const revision = readWitnessContractRevision(newPathHold.taskId);
@@ -34404,7 +34491,7 @@ async function runSweepPinned(
       acted = false;
       standDownReason = !settled ? "waiting for CI on the handed-off fix head" : workerAdmissionHoldReason(deps);
       if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable", pr) === false) {
-        standDownReason = deps.standDownReasonFor?.("blocked-fixable") ?? "CI handoff deferred by this pass";
+        standDownReason = standDownFor("blocked-fixable", "CI handoff deferred by this pass");
       }
       if (settled && standDownReason === undefined) {
         try {
@@ -34432,9 +34519,7 @@ async function runSweepPinned(
       if (deps.actionable && !deps.actionable(disposition, pr) && !conflictNoWorkerOnly) {
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence every gated disposition has always recorded, unchanged.
-        standDownReason = deps.standDownReasonFor?.(disposition, (holdClass) => {
-          extraDisposedFields = { ...extraDisposedFields, hold_class: holdClass };
-        }) ?? "deferred to full sweep (light pass)";
+        standDownReason = standDownFor(disposition);
       } else {
         try {
           // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
@@ -36267,7 +36352,7 @@ async function runSweepPinned(
               // waits for the full sweep, with the sentence every gated disposition records.
               if (conflictNoWorkerOnly) {
                 acted = false;
-                standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
+                standDownReason = standDownFor(disposition);
                 break;
               }
               if (standDownForNewPathRefusal()) break;
@@ -37096,8 +37181,13 @@ async function runSweepPinned(
       reason = `${reason}; ${sloRungDecision.reason}`;
     }
     // Pressed heads dispose now; only overflow waits for the admission's final settlement.
-    const finalize = () => finalizeDisposition(prIndex, pr, disposition, reason, question, acted, alreadyDone, actionError,
-      fixHolder?.reason ?? admissionReasons.get(pr.prNumber) ?? standDownReason, depReviewOutcome, armOutcome, spent, baseCausedMainTipSha, extraDisposedFields);
+    const finalize = () => {
+      const overridingReason = fixHolder?.reason ?? admissionReasons.get(pr.prNumber);
+      const fields = overridingReason === undefined && passHold !== undefined && passHold.reason === standDownReason
+        ? { ...extraDisposedFields, hold_class: passHold.holdClass } : extraDisposedFields;
+      return finalizeDisposition(prIndex, pr, disposition, reason, question, acted, alreadyDone, actionError,
+        overridingReason ?? standDownReason, depReviewOutcome, armOutcome, spent, baseCausedMainTipSha, fields);
+    };
     if (refreshAdmission.has(pr.prNumber) && !refreshAdmission.settled(pr.prNumber)) admissionFinalizations.push(finalize);
     else await finalize();
     if (contradictoryCheckpoint) {
@@ -37694,6 +37784,42 @@ async function runSweepPinned(
         : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
 
+  // Full and light passes can overlap. Serialize the shadow read and append across processes;
+  // a busy or unreadable history is retried by the next pass.
+  let recoveryLock: DatabaseSync | undefined;
+  let recoveryView: Record<string, unknown> | undefined;
+  try {
+    recoveryHistoryReader ??= createEscalationTriageHistoryReader({ slice: {
+      holder: "sweep.pr-recovery-history",
+      steps: ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
+        PR_TERMINAL_STEP, "escalation.issue_opened"],
+    } });
+    const stateDir = dirname(deps.ledgerPath);
+    let history = await recoveryHistoryReader(stateDir);
+    if (!deps.dryRun) {
+      recoveryLock = new DatabaseSync(join(stateDir, "pr-recovery.lock.sqlite"), { timeout: 0 });
+      recoveryLock.exec("BEGIN IMMEDIATE");
+      // Warm the archives before locking, then take the latest live rows inside the claim.
+      history = recoveryHistoryReader.current(stateDir);
+    }
+    const complete = history.ok && history.coldExcluded === undefined && history.filesRead > 0 && history.torn === 0;
+    const result = reconcilePrRecoveries({
+      priorRows: complete ? history.rows : undefined,
+      observed: complete ? recoveryObservations(history.rows, recoveryObserved, recoveryListed) : [],
+      nowMs: now,
+    });
+    if (deps.dryRun || result.reason) recoveryView = { ...result, dry_run: deps.dryRun === true };
+    if (!deps.dryRun) {
+      for (const row of result.transitions) appendLine(deps.ledgerPath, {
+        run_id: deps.runId, task_id: "SWEEP", pr_url: `https://github.com/${row.key.repo}/pull/${row.key.pr_number}`, ...row,
+      });
+    }
+  } catch (error) {
+    recoveryView = { reason: "reconcile_unreadable", error: String(error), dry_run: deps.dryRun === true };
+  } finally {
+    recoveryLock?.close();
+  }
+
   const summary: SweepSummary = {
     total: openPrs.length + memoryHeld.length,
     byDisposition,
@@ -37711,6 +37837,7 @@ async function runSweepPinned(
     total: summary.total,
     actions_taken: actionsTaken,
     actions_failed: actionsFailed,
+    ...(recoveryView === undefined ? {} : { pr_recovery: recoveryView }),
     ...openEscalationHistoryHeldFields(deps.ledgerPath),
     // W1-T14809: the read plane's head reads made and skipped since the previous summary.
     ...takeHeadReadCounts(dirname(deps.ledgerPath)),
@@ -38960,11 +39087,13 @@ function passReviewPickTrace(trace: ReviewPickTrace | undefined): void {
  *  is logged and changes no admission: the caller's refusal stands and its claims are still released. The text is
  *  `stand_down_reason`, not `reason`: the `repeated-refusal` invariant counts `*_refused` rows by `reason`, and a full
  *  lane refusing picks is no incident. */
-function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string): void {
+function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string,
+  holdClass?: ReviewHoldClass): void {
   if (trace === undefined || !openReviewPickTraces.delete(trace) || deps.dryRun) return;
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_start_refused",
     pr_number: pr.prNumber, head_sha: pr.headSha, picked_at: fixedClock(trace.pickedAtMs).iso(),
-    stand_down_reason: reason, started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
+    stand_down_reason: reason, ...(holdClass === undefined ? {} : { hold_class: holdClass }),
+    started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
       .map(({ pr_number, head_sha }) => ({ pr_number, head_sha })) };
   try {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, row);
@@ -40261,7 +40390,7 @@ async function runSweepLightPassCore(
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
       const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
-      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal, "capacity");
       recordHoldClass?.("capacity");
       return refusal;
     }
@@ -40461,8 +40590,12 @@ async function runSweepLightPassCore(
           ? turnStopReason() === undefined
           : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
-          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d, recordHoldClass);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => {
+          const stop = d === "mergeable" ? turnStopReason() : undefined;
+          if (stop === undefined) return laneReason?.(d, recordHoldClass);
+          recordHoldClass?.("capacity");
+          return stop;
+        };
 
         const arm = scopedDeps.arm;
         const append = scopedDeps.appendLine ?? appendLedger;
@@ -40499,9 +40632,13 @@ async function runSweepLightPassCore(
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
-        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
-          ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
-          : laneReason?.(d, recordHoldClass);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => {
+          if (d !== "mergeable") return laneReason?.(d, recordHoldClass);
+          const atCapacity = planMergeClaimHeldElsewhere || passIntervalBudgetMs === undefined ||
+            planMergeBudget.spentMs >= passIntervalBudgetMs;
+          recordHoldClass?.(atCapacity ? "capacity" : "other");
+          return planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass";
+        };
       }
       if (pr.isPlanFiling === true) {
         const arm = scopedDeps.arm;
@@ -40931,7 +41068,7 @@ async function runSweepLightPassCore(
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
           const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
-          recordReviewStartRefused(deps, next, pickTrace, refusal);
+          recordReviewStartRefused(deps, next, pickTrace, refusal, "capacity");
           recordHoldClass?.("capacity");
           return refusal;
         }

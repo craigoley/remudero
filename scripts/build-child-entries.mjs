@@ -76,7 +76,7 @@ export const MANIFEST_NAME = "manifest.json";
  * worker bundles. 4: keepNames, so a bundled function's stack frame carries its source name, not esbuild's renaming.
  * 6: {@link STACK_MAP} runs first in every bundle.
  */
-export const RECIPE_VERSION = 6;
+export const RECIPE_VERSION = 7;
 /** The manifest layout this file writes and the only one {@link childEntryIsCurrent} accepts (2: per-entry `sha256`). W1-T8777's
  *  `workers` list is additive: a manifest without one holds no worker bundle, and recipe 3 already retires older builds. */
 export const MANIFEST_SCHEMA = 2;
@@ -286,7 +286,12 @@ const ENTRY_MARK = "@@rmd-entry@@";
 
 function bundleBanner({ worker = false } = {}) {
   // W1-T8777: every bundle marks its isolate, so a module it holds can tell it has no tsx loader (bundledWorkerUrl).
-  const marked = ["const __rmd_bundle_url = import.meta.url;", "globalThis.__rmd_bundled = true;"];
+  const marked = [
+    'import { createRequire as __rmd_createRequire } from "node:module";',
+    "const require = __rmd_createRequire(import.meta.url);",
+    "const __rmd_bundle_url = import.meta.url;",
+    "globalThis.__rmd_bundled = true;",
+  ];
   // A worker keeps its parent's `process.argv`: a worker module's main-module guard must not see itself as the entry.
   if (worker) return marked.join("\n");
   // `process.argv[1]` is set to the SOURCE entry, so a main-module guard such as run-task.ts's
@@ -366,7 +371,8 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
       bundle: true,
       platform: "node",
       format: "esm",
-      packages: "external",
+      // Keep packages that load native binaries or locate runtime assets in their installed layout.
+      external: ["@anthropic-ai/claude-agent-sdk", "@swc/core", "playwright"],
       logLevel: "silent",
       banner: { js: bundleBanner({ worker }) },
       define: { "import.meta.url": "__rmd_module_url" },

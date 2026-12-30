@@ -2867,11 +2867,13 @@ export function reviewerRegressionEscalation(incident: ReviewerIncident, conflic
         : "Reviews now run from origin/main with the offending merge reverted on top (W1-T228 reads that tree fresh), and a revert PR goes through ordinary CI, review and branch protection.",
     ].join("\n"),
     options: [
-      { label: "Let the revert PR merge", detail: "Its review runs on the healed tree; the incident closes once the reviewer's outcomes return to baseline.", kind: { type: "operator-only" } },
+      ...(conflict ? [] : [{ label: "Let the revert PR merge", detail: "Its review runs on the healed tree; the incident closes once the reviewer's outcomes return to baseline.", kind: { type: "operator-only" as const } }]),
       conflict
-        ? { label: "Let the incident close itself", detail: "Nothing is healing it: no revert PR is open and no fix PR is chosen, so reviews already run from today's path. The incident and this issue close on the next evaluation once today's reviewer is not regressed on its own run (W1-T13393).", kind: { type: "operator-only" } }
+        ? { label: "Let the incident close itself", detail: "Nothing is healing it: no fix PR is chosen, so reviews already run from today's path. The incident and this issue close on the next evaluation once today's reviewer is not regressed on its own run (W1-T13393).", kind: { type: "operator-only" } }
         : { label: "Heal with a fix PR", detail: `Record the fix PR as \`operatorHeal\` in state/reviewer-health.json (reviewerHealCommand) to review from origin/main merged with it instead of the revert${pr === null ? "" : ` of #${pr}`}.`, kind: { type: "operator-only" } },
-      { label: "Close as a false alarm", detail: "Close this issue and the revert PR; the detector keeps measuring and closes the incident itself once the reviewer reads healthy.", kind: { type: "operator-only" } },
+      { label: "Close as a false alarm", detail: conflict
+        ? "Close this issue; the detector keeps measuring and closes the incident itself once the reviewer reads healthy."
+        : "Close this issue and the revert PR; the detector keeps measuring and closes the incident itself once the reviewer reads healthy.", kind: { type: "operator-only" } },
     ],
     recommendation: conflict ? "Let the incident close itself" : "Let the revert PR merge",
     headDedup: "independent",

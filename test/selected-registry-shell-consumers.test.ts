@@ -473,7 +473,36 @@ const withoutOwnTmp = (call: string) => call.replace(" --mount type=volume,dst=/
 const withoutCodeCopy = (calls: string[]) => calls.join("\n").replace(/exec remudero-daemon \/bin\/sh -c umask 077; rm -rf [^]*? code-copy .*\n/, "").split("\n");
 const withoutCodeLine = (stdout: string) => stdout.replace(/^field-trials-refresh: no copy of the code, .*\n/, "");
 
-test("selected shell qualification preserves mixed version legacy effects", t => {
+const withoutCashKeyEnv = (calls: string[]) => calls.map(call => call.replace(/ --env RMD_OPENWEIGHT_API_KEY(?= |$)/g, ""));
+
+test("W1-T19983 criterion 1: the cash-key normaliser removes only the --env option and leaves other arguments in place", () => {
+  const calls = [
+    "run --rm --env GH_APP_ID=app --env RMD_OPENWEIGHT_API_KEY --workdir /checkout image field-trials --offline",
+    "run image --env RMD_OPENWEIGHT_API_KEY",
+    "run --env RMD_OPENWEIGHT_API_KEY --env RMD_OPENWEIGHT_API_KEY image",
+    "exec daemon printenv RMD_OPENWEIGHT_API_KEY",
+    "run --env RMD_OPENWEIGHT_API_KEY_SUFFIX --env RMD_OPENWEIGHT_API_KEY=value image",
+  ];
+  assert.deepEqual(withoutCashKeyEnv(calls), [
+    "run --rm --env GH_APP_ID=app --workdir /checkout image field-trials --offline",
+    "run image",
+    "run image",
+    calls[3],
+    calls[4],
+  ]);
+});
+
+test("W1-T19983 criterion 2: a difference in any other argument survives the cash-key normaliser", () => {
+  const old = "run --rm --network host --env GH_APP_ID=app --workdir /checkout image field-trials --offline";
+  const args = old.split(" ");
+  for (let index = 0; index < args.length; index++) {
+    const changed = args.map((arg, i) => i === index ? `${arg}-changed` : arg).join(" ");
+    assert.deepEqual(withoutCashKeyEnv([`${changed} --env RMD_OPENWEIGHT_API_KEY`]), [changed]);
+    assert.notDeepEqual(withoutCashKeyEnv([`${changed} --env RMD_OPENWEIGHT_API_KEY`]), [old], `argument ${index}`);
+  }
+});
+
+test("W1-T19983 criterion 3: the refresh with no cash key still matches the pinned old script call for call", t => {
   const f = refreshFixture(t);
   const pinned = join(REPO_ROOT, "test/fixtures/selected-registry-old");
   const provenance = JSON.parse(readFileSync(join(pinned, "PROVENANCE.json"), "utf8"));
@@ -494,6 +523,7 @@ test("selected shell qualification preserves mixed version legacy effects", t =>
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
+    if (script === join(REPO_ROOT, "deploy/field-trials-refresh.sh")) calls = withoutCashKeyEnv(calls);
     return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   assert.deepEqual(withoutVersionReceipt(old.calls, join(pinned, "deploy/field-trials-refresh.sh")),
@@ -591,6 +621,7 @@ test("bash 3.2 runs the old and maintained shell consumers and launchers with un
     const bytes = readFileSync(script);
     const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     assert.ok(calls.at(-1)?.endsWith(`--refresh-script-blob ${blob}`), "each version reports its own actual script blob");
+    if (script === join(REPO_ROOT, "deploy/field-trials-refresh.sh")) calls = withoutCashKeyEnv(calls);
     return withoutCodeCopy(calls).map(call => withoutOwnTmp(withoutRetiredPageBound(call.replace(`--refresh-script-blob ${blob}`, "--refresh-script-blob VERIFIED_VERSION"))));
   };
   for (const script of [join(pinned, "deploy/field-trials-refresh.sh"), join(REPO_ROOT, "deploy/field-trials-refresh.sh")]) {

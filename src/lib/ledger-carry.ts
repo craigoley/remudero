@@ -15,6 +15,8 @@ export interface CarriedRow {
   step?: string;
 }
 
+export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
+
 /**
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
  * never read from the live file. `main.health.observed`: sweep.ts `mainLatestRunFromLedger` keeps
@@ -24,6 +26,7 @@ export interface CarriedRow {
  * `plan.move.stand_down` row (W1-T14448 keeps the live file showing why the mover last stood down): newest per reason.
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
+  [SWEEP_OPEN_PRS_STEP, (row: Record<string, unknown>) => String(row.repo)],
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
@@ -60,6 +63,8 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",
+  // W1-T11751: recovery rows are scoped to the PR head; archive readers retain their history.
+  "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -67,6 +72,12 @@ const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 
 /** W1-T5318: one row per closed PR, merged or not, written by the sweep from GitHub's own closed state. */
 export const PR_TERMINAL_STEP = "pr.terminal";
+
+/**
+ * W1-T11888: a finding's next action, always written with its `pr_url`, so only that url ends it. The fix prompt asks for an
+ * open (or closed, then reopened) pull request's routes; the retro's ownership and harvest read the archives too.
+ */
+const FINDING_ROUTED_STEP = "review.finding_routed";
 
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
@@ -139,7 +150,8 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
 export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
 
 /** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
-const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff"]);
+const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
+  FINDING_ROUTED_STEP]);
 
 /**
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
@@ -272,6 +284,29 @@ export function prUrlKey(prUrl: unknown): string | undefined {
   return match ? `${match[1]}#${match[2]}` : undefined;
 }
 
+export function recordedOpenPrTest(rows: readonly CarriedRow[]): (row: Record<string, unknown>) => boolean {
+  const latest = new Map<string, unknown[]>();
+  for (const { step, json } of rows) {
+    if (step === SWEEP_OPEN_PRS_STEP && typeof json?.repo === "string" && Array.isArray(json.open_prs)) {
+      latest.set(json.repo, json.open_prs);
+    }
+  }
+  const keys = new Set<string>();
+  const numbers = new Set<number>();
+  for (const [repo, openPrs] of latest) {
+    for (const key of openPrs) {
+      if (typeof key !== "string" || !key.startsWith(`${repo}#`)) continue;
+      keys.add(key);
+      numbers.add(Number(key.slice(repo.length + 1)));
+    }
+  }
+  if (keys.size === 0) return () => false;
+  return (row) => {
+    const key = prUrlKey(row.pr_url);
+    return key === undefined ? typeof row.pr_number === "number" && numbers.has(row.pr_number) : keys.has(key);
+  };
+}
+
 /**
  * The compact stand-in for a merged PR's plan-only `review.posted` row (E6b, 2026-10-03). Measured on the
  * fleet host's live file: review.posted was 947 KB of the 4.14 MB carried core, 89 of its 200 rows belonged
@@ -346,6 +381,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
   const carried = rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
+    if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
     if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);

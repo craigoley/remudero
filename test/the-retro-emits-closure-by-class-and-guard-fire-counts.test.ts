@@ -94,7 +94,7 @@ test("closureByClass: the merge rate is REFUSED below the population floor and t
   assert.equal(planLint.lastMergeTs, undefined);
 });
 
-test("closureByClass: supplied filing dates become the denominator, windowed by sinceTs; a credit with no run groups under unknown", () => {
+test("closureByClass: filings have their own windowed count and each credited run counts once in the rate population", () => {
   const filings = [
     { taskClass: "docs", filedTs: ts(2) },
     { taskClass: "docs", filedTs: ts(3) },
@@ -104,15 +104,17 @@ test("closureByClass: supplied filing dates become the denominator, windowed by 
     { taskClass: "docs", filedTs: ts(1) },
     { taskClass: "gates", filedTs: ts(6) },
   ];
-  const rows = closureByClass(CLOSURE_RUNS, [...CLOSURE_SHIPPED, { runId: "ghost", taskId: "T-ghost" }], [], ts(1), filings);
+  const rows = closureByClass(CLOSURE_RUNS, [...CLOSURE_SHIPPED, CLOSURE_SHIPPED[0], { runId: "ghost", taskId: "T-ghost" }], [], ts(1), filings);
   const docs = rows.find((r) => r.taskClass === "docs")!;
   assert.equal(docs.filed, 5, "the ts(1) filing sits at the marker and is out of the window");
-  assert.deepEqual(docs.mergeRate, { kind: "rate", value: 0.4, merged: 2, denominator: 5 });
+  assert.equal(docs.merged, 2);
+  assert.deepEqual(docs.mergeRate, { kind: "refused", merged: 2, denominator: 2, floor: CLOSURE_POPULATION_FLOOR });
   const gates = rows.find((r) => r.taskClass === "gates")!;
   assert.equal(gates.filed, 1);
-  assert.equal(gates.mergeRate.kind, "refused", "a class that is only filed still gets a row, refused at population 1");
+  assert.deepEqual(gates.mergeRate, { kind: "refused", merged: 0, denominator: 0, floor: CLOSURE_POPULATION_FLOOR });
   const unknown = rows.find((r) => r.taskClass === "unknown")!;
   assert.equal(unknown.merged, 1, "a shipped credit whose run is not in the corpus is counted, never dropped");
+  assert.deepEqual(unknown.mergeRate, { kind: "refused", merged: 1, denominator: 1, floor: CLOSURE_POPULATION_FLOOR });
   assert.equal(unknown.lastMergeTs, undefined);
   assert.deepEqual(closureByClass([], [], [], undefined), []);
 });

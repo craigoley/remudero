@@ -45,9 +45,9 @@ test("W1-T5113: a merge inside the window is credited even when its run started 
   const [row] = gathered.closureByClass;
   assert.equal(row.taskClass, "src");
   assert.equal(row.merged, 1);
-  assert.deepEqual(row.mergeRate, { kind: "rate", value: 0.2, merged: 1, denominator: 5 });
+  assert.deepEqual(row.mergeRate, { kind: "rate", value: 0.167, merged: 1, denominator: 6 });
   assert.equal(row.lastMergeTs, after);
-  assert.match(renderClosureByClass([row]), /1 of 5 attempts/);
+  assert.match(renderClosureByClass([row]), /1 of 6 attempts/);
   const atMarker = { ...github, findMergedByTrailer: () => ({ number: 12, url, mergedAt: marker }) };
   assert.equal(shippedSince(gatherRuns(rows), marker, atMarker).shipped.length, 0);
   const sameInstant = { ...github, findMergedByTrailer: () => ({ number: 12, url, mergedAt: "2026-10-01T02:00:00Z" }) };
@@ -58,7 +58,7 @@ test("W1-T5113: a merge inside the window is credited even when its run started 
   assert.equal(shippedSince(gatherRuns(rows), marker, foreign).shipped.length, 0);
 });
 
-test("filings remain the alternative denominator and thin attempt populations name their counts", () => {
+test("filing counts are reported alongside the refused rate for a thin attempt population", () => {
   const runs = [attempt("T0"), attempt("T1"), attempt("T-marker", "src", marker)];
   const shipped = [{ runId: "T0", taskId: "W1-T0" }];
   const [thin] = closureByClass(runs, shipped, Array(650).fill("src"), marker);
@@ -66,8 +66,9 @@ test("filings remain the alternative denominator and thin attempt populations na
   assert.match(renderClosureByClass([thin]), /1 of 2 attempts/);
   const filings = [...Array.from({ length: 5 }, () => ({ taskClass: "src", filedTs: after })), { taskClass: "src", filedTs: marker }];
   const [filed] = closureByClass(runs, shipped, [], marker, filings);
-  assert.deepEqual(filed.mergeRate, { kind: "rate", value: 0.2, merged: 1, denominator: 5 });
-  assert.match(renderClosureByClass([filed]), /1 of 5 filings/);
+  assert.equal(filed.filed, 5);
+  assert.deepEqual(filed.mergeRate, thin.mergeRate);
+  assert.match(renderClosureByClass([filed]), /\| src \| 5 \| 1 \| 0 \| REFUSED .*1 of 2 attempts/);
   const [empty] = closureByClass([], shipped, ["src"], marker);
   assert.equal(empty.mergeRate.kind, "refused");
   assert.equal(empty.mergeRate.denominator, 0);
@@ -85,7 +86,7 @@ test("ledger merge events scope native and sweep credits by merge time", () => {
     assert.equal(result.shipped[0].source, "ledger");
     assert.equal(result.closureByClass[0].taskClass, "docs");
     assert.equal(result.closureByClass[0].lastMergeTs, after);
-    assert.equal(result.closureByClass[0].mergeRate.denominator, 0);
+    assert.deepEqual(result.closureByClass[0].mergeRate, { kind: "refused", merged: 1, denominator: 1, floor: 5 });
     const github: ShippedGithub = { findMergedByTrailer: () => null, headRefName: () => "run-old" };
     assert.equal(shippedSince(gatherRuns(rows), marker, github).shipped.length, 1);
     if (verdict === "blocked_review") {
@@ -106,6 +107,7 @@ test("closure credits join by task when the credited run is absent and use merge
   const [row] = closureByClass(runs, shipped, [], marker);
   assert.equal(row.taskClass, "docs");
   assert.equal(row.merged, 1);
+  assert.deepEqual(row.mergeRate, { kind: "rate", value: 0.167, merged: 1, denominator: 6 });
   assert.equal(row.lastMergeTs, after);
 });
 
@@ -188,8 +190,8 @@ test("a pre-marker run merged after the marker is still credited, with its merge
   assert.deepEqual(base.headLookups.filter((u) => /\/pull\/1\d\d\d$/.test(u)), []);
   const runs = gatherRuns(rows);
   const [row] = closureByClass(runs, result.shipped, [], marker);
-  assert.deepEqual(row.mergeRate, { kind: "refused", merged: 1, denominator: 2, floor: 5 });
-  assert.match(renderClosureByClass([row]), /1 of 2 attempts/);
+  assert.deepEqual(row.mergeRate, { kind: "refused", merged: 1, denominator: 3, floor: 5 });
+  assert.match(renderClosureByClass([row]), /1 of 3 attempts/);
 });
 
 test("a pre-marker ledger merge dated after the marker is a candidate and one dated before it makes no gateway call", () => {
