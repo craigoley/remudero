@@ -1,6 +1,6 @@
 import type { PreopenGateResult } from "./preopen-gate.js";
 import { scanAddedLinesForCredentials, type RiskJudgeChangeView } from "./risk-judge.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 type Gate = (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
 type CredentialGateResult = PreopenGateResult & {
@@ -15,18 +15,22 @@ type CredentialGateResult = PreopenGateResult & {
 };
 
 /** Read the committed tree the gate and the next push judge, without diff headers becoming added lines. */
-export function readAddedCredentialChange(worktreePath: string): RiskJudgeChangeView {
-  const git = (args: string[]) => hostWorktreeGit(worktreePath, args, { maxBuffer: 64 * 1024 * 1024 });
-  const base = git(["merge-base", "origin/main", "HEAD"]).trim();
-  const entries = git(["diff", "--no-renames", "--numstat", "-z", base, "HEAD"]).split("\0").filter(Boolean);
-  const files = entries.map((entry) => {
+export async function readAddedCredentialChange(worktreePath: string): Promise<RiskJudgeChangeView> {
+  const git = (args: string[]) => hostWorktreeGitAsync(worktreePath, args, { maxBuffer: 64 * 1024 * 1024 });
+  const base = (await git(["merge-base", "origin/main", "HEAD"])).trim();
+  const entries = (await git(["diff", "--no-renames", "--numstat", "-z", base, "HEAD"])).split("\0").filter(Boolean);
+  const files: RiskJudgeChangeView["files"] = [];
+  for (const entry of entries) {
     const [added, removed, ...name] = entry.split("\t");
     const path = name.join("\t");
-    if (added === "-") return { path, additions: 1, deletions: 0 };
-    const diff = git(["diff", "--no-renames", "--unified=0", base, "HEAD", "--", `:(literal)${path}`]);
+    if (added === "-") {
+      files.push({ path, additions: 1, deletions: 0 });
+      continue;
+    }
+    const diff = await git(["diff", "--no-renames", "--unified=0", base, "HEAD", "--", `:(literal)${path}`]);
     const start = diff.search(/^@@ /m);
-    return { path, additions: Number(added), deletions: Number(removed), patch: start < 0 ? "" : diff.slice(start) };
-  });
+    files.push({ path, additions: Number(added), deletions: Number(removed), patch: start < 0 ? "" : diff.slice(start) });
+  }
   return { files, truncated: false };
 }
 

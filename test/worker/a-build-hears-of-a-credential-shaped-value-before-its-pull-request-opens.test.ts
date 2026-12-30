@@ -177,7 +177,7 @@ test("the real diff reader uses the merge base and ignores removals and headers"
   assert.equal(checked.kind, "pass");
   assert.deepEqual(checked.credentialCheck?.places, []);
   assert.equal(checked.credentialCheck?.unread_files, 1);
-  assert.ok(readAddedCredentialChange(repo.dir).files.some(file => file.path === oddPath));
+  assert.ok((await readAddedCredentialChange(repo.dir)).files.some(file => file.path === oddPath));
   repo.git("update-ref", "-d", "refs/remotes/origin/main");
   const unread = await withAddedCredentialCheck(async () => pass)(repo.dir);
   assert.equal(unread.kind, "pass");
