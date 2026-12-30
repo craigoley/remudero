@@ -2,7 +2,7 @@ import { ledgerRowsFor } from "./ledger-union.js";
 import { threadName } from "./thread-names.js";
 import { leftBehindReason } from "./left-behind-work.js";
 import { MODEL_HOST_DEFAULT } from "./secret-boundary.js";
-import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
+import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence, type CashRequestTokens } from "./cash-accounting.js";
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
 import { setTimeout as abortableDelay } from "node:timers/promises";
@@ -7041,8 +7041,7 @@ export function cashServedModel(named: readonly (string | undefined)[]): { serve
   return latest === undefined ? { servedModel: null, servedModelReason: CASH_SERVED_MODEL_REASONS.unnamed } : { servedModel: latest };
 }
 
-/** One request's token counts, or the sum of several requests'. */
-export interface CashRequestTokens { input: number; output: number; cacheRead: number; cacheCreation: number }
+export type { CashRequestTokens };
 
 /** W1-T20106: Azure picks the long-context rate per REQUEST, and a run's receipt adds many requests up, so its total
  *  cannot say which rate applied. This counts apart the tokens of each request above the line. Undefined for a model

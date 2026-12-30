@@ -1,4 +1,5 @@
-import type { CashRequestTokens } from "./worker-provider.js";
+/** One request's token counts, or the sum of several requests'. */
+export interface CashRequestTokens { input: number; output: number; cacheRead: number; cacheCreation: number }
 
 /** W1-T10954: unknown cash stays reserved; a receipt settles only its exact attempt once. */
 export interface CashRequestIdentity {
