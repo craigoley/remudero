@@ -23,6 +23,8 @@ import {
   buildIntoStore, defaultChildEntryStoreRoot, materializeFromStore, pruneChildEntryStore, runBuildScriptInChild, STORE_IDLE_MS,
   type RunBuildScript,
 } from "#src/lib/child-entry-store.js";
+// @ts-expect-error -- untyped .mjs build script, imported for its real entry list
+import { CHILD_ENTRIES } from "#scripts/build-child-entries.mjs";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const NAME = "check-proof-main";
@@ -46,7 +48,7 @@ function installDep(tree: string): void {
 }
 
 /**
- * A harness-shaped tree: the two declared entries, a lib module deriving the repo root from its own
+ * A harness-shaped tree: a stub for every declared entry but the marker one, a lib module deriving the repo root from its own
  * import.meta.url, a bare import resolved from node_modules, and the tree's own copy of the build script
  * (whose esbuild is the repo's, linked in).
  */
@@ -80,8 +82,11 @@ function makeTree(): string {
       "",
     ].join("\n"),
   );
-  writeFileSync(join(root, "src", "run-task.ts"), 'export const runTask: string = "run-task";\n');
-  writeFileSync(join(root, "src", "run-child-main.ts"), 'export const runChild: string = "run-child";\n');
+  for (const { name, source } of CHILD_ENTRIES as readonly { name: string; source: string }[]) {
+    if (source === SOURCE) continue;
+    mkdirSync(dirname(join(root, source)), { recursive: true });
+    writeFileSync(join(root, source), `export const entry: string = ${JSON.stringify(name)};\n`);
+  }
   return root;
 }
 
