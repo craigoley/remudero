@@ -371,11 +371,17 @@ export function dockerContainerState(instance: string, run: SpawnSyncFn = realSp
 const TOKEN_EXCHANGE_SCRIPT = `
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
-const { url, jwt, timeoutMs } = JSON.parse(raw);
+const { url, jwt, timeoutMs, scope } = JSON.parse(raw);
 const res = await fetch(url, {
   method: "POST",
-  headers: { Authorization: "Bearer " + jwt, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+  headers: {
+    Authorization: "Bearer " + jwt,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...(scope && { "Content-Type": "application/json" }),
+  },
   signal: AbortSignal.timeout(timeoutMs),
+  ...(scope && { body: JSON.stringify(scope), redirect: "error" }),
 });
 const body = await res.json().catch((err) => ({ error: String(err) }));
 if (!res.ok || typeof body.token !== "string") {
@@ -401,6 +407,21 @@ const realTokenSeams = {
  * GH_TOKEN. Throws naming what is missing or what failed; never logs either secret.
  */
 export function hostGithubToken(seams: Partial<typeof realTokenSeams> = {}): string {
+  return exchangeHostGithubToken(seams);
+}
+
+/** Exchange the host App credential for pull request reads on one repository in its installation. */
+export function hostGithubReadToken(repo: string, seams: Partial<typeof realTokenSeams> = {}): string {
+  if (!repo || /[^\w.-]/.test(repo) || repo === "." || repo === "..") {
+    throw new Error("no host GitHub read credential: expected a repository name");
+  }
+  return exchangeHostGithubToken(seams, { repositories: [repo], permissions: { pull_requests: "read" } });
+}
+
+function exchangeHostGithubToken(
+  seams: Partial<typeof realTokenSeams>,
+  scope?: { repositories: [string]; permissions: { pull_requests: "read" } },
+): string {
   const d = { ...realTokenSeams, ...seams };
   const appId = d.env[GH_APP_ID_ENV];
   const installationId = d.env[GH_APP_INSTALLATION_ID_ENV];
@@ -410,21 +431,30 @@ export function hostGithubToken(seams: Partial<typeof realTokenSeams> = {}): str
     try {
       jwt = signAppJwt(appId, d.readKey(keyPath), () => d.clock.now());
     } catch (err) {
+      if (scope) throw new Error("no host GitHub read credential: the App key could not sign a JWT");
       throw new Error(`the App key at ${keyPath} could not sign a JWT: ${(err as Error).message}`);
     }
-    const input = JSON.stringify({ url: d.exchangeUrl(installationId), jwt, timeoutMs: TOKEN_EXCHANGE_TIMEOUT_MS });
+    const input = JSON.stringify({ url: d.exchangeUrl(installationId), jwt, timeoutMs: TOKEN_EXCHANGE_TIMEOUT_MS, scope });
     const r = d.spawn(process.execPath, ["--input-type=module", "-e", TOKEN_EXCHANGE_SCRIPT], { encoding: "utf8", timeout: TOKEN_EXCHANGE_TIMEOUT_MS + 5_000, input });
     if (r.status === 0) {
+      let token: string;
       try {
-        return (JSON.parse(r.stdout) as { token: string }).token;
+        token = (JSON.parse(r.stdout) as { token: string }).token;
       } catch (err) {
+        if (scope) throw new Error("no host GitHub read credential: invalid installation token response");
         throw new Error(`the installation token exchange printed no token (${(err as Error).message})`);
       }
+      if (scope && (typeof token !== "string" || !token || /[^A-Za-z0-9._~+/=-]/.test(token))) {
+        throw new Error("no host GitHub read credential: invalid installation token response");
+      }
+      return token;
     }
+    if (scope) throw new Error("no host GitHub read credential: installation token exchange failed");
     const why = r.error ? r.error.message : (r.stderr ?? "").trim().split("\n").pop() || `exit ${r.status}`;
     if (!d.env.GH_TOKEN) throw new Error(`the App installation token exchange failed (${why}) and no GH_TOKEN is set`);
     return d.env.GH_TOKEN;
   }
+  if (scope) throw new Error(`no host GitHub read credential: set ${GH_APP_ID_ENV}, ${GH_APP_INSTALLATION_ID_ENV} and ${GH_APP_PRIVATE_KEY_PATH_ENV}`);
   if (d.env.GH_TOKEN) return d.env.GH_TOKEN;
   throw new Error(`no host credential: set ${GH_APP_ID_ENV}, ${GH_APP_INSTALLATION_ID_ENV} and ${GH_APP_PRIVATE_KEY_PATH_ENV}, or GH_TOKEN, in host-alert's environment`);
 }

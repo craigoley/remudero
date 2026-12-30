@@ -47,10 +47,12 @@ const STEADY_COST_MS = 400;
 
 type TestCtx = Parameters<typeof readModelFixtureDir>[0];
 
-/** A stored shadow streak two days long: ready with a day's samples at one a minute, not ready with ten. */
+/** A stored shadow streak two days long, each project's own included (W1-T19902): ready with a day's samples at one a minute, not ready with ten. */
 function streak(ready: boolean): ViewShadowState {
+  const samples = ready ? 5_000 : 10, sinceMs = T0 - 2 * DAY;
+  const project = { samples, sinceMs, hourly: { hours: 1, samples: 1, newestHour: Math.floor(sinceMs / (60 * MINUTE)), newestMs: sinceMs } };
   return { requests: 2, firstRequestMs: T0 - 2 * DAY, samples: 5_000, diffs: { legacy_horizon: 0, timing: 0, dedupe: 0, real: 0 },
-    streakSamples: ready ? 5_000 : 10, streakSinceMs: T0 - 2 * DAY, lastRealMs: null, streakKeys: [] };
+    streakSamples: samples, streakSinceMs: sinceMs, lastRealMs: null, streakKeys: [], projects: { core: project, site: project } };
 }
 
 interface FixtureOptions {

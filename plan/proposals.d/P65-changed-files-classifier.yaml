@@ -7,6 +7,10 @@
 # W1-T19756 #25224) carry trailers the resolver refuses against a sibling run's branch; the classifier has not shipped.
 # R161: 57 task-trailered merges since R160's sweep (#25211 through #25400) are credited in no gather, beside 24
 # gathered ships and the 57 of P104's four windows. The classifier has not shipped.
+# R162: thirteen task-trailered merges between #25396 and #25496 are credited in no gather, beside 65 new gathered ships. The
+# classifier has not shipped.
+# R163: W1-T10345 #25491 and W1-T19974 #25521 merged before the gather's newest row and are credited in neither ship list. The classifier
+# has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open

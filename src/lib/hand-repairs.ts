@@ -110,7 +110,7 @@ const DAY = 24 * 3_600_000;
 const dayOf = (ms: number): string => fixedClock(ms).iso().slice(0, 10);
 
 /** What one hand commit changed, kept so GitHub is asked once per commit. A null `change` is a commit GitHub no longer has. */
-export interface KnownHandCommit { at: string; change: HandChange | null; files: string[] }
+export interface KnownHandCommit { at: string; change: HandChange | null; files: string[]; files_total?: number; insertions?: number; deletions?: number }
 /** Fleet pull requests merged on one UTC day, and how many of them each hand-repair class held. */
 export interface HandRepairDay { merged: number; repaired: Record<string, number> }
 export interface HandRepairBook { days: Record<string, HandRepairDay>; commits: Record<string, KnownHandCommit> }

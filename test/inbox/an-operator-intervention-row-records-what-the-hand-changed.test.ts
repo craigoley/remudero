@@ -106,7 +106,8 @@ test("W1-T12836 criterion 1: the default commit-file reader really asks GitHub f
     { when: `repos/acme/remudero/commits/${SHA("b")}`, stdout: JSON.stringify({ sha: SHA("b") }) },
   ], () => withHandCommitFiles({ owner: "acme", repo: "remudero" }, read, []));
   assert.ok(out.ok);
-  assert.deepEqual(out.interventions[0]!.evidence!.files, ["src/lib/sweep.ts", "README.md"]);
+  assert.deepEqual(out.interventions[0]!.evidence, { commit: SHA("a"), files: ["src/lib/sweep.ts", "README.md"], files_total: 2, insertions: 10, deletions: 4 },
+    "the line counts come with the files, so the large question need not ask for them");
   assert.equal(out.interventions[1]!.evidence!.files_unread, `commit ${SHA("b")} answered no file list`);
   assert.ok(out.interventions[2]!.evidence!.files_unread, "a failed gh read is named, never an empty file list");
   assert.equal(out.interventions[2]!.evidence!.files, undefined);
@@ -160,7 +161,7 @@ test("W1-T12836 criterion 2: a merged session PR on a run branch of a task the f
     { when: "api graphql", stdout: JSON.stringify({ data: { repository: { p7: { ...FLEET_NODE, commits: { nodes: [] } } } } }) },
   ], async (calls) => {
     const r = await readOperatorInterventions({ owner: "acme", repo: "remudero" }, [7], 0, [FLEET_FAILED]);
-    assert.match(calls().find((c) => c.includes("api graphql"))!, /additions deletions parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
+    assert.match(calls().find((c) => c.includes("api graphql"))!, /committedDate parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
     assert.deepEqual(calls().filter((c) => c.includes("files(first:100)")).map((c) => c.match(/number:\d+/g)), [["number:18001"]]);
     return r;
   });

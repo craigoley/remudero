@@ -23,6 +23,8 @@
 # persistent failures before one cause is named.
 # R161: W1-T19883 (#25381) says its six rows do not share one mechanism and asks that the timeout and archive-read
 # cohorts be investigated separately.
+# R162: W1-T19857 (#25417) finds two distinct repeated-refusal cases matching its description, and W1-T19560 (#25415) again could
+# not confirm that one cause explains its ten rows.
 id: P103
 title: 'The scout keys a symptom by step name alone, so a merged fix for one cause covers every cause sharing that step'
 status: open

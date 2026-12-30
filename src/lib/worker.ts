@@ -1475,6 +1475,10 @@ export interface SpawnWorkerArgs {
    * catches a sink failure and does not start attributing terminal rows to an event it could not
    * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
+  /** W1-T19981: the longest one Bash command of a Claude worker may run, default and maximum. Read when the process starts,
+   * after {@link onSelectionAssignment}, so it can follow the chosen model. Not part of `env`: that replaces the daemon's
+   * own environment where a blocked spawn looks for its paid fallback. Undefined leaves the worker's usual limit. */
+  shellCommandLimitMs?: () => number | undefined;
   /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
    * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
   assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
@@ -4000,6 +4004,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       // closure rather than an `Options.stderr` callback, which the SDK never invokes for a custom spawn (W1-T117).
       spawnClaudeCodeProcess: buildContainedSpawnFn(
         (spawnOpts, onStderr, onSpawnError) => {
+          const commandLimitMs = args.shellCommandLimitMs?.();
+          if (commandLimitMs !== undefined) spawnOpts.env.BASH_MAX_TIMEOUT_MS ??= String(commandLimitMs);
           observeClaudeApiLaunch?.(spawnOpts.env);
           return spawnContained(spawnOpts, onStderr, onSpawnError);
         },
@@ -7037,6 +7043,49 @@ export class WorktreeBaseStaleError extends Error {
     );
     this.name = "WorktreeBaseStaleError";
   }
+}
+
+export async function measurePrBaseDistance(
+  headSha: string | undefined,
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
+): Promise<{ behind: number; base_sha: string; head_sha: string } |
+  { error: string; base_sha: string | undefined; head_sha: string | undefined }> {
+  let baseSha: string | undefined;
+  try {
+    if (!headSha) throw new Error("Could not resolve PR head");
+    baseSha = await readBaseSha();
+    const behind = await countBehind(headSha, baseSha);
+    if (!Number.isSafeInteger(behind) || behind < 0) throw new Error("Invalid git rev-list count");
+    return { behind, base_sha: baseSha, head_sha: headSha };
+  } catch (error) {
+    return { error: String(error), base_sha: baseSha, head_sha: headSha };
+  }
+}
+
+export async function recordPrBaseDistance(
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
+  log: (step: string, fields: Record<string, unknown>) => void,
+): Promise<void> {
+  const distance = await measurePrBaseDistance(pr.head_sha, readBaseSha, countBehind);
+  if ("error" in distance) log("pr.base_unmeasured", { ...pr, ...distance });
+  else log("pr.base_behind", { ...pr, ...distance });
+}
+
+export async function recordLocalPrBaseDistance(
+  worktreePath: string,
+  pr: Parameters<typeof recordPrBaseDistance>[0],
+  log: Parameters<typeof recordPrBaseDistance>[3],
+): Promise<void> {
+  const gitOptions = { env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }, timeout: 2_000, killSignal: "SIGKILL" as const };
+  await recordPrBaseDistance(
+    pr,
+    async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], gitOptions)).trim(),
+    async (head, base) => Number.parseInt(await hostWorktreeGitAsync(worktreePath, ["rev-list", "--count", `${head}..${base}`], gitOptions), 10),
+    log,
+  );
 }
 
 /** Read the remote independently of the fetch to catch a successful fetch that left the

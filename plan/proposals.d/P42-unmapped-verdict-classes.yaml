@@ -45,8 +45,10 @@
 # handed_off, so two of the four unmapped handed_off are merged work. blocked x2 is now unmapped beside failed x3 and incomplete x6.
 # R158: the join excludes 13 handed_off runs that merged gate-side (R157: 0), leaving 3 handed_off unmapped beside failed x3,
 # failed:error_codex x2, incomplete x4 and blocked_external_data x1, a verdict class no earlier gather printed.
+# R162: handed_off x6, failed x3 and incomplete x2 are unmapped and named by no gather row; the join excludes one run
+# (W1-T19655, #25452).
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
-status: open
-falsifier: 'grep: verdict: incomplete in plan/mast-mapping.yaml'
+status: adopted
+falsifier: 'unit test: W1-T19989 criterion 1: unmapped MAST output names each member and preserves class counts'
 source: 'R12 mint; sibling of P40'

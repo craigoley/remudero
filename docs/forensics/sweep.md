@@ -11647,3 +11647,69 @@ W1-T12228 as 63ca4d72d8 (#18003, 2026-11-12).
 The two edits do not conflict: they touch different lines of `runDaemon`, and W1-T12228 merged
 after W1-T12160 with no overlap to resolve, so no resolving commit was needed. On origin/main
 `restartAdmission` carries W1-T12160's guard and takes W1-T12228's values.
+
+## Map the closed PR walk to sweep credit settlement
+
+### closed_pr_walk_entry_and_sweep_caller
+
+- The one-shot `sweepCommand` calls `sweepCreditCandidates`, which delegates to
+  `buildCreditCandidates`. The daemon's full `buildSweepHook` uses `tickRead.creditCandidates`
+  when available and calls the same helper with its board gateway otherwise. [Sweep command
+  and hook](../../src/cli/commands/sweep.ts)
+- In `buildBatchedGithub`, `listMergedHeadBranches` reads the board index. Refreshing its
+  closed half goes through `mergedRows` and `restFetchHalf("closed")` to
+  `fetchBoardPrsRest`. The index exposes the merged subset to task projection while retaining
+  closed-without-merge rows for PR lookups. [Board gateway](../../src/lib/status.ts)
+- `fetchBoardPrsRest` drives `boardPrsWalk`, paging the REST pull list with `state=closed`
+  in descending `updated_at` order. The gateway omits the optional `wanted` set. Its cold
+  walk reads to a short page or the page cap, and a warm walk can stop at the first unchanged
+  cached row. When supplied on a cold walk, `wanted` lets a merged row settle an ID through a
+  `run-<id>-` head prefix or an exact `Remudero-Task: <id>` body line. An early stop reports
+  `settledIds`, `settledEarly`, and `truncated`. [REST walk](../../src/lib/open-prs-rest.ts)
+
+### credit_candidate_to_backfill_and_coverage_tests
+
+1. `projectPlan` takes the gateway's merged batch, groups it by run-branch task ID, and
+   captures the exact body-trailer lookup from the same snapshot for task derivation.
+   [Plan projection](../../src/lib/status.ts)
+2. `buildCreditCandidates` combines those projections with cached PR bodies and merge
+   subjects and paths from the target checkout. `creditCandidatesFromProjection` turns
+   each merged projection with a PR number and URL into a candidate with `taskId`,
+   `prNumber`, `prUrl`, `merged`, and build evidence. `createTickReadProducer` runs the
+   builder to queue changed-file reads, awaits the caches, restores the pre-read credit
+   state, and publishes the rebuilt candidates. [Candidate builder and tick
+   reader](../../src/lib/tick-read-worker.ts)
+3. Both full sweep paths pass the same candidate array to `projectMergedTaskCandidates`
+   before open PR disposition and to `runCreditBackfill` afterward. The backfill checks
+   task IDs against prior merge credit in the live and rotated ledger and against durable
+   backfill receipts. The ledger scan takes the candidate task IDs as its search set.
+   The backfill appends `verdict.merged` for a merged candidate still missing credit,
+   remembers the correction within the pass, then saves receipts after the appends.
+   The one-shot command passes through `dryRun`. [Sweep
+   callers](../../src/cli/commands/sweep.ts) · [Backfill](../../src/lib/sweep.ts)
+4. The tick reader also turns the gateway's closed rows into `closedPrs` with GitHub's
+   terminal timestamps when available. After credit backfill, the daemon's
+   `sweepPrTerminalRung` uses those facts, or looks up ledger-named PRs through the
+   gateway when tick facts are unavailable. `runPrTerminalReconcile` can write
+   `pr.terminal` for taskless merges and PRs closed without merging. Those rows explain
+   why the closed walk serves a broader set of PRs than the credit candidate builder.
+   [Tick reader](../../src/lib/tick-read-worker.ts) · [Terminal rung](../../src/run-task.ts) ·
+   [Terminal reconciliation](../../src/lib/sweep.ts)
+
+Existing coverage follows the same boundaries.
+
+- Explicit `wanted` inputs exercise early-stop metadata, exact ownership, and full walks
+  when the request is omitted or remains unsettled.
+  [Cold closed-walk tests](../../test/github/cold-closed-pr-walk-stops-once-every-wanted-credit-settles.test.ts)
+- The projection tests cover candidate equivalence and unreadable merged evidence. The
+  supersession tests exercise open PR disposition and check candidate reuse through
+  source assertions on the sweep composition.
+  [Candidate projection tests](../../test/credit-candidates-ride-the-plan-projection.test.ts) ·
+  [Sweep composition tests](../../test/merged-task-open-pr-supersession.test.ts)
+- Backfill coverage includes credit in plain and gzip rotations, same-pass deduplication,
+  and receipt suppression after the correction ages out of the scan.
+  [Rotation tests](../../test/credit-backfill-rotation-union.test.ts) ·
+  [Receipt tests](../../test/a-credit-backfill-does-not-forget-the-correction-it-just-wrote.test.ts)
+- Terminal coverage checks the tick reader's closed facts and timestamps, taskless merges,
+  closes without a merge, and repeat-pass deduplication.
+  [Terminal ledger tests](../../test/w1-t5318-every-closed-pr-has-one-terminal-ledger-row.test.ts)

@@ -18,7 +18,11 @@
  */
 import { writeFileSync } from "node:fs";
 import { isMainModule, parseArgv } from "./lib/argv.mjs";
+import { loadConfig } from "../src/lib/config.ts";
+import { installGithubCredentialMissingSink } from "../src/lib/github-credential.ts";
 import { createGhCallPacer, ghExec, ghJson } from "../src/lib/github-transport.ts";
+import { ledgerPathFor } from "../src/lib/ledger-path.ts";
+import { appendLedger } from "../src/lib/ledger.ts";
 
 export const SOURCE_RULESET_ID = 24525891;
 export const SCRATCH_PREFIX = "mq-canary/";
@@ -468,4 +472,7 @@ export async function main(argv, { seam = createGhSeam(), write = writeFileSync,
   return verdictOf(result).go ? 0 : 1;
 }
 
-if (isMainModule(import.meta.url)) process.exitCode = await main(process.argv.slice(2));
+if (isMainModule(import.meta.url)) {
+  installGithubCredentialMissingSink((row) => appendLedger(ledgerPathFor(loadConfig()), row));
+  process.exitCode = await main(process.argv.slice(2));
+}

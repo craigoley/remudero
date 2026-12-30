@@ -156,11 +156,11 @@ import {
 export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
-import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
+import { daemonCommand as daemonCommandFromModule, daemonMain } from "./daemon-main.js";
+import { daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
+import { GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
-import { settleRunChildBacklog } from "./lib/run-child.js";
 export { readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync };
 import { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type LifetimeIndexFailure } from "./lib/lifetime-identity-index.js";
@@ -172,7 +172,7 @@ import {
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
-import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
+import { DEFAULT_WORKER_QUIET_FLOOR_MS, recordLocalPrBaseDistance } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
 export { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import {
@@ -249,7 +249,7 @@ import {
 } from "./lib/doctor.js";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { boundChildByLoopTime, LoopBoundedChildTimeout, type LoopBound } from "./lib/loop-bounded-child.js";
-import { bootSpawnHelper, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
+import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
@@ -263,7 +263,7 @@ import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapp
 import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
@@ -779,9 +779,11 @@ import {
   ghAlertGateway,
   pollAlerts,
   readCodeScanningAlerts,
+  readDependabotAlertsAsync,
   renderAlertsSummary,
   type AlertGateway,
 } from "./lib/ops.js";
+import { checkBlockedDependabotAlerts, recordDependabotBlockFailure } from "./lib/dependabot-upstream-block.js";
 import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
 import {
   decideAlertDisposition,
@@ -21812,6 +21814,31 @@ export function buildIntakeRungsDaemonHooks(deps: {
       }
       if (rung === "codeqlQuality") {
         const { owner, repo } = resolveOwnerRepo();
+        const dependabotCounts = async () => {
+          // A standalone injected scan supplies the offline fixture for this rung.
+          if (deps.readCodeScanningAlerts) return {};
+          const dependabot = { owner, repo, root: repoRoot, ledgerPath, runId, now: at,
+            statePath: join(config.root, "state", "dependabot-upstream-blocks.json") };
+          let blocked;
+          try {
+            blocked = await checkBlockedDependabotAlerts({ ...dependabot, alerts: await readDependabotAlertsAsync(owner, repo) });
+          } catch (error) {
+            const failed = recordDependabotBlockFailure(dependabot, error);
+            blocked = { rows: [failed], feedbackCreated: 0 };
+          }
+          const counts = new Map([
+            ["dependabot_blocked.unblocked", 0],
+            ["dependabot_blocked.still_blocked", 0],
+            ["dependabot_blocked.unresolved", 0],
+          ]);
+          for (const row of blocked.rows) counts.set(row.step, (counts.get(row.step) ?? 0) + 1);
+          return {
+            dependabot_unblocked: counts.get("dependabot_blocked.unblocked") ?? 0,
+            dependabot_still_blocked: counts.get("dependabot_blocked.still_blocked") ?? 0,
+            dependabot_unresolved: counts.get("dependabot_blocked.unresolved") ?? 0,
+            dependabot_feedback_created: blocked.feedbackCreated,
+          };
+        };
         const source = (deps.readCodeScanningAlerts ?? readCodeScanningAlerts)(owner, repo);
         if (!source.ok) {
           appendLedger(ledgerPath, {
@@ -21823,7 +21850,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
             reason: "code-scanning read failed",
             error: source.error.replace(/\s+/g, " ").slice(0, 300),
           });
-          return { rung, status: "refused", reason: "code-scanning read failed" };
+          return { rung, status: "refused", reason: "code-scanning read failed", ...await dependabotCounts() };
         }
         const result = reconcileCodeqlQualityProposals(
           join(config.root, "state", "inbox-proposals.json"),
@@ -21865,6 +21892,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
           proposal_created: result.createdProposalId ?? null,
           proposals_updated: result.updatedProposalIds.length,
           proposals_retired: result.retiredProposalIds.length,
+          ...await dependabotCounts(),
         };
       }
       if (rung === "inbox") {
@@ -22236,6 +22264,8 @@ export function planHealthSweepSectionFor(
         moduleExists: (rel: string) => existsSync(join(repoRoot, rel)),
       }),
       isMerged,
+      undefined,
+      policyPath(repoRoot),
     );
     return `\n\n${renderPlanHealth(report)}`;
   } catch (e) {
@@ -28034,11 +28064,6 @@ export async function daemonCommand(
   rest: string[],
   deps: Parameters<typeof daemonCommandFromModule>[1] = {},
 ): Promise<number> {
-  const boot = deps.daemonBoot ?? daemonBoot;
-  deps = { ...deps, daemonBoot: (...args) => {
-    settleRunChildBacklog(join((deps.config ?? loadConfig()).root, "state"), args[0]);
-    return boot(...args);
-  } };
   return daemonCommandFromModule(rest, deps, daemonCommandHost());
 }
 
@@ -29005,7 +29030,8 @@ export async function serveCommand(
   const githubEventWakeSecret = readGithubWebhookSecret(resolveGithubWebhookSecretFilePath(undefined));
 
   // W1-T13664: serve's own helper, started while this process is small, so its child spawns fork the helper's heap.
-  const spawnHelper = bootSpawnHelper(log, process.env, "serve.spawn_helper");
+  const spawnWindow = createRoutedSpawnWindow(log);
+  const spawnHelper = bootSpawnHelper(spawnWindow.note, process.env, "serve.spawn_helper");
   if (boardPlanReadFailure) log("serve.board_plan_unreadable", { reason: boardPlanReadFailure });
 
   // W1-T2568 + W1-T152: SEAMED AND NON-FATAL, and it sits below `log` so a degraded read is
@@ -29221,7 +29247,7 @@ export async function serveCommand(
       for (const listener of realRequestListeners) listener(req, res);
     }));
   }
-  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); });
+  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); spawnWindow.stop(); });
   const precomputeBoard = async (): Promise<void> => {
     if (!buildInitialBoardSnapshot) return;
     log("serve.board_precompute_started", {});
@@ -29298,7 +29324,7 @@ export async function serveCommand(
     console.error(`### rmd serve — failed to listen on ${hosts.join(", ")}:${port}: ${(e as Error).message}`);
     log("serve.bind_failed", { hosts, port, error: (e as Error).message });
     for (const m of mirrors) m.close();
-    stopBootedSpawnHelper(spawnHelper);
+    stopBootedSpawnHelper(spawnHelper); spawnWindow.stop();
     return 1;
   }
 
@@ -29326,6 +29352,7 @@ export async function serveCommand(
   await new Promise<void>((resolve) => {
     const shutdown = () => {
       log("serve.stop", {});
+      spawnWindow.stop();
       // W1-T13238: a stopped serve must not stay the port an Inbox CLI dials first.
       try {
         retractLocalServePort(config.root, port);
@@ -43485,7 +43512,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     "daemon",
     async (rest) => {
       await loadHeavyVerb("daemon");
-      return await withDaemonGhTransportFloor(() => daemonCommand(rest));
+      return await daemonMain(rest, daemonCommandHost);
     },
   ],
   ["daemon-plist", async (rest) => await daemonPlistCommand(rest)],
@@ -44150,8 +44177,22 @@ function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: Read
   });
 }
 
+async function ledgerRunPrBaseDistance(
+  worktreePath: string,
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  log: RunTaskContext["log"],
+  say: RunTaskContext["say"],
+): Promise<void> {
+  await recordLocalPrBaseDistance(worktreePath, pr, (step, fields) => {
+    log(step, fields);
+    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${fields.behind} commit(s)`);
+    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${fields.error}`);
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    ledgerRunPrBaseDistance,
     papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },

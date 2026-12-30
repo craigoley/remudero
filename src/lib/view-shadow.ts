@@ -743,10 +743,12 @@ function classifyDerived(inputs: readonly string[], judged: ReadonlyArray<{ path
   return { classification: top, reason: `computed from ${inputs.join(" ")}, each explained (${classes.join(", ")})` };
 }
 
-export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "hourly" | "summary" | "view" | "qualificationRefusal" | "population"> {
+export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "hourly" | "summary" | "view" | "qualificationRefusal" | "population" | "projects"> {
   view: string;
-  /** How many keys the streak sampled: each owes the cadence's full day of samples. */
+  /** Required keys, from committed pages for project and paged views, or from the sampled streak. */
   keys: number;
+  /** The committed page keys a per-project verdict covers. The worker keeps them with its status body; serve does not publish them. */
+  projectPages?: string[];
   requestsPerDay: number | null;
   requiredSamples: number | null;
   ready: boolean;
@@ -801,12 +803,12 @@ function storedShadowStates(path: string, db: ReadModelDb, activeQualifications?
 }
 
 /** Readiness as the persisted counters say, read-only: it shows from boot, before this process compared anything. */
-export function storedShadowReadiness(path: string, db: ReadModelDb, nowMs: number, qualifications: Readonly<Record<string, string>> = {}, populations?: ViewShadowOptions["populations"], populationViews?: readonly string[]): ShadowReadiness[] {
-  return readinessFromCounters(readShadowCounters(path, false, qualifications), path, db, nowMs, qualifications, populations, populationViews);
+export function storedShadowReadiness(path: string, db: ReadModelDb, nowMs: number, qualifications: Readonly<Record<string, string>> = {}, populations?: ViewShadowOptions["populations"], populationViews?: readonly string[], projectPages?: ProjectPageReaders): ShadowReadiness[] {
+  return readinessFromCounters(readShadowCounters(path, false, qualifications), path, db, nowMs, qualifications, populations, populationViews, projectPages);
 }
 
-function readinessFromCounters(counters: ReturnType<typeof readShadowCounters>, path: string, db: ReadModelDb, nowMs: number, qualifications: Readonly<Record<string, string>>, populations?: ViewShadowOptions["populations"], populationViews?: readonly string[]): ShadowReadiness[] {
-  return activeReadiness(new Map(Object.entries(counters?.states ?? storedShadowStates(path, db))), qualifications, nowMs, counters?.keyCounts, view => requiredPopulation(view, populations, populationViews));
+function readinessFromCounters(counters: ReturnType<typeof readShadowCounters>, path: string, db: ReadModelDb, nowMs: number, qualifications: Readonly<Record<string, string>>, populations?: ViewShadowOptions["populations"], populationViews?: readonly string[], projectPages?: ProjectPageReaders): ShadowReadiness[] {
+  return activeReadiness(new Map(Object.entries(counters?.states ?? storedShadowStates(path, db))), qualifications, nowMs, counters?.keyCounts, view => requiredPopulation(view, populations, populationViews), projectPages);
 }
 
 /**
@@ -823,30 +825,30 @@ export const STORED_READINESS_REFRESH_MS = 10_000;
  */
 export function storedShadowReadinessReader(clock: Clock = systemClock, refreshMs = STORED_READINESS_REFRESH_MS, read: typeof readShadowCounters = readShadowCounters): typeof storedShadowReadiness {
   let memo: { key: string; atMs: number; counters: NonNullable<ReturnType<typeof readShadowCounters>> } | undefined;
-  return (path, db, nowMs, qualifications = {}, populations, populationViews) => {
+  return (path, db, nowMs, qualifications = {}, populations, populationViews, projectPages) => {
     const key = JSON.stringify([path, qualifications]);
     const atMs = clock.now();
     if (memo === undefined || memo.key !== key || atMs - memo.atMs >= refreshMs || atMs < memo.atMs) {
       memo = undefined;
       const counters = read(path, false, qualifications);
       if (counters !== undefined) memo = { key, atMs, counters };
-      return readinessFromCounters(counters, path, db, nowMs, qualifications, populations, populationViews);
+      return readinessFromCounters(counters, path, db, nowMs, qualifications, populations, populationViews, projectPages);
     }
-    return readinessFromCounters(memo.counters, path, db, nowMs, qualifications, populations, populationViews);
+    return readinessFromCounters(memo.counters, path, db, nowMs, qualifications, populations, populationViews, projectPages);
   };
 }
 
 const qualifiedStateKey = (view: string, generation: string | undefined): string => generation === undefined ? view : `\u0000qualification:${JSON.stringify([view, generation])}`;
 
 /** Only the required generation is current; archived generations remain stored, never added or reset. */
-function activeReadiness(states: ReadonlyMap<string, ViewShadowState>, qualifications: Readonly<Record<string, string>>, now: number, keyCounts?: ReadonlyMap<string, number>, population?: (view: string) => PopulationRequirement | undefined): ShadowReadiness[] {
+function activeReadiness(states: ReadonlyMap<string, ViewShadowState>, qualifications: Readonly<Record<string, string>>, now: number, keyCounts?: ReadonlyMap<string, number>, population?: (view: string) => PopulationRequirement | undefined, projectPages?: ProjectPageReaders): ShadowReadiness[] {
   const views = new Set([...states].map(([key, state]) => state.view ?? key));
   return [...views].sort().flatMap((view) => {
     const generation = qualifications[view];
     const stored = states.get(qualifiedStateKey(view, generation));
     const state = generation === undefined || stored?.qualificationGeneration === generation ? stored : undefined;
     if (state === undefined && generation === undefined) return [];
-    return [shadowReadiness(view, state ?? { ...emptyState(), qualificationGeneration: generation }, now, keyCounts?.get(qualifiedStateKey(view, generation)), population?.(view))];
+    return [shadowReadiness(view, state ?? { ...emptyState(), qualificationGeneration: generation }, now, keyCounts?.get(qualifiedStateKey(view, generation)), population?.(view), projectPageRequirement(projectPages, view))];
   });
 }
 
@@ -881,12 +883,13 @@ function countHour(hourly: ShadowHours | undefined, now: number, keys: number): 
  * W1-T18498: matching samples in {@link SHADOW_READY_HOURS} different hours are a second way to be ready, under the same
  * bound from traffic. It counts only samples taken since the count began, and a paged view, judged per page, has no such count.
  */
-export function shadowReadiness(view: string, state: ViewShadowState, nowMs: number, storedKeyCount?: number, requirement?: PopulationRequirement): ShadowReadiness {
-  const { streakKeys, summary: _summary, view: _storedView, qualificationRefusal, population: _population, hourly, ...s } = state;
-  const keys = requirement?.population?.pages.length ?? Math.max(1, storedKeyCount ?? streakKeys?.length ?? 0);
+export function shadowReadiness(view: string, state: ViewShadowState, nowMs: number, storedKeyCount?: number, requirement?: PopulationRequirement, projectRequirement?: ProjectPageRequirement): ShadowReadiness {
+  const { streakKeys, summary: _summary, view: _storedView, qualificationRefusal, population: _population, projects: _projects, hourly, ...s } = state;
+  const keys = projectRequirement?.pages?.size ?? requirement?.population?.pages.length ?? Math.max(1, storedKeyCount ?? streakKeys?.length ?? 0);
   const spanMs = s.firstRequestMs === null ? 0 : nowMs - s.firstRequestMs;
   const requestsPerDay = spanMs >= DAY_MS ? (s.requests * DAY_MS) / spanMs : null;
-  const requiredSamples = Math.max(keys * CADENCE_SAMPLES_PER_DAY, Math.ceil(RULE_OF_THREE * (requestsPerDay ?? 0)));
+  const trafficFloor = Math.ceil(RULE_OF_THREE * (requestsPerDay ?? 0));
+  const requiredSamples = Math.max(keys * CADENCE_SAMPLES_PER_DAY, trafficFloor);
   const streakMs = s.streakSinceMs === null ? 0 : nowMs - s.streakSinceMs;
   let reason: string;
   if (streakMs < DAY_MS) reason = s.lastRealMs === null ? "zero real diffs, but for under a day" : "a real diff within the last day";
@@ -895,13 +898,47 @@ export function shadowReadiness(view: string, state: ViewShadowState, nowMs: num
   const populationRefusal = requirement === undefined ? undefined : currentPopulationRefusal(state, requirement, nowMs);
   const byDay = streakMs >= DAY_MS && s.streakSamples >= requiredSamples;
   const byHours = requirement === undefined && hoursFull(hourly, keys) && hourly!.samples >= RULE_OF_THREE * (requestsPerDay ?? 0);
-  const ready = qualificationRefusal === undefined && populationRefusal === undefined && (byDay || byHours);
+  const projectResult = projectRequirement === undefined ? undefined : projectReadiness(projectRequirement, state, nowMs, trafficFloor);
+  const ready = qualificationRefusal === undefined && populationRefusal === undefined && (projectResult?.ready ?? (byDay || byHours));
   if (!byDay && hourly !== undefined) reason = byHours ? `zero real diffs in ${hourly.samples} samples in ${hourly.hours} different hours`
     : `${reason}; matching samples in ${hourly.hours} of ${SHADOW_READY_HOURS} different hours`;
+  if (projectResult !== undefined) reason = projectResult.reason;
   if (populationRefusal !== undefined) reason = populationRefusal;
   if (qualificationRefusal !== undefined) reason = qualificationRefusal;
   if (!ready && s.skipped) reason += `; ${s.skipped} sample(s) skipped while a side was not ready (last: ${s.lastSkipReason})`;
-  return { view, ...s, ...(requirement === undefined ? {} : { qualificationGeneration: requirement.population?.generation ?? `${s.qualificationGeneration ?? "unknown"}:pending` }), keys, requestsPerDay: requestsPerDay === null ? null : Math.round(requestsPerDay), requiredSamples, ready, reason };
+  return { view, ...s, ...projectResult, ...(requirement === undefined ? {} : { qualificationGeneration: requirement.population?.generation ?? `${s.qualificationGeneration ?? "unknown"}:pending` }), keys, requestsPerDay: requestsPerDay === null ? null : Math.round(requestsPerDay), requiredSamples, ready, reason };
+}
+
+type ProjectPageReaders = Readonly<Record<string, () => ReadonlyMap<string, string>>>;
+type ProjectPageRequirement = { pages: ReadonlyMap<string, string>; reason?: never } | { pages?: never; reason: string };
+
+function projectPageRequirement(readers: ProjectPageReaders | undefined, view: string): ProjectPageRequirement | undefined {
+  if (!readers || !Object.hasOwn(readers, view)) return undefined;
+  try { return { pages: readers[view]!() }; }
+  catch (error) { return { reason: `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}` }; }
+}
+
+function projectReadiness(requirement: ProjectPageRequirement, state: ViewShadowState, now: number, trafficFloor: number): Pick<ShadowReadiness, "ready" | "reason" | "projectPages"> {
+  const { pages, reason } = requirement;
+  if (pages === undefined) return { ready: false, reason };
+  if (pages.size === 0) return { ready: false, reason: "no committed project pages" };
+  const projectPages = [...pages.keys()].sort();
+  const keysByProject = new Map<string, number>();
+  for (const project of pages.values()) keysByProject.set(project, (keysByProject.get(project) ?? 0) + 1);
+  let matching = 0;
+  for (const [project, keys] of keysByProject) {
+    const evidence = Object.hasOwn(state.projects ?? {}, project) ? state.projects![project] : undefined;
+    const byDay = evidence !== undefined && now - evidence.sinceMs >= DAY_MS && evidence.samples >= keys * CADENCE_SAMPLES_PER_DAY;
+    const byHours = hoursFull(evidence?.hourly, keys);
+    if (!byDay && !byHours) {
+      const daily = `${evidence?.samples ?? 0} of ${keys * CADENCE_SAMPLES_PER_DAY} daily samples`;
+      const hourly = `${evidence?.hourly.samples ?? 0} of ${keys * SHADOW_READY_HOURS} hourly samples in ${evidence?.hourly.hours ?? 0} of ${SHADOW_READY_HOURS} hours`;
+      return { ready: false, reason: `project ${project} needs its own full count (${daily}, ${hourly})`, projectPages };
+    }
+    matching += byDay ? evidence!.samples : evidence!.hourly.samples;
+  }
+  if (matching < trafficFloor) return { ready: false, reason: `${matching} of ${trafficFloor} matching project samples required by view traffic`, projectPages };
+  return { ready: true, reason: `every committed project has its own full count (${matching} matching samples)`, projectPages };
 }
 
 interface PopulationRequirement { population?: ShadowPopulation; refusal?: string }
@@ -968,6 +1005,8 @@ export interface ViewShadowOptions {
   populations?: () => Readonly<Record<string, ShadowPopulation | undefined>>;
   /** Names that must explicitly refuse qualification when the population read is unavailable. */
   populationViews?: readonly string[];
+  /** For per-instance views, the committed routing keys and the registered project that owns each. */
+  projectPages?: ProjectPageReaders;
 }
 
 export interface ShadowComparison {
@@ -1073,7 +1112,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
     else w.samples++;
     for (const d of sample.diffs ?? []) w.diffs[d.classification]++;
     if (now - w.sinceMs < VIEW_SHADOW_SUMMARY_MS) return;
-    const { streakSamples, streakSinceMs, lastRealMs, ready } = shadowReadiness(view, state, now, undefined, populationOf(view));
+    const { streakSamples, streakSinceMs, lastRealMs, ready } = shadowReadiness(view, state, now, undefined, populationOf(view), projectPageRequirement(opts.projectPages, view));
     opts.log(VIEW_SHADOW_SUMMARY_STEP, { view, ...(state.qualificationGeneration === undefined ? {} : { qualificationGeneration: state.qualificationGeneration }), ...w, streakSamples, streakSinceMs, lastRealMs, ready,
       ...youngPages(view, state, now) });
     state.summary = { sinceMs: now, samples: 0, skipped: 0, diffs: noDiffs() };
@@ -1095,6 +1134,9 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       const viewUnready = unreadySources(body.sources) ?? missedRebuild(legacy, body.sources);
       const required = qualifications[view];
       const requirement = populationOf(view), population = requirement?.population;
+      const projects = projectPageRequirement(opts.projectPages, view);
+      const project = projects?.pages?.get(key);
+      const projectUnready = projects !== undefined && project === undefined ? projects.reason ?? "comparison has no committed registered project page" : undefined;
       const matchedGeneration = population?.generation ?? required;
       const page = population?.pages.find(page => page.key === key);
       const dataMatches = (data: unknown) => isRecord(data) && data.snapshotKey === population?.snapshotKey && data.section === page?.section && isRecord(data.page) && data.page.index === page?.index;
@@ -1105,7 +1147,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         ? `current generation ${matchedGeneration} requires both matched producers (legacy ${legacy.qualificationGeneration ?? "unknown"}, body ${qualificationGeneration ?? "unknown"})` : undefined);
       if (generationUnready === undefined) delete state.qualificationRefusal;
       else state.qualificationRefusal = generationUnready;
-      const unready = generationUnready ?? (legacy.unready !== undefined ? `legacy ${legacy.unready}` : viewUnready === undefined ? undefined : `view ${viewUnready}`);
+      const unready = generationUnready ?? projectUnready ?? (legacy.unready !== undefined ? `legacy ${legacy.unready}` : viewUnready === undefined ? undefined : `view ${viewUnready}`);
       if (unready !== undefined) {
         Object.assign(state, { skipped: (state.skipped ?? 0) + 1, lastSkippedMs: now, lastSkipReason: unready });
         summarize(view, state, now, { skipped: true });
@@ -1164,6 +1206,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       const reset = diffs.some((d) => d.classification === "real");
       if (reset) {
         Object.assign(state, { streakSamples: 0, streakSinceMs: now, lastRealMs: now, hourly: undefined, streakKeys: population?.pages.map(page => page.logicalKey) ?? [] });
+        delete state.projects;
         streakKeys.delete(stateKey);
         if (state.population) for (const page of state.population.pages) Object.assign(page, { samples: 0, sinceMs: null, lastSampleMs: null });
       } else if (population && page && state.population) {
@@ -1178,6 +1221,19 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         retireKeys(stateKey, state, now);
         state.streakSamples++;
         state.hourly = countHour(state.hourly, now, keys.size);
+        if (project !== undefined && projects?.pages) {
+          const pages = [...projects.pages.values()];
+          const current = new Set(pages);
+          const previous = Object.hasOwn(state.projects ?? {}, project) ? state.projects![project] : undefined;
+          state.projects = {
+            ...Object.fromEntries(Object.entries(state.projects ?? {}).filter(([name]) => current.has(name))),
+            [project]: {
+              samples: (previous?.samples ?? 0) + 1,
+              sinceMs: previous?.sinceMs ?? now,
+              hourly: countHour(previous?.hourly, now, pages.filter(name => name === project).length),
+            },
+          };
+        }
       }
       if (diffs.some((d) => d.classification === "real")) {
         const classes = Object.fromEntries(SHADOW_CLASSIFICATIONS.map((c) => [c, diffs.filter((d) => d.classification === c).length]));
@@ -1193,11 +1249,11 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
     },
     readiness: () => {
       const now = clock.now();
-      // A key unsampled for a day owes no more cadence, so readiness counts only the live keys.
+      // Only the sampled-key rule retires a key for inactivity. Project readiness uses committed keys.
       for (const [key, state] of states) retireKeys(key, state, now);
       return activeReadiness(new Map([...states].map(([key, state]) => [key, persistenceFailed.has(key)
         ? { ...state, qualificationRefusal: "shadow persistence failed; current counters are not committed" } : state])), qualifications, now,
-      new Map([...streakKeys].map(([key, keys]) => [key, keys.size])), populationOf);
+      new Map([...streakKeys].map(([key, keys]) => [key, keys.size])), populationOf, opts.projectPages);
     },
     close: () => opts.store?.close?.(),
   };

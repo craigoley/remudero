@@ -22,6 +22,8 @@
 # R161: ratification's dropped-row count reads 40,555 against R160's 3,456,946 with no change stamped beside it.
 # W1-T10275 (#25369) made the read stop at its cap, so 48 older rotations are unopened and their rows are not counted
 # as dropped.
+# R162: D-10's lifetime reading falls from 25 runs (7,660 killed / 945 survived) to 6 (1,884 / 204) in one cycle with no stamped
+# cause: a lifetime total that shrinks.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open

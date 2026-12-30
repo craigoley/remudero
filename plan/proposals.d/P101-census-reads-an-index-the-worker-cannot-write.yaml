@@ -28,8 +28,9 @@
 # (#25237) for the 136-file census on the harness host, because its sandbox run produced no final result.
 # R161: W1-T19798 (#25371) asks for index-based census checks to be rerun after the harness commits, because deleted
 # paths remain in the index.
+# R162: W1-T19560 (#25415) and W1-T19865 (#25457) each ask for a fixture-copy census rerun after the harness commits the new test.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
-status: open
-falsifier: 'grep: stageBeforeVerify in src/lib/worker.ts'
+status: adopted
+falsifier: 'grep: workingTreeSuitePopulation in scripts/fixture-copy-census.mjs'
 source: 'R151 mint; DEBT (31)'

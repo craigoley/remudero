@@ -47,7 +47,7 @@ exec ${JSON.stringify(process.execPath)} -p '(require("node:fs").statSync(proces
   const flowUrl = pathToFileURL(join(REPO_ROOT, "src/lib/field-trials-flow.ts")).href;
   writeFileSync(driver, `import { fieldTrialsCommand, buildFieldTrialsFlowSnapshot } from ${JSON.stringify(flowUrl)};
 import { writeFileSync } from 'node:fs';
-writeFileSync(process.env.TEST_SNAPSHOT_KEY, JSON.stringify(process.env.RMD_OPENWEIGHT_API_KEY ?? ''));
+writeFileSync(process.env.TEST_SNAPSHOT_KEY, JSON.stringify(process.env.RMD_OPENWEIGHT_API_KEY ?? null));
 // Credential delivery is recorded above; the offline flow must not use the synthetic key.
 process.env.RMD_OPENWEIGHT_API_KEY = '';
 const args = process.argv.slice(2);
@@ -73,7 +73,13 @@ printf '%s\\n' "$*" >> "$TEST_CALLS"
 case "$*" in *private-routing-daily-review.mjs*|*private-field-trials-case-files.mjs*) exit 0;; esac
 prev=""
 # Like docker, a container gets a variable of the caller only when --env names it.
-if [[ "$1" == run ]]; then caller_key="$RMD_OPENWEIGHT_API_KEY"; unset RMD_OPENWEIGHT_API_KEY; fi
+if [[ "$1" == run ]]; then
+  # The fake stays active in this shell while ps observes its real argument list.
+  ps -ww -o args= -p "$$" > "$TEST_ROOT/docker-argv" || exit 1
+  printf '%s' "\${RMD_OPENWEIGHT_API_KEY+x}" > "$TEST_ROOT/docker-key-present"
+  caller_key="$RMD_OPENWEIGHT_API_KEY"
+  unset RMD_OPENWEIGHT_API_KEY
+fi
 for arg in "$@"; do
   if [[ "$prev" == --env && "$arg" == RMD_OPENWEIGHT_API_KEY ]]; then export RMD_OPENWEIGHT_API_KEY="$caller_key"; fi
   if [[ "$arg" == *dst=/field-trials/consent.json* ]]; then src="\${arg#*src=}"; mounted="\${src%%,*}"; fi
@@ -100,11 +106,23 @@ exec "$TEST_NODE" --import tsx "$TEST_DRIVER" "$@"
   const rows = readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
   const mode = placement === "group-readable" ? statSync(target).mode & 0o777 : null;
   const snapshotKey = JSON.parse(readFileSync(join(dir, "snapshot-key.json"), "utf8"));
+  const liveDockerArgs = credentialsUnavailable ? "" : readFileSync(join(dir, "docker-argv"), "utf8");
+  const dockerKeyPresent = !credentialsUnavailable && readFileSync(join(dir, "docker-key-present"), "utf8") === "x";
   rmSync(dir, { recursive: true, force: true });
-  return { result, calls, rows, mode, target, elsewhere, snapshotKey };
+  return { result, calls, rows, mode, target, elsewhere, snapshotKey, liveDockerArgs, dockerKeyPresent };
 }
 
-test("W1-T19831 criterion 1: the snapshot container receives the cash key from the daemon", () => {
+test("W1-T19988 criterion 1: live docker argv contains only the cash-key name", () => {
+  const cashKey = "daemon-cash-key+/= with spaces";
+  const run = pass("absent", false, cashKey);
+  assert.equal(run.result.status, 0, run.result.stderr);
+  assert.match(run.liveDockerArgs, /--env RMD_OPENWEIGHT_API_KEY /,
+    "live docker process arguments contain the environment name but not the cash key value");
+  assert.ok(!run.liveDockerArgs.includes(cashKey) && !run.liveDockerArgs.includes("host-key-must-not-be-used"));
+  assert.equal(run.snapshotKey, cashKey);
+});
+
+test("W1-T19831 criterion 1: the snapshot container receives the cash key from the daemon / W1-T19988 criterion 3: the snapshot child receives the daemon key, not the host key", () => {
   const cashKey = "daemon-cash-key+/= with spaces";
   const run = pass("absent", false, cashKey);
   assert.equal(run.result.status, 0, run.result.stderr);
@@ -115,11 +133,13 @@ test("W1-T19831 criterion 1: the snapshot container receives the cash key from t
   assert.ok(run.calls.every(call => !call.includes(cashKey)), "the key stays out of docker's arguments");
 });
 
-test("the refresh still completes when the daemon has no cash key", () => {
+test("W1-T19988 criterion 4: an absent or empty daemon key is not forwarded", () => {
   for (const cashKey of [undefined, ""]) {
     const run = pass("absent", false, cashKey);
     assert.equal(run.result.status, 0, run.result.stderr);
-    assert.equal(run.snapshotKey, "", "the snapshot has no cash credential");
+    assert.doesNotMatch(run.liveDockerArgs, /RMD_OPENWEIGHT_API_KEY/);
+    assert.equal(run.dockerKeyPresent, false, "the Docker client has no cash key variable");
+    assert.equal(run.snapshotKey, null, "the snapshot has no cash key variable");
     assert.equal(run.rows.filter(row => row.step === "field-trials.refresh").length, 1);
   }
 });

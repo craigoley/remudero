@@ -17,8 +17,12 @@
 # R158: W1-T19067 asks to reconcile its no_reader requirement with W1-T19077's merged unread behavior.
 # R159: W1-T9236 (#25141) says an existing test's expectation conflicts with its required result; W1-T7740 (#25118) says an
 # exact-text pin conflicts with design item 1; W1-T16944 asks to reconcile with PR #24213, whose premise predates HEAD.
+# R162: W1-T19655 (#25452) cannot stamp hold_class on light-pass rows because W1-T16879's merged test pins them; W1-T19826's
+# (#25425) design bounds each serialized result while main's `line 04000` assertion requires an exemption.
+# R163: W1-T19177's fix round (#25504) says its criteria keep src/run-task.ts out of a registry entry's readers while the `namesEntry`
+# equality assertion requires it there, because that file does read the variable. The merged entry lists it.
 id: P100
 title: 'A filed task''s criterion contradicts one a merged task still enforces, and only a fix round finds it'
-status: open
+status: adopted
 falsifier: 'grep: criterionConflict in src/lib/task-linter.ts'
 source: 'R146 mint; DEBT (30)'

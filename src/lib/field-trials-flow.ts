@@ -76,6 +76,8 @@ import { MINTED_TASK_ID_RE } from "./task-linter.js";
 import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
 import { publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal, type PublicCategory,
   type PublicGuardrailClass } from "./public-model-vocabulary.js";
+import { probeHostSecondaryUse, verifySecondaryUseReceipt, type HostSecondaryUse } from "./secondary-use-receipt.js";
+import { resolvePrivateOfflineEval, type OfflineEvalResult } from "./offline-eval-resolver.js";
 import { OPENWEIGHT_API_KEY_ENV, OpenWeightTruncatedReplyError } from "./worker-provider.js";
 
 export const FIELD_TRIALS_FLOW_VERSION = "field-trials-flow-v1" as const;
@@ -1967,6 +1969,21 @@ export interface FieldTrialsCommandInput {
   draftGuidanceCopy?: GuidanceCopyDrafter;
 }
 
+/**
+ * W1-T11682: the private offline evaluation opt-in. The public `field-trials-consent-v1` never authorizes it;
+ * only a native receipt the host's own secondary-use authority verifies does. Without that host capability —
+ * none is provisioned — it is NOT_RUN before the receipt or any private input is resolved or read.
+ */
+export async function privateOfflineEvalOptIn(receiptPath: string, nowIso: string,
+  deps: { host?: () => HostSecondaryUse; readReceipt?: (path: string) => unknown } = {}):
+  Promise<OfflineEvalResult | { state: "NOT_RUN"; reason: string }> {
+  const host = (deps.host ?? probeHostSecondaryUse)();
+  if (host.state !== "provisioned") return { state: "NOT_RUN", reason: host.reason };
+  const verdict = await verifySecondaryUseReceipt((deps.readReceipt ?? readJson)(receiptPath), host.authority, nowIso);
+  if (verdict.state !== "verified") return verdict;
+  return resolvePrivateOfflineEval(verdict.grant, host.resolver);
+}
+
 /** Use the same local plan and verified ops catalog snapshot the fleet has available offline. */
 async function readLearningCatalog(repoRoot: string, stateDir: string): Promise<Pick<FieldTrialsFlowInput, "lessonTasks" | "lessonCatalogComplete">> {
   let publicTasks: readonly LearningChainTask[] | undefined;
@@ -1993,7 +2010,7 @@ function checkpointEvery(intervalMs: number, write: () => void, clock: Clock = s
 const USAGE = "usage: rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] "
   + "[--consent <file>] [--case-files <file>] [--finding-evidence <file>] [--finding-evidence-keys <file>] "
   + "[--controlled-registered <epoch-id> | --controlled-epoch <file>] [--controlled-protocol <file>] [--site-parser-commit <sha>] "
-  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] "
+  + "[--max-pages <n>] [--offline] [--offline-eval <receipt>] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] "
   + "[--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]";
 
 /**
@@ -2235,12 +2252,17 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       "finding-evidence": { type: "string" }, "finding-evidence-keys": { type: "string" }, "controlled-epoch": { type: "string" },
       "controlled-registered": { type: "string" }, "controlled-protocol": { type: "string" }, "site-parser-commit": { type: "string" },
       "refresh-step": { type: "string", multiple: true }, "refresh-script-blob": { type: "string" }, "refresh-record-only": { type: "boolean" },
-      offline: { type: "boolean" }, revoke: { type: "string" }, json: { type: "boolean" },
+      offline: { type: "boolean" }, "offline-eval": { type: "string" }, revoke: { type: "string" }, json: { type: "boolean" },
       "field-note": { type: "string" }, "daily-field-note": { type: "boolean" }, guidance: { type: "boolean" }, "site-registry": { type: "string" } } }).values;
   } catch {
     const reason = "arguments-invalid";
     print(`${USAGE} (${reason})`);
     return 2;
+  }
+  if (typeof values["offline-eval"] === "string") {
+    const outcome = await privateOfflineEvalOptIn(values["offline-eval"], input.nowIso ?? systemClock.iso());
+    print(JSON.stringify({ offlineEval: outcome }));
+    return outcome.state === "evaluated" ? 0 : 1;
   }
   const sourcePairs = pairs(values.source as string[] | undefined);
   const ledgerPairs = pairs(values.ledger as string[] | undefined);
