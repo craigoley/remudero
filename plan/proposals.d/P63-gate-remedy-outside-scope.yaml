@@ -18,6 +18,7 @@
 # placement count in a test outside its scope.
 # R162: W1-T19122 (#25497) needs two step classifications in test/every-live-ledger-decision-step-survives-rotation.test.ts, and
 # W1-T19954 (#25472) needs two contract digests pinned in tests outside its scope, before their checks can pass.
+# R163: W1-T19902's fix round (#25478) asks for a scope amendment covering one test file, then a second review of the unchanged head.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
