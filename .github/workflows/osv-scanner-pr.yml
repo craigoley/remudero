@@ -81,7 +81,7 @@ jobs:
           exit "$status"
 
       - name: Compare results and fail on newly introduced vulnerabilities
-        uses: google/osv-scanner-action/osv-reporter-action@d3c1414ded37de590f207572e37a7d180f1d0ef7 # v2.6.0
+        uses: google/osv-scanner-action/osv-reporter-action@b063649de1d90608953d3544d68935524358a428 # v2.6.0
         with:
           scan-args: |-
             --output=results/results.sarif

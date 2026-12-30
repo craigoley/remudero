@@ -27,6 +27,6 @@
 # not confirm that one cause explains its ten rows.
 id: P103
 title: 'The scout keys a symptom by step name alone, so a merged fix for one cause covers every cause sharing that step'
-status: open
+status: adopted
 falsifier: 'grep: scoutCauseKey in src/lib/scout-gardener.ts'
 source: 'R157 mint; DEBT (33)'

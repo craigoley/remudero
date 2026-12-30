@@ -78,10 +78,10 @@ async function waitFor<T>(probe: () => T | false | undefined, timeoutMs = 20_000
   }
 }
 
-function waitForSettledWalk(github: Pick<GitHub, "warmTelemetry">, minSeq: number): Promise<WarmRefreshOutcome> {
+function waitForSettledWalk(github: Pick<GitHub, "warmTelemetry" | "factsStale">, minSeq: number): Promise<WarmRefreshOutcome> {
   return waitFor(() => {
     const last = github.warmTelemetry?.().last;
-    return last && last.seq >= minSeq ? last : undefined;
+    return last && last.seq >= minSeq && github.factsStale?.() === false ? last : undefined;
   });
 }
 
@@ -165,10 +165,9 @@ test("serve keeps github facts fresh with zero readers when quota is healthy", a
   try {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     // The pacer tests drive the cadence with a manual clock. Here the real worker and shell
-    // fixture run under CI scheduling, so wait for completed walks before checking the cache.
+    // fixture run under CI scheduling, so observe completion and cache freshness in one poll.
     const last = await waitForSettledWalk(github, 4);
     assert.equal(last.failed, false, "the background walk succeeds with zero readers");
-    assert.equal(github.factsStale?.(), false, "the background walk leaves fresh facts in the cache");
     const spend = last.spend[0];
     assert.equal(spend?.reading?.remaining, 14_000, "each walk records the quota reading its own metered calls carried");
     assert.ok((spend?.calls ?? 0) >= 3, `each walk records the calls it made, got ${spend?.calls}`);
@@ -189,7 +188,7 @@ test("W1-T16114 pins the cause of the intermittent failure", async (t) => {
   const third: WarmRefreshOutcome = { seq: 3, settledAtMs: 3 * ttlMs, durationMs: 100, spend: [], rateLimited: false, failed: false };
   let telemetry: WarmRefreshTelemetry = { last: third, inFlight: true };
   let observed: WarmRefreshOutcome | undefined;
-  const waiting = waitForSettledWalk({ warmTelemetry: () => telemetry }, 4).then((outcome) => {
+  const waiting = waitForSettledWalk({ warmTelemetry: () => telemetry, factsStale: () => false }, 4).then((outcome) => {
     observed = outcome;
   });
 
@@ -203,6 +202,41 @@ test("W1-T16114 pins the cause of the intermittent failure", async (t) => {
   t.mock.timers.tick(15);
   await waiting;
   assert.equal(observed, fourth, "the test observes the fourth walk's completed result");
+});
+
+test("W1-T20034 pins the cause of the intermittent failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 });
+  const ttlMs = 2_000;
+  const fourth: WarmRefreshOutcome = { seq: 4, settledAtMs: Date.now(), durationMs: 100, spend: [], rateLimited: false, failed: false };
+  let telemetry: WarmRefreshTelemetry = { last: fourth, inFlight: true };
+  const github = {
+    warmTelemetry: () => telemetry,
+    factsStale: () => Date.now() - telemetry.last!.settledAtMs >= ttlMs,
+  };
+
+  // CI can resume the observer after the fourth result's cache TTL has elapsed,
+  // while the next worker is still running. Its sequence remains four throughout.
+  t.mock.timers.tick(ttlMs + 15);
+  assert.equal(github.factsStale(), true, "the fourth walk's facts have expired");
+  let observed: WarmRefreshOutcome | undefined;
+  const waiting = waitForSettledWalk(github, 4).then((outcome) => {
+    observed = outcome;
+  });
+  t.mock.timers.tick(15);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(observed, undefined, "an expired fourth result must keep the observer waiting");
+
+  telemetry = { last: fourth, inFlight: false };
+  t.mock.timers.tick(15);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(observed, undefined, "an idle worker does not make expired facts fresh");
+
+  const fifth = { ...fourth, seq: 5, settledAtMs: Date.now() };
+  telemetry = { last: fifth, inFlight: false };
+  t.mock.timers.tick(15);
+  await waiting;
+  assert.equal(observed, fifth, "the observer accepts the next walk with fresh facts");
+  assert.equal(github.factsStale(), false);
 });
 
 test("the refresh cadence falls as headroom falls and pauses near exhaustion", () => {

@@ -1,6 +1,6 @@
 import { basename, dirname } from "node:path";
 import { median, MIN_POINTS, SIGNAL_SIGMAS } from "./host-resource-gardener.js";
-import { readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 
 export const REVIEWER_DURATION_TAIL = "reviewer-duration-tail";
 
@@ -127,7 +127,8 @@ export function reviewerTailHistorySteps(shadowStep: string, receiptStep: string
 /** PR-21708: a rotation can leave a withheld stop and its run receipt only in an archive (a host that rotated on a
  *  retention list without them, before upgrading). Read this PR's rows of {@link reviewerTailHistorySteps} from the
  *  archives cut within the PR's lifetime, drop any copy that live history still holds, and merge the rest into live by
- *  time, so the count sees the PR's whole history in order. */
+ *  time, so the count sees the PR's whole history in order. W1-T20002: each archive's rows of these steps are kept beside
+ *  it, for every PR, so a review opens only an archive that no review has read. */
 export async function reviewerTailHistory(
   ledgerPath: string,
   liveRows: readonly Record<string, unknown>[],
@@ -137,8 +138,10 @@ export async function reviewerTailHistory(
 ): Promise<Array<Record<string, unknown>>> {
   const created = Date.parse(opts.prCreatedAt ?? "");
   const wanted = new Set(steps);
-  const archived = await readLedgerUnionRecords(dirname(ledgerPath), {
+  const stateDir = dirname(ledgerPath);
+  const archived = await readLedgerUnionRecords(stateDir, {
     step: [...wanted], includeLive: false, signal: opts.signal,
+    rotationLines: ledgerLineDigests(stateDir, { holder: "reviewer-tail-history", version: "1", steps }),
     where: (row) => row.pr_url === prUrl && !(typeof row.ts === "string" && Date.parse(row.ts) < created),
     selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
   });

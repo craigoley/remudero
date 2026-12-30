@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,12 +12,15 @@ import {
   claimReviewDecision,
   parseAcceptanceBlock,
   reviewDecisionDigest,
+  reviewContractDigest,
   reviewInputDigest,
   type ReviewVerdict,
 } from "#src/lib/review.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
 import { reviewAttemptsForInput } from "#src/run-task.js";
 import { writeMutantModule } from "#test/helpers/mutant-module.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const PR_4042 = "https://github.com/craigoley/remudero/pull/4042";
 const TASK_4042 = "W1-T2857";
@@ -325,4 +329,62 @@ test("W1-T3580 v2 decision repeats replay", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("W1-T10952: review reuse rejects changed source or execution context while a genuine compatible result remains reusable", async (t) => {
+  const { dir } = ownedFixtureDir(t, "compatible-review-reuse");
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const material = { headSha: CONSOLE_HEAD, diff: "reviewed diff", report: "reviewed report",
+    body: CONSOLE_PR_BODY, acceptance: parseAcceptanceBlock(CONSOLE_PR_BODY), declaredFiles: CONSOLE_DECLARED_FILES };
+  const digest = reviewDecisionDigest(material);
+  appendLedger(ledgerPath, { run_id: "compatible-review", task_id: CONSOLE_TASK, step: "review.posted",
+    pr_url: CONSOLE_PR, head_sha: CONSOLE_HEAD, review_decision_digest: digest, decision_verdict: consolePass,
+    reviewer_outcome: "success" });
+  const same = await claimReviewDecision({ ledgerPath, taskId: CONSOLE_TASK, prUrl: CONSOLE_PR, digest });
+  assert.equal(same.kind, "replay", "the genuine compatible terminal remains reusable");
+  for (const changed of [
+    { ...material, headSha: "f".repeat(40) },
+    { ...material, engineRevision: `${REVIEW_ENGINE_REVISION}-changed-meaning` },
+  ]) {
+    const next = reviewDecisionDigest(changed);
+    assert.notEqual(next, digest);
+    const claim = await claimReviewDecision({ ledgerPath, taskId: CONSOLE_TASK, prUrl: CONSOLE_PR, digest: next });
+    try { assert.equal(claim.kind, "owned", "changed reviewed head or reviewer meaning cannot replay approval"); }
+    finally { if (claim.kind === "owned") claim.release(); }
+  }
+});
+
+test("W1-T10952: a restart onto new code leaves every recorded review identity unchanged", (t) => {
+  const { dir } = ownedFixtureDir(t, "review-identity-restart");
+  cpSync(join(REPO_ROOT, "src"), join(dir, "src"), { recursive: true });
+  cpSync(join(REPO_ROOT, "settings"), join(dir, "settings"), { recursive: true });
+  cpSync(join(REPO_ROOT, "package.json"), join(dir, "package.json"));
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"), "dir");
+  const runner = join(dir, "identities.mjs");
+  writeFileSync(runner, `
+import { reviewInputDigest, reviewDecisionDigest, reviewContractDigest } from '#src/lib/review.js';
+const material = { headSha: 'a'.repeat(40), body: 'recorded body', diff: 'recorded diff', report: 'recorded report',
+  taskId: 'restart-control', acceptance: [{ claim: 'recorded claim', proof: 'unit test: recorded proof' }] };
+console.log(JSON.stringify({ pid: process.pid, input: reviewInputDigest(material.headSha, material.body),
+  decision: reviewDecisionDigest(material), contract: reviewContractDigest(material) }));
+`);
+  const compute = (value: string) => {
+    const child = spawnSync(process.execPath, ["--import", "tsx", runner], { cwd: dir, encoding: "utf8",
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, NODE_OPTIONS: undefined, RMD_RESTART_THROTTLE_S: value }, timeout: 60_000 });
+    assert.equal(child.error, undefined);
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout) as { pid: number; input: string; decision: string; contract: string };
+  };
+  const before = compute("before");
+  appendFileSync(join(dir, "src/lib/record-notes.ts"), "\n// unrelated source edit between core processes\n");
+  const after = compute("after");
+  assert.notEqual(before.pid, after.pid, "a second process loaded the changed source copy");
+  const material = { headSha: "a".repeat(40), body: "recorded body", diff: "recorded diff", report: "recorded report",
+    taskId: "restart-control", acceptance: [{ claim: "recorded claim", proof: "unit test: recorded proof" }] };
+  const expected = { input: reviewInputDigest(material.headSha, material.body), decision: reviewDecisionDigest(material),
+    contract: reviewContractDigest(material) };
+  const { pid: _beforePid, ...beforeDigests } = before;
+  const { pid: _afterPid, ...afterDigests } = after;
+  assert.deepEqual(beforeDigests, expected);
+  assert.deepEqual(afterDigests, expected, "all three recorded identities survive the source and environment change");
 });

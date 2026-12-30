@@ -18,6 +18,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildProofEnv, defaultProofSpawner, PROOF_ENV_ALLOWLIST, proofSandboxStatus } from "#src/lib/review.js";
+import { once } from "node:events";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { defaultRunChildSpawn } from "#src/lib/run-child.js";
+import { withoutNodeTestContext } from "#src/lib/node-test-environment.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** Run the REAL `defaultProofSpawner` with a tiny node one-liner that dumps its own
  *  `process.env` back out as JSON, and parse the result. */
@@ -181,4 +188,86 @@ test("the same sha reviewed under two different orchestrator environments reache
   const withoutHome = ({ HOME: _home, TMPDIR: _tmp, ...rest }: Record<string, string | undefined>) => rest;
   assert.deepEqual(withoutHome(observedA), withoutHome(observedB),
     "a proof's child process must observe the identical declared env either way");
+});
+
+test("W1-T10952: default proof children preserve TAP completeness and isolated authentication boundaries", async (t) => {
+  const { dir } = ownedFixtureDir(t, "native-proof-context");
+  const home = join(dir, "synthetic-home");
+  mkdirSync(home);
+  const suite = join(dir, "native.test.mjs"), tap = join(dir, "native.tap"), stderr = join(dir, "stderr");
+  writeFileSync(suite, `
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+test('native child really executed', () => {
+  assert.equal(process.env.GH_TOKEN, 'synthetic-token');
+  assert.equal(process.env.HOME, ${JSON.stringify(home)});
+  assert.equal(process.env.NODE_OPTIONS, undefined);
+});
+`);
+  assert.ok(existsSync(suite), "verify the file before asking Node to run it");
+  const parent = Object.freeze({ PATH: process.env.PATH, HOME: home, GH_TOKEN: "synthetic-token",
+    NODE_TEST_CONTEXT: "child-v8", NODE_OPTIONS: "--require=/missing-parent-loader.cjs" });
+  const fd = openSync(stderr, "w");
+  try {
+    const child = defaultRunChildSpawn(process.execPath, ["--test", "--test-reporter=tap",
+      `--test-reporter-destination=${tap}`, suite], { cwd: REPO_ROOT, env: parent, stderrFd: fd });
+    const [code, signal] = await once(child, "exit");
+    assert.equal(signal, null);
+    assert.equal(code, 0, readFileSync(stderr, "utf8"));
+    const output = readFileSync(tap, "utf8");
+    assert.match(output, /ok 1 - native child really executed/);
+    assert.match(output, /# tests 1\b/);
+    assert.match(output, /# pass 1\b/);
+    assert.match(output, /# fail 0\b/);
+    const failed = defaultRunChildSpawn(join(dir, "missing-executable"), [], { cwd: dir, env: parent, stderrFd: fd });
+    const [error] = await once(failed, "error");
+    assert.equal(error.code, "ENOENT", "a failed default spawn remains an error");
+  } finally { closeSync(fd); }
+  assert.equal(parent.NODE_TEST_CONTEXT, "child-v8");
+  assert.equal(parent.NODE_OPTIONS, "--require=/missing-parent-loader.cjs");
+  assert.deepEqual(withoutNodeTestContext({}), {});
+
+  // Proofs have a separate credential-free boundary, even when the orchestrator is authenticated.
+  const keys = ["HOME", "GH_TOKEN", "GITHUB_TOKEN", "NODE_TEST_CONTEXT", "NODE_OPTIONS"] as const;
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  try {
+    Object.assign(process.env, parent, { GITHUB_TOKEN: "synthetic-github-token" });
+    const first = spawnAndReadEnv(), second = spawnAndReadEnv();
+    for (const env of [first, second]) {
+      assert.equal(env.GH_TOKEN, undefined);
+      assert.equal(env.GITHUB_TOKEN, undefined);
+      assert.equal(env.NODE_TEST_CONTEXT, undefined);
+      assert.equal(env.NODE_OPTIONS, undefined);
+      assert.notEqual(env.HOME, home);
+      assert.equal(existsSync(env.HOME!), false, "default spawner cleans up its private home");
+    }
+    assert.notEqual(first.HOME, second.HOME);
+    writeFileSync(suite, `
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+test('isolated proof really executed', () => {
+  assert.equal(process.env.GH_TOKEN, undefined);
+  assert.equal(process.env.GITHUB_TOKEN, undefined);
+  assert.equal(process.env.NODE_OPTIONS, undefined);
+  assert.notEqual(process.env.HOME, ${JSON.stringify(home)});
+});
+`);
+    const proofTap = defaultProofSpawner(process.execPath, ["--test", "--test-reporter=tap", suite], dir, 30_000);
+    assert.match(proofTap, /ok 1 - isolated proof really executed/);
+    assert.match(proofTap, /# tests 1\b/);
+    assert.match(proofTap, /# fail 0\b/);
+    writeFileSync(suite, "import { test } from 'node:test'; test('proof failure', () => { throw Error('intentional proof failure'); });");
+    assert.throws(() => defaultProofSpawner(process.execPath, ["--test", "--test-reporter=tap", suite], dir, 30_000), (error: unknown) => {
+      const output = String((error as { stdout?: string }).stdout ?? "");
+      assert.match(output, /# tests 1\b/);
+      assert.match(output, /# fail 1\b/);
+      return true;
+    });
+    assert.throws(() => defaultProofSpawner(process.execPath, ["--test", join(dir, "ghost.test.mjs")], dir, 30_000));
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
 });

@@ -54,6 +54,7 @@ import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { withRunChildAllocator } from "./run-child-allocator.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
+import { withoutNodeTestContext } from "./node-test-environment.js";
 
 export const RUN_CHILD_SHADOW_STEP = "run_child.shadow";
 export const RUN_CHILD_SHADOW_SKIPPED_STEP = "run_child.shadow_skipped";
@@ -500,7 +501,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     }
     engine = { ...engine, sha: pinnedProbe.sha };
     inFlightRunDirs.add(dir);
-    const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
+    const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, env: withoutNodeTestContext(), stdio: ["ignore", "ignore", "pipe"] })))(
       process.execPath, [...nodeArgs, ...launch.argv], { cwd: launch.cwd },
     );
     rankChildForOutOfMemory(child.pid, "worker", log);
@@ -962,9 +963,9 @@ async function reserveWhilePending(
   }
 }
 
-const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) =>
+export const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) =>
   nodeSpawn(command, [...args], {
-    cwd: options.cwd, env: options.env, detached: true,
+    cwd: options.cwd, env: withoutNodeTestContext(options.env), detached: true,
     stdio: ["ignore", "ignore", options.stderrFd, options.offerPipe ? "pipe" : "ignore", ...(options.verdictPipe ? ["pipe" as const] : [])],
   });
 

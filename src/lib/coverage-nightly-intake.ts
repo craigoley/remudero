@@ -1,4 +1,5 @@
 import { logText } from "./log-text.js";
+import { oneLogLine } from "./log-rotation.js";
 import { isDeepStrictEqual } from "node:util";
 import { saveCodeHealthCoverageSource } from "./code-health-store.js";
 import { validateCodeHealthProvenance } from "./code-health-projection.js";
@@ -230,11 +231,13 @@ export async function readCoverageNightlySummary(opts: {
   const clock = opts.clock ?? systemClock;
   const stateDir = dirname(opts.ledgerPath);
   const markerPath = join(stateDir, "last-coverage-nightly-intake.json");
-  const log = opts.log ?? ((line: string) => console.error(logText(line)));
+  const log = opts.log ?? ((line: string) => console.error(oneLogLine(line)));
+  // Preserve readable control-character escapes for the default logger and raw text for custom loggers.
+  const report = (line: string): void => log(opts.log === undefined ? logText(line) : line);
   const saveSource = (summary: Record<string, unknown>): void => {
     if (summary.code_health === undefined) return;
     const saved = saveCodeHealthCoverageSource({ stateDir, repository: `${opts.owner}/${opts.repo}`, provenance: summary.code_health, clock });
-    if ("reason" in saved) log(`Code health coverage evidence was not saved: ${saved.reason}`);
+    if ("reason" in saved) report(`Code health coverage evidence was not saved: ${saved.reason}`);
   };
   try {
     const decision = opts.cadence.check(markerPath, clock.date());
@@ -245,7 +248,7 @@ export async function readCoverageNightlySummary(opts: {
     const candidate = await reader.newestCompletedRun(opts.owner, opts.repo);
     if (candidate === undefined) return { status: "no-run" };
     const run = completedMainRun(candidate);
-    void startImpactMapRefresh({ ledgerPath: opts.ledgerPath, owner: opts.owner, repo: opts.repo, run, reader, checkoutRoot: opts.checkoutRoot, clock, log });
+    void startImpactMapRefresh({ ledgerPath: opts.ledgerPath, owner: opts.owner, repo: opts.repo, run, reader, checkoutRoot: opts.checkoutRoot, clock, log: report });
     const runId = String(run.id);
     const repository = `${opts.owner}/${opts.repo}`;
     let incomplete = false;
@@ -279,7 +282,7 @@ export async function readCoverageNightlySummary(opts: {
     return { status: "appended", runId };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    log(`coverage-nightly intake failed: ${reason}`);
+    report(`coverage-nightly intake failed: ${reason}`);
     return { status: "failed", reason };
   }
 }
