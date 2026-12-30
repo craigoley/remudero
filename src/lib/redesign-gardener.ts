@@ -19,10 +19,11 @@ import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.j
 import { preDispatchContractRevision, readPriorRefusal } from "./dispatch-repair.js";
 import { readOperatorReleaseRecords, renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
 import { releasePinMatches } from "./operator-release.js";
-import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
+import { isScoutDraftShape, parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
+import { raiseRiskToHigh } from "./proof-amendment.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
 import { liveRefusalClasses, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
@@ -531,8 +532,9 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     "Never add a path under .github/, deploy/, plan/, state/ or hooks/, nor a CI instrument (a ratchet, baseline or gate",
     "script, src/lib/review.ts): those grants are the operator's alone. If the fix needs one of them, a credential, a policy",
     "or security decision, answer GRILL.",
-    "The amended record must pass the plan linter as it lands: every added path stays inside the task's one concern",
-    "(Rule 19 sizing at its risk), and a record with `author_class: machine` may declare only paths that already exist.",
+    "The amended record must pass the plan linter as it lands, and a record with `author_class: machine` may add only paths",
+    "that already exist. Add only the paths the claims need: when they span a second subsystem, code raises the record to",
+    "risk: high (Rule 19 sizing) and sends a machine record back to its judge.",
     "Answer SPLIT when the claims are right but too much for one build: name two or more child tasks, give each a",
     "non-empty set of the task's criterion numbers (every criterion in exactly one child; code copies each claim and proof",
     "verbatim), a non-empty subset of the task's `files:` (never a new path) and an amendment telling its builder the approach.",
@@ -711,8 +713,16 @@ export function gonePremiseRefusal(shardText: string, task: Task, edit: Redesign
     "new test does not bring the premise back, so the next build would be refused again. Answer RETIRE or GRILL";
 }
 
-/** The edited shard text, or why the edit cannot be applied to this shard's text safely. */
-export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit, signature: string, date: string): { text: string } | { refused: string } {
+/** The subsystems an edit newly spans below risk: high, as the plan linter's sizing block names them. */
+function sizingSpan(before: Task, after: Task): string | undefined {
+  const block = (task: Task) => lintTask(task).violations.find((v) => v.check === "sizing" && v.severity === "block");
+  const added = after.risk === "high" || block(before) !== undefined ? undefined : block(after);
+  return added === undefined ? undefined : /\((.*?)\) at risk:/.exec(added.message)?.[1];
+}
+
+/** The edited shard text, or why the edit cannot be applied to this shard's text safely. `raisedFor` names the
+ *  subsystems when an added file raised the record to risk: high. */
+export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit, signature: string, date: string): { text: string; raisedFor?: string } | { refused: string } {
   const before = parseTasksFromYaml(text, rel);
   if (before.length !== 1) return { refused: `the shard holds ${before.length} records` };
   let next = text;
@@ -720,13 +730,17 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   // A record may also write its files on one line, `files: [a, b]`. A path YAML could misread there is quoted.
   const inline = /^( {2}files:[ \t]*\[.*?)[ \t]*,?[ \t]*(\][ \t]*(?:#[^\]\n]*)?)$/m.exec(next);
   const fresh = [...new Set(edit.filesAdd)].filter((p) => !(before[0]!.files ?? []).includes(p));
+  // A scout record is recognised by its new test being the LAST declared file, so an added file goes in front of it.
+  const testLast = isScoutDraftShape(before[0]!);
   if (fresh.length > 0) {
     if (files !== null) {
-      const at = files.index + files[0].length;
+      const at = files.index + (testLast ? files[0].lastIndexOf("    - ") : files[0].length);
       next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
     } else if (inline !== null) {
       const added = fresh.map((p) => (/^\w[\w@./-]*$/.test(p) ? p : JSON.stringify(p))).join(", ");
-      const line = `${inline[1]}${(before[0]!.files ?? []).length > 0 ? ", " : ""}${added}${inline[2]}`;
+      const lastAt = testLast ? inline[1]!.search(/["']?[^\s"',[]+["']?$/) : -1;
+      const line = lastAt < 0 ? `${inline[1]}${(before[0]!.files ?? []).length > 0 ? ", " : ""}${added}${inline[2]}`
+        : `${inline[1]!.slice(0, lastAt)}${added}, ${inline[1]!.slice(lastAt)}${inline[2]}`;
       next = next.slice(0, inline.index) + line + next.slice(inline.index + inline[0].length);
     } else return { refused: "the shard has no files: list, on one line or one path to a line, to add a path to" };
   }
@@ -764,7 +778,16 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   // W1-T13398: the pointer's hold line says when and under which signature the record changed, in this same edit.
   next = refusalHoldRecordChanged(next, signature, date);
   let after: Task[];
-  try { after = parseTasksFromYaml(next, rel); } catch (error) { return { refused: `the edited shard does not parse: ${String(error)}` }; }
+  let raisedFor: string | undefined;
+  try {
+    after = parseTasksFromYaml(next, rel);
+    // Adding a file is the edit that adds a subsystem, so Rule 19 sizing refuses it by construction, and no draft could
+    // answer that: the Architect may not write risk. The rule's own remedy is applied, as amendScopeShard does (W1-T7959).
+    raisedFor = fresh.length > 0 && after.length === 1 ? sizingSpan(before[0]!, after[0]!) : undefined;
+    const raised = raisedFor === undefined ? undefined : raiseRiskToHigh(next, before[0]!.id, raisedFor, "the redesign Architect");
+    if (raised === undefined) raisedFor = undefined;
+    else after = parseTasksFromYaml(next = raised, rel);
+  } catch (error) { return { refused: `the edited shard does not parse: ${String(error)}` }; }
   const [a, b] = [before[0]!, after[0]];
   if (after.length !== 1 || b === undefined || b.id !== a.id) return { refused: "the edited shard is not the same one record" };
   const claims = (t: Task) => JSON.stringify((t.acceptance ?? []).map((c) => c.claim));
@@ -773,14 +796,15 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   if (!fresh.every((p) => (b.files ?? []).includes(p))) return { refused: "an added file does not read back from the edited shard" };
   if (a.status !== b.status || a.priority !== b.priority || a.verify !== b.verify ||
       JSON.stringify(a.depends_on ?? []) !== JSON.stringify(b.depends_on ?? [])) return { refused: "status, priority, verify or depends_on changed" };
-  // Every other field is the record's own: only files, proofs, the amendment and the grown ledger rows may differ.
+  // Every other field is the record's own: only files, proofs, the amendment, the grown ledger rows and a raised risk may differ.
   const rest = (t: Task) => JSON.stringify(Object.entries({ ...t, files: undefined, amendment: undefined, acceptance: undefined })
     .filter(([, v]) => v !== undefined).sort(([x], [y]) => x.localeCompare(y)));
-  if (rest({ ...a, ledger_evidence: evidence }) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
+  const span = raisedFor === undefined ? {} : { risk: "high" as const, band_meaning: a.band_meaning ?? "span" as const };
+  if (rest({ ...a, ledger_evidence: evidence, ...span }) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
   // A machine record edited after it was judged goes back to its judge (reparkStaleRuling): the stale ruling is
   // dropped and the record parks at verify: human, as every machine filing arrives, so the landing never carries a pin
   // machine-author-verify refuses.
-  return { text: reparkStaleRuling(next, rel) };
+  return { text: reparkStaleRuling(next, rel), ...(raisedFor === undefined ? {} : { raisedFor }) };
 }
 
 export function applyRedesignRetirement(text: string, rel: string, edit: RedesignRetirement, signature: string, date: string): { text: string; task: Task } | { refused: string } {
@@ -1412,6 +1436,7 @@ export function redesignGardenSpec(
     apply: (ws, plan) => {
       const date = sources.clock.date().toISOString().slice(0, 10);
       const landed: RedesignAction[] = [];
+      const raised = new Map<string, string>();
       const opsInputs: Array<{ input: TaskFileInput; action: RedesignAction }> = [];
       for (const action of plan.actions) {
         const opsPath = readOps?.shards.get(action.target);
@@ -1437,6 +1462,7 @@ export function redesignGardenSpec(
         if (opsPath === undefined) {
           writeAtomic(abs, edited.text);
           landed.push(action);
+          if ("raisedFor" in edited && edited.raisedFor !== undefined) raised.set(action.signature, edited.raisedFor);
         } else {
           const proof = opsRedesignLandingProof(action, original, edited.text);
           if (proof === undefined) {
@@ -1487,6 +1513,7 @@ export function redesignGardenSpec(
             `- **${a.target}** (\`${a.shard}\`): ${a.reason}`,
             ...(a.class === "retire" ? [`  - ${a.edit.retirement}: ${a.confirmation}`] : a.class === "split" ? [] : [
               ...(a.edit.filesAdd.length ? [`  - files added: ${a.edit.filesAdd.map((p) => `\`${p}\``).join(", ")}`] : []),
+              ...(raised.has(a.signature) ? [`  - risk raised to high: the files now span ${raised.get(a.signature)} (Rule 19 sizing)`] : []),
               ...a.edit.proofs.map((p) => `  - criterion ${p.criterion}'s proof is now \`${p.proof}\``),
             ]),
           ].join("\n")),
