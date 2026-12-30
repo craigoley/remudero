@@ -1,12 +1,38 @@
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
 import { test } from "node:test";
+import { buildAffectedSuitesGraph } from "#src/lib/affected-suites.js";
 import { childGardenPassSpawn, GARDEN_CHILD_HEAP_LIMIT_MB } from "#src/lib/garden-registry.js";
 import { childMeasurementCadenceSpawn, MEASUREMENT_CADENCE_CHILD_FLAG } from "#src/lib/measurement-cadence.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+// @source-text-subject: the assertion is about the transitive static import graph.
+// @census-closure: src/daemon-main.ts
+// @census-reads: src/ scripts/ package.json — the source graph and its package import aliases.
+test("W1-T9091: the daemon entry never imports the run-task module", () => {
+  const entry = "src/daemon-main.ts";
+  const files = new Map<string, string>();
+  for (const dir of ["src", "scripts"]) {
+    for (const path of readdirSync(join(REPO_ROOT, dir), { recursive: true, withFileTypes: true })) {
+      if (!path.isFile() || !/\.(?:ts|mts|mjs|js|cjs)$/.test(path.name)) continue;
+      const absolute = join(path.parentPath, path.name);
+      files.set(relative(REPO_ROOT, absolute), readFileSync(absolute, "utf8"));
+    }
+  }
+  assert.ok(files.has(entry), "the source tree contains the daemon entry");
+  const { directImports } = buildAffectedSuitesGraph(files);
+  const reached = new Set([entry]);
+  for (const file of reached) {
+    assert.notEqual(file, "src/run-task.ts", "the daemon graph reaches the broad CLI");
+    for (const dependency of directImports.get(file) ?? []) reached.add(dependency);
+  }
+  assert.ok(reached.has("src/cli/commands/daemon.ts"), "the walk reaches the real daemon handler");
+  assert.ok(reached.has("src/lib/daemon.ts"), "the walk reaches the daemon loop");
+});
 
 test("W1-T9091: garden and cadence children start their own entries", async (t) => {
   const fixture = ownedFixtureDir(t, "t9091-child-entries");
