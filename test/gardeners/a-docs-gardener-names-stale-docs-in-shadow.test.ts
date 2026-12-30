@@ -91,7 +91,7 @@ test("W1-T14534 criterion 4: a day recorded in a rotated archive is not scanned 
   const recorded = { ts: fixedClock(DAY).iso(), step: "docs_garden.shadow", day: "2026-12-30" };
   writeFileSync(join(g.stateDir, "ledger.2026-12-30T10-00-00-000Z.ndjson.gz"), gzipSync(JSON.stringify(recorded) + "\n"));
   await g.pass(DAY + 2 * HOUR);
-  assert.deepEqual(g.rows, []);
+  assert.deepEqual(g.rows.map(r => [r.step, r.day]), []);
   await g.pass(DAY + 24 * HOUR);
   assert.deepEqual(g.rows.map(r => [r.step, r.day]), [["docs_garden.shadow", "2026-12-31"]], "control: the next day is scanned");
 });
