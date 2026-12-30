@@ -65,10 +65,10 @@ const shaped = (pr: number): Row[] => [
   row(pr, "sweep.repeat_escalated", { disposition: "blocked-fixable", streak: 50 }),
 ];
 /** The shaped rows, and a plain row for each spent step that has none: a new spent step needs no edit here. */
-const spent = (pr: number): Row[] => {
+const spent = (pr: number, steps: Iterable<string> = MERGED_PR_SPENT_STEPS): Row[] => {
   const rows = shaped(pr);
   const have = new Set(rows.map(each => each.step));
-  return [...rows, ...[...MERGED_PR_SPENT_STEPS].filter(step => !have.has(step)).map(step => row(pr, step, { pr_url: url(pr) }))];
+  return [...rows, ...[...steps].filter(step => !have.has(step)).map(step => row(pr, step, { pr_url: url(pr) }))];
 };
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });
@@ -95,6 +95,12 @@ const answers = (rows: Row[], pr: number) => {
     rejudge: armedRatchetRejudgeTargets([view], rows, MAIN).length, reviewRuns: [...reviewAttemptRunIndex(rows).get(`attempt-${pr}`) ?? []],
   };
 };
+
+test("a new spent step gets a plain fixture row that names its pull request, and a shaped step keeps its one row", () => {
+  const rows = spent(1, [...MERGED_PR_SPENT_STEPS, "invented.step"]);
+  assert.deepEqual(rows.filter(each => each.step === "invented.step").map(each => [each.pr_number, each.pr_url]), [[1, url(1)]]);
+  assert.equal(new Set(rows.map(each => each.step)).size, rows.length, "no step has two rows");
+});
 
 test("W1-T18004 criterion 1: a merged pull request's spent rows leave the live file and the archive holds them", t => {
   const rows = [
