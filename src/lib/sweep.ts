@@ -11401,12 +11401,11 @@ export type SecondCancellationFinding =
   | { alarm: true; kind: Extract<CancelledCheckEscalationKind, "cancelled-twice" | "rerun-unconfirmed">; reason: string }
   | { alarm: false; reason: string };
 
-/** W1-T19416 — "a re-run was asked for" and "the newest result read is CANCELLED" are not two cancellations: the result may be the
- *  one the re-run answered. `attempts` is every attempt on the head, undefined when unreadable. A newest attempt that is not cancelled
- *  opens nothing. A cancelled attempt later than the job the re-run was asked for alarms at once: a second cancellation when an earlier
- *  attempt of the same producer was cancelled too, else a re-run that ended without a result. Anything else waits
- *  {@link RERUN_RESULT_WAIT_MS} from the request, then alarms and says what is missing; no readable request time is a wait that is over.
- *  Two entries that started at the same instant are one attempt, listed again under a new job id. */
+/** W1-T19416: a re-run request and its cancelled result may describe one cancellation. `attempts` covers the head;
+ * undefined means unreadable. A non-cancelled newest attempt opens nothing. Cancellation after the requested job
+ * alarms immediately: cancelled-twice if an earlier same-producer attempt cancelled, otherwise rerun-unconfirmed.
+ * Other cases wait {@link RERUN_RESULT_WAIT_MS}, then name missing evidence; unreadable request time expires immediately.
+ * Equal start times identify one attempt despite different job ids. */
 export function secondCancellationFinding(
   checkName: string,
   attempts: readonly RollupCheckEntry[] | undefined,
@@ -20575,17 +20574,12 @@ export type LightPassWaitStep = "list_read" | "selection" | "claim_heartbeats" |
   "plan_merge_turn" | "refill" | "final_settle" | "settled";
 export type LightPassProgress = (event: { readonly step: LightPassWaitStep; readonly prNumber?: number }) => void;
 
-/** W1-T17033 — the progress callback of the light pass started inside {@link withLightPassProgress}. A context, not an
- *  argument: the daemon's wiring wraps `sweepLight` in hooks that forward the scope alone (the retirement guard in
- *  src/cli/commands/daemon.ts), and a context reaches the pass through every one of them. */
+/** W1-T17033: context carries light-pass progress through daemon.ts retirement hooks that forward only scope
+ * to `sweepLight`; an argument would be lost. See {@link withLightPassProgress}. */
 const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
 
-/**
- * BACKSTOP (W1-T19778): a light pass waits this long for one pull request's walk and then goes on without it. In the 24 h
- * before the walk that never settled, 1,794 passes took 38 s at the median, 111 s at p90 and 383 s at most (2026-12-28),
- * so this is three times the longest. Nothing that works is stopped: an effect that runs is waited for, and the next
- * pass walks the pull request again.
- */
+/** BACKSTOP (W1-T19778): bound each light-pass PR walk; retry it next pass. Await any running effect.
+ * The 2026-12-28 prior-day maximum was 383 s; this allowance exceeds three times that maximum. */
 export const LIGHT_PASS_WALK_LIMIT_MS = 20 * 60_000;
 /** The row a pass writes for each pull request it goes on without. */
 export const WALK_LEFT_BEHIND_STEP = "sweep.light_pass.walk_left_behind";
