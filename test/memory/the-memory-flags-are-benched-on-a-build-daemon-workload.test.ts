@@ -7,9 +7,10 @@ import { gzipSync } from 'node:zlib';
 import { benchmark, arms, summarize, armEnvironment, type Run } from '#scripts/the-memory-flags-are-benched-on-a-build-daemon-workload.mjs';
 import { requiresLinux } from '#test/helpers/host-requirement.js';
 import { REPO_ROOT } from '#test/helpers/repo-root.js';
+import { RMD_TMP_PREFIX } from '#src/lib/tmp.js';
 
 test('test/memory/the-memory-flags-are-benched-on-a-build-daemon-workload.test.ts: four rotated arms measure the real compiler, ledger union and worker burst', { skip: requiresLinux('samples benchmark children through procfs') }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'memory-flags-bench-'));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}memory-flags-bench-`));
   try {
     writeFileSync(join(dir, 'tiny.ts'), 'export const value: number = 42;');
     writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { noEmit: true, types: [], skipLibCheck: true }, files: ['tiny.ts'] }));
