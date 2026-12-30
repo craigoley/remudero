@@ -35,6 +35,7 @@
 # lacked localhost.
 # R164: W1-T19888 (#25581) and W1-T20019 (#25608) could not finish suites that need localhost, and W1-T20000 (#25585) measured source size
 # against a stale origin/main because its Git metadata is read-only.
+# R165: W1-T14054's fix round (#25651) had no shell, so it left its focused test file and the census precheck for a later rung.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

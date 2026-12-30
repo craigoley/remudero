@@ -21,6 +21,8 @@
 # R163: W1-T19902's fix round (#25478) asks for a scope amendment covering one test file, then a second review of the unchanged head.
 # R164: W1-T12030 (#25605) must wire its new gate through package.json and a workflow, both outside its scope. Fix rounds on
 # W1-T12039 (#25588), W1-T11155 (#25595), W1-T19888 (#25581) and W1-T11966 (#25638) each ask for an amendment covering a test file.
+# R165: W1-T13760 (#25654) needs an amendment adding test/workspace-retirement-safety.test.ts, whose installer assertion contradicts its
+# criterion 2, and W1-T19991 (#25670) needs the MASTER-PLAN index line for the record it settles.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
