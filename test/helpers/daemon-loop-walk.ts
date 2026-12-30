@@ -20,11 +20,12 @@ export interface Fn {
 interface SyntaxNode {
   type?: string;
   span?: { start: number; end: number };
-  value?: string;
+  value?: string | SyntaxNode;
   ctxt?: number;
   id?: SyntaxNode;
   init?: SyntaxNode;
   key?: SyntaxNode;
+  left?: SyntaxNode;
   pat?: SyntaxNode;
   property?: SyntaxNode;
   properties?: SyntaxNode[];
@@ -40,9 +41,9 @@ function referenceText(source: string): string {
   const identifiers: SyntaxNode[] = [];
   const localBindings = new Map<number, Set<string>>();
   function localBinding(id: SyntaxNode | undefined): void {
-    if (id?.type !== "Identifier" || id.ctxt === undefined) return;
+    if (id?.type !== "Identifier" || id.ctxt === undefined || typeof id.value !== "string") return;
     const bindings = localBindings.get(id.ctxt) ?? new Set<string>();
-    bindings.add(id.value!);
+    bindings.add(id.value);
     localBindings.set(id.ctxt, bindings);
   }
   function visit(value: unknown, typeOnly = false): void {
@@ -68,6 +69,10 @@ function referenceText(source: string): string {
         (node.init?.type === "Identifier" || node.init?.type === "MemberExpression")) {
       for (const property of node.id.properties ?? []) {
         if (property.type === "AssignmentPatternProperty") localBinding(property.key);
+        if (property.type === "KeyValuePatternProperty" && typeof property.value === "object") {
+          const binding = property.value;
+          localBinding(binding.type === "AssignmentPattern" ? binding.left : binding);
+        }
       }
     }
     if (node.type === "Parameter") localBinding(node.pat);
@@ -80,7 +85,7 @@ function referenceText(source: string): string {
   }
   visit(tree);
   for (const id of identifiers) {
-    if (localBindings.get(id.ctxt!)?.has(id.value!)) omitted.add(id);
+    if (typeof id.value === "string" && localBindings.get(id.ctxt!)?.has(id.value)) omitted.add(id);
   }
   const bytes = Buffer.from(source);
   let position = 0;

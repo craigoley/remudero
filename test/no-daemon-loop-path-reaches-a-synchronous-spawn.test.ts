@@ -234,7 +234,9 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // daemonCommand > buildSweepHook > sweepCommandHost > checkMergedRiskStops > liveReviewFollowUpFilingPorts
   // > landFeedbackStatusContent > landContent > syncPreflightOf > planPrPreflightAtCommit > planPrPreflight
   // > defaultPreflightChecks > runInTree. The rewrite supplies stateRoot and queues at runtime.
-  // Auto-triage also reaches landFeedbackStatusContent through publishTriageInPlanDestination.
+  // daemonCommand > daemonCommandHost > buildAutoTriageDaemonHooks > triageCommand > triageCommandLocked
+  // > publishTriageInPlanDestination calls landFeedbackStatusContent without stateRoot for a public entry
+  // whose proposal stays in the plan destination.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1004,6 +1006,8 @@ test("W1-T9736: a property sharing a sync function name is not loop reach", () =
     "type Result = ReturnType<typeof syncThing>;",
     'const label = "réécriture"; deps.syncThing();',
     "const { syncThing } = deps; const run = syncThing ?? runAsync;",
+    "const { run: syncThing } = deps; syncThing();",
+    "const { run: syncThing = runAsync } = deps; syncThing();",
   ]) {
     assert.ok(!loopReachable([{ name: "caller", file: "caller.ts", body }, SYNC_PROPERTY_FIXTURE], "caller").has("syncThing"), body);
   }
@@ -1016,6 +1020,8 @@ test("W1-T9736: a value-position name and a bare call still reach", () => {
     "syncThing();",
     "const run = deps.syncThing ?? syncThing;",
     "const { run = syncThing } = deps;",
+    "const { run: delegated = syncThing } = deps; delegated();",
+    "function nested() { const { run: syncThing } = deps; syncThing(); } syncThing();",
     "const run = deps[syncThing];",
     "const run = ready ? syncThing : runAsync;",
     'const callable = typeof syncThing === "function";',
