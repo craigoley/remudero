@@ -311,6 +311,10 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
     "  `ALREADY_SATISFIED: <the PR number or url that already merged and satisfies this task>`.",
     `  That PR must actually be MERGED and its body must carry \`Remudero-Task: ${taskId}\` for`,
     "  THIS task, or the claim is refused and treated as if you had opened no PR at all.",
+    "  If another task's merged pull request already holds every claim in the code on origin/main,",
+    "  change nothing: refuse each criterion as `premise-rotted` in the REFUSED report block, naming",
+    "  that pull request and the file and line that hold the behaviour. A missing named test alone",
+    "  does not mean the work is missing. If even one claim is missing or only partly there, build it.",
     // The QUESTION contract parseQuestion (worker.ts) reads and run-task.ts logs without blocking.
     "- A fact you cannot settle from the repo, and that is not worth a DECISION_REQUEST: look it up",
     "  first; if it is still unknown, state it as three lines and proceed on the assumption —",
