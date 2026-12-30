@@ -40,6 +40,6 @@
 # seventh time. No merge for the task is on this base yet. The falsifier does not match.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
-status: open
-falsifier: 'grep: retryOnNoObservation in src/lib/containment.ts'
+status: adopted
+falsifier: 'grep: state === "probe-never-ran" in src/lib/containment.ts'
 source: 'R27 mint; arm (i) shipped differently as #8334 (W1-T5005)'
