@@ -14,6 +14,8 @@
 # commit can remove them': a remedy no worker commit can reach (rule 23).
 # R161: W1-T18187 (#25372) asks for a ruling on whether the machine filing judge may act on ops-held records;
 # W1-T18235 (#25367) and W1-T8266 (#25389) each ask someone else to correct a sentence in their own PR body.
+# R162: W1-T19937 can finish only in an authorized host session that can read the newest Azure export. W1-T19826, W1-T19653,
+# W1-T18881, W1-T19831 and W1-T19655 each ask someone else to correct their own PR body.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open

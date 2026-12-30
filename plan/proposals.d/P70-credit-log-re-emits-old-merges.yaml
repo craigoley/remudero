@@ -25,6 +25,8 @@
 # The run verdict column reads merged x19 after R156's zero. No writer change is named (DR-18(i)); the falsifier does not match.
 # R160: the 12:06:47Z marker precedes R159's 20:26Z run, so the union re-emits R159's whole 18:05:16Z batch (70 rows) and
 # its 20 gate-side ships: 90 of 103 repeat, all 23 Merged-since-marker rows among them; 13 are new. No writer change (DR-18(i)).
+# R162: the 15:34Z marker precedes a ledger-credit batch stamped 15:56:17Z, so 30 of 95 union ships repeat R161's entry; 65 are
+# new, all 44 Merged-since-marker rows among them. No writer change (DR-18(i)); the falsifier does not match.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

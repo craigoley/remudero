@@ -26,6 +26,7 @@
 # ship list; three RETRO runs are refused against #18670 and two TRIAGE runs against #11574 again.
 # R161: R160's plan-sync #25252 merged 2026-12-29T00:52Z in no ship list, and RETRO-1798542763223 is refused against
 # #18670.
+# R162: R161's plan-sync #25421 merged 2026-12-29T17:55Z in no ship list, and RETRO-1798559312732 is refused against #18670.
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open
