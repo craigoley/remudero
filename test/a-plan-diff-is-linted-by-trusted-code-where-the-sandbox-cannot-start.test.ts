@@ -18,6 +18,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planPrPreflight, planPrPreflightAllows, planPrPreflightAsync, type PlanPrPreflightResult } from "#src/lib/plan-pr-emitter.js";
 import { worktreeAdd } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -138,15 +139,15 @@ function fixture(t: TestContext, { real = false, canned }: { real?: boolean; can
 }
 
 /** Pushes through the leaf, answering what the gate printed and what the push threw. */
-const pushThroughLeaf = (wt: string): { stderr: string; error?: unknown } =>
+const pushThroughLeaf = (wt: string): Promise<{ stderr: string; error?: unknown }> =>
   capturing(() => withLiveWritesAllowed(() => push.gitPushRunBranch(wt)));
 
-function capturing<T>(run: () => T): { stderr: string; error?: unknown; value?: T } {
+async function capturing<T>(run: () => T | Promise<T>): Promise<{ stderr: string; error?: unknown; value?: T }> {
   const write = process.stderr.write;
   let stderr = "", error: unknown, value: T | undefined;
   process.stderr.write = ((chunk: unknown) => { stderr += String(chunk); return true; }) as typeof process.stderr.write;
   try {
-    value = run();
+    value = await run();
   } catch (cause) {
     error = cause;
   } finally {
@@ -155,10 +156,10 @@ function capturing<T>(run: () => T): { stderr: string; error?: unknown; value?: 
   return { stderr, error, value };
 }
 
-test(`${TITLE}: two deterministic proof errors in a plan-only shard are found by gate-root code and refuse the push`, (t) => {
+test(`${TITLE}: two deterministic proof errors in a plan-only shard are found by gate-root code and refuse the push`, async (t) => {
   const f = fixture(t);
   const head = f.commit({ "plan/tasks.d/W9-T1-x.yaml": TWO_ERRORS });
-  const { stderr, error } = pushThroughLeaf(f.wt);
+  const { stderr, error } = await pushThroughLeaf(f.wt);
   assert.ok(error instanceof push.PushFailedError, stderr);
   assert.match(stderr, /the plan lint CI runs on this diff REFUSES it/);
   assert.match(stderr, /the doc says hello/);
@@ -188,10 +189,10 @@ test(`${TITLE}: two deterministic proof errors in a plan-only shard are found by
   );
 });
 
-test(`${TITLE}: a clean plan-only candidate pushes, with a pass row for its own trees`, (t) => {
+test(`${TITLE}: a clean plan-only candidate pushes, with a pass row for its own trees`, async (t) => {
   const f = fixture(t);
   const head = f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN });
-  const { stderr, error } = pushThroughLeaf(f.wt);
+  const { stderr, error } = await pushThroughLeaf(f.wt);
   assert.equal(error, undefined, stderr);
   assert.equal(f.published(), head);
   assert.equal(f.starts().length, 1);
@@ -206,10 +207,10 @@ for (const [name, reason, arrange] of [
     return f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN });
   }],
 ] as const) {
-  test(`${TITLE}: ${name} gets no trusted result and is held unpublished with one row`, (t) => {
+  test(`${TITLE}: ${name} gets no trusted result and is held unpublished with one row`, async (t) => {
     const f = fixture(t);
     const head = arrange(f);
-    const { stderr, error } = pushThroughLeaf(f.wt);
+    const { stderr, error } = await pushThroughLeaf(f.wt);
     assert.match(String((error as Error | undefined)?.message), /refused this push \(exit 3\)/, stderr);
     assert.match(stderr, reason);
     assert.doesNotMatch(stderr, /pre-push REFUSED/);
@@ -224,10 +225,10 @@ for (const [name, reason, arrange] of [
   });
 }
 
-test("W1-T11763: a push with no plan change starts no lint and writes no row", (t) => {
+test("W1-T11763: a push with no plan change starts no lint and writes no row", async (t) => {
   const f = fixture(t);
   const head = f.commit({ "src/x.ts": "export {};\n" }, "feat: a source change");
-  const { stderr, error } = pushThroughLeaf(f.wt);
+  const { stderr, error } = await pushThroughLeaf(f.wt);
   assert.equal(error, undefined, stderr);
   assert.equal(f.published(), head);
   assert.doesNotMatch(stderr, /plan lint HELD|plan lint —/);
@@ -239,75 +240,77 @@ test("W1-T11763: the route answers for the pushed commit, and an answer the lint
   const f = fixture(t);
   const probe = () => ({ mode: "unsandboxed" as const, reason: "fixture" });
   const input = { tree: f.wt, gateRoot: f.gate.dir, probe };
-  const seen: string[] = [];
+  const seen: string[] = [], cuts: string[] = [], origins: string[] = [];
   const answering = (status: number | null, output: string, extra = {}): push.PlanLintRun => (argv) => {
     const data = argv[argv.indexOf("--repo-root") + 1]!;
+    if (data !== f.wt) {
+      cuts.push(data);
+      origins.push(f.git("-C", data, "remote", "get-url", "origin"));
+    }
     seen.push(data === f.wt ? "checkout" : readFileSync(join(data, "plan/tasks.d/W9-T1-x.yaml"), "utf8"));
     return { status, output, ...extra };
   };
   const pass = answering(0, CLEAN_OUTPUT);
   const head = f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN });
-  assert.equal(push.trustedPlanLintOverCandidate(input, pass).kind, "pass");
-  assert.equal(push.trustedPlanLintOverCandidate({ ...input, probe: () => ({ mode: "bwrap", binary: "bwrap" }) }, pass).kind, "sandbox");
+  assert.equal((await push.trustedPlanLintOverCandidate(input, pass)).kind, "pass");
+  assert.equal((await push.trustedPlanLintOverCandidate({ ...input, probe: () => ({ mode: "bwrap", binary: "bwrap" }) }, pass)).kind, "sandbox");
 
   writeFileSync(join(f.wt, "plan/tasks.d/W9-T1-x.yaml"), "uncommitted\n");
-  assert.equal(push.trustedPlanLintOverCandidate({ ...input, candidate: head }, pass).kind, "pass");
+  assert.equal((await push.trustedPlanLintOverCandidate({ ...input, candidate: head }, pass)).kind, "pass");
   assert.deepEqual(seen, ["checkout", CLEAN], "a dirty checkout is not the candidate: its commit is cut and read");
-  assert.equal(f.git("worktree", "list").split("\n").length, 2, "the cut tree is removed");
-  assert.equal(push.trustedPlanLintOverCandidate(input, (argv, o) => {
-    f.git("worktree", "remove", "--force", argv[argv.indexOf("--repo-root") + 1]!);
-    return { ...pass(["--repo-root", f.wt], o) };
-  }).kind, "pass", "a cut tree that is already gone does not replace the answer");
+  assert.equal(f.git("worktree", "list").split("\n").length, 2, "the cut leaves no worktree registered");
+  assert.equal(existsSync(cuts[0]!), false, "the cut is removed");
+  assert.equal(origins[0], f.git("remote", "get-url", "origin"), "the cut names the same repository");
 
   const reasonOf = (r: push.TrustedPlanLint): string => (r.kind === "held" ? r.evidence.reason! : r.kind);
-  assert.match(reasonOf(push.trustedPlanLintOverCandidate(input, answering(1, "Error: boom"))), /exited 1 with no summary: Error: boom/);
-  assert.match(reasonOf(push.trustedPlanLintOverCandidate(input, answering(1, CLEAN_OUTPUT))), /no violation it could name/);
-  assert.match(reasonOf(push.trustedPlanLintOverCandidate(input, () => { throw new Error("spawn refused"); })), /could not run: spawn refused/);
-  assert.match(reasonOf(push.trustedPlanLintOverCandidate({ ...input, candidate: "no-such-ref" }, pass)), /could not be read/);
-  assert.equal(push.trustedPlanLintOverCandidate(input, answering(null, "", { timedOutMs: 5 })).kind, "timed_out");
-  assert.equal((await push.trustedPlanLintOverCandidateAsync(input, async (argv, o) => pass(argv, o))).kind, "pass");
+  assert.match(reasonOf(await push.trustedPlanLintOverCandidate(input, answering(1, "Error: boom"))), /exited 1 with no summary: Error: boom/);
+  assert.match(reasonOf(await push.trustedPlanLintOverCandidate(input, answering(1, CLEAN_OUTPUT))), /no violation it could name/);
+  assert.match(reasonOf(await push.trustedPlanLintOverCandidate(input, () => { throw new Error("spawn refused"); })), /could not run: spawn refused/);
+  assert.match(reasonOf(await push.trustedPlanLintOverCandidate({ ...input, candidate: "no-such-ref" }, pass)), /could not be read/);
+  assert.equal((await push.trustedPlanLintOverCandidate(input, answering(null, "", { timedOutMs: 5 }))).kind, "timed_out");
+  assert.equal((await push.trustedPlanLintOverCandidate(input, async (argv, o) => pass(argv, o))).kind, "pass");
 
   f.commit({ "docs/a.md": "x\n" }, "docs: merged elsewhere (#4242)");
   f.git("reset", "-q", "--hard", head);
   f.commit({ "plan/tasks.d/W9-T1-x.yaml": `${CLEAN}# edited\n` }, "docs(plan): already merged (#4242)");
-  assert.match(reasonOf(push.trustedPlanLintOverCandidate(input, pass)), /run `git fetch origin` and push again/);
+  assert.match(reasonOf(await push.trustedPlanLintOverCandidate(input, pass)), /run `git fetch origin` and push again/);
 });
 
-test("W1-T11763: the hook's lint answers 1 for a finding and 3 for a hold, and a row it cannot write is printed", (t) => {
+test("W1-T11763: the hook's lint answers 1 for a finding and 3 for a hold, and a row it cannot write is printed", async (t) => {
   const f = fixture(t, { canned: "\u2717 W9-T1: 1 violation(s)\n    [proof-dialect] a bare title\n### rmd lint-plan: 1 task(s) checked, 1 failing" });
   const lint = (stdin: string) => capturing(() => push.prePushPlanLint(stdin, { gateRoot: f.gate.dir, tree: f.wt }));
   const pushOf = (sha: string) => `refs/heads/${f.branch} ${sha} refs/heads/${f.branch} ${"0".repeat(40)}\n`;
   const plan = f.commit({ "plan/tasks.d/W9-T1-x.yaml": TWO_ERRORS });
-  const red = lint(pushOf(plan));
+  const red = await lint(pushOf(plan));
   assert.equal(red.value, 1, red.stderr);
   assert.match(red.stderr, /\[proof-dialect\] a bare title/);
 
   const mixed = f.commit({ "src/x.ts": "export {};\n" });
-  const held = lint("");
+  const held = await lint("");
   assert.equal(held.value, push.PLAN_LINT_HELD_EXIT, held.stderr);
   assert.match(held.stderr, new RegExp(`plan lint HELD ${f.branch} at ${mixed}`));
-  assert.equal(lint(pushOf(mixed) + pushOf(plan)).value, 1, "a finding on one branch outranks a hold on another");
+  assert.equal((await lint(pushOf(mixed) + pushOf(plan))).value, 1, "a finding on one branch outranks a hold on another");
   assert.deepEqual(f.rows().map((r) => r.step), ["plan_pr.lint_verdict", "plan_pr.lint_held", "plan_pr.lint_held", "plan_pr.lint_verdict"]);
 
   writeFileSync(join(f.root, "home/.config/remudero/config.json"), "not json");
-  const unwritten = lint(pushOf(mixed));
+  const unwritten = await lint(pushOf(mixed));
   assert.equal(unwritten.value, push.PLAN_LINT_HELD_EXIT, "the hold does not depend on its row");
   assert.match(unwritten.stderr, /no state root for its ledger rows/);
   assert.match(unwritten.stderr, new RegExp(`plan_pr\\.lint_held could not be ledgered.*"candidate_sha":"${mixed}"`));
   assert.equal(f.rows().length, 4);
 });
 
-test("W1-T11763: the awaited probe leaves the lint to the sandbox where bwrap starts", { skip: process.platform !== "linux" && "bwrap is Linux-only" }, async (t) => {
+test("W1-T11763: the awaited probe leaves the lint to the sandbox where bwrap starts", { skip: requiresLinux("only Linux asks bwrap whether it starts") }, async (t) => {
   const f = fixture(t);
   f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN });
   const input = { tree: f.wt, gateRoot: f.gate.dir };
   const pass = async () => ({ status: 0, output: CLEAN_OUTPUT });
-  assert.equal((await push.trustedPlanLintOverCandidateAsync(input, pass)).kind, "pass", "control: this bwrap cannot start");
+  assert.equal((await push.trustedPlanLintOverCandidate(input, pass)).kind, "pass", "control: this bwrap cannot start");
   writeFileSync(join(f.root, "bin/bwrap"), "#!/bin/sh\nexit 0\n");
-  assert.equal((await push.trustedPlanLintOverCandidateAsync(input, pass)).kind, "sandbox");
+  assert.equal((await push.trustedPlanLintOverCandidate(input, pass)).kind, "sandbox");
 });
 
-test("W1-T11763: a repository whose main carries no plan lint has none to match, and keeps its own route", (t) => {
+test("W1-T11763: a repository whose main carries no plan lint has none to match, and keeps its own route", async (t) => {
   const repo = gitRepo({ scope: t, kind: "t11763-foreign" });
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
   put(join(repo.dir, "plan/x.yaml"), "x: 1\n");
@@ -315,10 +318,10 @@ test("W1-T11763: a repository whose main carries no plan lint has none to match,
   repo.git("commit", "-q", "-m", "docs: plan");
   const probe = () => ({ mode: "unavailable" as const, reason: "fixture" });
   const neverRun: push.PlanLintRun = () => assert.fail("no lint runs");
-  assert.deepEqual(push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: true });
-  assert.deepEqual(push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: false });
+  assert.deepEqual(await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: true });
+  assert.deepEqual(await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: false });
   repo.git("update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal(push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun).kind, "foreign");
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "foreign");
 });
 
 test("W1-T11763 criterion 2: the plan-PR preflight's lint step takes the trusted route, and criterion 3: a held check is ledgered and refuses the push", async (t) => {
@@ -346,6 +349,16 @@ test("W1-T11763 criterion 2: the plan-PR preflight's lint step takes the trusted
   assert.equal(stopped.allowed, false);
   assert.deepEqual(stopped.rows.map((r) => [r.step, r.owner, r.base_sha, r.candidate_sha, r.wake]),
     [["plan_pr.lint_held", "fixture-lane", f.base, mixed, push.PLAN_LINT_WAKE]]);
+
+  const unanswered = (vars: Record<string, string>, budgetMs: number) => {
+    const saved = process.env.NODE_OPTIONS;
+    Object.assign(process.env, vars);
+    try { return planPrPreflight(input, { ...only, budgetMs: () => budgetMs }); }
+    finally { if (saved === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = saved; }
+  };
+  const dead = unanswered({ NODE_OPTIONS: "--require /nonexistent/preload.cjs" }, 600_000);
+  assert.match(String(dead.timedOut?.[0]?.heldLint?.reason), /own process gave no answer \(exit 1\)/);
+  assert.match(String(unanswered({}, 1).timedOut?.[0]?.firstLine), /timed out after 1 ms/);
 
   // A lane with no log of its own still leaves the row, in the ledger.
   assert.equal(planPrPreflightAllows(held, { lane: "fixture-lane", branch: f.branch }), false);

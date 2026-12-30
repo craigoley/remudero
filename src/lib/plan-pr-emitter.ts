@@ -19,7 +19,7 @@ import { childEntryArgv } from "./child-entry-argv.js";
 import { withoutOneMovedFromLine, type AcceptanceCriterion } from "./plan.js";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
 } from "node:fs";
@@ -31,7 +31,7 @@ import { readFileIfExists } from "./fs-race-safe.js";
 import { resolvePlanDestination } from "./plan-destination.js";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, wrappedGrepPattern } from "./review.js";
+import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, wrappedGrepPattern } from "./review.js";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { emDashSeparatedProof, refuseNonDiscriminatingCriteria } from "./body-repair.js";
 import {
@@ -49,7 +49,7 @@ import { isTaskShardName } from "./task-shard-name.js";
 import { budgetedSpawn, inTreeCheckBudgetMs, killBudgetLeftovers, waitForProcessGroupExit } from "./in-tree-budget.js";
 import { isDialectGrepProof } from "./proof-base-stale.js";
 import {
-  ledgerPlanLint, PLAN_LINT_VERDICT_STEP, trustedPlanLintOverCandidate, trustedPlanLintOverCandidateAsync, type PlanLintEvidence, type TrustedPlanLint,
+  ledgerPlanLint, PLAN_LINT_VERDICT_STEP, PLAN_LINT_WAKE, trustedPlanLintOverCandidate, type PlanLintEvidence, type TrustedPlanLint,
 } from "./git-push.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { lowPriorityCommand, testRunArgv } from "./test-slot.js";
@@ -1048,6 +1048,24 @@ function trustedLintReading(cwd: string, lint: TrustedPlanLint): PlanPrPreflight
   if (lint.kind === "held") return { status: null, output: "", lint: evidence, couldNotRun: `held unpublished: ${evidence.reason}` };
   return { status: lint.kind === "pass" ? 0 : 1, output: lint.lines.join("\n").replaceAll(cwd, "."), lint: evidence };
 }
+/** {@link trustedPlanLintOverCandidate} for the sync preflight: one child of this harness asks it, so the caller gains no
+ *  blocking git call. A child that gives no answer is a hold, as every other missing lint verdict is. */
+const TRUSTED_LINT_SCRIPT = `const [url, tree, gateRoot] = process.argv.slice(1);
+const p = await import(url);
+console.log("\\n" + JSON.stringify(await p.trustedPlanLintOverCandidate({ tree, gateRoot }, p.runPlanLintChild)));`;
+function trustedLintInChild(cwd: string, budgetMs: number): TrustedPlanLint {
+  // A tree with neither the linter nor its entry is another repository's: the child's answer would be the same.
+  if (!["src/lib/task-linter.ts", RUN_TASK_ENTRY].some((path) => existsSync(join(cwd, path)))) return { kind: "foreign", planChanged: true };
+  if (probeProofSandbox().mode === "bwrap") return { kind: "sandbox" };
+  const entry = "src/lib/git-push.ts";
+  const child = runInTree(HARNESS_ROOT, entry, ["--import", "tsx", "--input-type=module", "-e", TRUSTED_LINT_SCRIPT, "--",
+    pathToFileURL(join(HARNESS_ROOT, entry)).href, cwd, HARNESS_ROOT], budgetMs);
+  if (child.timedOutMs !== undefined) return { kind: "timed_out", timedOutMs: child.timedOutMs };
+  const answer = child.output.split("\n").find((line) => line.startsWith('{"kind":'));
+  if (child.status === 0 && answer !== undefined) return JSON.parse(answer) as TrustedPlanLint;
+  const reason = `the trusted lint's own process gave no answer (exit ${child.status}): ${outputLines(child.output).at(-1) ?? "it printed nothing"}`;
+  return { kind: "held", lines: [], evidence: { route: "held", outcome: "held", base_sha: null, candidate_sha: null, candidate_tree: null, gate_root_sha: null, reason, wake: PLAN_LINT_WAKE } };
+}
 /** The four checks that shell out inside `cwd` (`checkProof` answers check-proof's exit), sync and awaited, budgeted. */
 const defaultPreflightChecks = {
   lintPlan: (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): PlanPrPreflightReading => {
@@ -1060,7 +1078,7 @@ const defaultPreflightChecks = {
       }
     }
     if (codeRoot === undefined) {
-      const lint = trustedPlanLintOverCandidate({ tree: cwd, gateRoot: HARNESS_ROOT }, (argv, o) => runInTree(o.cwd, RUN_TASK_ENTRY, argv, budgetMs, undefined, o.env));
+      const lint = trustedLintInChild(cwd, budgetMs);
       return trustedLintReading(cwd, lint) ?? runInTree(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     }
     const launch = codeRootLint(cwd, codeRoot); return runInTree(cwd, launch.entry, launch.args, budgetMs);
@@ -1098,7 +1116,7 @@ const defaultPreflightChecksAsync = {
       }
     }
     if (codeRoot === undefined) {
-      const lint = await trustedPlanLintOverCandidateAsync({ tree: cwd, gateRoot: HARNESS_ROOT }, (argv, o) => runInTreeAsync(o.cwd, RUN_TASK_ENTRY, argv, budgetMs, undefined, o.env));
+      const lint = await trustedPlanLintOverCandidate({ tree: cwd, gateRoot: HARNESS_ROOT }, (argv, o) => runInTreeAsync(o.cwd, RUN_TASK_ENTRY, argv, budgetMs, undefined, o.env));
       return trustedLintReading(cwd, lint) ?? runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
     }
     const launch = codeRootLint(cwd, codeRoot); return runInTreeAsync(cwd, launch.entry, launch.args, budgetMs);

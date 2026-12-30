@@ -18,6 +18,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { decideHeadWrite, headWriteHeldByReview, headWriteHoldMessage, liveHeadHolds, type HeadWriteHold } from "./branch-update.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import {
   probeProofSandbox, PROOF_SANDBOX_BINARY, proofChildEnv, proofSandboxArgv, ProofSandboxUnavailableError, type ProofSandboxStatus,
@@ -1183,9 +1184,8 @@ export type TrustedPlanLint =
 
 /** One finished lint child, in the shape plan-pr-emitter's in-tree runners already answer. */
 export interface PlanLintChild { status: number | null; output: string; timedOutMs?: number }
-export type PlanLintRun = (argv: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => PlanLintChild;
-export type PlanLintRunAsync = (argv: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => Promise<PlanLintChild>;
-export interface TrustedPlanLintInput { tree: string; candidate?: string; gateRoot?: string; probe?: () => ProofSandboxStatus }
+export type PlanLintRun = (argv: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => PlanLintChild | Promise<PlanLintChild>;
+export interface TrustedPlanLintInput { tree: string; candidate?: string; gateRoot: string; probe?: () => ProofSandboxStatus }
 
 export const PLAN_LINT_WAKE = "the proof sandbox probe reads bwrap on this host, or the gate root's plan lint matches the candidate's merge base";
 const LINTER_PATH = "src/lib/task-linter.ts";
@@ -1194,6 +1194,7 @@ const isLintScript = (path: string): boolean => path.startsWith("scripts/lint-pl
 /** The line the lint prints when it has judged the tasks; an exit code without it is no verdict. */
 const LINT_SUMMARY = "task(s) checked";
 const PLAN_LINT_GIT = { maxBuffer: 1 << 28 };
+const PLAN_LINT_CLONE_MS = 120_000;
 
 /** The `lint-plan` verb's own path in run-task.ts: `lintPlanCommand` and the functions of that file it calls. The rest
  *  of the file changes several times a day and does not judge a plan. Undefined when the verb is not there. */
@@ -1213,17 +1214,17 @@ const lintFastScript = (packageJson: string): string => String((JSON.parse(packa
 
 /** The part of the lint that differs between the gate root's files and the base commit; undefined when none does.
  *  Both sides are read as text, and neither is run. */
-function* planLintDifference(gateRoot: string, base: string, git: (args: string[]) => Steps<string>): Steps<string | undefined> {
+async function planLintDifference(gateRoot: string, base: string, git: (args: string[]) => Promise<string>): Promise<string | undefined> {
   const atBase = (path: string) => git(["show", `${base}:${path}`]);
   const own = (path: string): string => readFileSync(join(gateRoot, path), "utf8");
-  if ((yield* atBase(LINTER_PATH)) !== own(LINTER_PATH)) return LINTER_PATH;
-  const baseScripts = (yield* git(["ls-tree", "--name-only", base, "--", "scripts/"])).split("\n").filter(isLintScript).sort();
+  if ((await atBase(LINTER_PATH)) !== own(LINTER_PATH)) return LINTER_PATH;
+  const baseScripts = (await git(["ls-tree", "--name-only", base, "--", "scripts/"])).split("\n").filter(isLintScript).sort();
   const ownScripts = readdirSync(join(gateRoot, "scripts")).map((name) => `scripts/${name}`).filter(isLintScript).sort();
   if (baseScripts.join("\n") !== ownScripts.join("\n")) return "the set of scripts/lint-plan-*.mjs files";
-  for (const path of baseScripts) if ((yield* atBase(path)) !== own(path)) return path;
-  if (lintFastScript(yield* atBase("package.json")) !== lintFastScript(own("package.json"))) return "package.json's lint-plan:fast";
+  for (const path of baseScripts) if ((await atBase(path)) !== own(path)) return path;
+  if (lintFastScript(await atBase("package.json")) !== lintFastScript(own("package.json"))) return "package.json's lint-plan:fast";
   const verb = lintPlanPathOf(own(LINT_ENTRY));
-  return verb === undefined || lintPlanPathOf(yield* atBase(LINT_ENTRY)) !== verb ? `the lint-plan path of ${LINT_ENTRY}` : undefined;
+  return verb === undefined || lintPlanPathOf(await atBase(LINT_ENTRY)) !== verb ? `the lint-plan path of ${LINT_ENTRY}` : undefined;
 }
 
 interface PlanLintPrecheck {
@@ -1231,34 +1232,29 @@ interface PlanLintPrecheck {
 }
 const firstErrorLine = (error: unknown): string => String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 200);
 
-interface PlanLintIo {
-  probe: () => ProofSandboxStatus | Promise<ProofSandboxStatus>;
-  git: (cwd: string, args: string[]) => string | Promise<string>;
-  run: (argv: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => PlanLintChild | Promise<PlanLintChild>;
-}
-
 /**
  * W1-T11763 — A PLAN DIFF IS LINTED BY TRUSTED CODE WHERE THE PROOF SANDBOX CANNOT START, OR IT IS HELD.
  * The gate root's own `lint-plan` verb reads the candidate as data. Entry, cwd and modules are the gate root's; the env
  * is {@link prePushGateEnv}'s allowlist with a throwaway HOME. The answer counts only when the candidate changes plan
  * data alone and its merge base carries the gate root's lint, so that it is what CI says. Everything else is held.
+ * Every child, the sandbox probe's included, is awaited: the plan-PR preflight asks this on the daemon loop.
  */
-function* trustedPlanLintSteps({ tree, candidate = "HEAD", gateRoot = dirname(harnessHooksDir()) }: TrustedPlanLintInput, io: PlanLintIo): Steps<TrustedPlanLint> {
-  const sandbox = yield* step(io.probe);
+export async function trustedPlanLintOverCandidate({ tree, candidate = "HEAD", gateRoot, probe }: TrustedPlanLintInput, run: PlanLintRun): Promise<TrustedPlanLint> {
+  const sandbox = await (probe ?? probeSandboxAwaited)();
   if (sandbox.mode === "bwrap") return { kind: "sandbox" };
-  const git = function* (args: string[], cwd = tree): Steps<string> { return yield* step(() => io.git(cwd, args)); };
+  const git = (args: string[], cwd = tree): Promise<string> => hostWorktreeGitAsync(cwd, args, PLAN_LINT_GIT);
   const at: Omit<PlanLintEvidence, "route" | "outcome"> = { base_sha: null, candidate_sha: null, candidate_tree: null, gate_root_sha: null };
   const held = (reason: string): TrustedPlanLint => ({
     kind: "held", lines: [], evidence: { route: "held", outcome: "held", ...at, reason: `${reason} (sandbox: ${sandbox.reason})`, wake: PLAN_LINT_WAKE },
   });
   let changed: string[], base: string, sha: string;
   try {
-    at.candidate_sha = sha = (yield* git(["rev-parse", "--verify", `${candidate}^{commit}`])).trim();
-    at.candidate_tree = (yield* git(["rev-parse", `${sha}^{tree}`])).trim();
-    at.base_sha = base = (yield* git(["merge-base", "origin/main", sha])).trim();
-    changed = (yield* git(["diff", "--name-only", "--no-renames", "-z", base, sha])).split("\0").filter(Boolean);
+    at.candidate_sha = sha = (await git(["rev-parse", "--verify", `${candidate}^{commit}`])).trim();
+    at.candidate_tree = (await git(["rev-parse", `${sha}^{tree}`])).trim();
+    at.base_sha = base = (await git(["merge-base", "origin/main", sha])).trim();
+    changed = (await git(["diff", "--name-only", "--no-renames", "-z", base, sha])).split("\0").filter(Boolean);
     const planChanged = changed.some((path) => path.startsWith("plan/"));
-    if ((yield* git(["ls-tree", "--name-only", base, "--", LINTER_PATH])).trim() === "") return { kind: "foreign", planChanged };
+    if ((await git(["ls-tree", "--name-only", base, "--", LINTER_PATH])).trim() === "") return { kind: "foreign", planChanged };
     if (!planChanged) return { kind: "not_needed" };
   } catch (error) {
     // A folder that is no checkout has nothing to publish, and one without the linter has no lint to match.
@@ -1266,30 +1262,33 @@ function* trustedPlanLintSteps({ tree, candidate = "HEAD", gateRoot = dirname(ha
     return held(`the candidate or its merge base with origin/main could not be read: ${firstErrorLine(error)}`);
   }
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-lint-home-`));
-  let cut: string | undefined;
+  const env = { ...prePushGateEnv(), HOME: home, RMD_SELF_SYNC_DONE: "1" };
   try {
-    at.gate_root_sha = (yield* git(["rev-parse", "HEAD"], gateRoot)).trim();
+    at.gate_root_sha = (await git(["rev-parse", "HEAD"], gateRoot)).trim();
     const masterPlan = relative(tree, resolveRepoLayout(tree).masterPlan);
     const other = changed.find((path) => !path.startsWith("plan/") && path !== masterPlan);
     if (other !== undefined) return held(`the candidate also changes ${other}, which is not plan data, so the trusted lint cannot answer for it`);
-    const differs = yield* planLintDifference(gateRoot, base, git);
+    const differs = await planLintDifference(gateRoot, base, git);
     if (differs !== undefined) return held(`the gate root's plan lint is not the merge base's: ${differs} differs`);
-    const subjects = (yield* git(["log", "--format=%s", `${base}..${sha}`])).split("\n").filter(Boolean);
+    const subjects = (await git(["log", "--format=%s", `${base}..${sha}`])).split("\n").filter(Boolean);
     const { lintPlanPrecheckVerdict } = createRequire(import.meta.url)("../../scripts/lint-plan-precheck.mjs") as PlanLintPrecheck;
     let asked = false;
     const before = lintPlanPrecheckVerdict({ changedFiles: changed, subjects, lint: () => (asked = true, { status: 0, output: "" }) });
     if (!asked) return held(`the lint would judge other pull requests' tasks; run \`git fetch origin\` and push again: ${before.lines[0] ?? ""}`);
-    // The lint reads files, so they must be the candidate's: a push may name a commit this checkout does not hold.
+    // The lint reads files, so they must be the candidate's: a push may name a commit this checkout does not hold. That
+    // commit is checked out in a clone that borrows the objects and goes with `home`; the shared .git is not written.
     let data = tree;
-    const clean = (yield* git(["status", "--porcelain", "--untracked-files=all"])).split("\n").every((l) => l === "" || l === "?? node_modules");
-    if (!clean || (yield* git(["rev-parse", "HEAD"])).trim() !== sha) {
-      cut = data = join(home, "tree");
-      yield* git(["worktree", "add", "--detach", "--quiet", cut, sha]);
+    const clean = (await git(["status", "--porcelain", "--untracked-files=all"])).split("\n").every((l) => l === "" || l === "?? node_modules");
+    if (!clean || (await git(["rev-parse", "HEAD"])).trim() !== sha) {
+      data = join(home, "tree");
+      await execFileRouted("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", tree, data], { env, encoding: "utf8", timeout: PLAN_LINT_CLONE_MS });
+      const origin = (await git(["remote", "get-url", "origin"])).trim(); // the lint reads the repository's name from it
+      await git(["remote", "set-url", "origin", origin], data);
+      await git(["checkout", "--quiet", "--detach", sha], data);
     }
     const launch = childEntryArgv(gateRoot, "run-task", LINT_ENTRY,
-      ["lint-plan", "--plan", join(data, "plan", "tasks.yaml"), "--base", base, "--offline", "--repo-root", data]);
-    const env = { ...prePushGateEnv(), HOME: home, RMD_SELF_SYNC_DONE: "1" };
-    const child = yield* step(() => io.run(launch.argv, { cwd: gateRoot, env }));
+      ["lint-plan", "--base", base, "--offline", "--repo-root", data]);
+    const child = await run(launch.argv, { cwd: gateRoot, env });
     if (child.timedOutMs !== undefined) return { kind: "timed_out", timedOutMs: child.timedOutMs };
     const last = child.output.trim().split("\n").at(-1)!.slice(0, 200);
     if (!child.output.includes(LINT_SUMMARY)) return held(`the trusted lint exited ${child.status} with no summary: ${last}`);
@@ -1301,30 +1300,8 @@ function* trustedPlanLintSteps({ tree, candidate = "HEAD", gateRoot = dirname(ha
     // Whatever stopped it, there is no verdict: the candidate is held, and the reason goes into its row.
     return held(`the trusted lint could not run: ${firstErrorLine(error)}`);
   } finally {
-    if (cut !== undefined) {
-      try {
-        yield* git(["worktree", "remove", "--force", "--force", cut]);
-      } catch (error) {
-        // The verdict stands: a tree that stays registered is a warning, and git prunes it once its folder is gone.
-        process.emitWarning(`the plan lint's temporary worktree stays registered: ${firstErrorLine(error)}`);
-      }
-    }
     dropGateHome(home);
   }
-}
-
-/** {@link trustedPlanLintSteps} for a process of its own (the hook, `rmd approve`); `run` starts the lint child. */
-export function trustedPlanLintOverCandidate(input: TrustedPlanLintInput, run: PlanLintRun): TrustedPlanLint {
-  return runStepsSync(trustedPlanLintSteps(input, {
-    run, probe: input.probe ?? probeProofSandbox, git: (cwd, args) => hostWorktreeGit(cwd, args, PLAN_LINT_GIT),
-  }));
-}
-
-/** {@link trustedPlanLintOverCandidate} off the event loop: every child, the sandbox probe's included, is awaited. */
-export async function trustedPlanLintOverCandidateAsync(input: TrustedPlanLintInput, run: PlanLintRunAsync): Promise<TrustedPlanLint> {
-  return runStepsAsync(trustedPlanLintSteps(input, {
-    run, probe: input.probe ?? probeSandboxAwaited, git: (cwd, args) => hostWorktreeGitAsync(cwd, args, PLAN_LINT_GIT),
-  }));
 }
 
 /** probeProofSandbox's own question, awaited: does bwrap start node under the real proof argv? */
@@ -1332,8 +1309,8 @@ async function probeSandboxAwaited(): Promise<ProofSandboxStatus> {
   if (process.platform !== "linux") return { mode: "unsandboxed", reason: `bwrap is Linux-only; this host is ${process.platform}` };
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}proof-sandbox-probe-`));
   try {
-    await execFilePromise(PROOF_SANDBOX_BINARY, [...proofSandboxArgv({ cwd: dir, home: dir }), process.execPath, "-e", ""],
-      { cwd: dir, env: prePushGateEnv(), timeout: 10_000, killSignal: "SIGKILL" });
+    await execFileRouted(PROOF_SANDBOX_BINARY, [...proofSandboxArgv({ cwd: dir, home: dir }), process.execPath, "-e", ""],
+      { cwd: dir, env: prePushGateEnv(), encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
     return { mode: "bwrap", binary: PROOF_SANDBOX_BINARY };
   } catch (error) {
     // A probe that fails for any cause means no sandbox here; the cause is kept in the reason a hold prints.
@@ -1373,21 +1350,22 @@ export function ledgerPlanLint(step: string, extra: Record<string, unknown> = {}
 /** The hook's exit for a held candidate: not 1 (a violation) and not 2 (an unreadable check). */
 export const PLAN_LINT_HELD_EXIT = 3;
 const HOOK_LINT_TIMEOUT_MS = 10 * 60_000;
-const runHookPlanLint: PlanLintRun = (argv, opts) => {
+/** Starts the lint child for a process of its own: the hook, and the sync plan-PR preflight's one child. */
+export const runPlanLintChild = (argv: string[], opts: { cwd: string; env: NodeJS.ProcessEnv }): PlanLintChild => {
   const r = spawnSync(process.execPath, argv, { ...opts, encoding: "utf8", maxBuffer: GATE_MAX_BUFFER, timeout: HOOK_LINT_TIMEOUT_MS, killSignal: "SIGKILL" });
   return { status: r.status, output: `${r.stdout ?? ""}\n${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}` };
 };
 
 /** hooks/pre-push's plan lint on the host path: every branch head the push names is linted by
  *  {@link trustedPlanLintOverCandidate}. Answers the hook's exit: 0, 1 for a finding, {@link PLAN_LINT_HELD_EXIT} for a hold. */
-export function prePushPlanLint(pushLines: string, { gateRoot, tree = process.cwd() }: { gateRoot: string; tree?: string }): number {
+export async function prePushPlanLint(pushLines: string, { gateRoot, tree = process.cwd() }: { gateRoot: string; tree?: string }): Promise<number> {
   const pushed = pushLines.split("\n").map((l) => l.trim().split(/\s+/)).filter((f) => f.length === 4);
   const heads = pushed.filter(([, sha, ref]) => sha !== ZERO_SHA && ref!.startsWith("refs/heads/")).map(([, sha, ref]) => ({ sha: sha!, owner: ref!.slice("refs/heads/".length) }));
   if (pushed.length === 0) heads.push({ sha: "HEAD", owner: hostWorktreeGit(tree, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() });
   const say = (line: string): void => void process.stderr.write(`${line}\n`);
   let exit = 0;
   for (const { sha, owner } of heads) {
-    const lint = trustedPlanLintOverCandidate({ tree, candidate: sha, gateRoot }, runHookPlanLint);
+    const lint = await trustedPlanLintOverCandidate({ tree, candidate: sha, gateRoot }, runPlanLintChild);
     if (lint.kind === "foreign" && lint.planChanged) say("pre-push: plan lint — this repository's main carries no plan lint to match: skipped, NOT passed");
     if (!("evidence" in lint)) continue;
     ledgerPlanLint(lint.kind === "held" ? PLAN_LINT_HELD_STEP : PLAN_LINT_VERDICT_STEP, { owner, branch: owner, ...lint.evidence });
