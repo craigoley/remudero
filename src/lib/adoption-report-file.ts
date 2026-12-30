@@ -2,7 +2,14 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeAtomic } from "./fs-race-safe.js";
-import type { AdoptionMintCadenceResult, AdoptionReportResult } from "./measurement-cadence.js";
+
+/** The two lists, by the verb whose value holds each: what the row counts instead. */
+interface AdoptionReportLists {
+  findings: ReadonlyArray<{ shape: string }>;
+}
+interface AdoptionMintLists {
+  excludedMechanisms: readonly string[];
+}
 
 /** The newest run's full report and mint result, replaced whole by each run. */
 export function adoptionReportPath(stateDir: string): string {
@@ -13,8 +20,8 @@ export function adoptionReportPath(stateDir: string): string {
 export function storeAdoptionReport(
   stateDir: string,
   ts: string,
-  adoptionReport: AdoptionReportResult,
-  adoptionMint: AdoptionMintCadenceResult,
+  adoptionReport: AdoptionReportLists,
+  adoptionMint: AdoptionMintLists,
 ): boolean {
   try {
     writeAtomic(adoptionReportPath(stateDir), `${JSON.stringify({ ts, adoptionReport, adoptionMint })}\n`);
@@ -27,13 +34,13 @@ export function storeAdoptionReport(
 /** The row's form of a stored verb: each list as its count, named as a summary names it, and the findings per shape. */
 export function countedAdoptionValue(key: string, value: unknown): unknown {
   if (key === "adoptionReport") {
-    const { findings, ...rest } = value as AdoptionReportResult;
+    const { findings, ...rest } = value as AdoptionReportLists;
     const findingsByShape: Record<string, number> = {};
     for (const { shape } of findings) findingsByShape[shape] = (findingsByShape[shape] ?? 0) + 1;
     return { ...rest, findingsCount: findings.length, findingsByShape };
   }
   if (key === "adoptionMint") {
-    const { excludedMechanisms, ...rest } = value as AdoptionMintCadenceResult;
+    const { excludedMechanisms, ...rest } = value as AdoptionMintLists;
     return { ...rest, excludedMechanismsCount: excludedMechanisms.length };
   }
   return value;
