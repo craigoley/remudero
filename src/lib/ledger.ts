@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, neededReviewerCalls, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_BOUND_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -1034,7 +1034,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // PR-21708: the record-only run receipt (review-record.ts REVIEW_RECORDED_STEP), which alone tells apart
   // unmarked judge rows from comparison shadows.
   "review.recorded",
-  REVIEW_PROVIDER_BOUND_SEED_STEP,
+  REVIEW_PROVIDER_SEED_STEP,
   // reviewerDurationTail fits stops and a record-only judge's shadow-named calls and stops too (reviewer-duration-tail.ts).
   "review.reviewer.tail_stopped",
   "shadow.review.reviewer",

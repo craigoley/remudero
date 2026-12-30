@@ -18,7 +18,7 @@ export interface CarriedRow {
 export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
 /** W1-T20050: the most review judge calls that ever ran at once with no refusal among them, where the provider bound starts
  *  (sweep.ts's seedReviewProviderBound). While this row is in the live log, no old call is kept to work that number out. */
-export const REVIEW_PROVIDER_BOUND_SEED_STEP = "review.provider_bound_seed";
+export const REVIEW_PROVIDER_SEED_STEP = "review.provider_bound_seed";
 
 /** The distinct outcomes a row's entries carry, as one key. */
 const outcomeSet = (entries: unknown): string => JSON.stringify([...new Set((Array.isArray(entries) ? entries : [])
@@ -37,7 +37,7 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
-  [REVIEW_PROVIDER_BOUND_SEED_STEP, () => ""], // each row holds the highest value so far
+  [REVIEW_PROVIDER_SEED_STEP, () => ""], // each row holds the highest value so far
   ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
   ["dispatch.cost_of_delay.ready", () => ""],
@@ -95,7 +95,7 @@ export function isHealthyReviewerCall(row: Record<string, unknown>): boolean {
  * its own row. Without that row this answers undefined, and each model keeps its own newest rows, as since #21768.
  */
 export function neededReviewerCalls<T extends CarriedRow>(rows: readonly T[], newest: number): ReadonlySet<T> | undefined {
-  const seed = rows.find((row) => row.step === REVIEW_PROVIDER_BOUND_SEED_STEP);
+  const seed = rows.find((row) => row.step === REVIEW_PROVIDER_SEED_STEP);
   if (typeof seed?.json?.value !== "number") return undefined;
   const calls = rows.filter((row) => row.step === "review.reviewer");
   const healthy = new Map<unknown, T[]>();
