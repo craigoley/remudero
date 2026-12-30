@@ -55,7 +55,8 @@ import { billingMode } from "../../lib/env.js";
 import { FIX_MODE_RULES, bodyCoverageSelfHealCriteria, deriveFixMode, fixScopeRegime, outOfDeclaredScopeFiles, ownTscDiagnostics, renderFixPrompt, renderFixReproductionRequired, renderPrerequisitePrPrompt, sameHeadReviewUnmet, type FixEvidence, type FixMode, type FixReviewFinding } from "../../lib/prompt-render.js";
 import { bakedClosureCatalogDetails } from "../../lib/baked-closure-catalog.js";
 import { escalateWithJudge, escalationCause, escalationContractRevision, operatorNotifyLogins, realEscalationJudge, escalationHeadSha, openEscalationStandDownReason, fixEscalationDedupKey, findDuplicateEscalations, taskContractRevision, taskSemanticRevision, type Escalation, type EscalationDedupKey, type IssueGateway, type OpenIssue } from "../../lib/escalate.js";
-import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, rollupForAsync } from "../../lib/open-prs-rest.js";
+import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, SECURITY_MERGE_POLICY_CONTEXT, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, rollupForAsync } from "../../lib/open-prs-rest.js";
+import { codeqlAlertsReadDue, securityArmRefusalAtHead } from "../../lib/pr-blocker.js";
 import { leftToPersonRecorder } from "../../lib/left-to-person.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
 import { ratchetEmittedSteps } from "../../lib/merged-ratchet-worker.js";
@@ -2366,22 +2367,33 @@ async function routeFix(
     return { outcome: "refused", reason: terminal };
   }
   let { disposition, reason } = deriveDisposition(pr, policy, typeof deps.now === "number" ? deps.now : undefined);
+  const failures = pr.ciFailures ?? [];
+  const failedCodeql = failures.some(failure => failure.name === CODEQL_CHECK_NAME);
+  let securityHold: ReturnType<typeof securityArmRefusalAtHead>;
   let securityFix = disposition === "mergeable" &&
-    pr.codeqlHeadAlerts?.headSha === pr.headSha && pr.codeqlHeadAlerts.alerts.length > 0 &&
-    (pr.ciFailures ?? []).some(failure => failure.name === CODEQL_CHECK_NAME);
+    pr.codeqlHeadAlerts?.headSha === pr.headSha && pr.codeqlHeadAlerts.alerts.length > 0;
   if (securityFix) {
     if (!deps.ledgerLines) return { outcome: "refused", reason: "code-scanning ruling history unavailable; no security repair admitted" };
     try {
-      securityFix = !deps.ledgerLines().some(row => row.step === CODE_SCANNING_FALSE_POSITIVE_STEP &&
-        row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
+      const ledger = deps.ledgerLines();
+      securityHold = failedCodeql ? undefined : securityArmRefusalAtHead(ledger, pr.prNumber, pr.headSha);
+      securityFix = (failedCodeql || securityHold?.state === "blocked") &&
+        !ledger.some(row => row.step === CODE_SCANNING_FALSE_POSITIVE_STEP &&
+          row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
     } catch {
       return { outcome: "refused", reason: "code-scanning ruling history unavailable; no security repair admitted" };
     }
   }
-  const ciFailures = withCodeqlAlertEvidence(pr, pr.ciFailures ?? []);
+  const blockedBySecurity = securityFix && securityHold?.state === "blocked" ? securityHold : undefined;
+  const ciFailures = blockedBySecurity
+    ? withCodeqlAlertEvidence({ ...pr, securityMergePolicy: blockedBySecurity },
+        [...failures, { name: SECURITY_MERGE_POLICY_CONTEXT, logTail: "" }])
+    : withCodeqlAlertEvidence(pr, failures);
   if (securityFix) {
     disposition = "blocked-fixable";
-    reason = "CodeQL failed with open high-severity alerts at this exact head";
+    reason = blockedBySecurity
+      ? `security merge blocked: ${blockedBySecurity.reason} with open high-severity CodeQL alerts at this exact head`
+      : "CodeQL failed with open high-severity alerts at this exact head";
   }
   let progressDecision: FixProgressVerdict | undefined;
   const persisted = disposition === "blocked-fixable" ? deps.ledgerLines?.() ?? [] : [];
@@ -9348,7 +9360,7 @@ export async function fixCommand(
   const falsePositive = ledger.some(row => row.step === CODE_SCANNING_FALSE_POSITIVE_STEP &&
     row.pr_number === raw.number && row.head_sha === raw.headRefOid);
   const failedCodeql = codeqlCheckFailed(raw.statusCheckRollup);
-  const codeqlHeadAlerts = failedCodeql && !falsePositive
+  const codeqlHeadAlerts = !falsePositive && codeqlAlertsReadDue(ledger, raw.number, raw.headRefOid, failedCodeql)
     ? (await runStepsAsync(hydrateCodeqlHeadAlertsSteps(owner, repo, [{ number: raw.number, headSha: raw.headRefOid }],
       deps.fetch ?? ((args, onRateLimit) => ghJsonAsync(args, undefined, onRateLimit)),
       undefined, (pr_number, reason) => log("fix.codeql_alerts_unreadable", { pr_number, head_sha: raw.headRefOid, reason })))).get(raw.number)
@@ -9390,7 +9402,7 @@ export async function fixCommand(
     // W1-T100: the ci-log fix mode's input — see buildOpenPrViews.
     ciFailures: checksState === "red" || redRequiredChecks.length > 0
       ? fetchCiFailures(owner, repo, checksState === "red" ? raw.statusCheckRollup : earlyRedEvidenceRollup(raw.statusCheckRollup, redRequiredChecks))
-      : codeqlHeadAlerts ? [{ name: CODEQL_CHECK_NAME, logTail: "The CodeQL results check failed at this head." }] : undefined,
+      : failedCodeql && codeqlHeadAlerts ? [{ name: CODEQL_CHECK_NAME, logTail: "The CodeQL results check failed at this head." }] : undefined,
     codeqlHeadAlerts,
     redRequiredChecks,
     pendingRequiredChecks: pendingQualityGateNames(raw.statusCheckRollup, ciGateRequired),
