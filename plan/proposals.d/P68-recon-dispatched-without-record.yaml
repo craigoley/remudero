@@ -66,9 +66,20 @@
 # R162: recon-without-spec prints 'unmeasured': none of the 40 scoped runs carries a dispatch.task_record row, although 37 are
 # implement runs, the type that writes it. Why is not known. #25445 (W1-T19845) also stopped counting inline records, so later
 # readings are not comparable with R161's 19. No discharge is claimed (DR-18(i)).
+# P68 is superseded by the inline absent-record contract.
+# taskRecordContractForWorker in src/lib/task-record-context.ts marks a record the worktree lacks as
+# pointerUnopenable and renders the whole contract inline; dispatchTaskRecord in
+# src/cli/commands/run-task-verb.ts hands that contract to the recon and implement briefs.
+# Tests that pin it: test/infra/dispatch-inlines-a-task-s-record-when-the-worker-cannot-open-its-pointer.test.ts
+# and test/plan/pin-how-an-absent-public-task-record-still-delivers-its-criteria.test.ts.
+# R162 records that #25445 stopped counting inline deliveries, so earlier recon-without-spec readings
+# are not comparable with the present counter. R162's unmeasured reading is a counter gap:
+# the dispatch.task_record row is written only on implement runs, after recon, not a missing delivery.
+# Residual kept open elsewhere: W1-T2631 reports an unresolvable task-record pointer rendering nothing.
+# Reopen trigger: a dispatch.task_record row with state absent and delivery pointer.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
-status: open
+status: superseded
 falsifier: 'grep: plan/tasks.d in src/lib/compaction.ts'
 source: 'R44 mint'
 recon_report: |
