@@ -1,0 +1,56 @@
+import { systemClock } from "./clock.js";
+import { parse } from "yaml";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+
+export type DocsRead = (path: string) => string;
+export interface DocsFinding { kind: "unmapped_doc" | "stale_policy_value" | "undocumented_flag"; path: string; detail: string }
+export function scanDocsDrift(read: DocsRead) {
+  const files = read("docs/").split("\n").filter(p => /^docs\/[^/]+\.md$/.test(p) && p !== "docs/README.md");
+  const map = read("docs/README.md");
+  const guide = read("docs/operator-guide.md");
+  const policy = parse(read("plan/policy.yaml"));
+  const commands = read("src/run-task.ts");
+  const findings: DocsFinding[] = [];
+  let skipped = 0;
+  const links = [...map.matchAll(/\]\(([^)]+)\)/g)].map(m => m[1].replace(/^\.\//, "").split("#")[0]);
+  for (const path of files) {
+    if (!links.includes(path.slice(5)) && !links.includes(path)) findings.push({ kind: "unmapped_doc", path, detail: path });
+    for (const line of read(path).split("\n")) {
+      for (const m of line.matchAll(/([A-Za-z]\w*\.[A-Za-z]\w*)`?\s+(?:default|is)\s+`?([^`\s,;.]+)/g)) {
+        const [group, key] = m[1].split(".");
+        const value = policy?.[group]?.[key]?.value;
+        if (!/^(true|false|-?\d+(?:\.\d+)?)$/.test(m[2]) || !["boolean", "number"].includes(typeof value)) { skipped++; continue; }
+        if (String(value) !== m[2]) findings.push({ kind: "stale_policy_value", path, detail: line });
+      }
+    }
+  }
+  for (const m of commands.matchAll(/name:\s*"([^"]+)"[\s\S]*?syntax:\s*"([^"]+)"/g)) {
+    if (!guide.split("\n").some(line => line.startsWith("|") && line.includes(m[1]))) continue;
+    for (const flag of new Set(m[2].match(/--[a-z][a-z0-9-]*/g) ?? [])) {
+      if (!guide.includes(flag)) findings.push({ kind: "undocumented_flag", path: "docs/operator-guide.md", detail: `${m[1]} ${flag}` });
+    }
+  }
+  return { findings, skipped };
+}
+
+export function docsGardenPass(stateDir: string, repoRoot: string, log: (step: string, data: Record<string, unknown>) => void) {
+  return async () => {
+    const day = systemClock.iso().slice(0, 10);
+    const history = readLedgerUnionRecordsSync(stateDir, { step: ["docs_garden.shadow", "docs_garden.unreadable"], refuseIncomplete: true });
+    if (!history.ok) { log("docs_garden.unreadable", { path: history.unread.join(","), day }); return; }
+    if (history.rows.some(row => (row.step === "docs_garden.shadow" || row.step === "docs_garden.unreadable") && row.day === day)) return;
+    let path = "docs/";
+    try {
+      const sha = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", "origin/main"])).trim();
+      const files = await hostWorktreeGitAsync(repoRoot, ["ls-tree", "-r", "--name-only", sha, "docs"]);
+      const bodies = new Map<string, string>([["docs/", files]]);
+      for (path of [...new Set([...files.trim().split("\n").filter(p => /^docs\/[^/]+\.md$/.test(p)), "docs/README.md", "docs/operator-guide.md", "plan/policy.yaml", "src/run-task.ts"])]) {
+        bodies.set(path, await hostWorktreeGitAsync(repoRoot, ["show", `${sha}:${path}`]));
+      }
+      const result = scanDocsDrift(p => bodies.get(p)!);
+      const counts = Object.fromEntries(["unmapped_doc", "stale_policy_value", "undocumented_flag"].map(kind => [kind, result.findings.filter(f => f.kind === kind).length]));
+      log("docs_garden.shadow", { day, sha, counts, skipped: result.skipped, findings: result.findings.slice(0, 20) });
+    } catch (error) { log("docs_garden.unreadable", { day, path, reason: String(error) }); }
+  };
+}

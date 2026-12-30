@@ -99,6 +99,7 @@ export const REGISTERED_GARDEN_NAMES = [
   "papercuts",
   // A Claude release the watch cleared is tried, adopted, rolled back and pruned from committed evidence.
   "model-adoption",
+  "docs",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
