@@ -83,3 +83,7 @@ Each section is one pass of the gate gardener (W1-T4116).
 ## Pass 2026-11-12T15:54:46.465Z
 
 - tighten scripts/source-size-baseline.json#src/lib/compaction.ts: The file shrank a whole bucket; the ratchet now records 500.
+
+## Pass 2026-12-30T01:04:54.548Z
+
+- demote acceptance-author-gate: It never refused on 415 pull requests and cost 644 CI minutes.

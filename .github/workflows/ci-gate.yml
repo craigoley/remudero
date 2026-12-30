@@ -98,7 +98,6 @@ jobs:
         "leak-grep",
         "assertion-discrimination",
         "task-id-existence",
-        "acceptance-author-gate",
         "head-identity-gate",
         "proof-discrimination",
         "unwired-gate",
@@ -177,7 +176,7 @@ jobs:
       # Its failure skips the matrix and the existing REQUIRED coverage-ratchet refuses that.
       # Runtime compatibility is enforced for lock changes by the trusted exact-head security
       # consumer, not the generic aggregator. Scan findings remain advisory.
-      GATE_RATIONALE: "W1-T4116 gate gardener: scan-pr / osv-scan refused 0 of 115 runs on 75 pull requests (measured 2026-11-01T13:17:28.924Z, 74.6 min)."
+      GATE_RATIONALE: "W1-T4116 gate gardener: acceptance-author-gate refused 0 of 662 runs on 415 pull requests (measured 2026-12-29T06:33:31.896Z, 644 min). Reviewed by its own merge: #this-pr."
       # W1-T11206: `test-slow-shard (*/*)` is ONE entry for every slow-tier shard. Its matrix and
       # total come from ci.yml's test-slow-plan at run time, so the census
       # (src/lib/ci-control-plane.ts runtimeMatrixName) names each run-time part `*`.
@@ -253,7 +252,8 @@ jobs:
         "probe-path-filter",
         "recovery-drill (throwaway fixtures, real recovery code, no live fleet touched)",
         "scan-pr / osv-scan",
-        "mutation-ratchet-shard"
+        "mutation-ratchet-shard",
+        "acceptance-author-gate"
         ]
       # W1-T261 re-aggregate grace window — the mechanism is in the step below. Env, not literals,
       # so tests shrink both to seconds.
