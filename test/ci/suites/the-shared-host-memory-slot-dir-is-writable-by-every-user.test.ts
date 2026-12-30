@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { realWriteAtomicIo } from "#src/lib/fs-race-safe.js";
 import { openMemoryReservation } from "#src/lib/host-memory-ledger.js";
 import { publishReviewDemand, REVIEW_DEMAND_SUBDIR } from "#src/lib/host-memory-priority.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -51,17 +52,20 @@ for (const writer of writers) {
     for (const path of writer.directories(dir)) assert.equal(statSync(path).mode & 0o777, 0o777, path);
   });
 
-  test(`W1-T11292 criterion 2: ${writer.name} reports a non-owner's EACCES without throwing`, {
-    skip: process.getuid?.() === 0 && "root can write to read-only directories",
-  }, (t) => {
+  test(`W1-T11292 criterion 2: ${writer.name} reports a non-owner's EACCES without throwing`, (t) => {
     const dir = slotDirectory(t);
     mkdirSync(dir);
-    chmodSync(dir, 0o555);
-    t.mock.method(process, "getuid", () => statSync(dir).uid + 1);
+    chmodSync(dir, 0o755);
+    const nonOwnerUid = statSync(dir).uid + 1;
+    t.mock.method(process as typeof process & { getuid: () => number }, "getuid", () => nonOwnerUid);
+    const deniedWrite = t.mock.method(realWriteAtomicIo, "writeFileSync", (path: string) => {
+      throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES" });
+    });
     const diagnostics: Record<string, unknown>[] = [];
 
     assert.equal(writer.write(dir, (event) => diagnostics.push(event)), false);
+    assert.equal(deniedWrite.mock.callCount(), 1);
     assert.ok(diagnostics.some((event) => String(event.reason).includes("EACCES")));
-    assert.equal(statSync(dir).mode & 0o777, 0o555);
+    assert.equal(statSync(dir).mode & 0o777, 0o755);
   });
 }
