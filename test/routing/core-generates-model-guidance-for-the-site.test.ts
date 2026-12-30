@@ -2,7 +2,7 @@
  * W1-T10878 — core generates the site's per-model guidance from the routing table, the guardrail family and the ledger.
  *
  * The public page's router notes were an array an owner typed. Here a `model-guidance-v1` candidate is built from what the
- * router leads and what the consenting ledgers measured, and it rides in the one owner-reviewed site import PR.
+ * router leads and what the consenting ledgers measured, and it goes to the site in a PR of its own that the owner reviews.
  *
  * The site is a real local git repository whose stage script stands in for remudero-site's importer; GitHub is a fake.
  */
@@ -13,17 +13,20 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { stringify } from "yaml";
+import { armIfVerdictPermitsAsync } from "#src/lib/arm-auto-merge.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, guidanceArms, guidanceDrafterOf, guidanceRouting, modelGuidanceEvidence, projectFlowRow, unavailableLedger,
   type FieldTrialsConsent, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
 import { buildModelGuidance, guidanceCell, guidanceCopyDrafter, INTERNAL_LANE_NAMES, INTERNAL_RE, lintPublicCopy, publicModelId,
-  publicModelName, RANKING_RE, routingPositions, type GuidanceUnit, type ModelGuidance, type ModelGuidanceInput } from "#src/lib/field-trials-model-guidance.js";
+  publicModelName, RANKING_RE, routingPositions, type GuidanceUnit, type ModelGuidance, type ModelGuidanceInput, type ModelGuidanceResult } from "#src/lib/field-trials-model-guidance.js";
 import { emptyRepoStore, parseGithubStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
-import { buildGuidanceFromSite, SITE_GUIDANCE_FILE, SITE_GUIDANCE_STAGE_FLAG, SITE_IMPORT_BRANCH, SITE_STAGE_SCRIPT, syncFieldNoteSiteImport,
-  type FieldNoteExport, type SiteImportOutcome } from "#src/lib/field-trials-site-import.js";
+import { buildGuidanceFromSite, SITE_CONSENTED_DATA_BRANCH, SITE_CONSENTED_DATA_FILES, SITE_GUIDANCE_BRANCH, SITE_GUIDANCE_FILE, SITE_GUIDANCE_STAGE_SCRIPT,
+  SITE_IMPORT_BRANCH, SITE_STAGE_SCRIPT, siteImportBranchFor, syncFieldNoteSiteImport,
+  type FieldNoteExport } from "#src/lib/field-trials-site-import.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import { validateMounts } from "#src/lib/mounts.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { laneMappedExplicitly } from "#src/lib/public-model-vocabulary.js";
+import { deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -229,91 +232,187 @@ test("W1-T10878: published copy is carried unless the routing moved", async (t) 
 
   // The PR body says which of the three happened, model by model.
   const { bodies } = await importPass(t, { published: published((card) => card.modelId === SOL ? { status: "fallback" } : { role: "Ranks #1." }), draftCopy });
-  assert.match(bodies[0]!, /^ {2}- gpt-6\.1-sol: copy redrafted \(status or categories changed\)$/m);
-  assert.match(bodies[0]!, /^ {2}- claude-sonnet-5\.5: card withheld \(copy failed lint\)$/m);
-  assert.match((await importPass(t, { published: golden })).bodies[0]!, /^ {2}- claude-sonnet-5\.5: copy carried$/m);
+  assert.match(bodies[0]!, /^- gpt-6\.1-sol: copy redrafted \(new card, or its status or categories changed\)$/m);
+  assert.match(bodies[0]!, /^- claude-sonnet-5\.5: card withheld \(copy failed lint\)$/m);
+  assert.match((await importPass(t, { published: weekOld })).bodies[0]!, /^- claude-sonnet-5\.5: copy carried$/m);
 });
 
-/** The site's importer with both modes: it copies what it is handed, or ends as `ends` says. */
-const STAGE = (ends: number) => `import { readFileSync, writeFileSync } from "node:fs";
+/** The published golden release, old enough that its figures alone ask for the owner again. */
+const weekOld = { ...golden, publishedAt: "2026-10-20T06:00:00.000Z" };
+const FIGURES = "data/model-field-note.json";
+/** The site's importer of the figures: it copies what it is handed, and writes `also` beside it. */
+const FIGURES_STAGE = (also: string[] = []) => `import { readFileSync, writeFileSync } from "node:fs";
 const [flag, candidate, summary] = process.argv.slice(2);
-const text = readFileSync(candidate, "utf8");
-if (flag === ${JSON.stringify(SITE_GUIDANCE_STAGE_FLAG)}) {
-  if (${ends} === 0) writeFileSync(${JSON.stringify(SITE_GUIDANCE_FILE)}, text);
-  console.log(JSON.stringify({ outcome: "ended", reason: "fixture" }));
-  process.exit(${ends});
-}
 if (flag !== "--daily-stage") process.exit(2);
-writeFileSync("data/model-field-note.json", text);
+for (const file of ${JSON.stringify([FIGURES, ...also])}) writeFileSync(file, readFileSync(candidate, "utf8"));
 writeFileSync(summary, "## Daily field note\\n\\n- Review: the owner merge of this PR is the review.\\n");
 console.log(JSON.stringify({ outcome: "staged" }));
 `;
-function siteMain(t: TestContext, published: unknown, script: string) {
+/** The site's importer of the guidance, by its real arguments: it copies what it is handed, or ends as `ends` says. */
+const STAGE = (ends: number, also: string[] = []) => `import { readFileSync, writeFileSync } from "node:fs";
+const [flag, candidate, summary] = process.argv.slice(2);
+if (flag !== "--daily-stage") process.exit(2);
+if (${ends} === 0) for (const file of ${JSON.stringify([SITE_GUIDANCE_FILE, ...also])}) writeFileSync(file, readFileSync(candidate, "utf8"));
+if (${ends} === 0) writeFileSync(summary, "## Daily model guidance\\n\\n- Review: the site's own line.\\n\\n### Acceptance\\n- kept\\n");
+console.log(JSON.stringify({ outcome: "ended", reason: "fixture" }));
+process.exit(${ends});
+`;
+function siteMain(t: TestContext, published: unknown, script: string | null, figures = FIGURES_STAGE()) {
   const repo = gitRepo({ scope: t, seedCommit: false, kind: "guidance-site" });
   for (const dir of ["data", "scripts"]) mkdirSync(join(repo.dir, dir));
   writeFileSync(join(repo.dir, "data/model-field-note-history.json"), '{"releases":[]}\n');
   if (published !== undefined) writeFileSync(join(repo.dir, SITE_GUIDANCE_FILE), typeof published === "string" ? published : JSON.stringify(published));
-  writeFileSync(join(repo.dir, SITE_STAGE_SCRIPT), script);
+  writeFileSync(join(repo.dir, SITE_STAGE_SCRIPT), figures);
+  if (script !== null) writeFileSync(join(repo.dir, SITE_GUIDANCE_STAGE_SCRIPT), script);
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "site main");
   return pathToFileURL(repo.dir).href;
 }
+interface SitePull { number: number; body: string; title: string; files: Map<string, string>; pushes: number }
+/** GitHub as the import uses it: one open PR per branch, holding the files of the newest push to that branch. */
 function recordedPublish() {
-  const seen = { files: new Map<string, string>(), bodies: [] as string[], heads: [] as string[] };
+  const pulls = new Map<string, SitePull>(), bodies: string[] = [], branches = new Map<string, { files: Map<string, string>; pushes: number }>();
+  let tree = new Map<string, string>();
   const fetch: GhApiFetcher = (args) => {
     const path = args.find((arg) => arg.startsWith("repos/"))!;
     const field = (name: string) => args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+    const push = (branch: string) => {
+      branches.set(branch, { files: tree, pushes: (branches.get(branch)?.pushes ?? 0) + 1 });
+      if (pulls.has(branch)) Object.assign(pulls.get(branch)!, branches.get(branch));
+    };
     if (path.endsWith("/git/trees")) {
-      for (const file of (JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")) as { tree: { path: string; content: string }[] }).tree) seen.files.set(file.path, file.content);
+      tree = new Map((JSON.parse(readFileSync(args[args.indexOf("--input") + 1]!, "utf8")) as { tree: { path: string; content: string }[] }).tree.map((file) => [file.path, file.content]));
     }
-    if (path.includes("/pulls?head=")) return [];
-    if (path.endsWith("/pulls")) { seen.bodies.push(field("body")!); seen.heads.push(field("head")!); return { number: 7, html_url: "https://github.com/craigoley/remudero-site/pull/7" }; }
+    if (path.includes("/git/refs/heads/")) push(path.split("/git/refs/heads/")[1]!);
+    const asked = /\/pulls\?head=craigoley:(.+)&state=open$/.exec(path)?.[1];
+    if (asked !== undefined) return pulls.has(asked) ? [{ number: pulls.get(asked)!.number, html_url: "https://github.com/craigoley/remudero-site/pull/7" }] : [];
+    const read = /\/contents\/(.+)\?ref=(.+)$/.exec(path);
+    if (read) return { content: Buffer.from(pulls.get(decodeURIComponent(read[2]!))!.files.get(read[1]!)!).toString("base64") };
+    if (path.endsWith("/pulls")) {
+      const head = field("head")!, number = 7 + pulls.size;
+      pulls.set(head, { number, body: field("body")!, title: field("title")!, ...branches.get(head)! });
+      bodies.push(field("body")!);
+      return { number, html_url: `https://github.com/craigoley/remudero-site/pull/${number}` };
+    }
     return { sha: "s" };
   };
-  return { ...seen, fetch };
+  return { pulls, bodies, fetch, filesOf: (branch: string) => [...pulls.get(branch)?.files.keys() ?? []], heads: () => [...pulls.keys()] };
 }
-async function importPass(t: TestContext, opts: { published?: unknown; script?: string; note?: boolean; draftCopy?: ModelGuidanceInput["draftCopy"]; build?: () => Promise<never> }) {
-  const github = recordedPublish();
+type Remote = ReturnType<typeof recordedPublish>;
+async function importPass(t: TestContext, opts: { published?: unknown; script?: string | null; figures?: string; note?: boolean; draftCopy?: ModelGuidanceInput["draftCopy"];
+  build?: (published: unknown) => Promise<ModelGuidanceResult>; remote?: Remote; nowIso?: string; writes?: boolean; withheld?: (text: string) => boolean }) {
+  const github = opts.remote ?? recordedPublish(), nowIso = opts.nowIso ?? NOW;
   const exported: FieldNoteExport = opts.note === true
     ? { state: "candidate", note: { releaseId: "fn-1", asOf: NOW } as ModelFieldNoteBody } : { state: "withheld", reason: "daily-field-note-dropped" };
-  const outcome = await syncFieldNoteSiteImport({ workRoot: ownedFixtureDir(t, "guidance-work").dir, nowIso: NOW, exportCandidate: () => exported,
-    modelGuidance: opts.build ?? ((published) => buildModelGuidance(input({ published, ...(opts.draftCopy ? { draftCopy: opts.draftCopy } : {}) }))) },
-  { siteUrl: siteMain(t, opts.published, opts.script ?? STAGE(0)), fetch: github.fetch, writeProof: async () => ({ ok: true }) });
-  return { outcome, ...github };
+  const outcome = await syncFieldNoteSiteImport({ workRoot: ownedFixtureDir(t, "guidance-work").dir, nowIso, exportCandidate: () => exported,
+    modelGuidance: opts.build ?? ((published) => buildModelGuidance(input({ published, nowIso, releaseId: `model-guidance-${nowIso.slice(0, 10)}`,
+      ...(opts.draftCopy ? { draftCopy: opts.draftCopy } : {}) }))) },
+  { siteUrl: siteMain(t, opts.published, opts.script === undefined ? STAGE(0) : opts.script, opts.figures), fetch: github.fetch, withheld: opts.withheld,
+    writeProof: async () => opts.writes === false ? { ok: false, reason: "no grant", missing: ["contents:write"] } : { ok: true } });
+  return { outcome, guidance: outcome.modelGuidance, reason: (outcome.modelGuidance as { reason?: string } | undefined)?.reason, ...github };
 }
-const guidanceOf = (outcome: SiteImportOutcome) => "modelGuidance" in outcome ? outcome.modelGuidance : undefined;
 
-test("W1-T10878: guidance rides in the one import PR and core stamps no review", async (t) => {
+test("W1-T20018 criterion 1: the figures and the guidance leave in two pull requests, and only the guidance waits for the owner", async (t) => {
   const both = await importPass(t, { published: null, note: true });
-  assert.equal(both.outcome.state, "staged", JSON.stringify(both.outcome));
-  assert.deepEqual([both.bodies.length, both.heads], [1, [SITE_IMPORT_BRANCH]], "one PR, on the branch only the owner merges");
-  assert.deepEqual([...both.files.keys()], ["data/model-field-note.json", SITE_GUIDANCE_FILE], "beside the field note");
-  const staged = JSON.parse(both.files.get(SITE_GUIDANCE_FILE)!) as Record<string, unknown>;
+  assert.deepEqual(both.heads(), [SITE_CONSENTED_DATA_BRANCH, SITE_GUIDANCE_BRANCH], "the figures leave first");
+  assert.deepEqual([both.filesOf(SITE_CONSENTED_DATA_BRANCH), both.filesOf(SITE_GUIDANCE_BRANCH)], [[FIGURES], [SITE_GUIDANCE_FILE]], "neither carries the other's file");
+  assert.doesNotMatch(both.bodies[0]!, /guidance/i);
+  const { body, title, files } = both.pulls.get(SITE_GUIDANCE_BRANCH)!;
+  assert.match(body, /the owner merge of this PR is the only publication gate/);
+  assert.doesNotMatch(body, /the site's own line/, "one publication line, core's");
+  assert.match(body, /### Acceptance\n- kept\n\n### Text by model\n- /);
+  assert.match(title, /model-guidance-2026-10-27 for the owner$/);
+  const staged = JSON.parse(files.get(SITE_GUIDANCE_FILE)!) as Record<string, unknown>;
   assert.deepEqual(Object.keys(staged).sort(), Object.keys(golden).sort(), "exactly the contract's envelope");
   assert.deepEqual([staged.stagedBy, staged.stagedAt, staged.publishedAt, staged.evidence], ["field-trials-collector", NOW, NOW, "operating-judgment"]);
-  for (const field of ["reviewedBy", "reviewedAt"]) assert.equal(both.files.get(SITE_GUIDANCE_FILE)!.includes(field), false, field);
-  assert.equal(guidanceOf(both.outcome)?.state, "written");
-  assert.match(both.bodies[0]!, /the owner merge of this PR is the only publication gate/);
+  for (const field of ["reviewedBy", "reviewedAt"]) assert.equal(files.get(SITE_GUIDANCE_FILE)!.includes(field), false, field);
+  assert.deepEqual([both.outcome.state, both.guidance?.state], ["staged", "written"]);
+  assert.deepEqual((both.guidance as { prNumber: number }).prNumber, 8);
 
   const alone = await importPass(t, {});
-  assert.deepEqual([alone.outcome.state, alone.bodies.length, [...alone.files.keys()]], ["staged", 1, [SITE_GUIDANCE_FILE]], "a day with no note still carries it");
+  assert.deepEqual([alone.outcome.state, alone.heads()], ["withheld", [SITE_GUIDANCE_BRANCH]], "a day with no new figures still carries it");
 
-  // Until the site can stage guidance, the candidate is built, the row says why it stayed, and the note goes alone.
-  const early = await importPass(t, { note: true, script: STAGE(0).replaceAll(SITE_GUIDANCE_STAGE_FLAG, "--other") });
-  assert.deepEqual([...early.files.keys()], ["data/model-field-note.json"]);
-  const waiting = guidanceOf(early.outcome);
-  assert.ok(waiting?.state === "not-written" && waiting.reason === "site-guidance-stage-unavailable" && waiting.copy!.length > 0, JSON.stringify(waiting));
-  for (const [ends, reason] of [[3, "unchanged"], [1, 'site-stage-exit-1: {"outcome":"ended","reason":"fixture"}']] as const) {
-    const held = await importPass(t, { script: STAGE(ends) });
-    assert.deepEqual([held.outcome.state, held.bodies.length, (guidanceOf(held.outcome) as { reason: string }).reason], ["withheld", 0, reason]);
+  // Whatever happens to the guidance, the figures go out as they do without it.
+  const faults: [Parameters<typeof importPass>[1], RegExp][] = [
+    [{ script: null }, /^site-guidance-stage-unavailable$/],
+    [{ script: STAGE(3) }, /^unchanged$/],
+    [{ script: STAGE(1) }, /^site-stage-exit-1: \{"outcome":"ended","reason":"fixture"\}$/],
+    [{ script: STAGE(0, ["data/extra.json"]) }, /^stage-wrote-more-than-guidance: data\/extra\.json, data\/model-guidance\.json$/],
+    [{ script: STAGE(0, ["scripts/extra.mjs"]) }, /^stage-wrote-outside-data: /],
+    [{ withheld: (text) => text.includes(golden.schema) }, /^names a model whose results may not be published yet$/],
+    [{ published: "not json" }, /^guidance-failed: /],
+    [{ build: async () => { throw new Error("no history"); } }, /^guidance-failed: no history$/],
+    [{ build: async () => ({ state: "withheld", reason: "no evidence" }) }, /^no evidence$/],
+    [{ draftCopy: noDraft }, /^no-publishable-card$/],
+  ];
+  for (const [opts, reason] of faults) {
+    const { outcome, heads, filesOf, reason: said } = await importPass(t, { ...opts, note: true });
+    assert.deepEqual([outcome.state, heads(), filesOf(SITE_CONSENTED_DATA_BRANCH)], ["staged", [SITE_CONSENTED_DATA_BRANCH], [FIGURES]], String(reason));
+    assert.match(said!, reason);
   }
-  for (const opts of [{ published: "not json" }, { build: async () => { throw new Error("no history"); } }]) {
-    const broken = await importPass(t, { ...opts, note: true });
-    assert.deepEqual([broken.outcome.state, [...broken.files.keys()]], ["staged", ["data/model-field-note.json"]], "a guidance fault never stops the note");
-    assert.match((guidanceOf(broken.outcome) as { reason: string }).reason, /^guidance-failed: /);
+  const unwritable = await importPass(t, { writes: false, build: async () => assert.fail("no draft is asked for a PR that cannot be written") });
+  assert.deepEqual([unwritable.heads(), unwritable.reason], [[], "site-grant-missing: no grant"]);
+});
+
+test("W1-T20018 criterion 2: a pull request that holds figures and guidance together is never merged by the fleet", async (t) => {
+  // A site script that writes the guidance among the figures is the one way left to mix them.
+  const mixed = await importPass(t, { note: true, figures: FIGURES_STAGE([SITE_GUIDANCE_FILE]), script: null });
+  assert.deepEqual([mixed.heads(), mixed.filesOf(SITE_IMPORT_BRANCH).sort()], [[SITE_IMPORT_BRANCH], [FIGURES, SITE_GUIDANCE_FILE]]);
+  for (const file of SITE_CONSENTED_DATA_FILES) assert.equal(siteImportBranchFor([file, SITE_GUIDANCE_FILE]), SITE_IMPORT_BRANCH, file);
+  assert.equal(SITE_CONSENTED_DATA_FILES.has(SITE_GUIDANCE_FILE), false);
+
+  const at = new Date().toISOString();
+  const passed = (headRefName: string): OpenPrView => ({ prNumber: 7, headRefName, headSha: "b".repeat(40), prUrl: "https://github.com/craigoley/remudero-site/pull/7",
+    autoMergeArmed: false, reviewState: "success", checksState: "green", unmetCriteria: [], priorStrikes: 0, lastActivityAt: at, createdAt: at, body: "" });
+  const merges = async (headRefName: string) => {
+    let arms = 0;
+    const outcome = await armIfVerdictPermitsAsync({ state: "success", capped: false, planOnly: false }, { prUrl: passed(headRefName).prUrl, taskId: "PR-7",
+      headSha: "b".repeat(40), ledgerPath: join(ownedFixtureDir(t, "guidance-arm").dir, "unused.ndjson"), headRefName, log: () => {}, repoMode: "live" },
+    { arm: () => { arms += 1; return "armed"; }, ledgerLines: () => [] });
+    return [outcome, arms, deriveDisposition(passed(headRefName)).blocker];
+  };
+  assert.deepEqual((await merges(SITE_CONSENTED_DATA_BRANCH)).slice(0, 2), ["armed", 1], "the control: green, reviewed figures do merge");
+  for (const head of [...mixed.heads(), SITE_GUIDANCE_BRANCH]) assert.deepEqual(await merges(head), ["skipped", 0, "operator-hold"], head);
+});
+
+test("W1-T20018 criterion 3: at most one guidance pull request is open, and it asks the owner again only for new text or week-old figures", async (t) => {
+  const remote = recordedPublish(), day = (n: number) => new Date(Date.parse(NOW) + n * 86_400_000).toISOString();
+  const open = () => { const { number, pushes, files } = remote.pulls.get(SITE_GUIDANCE_BRANCH)!; return { number, pushes, role: (JSON.parse(files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance).models[0]!.role }; };
+  const first = await importPass(t, { published: null, remote });
+  assert.deepEqual([(first.guidance as { pr: string }).pr, open().pushes], ["opened", 1]);
+
+  // The next day the open PR's own text is carried: nothing is drafted and nothing is pushed.
+  const next = await importPass(t, { published: null, remote, nowIso: day(1), draftCopy: noDraft });
+  assert.deepEqual([next.reason, open()], ["open-pr-text-stands", { number: 7, pushes: 1, role: COPY.role }]);
+
+  // A text the owner edits on the PR's branch survives the update that brings newer figures.
+  const edited = remote.pulls.get(SITE_GUIDANCE_BRANCH)!;
+  edited.files.set(SITE_GUIDANCE_FILE, edited.files.get(SITE_GUIDANCE_FILE)!.replaceAll(COPY.role, "Takes the work the owner names."));
+  const later = await importPass(t, { published: null, remote, nowIso: day(7), draftCopy: noDraft });
+  assert.deepEqual([(later.guidance as { pr: string }).pr, remote.heads(), open()], ["updated", [SITE_GUIDANCE_BRANCH], { number: 7, pushes: 2, role: "Takes the work the owner names." }]);
+
+  // A card that changed is new text, so it does not wait for the week.
+  const cards = JSON.parse(edited.files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
+  edited.files.set(SITE_GUIDANCE_FILE, JSON.stringify({ ...cards, models: cards.models.map((card) => ({ ...card, status: "retired" })) }));
+  const moved = await importPass(t, { published: null, remote, nowIso: day(8) });
+  assert.deepEqual([(moved.guidance as { pr: string }).pr, open().pushes], ["updated", 3]);
+
+  // Merged: the published release counts the same way, so the owner does not get a new PR the day after.
+  const merged = JSON.parse(edited.files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
+  const after = await importPass(t, { published: merged, nowIso: day(9), draftCopy: noDraft });
+  assert.deepEqual([after.heads(), after.reason], [[], "published-text-stands"]);
+  // Newer text on main wins over an older open PR.
+  const newer = { ...merged, publishedAt: day(9), models: merged.models.map((card) => ({ ...card, role: "Takes what main says." })) };
+  const won = await importPass(t, { published: newer, remote, nowIso: day(10), build: async (published) => ({ state: "withheld", reason: (published as ModelGuidance).models[0]!.role }) });
+  assert.equal(won.reason, "Takes what main says.");
+
+  // An open PR that cannot be read ends the step: read as "none" it would replace every text.
+  for (const content of [undefined, "bm90IGpzb24="]) {
+    const fetch: GhApiFetcher = (args) => args.some((arg) => arg.includes("/contents/")) ? { content } : remote.fetch(args);
+    const blind = await importPass(t, { published: null, remote: { ...remote, fetch }, nowIso: day(20), build: async () => assert.fail("no text is drafted") });
+    assert.match(blind.reason!, /^guidance-failed: /);
   }
-  const withheld = await importPass(t, { draftCopy: noDraft });
-  assert.deepEqual((guidanceOf(withheld.outcome) as { reason: string }).reason, "no-publishable-card");
+  assert.equal(open().pushes, 3);
 });
 
 /** A checkout whose routing table moved once, for the command to read as its own. */
@@ -338,7 +437,7 @@ test("W1-T10878 the refresh pass builds the guidance from this checkout's routin
   mkdirSync(outDir, { recursive: true });
   const checkout = routedTree(t), { nowIso } = checkout;
   writeFileSync(join(root, "consent.json"), JSON.stringify(consent()));
-  const pass = async (args: string[], script = STAGE(0), build = buildFieldTrialsFlowSnapshot) => {
+  const pass = async (args: string[], script: string | null = STAGE(0), build = buildFieldTrialsFlowSnapshot) => {
     const github = recordedPublish(), lines: string[] = [];
     const code = await fieldTrialsCommand(["--source", `core=${REPOS[0]}`, "--ledger", `core=${stateDir}`, "--out-dir", outDir, "--consent", join(root, "consent.json"), ...args],
       build, { nowIso, repoRoot: checkout.dir, print: (line) => lines.push(line), printError: () => {}, resolveConfig: () => ({ root }),
@@ -353,7 +452,7 @@ test("W1-T10878 the refresh pass builds the guidance from this checkout's routin
   assert.equal(daily.code, 0, daily.lines.join("\n"));
   const rows = () => readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((row) => row.step === "field-trials.refresh");
   assert.equal(rows().at(-1).siteImport.modelGuidance.state, "written", JSON.stringify(rows().at(-1).siteImport));
-  const shipped = JSON.parse(daily.files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
+  const shipped = JSON.parse(daily.pulls.get(SITE_GUIDANCE_BRANCH)!.files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
   assert.equal(shipped.routerRevision, createHash("sha256").update(checkout.bytes).digest("hex"), "the digest of the routing table's own bytes");
   assert.equal(shipped.releaseId, `model-guidance-${nowIso.slice(0, 10)}`);
   assert.deepEqual(shipped.changes.filter(({ category }) => category === "code-review"), [{ date: shipped.changes[0]!.date, modelId: SOL, category: "code-review", change: "now-leads" }],
@@ -361,11 +460,11 @@ test("W1-T10878 the refresh pass builds the guidance from this checkout's routin
   assert.equal(shipped.models.find(({ modelId }) => modelId === SOL)!.suppressedCells, 1, "the ledger's one review was measured and is too few to show");
   assert.deepEqual(JSON.parse(readFileSync(join(outDir, "model-guidance-candidate-latest.json"), "utf8")), shipped);
 
-  await pass(refresh, "// --daily-stage only\n");
+  await pass(refresh, null);
   assert.equal(rows().at(-1).siteImport.modelGuidance.reason, "site-guidance-stage-unavailable");
   const built = await pass(["--guidance"]);
   assert.match(built.lines.join("\n"), /model guidance: \d+ cards; written to/);
-  assert.deepEqual([built.files.size, built.bodies.length], [0, 0], "--guidance opens no PR");
+  assert.deepEqual(built.heads(), [], "--guidance opens no PR");
   assert.match((await pass(["--guidance", "--offline"])).lines.join("\n"), /model guidance: withheld \(no-online-snapshot\)/);
   writeFileSync(join(root, "consent.json"), JSON.stringify({ version: "field-trials-consent-v1", repos: [{ repo: REPOS[0], rights: "aggregate-opt-in", receipt: "r" }] }));
   const faulty = await pass(["--guidance"], undefined, (given) => {
