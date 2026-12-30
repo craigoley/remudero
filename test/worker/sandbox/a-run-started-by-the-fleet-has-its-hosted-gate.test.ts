@@ -8,9 +8,9 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -52,8 +52,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 });
 `, { mode: 0o755 });
 
-/** Starts one run in a real run child, as the daemon does, and returns the message the run ended with. */
-function runInChild(root: string, installRoot: string): string {
+/** Starts one run in a real run child, as the daemon does, and returns the message or verdict it ended with, and its stderr. */
+function runInChild(root: string, installRoot: string): { ended: string; stderr: string } {
   const state = join(root, "state");
   const runId = "run-D-1";
   const dir = runDir(state, runId);
@@ -79,7 +79,7 @@ process.exit(await runChildMain(process.argv.slice(2), {
   const child = spawnSync(process.execPath, ["--import", "tsx", driver, "--run-dir", dir], { cwd: REPO_ROOT, env, encoding: "utf8" });
   const status = readStatus(dir);
   assert.ok(status.ok && (status.value.failure || status.value.result), `the child wrote no failure or result: ${child.stderr}`);
-  return status.value.failure?.message ?? `verdict: ${status.value.result?.verdict}`;
+  return { ended: status.value.failure?.message ?? `verdict: ${status.value.result?.verdict}`, stderr: child.stderr };
 }
 
 /** One run of task D whose worker writes `text`: in a run child, or here with the pre-push checks stood in for. `scanFrom` is the
@@ -91,12 +91,7 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero", child 
   const root = { dir: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hosted-gate-`)) };
   const origin = gitRepo({ bare: true, scope: t });
   const seed = gitRepo({ scope: t });
-  // Worktrees share the test checkout's node_modules; give the synthetic repo the same lockfile identity so
-  // its dependency link is a faithful setup rather than a best-effort mismatch warning.
-  const dependencyRoot = dirname(realpathSync(join(REPO_ROOT, "node_modules")));
-  for (const file of ["package.json", "package-lock.json"]) cpSync(join(dependencyRoot, file), join(seed.dir, file));
-  seed.git("add", "package.json", "package-lock.json");
-  seed.git("commit", "--quiet", "-m", "match dependency manifest");
+  // It holds no package files: with core's own, a host whose install lags would run `npm ci` or refuse the run before its worker.
   seed.addRemote("origin", origin.dir);
   seed.git("push", "--quiet", "origin", "main");
   const install = gitRepo({ scope: t });
@@ -135,8 +130,11 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero", child 
     for (const dir of [gh.dir, root.dir]) rmSync(dir, { recursive: true, force: true });
   });
 
-  if (child) assert.match(runInChild(root.dir, install.dir), new RegExp(ends));
-  else {
+  if (child) {
+    // A wrong end shows what the child said, its lockfile mismatch line included.
+    const { ended, stderr } = runInChild(root.dir, install.dir);
+    assert.match(ended, new RegExp(ends), `the child ended with "${ended}", not "${ends}": ${stderr}`);
+  } else {
     const run = withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runUntilPush("D", {}, {
       root: root.dir, installRoot: install.dir, claudeBin: join(bin, "claude"),
       runPushGate: async (cwd, onScanned) => {
