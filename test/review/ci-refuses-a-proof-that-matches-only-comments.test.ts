@@ -5,13 +5,16 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { staleAndUnknownProofs } from "#src/lib/proof-base-stale.js";
 
-function judge(path: string, text: string, pattern: string) {
+function judge(path: string, text: string, pattern: string, unreadableBase = false) {
   const cwd = mkdtempSync(join(tmpdir(), "rmd-comment-proof-"));
   try {
     mkdirSync(dirname(join(cwd, path)), { recursive: true });
     writeFileSync(join(cwd, path), text);
     return staleAndUnknownProofs([{ claim: "new behavior", proof: `grep: ${pattern} in ${path}` }], cwd, "base", {
-      showBlob: () => "export const before = true;\n",
+      showBlob: () => {
+        if (unreadableBase) throw new Error("base read refused");
+        return "export const before = true;\n";
+      },
     });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -41,4 +44,11 @@ test("W1-T20055 criterion 3: the marker proof of a refusal amendment is judged a
   assert.deepEqual(judge("plan/tasks.d/W1-T20055-example.yaml", `# ${marker} explanation\n`, marker), {
     stale: [], unknown: [],
   });
+});
+
+test("a comment-only proof preserves an unreadable base as unknown", () => {
+  const result = judge("src/example.ts", "// newBehavior\n", "newBehavior", true);
+  assert.deepEqual(result.stale, []);
+  assert.equal(result.unknown.length, 1);
+  assert.match(result.unknown[0]!.why, /base target could not be read faithfully/);
 });
