@@ -121,6 +121,8 @@ export interface EscalationAnswerGateway {
   /** OPEN issues carrying `label` — the same REST read {@link "./escalate.js".IssueGateway.listOpen}
    *  makes. THROWS on a `gh` read failure; the caller degrades to "nothing new this pass". */
   listOpen(label: string): ListedIssue[] | Promise<ListedIssue[]>;
+  /** Change token from the latest list; absent or incomplete metadata always reads. */
+  changeKey?(issueNumber: number, issueUrl?: string): string | undefined;
   /** Every comment on one issue, oldest first (GitHub's own order). THROWS on a `gh` read
    *  failure; the caller skips just that issue this pass. */
   listComments(issueNumber: number, issueUrl?: string): EscalationIssueComment[] | Promise<EscalationIssueComment[]>;
@@ -225,6 +227,7 @@ export function ghEscalationAnswerGateway(
         const lists = await Promise.all(readers.map(reader => reader.listOpen(label)));
         return lists.flat();
       },
+      changeKey(issueNumber, issueUrl) { return byUrl(issueUrl).changeKey?.(issueNumber, issueUrl); },
       listComments(issueNumber, issueUrl) { return byUrl(issueUrl).listComments(issueNumber, issueUrl); },
       async listCommentsSince(since) {
         const reads: CommentsSinceRead[] = await Promise.all(readers.map((reader, index) => {
@@ -263,6 +266,7 @@ export function ghEscalationAnswerGateway(
     : !recordsAnotherCodeRepository(issue.body, codeRepository);
   const run = (args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const parents = new Map<number, FeedbackAdmissionSubject>();
+  const changeKeys = new Map<number, string>();
   const adminReads = new Map<string, Promise<boolean>>();
   let repository: FeedbackAdmissionSubject["repository"];
   const subject = (kind: FeedbackAdmissionSubject["kind"], sourceRef: string, issueNumber: number,
@@ -303,7 +307,9 @@ export function ghEscalationAnswerGateway(
     // Routed, its alarm lists, dedupes onto and stamps only this code repository's pooled issues, the pool being this
     // repository itself included; unrouted, it is the repository's own gateway, unfiltered and unstamped.
     refusalIssues: scopedToCodeRepository(refusalRaw, repoArg, codeRepository, routed),
+    changeKey(issueNumber) { return changeKeys.get(issueNumber); },
     async listOpen(label) {
+      changeKeys.clear();
       adminReads.clear(); // Share permission reads within a walk and recheck authority on the next one.
       const raw = await readText(labelledIssuesRestArgs(repoArg, label, "open"));
       const listed = parseLabelledIssuesRest(raw);
@@ -314,6 +320,13 @@ export function ghEscalationAnswerGateway(
       const counts = new Map(rows.map(item => [item.number, item]));
       const issues: ListedIssue[] = listed.filter(own).map(issue => {
         const row = counts.get(issue.number);
+        // Counts cover new comments and issue reactions; updated_at also invalidates issue edits.
+        // Missing metadata is not an unchanged issue. Keep the listed token, never a post-read token.
+        if (typeof row?.updated_at === "string" && Number.isFinite(Date.parse(row.updated_at))
+          && Number.isSafeInteger(row.comments) && Number(row.comments) >= 0
+          && Number.isSafeInteger(row.reactions?.total_count) && Number(row.reactions?.total_count) >= 0) {
+          changeKeys.set(issue.number, JSON.stringify([row.updated_at, row.comments, row.reactions?.total_count]));
+        }
         return { ...issue,
           ...(row?.comments === undefined ? {} : { listedComments: row.comments }),
           ...(row?.reactions?.total_count === undefined ? {} : { listedReactions: row.reactions.total_count }) };
@@ -804,6 +817,13 @@ function projectRefusalHistoryRow(row: Record<string, unknown>): Record<string, 
  * ledgered once more at most. Held per ledger path.
  */
 const BOT_IGNORED_ORIGINS_MAX = 10_000;
+interface CompleteIssueRead {
+  key: string;
+  comments: EscalationIssueComment[];
+  reactions: EscalationIssueReaction[];
+}
+// The daemon shares a ledger across repository gateways; one repository's list must not evict another's reads.
+const completeReadsByLedger = new Map<string, WeakMap<EscalationAnswerGateway, Map<string, CompleteIssueRead>>>();
 const botIgnoredByLedger = new Map<string, Set<string>>();
 function botIgnoredOrigins(ledgerPath: string): Set<string> {
   let origins = botIgnoredByLedger.get(ledgerPath);
@@ -875,26 +895,56 @@ export async function readEscalationAnswers(
   clock: Clock = systemClock,
 ): Promise<EscalationAnswerResult> {
   const current: Record<string, unknown>[] = [];
+  let ledgerWritable = true;
   const writeLedger: typeof appendLedger = (path, row) => {
     current.push(row);
-    (deps.writeLedger ?? appendLedger)(path, row);
+    try { (deps.writeLedger ?? appendLedger)(path, row); }
+    catch (error) { ledgerWritable = false; throw error; }
   };
   const passId = randomUUID();
   let accepted = 0;
   let ignored = 0;
   let unreadable = 0;
   const reactionPermissionFailures: NonNullable<EscalationAnswerResult["reactionPermissionFailures"]> = [];
-  let issues: ListedIssue[];
+  const stageMs = Object.fromEntries(ESCALATION_ANSWER_STAGES.map(name => [name, 0])) as Record<EscalationAnswerStage, number>;
+  let stage: EscalationAnswerStage = "refusal_history_read";
+  let stageStarted = performance.now();
+  const enterStage = (next: EscalationAnswerStage) => {
+    const now = performance.now();
+    stageMs[stage] += now - stageStarted;
+    stage = next;
+    stageStarted = now;
+  };
+  const reads = { listOpen: 1, listCommentsSince: 0, listComments: 0, listReactions: 0, isRepoAdmin: 0 };
+  const issuesRead: string[] = [], unchanged: string[] = [];
+  let readers = completeReadsByLedger.get(deps.ledgerPath);
+  if (!readers) completeReadsByLedger.set(deps.ledgerPath, readers = new WeakMap());
+  let complete = readers.get(gateway);
+  if (!complete) readers.set(gateway, complete = new Map());
+  let listMs = 0;
+  let issues: ListedIssue[] = [];
+  const passRow = () => writeLedger(deps.ledgerPath, {
+    step: "escalation_answers.pass", run_id: runId, task_id: "ESCALATION-ANSWERS", pass_id: passId,
+    open_issues: issues.map(issue => issue.url), issues_read: issuesRead, skipped_unchanged: unchanged,
+    github_reads: reads, list_ms: listMs, stage_ms: stageMs,
+  });
+  const listStarted = performance.now();
   try {
     issues = await gateway.listOpen(NEEDS_QUESTION_LABEL);
   } catch {
+    complete.clear();
+    listMs = performance.now() - listStarted;
+    passRow();
     return { accepted, ignored, unreadable: 1 }; // the list itself was unreadable this pass
   }
+  listMs = performance.now() - listStarted;
   const kept = keptCommentReads(gateway);
   const open = new Set(issues.map(issue => issue.url));
   for (const issueUrl of kept.issues.keys()) if (!open.has(issueUrl)) kept.issues.delete(issueUrl);
+  for (const url of complete.keys()) if (!open.has(url)) complete.delete(url);
+  if (gateway.listCommentsSince) reads.listCommentsSince++;
   const namedSince = await issuesNamedSince(gateway, kept);
-  let stage: EscalationAnswerStage = "refusal_history_read";
+  stageStarted = performance.now();
   try {
     const history: Record<string, unknown>[] = [];
     const botIgnored = botIgnoredOrigins(deps.ledgerPath);
@@ -902,7 +952,7 @@ export async function readEscalationAnswers(
     if (gateway.refusalIssues) {
       const read = await (deps.history ?? escalationAnswerHistory())(dirname(deps.ledgerPath));
       historyReadable = read.ok;
-      stage = "refusal_history_fold";
+      enterStage("refusal_history_fold");
       // W1-T13254: one push per row, never a spread call, which overflows past ~130,000 rows. A copy, because
       // raiseRefusalAlarms sorts the history in place and must not reorder the reader's cached array.
       if (historyReadable) for (const row of read.rows) history.push(row);
@@ -915,14 +965,14 @@ export async function readEscalationAnswers(
           reason: "unreadable ledger history" });
       }
     }
-    stage = "recorded_origins";
+    enterStage("recorded_origins");
     const { origins: recordedOrigins, legacyReactionAnswers } = readRecordedQuestionOrigins(root);
-    stage = "answer_parse";
+    enterStage("answer_parse");
     /** Land one ACCEPTED answer (a comment or a reaction) in the shared store — design (ii)'s "one
      *  sink, whichever channel answered", now three channels deep. */
     const landAnswer = async (taskId: string, origin: string, answer: string, authorLogin: string, subject?: FeedbackAdmissionSubject,
       replyFields: { bare_option?: boolean } = {}, authority?: "repository-admin", reactionAcknowledgement?: "eyes") => {
-      stage = "answer_landing";
+      enterStage("answer_landing");
       const observation = gateway.admission === undefined || subject === undefined ? undefined
         : await observeFeedbackSource(gateway.admission, subject, "question-answer", (step, fields) =>
           writeLedger(deps.ledgerPath, { ...fields, step, run_id: runId, task_id: taskId }), gateway.sourceRead, clock);
@@ -953,15 +1003,24 @@ export async function readEscalationAnswers(
     issueLoop: for (const issue of issues) {
       const taskId = escalationTaskId(issue.body);
       if (!taskId) continue; // an issue with no recoverable task referent steers nothing
+      const key = gateway.changeKey?.(issue.number, issue.url);
+      const previous = complete.get(issue.url);
+      const cached = key !== undefined && previous?.key === key ? previous : undefined;
+      complete.delete(issue.url);
+      if (cached) unchanged.push(issue.url);
+      else issuesRead.push(issue.url);
+      const unreadableBefore = unreadable;
       let comments: EscalationIssueComment[];
       const keptRead = kept.issues.get(issue.url);
       const listed = issue.listedComments;
       try {
-        if (listedNone(listed)) comments = [];
-        else if (namedSince !== undefined && keptRead !== undefined && keptRead.listed === listed && !namedSince.has(issue.number)) {
+        if (cached) comments = cached.comments;
+        else if (listedNone(listed)) comments = [];
+        else if (key === undefined && namedSince !== undefined && keptRead !== undefined && keptRead.listed === listed && !namedSince.has(issue.number)) {
           comments = keptRead.comments;
         } else {
           kept.issues.delete(issue.url);
+          reads.listComments++;
           comments = await gateway.listComments(issue.number, issue.url);
           if (gateway.listCommentsSince && Number.isSafeInteger(listed)) kept.issues.set(issue.url, { listed: listed as number, comments });
         }
@@ -978,7 +1037,11 @@ export async function readEscalationAnswers(
         reaction.authorLogin.toLowerCase() === ownerLogin);
       if (gateway.listReactions && (ownerLogin || gateway.operatorLogins !== undefined || gateway.isRepoAdmin)) {
         try {
-          reactions = listedNone(issue.listedReactions) ? [] : await gateway.listReactions(issue.number, issue.url);
+          if (cached) reactions = cached.reactions;
+          else if (!listedNone(issue.listedReactions)) {
+            reads.listReactions++;
+            reactions = await gateway.listReactions(issue.number, issue.url);
+          }
         } catch {
           unreadable++; // comment answers can still land when only the reaction list is unreadable
         }
@@ -1000,6 +1063,7 @@ export async function readEscalationAnswers(
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
           if (isUnattributedAcknowledgement(reaction)) continue; // no permission read, no admin authority
           try {
+            reads.isRepoAdmin++;
             const admin = await gateway.isRepoAdmin(reaction.authorLogin, issue.url);
             if (admin === true) adminReactions.add(reaction);
             else if (admin === false) adminReadRefused.add(reaction);
@@ -1027,6 +1091,7 @@ export async function readEscalationAnswers(
           // W1-T13223: a repository admin is the operator, whatever GitHub's association or the configured list says.
           let admin: boolean;
           try {
+            reads.isRepoAdmin++;
             admin = await gateway.isRepoAdmin(comment.authorLogin, issue.url);
           } catch {
             // deliberate: an unreadable permission is neither an acceptance nor a refusal, so the
@@ -1068,7 +1133,7 @@ export async function readEscalationAnswers(
         if (!answer) continue;
         await landAnswer(taskId, origin, answer, comment.authorLogin, comment.sourceSubject,
           { bare_option: replyIsBareOption(comment.body, issue.body ?? "") }, authority);
-        stage = "answer_parse";
+        enterStage("answer_parse");
         accepted();
         try {
           gateway.reactPlusOne(comment.id, issue.url);
@@ -1124,7 +1189,7 @@ export async function readEscalationAnswers(
           continue;
         }
         await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority, "eyes");
-        stage = "answer_parse";
+        enterStage("answer_parse");
         acceptedAnswers.push({ origin, text: answer, namesOption, reaction: true });
         try {
           gateway.acknowledgeIssueReaction?.(issue.number, issue.url);
@@ -1133,14 +1198,19 @@ export async function readEscalationAnswers(
         }
       }
       // W1-T8511: the question-store write above is unchanged; a feedback GRILL issue ALSO answers its record.
-      stage = "feedback";
+      enterStage("feedback");
       if (deps.feedback) {
         const row = await applyGrilledFeedbackAnswer(deps.feedback, issue, taskId, acceptedAnswers);
         if (row) writeLedger(deps.ledgerPath, { ...row, run_id: runId });
       }
-      stage = "answer_parse";
+      enterStage("answer_parse");
+      const commentsComplete = !Number.isSafeInteger(listed) || comments.length === listed;
+      const reactionsComplete = !Number.isSafeInteger(issue.listedReactions) || reactions.length === issue.listedReactions;
+      if (key !== undefined && unreadable === unreadableBefore && commentsComplete && reactionsComplete) {
+        complete.set(issue.url, { key, comments, reactions });
+      }
     }
-    stage = "refusal_alarm";
+    enterStage("refusal_alarm");
     if (gateway.refusalIssues && historyReadable) {
       unreadable += await raiseRefusalAlarms(history, current, gateway.refusalIssues, deps, runId);
     }
@@ -1158,6 +1228,10 @@ export async function readEscalationAnswers(
       // An unobservable class/message keeps the finite classification reached so far.
       // The reader still rejects below; an accessor's own payload must never escape.
     }
+    complete.clear();
     throw new Error(`escalation answers failed at stage ${stage}: ${kind}`);
+  } finally {
+    enterStage(stage);
+    if (ledgerWritable) passRow();
   }
 }
