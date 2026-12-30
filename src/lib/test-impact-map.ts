@@ -1,13 +1,14 @@
 /**
  * W1-T6083 — WHICH SUITES EXECUTED THE CODE A CHANGE TOUCHES, read from one main coverage run, in
- * SHADOW beside the floor and the narrow arm. W1-T18629: one part is live, {@link executedSuites}: CI adds the
- * suites that executed a changed, rarely run function to the narrow selection. It can only add.
+ * SHADOW beside the floor and the narrow arm. The author preflight runs from it (W1-T12508). In CI one
+ * part is live, {@link executedSuites} (W1-T18629): CI adds the suites that executed a changed, rarely
+ * run function to the narrow selection. It can only add.
  *
  * The import graph cannot narrow an ordinary src/ change: src/run-task.ts reaches 447 of 453 src
  * modules, so ~2,380 of ~2,700 suites reach almost anything (MEASURED 2026-10-06). V8 can: each
  * coverage shard already writes one report per test process. This module turns those reports into
  * an IMPACT MAP — for every src/, scripts/ and bin/ file, the suites that LOADED it and, per
- * function, the suites that EXECUTED it — and selects from it. The impact arm changes nothing that runs.
+ * function, the suites that EXECUTED it — and selects from it. In CI the impact arm changes nothing that runs.
  *
  * SOUNDNESS RULES, each with a test in test/each-test-files-executed-source-blocks-select-in-shadow:
  *   - a changed test selects itself, and the census (path-reading) suites stay selected by path;
@@ -21,8 +22,8 @@
  *     that blanks or redirects NODE_V8_COVERAGE for its children; a suite that only spawns git is
  *     not. So is every suite the map never saw;
  *   - a missing or stale map, a map whose sha the base does not descend from, a changed non-code
- *     input (W1-T6084's read map does not exist yet), or a changed file the map's own sha predates
- *     falls back to the narrow selection and names why.
+ *     input (W1-T6084's read map does not exist yet), or an edit to a line that itself changed after
+ *     the map's sha falls back to the narrow selection and names why.
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -821,13 +822,18 @@ export interface ImpactTouch {
   moduleScope: boolean;
   /** `start:end` keys of the innermost function bodies edited. */
   functions: string[];
+  /** W1-T12508: an edited line itself changed after the map's sha, so the map has no place for it. */
+  overlapsDrift?: true;
 }
 
+type IsWrapper = (row: readonly number[]) => boolean;
+
 /** The innermost function whose BODY (strictly between its first and last line) holds `line`; for
- *  an insertion after old line `line`, the innermost function that holds the gap. */
-function innermost(rows: readonly number[][], line: number, insertion: boolean): string | undefined {
+ *  an insertion after old line `line`, the innermost function that holds the gap. A row `isWrapper` names is skipped. */
+function innermost(rows: readonly number[][], line: number, insertion: boolean, isWrapper: IsWrapper = () => false): string | undefined {
   let best: number[] | undefined;
   for (const row of rows) {
+    if (isWrapper(row)) continue;
     const [s, e] = row as [number, number];
     const inside = insertion ? s <= line && line < e : s < line && line < e;
     if (inside && (!best || e - s < best[1]! - best[0]!)) best = row;
@@ -835,13 +841,62 @@ function innermost(rows: readonly number[][], line: number, insertion: boolean):
   return best ? `${best[0]}:${best[1]}` : undefined;
 }
 
-/** Each changed CODE file's touches. Old-side lines are read in the base's coordinates (the map's),
- *  inertness from the base and head texts; an unreadable text makes none of its lines inert. */
-export function impactTouches(
-  diffText: string,
-  map: ImpactMap,
-  text: { base: (path: string) => string | undefined; head: (path: string) => string | undefined },
-): ImpactTouch[] {
+/** W1-T12508: the rows that are a module's wrapper and not a function: V8's own starts at line 1 and spans the file, and
+ *  a bundler helper's starts at line 1 where no function does. Nearly every loader runs one, so a line it claimed would
+ *  read as a function body they all executed. `lines` is the file's length on the map's sha; an unreadable text leaves
+ *  the longest row to say it. */
+function wrapperRows(rows: readonly number[][], base: string | undefined, lines: number | undefined): IsWrapper {
+  const last = lines ?? rows.reduce((end, row) => Math.max(end, row[1]!), 0);
+  const first = base === undefined ? undefined : stripComments(base, { keepLines: true }).split("\n", 1)[0]!;
+  const startsFunction = first === undefined || /\bfunction\b|=>|\bclass\b/.test(first);
+  return (row) => row[0] === 1 && (row[1]! >= last || !startsFunction);
+}
+
+/** W1-T12508: a base line as the map's line, or for an insertion the line it follows there; undefined where the file
+ *  changed after the map's sha at that very place. `since` is the file's `git diff -U0 <map sha> <base>`. */
+function mapPlacer(since: string): (line: number, insertion: boolean) => number | undefined {
+  const file = parseDiff(since)[0];
+  if (file && file.oldPath === undefined && file.hunks.length > 0) return () => undefined; // the map's sha has no such file
+  const place = (line: number): number | undefined => {
+    let shift = 0;
+    for (const h of file?.hunks ?? []) {
+      // With no new lines the hunk is a deletion after `newStart`; otherwise its new lines have no old place.
+      if (h.newCount > 0 && line >= h.newStart && line < h.newStart + h.newCount) return undefined;
+      if (line >= h.newStart + Math.max(h.newCount, 1)) shift += h.oldCount - h.newCount;
+    }
+    return line + shift;
+  };
+  return (line, insertion) => {
+    if (!insertion) return place(line);
+    const before = line === 0 ? 0 : place(line);
+    const after = place(line + 1);
+    if (before === undefined) return after === undefined ? undefined : after - 1;
+    return after === undefined || after - 1 === before ? before : undefined; // lines deleted from this gap lie between
+  };
+}
+
+const NEW_DECLARATION = /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:(?:async\s+)?function\b|(?:abstract\s+)?class\b|(?:const\s+)?enum\b|(?:const|let|var)\b)/;
+
+/** W1-T12508: whether the live lines among `count` head lines from `start` all belong to top-level declarations that lie
+ *  whole inside them. Nothing on the base ran such text. */
+function onlyNewDeclarations(statements: readonly TopLevelStatement[], start: number, count: number, live: readonly number[]): boolean {
+  const added = statements.filter((s) => s.start >= start && s.end < start + count && !s.shared && NEW_DECLARATION.test(s.text));
+  return live.every((line) => added.some((s) => s.start <= line && line <= s.end));
+}
+
+/** What {@link impactTouches} reads beside the diff and the map. */
+interface TouchTexts {
+  base: (path: string) => string | undefined;
+  head: (path: string) => string | undefined;
+  /** The file's `git diff -U0 <map sha> <base>` where it changed in between; absent, base lines are the map's. */
+  sinceMap?: (path: string) => string | undefined;
+}
+
+/** Each changed CODE file's touches. Old-side lines are read in the base's coordinates and placed in the map's,
+ *  inertness from the base and head texts; an unreadable text makes none of its lines inert. A hunk that only adds a new
+ *  top-level declaration is inert too, and a module's wrapper row holds no line (W1-T12508). `shipped` keeps the rule
+ *  {@link executedSuites} went live with, where neither holds, so CI's own selection does not move. */
+export function impactTouches(diffText: string, map: ImpactMap, text: TouchTexts, shipped = false): ImpactTouch[] {
   const touches: ImpactTouch[] = [];
   for (const f of parseDiff(diffText)) {
     const path = f.oldPath;
@@ -857,6 +912,12 @@ export function impactTouches(
     const headText = text.head(path);
     const oldInert = baseText === undefined ? new Set<number>() : inertLines(baseText);
     const newInert = headText === undefined ? new Set<number>() : inertLines(headText);
+    const since = text.sinceMap?.(path);
+    const place = since === undefined ? (line: number) => line : mapPlacer(since);
+    const drifted = since === undefined ? 0 : (parseDiff(since)[0]?.hunks ?? []).reduce((n, h) => n + h.oldCount - h.newCount, 0);
+    const isWrapper = shipped ? undefined
+      : wrapperRows(rows, baseText, baseText === undefined ? undefined : baseText.replace(/\n$/, "").split("\n").length + drifted);
+    let statements: TopLevelStatement[] | undefined;
     const fnKeys = new Set<string>();
     for (const h of f.hunks) {
       const oldLines = Array.from({ length: h.oldCount }, (_, i) => h.oldStart + i);
@@ -864,11 +925,18 @@ export function impactTouches(
       const liveOld = oldLines.filter((l) => !oldInert.has(l));
       const liveNew = newLines.filter((l) => !newInert.has(l));
       if (liveOld.length === 0 && liveNew.length === 0) continue;
+      if (!shipped && liveOld.length === 0 && headText !== undefined &&
+          onlyNewDeclarations(statements ??= topLevelStatements(headText), h.newStart, h.newCount, liveNew)) continue;
       const anchors: Array<[number, boolean]> = liveOld.length > 0
         ? liveOld.map((l) => [l, false])
         : h.oldCount > 0 ? oldLines.map((l) => [l, false]) : [[h.oldStart, true]];
       for (const [line, insertion] of anchors) {
-        const key = innermost(rows, line, insertion);
+        const mapped = place(line, insertion);
+        if (mapped === undefined) {
+          touch.overlapsDrift = true;
+          continue;
+        }
+        const key = innermost(rows, mapped, insertion, isWrapper);
         if (key === undefined) touch.moduleScope = true;
         else fnKeys.add(key);
       }
@@ -947,7 +1015,11 @@ export interface ImpactArmInput {
   drift: { distance?: number; changedSinceMap: readonly string[]; problem?: string };
   /** A file's text at the change's base, for inert-line detection. */
   baseText?: (path: string) => string | undefined;
+  /** W1-T12508: one file's `git diff -U0` from the map's sha to the change's base; undefined when git gave none. */
+  sinceMap?: (path: string) => string | undefined;
   stalenessBound?: number;
+  /** W1-T12508: handed the arm as it was selected, for a caller that needs each suite's tier: a selection carries none. */
+  onArm?: (arm: ImpactArm) => void;
 }
 
 /** What the selector already knows when it asks for the arm. */
@@ -963,8 +1035,15 @@ export interface ImpactArmContext {
   fallback: readonly string[];
 }
 
+/** W1-T12508: why the arm holds a suite, most relevant first. A `loader` only loaded a module edited outside every
+ *  function; the map cannot say what a `map-blind` suite executed. */
+export const IMPACT_TIERS = ["changed", "executed", "path-reader", "loader", "map-blind", "recent"] as const;
+export type ImpactTier = (typeof IMPACT_TIERS)[number];
+
 export interface ImpactArm {
   suites: string[];
+  /** Each suite's most relevant tier; absent on a fallback. */
+  tiers?: Record<string, ImpactTier>;
   /** Set when the arm fell back, naming why. */
   fallback?: string;
   /** Suites selected only because they failed recently. */
@@ -973,6 +1052,16 @@ export interface ImpactArm {
 }
 
 const CODE_PATH = /^(?:src|scripts|bin)\/.*\.(?:ts|mts|mjs|js|cjs)$/;
+
+/** Why no impact map can place `changed`, asked before one is fetched: a path it does not model, or no code at all. */
+export function impactMapCannotPlace(changed: readonly string[]): string | undefined {
+  return nonCodeInput(changed) ?? (changed.some((f) => CODE_PATH.test(f)) ? undefined : "the change edits no code file");
+}
+
+function nonCodeInput(changed: readonly string[]): string | undefined {
+  const nonCode = changed.find((f) => !SUITE.test(f) && !CODE_PATH.test(f));
+  return nonCode === undefined ? undefined : `non-code input ${nonCode} — the read map (W1-T6084) does not exist yet`;
+}
 
 /** Why the arm cannot speak for this change, or undefined when it can. */
 function fallbackReason(input: ImpactArmInput, changed: readonly string[], bound: number): string | undefined {
@@ -984,34 +1073,47 @@ function fallbackReason(input: ImpactArmInput, changed: readonly string[], bound
   if (input.drift.distance > bound) {
     return `impact map ${map.sha.slice(0, 12)} is stale: ${input.drift.distance} commits behind the base, past its bound of ${bound}`;
   }
-  const nonCode = changed.find((f) => !SUITE.test(f) && !CODE_PATH.test(f));
-  if (nonCode !== undefined) return `non-code input ${nonCode} — the read map (W1-T6084) does not exist yet`;
+  const nonCode = nonCodeInput(changed);
+  if (nonCode !== undefined) return nonCode;
   const since = new Set(input.drift.changedSinceMap);
-  const drifted = changed.find((f) => CODE_PATH.test(f) && since.has(f));
+  const drifted = changed.find((f) => CODE_PATH.test(f) && since.has(f) && input.sinceMap?.(f) === undefined);
   if (drifted !== undefined) return `${drifted} changed after the impact map's sha, so its line positions are not the map's`;
   if (input.diffText.trim() === "" && changed.some((f) => CODE_PATH.test(f))) return "no diff to place the change in the map";
   return undefined;
 }
 
-/** THE IMPACT ARM — see the file header. Pure: it decides from its arguments alone. */
+/** THE IMPACT ARM — see the file header. It decides from its arguments alone. */
 export function impactArmSelection(input: ImpactArmInput, ctx: ImpactArmContext): ImpactArm {
-  const bound = input.stalenessBound ?? IMPACT_MAP_STALENESS_BOUND;
-  const fallback = fallbackReason(input, ctx.changed, bound);
-  if (fallback !== undefined) {
-    return { suites: [...ctx.fallback].sort(), fallback, recentOnly: [], reasons: [`impact arm fell back: ${fallback}`] };
-  }
+  const arm = selectImpactArm(input, ctx);
+  input.onArm?.(arm);
+  return arm;
+}
+
+function selectImpactArm(input: ImpactArmInput, ctx: ImpactArmContext): ImpactArm {
+  const fellBack = (fallback: string): ImpactArm =>
+    ({ suites: [...ctx.fallback].sort(), fallback, recentOnly: [], reasons: [`impact arm fell back: ${fallback}`] });
+  const fallback = fallbackReason(input, ctx.changed, input.stalenessBound ?? IMPACT_MAP_STALENESS_BOUND);
+  if (fallback !== undefined) return fellBack(fallback);
   const map = input.map!;
-  const reasons = new Map<string, string>();
-  const pick = (s: string, why: string) => {
-    if (SUITE.test(s) && !reasons.has(s)) reasons.set(s, why);
-  };
-  for (const f of ctx.changed) if (SUITE.test(f)) pick(f, "changed test");
-  for (const s of ctx.pathReaders) pick(s, "reads a changed file by path");
-  for (const s of ctx.pathNamers) pick(s, "names a changed file by path");
+  const since = new Set(input.drift.changedSinceMap);
   const touches = impactTouches(input.diffText, map, {
     base: input.baseText ?? (() => undefined),
     head: (p) => ctx.files.get(p),
+    sinceMap: (p) => (since.has(p) ? input.sinceMap?.(p) : undefined),
   });
+  const overlap = touches.find((t) => t.overlapsDrift);
+  if (overlap) return fellBack(`${overlap.path} changed after the impact map's sha on a line this change edits, so that line has no place in the map`);
+  const reasons = new Map<string, string>();
+  const tiers = new Map<string, ImpactTier>();
+  const pick = (s: string, why: string, tier: ImpactTier) => {
+    if (!SUITE.test(s)) return;
+    if (!reasons.has(s)) reasons.set(s, why);
+    const held = tiers.get(s);
+    if (held === undefined || IMPACT_TIERS.indexOf(tier) < IMPACT_TIERS.indexOf(held)) tiers.set(s, tier);
+  };
+  for (const f of ctx.changed) if (SUITE.test(f)) pick(f, "changed test", "changed");
+  for (const s of ctx.pathReaders) pick(s, "reads a changed file by path", "path-reader");
+  for (const s of ctx.pathNamers) pick(s, "names a changed file by path", "path-reader");
   const spawners = spawningSuites(ctx.files);
   const unloaded: string[] = [];
   for (const t of touches) {
@@ -1020,28 +1122,29 @@ export function impactArmSelection(input: ImpactArmInput, ctx: ImpactArmContext)
       unloaded.push(t.path); // loaded by no process on the map's sha; the floor's spawners cover it below
       continue;
     }
-    if (t.moduleScope) for (const i of file.loadedBy) pick(map.suites[i]!, `loads ${t.path} (module-scope edit)`);
+    if (t.moduleScope) for (const i of file.loadedBy) pick(map.suites[i]!, `loads ${t.path} (module-scope edit)`, "loader");
     for (const row of file.functions) {
       if (!t.functions.includes(`${row[0]}:${row[1]}`)) continue;
-      for (const i of row.slice(2)) pick(map.suites[i]!, `executed ${t.path}:${row[0]}-${row[1]}`);
+      for (const i of row.slice(2)) pick(map.suites[i]!, `executed ${t.path}:${row[0]}-${row[1]}`, "executed");
     }
   }
   const known = new Set(map.suites);
   const uncreditable = uncreditableSpawners(ctx.files);
   const credited = map.spawnCredited === undefined ? undefined : new Set(map.spawnCredited.map((i) => map.suites[i]));
-  const since = new Set(input.drift.changedSinceMap);
+  const blind = (s: string, why: string) => pick(s, why, "map-blind");
   for (const s of ctx.floor) {
-    if (uncreditable.has(s)) pick(s, "sets NODE_V8_COVERAGE for its children, so the map cannot credit them; the floor reaches it");
-    else if (spawners.has(s) && credited === undefined) pick(s, "spawns children the map cannot credit (it predates child attribution); the floor reaches it");
-    else if (spawners.has(s) && !credited!.has(s)) pick(s, "spawns repo code but the map credits it no child report; the floor reaches it");
-    else if (spawners.has(s) && unloaded.length > 0) pick(s, `spawns repo code and ${unloaded[0]} is loaded by no process on the map's sha; the floor reaches it`);
-    else if (!known.has(s)) pick(s, "absent from the impact map; the floor reaches it");
-    else if (since.has(s)) pick(s, "changed after the impact map's sha; the floor reaches it");
+    if (uncreditable.has(s)) blind(s, "sets NODE_V8_COVERAGE for its children, so the map cannot credit them; the floor reaches it");
+    else if (spawners.has(s) && credited === undefined) blind(s, "spawns children the map cannot credit (it predates child attribution); the floor reaches it");
+    else if (spawners.has(s) && !credited!.has(s)) blind(s, "spawns repo code but the map credits it no child report; the floor reaches it");
+    else if (spawners.has(s) && unloaded.length > 0) blind(s, `spawns repo code and ${unloaded[0]} is loaded by no process on the map's sha; the floor reaches it`);
+    else if (!known.has(s)) blind(s, "absent from the impact map; the floor reaches it");
+    else if (since.has(s)) blind(s, "changed after the impact map's sha; the floor reaches it");
   }
-  for (const s of ctx.recent) pick(s, "failed recently");
+  for (const s of ctx.recent) pick(s, "failed recently", "recent");
   const suites = [...reasons.keys()].sort();
   return {
     suites,
+    tiers: Object.fromEntries(suites.map((s) => [s, tiers.get(s)!])),
     recentOnly: suites.filter((s) => reasons.get(s) === "failed recently"),
     reasons: suites.map((s) => `${s}: ${reasons.get(s)}`),
   };
@@ -1073,11 +1176,19 @@ export function impactDrift(root: string, mapSha: string, base: string, run: Run
 }
 
 /** Everything the arm needs for a checkout: the map at `mapPath`, its drift against `base`, and the
- *  base's texts read through git. */
+ *  base's texts and each drifted file's own diff read through git. */
 export function readImpactArmInput(root: string, mapPath: string, base: string, diffText: string, run: Run = defaultRun): ImpactArmInput {
   const { map, problem } = readImpactMap(mapPath);
   const drift = map ? impactDrift(root, map.sha, base, run) : { changedSinceMap: [] };
-  return { ...(map ? { map } : { mapProblem: problem }), diffText, drift, baseText: textAt(root, run, base) };
+  const since = new Map<string, string | undefined>();
+  const sinceMap = (path: string): string | undefined => {
+    if (!since.has(path)) {
+      const r = gitIn(root, run)(["diff", "-U0", "--no-renames", map!.sha, base, "--", path]);
+      since.set(path, r.status === 0 ? r.stdout : undefined);
+    }
+    return since.get(path);
+  };
+  return { ...(map ? { map, sinceMap } : { mapProblem: problem }), diffText, drift, baseText: textAt(root, run, base) };
 }
 
 /** W1-T18629: how many suites may have executed a changed function (or loaded a changed module) before that says
@@ -1122,7 +1233,7 @@ export function executedSuites(
   const take = (ids: readonly number[]) => {
     if (ids.length <= limit) for (const i of ids) picked.add(map.suites[i]!);
   };
-  for (const touch of impactTouches(diffText, map, text)) {
+  for (const touch of impactTouches(diffText, map, text, true)) {
     const file = map.files[touch.path];
     if (!file) continue; // no process loaded it on the map's sha, so no suite is known to run it
     if (touch.moduleScope) take(file.loadedBy);
@@ -1145,29 +1256,46 @@ function functionLabel(path: string, base: string | undefined, line: number): st
   return name === undefined ? `${path}:${line}` : `${path}#${name}`;
 }
 
+/** One top-level statement: its first line as code, and its lines, 1-based and inclusive. */
+interface TopLevelStatement {
+  text: string;
+  start: number;
+  end: number;
+  /** More code follows it on one of its own lines. */
+  shared: boolean;
+}
+
+function topLevelStatements(content: string): TopLevelStatement[] {
+  const lines = maskLiterals(stripComments(content, { keepLines: true })).split("\n");
+  const found: TopLevelStatement[] = [];
+  let open: TopLevelStatement | undefined;
+  let depth = 0;
+  lines.forEach((line, i) => {
+    if (depth <= 0 && /^[^\s)\]}]/.test(line)) found.push((open = { text: line, start: i + 1, end: i + 1, shared: false }));
+    if (open && line.trim() !== "") open.end = i + 1;
+    for (let at = 0; at < line.length; at += 1) {
+      const c = line[at]!;
+      if ("([{".includes(c)) depth += 1;
+      else if (")]}".includes(c)) depth -= 1;
+      // A block's `}` ends a function or class, unless more of its type follows; an initializer runs on to its `;`.
+      if (!open || depth !== 0 || (c !== ";" && c !== "}")) continue;
+      const rest = line.slice(at + 1);
+      if (c === ";" ? /[^\s;]/.test(rest) : /^\s*[\w$("'`]/.test(rest) && !/^(?:export\s+)?(?:const|let|var)\b/.test(open.text)) open.shared = true;
+    }
+  });
+  return found;
+}
+
 /** A top-level variable and the lines of its whole statement, 1-based and inclusive. */
 interface TopLevelConstant { name: string; start: number; end: number }
 
 /** The top-level `const`, `let` and `var` declarations of `content` that hold data. One that holds a function is left
  *  out: the map has its body, so an edit inside it is a changed function already. */
 function topLevelConstants(content: string): TopLevelConstant[] {
-  const lines = maskLiterals(stripComments(content, { keepLines: true })).split("\n");
-  const found: TopLevelConstant[] = [];
-  let open: TopLevelConstant | undefined;
-  let depth = 0;
-  lines.forEach((line, i) => {
-    if (depth <= 0 && /^[^\s)\]}]/.test(line)) {
-      open = undefined;
-      const m = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
-      if (m && !/=\s*(?:async\b\s*)?(?:\(|<|function\b|[\w$]+\s*=>)/.test(line)) found.push((open = { name: m[1]!, start: i + 1, end: i + 1 }));
-    }
-    if (open && line.trim() !== "") open.end = i + 1;
-    for (const c of line) {
-      if ("([{".includes(c)) depth += 1;
-      else if (")]}".includes(c)) depth -= 1;
-    }
+  return topLevelStatements(content).flatMap(({ text, start, end }) => {
+    const m = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(text);
+    return m && !/=\s*(?:async\b\s*)?(?:\(|<|function\b|[\w$]+\s*=>)/.test(text) ? [{ name: m[1]!, start, end }] : [];
   });
-  return found;
 }
 
 /** `file`'s function rows without the build's own helpers. A bundled module's helpers are mapped to spans that start at

@@ -17,6 +17,10 @@ export interface CarriedRow {
 
 export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
 
+/** The distinct outcomes a row's entries carry, as one key. */
+const outcomeSet = (entries: unknown): string => JSON.stringify([...new Set((Array.isArray(entries) ? entries : [])
+  .map((entry: { outcome?: unknown } | null) => String(entry?.outcome)))].sort());
+
 /**
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
  * never read from the live file. `main.health.observed`: sweep.ts `mainLatestRunFromLedger` keeps
@@ -35,6 +39,15 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
+  // W1-T20049: the refresh pacing takes the newest admission and the newest one that asked GitHub for a refresh, which its
+  // entries' outcomes tell, so the newest row of each set of outcomes answers both.
+  ["sweep.base_red.refresh_admission", (row: Record<string, unknown>) => outcomeSet(row.admitted)],
+  ["queue_judge.scorecard", () => ""],
+  ["queue_judge.packs_left_out", () => ""],
+  ["host_resource.janitor_pass", (row: Record<string, unknown>) => String(row.host)],
+  // Their readers take the archives, and no reader asks the live file for an older row.
+  ["operator.intervention", () => ""],
+  ["escalation.judged", () => ""],
   ["escalation.deduped", (row: Record<string, unknown>) => `${String(row.task_id)}:${String(row.issue_url)}`],
   // W1-T8621: a busy run writes several a minute, so a count of rows would drop the newest one of a run gone quiet.
   ["worker.state", (row: Record<string, unknown>) => String(row.run_id)],
@@ -63,6 +76,9 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",
+  // W1-T20049: the first is read from the archives only, the others by one open pull request or its head, and by gardens from the archives.
+  // `fix.commit_refused` and `fix.stood_down` stay: they end a TASK's round (sweep.ts's readFixRungEnd), whose `fix.dispatch` row stays too.
+  "fix.self_check", "fix.learnings_outcome", "fix.pin_request", "sweep.fix.dispatch_failed",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
