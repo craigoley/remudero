@@ -38,6 +38,7 @@ import {
 } from "#src/lib/measurement-cadence.js";
 import { papercutGardenSpec } from "#src/lib/papercuts.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { renderRewriteTask } from "#src/lib/plain-language-gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { scoutShard } from "#src/lib/scout-gardener.js";
 import { sessionDraftRecord } from "#src/lib/triage-session-drafts.js";
@@ -330,6 +331,9 @@ export const CENSUS: readonly CensusMember[] = [
       design: "NO-INVARIANTS: the reader is new.", acceptance: SPEC.acceptance, rationale: "OBSERVED 2026-12-24: the reader refused the row.",
     }]) }, "W1-T998348"),
   ] },
+  { name: "plain-language rewrite", module: "src/lib/plain-language-gardener.ts", writer: "renderMachineShard", render: () => [
+    renderRewriteTask({ kind: "documents", file: "docs/plain.md", measured: { longSentences: 2, capitalWords: 1, avoidedWords: 3 }, reads: 1, rank: 6 }, "W1-T998349"),
+  ] },
 ];
 
 function sourceFiles(dir: string): string[] {
@@ -358,7 +362,7 @@ test("W1-T12833 criterion 3: one record from every machine generator passes the 
   assert.deepEqual(CENSUS.map((m) => m.name), [
     "ci-friction", "flake-incident", "flow stage", "flow follow-up", "flow-remedy", "gate false-positive", "gate headroom",
     "gate comment-compression", "gate defuse", "host-resource", "papercuts", "scout", "selector-shadow miss",
-    "selector-shadow structural", "CI-learning draft", "session draft",
+    "selector-shadow structural", "CI-learning draft", "session draft", "plain-language rewrite",
   ]);
   const refused: string[] = [];
   for (const member of CENSUS) {
@@ -390,7 +394,7 @@ test("W1-T12833 criterion 3: one record from every machine generator passes the 
   const expected: Record<string, number> = {};
   for (const member of CENSUS) expected[`${member.module}:${member.writer}`] = (expected[`${member.module}:${member.writer}`] ?? 0) + 1;
   const found = writerCallSites();
-  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 16, "positive control: the scan saw the sixteen call sites this census names");
+  assert.equal(Object.values(found).reduce((a, b) => a + b, 0), 17, "positive control: the scan saw the seventeen call sites this census names");
   assert.deepEqual(found, expected, "a module that calls the shared writer has one census member per call site: add the member and its declaration together");
 });
 
