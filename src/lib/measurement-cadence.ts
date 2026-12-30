@@ -1662,13 +1662,8 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
 /** W1-T19365: the replay's own row, once per measurement run. The run's row is written before the replay starts. */
 export const FIX_LINEAGE_RUN_STEP = "fix.lineage_replay.run";
 
-/** W1-T19365: OBSERVED 2026-12-27: the replay was the run's last step, core restarted 24 minutes into it, and the finished
- *  report was discarded with the run. A run therefore records its result first, and its process goes on with the replay. The
- *  daemon may start the next run meanwhile, so a lock keeps two replays from paying for the same case. Never throws: the
- *  run's exit code is its own. */
-export async function measurementThenFixLineage(runId: string, measure: () => Promise<number>, ports: () => FixLineageCadencePorts): Promise<number> {
-  const code = await measure();
-  if (code !== 0) return code;
+/** Run in the replay process. The lock keeps two fires from paying for the same case. */
+export async function recordFixLineageReplay(runId: string, ports: () => FixLineageCadencePorts): Promise<number> {
   try {
     const { stateDir, ...rest } = ports();
     const started = systemClock.now();
@@ -1691,7 +1686,7 @@ export async function measurementThenFixLineage(runId: string, measure: () => Pr
   } catch (e) {
     process.stderr.write(`fix-lineage replay not run or not recorded: ${String((e as Error)?.message ?? e)}\n`); // the run stands
   }
-  return code;
+  return 0;
 }
 
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
