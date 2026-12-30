@@ -31,7 +31,7 @@ import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-in
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
-import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
+import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, checksFailedAgainAfterRerun, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { requireGhVersion, ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -6497,6 +6497,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, lane: "fix" }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    // OBSERVED 2026-12-25 to 12-30: 14 of 19 refuted FLAKE answers came after the sweep had re-run the same red check.
+    const failedAgain = refutedFlake ? [] : checksFailedAgainAfterRerun([...roundLedger], priorHeadSha, priorCiFailures ?? []);
     const crossJobFailures = refutedFlake ? [] : testsReproducedAcrossJobs(priorCiFailures ?? []);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
@@ -6532,6 +6534,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
+      ...(failedAgain.length > 0 ? [`Already re-run at ${priorHeadSha}, and failed again: ` +
+        `${failedAgain.map((failure) => JSON.stringify(failure.name)).join(", ")}. A FLAKE answer for that gets no other rerun and spends the strike. ` +
+        "Make a real fix, or answer NEEDS_SCOPE or BASE_RED." +
+        (failedAgain.some((failure) => failure.name === "flake-screen")
+          ? " flake-screen runs each test file this pull request adds several times, so a test that fails there only sometimes is this pull request's own defect." : "")] : []),
       ...(crossJobFailures.length > 0 ? [`Separate machines already reproduced these failed tests at ${priorHeadSha}: ` +
         crossJobFailures.map(({ test, file, checks }) =>
           `${JSON.stringify(test)} in ${JSON.stringify(file)} (jobs ${checks.map((check) => JSON.stringify(check)).join(", ")})`).join("; ") +
