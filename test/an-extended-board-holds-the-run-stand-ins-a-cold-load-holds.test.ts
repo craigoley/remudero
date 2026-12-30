@@ -72,6 +72,18 @@ test("W1-T14054 criterion 2: a repeated sweep fact restores the older run's stan
   assert.deepEqual(f.parity(extended), [[TASK, "older", time(10)]]);
 });
 
+test("W1-T14054: restoring an activity slot considers the worker stand-in", (t) => {
+  const f = fixture(t);
+  f.append(
+    row("worker.activity", "worker", 25, { event_kind: "working", requested_model: "sonnet" }),
+    sweep("newer", 1), activity("older", 10), activity("newer", 20),
+  );
+  const extended = f.board();
+  f.parity(extended);
+  f.append(sweep("newer", 30));
+  assert.deepEqual(f.parity(extended), [[TASK, "worker", time(25)]]);
+});
+
 test("W1-T14054 criterion 3: a second deletion during reset is included in the same update", (t) => {
   const f = fixture(t);
   f.append(fact("anchor", 1), fact("older", 10), fact("newer", 20));
