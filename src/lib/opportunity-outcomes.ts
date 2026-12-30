@@ -1,4 +1,4 @@
-import { readFileSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, lstatSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
 import { acquireInflightLock, parseInflightLockInfo } from "./inflight-lock.js";
@@ -429,7 +429,7 @@ export { improvementOutcomeStateDir } from "./code-health-store.js";
 export async function reconcileManagedImprovementEffects(input: {
   stateDir: string; repoRoot: string; repository: string; clock?: Clock; log: GardenerDeps["log"];
   fetch?: (args: string[]) => unknown | Promise<unknown>;
-}): Promise<{ state: "reported" | "partial" | "not_collected"; expectedScopes: number | null; publishedScopes: number }> {
+}): Promise<{ state: "reported" | "partial" | "not_collected"; expectedScopes: number | null; publishedScopes: number; unmountedInstances?: string[] }> {
   const clock = input.clock ?? systemClock;
   let inventory: ReturnType<typeof readCodeHealthInventory>, publisher: { instances?: Array<{ instanceId: string; options?: { controlRoot?: string; planPath?: string } }> };
   try {
@@ -448,8 +448,10 @@ export async function reconcileManagedImprovementEffects(input: {
   };
   scopes.sort((a, b) => lastPass(a.stateDir) - lastPass(b.stateDir) || a.instance.localeCompare(b.instance));
   // PRIMARY CONTROLS: four repository/instance projections and 24 new GitHub reads per pass.
-  // Deferred scopes retain their own old clocks and sort ahead of recently published ones.
-  let reads = 24, publishedScopes = 0;
+  // Deferred scopes retain their own old clocks and sort ahead of recently published ones. So does a scope that
+  // fails, so only a projection that ran counts toward the four: a lasting failure must not hold another's turn.
+  let reads = 24, publishedScopes = 0, projections = 0;
+  const unmountedInstances: string[] = [];
   const cache = new Map<string, unknown>(), fetch = input.fetch ?? ghJsonAsync;
   const boundedFetch = async (args: string[]): Promise<unknown> => {
     const key = JSON.stringify(args);
@@ -457,11 +459,15 @@ export async function reconcileManagedImprovementEffects(input: {
     if (reads === 0) throw new Error("Follow-up is waiting for the next admitted evidence pass.");
     reads--; const value = await fetch(args); cache.set(key, value); return value;
   };
-  for (const scope of scopes.slice(0, 4)) {
+  for (const scope of scopes) {
+    if (projections === 4) break;
     let lock: ReturnType<typeof acquireInflightLock> | undefined, owns: (() => boolean) | undefined;
     try {
       const matches = publisher.instances!.filter(row => row.instanceId === scope.instance), options = matches[0]?.options;
       if (matches.length !== 1 || !options || typeof options.controlRoot !== "string" || !isAbsolute(options.controlRoot) || typeof options.planPath !== "string" || !isAbsolute(options.planPath)) throw new Error("The native repository paths could not be verified.");
+      // Serve publishes these paths, and only serve mounts the other instances. A root that is absent here is out of this
+      // process's reach, not a failed read; a root that is present without its state still fails below.
+      if (!existsSync(options.controlRoot)) { unmountedInstances.push(scope.instance); continue; }
       const locks = join(scope.stateDir, "effect-locks"), path = join(locks, "publication.lock");
       const acquire = () => acquireInflightLock(locks, "publication", { run_id: `improvement-effect:${randomUUID()}`, reclaim: false });
       try { lock = acquire(); }
@@ -514,10 +520,12 @@ export async function reconcileManagedImprovementEffects(input: {
       const ports = productionOpportunityOutcomePorts({ stateDir: scope.stateDir, clock, log },
         { intake, fetchImprovementAsync: boundedFetch, nativeStateDir, evidenceStateDir: input.stateDir, improvementOnly: true, mayPublish: owns });
       const outcomes = await reconcileOpportunityOutcomesAsync(ports);
+      projections++;
       if (!outcomes.some(row => row.state === "unavailable")) publishedScopes++;
     } catch (error) {
       input.log("improvement_effects.repository_unavailable", { repository: scope.repository, instance: scope.instance, reason: "native follow-up could not be completed", error: String(error) });
     } finally { if (lock && owns?.()) lock.release(); }
   }
-  return { state: publishedScopes === scopes.length && inventory.unresolvedInstances.length === 0 ? "reported" : "partial", expectedScopes: scopes.length, publishedScopes };
+  return { state: publishedScopes === scopes.length && inventory.unresolvedInstances.length === 0 ? "reported" : "partial", expectedScopes: scopes.length, publishedScopes,
+    ...(unmountedInstances.length ? { unmountedInstances } : {}) };
 }
