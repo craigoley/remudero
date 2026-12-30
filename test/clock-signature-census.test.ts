@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   scanClockSignatures as scanClockSignaturesFromRoot,
   scanClockSignaturesFromText,
   // @ts-ignore the executable .mjs module is exercised directly by the ratchet and has no declaration file.
-} from "../scripts/clock-signature-ratchet.mjs";
+} from "#scripts/clock-signature-ratchet.mjs";
 
 // ── W1-T2897: THE CLOCK-SIGNATURE CENSUS — HOLDS THE DRIFT THE SWEEP ONLY COUNTS ────────────────
 //
@@ -31,13 +31,12 @@ import {
 // SCOPE: `src/` only, matching the audit's own `-- src` restriction — `test/`, `scripts/`,
 // `apps/*/src`, and `packages/*/src` are not walked here.
 
-const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BASELINE_PATH = join(REPO_ROOT, "scripts", "clock-signature-baseline.json");
 
 export interface ClockSignatureRow {
   /** Sites matching one of the four incompatible `now`-shaped signatures declared in this file. */
   legacy: number;
-  /** Bare `Date.now()` call sites in this file. */
+  /** `Date.now()` calls and bare `Date.now` references in this file. */
   dateNow: number;
   /** Bare `new Date(` call sites in this file. */
   newDate: number;
@@ -53,6 +52,13 @@ export function scanClockSignatures(): Record<string, ClockSignatureRow> {
 function readBaseline(): Record<string, ClockSignatureRow> {
   return JSON.parse(readFileSync(BASELINE_PATH, "utf8"));
 }
+
+test("W1-T20053 criterion 4: the committed dateNow row for daemon.ts equals the scanner count and includes its bare Date.now defaults", () => {
+  const file = "src/cli/commands/daemon.ts";
+  // Two direct calls and two dependency defaults, one invoked through parentheses.
+  assert.equal(readBaseline()[file].dateNow, 4);
+  assert.equal(scanClockSignatures()[file].dateNow, 4);
+});
 
 test("a clock token in a doc comment scores zero", () => {
   assert.deepEqual(
