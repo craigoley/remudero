@@ -73,16 +73,20 @@ export function fixLineageCadencePorts(named: Config | undefined): FixLineageCad
 
 const FIX_LINEAGE_REPLAY_CHILD_FLAG = "--fix-lineage-replay-child";
 
-async function launchFixLineageReplay(runId: string): Promise<void> {
+export async function launchFixLineageReplay(
+  runId: string,
+  spawnChild: typeof spawn = spawn,
+  writeError: (message: string) => void = message => process.stderr.write(message),
+): Promise<void> {
   try {
-    const replay = spawn(process.execPath, [...process.execArgv, process.argv[1]!, FIX_LINEAGE_REPLAY_CHILD_FLAG, runId], {
+    const replay = spawnChild(process.execPath, [...process.execArgv, process.argv[1]!, FIX_LINEAGE_REPLAY_CHILD_FLAG, runId], {
       detached: true,
       stdio: ["ignore", "ignore", "inherit"],
     });
     await once(replay, "spawn");
     replay.unref();
   } catch (e) {
-    process.stderr.write(`fix-lineage replay did not start: ${String(e)}\n`);
+    writeError(`fix-lineage replay did not start: ${String(e)}\n`);
   }
 }
 

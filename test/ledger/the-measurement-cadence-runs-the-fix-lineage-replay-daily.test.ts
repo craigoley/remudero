@@ -640,6 +640,15 @@ test("W1-T19886 criterion 2: an interrupted detached replay leaves the completed
   });
 });
 
+test("fix-lineage cadence: a failed detached replay launch reports its error", async () => {
+  const { launchFixLineageReplay } = await import("#src/measurement-cadence-child.js");
+  let diagnostic = "";
+  await launchFixLineageReplay("run-test", (() => { throw new Error("spawn refused"); }) as typeof spawn, message => {
+    diagnostic += message;
+  });
+  assert.equal(diagnostic, "fix-lineage replay did not start: Error: spawn refused\n");
+});
+
 test("fix-lineage cadence: the child's production ports run the replay verb and refuse another root", async t => {
   const { fixLineageCadencePorts } = await import("#src/measurement-cadence-child.js");
   await withTempDir("t16370", async dir => {
