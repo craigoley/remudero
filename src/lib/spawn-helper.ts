@@ -502,10 +502,11 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
 }
 
 export const SPAWN_ROUTED_STEP = "spawn.routed";
-export const SERVE_SPAWN_HELPER_STEP = "serve.spawn_helper";
 const hundredths = (ms: number): number => Math.round(ms * 100) / 100;
 
 type RowLog = (step: string, extra?: Record<string, unknown>) => void;
+/** The notes of routed-spawn windows: a boot over one of these is already windowed and is not summarized again. */
+const windowedLogs = new WeakSet<RowLog>();
 export function createRoutedSpawnWindow(log: RowLog, seams: {
   clock?: Clock;
   setInterval?: typeof setInterval;
@@ -536,19 +537,21 @@ export function createRoutedSpawnWindow(log: RowLog, seams: {
   };
   const timer = (seams.setInterval ?? setInterval)(flush, 60_000);
   timer.unref();
+  const note = (step: string, extra?: Record<string, unknown>): void => {
+    if (step !== SPAWN_ROUTED_STEP) return log(step, extra);
+    if (stopped) return;
+    calls++;
+    if (extra?.via === "helper") helper++;
+    if (extra?.via === "direct") direct++;
+    const ms = Number(extra?.sync_ms ?? 0);
+    syncMs += ms;
+    maxSyncMs = Math.max(maxSyncMs, ms);
+    count(commands, extra?.command);
+    if (extra?.reason !== undefined) count(reasons, extra.reason);
+  };
+  windowedLogs.add(note);
   return {
-    note: (step, extra) => {
-      if (step !== SPAWN_ROUTED_STEP) return log(step, extra);
-      if (stopped) return;
-      calls++;
-      if (extra?.via === "helper") helper++;
-      if (extra?.via === "direct") direct++;
-      const ms = Number(extra?.sync_ms ?? 0);
-      syncMs += ms;
-      maxSyncMs = Math.max(maxSyncMs, ms);
-      count(commands, extra?.command);
-      if (extra?.reason !== undefined) count(reasons, extra.reason);
-    },
+    note,
     flush,
     stop() {
       if (stopped) return;
@@ -734,7 +737,7 @@ export function bootSpawnHelper(
   }
   try {
     installedSpawnHelper()?.stop();
-    const summary = step === SERVE_SPAWN_HELPER_STEP ? { log, flush: () => {} } : summarizeRoutedStarts(log);
+    const summary = windowedLogs.has(log) ? { log, flush: () => {} } : summarizeRoutedStarts(log);
     const helper = keepSpawnHelper(step, { log: summary.log }, start);
     const stop = helper.stop;
     summariesAtExit.add(summary.flush);
