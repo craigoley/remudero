@@ -506,6 +506,23 @@ export function withGhKillEscalation<T extends { stdout: string; stderr: string 
   return execPromise;
 }
 
+const actTimeHeadReads = new AsyncLocalStorage<true>();
+
+export function withActTimeHeadReads<T>(fn: () => T): T {
+  return actTimeHeadReads.run(true, fn);
+}
+
+function isActTimeHeadRead(args: readonly string[]): boolean {
+  // A merged head can trigger issue reconciliation in the same scope.
+  return actTimeHeadReads.getStore() === true && args[0] === "api" &&
+    /^repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(parseGhApiArgv(args).endpoint ?? "");
+}
+
+// Ordinary reads must go through their own admission even if the same head read is in flight.
+function installationReadClassKey(args: readonly string[]): string {
+  return isActTimeHeadRead(args) ? "act-time-head:" : "";
+}
+
 /** Coalesce exact async reads across daemon, review and console before cadence admission.
  * Remove rejected reads in `finally` so outages cannot poison later attempts. */
 const asyncReadInFlight = new Map<string, Promise<unknown>>();
@@ -619,7 +636,7 @@ async function ghStdoutAsync(args: string[], execArgs: string[], execAsync: type
     await presentUnexpiredTokenAsync(args);
     try { return await run(); } catch (err) { noteInstallationRefusal(err); throw err; }
   }
-  const key = ghArgsAreCoalescibleRead(args) && readOpts.alone !== true ? `${readOpts.fresh === true ? "fresh:" : ""}${JSON.stringify(execArgs)}` : undefined;
+  const key = ghArgsAreCoalescibleRead(args) && readOpts.alone !== true ? `${installationReadClassKey(args)}${readOpts.fresh === true ? "fresh:" : ""}${JSON.stringify(execArgs)}` : undefined;
   const existing = key === undefined ? undefined : asyncReadInFlight.get(key) as Promise<string> | undefined;
   if (existing) return existing;
   const request = (async (): Promise<string> => {
@@ -713,7 +730,7 @@ export async function ghTextAsync(
     await presentUnexpiredTokenAsync(args, env);
     try { return rememberHeaders(await read()); } catch (err) { noteInstallationRefusal(err); throw err; }
   }
-  const key = opts.signal === undefined && env === undefined && ghArgsAreCoalescibleRead(args) ? `text:${encoding}:${opts.fresh === true ? "fresh:" : ""}${JSON.stringify(args)}:${maxBuffer}:${timeout}` : undefined;
+  const key = opts.signal === undefined && env === undefined && ghArgsAreCoalescibleRead(args) ? `${installationReadClassKey(args)}text:${encoding}:${opts.fresh === true ? "fresh:" : ""}${JSON.stringify(args)}:${maxBuffer}:${timeout}` : undefined;
   const existing = key === undefined ? undefined : asyncReadInFlight.get(key) as Promise<string> | undefined;
   if (existing) return existing;
   const request = (async (): Promise<string> => {
@@ -876,11 +893,17 @@ function refuseLeftBehindGhWrite(args: readonly string[]): void {
   if (leftBehindReason() !== undefined && ghArgvIsWrite(args)) refuseIfLeftBehind(`gh ${args.slice(0, 2).join(" ")}`);
 }
 
+function claimInstallationRead(budget: InstallationBudget, args: readonly string[]) {
+  return isActTimeHeadRead(args)
+    ? budget.claimReserveRead(DEFAULT_GH_PACE_FLOOR_FRACTION)
+    : budget.claimRead();
+}
+
 function admitInstallationReadSync(args: readonly string[]): void {
   refuseLeftBehindGhWrite(args);
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
-  const admitted = budget.claimRead();
+  const admitted = claimInstallationRead(budget, args);
   if (!admitted.ok) {
     budget.noteThrottle(admitted.reason);
     throw new GhPaceFloorStandDownError(admitted.reading);
@@ -898,7 +921,7 @@ async function admitInstallationReadAsync(args: readonly string[]): Promise<void
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
   for (;;) {
-    const admitted = budget.claimRead();
+    const admitted = claimInstallationRead(budget, args);
     if (admitted.ok) return;
     budget.noteThrottle(admitted.reason);
     // W1-T12820: a reset past the bound stands down, so the tick's pass goes on without this read.
