@@ -51,6 +51,7 @@ import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnit
 import { gardenPaceFields, gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
 import { idleStaysUpWatch } from "../../lib/idle-stays-up.js";
+import { readAlarmTasks } from "../../lib/alarm-incidents.js";
 import { daemonSreLaneInput, resolveSreLaneInstance, sreLaneEnabled, sreLaneStartRow, SRE_LANE_FLOW_SLICE, type SreLaneInput } from "../../lib/sre-lane.js";
 import { daemonSreRunbookHost, daemonSreRunbookPass, readRunbookReceipts, sreRunbookCatalog } from "../../lib/sre-runbooks.js";
 import { daemonBreakerRunbookHost } from "../../lib/breaker-release.js";
@@ -3636,6 +3637,8 @@ export async function daemonCommand(
                       mergedLastDay: () => mergedLastDay,
                       log,
                       flowHistory: (sreLaneFlowHistory ??= createEscalationTriageHistoryReader({ slice: SRE_LANE_FLOW_SLICE })),
+                      // W1-T20001: what an alarm that was filed before stands on, from both plans and main's history.
+                      alarmTasks: (entry) => readAlarmTasks(entry, activePlanRef.current, currentOpsCatalog(), asyncGit(repoRoot, { maxBuffer: 1 << 26 })),
                       // W1-T4386: the allowlisted, reversible runbooks each incident meets first.
                       runbookPass: daemonSreRunbookPass(
                         sreRunbookCatalog(

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
-import { FIX_LANE_LADDER, FIXLANE_REPORT_FILE, fixLaneGardenSpec, fixLaneInventoryOf, OPERATOR_INTERVENTION_HOURS, readOperatorInterventions,
+import { FIX_LANE_LADDER, FIXLANE_REPORT_FILE, fixLaneGardenSpec, fixLaneInventoryOf, interventionsFromPullRequest, OPERATOR_INTERVENTION_HOURS, readOperatorInterventions,
   withHandChanges, type FixLaneInventory, type FixLaneSources, type InterventionRead, type ListedPullRequest, type OperatorIntervention } from "#src/lib/fix-lane-gardener.js";
 import { draftShard, type FlowAction, type Inventory, type LadderResult } from "#src/lib/flow-remedy-gardener.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
@@ -303,4 +303,14 @@ test("W1-T19795: the lessons drawn from hand fixes leave these classes to this g
   const row = (n: number, cause_class: string) => ({ at: iso(-n), surface: "pr" as const, action: "push", target: `pr#${n}@${n}`, actor: "craigoley", cause_class, source: "github", evidence: { files: [PATHS.own] } });
   const rows = [1, 2, 3].flatMap(n => [row(n, CODE), row(n + 10, "own-red:fix-lane")]);
   assert.deepEqual(qualifyingHandFixClasses({ rows, now: new Date(NOW) }, []).map(c => c.cause), ["own-red:fix-lane"]);
+});
+
+test("a merge commit made by hand is never a hand repair, whatever its message says", () => {
+  const commit = (oid: string, parents: number, message: string) => ({ commit: { oid: SHA(oid), committedDate: iso(-5), message,
+    parents: { totalCount: parents, nodes: [{ oid: SHA("f") }] }, author: { user: { login: "craigoley" } } } });
+  const found = interventionsFromPullRequest(10, { author: { login: "remudero-fleet" }, state: "OPEN", commits: { nodes: [
+    commit("a", 2, "chore: merge main into W1-T9100"), commit("b", 2, "chore: take in the refreshed branch"),
+    commit("c", 2, "Merge branch 'main' into run-W1-T9100-1"), commit("d", 1, "chore: merge main into the list by hand")] } }, 0);
+  assert.deepEqual(found.map(i => i.kind), ["update-branch", "update-branch", "update-branch", "push"]);
+  assert.deepEqual(found.filter(i => i.evidence !== undefined).map(i => i.evidence!.commit), [SHA("d")], "a merge carries the diff of what it took in, not of the hand");
 });

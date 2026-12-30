@@ -818,7 +818,7 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
   const n = node as {
     author?: { login?: string } | null; state?: string; mergedAt?: string | null; mergedBy?: { login?: string } | null;
     commits?: { nodes?: Array<{ commit?: {
-      oid?: string; committedDate?: string; message?: string; additions?: number; deletions?: number;
+      oid?: string; committedDate?: string; additions?: number; deletions?: number;
       parents?: { totalCount?: number; nodes?: Array<{ oid?: string } | null> }; author?: { name?: string; user?: { login?: string } | null } | null;
     } }> };
     timelineItems?: { nodes?: Array<{ createdAt?: string; actor?: { login?: string } | null }> };
@@ -838,8 +838,9 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
     if (who === undefined) throw new Error(`fix-lane PR #${pr} commit ${String(commit.oid)} author unreadable`);
     if (isFleetCommit(commit.author)) continue;
     const ref = String(commit.oid).slice(0, 9);
-    // A hand update-branch (or conflict merge) is a non-fleet merge commit of main into the head.
-    const merge = (commit.parents?.totalCount ?? 0) >= 2 && HAND_MAIN_MERGE.test(commit.message ?? "");
+    // A merge commit takes in a branch, and its own diff is that branch's. Its message can't tell: MEASURED 2026-12-30, "chore:
+    // merge main into …" passed for a repair in 7 of the 10 commits that two filed remedies cited.
+    const merge = (commit.parents?.totalCount ?? 0) >= 2;
     // W1-T12836: a hand push carries what it changed; its file list is read once, off the loop (withHandCommitFiles).
     const prior = commit.parents?.nodes?.[0]?.oid;
     const evidence: InterventionEvidence = {
@@ -849,7 +850,7 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
       ...(typeof commit.deletions === "number" ? { deletions: commit.deletions } : {}),
     };
     out.push({ pr, at: commit.committedDate!, kind: merge ? "update-branch" : "push", actor: who, ref,
-      detail: merge ? `commit ${ref} merged main into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) });
+      detail: merge ? `commit ${ref} merged a branch into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) });
   }
   const mergedAt = Date.parse(n.mergedAt ?? "");
   if (n.state === "MERGED" && n.mergedBy?.login && !isFleetActor(n.mergedBy.login) && Number.isFinite(mergedAt) && mergedAt >= sinceMs) {
@@ -861,8 +862,6 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
   }
   return out;
 }
-
-const HAND_MAIN_MERGE = /^Merge (?:remote-tracking )?branch '(?:origin\/)?main'/;
 
 const FIX_LANE_PATHS = /^src\/(lib\/(sweep|fix-outcome|fix-progress-judge)\.ts|run-task\.ts)$|^src\/lib\/review.*accept/;
 
@@ -1104,7 +1103,7 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
     const found: OperatorIntervention[] = [];
     const readEach = (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => inBatches(asked, async batch => {
       const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
-        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
+        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
       const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
       const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
       if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
