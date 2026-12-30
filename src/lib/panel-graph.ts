@@ -96,7 +96,7 @@ import {
 } from "./trace.js";
 import { computeFeedbackProjectionSync, indexedDischargeGithub, taskOriginsOf, type FeedbackProjectionInput, type FeedbackProjectionOutcome } from "./console-projection-worker.js";
 import type { Route } from "./service.js";
-import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
+import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, RFC3339_UTC, sendJson } from "./panel-actions.js";
 import { appendDailyCostCeilingOverrideAudit } from "./ledger.js";
 import {
   clearDailyCostCeilingOverride,
@@ -4341,7 +4341,7 @@ interface SnoozeProposalInput {
 }
 
 /** `until` is an RFC 3339 UTC instant (`Z` suffix) or null, which wakes the item now. */
-const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+export { RFC3339_UTC };
 
 function validateSnoozeProposal(body: unknown): { error: string } | SnoozeProposalInput {
   if (!isRecord(body)) return { error: "body must be a JSON object" };

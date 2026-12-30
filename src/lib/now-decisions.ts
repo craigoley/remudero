@@ -155,10 +155,52 @@ export function instanceAnswerPath(instance: string, isCore: boolean, path: stri
   return isCore ? path : `/v1/i/${instance}/${path.slice("/v1/".length)}`;
 }
 
+export interface SnoozedEscalation {
+  taskId: string;
+  issueUrl: string;
+  snoozedUntil: string;
+}
+
+interface EscalationSnoozeContext {
+  rows: ReadonlyArray<Record<string, unknown>>;
+  nowMs: number;
+  snoozed: SnoozedEscalation[];
+}
+
+function escalationSnoozes(rows: EscalationSnoozeContext["rows"]) {
+  const snoozes = new Map<string, { at: number; until: string }>();
+  const opened = new Map<string, number>();
+  const deduped = new Map<string, number>();
+  for (const row of rows) {
+    const at = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (!Number.isFinite(at) || typeof row.task_id !== "string") continue;
+    if (row.step === "escalation.issue_opened") {
+      opened.set(row.task_id, Math.max(opened.get(row.task_id) ?? -Infinity, at));
+    } else if (row.step === "escalation.deduped" && typeof row.issue_url === "string") {
+      const key = JSON.stringify([row.task_id, row.issue_url]);
+      deduped.set(key, Math.max(deduped.get(key) ?? -Infinity, at));
+    } else if (row.step === "panel.escalation_marked_handled" && row.disposition === "snoozed_until"
+      && typeof row.issue_url === "string" && typeof row.snoozed_until === "string"
+      && at >= (snoozes.get(row.issue_url)?.at ?? -Infinity)) {
+      snoozes.set(row.issue_url, { at, until: row.snoozed_until });
+    }
+  }
+  return { snoozes, opened, deduped };
+}
+
 /** Each open escalation with an issue offers mark-handled; MANUAL also offers Approve, each on its own instance's route. */
-export function escalationDecisions(instance: string, tasks: readonly BoardRow[], opened: ReadonlyMap<string, { class?: string; ts?: string }>, isCore = true): NowDecision[] {
+export function escalationDecisions(instance: string, tasks: readonly BoardRow[], opened: ReadonlyMap<string, { class?: string; ts?: string }>,
+  isCore = true, context?: EscalationSnoozeContext): NowDecision[] {
+  const history = context && escalationSnoozes(context.rows);
   return tasks.flatMap((t): NowDecision[] => {
     if (!t.needsHuman || !t.escalationIssueUrl) return [];
+    const snooze = history?.snoozes.get(t.escalationIssueUrl);
+    if (context && history && snooze && Date.parse(snooze.until) > context.nowMs
+      && (history.opened.get(t.taskId) ?? -Infinity) <= snooze.at
+      && (history.deduped.get(JSON.stringify([t.taskId, t.escalationIssueUrl])) ?? -Infinity) <= snooze.at) {
+      context.snoozed.push({ taskId: t.taskId, issueUrl: t.escalationIssueUrl, snoozedUntil: snooze.until });
+      return [];
+    }
     const row = opened.get(t.taskId);
     const cls = row?.class;
     const askedAt = t.escalationOpenedAt ?? row?.ts;

@@ -80,6 +80,7 @@ import {
   capDecisions,
   escalationClasses,
   escalationDecisions,
+  type SnoozedEscalation,
   grillDecisions,
   questionStorePath,
   readQuestionStore,
@@ -223,6 +224,7 @@ export interface NowViewData {
   decisions: NowDecision[];
   /** How many open decisions past the cap `decisions` leaves out. */
   decisionsMore?: number;
+  snoozed?: SnoozedEscalation[];
   /** Why a decision source was not read for this instance, by kind; its decisions are then absent, never zero. */
   decisionsReasons?: Partial<Record<"grill" | "task_question", string>>;
   /** Additive decision projection; its counts precede the legacy decisions display cap. */
@@ -232,7 +234,7 @@ export interface NowViewData {
 }
 
 /** The `decisions` half of one instance's body. */
-export type NowDecisionsData = Pick<NowViewData, "decisions" | "decisionsMore" | "decisionsReasons" | "humanGates" | "needsYou">;
+export type NowDecisionsData = Pick<NowViewData, "decisions" | "decisionsMore" | "decisionsReasons" | "snoozed" | "humanGates" | "needsYou">;
 
 function decisionGate(decision: NowDecision): HumanGateObservation {
   const kind = decision.kind === "grill" ? "feedback_grill" : decision.kind;
@@ -1052,6 +1054,7 @@ interface Held {
   probe?: NowHostProbe;
   healthAt: number;
   decisionsKey: string;
+  nextSnoozeWakeAt?: number;
 }
 
 /** What one assembled body was built from, so the shadow's legacy side reads that body's inputs and not a later build's. */
@@ -1363,7 +1366,23 @@ export function createNowView(opts: NowViewOptions): {
   const decisionsOf = (instance: NowInstance, db: ReadModelDb, snapshot: BoardSnapshot, rows: ReadonlyArray<Row>, index: LedgerIndex, now: number, statusGithub: GitHub, plan: Plan | undefined, keys: NowBuild["keys"], generation: number, catalog?: BoardCatalogContext): NowDecisionsData => {
     const reasons: NonNullable<NowViewData["decisionsReasons"]> = {};
     const lap = decisionsLap(instance.name);
-    const all = escalationDecisions(instance.name, snapshot.tasks, escalationClasses(rows), instance.name === core);
+    const handled = index.byStep.get("panel.escalation_marked_handled") ?? [];
+    const openIssues = new Set(snapshot.tasks.filter((task) => task.needsHuman).map((task) => task.escalationIssueUrl));
+    const earliestSnooze = handled.reduce((earliest, row) => {
+      if (row.disposition !== "snoozed_until" || typeof row.issue_url !== "string" || !openIssues.has(row.issue_url)
+        || typeof row.snoozed_until !== "string" || !(Date.parse(row.snoozed_until) > now) || typeof row.ts !== "string") return earliest;
+      const at = Date.parse(row.ts);
+      return Number.isFinite(at) ? Math.min(earliest, at) : earliest;
+    }, Infinity);
+    // Dedup observations are identity-only in the projector. Read them from the ledger since an active snooze.
+    const deduped = Number.isFinite(earliestSnooze) ? readLedgerUnionRecordsSync(instance.ledgerDir, {
+      since: fixedClock(earliestSnooze).iso(), step: "escalation.deduped", pattern: /escalation\.deduped/,
+      where: (row) => typeof row.issue_url === "string" && openIssues.has(row.issue_url),
+    }, rotationFs).rows : [];
+    const snoozeRows = [...handled, ...(index.byStep.get("escalation.issue_opened") ?? []), ...deduped];
+    const snoozed: SnoozedEscalation[] = [];
+    const all = escalationDecisions(instance.name, snapshot.tasks, escalationClasses(rows), instance.name === core,
+      { rows: snoozeRows, nowMs: now, snoozed });
     const feedbackLap = decisionsLap(instance.name, "feedback");
     let feedbackEntries: FeedbackEntry[] = [];
     let storeLines: readonly unknown[] = [];
@@ -1474,7 +1493,7 @@ export function createNowView(opts: NowViewOptions): {
     const shown = shownHumanGates(humanGates, capped.decisions.map((decision) => ({ instance: decision.instance, ...decisionGate(decision) })));
     const needsYou = consumeHumanGateCounts(humanGates, { shown });
     lap("gates");
-    return { ...capped, humanGates, needsYou, ...(Object.keys(reasons).length > 0 ? { decisionsReasons: reasons } : {}) };
+    return { ...capped, humanGates, needsYou, ...(snoozed.length ? { snoozed } : {}), ...(Object.keys(reasons).length > 0 ? { decisionsReasons: reasons } : {}) };
   };
   const behindMemo = new Map<string, { heads?: string; result?: PlanBehind }>();
   const planBehind = opts.planBehind ?? ((instance: NowInstance): PlanBehind => {
@@ -1636,7 +1655,8 @@ export function createNowView(opts: NowViewOptions): {
     ["assemble", (instance, b) => {
       const { h, snapshot, rows, now, state } = b as Required<NowBuild>;
       const data = assembleNowView({ instance: instance.name, snapshot, rows, plan: b.plan!, recent: recentActivityEntries(h.recent, 20), health: h.probe!.health, decisions: b.decisions!, nowMs: now, ...(b.activity!.size > 0 ? { activity: b.activity! } : {}) });
-      Object.assign(h, { generation: state.generation, planKey: b.keys.plan, at: now, decisionsKey: b.keys.decisions });
+      const nextSnoozeWakeAt = b.decisions!.snoozed?.reduce((earliest, item) => Math.min(earliest, Date.parse(item.snoozedUntil)), Infinity);
+      Object.assign(h, { generation: state.generation, planKey: b.keys.plan, at: now, decisionsKey: b.keys.decisions, nextSnoozeWakeAt });
       shown.set(data, { catalog: b.catalog, plan: b.plan!, planKey: b.keys.plan, gateway: b.gateway!, probe: h.probe!, builtMs: now, members: nowCountMembers(snapshot.tasks), spend: b.spend!,
         sortedBy: new Map(snapshot.tasks.map((t) => [t.taskId, t.lastActivityAt])), disposedAt: new Map(snapshot.prQueue.rows.map((r) => [r.prNumber, r.observedAt])), credit: h.board.creditRead() });
       const sources: ViewSource[] = [
@@ -1668,7 +1688,7 @@ export function createNowView(opts: NowViewOptions): {
       const keys = { plan: planKey(instance), github: githubKey(instance), feedback, decisions: decisionsKey(instance, feedback) };
       const h = held.get(instance.name);
       const due = !h || h.db !== entry.db || h.generation !== entry.state.generation || h.planKey !== keys.plan || h.githubKey !== keys.github
-        || h.decisionsKey !== keys.decisions || now - h.at >= NOW_REFRESH_MS || resumed === true;
+        || h.decisionsKey !== keys.decisions || now >= (h.nextSnoozeWakeAt ?? Infinity) || now - h.at >= NOW_REFRESH_MS || resumed === true;
       if (!due) return true;
       b = { db: entry.db, ...(entry.lease ? { lease: entry.lease } : {}), state: entry.state, now, stage: 0, keys };
       builds.set(instance.name, b);
@@ -1796,7 +1816,7 @@ export function createNowView(opts: NowViewOptions): {
         if (at && task.catalog !== "ops") task.lastActivityAt = at;
         else delete task.lastActivityAt;
       }
-      const decisions: NowDecisionsData = { decisions: mine.decisions, ...(mine.decisionsMore ? { decisionsMore: mine.decisionsMore } : {}), ...(mine.decisionsReasons ? { decisionsReasons: mine.decisionsReasons } : {}), ...(mine.humanGates ? { humanGates: mine.humanGates } : {}), ...(mine.needsYou ? { needsYou: mine.needsYou } : {}) };
+       const decisions: NowDecisionsData = { decisions: mine.decisions, ...(mine.snoozed ? { snoozed: mine.snoozed } : {}), ...(mine.decisionsMore ? { decisionsMore: mine.decisionsMore } : {}), ...(mine.decisionsReasons ? { decisionsReasons: mine.decisionsReasons } : {}), ...(mine.humanGates ? { humanGates: mine.humanGates } : {}), ...(mine.needsYou ? { needsYou: mine.needsYou } : {}) };
       const legacy = assembleNowView({ instance: name, snapshot, rows, plan: built.plan, recent: [], health: mine.health, decisions, nowMs: now, activity });
       legacy.board.spendTodayUsd = deriveDayCostUsd(spent.rows, built.builtMs);
       const captured = built.probe.health;

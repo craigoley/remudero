@@ -41,6 +41,8 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/now-view.ts", site: "rotationRecords", cold: "full-history",
+    reason: "reads recurrence rows since the earliest active snooze from local archives without checking coldExcluded" },
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
     reason: "shareRowsReadable refuses a read with coldExcluded, so the board line says unknown" },
   { file: "src/lib/operator-interventions.ts", site: "createShareHistory", cold: "refuses",

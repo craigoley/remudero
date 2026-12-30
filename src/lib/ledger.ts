@@ -869,6 +869,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.fix.prepare_timing", // The scanner fold reads the latest preparation owner across rotation.
   "fix.strike_refunded", // W1-T5528: `fixLedgerRowsForHead` drops each refunded strike by this row
   "escalation.issue_opened",
+  "escalation.deduped", // An observation after a snooze brings the escalation back to Now.
   // The primary-shadow channel and board acknowledge only the selection delivered to this issue.
   "primary_shadow.issue_published",
   // W1-T3166/W1-T3167: whether the judge ran and what it demoted; the re-judge rung must not re-ask.

@@ -1580,7 +1580,7 @@ export interface components {
       /** Escalation class used to group acted-on precision. */
       class: string;
       disposition: "acted" | "false_positive" | "duplicate" | "snoozed_until";
-      /** Required exactly when disposition is snoozed_until. */
+      /** Required exactly when disposition is snoozed_until. Must be an RFC 3339 UTC instant after the request time. */
       snoozedUntil?: string;
     };
     MarkEscalationHandledResult: {
@@ -5571,6 +5571,12 @@ export interface components {
         decisions: (NowDecision)[];
         /** How many open decisions past the cap `decisions` leaves out. */
         decisionsMore?: number;
+        /** Open escalations held until their snooze expires or a new escalation occurs. */
+        snoozed?: ({
+          taskId: string;
+          issueUrl: string;
+          snoozedUntil: string;
+        })[];
         /** Optional, uncapped source-qualified decision projection; preserves version-3 consumers. */
         humanGates?: HumanGateProjection;
         /** W1-T5373, optional; this instance's count read through the shared consumer, with its display page. */
