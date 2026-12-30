@@ -1,5 +1,6 @@
 import { systemClock } from "./clock.js";
 import { parse } from "yaml";
+import { parseSync } from "@swc/core";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 
@@ -25,10 +26,38 @@ export function scanDocsDrift(read: DocsRead) {
       }
     }
   }
-  for (const m of commands.matchAll(/name:\s*"([^"]+)"[\s\S]*?syntax:\s*"([^"]+)"/g)) {
-    if (!guide.split("\n").some(line => line.startsWith("|") && line.includes(m[1]))) continue;
-    for (const flag of new Set(m[2].match(/--[a-z][a-z0-9-]*/g) ?? [])) {
-      if (!guide.includes(flag)) findings.push({ kind: "undocumented_flag", path: "docs/operator-guide.md", detail: `${m[1]} ${flag}` });
+  const source = parseSync(commands, { syntax: "typescript" });
+  const entries: { name: string; syntax: string }[] = [];
+  for (const item of source.body) {
+    const statement = item.type === "ExportDeclaration" ? item.declaration : item;
+    if (statement.type !== "VariableDeclaration") continue;
+    for (const declaration of statement.declarations) {
+      if (declaration.id.type !== "Identifier" || declaration.id.value !== "COMMANDS") continue;
+      const initializer = declaration.init?.type === "TsConstAssertion" ? declaration.init.expression : declaration.init;
+      if (initializer?.type !== "ArrayExpression") continue;
+      for (const element of initializer.elements) {
+        const entry = element?.expression;
+        if (entry?.type !== "ObjectExpression") continue;
+        const fields = new Map<string, string>();
+        for (const property of entry.properties) {
+          if (property.type !== "KeyValueProperty" ||
+              (property.key.type !== "Identifier" && property.key.type !== "StringLiteral")) continue;
+          if (property.value.type === "StringLiteral") {
+            fields.set(property.key.value, property.value.value);
+          } else if (property.value.type === "TemplateLiteral" && property.value.expressions.length === 0) {
+            fields.set(property.key.value, property.value.quasis[0].cooked ?? property.value.quasis[0].raw);
+          }
+        }
+        const name = fields.get("name");
+        const syntax = fields.get("syntax");
+        if (name && syntax) entries.push({ name, syntax });
+      }
+    }
+  }
+  for (const { name, syntax } of entries) {
+    if (!guide.split("\n").some(line => line.startsWith("|") && new RegExp("(^|[^a-z0-9-])" + name + "([^a-z0-9-]|$)").test(line))) continue;
+    for (const flag of new Set(syntax.match(/--[a-z][a-z0-9-]*/g) ?? [])) {
+      if (!guide.includes(flag)) findings.push({ kind: "undocumented_flag", path: "docs/operator-guide.md", detail: `${name} ${flag}` });
     }
   }
   return { findings, skipped };
