@@ -111,7 +111,8 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, co
       headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
     if (receipt.publicationIdentity.state !== 'passed') throw new Error('publication identity refused');
     if (typeof commitTrailers !== 'function') throw new Error('commit trailers NOT judged: no commit-trailer judge supplied');
-    receipt.commitTrailers = commitTrailers({root, headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
+    const {headSha, baseSha} = receipt.publicationIdentity;
+    receipt.commitTrailers = commitTrailers({root, headSha, baseSha}, git);
     if (receipt.commitTrailers?.state !== 'passed')
       throw new Error(`commit trailers ${receipt.commitTrailers?.state ?? 'unjudged'}: ${receipt.commitTrailers?.message ?? 'no verdict'}`);
     const tracked = new Set(git(['ls-files', '-z']).split('\0'));

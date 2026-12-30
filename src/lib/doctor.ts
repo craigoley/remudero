@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readDiskFreeBytes, readDiskTotalBytes, deriveLastPoll } from "./daemon-health.js";
 import { pauseFilePath } from "./fleet-control.js";
 import { hostPieces, type HostPiece, type HostPieceContext } from "./host-pieces.js";
+import { judgeTestSlotHoldAge, type TestSlotHoldAge, type TestSlotHolder, type TestSlotWaiterFacts } from "./test-slot.js";
 import { stuckTickStep, type StuckTickStep } from "./tick-steps.js";
 import { execFileSync } from "node:child_process";
 
@@ -27,6 +28,7 @@ export interface Check {
   measured: string;
   threshold: string;
   detail?: string;
+  testSlotHold?: TestSlotHoldAge;
 }
 
 const ORDER: Record<Verdict, number> = { OK: 0, WARN: 1, FAIL: 2 };
@@ -391,6 +393,35 @@ export function classifyReadFailure(e: unknown): { absent: boolean; reason: stri
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   if (code === "ENOENT") return { absent: true, reason: "ENOENT" };
   return { absent: false, reason: code || String((e as Error)?.message ?? e) };
+}
+
+export interface TestSlotHoldReading {
+  records: readonly { slot: number; slotDir: string; holder: TestSlotHolder }[];
+  unreadableReason?: string;
+}
+
+export function judgeTestSlotHolds(reading: TestSlotHoldReading,
+  facts: Pick<TestSlotWaiterFacts, "hostname" | "bootId" | "pidNs" | "cgroupNs">, now: number): Check[] {
+  const name = "test-slot-holds";
+  const threshold = "no foreign holds silent past their recorded cadence or lease";
+  const detail = "doctor reports only; the owner lane releases via scripts/test-slot-owner-release.mjs";
+  const checks: Check[] = [];
+  for (const { slot, slotDir, holder } of reading.records) {
+    const hold = judgeTestSlotHoldAge(holder, { ...facts, slot, slotDir }, now);
+    if (hold === undefined || !hold.aged) continue;
+    checks.push({
+      name, verdict: "WARN", threshold: `silence <= ${hold.boundMs}ms`, testSlotHold: hold,
+      measured: `slot ${slot} label=${JSON.stringify(hold.holder)} host=${JSON.stringify(hold.host)} ownerUid=${hold.ownerUid ?? "unknown"}` +
+        ` pidNs=${JSON.stringify(hold.pidNs)} cgroupNs=${JSON.stringify(hold.cgroupNs)}` +
+        ` age=${hold.ageMs}ms silence=${hold.silentMs}ms missingEvidence=${JSON.stringify(hold.missingEvidence)}`,
+      detail: `${detail}\n${hold.recoveryCommand}`,
+    });
+  }
+  if (reading.unreadableReason !== undefined) {
+    checks.push({ name, verdict: "WARN", measured: `slot holds UNKNOWN — ${reading.unreadableReason}`, threshold, detail });
+  }
+  if (checks.length === 0) checks.push({ name, verdict: "OK", measured: "0 aged holds", threshold, detail });
+  return checks;
 }
 
 /** Lane-less workers, against #2251's `HUNG_WORKER_AGE_S` reused rather than re-derived — that
@@ -922,6 +953,7 @@ export interface DoctorInputs {
   /** True only when the caller looked and found no rotated ledger. See {@link isNewMachine}. */
   noRotatedLedger?: boolean;
   launchdServices?: readonly LaunchdServiceReading[];
+  testSlotHolds?: readonly Check[];
 }
 
 export type LaunchdServiceReading = { label: string } & (
@@ -1297,6 +1329,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeCaptureSurfaceLiveness(inputs.captureSurfaceFires ?? inputs.ledgerLines),
     judgeProviderCapacityReadable(inputs.providerCapacity ?? []),
     judgeCashSpendability(inputs.cashSpendability),
+    ...(inputs.testSlotHolds ?? []),
     ...judgeLaunchdServices(inputs.launchdServices ?? []),
     ...(inputs.hostPieces === undefined ? [] : [fresh?.hostPieces ?? judgeHostPieces(inputs.hostPieces)]),
   ];

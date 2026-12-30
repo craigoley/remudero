@@ -72,8 +72,25 @@ test("workspace seed metadata records APFS materialization without claiming uniq
   for (const method of ["apfs-clone", "private-copy", "readonly-links"] as const) {
     writeFileSync(marker, JSON.stringify({ method })); assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, method);
   }
+});
+
+test("W1-T19852 criterion 1: hardlink-copy seed metadata is recognized", (t) => {
+  const { dir } = ownedFixtureDir(t, "workspace-hardlink-seed");
+  const modules = join(dir, "node_modules");
+  mkdirSync(modules);
+  writeFileSync(join(modules, ".rmd-dependency-seed.json"), JSON.stringify({ method: "hardlink-copy" }));
+  assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "hardlink-copy");
+});
+
+test("W1-T19852 criterion 2: unsupported and malformed seed metadata stays unknown", (t) => {
+  const { dir } = ownedFixtureDir(t, "workspace-invalid-seed");
+  mkdirSync(join(dir, "node_modules"));
+  const marker = join(dir, "node_modules", ".rmd-dependency-seed.json");
+  writeFileSync(marker, JSON.stringify({ method: "unsupported" }));
+  assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "unknown");
   writeFileSync(marker, "malformed"); assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "unknown");
-  writeFileSync(marker, " ".repeat(65537)); assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "unknown");
+  writeFileSync(marker, JSON.stringify({ method: "apfs-clone" }).padEnd(65537, " "));
+  assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "unknown");
   rmSync(marker); mkdirSync(marker); assert.equal(sampleWorkspaceUsage(dir).dependencyMethod, "unknown");
 });
 

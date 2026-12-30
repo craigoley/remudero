@@ -12,6 +12,7 @@ import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurr
   readVmStat, TEST_FILE_PEAK_BYTES, testRunArgv, testRunConcurrency, testSlotExecutionAllowed } from '../src/lib/test-slot.ts';
 import { TYPECHECK_COLD_PEAK_BYTES } from '../src/lib/typecheck-buildinfo.ts';
 import { configPath } from '../src/lib/config.ts';
+import { writeAtomic } from '../src/lib/fs-race-safe.ts';
 import { appendLedger, deriveLedgerActor } from '../src/lib/ledger.ts';
 import { ledgerPathFor } from '../src/lib/ledger-path.ts';
 import { runBranchTaskId } from '../src/lib/remedy-effect.ts';
@@ -1100,7 +1101,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   // W1-T17941: a test names its own reader, so no suite reads the live catalog.
   readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild,
   // W1-T16438: likewise, a test names its own ops reader, so no suite reads the live ops catalog.
-  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild } = {}) {
+  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1130,6 +1131,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     if (!diagnosticsRoot) {
       mkdirSync(join(root, 'coverage'), { recursive: true });
       diagnosticsRoot = mkdtempSync(join(root, 'coverage', 'rmd-author-'));
+      receipt.diagnosticsDir = relative(root, diagnosticsRoot);
     }
   };
   const progress = (currentStep) => {
@@ -1526,7 +1528,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
             if (!staticAdmission.executionAllowed) throw refusal('static-wait-bound', `author static stage NOT_RUN (${staticAdmission.note})`);
             if (!staticReused) {
               // A per-run summary cannot name a check from an earlier run if the child exits before writing it.
-              const staticSummaryPath = join(diagnosticsRoot, 'preflight-author-static.json');
+              ensureDiagnostics();
+              const staticSummaryPath = join(diagnosticsRoot, 'static-summary.json');
+              receipt.staticSummaryPath = relative(root, staticSummaryPath);
               const staticCommand = lowPriorityCommand(process.execPath, ['--import', 'tsx',
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
@@ -1753,16 +1757,16 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   receipt.phaseAccounting = accountAuthorPhases(receipt);
   const rowContext = { ...verdictLedger, ...refusedAt,
     headRef: () => authorHeadRef(root, values['head-ref'] ?? receipt.publicationIdentity?.headRef, spawn) };
+  const summaryPath = join(root, 'coverage/preflight-author.json');
   try {
-    mkdirSync(join(root, 'coverage'), { recursive: true });
-    if (diagnosticsRoot) {
-      writeFileSync(join(diagnosticsRoot, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-    }
-    writeFileSync(join(root, 'coverage/preflight-author.json'), JSON.stringify(receipt, null, 2) + '\n');
-    if (diagnosticsRoot) progress();
+    ensureDiagnostics();
+    const serialized = JSON.stringify(receipt, null, 2) + '\n';
+    writeFileSync(join(diagnosticsRoot, 'receipt.json'), serialized, { mode: 0o600, flag: 'wx' });
+    writeAtomic(summaryPath, serialized, { io: receiptIo });
+    progress();
   } catch (error) {
     receipt.verdict = 'refused';
-    receipt.error = `author receipt could not be written: ${error.message}`;
+    receipt.error = `author receipt could not be written: ${summaryPath}: ${error.message}`;
     Object.assign(receipt, authorPushEligibility(receipt));
     console.error(receipt.error);
     if (diagnosticsRoot) {
