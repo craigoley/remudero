@@ -217,8 +217,16 @@ export function createInstallationBudget(opts: {
   const reserveOf = (reading: InstallationBudgetReading): number => Math.ceil(reading.limit * reserveFraction);
   const allowanceOf = (reading: InstallationBudgetReading, shares: number): number =>
     Math.max(0, Math.floor((reading.remaining - reserveOf(reading)) / shares));
-  const decision = (reading: InstallationBudgetReading | undefined, spent: number): InstallationBudgetAdmit => {
+  const decision = (
+    reading: InstallationBudgetReading | undefined,
+    spent: number,
+    floorFraction?: number,
+  ): InstallationBudgetAdmit => {
     if (consumers === undefined || reading === undefined || reading.reset * 1000 <= opts.clock.now()) return { ok: true };
+    if (floorFraction !== undefined) {
+      if (reading.remaining - spent > reading.limit * floorFraction) return { ok: true };
+      return { ok: false, waitUntil: reading.reset, reason: "reserve", reading, allowance: 0, reads: spent };
+    }
     const allowance = allowanceOf(reading, consumers);
     if (reading.remaining <= reserveOf(reading)) {
       return { ok: false, waitUntil: reading.reset, reason: "reserve", reading, allowance, reads: spent };
@@ -227,9 +235,9 @@ export function createInstallationBudget(opts: {
     return { ok: true };
   };
 
-  const claim = (decide: typeof decision): InstallationBudgetAdmit => {
+  const claim = (floorFraction?: number): InstallationBudgetAdmit => {
     if (shared === undefined) {
-      const admitted = decide(latest, reads);
+      const admitted = decision(latest, reads, floorFraction);
       if (admitted.ok && current() !== undefined) {
         windowReads += 1;
         if (consumers !== undefined) reads += 1;
@@ -241,7 +249,7 @@ export function createInstallationBudget(opts: {
         remaining: Number(shared[Slot.Remaining]), limit: Number(shared[Slot.Limit]),
         reset: Number(shared[Slot.Reset]), resource: BUDGET_RESOURCE,
       } : undefined;
-      const admitted = decide(reading, Number(shared[Slot.Reads]));
+      const admitted = decision(reading, Number(shared[Slot.Reads]), floorFraction);
       if (admitted.ok && reading !== undefined && reading.reset * 1000 > opts.clock.now()) {
         shared[Slot.WindowReads] += 1n;
         if (consumers !== undefined) shared[Slot.Reads] += 1n;
@@ -289,12 +297,8 @@ export function createInstallationBudget(opts: {
         if (consumers !== undefined) Atomics.add(shared, Slot.Reads, 1n);
       }
     },
-    claimRead: () => claim(decision),
-    claimReserveRead: (floorFraction) => claim((reading, spent) => {
-      if (consumers === undefined || reading === undefined || reading.reset * 1000 <= opts.clock.now() ||
-          reading.remaining - spent > reading.limit * floorFraction) return { ok: true };
-      return { ok: false, waitUntil: reading.reset, reason: "reserve", reading, allowance: 0, reads: spent };
-    }),
+    claimRead: () => claim(),
+    claimReserveRead: (floorFraction) => claim(floorFraction),
     refundRead() {
       if (shared === undefined) {
         if (windowReads > 0) windowReads -= 1;
