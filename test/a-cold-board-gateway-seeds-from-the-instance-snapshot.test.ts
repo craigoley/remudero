@@ -96,7 +96,7 @@ const closedCalls = (shim: GhShim, perPage?: number): string[] =>
 
 function gateway(events: Array<[string, Record<string, unknown> | undefined]> = [], now?: () => number) {
   return buildBatchedGithub(OWNER, REPO, {
-    commitTrailerIndex: () => null,
+    commitTrailerIndex: () => new Map(),
     log: (event, extra) => events.push([event, extra]),
     ...(now ? { now } : {}),
   });
@@ -187,7 +187,7 @@ function snapshotText(repository: string, schema: number): string {
 const CHILD = `
 import { buildBatchedGithub } from "#src/lib/status.js";
 for (let i = 0; i < 4; i++) {
-  const refs = buildBatchedGithub("${OWNER}", "${REPO}", { commitTrailerIndex: () => null }).listMergedHeadBranches();
+  const refs = buildBatchedGithub("${OWNER}", "${REPO}", { commitTrailerIndex: () => new Map() }).listMergedHeadBranches();
   if (!refs || refs.length !== 150) { console.error("bad read", refs?.length); process.exit(2); }
 }
 `;
