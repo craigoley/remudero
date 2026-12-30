@@ -520,8 +520,10 @@ export interface GateDefuseSources {
   ghJson?: (args: string[]) => Promise<unknown>;
   ghText?: (args: string[]) => Promise<string>;
   /** Runs one test file with the clock shifted `shiftDays` ahead: true when it passes. Throws when
-   *  the run reaches no verdict. Default {@link runSuiteShifted} in the repo checkout. */
+   *  the run reaches no verdict. Legacy single-file override; the default runs batches. */
   runSuite?: (file: string, shiftDays: number) => boolean;
+  /** Runs each offset as one batch; default {@link runSuitesShifted} in the repo checkout. */
+  runSuites?: (files: readonly string[], shiftDays: number) => Map<string, ShiftedSuiteResult>;
   /** W1-T14834: the ops catalog the defuse and false-positive filings also dedupe against. Absent: the awaited
    *  pass reads the instance's once; the synchronous pass reads none, as before. */
   opsSnapshot?: OpsCatalogSnapshot;
@@ -787,15 +789,24 @@ function defuseCandidates(
     .map((t) => t.origin);
   const open = sources.openOrigins ? sources.openOrigins() : (JSON.parse(run("gh", ["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>).flatMap((pr) => [...pr.body.matchAll(/expiring-fixture:test\/[^\s"'`]+\.test\.ts/g)].map((m) => m[0]));
   const covered = new Set([...queued, ...catalogOrigins({ tasks: [] }, sources.opsSnapshot), ...open]);
-  const runSuite = sources.runSuite ?? ((file: string, days: number) => runSuiteShifted(deps.repoRoot, file, days));
-  return [...byFile.values()].flatMap((finding): GateGardenAction[] => {
-    const target = `expiring-fixture:${finding.file}`;
+  const findings = [...byFile.values()].filter((finding) => {
     if ([...covered].some((origin) => origin?.startsWith("expiring-fixture:") &&
       sameTestFile(origin.slice("expiring-fixture:".length), finding.file))) {
       deps.log("gate_garden.defuse_deferred", defuseEvidence(finding, leadDays));
-      return [];
+      return false;
     }
-    const verdict = confirmDefuse(deps, finding, run, runSuite);
+    return true;
+  });
+  const runSuites = sources.runSuites ?? (sources.runSuite
+    ? (files: readonly string[], days: number) => new Map(files.map((file): [string, ShiftedSuiteResult] => {
+      try { return [file, { passed: sources.runSuite!(file, days), pass: 0, tests: 1 }]; }
+      catch (error) { return [file, { error: error as Error }]; }
+    }))
+    : (files: readonly string[], days: number) => runSuitesShifted(deps.repoRoot, files, days));
+  const verdicts = confirmDefuse(deps, findings, run, runSuites);
+  return findings.flatMap((finding): GateGardenAction[] => {
+    const target = `expiring-fixture:${finding.file}`;
+    const verdict = verdicts.get(finding.file);
     if (verdict !== "confirmed" && verdict !== "control_failed") return [];
     return [{ class: "defuse", target, file: finding.file,
       edit: { kind: "defuse", finding, leadDays, urgent: finding.daysLeft <= probes.ef!.MARGIN_DAYS,
@@ -1026,25 +1037,53 @@ export function renderHeadroomShard(f: HeadroomFinding, taskId: string) {
  * run with no verdict is ledgered `run_error` and retried next pass, never read as red.
  * A control red is filed too: the CI census blocks main on that verdict inside its 24 h tier (2026-11-01).
  */
-function confirmDefuse(deps: GardenerDeps, f: ExpiringFixture, run: (cmd: string, args: string[]) => string, runSuite: (file: string, days: number) => boolean): DefuseVerdict | undefined {
-  const crossingDate = fixedClock(f.expiresAt).iso();
-  const evidence = { file: f.file, line: f.line, crossingDate };
+function confirmDefuse(deps: GardenerDeps, findings: ExpiringFixture[], run: (cmd: string, args: string[]) => string,
+  runSuites: (files: readonly string[], days: number) => Map<string, ShiftedSuiteResult>): Map<string, DefuseVerdict> {
   const path = join(deps.stateDir, DEFUSE_VERDICTS_FILE);
   const memo = (existsSync(path) ? readJson(path) : {}) as Record<string, DefuseVerdict>;
-  const key = `${run("git", ["hash-object", "--", f.file]).trim()}:${crossingDate.slice(0, 10)}`;
-  let verdict = memo[key];
-  if (!verdict) {
-    try {
-      verdict = !runSuite(f.file, DEFUSE_CONTROL_SHIFT_DAYS) ? "control_failed"
-        : runSuite(f.file, Math.ceil(f.daysLeft) + 1) ? "shifted_passed" : "confirmed";
-    } catch (e) {
-      deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: "run_error", error: String(e) });
-      return undefined;
+  const verdicts = new Map<string, DefuseVerdict>();
+  const pending = findings.map(f => ({ f, crossingDate: fixedClock(f.expiresAt).iso(),
+    key: `${run("git", ["hash-object", "--", f.file]).trim()}:${fixedClock(f.expiresAt).iso().slice(0, 10)}` }))
+    .filter(({ f, key }) => {
+      if (!memo[key]) return true;
+      verdicts.set(f.file, memo[key]);
+      return false;
+    });
+  const batch = (files: string[], days: number): Map<string, ShiftedSuiteResult> => {
+    if (files.length === 0) return new Map();
+    try { return runSuites(files, days); }
+    catch (error) { return new Map(files.map(file => [file, { error: error as Error }])); }
+  };
+  const controls = batch(pending.map(({ f }) => f.file), DEFUSE_CONTROL_SHIFT_DAYS);
+  const groups = new Map<number, string[]>();
+  for (const { f } of pending) {
+    const control = controls.get(f.file);
+    if (control && "passed" in control && control.passed) {
+      const days = Math.ceil(f.daysLeft) + 1;
+      const files = groups.get(days) ?? [];
+      files.push(f.file);
+      groups.set(days, files);
     }
-    writeAtomic(path, JSON.stringify({ ...memo, [key]: verdict }, null, 2) + "\n");
+  }
+  const shifted = new Map<string, ShiftedSuiteResult>();
+  for (const [days, files] of groups) for (const [file, result] of batch(files, days)) shifted.set(file, result);
+  for (const { f, key, crossingDate } of pending) {
+    const evidence = { file: f.file, line: f.line, crossingDate };
+    const control = controls.get(f.file);
+    const result = control && "passed" in control && !control.passed ? control : shifted.get(f.file);
+    const error = !control || "error" in control ? control : !result || "error" in result ? result : undefined;
+    if (!control || "error" in control || !result || "error" in result) {
+      deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: "run_error",
+        error: String(error && "error" in error ? error.error : "missing batch verdict") });
+      continue;
+    }
+    const verdict = !control.passed ? "control_failed" : result.passed ? "shifted_passed" : "confirmed";
+    memo[key] = verdict;
+    verdicts.set(f.file, verdict);
+    writeAtomic(path, JSON.stringify(memo, null, 2) + "\n");
     if (verdict !== "confirmed") deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: verdict });
   }
-  return verdict;
+  return verdicts;
 }
 
 function defuseEvidence(f: ExpiringFixture, leadDays: number): Record<string, unknown> {
