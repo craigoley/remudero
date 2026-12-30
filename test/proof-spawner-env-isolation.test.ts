@@ -16,6 +16,13 @@
 // discipline every sibling proof-executor suite (test/check-proof-executor-parity.test.ts,
 // test/check-proof-base.test.ts) already uses.
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { spawnRunChild } from "#src/lib/run-child.js";
+import { withoutNodeTestContext } from "#src/lib/node-test-environment.js";
 import { test } from "node:test";
 import { buildProofEnv, defaultProofSpawner, PROOF_ENV_ALLOWLIST, proofSandboxStatus } from "#src/lib/review.js";
 
@@ -181,4 +188,93 @@ test("the same sha reviewed under two different orchestrator environments reache
   const withoutHome = ({ HOME: _home, TMPDIR: _tmp, ...rest }: Record<string, string | undefined>) => rest;
   assert.deepEqual(withoutHome(observedA), withoutHome(observedB),
     "a proof's child process must observe the identical declared env either way");
+});
+
+
+test("W1-T10952: default proof children preserve TAP completeness and isolated authentication boundaries", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-native-context-"));
+  const state = join(root, "state"), hash = "a".repeat(64), sha = "b".repeat(40);
+  const engine = join(state, "engines", hash), home = join(root, "synthetic-home");
+  const parent = { PATH: process.env.PATH, HOME: home, GH_TOKEN: "synthetic-provider-token",
+    NODE_TEST_CONTEXT: "child-v8", NODE_OPTIONS: "--require=/missing-parent-preload.cjs" };
+  const saved = { ...parent };
+  try {
+    mkdirSync(engine, { recursive: true });
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    mkdirSync(join(root, "test"));
+    writeFileSync(join(home, ".codex/auth.json"), "synthetic credential canary");
+    writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha, sourceHash: hash, builtAt: Date.now() }));
+    writeFileSync(join(root, "test/isolated.test.mjs"), `
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+test("isolated child assertion", () => {
+  assert.equal(process.env.GH_TOKEN, undefined);
+  assert.equal(process.env.GITHUB_TOKEN, undefined);
+  assert.equal(existsSync(join(process.env.HOME, ".codex/auth.json")), false);
+  assert.equal(process.env.TMPDIR, process.env.HOME);
+});
+`);
+    writeFileSync(join(root, "test/partial.test.mjs"), 'process.exit(0);');
+    const reviewUrl = pathToFileURL(join(REPO_ROOT, "src/lib/review.ts")).href;
+    const contractUrl = pathToFileURL(join(REPO_ROOT, "src/lib/run-child-contract.ts")).href;
+    const driver = join(root, "driver.mjs");
+    writeFileSync(driver, `
+import { writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { defaultProofSpawner, execWhitelistedProof } from ${JSON.stringify(reviewUrl)};
+import { RUN_CHILD_SCHEMA, childIdentity, readSpec, writeStatus } from ${JSON.stringify(contractUrl)};
+const dir = process.argv[process.argv.indexOf("--run-dir") + 1];
+const root = ${JSON.stringify(root)};
+const proof = file => ({ kind: "test", command: "node", args: ["--test", "--test-reporter=tap", file], label: file });
+const output = defaultProofSpawner("node", ["--test", "--test-reporter=tap", "test/isolated.test.mjs"], root, 30000);
+const complete = execWhitelistedProof(proof("test/isolated.test.mjs"), root);
+const partial = execWhitelistedProof(proof("test/partial.test.mjs"), root);
+let ghost;
+try { ghost = execWhitelistedProof(proof("test/ghost.test.mjs"), root); }
+catch (error) { ghost = error.message; }
+writeFileSync(join(root, "observed.json"), JSON.stringify({ output, complete, partial, ghost,
+  context: process.env.NODE_TEST_CONTEXT, options: process.env.NODE_OPTIONS, token: process.env.GH_TOKEN, home: process.env.HOME }));
+const spec = readSpec(dir).value;
+writeStatus(dir, { schema: RUN_CHILD_SCHEMA, runId: basename(dir), engineSha: spec.engine.sha, entryKind: "tsx",
+  identity: childIdentity(process.pid), state: "done", phase: "done", heartbeatAt: Date.now(),
+  result: { taskId: spec.taskId, runId: basename(dir), merged: false, costUsd: 0, verdict: "no_pr" } });
+`);
+    let released = 0;
+    const input = { taskId: "W1-T10952", stateRoot: state, repoDir: root, root, options: {},
+      plan: async () => ({ plan: { tasks: [] } }), log: () => {} };
+    const ports = { mainSha: async () => sha, engine: { isCurrent: () => true },
+      workerAdmissionHold: () => undefined, pollMs: 10, watch: false as const, env: parent,
+      reserve: async () => ({ id: "synthetic-reservation", bindRoot() {}, releaseOccupancy() { released++; } }) as never,
+      launch: (engine: { root: string }, args: readonly string[]) => ({ kind: "tsx" as const, reason: "isolated native test",
+        argv: ["--import", "tsx", driver, ...args], cwd: REPO_ROOT, engineRoot: engine.root }) };
+    const handle = await spawnRunChild(input, ports);
+    assert.ok(handle.started, JSON.stringify(handle));
+    try { await handle.settled; }
+    catch (error) { throw new Error(`${String(error)}: ${readFileSync(join(handle.dir, "stderr.log"), "utf8")}`); }
+    const observed = JSON.parse(readFileSync(join(root, "observed.json"), "utf8"));
+    assert.equal(observed.context, undefined, "the default production spawn removes the parent runner's IPC marker");
+    assert.equal(observed.options, undefined, "the default spawn removes parent preloads");
+    assert.equal(observed.token, parent.GH_TOKEN, "ordinary run children retain their explicitly supplied authentication");
+    assert.equal(observed.home, home);
+    assert.match(observed.output, /^ok 1 - isolated child assertion$/m);
+    assert.match(observed.output, /^# tests 1$/m);
+    assert.match(observed.output, /^# pass 1$/m);
+    assert.match(observed.output, /^# fail 0$/m);
+    assert.match(observed.output, /^# duration_ms /m);
+    assert.equal(observed.complete, "pass");
+    assert.equal(observed.partial, "fail", "an exit-zero run without file summaries cannot approve");
+    assert.equal(observed.ghost, "fail", "a ghost path is an observed failed proof");
+    assert.equal(released, 1);
+    const failed = await spawnRunChild(input, { ...ports,
+      launch: (engine, args) => ({ kind: "tsx", reason: "failing native child", argv: ["--invalid-native-context-control", ...args],
+        cwd: REPO_ROOT, engineRoot: engine.root }) });
+    assert.ok(failed.started, JSON.stringify(failed));
+    await assert.rejects(failed.settled, /child exited|lost/i);
+    assert.equal(released, 2, "the default child failure also releases its own reservation");
+    assert.deepEqual(parent, saved, "cleaning a child environment never mutates its caller");
+    assert.deepEqual(withoutNodeTestContext({ HOME: home }), { HOME: home });
+    assert.equal(existsSync(join(home, ".codex/auth.json")), true, "the owned synthetic parent credential is preserved");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

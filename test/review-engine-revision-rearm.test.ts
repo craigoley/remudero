@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import {
   REVIEW_ENGINE_REVISION,
   claimReviewDecision,
+  execWhitelistedProof,
+  execWhitelistedProofAsync,
+  memoizeProofExecutor,
+  memoizeAsyncProofExecutor,
+  type WhitelistedProof,
   parseAcceptanceBlock,
   reviewDecisionDigest,
   reviewInputDigest,
@@ -16,7 +20,10 @@ import {
 } from "#src/lib/review.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
 import { reviewAttemptsForInput } from "#src/run-task.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { writeMutantModule } from "#test/helpers/mutant-module.js";
+
+const REVIEW_SOURCE = readFileSync(join(REPO_ROOT, "src/lib/review.ts"), "utf8");
 
 const PR_4042 = "https://github.com/craigoley/remudero/pull/4042";
 const TASK_4042 = "W1-T2857";
@@ -217,7 +224,7 @@ test("the semantic scope-context bump rearms both identities while operational c
 });
 
 test("W1-T2872 mutation: deleting the engine revision independently restores admission suppression and terminal replay", async () => {
-  const source = readFileSync(fileURLToPath(new URL("../src/lib/review.ts", import.meta.url)), "utf8");
+  const source = REVIEW_SOURCE;
   const inputNeedle = "const encoded = JSON.stringify({ version: 2, engineRevision, headSha, body });";
   const decisionNeedle = "    engineRevision: input.engineRevision ?? REVIEW_ENGINE_REVISION,\n";
   assert.equal(source.split(inputNeedle).length - 1, 1, "the input-digest mutation target must be unique");
@@ -324,5 +331,94 @@ test("W1-T3580 v2 decision repeats replay", async () => {
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("W1-T10952: review reuse rejects changed source or execution context while a genuine compatible result remains reusable", async () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-review-compatible-"));
+  const oldPath = process.env.PATH;
+  try {
+    const cwd = join(root, "head"), donor = join(root, "donor");
+    mkdirSync(cwd); mkdirSync(donor);
+    symlinkSync(donor, join(cwd, "node_modules"), "dir");
+    const source = join(cwd, "answer.ts");
+    const proof = (): WhitelistedProof => ({ kind: "grep", command: "grep", args: ["-arn", "--", "approved", "answer.ts"], label: "answer.ts" });
+    for (const asyncMode of [false, true]) {
+      writeFileSync(source, "approved\n");
+      const sync = memoizeProofExecutor(execWhitelistedProof);
+      const asyncExec = memoizeAsyncProofExecutor(execWhitelistedProofAsync);
+      const exec = () => asyncMode ? asyncExec(proof(), cwd) : sync.exec(proof(), cwd);
+      const runs = () => asyncMode ? asyncExec.uniqueRuns() : sync.uniqueRuns();
+      assert.equal(await exec(), "pass");
+      assert.equal(await exec(), "pass");
+      assert.equal(runs(), 1, "a genuine compatible result remains reusable");
+      writeFileSync(source, "rejected\n");
+      assert.equal(await exec(), "fail", "an in-place source edit cannot replay approval");
+      assert.equal(runs(), 2, "changed source is executed again");
+      writeFileSync(join(cwd, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, changed: asyncMode }));
+      await exec();
+      assert.equal(runs(), 3, "changed dependency inputs are observed");
+      renameSync(donor, donor + "-old"); mkdirSync(donor);
+      await exec();
+      assert.equal(runs(), 4, "a replaced dependency donor cannot inherit the receipt");
+      rmSync(donor + "-old", { recursive: true });
+      process.env.PATH = `${oldPath}:/rmd-compatible-context-control`;
+      await exec();
+      assert.equal(runs(), 5, "the production environment producer changes execution identity");
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+      const unknown = asyncMode ? memoizeAsyncProofExecutor(execWhitelistedProofAsync) : memoizeProofExecutor(execWhitelistedProof);
+      const runUnknown = () => typeof unknown === "function" ? unknown(proof(), cwd) : unknown.exec(proof(), cwd);
+      writeFileSync(source, "approved\n");
+      symlinkSync(source, join(cwd, "linked-source"));
+      assert.equal(await runUnknown(), "pass");
+      assert.equal(await runUnknown(), "pass");
+      assert.equal(unknown.uniqueRuns(), 2, "an unknown source context executes instead of lending approval");
+      rmSync(join(cwd, "linked-source"));
+      if (asyncMode) {
+        writeFileSync(join(cwd, ".git"), "gitdir: /missing-review-head-control\n");
+        const noHead = memoizeAsyncProofExecutor(execWhitelistedProofAsync);
+        assert.equal(await noHead(proof(), cwd), "pass");
+        assert.equal(await noHead(proof(), cwd), "pass");
+        assert.equal(noHead.uniqueRuns(), 2, "a head the real git reader cannot observe lends no receipt");
+        rmSync(join(cwd, ".git"));
+      }
+      mkdirSync(join(cwd, "test"), { recursive: true });
+      writeFileSync(join(cwd, "test/mutating.test.mjs"), `
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { test } from "node:test";
+test("a proof that changes its own source inputs", () => {
+  const before = readFileSync("answer.ts", "utf8");
+  writeFileSync("answer.ts", "rejected\\n");
+  assert.equal(before, "approved\\n");
+});
+`);
+      const mutatingProof = (): WhitelistedProof => ({ kind: "test", command: "node",
+        args: ["--test", "--test-reporter=tap", "test/mutating.test.mjs"], label: "test/mutating.test.mjs" });
+      const changing = asyncMode ? memoizeAsyncProofExecutor(execWhitelistedProofAsync) : memoizeProofExecutor(execWhitelistedProof);
+      const runChanging = () => typeof changing === "function" ? changing(mutatingProof(), cwd) : changing.exec(mutatingProof(), cwd);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        writeFileSync(source, "approved\n");
+        assert.equal(await runChanging(), "pass");
+      }
+      assert.equal(changing.uniqueRuns(), 2, "a source changed by the actual proof child cannot lend a receipt");
+    }
+    const material = { headSha: HEAD_4042, body: PR_BODY_4042, diff: "diff", report: "report", acceptance: parseAcceptanceBlock(PR_BODY_4042) };
+    const digest = reviewDecisionDigest(material);
+    assert.equal(reviewDecisionDigest(material), digest);
+    process.env.PATH = `${oldPath}:/rmd-review-context-control`;
+    assert.notEqual(reviewDecisionDigest(material), digest, "decision replay binds the actual runtime context");
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    const changedEngine = await import(writeMutantModule("review-compatible-source.ts",
+      REVIEW_SOURCE + "\n// changed reviewer source\n")) as typeof import("#src/lib/review.js");
+    assert.notEqual(changedEngine.reviewDecisionDigest(material), digest, "a newly loaded reviewer binds its own source bytes");
+    const unknownEngine = await import(writeMutantModule("review-unknown-source.ts",
+      REVIEW_SOURCE.replace('"../../scripts/build-child-entries.mjs"', '"../../scripts/missing-review-source.mjs"'))) as typeof import("#src/lib/review.js");
+    assert.notEqual(unknownEngine.reviewDecisionDigest(material), unknownEngine.reviewDecisionDigest(material),
+      "an unavailable source identity cannot replay approval even in the same process");
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import {
   acquireReviewStatusLock,
+  claimReviewDecision,
+  reviewDecisionDigest,
+  type ReviewVerdict,
   decideReviewStatusPost,
   execGhStatusPost,
   fetchPrLifecycle,
@@ -1031,4 +1034,34 @@ test("a pending-entry lifecycle retry retains closure and last-moment input fres
       assert.match(result.reason ?? "", variant === "closed-at-entry" ? /closed/ : /input|body|subject/i);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test("W1-T10952: compatible decisions replay under the claim lock and changed runtime contexts own a fresh decision", async () => {
+  const dir = tmpDir(), ledgerPath = join(dir, "ledger.ndjson"), oldPath = process.env.PATH;
+  const material = { headSha: "sha1", diff: "diff", report: "report", acceptance: [] };
+  try {
+    const digest = reviewDecisionDigest(material);
+    const opts = { ledgerPath, taskId: "W1-T10952", prUrl: PR_URL, digest };
+    const first = await claimReviewDecision(opts);
+    assert.equal(first.kind, "owned");
+    try { assert.equal((await claimReviewDecision(opts)).kind, "in_flight", "a duplicate cannot steal the live atomic claim"); }
+    finally { if (first.kind === "owned") first.release(); }
+    const verdict: ReviewVerdict = { state: "success", criteria: [], summary: "compatible result", testTheater: false,
+      floorDegraded: false, capped: false, keywordOnly: false, planOnly: false };
+    appendLedger(ledgerPath, { run_id: "compatible-review", task_id: opts.taskId, step: "review.posted",
+      pr_url: PR_URL, head_sha: material.headSha, review_decision_digest: digest, decision_verdict: verdict });
+    const replay = await claimReviewDecision(opts);
+    assert.equal(replay.kind, "replay");
+    if (replay.kind === "replay") assert.deepEqual(replay.terminal.verdict, verdict);
+    process.env.PATH = `${oldPath}:/rmd-review-context-changed`;
+    const changed = await claimReviewDecision({ ...opts, digest: reviewDecisionDigest(material) });
+    try { assert.equal(changed.kind, "owned", "a different actual execution context cannot replay success"); }
+    finally { if (changed.kind === "owned") changed.release(); }
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    assert.equal((await claimReviewDecision(opts)).kind, "replay", "the compatible result remains available");
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

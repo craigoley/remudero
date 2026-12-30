@@ -5,7 +5,7 @@ import { namesFetchedData, speaksOfFetching } from "./block-reason.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { classifyGhLimitFailure, defaultGhRetryAfterSeconds, ghExec, ghJson, ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { ensureHeldTokenFresh, HELD_TOKEN_READ_MARGIN_MS, refreshInstallationToken, type RefreshOptions } from "./github-app.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./test-theater-head.js";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { isScalar, parseDocument } from "yaml";
@@ -102,6 +102,71 @@ export type PostableReviewState = ReviewState;
 /** The sweep treats `error` as unreviewed. Only {@link retireSupersededReview} and {@link releaseWithheldReviewClaim} use it to end their own pending claims. */
 export type ReviewStatusWriteState = PostableReviewState | "error";
 
+/** Content identity, including uncommitted edits. Owned output caches are not source inputs. */
+function proofSourceIdentity(root: string): string | undefined {
+  try {
+    const hash = createHash("sha256"), top = realpathSync(root);
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir).sort()) {
+        if (name === ".git" || name === "node_modules" || name.startsWith(".rmd-vitest-cache-")) continue;
+        const path = join(dir, name), st = lstatSync(path);
+        hash.update(JSON.stringify([path.slice(top.length), st.mode, st.isFile() ? st.size : null]));
+        if (st.isDirectory()) walk(path);
+        else if (st.isFile()) hash.update(readFileSync(path));
+        else throw new Error(`source input is not a regular file or directory: ${path}`);
+      }
+    };
+    walk(top);
+    const st = statSync(top, { bigint: true });
+    return hash.update(`${st.dev}:${st.ino}`).digest("hex");
+  } catch (error) {
+    // Unreadable, changing or linked sources have no reusable receipt; execute and retain their own diagnostics.
+    return undefined;
+  }
+}
+
+/** The real dependency donor and its install metadata, never just the checkout's path. */
+function proofDependencyIdentity(cwd: string): string {
+  const modules = join(cwd, "node_modules"), st = statSync(modules, { bigint: true, throwIfNoEntry: false });
+  return JSON.stringify([hashInstallInputs(cwd), st === undefined ? null : [realpathSync(modules), String(st.dev), String(st.ino)],
+    [".package-lock.json", ".rmd-dependency-seed.json", ".rmd-install-hash", "tsx/package.json", "tsx/dist/cli.mjs", "vitest/package.json", "vitest/vitest.mjs"].map(name => {
+      const path = join(modules, name);
+      return existsSync(path) ? createHash("sha256").update(readFileSync(path)).digest("hex") : null;
+    })]);
+}
+
+// Pin source at load, using the same path-independent content identity as engine entries (ADR 0007).
+const REVIEW_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const REVIEW_SOURCE_REVISION = (() => {
+  try {
+    const build = createRequire(import.meta.url)("../../scripts/build-child-entries.mjs") as { sourceHash(root: string, version: string): string };
+    const source = build.sourceHash(REVIEW_ROOT, "reviewer-context-v1"), self = fileURLToPath(import.meta.url);
+    // An alternate source module cannot borrow the canonical engine's identity.
+    return self.endsWith(".ts") && self !== join(REVIEW_ROOT, "src/lib/review.ts")
+      ? createHash("sha256").update(source).update(readFileSync(self)).digest("hex") : source;
+  } catch (error) {
+    // Missing source support and unreadable source both forbid replay; each digest gets a new identity below.
+    return undefined;
+  }
+})();
+function reviewExecutionContext(): string {
+  let dependency: string;
+  try { dependency = proofDependencyIdentity(REVIEW_ROOT); }
+  catch (error) { dependency = JSON.stringify({ state: "unavailable", reason: String(error), nonce: randomUUID() }); }
+  return JSON.stringify([REVIEW_SOURCE_REVISION ?? randomUUID(), dependency, process.execPath, process.version, process.platform, process.arch,
+    buildProofEnv(), process.env[PROOF_SANDBOX_REQUIRED_ENV] ?? null]);
+}
+
+function proofExecutionIdentity(cwd: string): string | undefined {
+  const source = proofSourceIdentity(cwd);
+  if (source === undefined) return undefined;
+  try { return JSON.stringify([source, proofDependencyIdentity(cwd), reviewExecutionContext()]); }
+  catch (error) {
+    // Missing and unreadable dependency identities both require a new execution, never receipt reuse.
+    return undefined;
+  }
+}
+
 /** Only commit or body edits renew retries. Bump this revision when semantics change so cached verdicts cannot replay. */
 export const REVIEW_ENGINE_REVISION = "trusted-proof-receipts-v1";
 /** Changes both exact-head identities when the proof loader's verdict semantics change. */
@@ -113,7 +178,7 @@ export function reviewInputDigest(
   engineRevision: string = REVIEW_ENGINE_REVISION,
 ): string {
   const encoded = JSON.stringify({ version: 2, engineRevision, headSha, body });
-  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION).digest("hex")}`;
+  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION).update(reviewExecutionContext()).digest("hex")}`;
 }
 
 export const REVIEW_DECISION_POLICY_REVISION = "review-policy-v1";
@@ -175,7 +240,7 @@ export function reviewDecisionDigest(input: ReviewDecisionDigestInput): string {
       ? { id: finding.id, file: finding.file, kind: finding.kind } : finding) } : {}),
     ...narrative,
   });
-  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION).digest("hex")}`;
+  return `v2:${createHash("sha256").update(encoded, "utf8").update(PROOF_LOAD_REVISION).update(reviewExecutionContext()).digest("hex")}`;
 }
 
 /** Head-resolved task prose; malformed narrative must remain distinguishable from absence. */
@@ -226,7 +291,7 @@ export function reviewContractDigest(input: ReviewContractDigestInput): string {
     engineRevision,
     ...narrative,
   });
-  return `contract-v1:${createHash("sha256").update(encoded, "utf8").digest("hex")}`;
+  return `contract-v1:${createHash("sha256").update(encoded, "utf8").update(reviewExecutionContext()).digest("hex")}`;
 }
 
 /** W1-T5714: recompute untasked body contracts; reuse the semantic form only if its digest matches the recorded one. */
@@ -6879,7 +6944,8 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
   let reuses = 0;
   const keyOf = (w: WhitelistedProof, cwd: string): string =>
     // `cwd` FIRST and delimited: the head/base separation is the load-bearing half of this key.
-    JSON.stringify([cwd, w.command, [...w.args], w.minMatches?.toString(), w.absent === true]);
+    JSON.stringify([cwd, proofExecutionIdentity(cwd) ?? (existsSync(cwd) ? randomUUID() : "missing"), w.command, [...w.args], w.minMatches?.toString(), w.absent === true,
+      w.timing === undefined ? undefined : w.proofText]);
   return {
     exec: (whitelisted, cwd) => {
       const key = keyOf(whitelisted, cwd);
@@ -6908,13 +6974,13 @@ export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoad
         const outcome = exec(whitelisted, cwd);
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        returned.set(key, { outcome, loadError: whitelisted.loadError, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
+        if (key === keyOf(whitelisted, cwd)) returned.set(key, { outcome, loadError: whitelisted.loadError, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail,
           cancellationOnly: whitelisted.cancellationOnly, load });
         return outcome;
       } catch (e) {
         const load = whitelisted.executionLoad ?? { start, end: sample() };
         whitelisted.executionLoad = load;
-        thrown.set(key, { error: e, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
+        if (key === keyOf(whitelisted, cwd)) thrown.set(key, { error: e, failureOutput: whitelisted.failureOutput, failureTail: whitelisted.failureTail, load });
         throw e;
       }
     },
@@ -6929,11 +6995,23 @@ interface AsyncProofExecutionObservation {
   load?: ProofLoadRecord;
 }
 
+async function asyncProofExecutionIdentity(cwd: string): Promise<string | undefined> {
+  const identity = proofExecutionIdentity(cwd);
+  if (identity === undefined || !existsSync(join(cwd, ".git"))) return identity;
+  try {
+    const head = await hostWorktreeGitAsync(cwd, ["rev-parse", "HEAD"], { timeout: 15_000 });
+    return JSON.stringify([identity, head.trim()]);
+  } catch (error) {
+    // An absent head and a refused git read both forbid reuse; the executor supplies its own outcome.
+    return undefined;
+  }
+}
+
 export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () => HostLoadSample = sampleHostLoad): AsyncProofExecutor &
   Pick<ProofExecutionMemo, "uniqueRuns" | "reuses"> & { observations: () => readonly AsyncProofExecutionObservation[] } {
   type Observation = ({ outcome: ReturnType<ProofExecutor>; matchedLines?: string[];
     loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean } |
-    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord; loadRerun?: WhitelistedProof["loadRerun"] };
+    { error: unknown; failureOutput?: string; failureTail?: string }) & { load: ProofLoadRecord; loadRerun?: WhitelistedProof["loadRerun"]; contextIdentity?: string };
   const observations = new Map<string, Promise<Observation>>();
   const records: AsyncProofExecutionObservation[] = [];
   let uniqueRuns = 0, reuses = 0;
@@ -6958,27 +7036,30 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
           load: record.load, loadRerun: whitelisted.loadRerun };
       }
     };
-    let identity: string;
-    try {
-      const stat = statSync(cwd, { bigint: true });
-      identity = `${stat.dev}:${stat.ino}`;
-    } catch (error) {
-      // No cache identity is not a passing observation; let the executor report the actual failure.
-      identity = "";
-    }
+    const identity = proofExecutionIdentity(cwd);
+    const contextRead = asyncProofExecutionIdentity(cwd);
     const key = JSON.stringify([cwd, identity, whitelisted.command, [...whitelisted.args], whitelisted.minMatches?.toString(), whitelisted.absent === true,
       whitelisted.timing === undefined ? undefined : whitelisted.proofText]);
     // W1-T18435: the one longer run replaces the stopped run, so every later request reads its result.
-    let observation = identity && whitelisted.timing?.rerunAfterLimitMs === undefined ? observations.get(key) : undefined;
+    let observation: Promise<Observation> | undefined;
+    const cached = identity && whitelisted.timing?.rerunAfterLimitMs === undefined ? observations.get(key) : undefined;
+    if (cached) {
+      const context = await contextRead;
+      if (context !== undefined && (await cached).contextIdentity === context) { observation = cached; reuses++; }
+    }
     if (!observation) {
       uniqueRuns++;
-      // W1-T15100: a failed sandbox start check is never reused — the next request re-runs it.
-      observation = observe().then((o) => {
-        if ("error" in o && sandboxStartFailureOf(o.error) !== undefined && observations.get(key) === observation) observations.delete(key);
+      // Start a first execution before yielding, so its head install still precedes early base priming.
+      observation = observe().then(async (o) => {
+        const before = await contextRead;
+        // W1-T15100: failed starts and moving or unknown contexts cannot lend a receipt, even in flight.
+        if (before !== undefined && before === await asyncProofExecutionIdentity(cwd) &&
+            !("error" in o && sandboxStartFailureOf(o.error) !== undefined)) o.contextIdentity = before;
+        else if (observations.get(key) === observation) observations.delete(key);
         return o;
       });
       if (identity) observations.set(key, observation);
-    } else reuses++;
+    }
     const prior = await observation;
     whitelisted.executionLoad = prior.load;
     // W1-T17820: a reused result still says whether its run was repeated.
