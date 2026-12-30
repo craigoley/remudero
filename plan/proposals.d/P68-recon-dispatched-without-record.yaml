@@ -81,7 +81,12 @@ id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: superseded
 falsifier: 'grep: plan/tasks.d in src/lib/compaction.ts'
-source: 'R44 mint'
+source: >-
+  R44 mint; P68 is superseded by the inline absent-record contract.
+  taskRecordContractForWorker in src/lib/task-record-context.ts marks an unopenable record
+  pointerUnopenable and renders its contract inline; dispatchTaskRecord in
+  src/cli/commands/run-task-verb.ts supplies it to recon and implement briefs.
+  Residual kept open elsewhere: W1-T2631 reports an unresolvable task-record pointer rendering nothing.
 recon_report: |
   W1-T19332 checked origin/main through 5e38a46d9008367b43b41fe0c7190a869eb99b79.
   The search for Remudero-Task: W1-T14835 in the recon report found no commit carrying that trailer on origin/main.
