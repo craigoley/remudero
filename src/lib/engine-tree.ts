@@ -16,7 +16,7 @@ import { acquireInflightLock, InflightLockError, type InflightLockHandle } from 
 import { foreignPackage } from "./install-hash.js";
 import { classifyRunDir, readSpec, realRunChildProbe, type RunChildProbe, type RunDirKind } from "./run-child-contract.js";
 import { ENGINE_BUILD_PREFIX, ENGINE_SOURCE_HASH, engineTreesRoot } from "./engine-paths.js";
-import { linkWorktreeNodeModules, resolveNodeModulesSource, type NodeModulesLinkOutcome } from "./worker.js";
+import { linkWorktreeNodeModules, resolveNodeModulesSource, storedDependencyTree, type NodeModulesLinkOutcome } from "./worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 const GIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -234,6 +234,19 @@ export function ensureEngineTree(stateRoot: string, sha: string, sourceHash: str
   return pass;
 }
 
+/**
+ * The set installed for exactly `treeRoot`'s lock file (`<root>/deps`, W1-T7813), or undefined when no build has installed it yet.
+ * 2026-12-30: main's lock file moved, and the engine cut from the daemon's new code linked an install that still held the older
+ * packages, so every launch passed over it. Builds then ran from the engine before it, inherited its older install, and could
+ * publish no engine either: nothing in that circle ever reached the new packages.
+ */
+function lockedModules(stateRoot: string, treeRoot: string, roots: readonly string[], clock: Clock): string | undefined {
+  const stored = storedDependencyTree(join(dirname(resolve(stateRoot)), "deps"), treeRoot, clock.now());
+  if (stored === undefined) return undefined;
+  const modules = resolveTrustedModules(stored, roots);
+  return modules.ok ? modules.target : undefined;
+}
+
 async function buildEngine(stateRoot: string, sha: string, sourceHash: string, deps: EngineBuildOptions): Promise<BuildOutcome> {
   if (!GIT_SHA.test(sha)) return { kind: "failed", reason: `sha-invalid: ${JSON.stringify(sha)}` };
   if (!ENGINE_SOURCE_HASH.test(sourceHash)) return { kind: "failed", reason: `source-hash-invalid: ${JSON.stringify(sourceHash)}` };
@@ -245,19 +258,23 @@ async function buildEngine(stateRoot: string, sha: string, sourceHash: string, d
   let replacedUnsafeReason: string | undefined;
   if (present?.sourceHash === sourceHash) {
     const existing = engineModules(final, present.nodeModulesTarget, roots);
-    if (!modulesUnsafe(existing)) {
+    const unsafe = modulesUnsafe(existing);
+    // An engine on another lock file's packages is one no launch picks. It is cut again only once its own packages are there.
+    const foreign = unsafe ? undefined : foreignPackage(final);
+    if (!unsafe && (foreign === undefined || lockedModules(stateRoot, final, roots, clock) === undefined)) {
       return present.sha === sha ? { kind: "present", root: final } : advanceEngine(stateRoot, final, present, sha, deps, git, clock);
     }
-    const reason = `node-modules-${existing.kind}: ${existing.detail}`;
+    const fault = unsafe ? existing.kind : "of-another-lock";
+    const reason = `node-modules-${fault}: ${unsafe ? existing.detail : foreign}`;
     let named: ReturnType<typeof namedByLiveRuns>;
     try {
       named = namedByLiveRuns(stateRoot, realRunChildProbe);
     } catch (err) {
-      return { kind: "failed", reason: `node-modules-${existing.kind}: held; live runs unreadable: ${reasonOf(err)}` };
+      return { kind: "failed", reason: `node-modules-${fault}: held; live runs unreadable: ${reasonOf(err)}` };
     }
-    if ("undecidable" in named) return { kind: "failed", reason: `node-modules-${existing.kind}: held; ${named.undecidable}` };
+    if ("undecidable" in named) return { kind: "failed", reason: `node-modules-${fault}: held; ${named.undecidable}` };
     if (named.hashes.has(sourceHash) || named.shas.has(present.sha)) {
-      return { kind: "failed", reason: `node-modules-${existing.kind}: held; named by a live run` };
+      return { kind: "failed", reason: `node-modules-${fault}: held; named by a live run` };
     }
     await removeEngineDir(final, deps.repoDir, git);
     replacedUnsafeReason = reason;
@@ -274,7 +291,17 @@ async function buildEngine(stateRoot: string, sha: string, sourceHash: string, d
   try {
     await git(deps.repoDir, ["worktree", "add", "--detach", temp, sha]);
     const link = deps.linkNodeModules ?? ((target, tree) => linkWorktreeNodeModules(target, tree, { resolveSource: () => target }));
-    const linked = link(modules.target, temp);
+    let target = modules.target;
+    let linked = link(target, temp);
+    // The link compares package files; what is installed beside them can still be older, so the packages are asked too.
+    const foreign = linked === "linked" ? foreignPackage(temp) : undefined;
+    if (linked === "linked-lockfile-mismatch" || foreign !== undefined) {
+      const locked = lockedModules(stateRoot, temp, roots, clock);
+      if (locked === undefined) return { kind: "failed", reason: foreign === undefined ? `node-modules-${linked}` : `node-modules-of-another-lock: ${foreign}` };
+      rmSync(join(temp, "node_modules"), { force: true });
+      target = locked;
+      linked = link(target, temp);
+    }
     if (linked !== "linked") return { kind: "failed", reason: `node-modules-${linked}` };
     const lookup = (deps.materialize ?? storeMaterialize)(temp, deps.storeRoot);
     if (lookup.outcome !== "hit") return { kind: "failed", reason: `store-${lookup.reason}` };
@@ -285,9 +312,9 @@ async function buildEngine(stateRoot: string, sha: string, sourceHash: string, d
       await removeEngineDir(final, deps.repoDir, git);
     }
     await git(deps.repoDir, ["worktree", "move", temp, final]);
-    const record: EngineRecord = { sha, sourceHash, builtAt: clock.now(), nodeModulesTarget: modules.target };
+    const record: EngineRecord = { sha, sourceHash, builtAt: clock.now(), nodeModulesTarget: target };
     writeAtomic(join(final, ENGINE_RECORD), `${JSON.stringify(record)}\n`);
-    return { kind: "built", root: final, ms: clock.now() - started, nodeModulesTarget: modules.target, replacedUnsafeReason };
+    return { kind: "built", root: final, ms: clock.now() - started, nodeModulesTarget: target, replacedUnsafeReason };
   } catch (err) {
     return { kind: "failed", reason: reasonOf(err) };
   } finally {
