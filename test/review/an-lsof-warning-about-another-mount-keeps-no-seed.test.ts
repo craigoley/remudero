@@ -41,6 +41,21 @@ test("W1-T17937: a sweep removes an unused seed although lsof warns about each c
   assert.equal(existsSync(seed), false);
 });
 
+test("a sweep removes an unused seed although macOS lsof names the device it assumed for another mount", (t) => {
+  const { store, seed } = idleSeed(t);
+  const assumed = '      assuming "dev=30000004" from mount table\n';
+  const macWarning = (path: string) => `lsof: WARNING: can't stat() devicefs file system ${path}\n      Output information may be incomplete.\n${assumed}`;
+  const elsewhere = macWarning("/Users/other/Library/Developer/CoreDevice/DeviceFS");
+  for (const [why, stderr] of [
+    ["the store's own mount", macWarning(store)],
+    ["the device line with no warning before it", assumed],
+    ["a second device line after one warning", elsewhere + assumed],
+  ] as const) assert.equal(warnsOnlyElsewhere(stderr, seed), false, why);
+  const sweep = sweepDependencySeeds(store, { now: NOW, apply: true, isOpen: (path) => seedIsOpen(path, 0, nothingOpen(elsewhere)) })[0]!;
+  assert.equal(sweep.action, "remove", sweep.reason);
+  assert.equal(existsSync(seed), false);
+});
+
 test("W1-T17937: a warning about the store or an unknown message keeps the seed", (t) => {
   const { root, store, seed } = idleSeed(t);
   const alias = join(root, "alias");
