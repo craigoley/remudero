@@ -37,14 +37,16 @@ test("W1-T14168 criterion 2: warnings remain advisory and guard exemptions still
   assert.equal(warnings(t)[0]!.severity, "warn");
   assert.equal(lintTask(t).ok, true);
   const grepOpts = { baseAcceptance: [], readGrepProofFile: () => "// kept behavior\n// added behavior\n" };
+  const unguarded = { ...guard, kind: undefined };
   for (const rule of [proofGrepAlreadyTrueViolations, proofGrepCommentOnlyViolations]) {
     assert.equal(rule(task([guard]), grepOpts).length, 0);
-    assert.equal(rule(task([{ ...guard, kind: undefined }]), grepOpts).length, 1);
+    assert.equal(rule(task([unguarded]), grepOpts).length, 1);
   }
   const unitGuard = { ...guard, proof: "unit test: test/a.test.ts" };
+  const unitUnguarded = { ...unitGuard, kind: undefined };
   assert.deepEqual(proofBaseDiscriminationViolations(task([unitGuard]), { pathExistsAtBase: () => true }), []);
-  assert.equal(proofBaseDiscriminationViolations(task([{ ...unitGuard, kind: undefined }]), { pathExistsAtBase: () => true }).length, 1);
+  assert.equal(proofBaseDiscriminationViolations(task([unitUnguarded]), { pathExistsAtBase: () => true }).length, 1);
   const testsOnly = { ...task([unitGuard, change]), files: ["test/a.test.ts"] };
   assert.deepEqual(proofTestOnlyDiscriminationViolations(testsOnly), []);
-  assert.equal(proofTestOnlyDiscriminationViolations({ ...testsOnly, acceptance: [{ ...unitGuard, kind: undefined }, { ...change, proof: "unit test: test/b.test.ts" }] }).length, 1);
+  assert.equal(proofTestOnlyDiscriminationViolations({ ...testsOnly, acceptance: [unitUnguarded, { ...change, proof: "unit test: test/b.test.ts" }] }).length, 1);
 });
