@@ -59,3 +59,24 @@ test("W1-T20002: an archive that changed is read again, not answered from what w
   assert.equal(archives(f.dir)[0], first, "fixture: the same archive, rewritten");
   assert.deepEqual(await f.read(1), ["rewritten", "stop-b", "done"]);
 });
+
+test("W1-T20002: hundreds of rows over many archives come back whole and in order, first read and later ones", async (t) => {
+  const { dir } = ownedFixtureDir(t, "review-tail-many");
+  const start = Date.parse("2026-12-29T01:00:00.000Z");
+  const kinds = [SHADOW, "review.recorded", "review.semantic_incomplete", "review.posted"];
+  const expected: string[] = [];
+  const rotations = Array.from({ length: 40 }, (_, archive) => {
+    const rows = Array.from({ length: 30 }, (_, i) => {
+      const pr = i % 3 === 2 ? 2 : 1;
+      if (pr === 1) expected.push(`run-${archive}-${i}`);
+      return row(kinds[i % kinds.length]!, `run-${archive}-${i}`, new Date(start + archive * 600_000 + i * 1000).toISOString(), pr);
+    });
+    return { at: new Date(start + archive * 600_000 + 300_000).toISOString(), gz: true, rows };
+  });
+  writeLedger([], { dir, rotations });
+  const read = async (pr: number) => (await reviewerTailHistory(join(dir, "ledger.ndjson"), [], url(pr), STEPS, CREATED)).map((r) => r.run_id);
+  assert.equal(expected.length, 800);
+  assert.deepEqual(await read(1), expected, "the read that fills what is kept");
+  assert.deepEqual(await read(1), expected, "the read answered from what is kept");
+  assert.equal((await read(2)).length, 400);
+});
