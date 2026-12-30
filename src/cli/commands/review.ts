@@ -1,3 +1,4 @@
+import { routeReviewFindingNextActions } from "../../lib/review-finding-routes.js";
 import { logText } from "../../lib/log-text.js";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
@@ -3876,6 +3877,21 @@ export async function runReview(host: ReviewCommandHost, args: {
   // classify re-raised keys on settled heads (REVIEW_RUN_SETTLED_STEPS). Use the final decision digest.
   recordReviewFindings(findingCapture, { taskId: task.id, prUrl, headSha, decisionDigest,
     provenance: { ...evaluatorProvenance, servedModelReason: reviewerServedModelReason }, log });
+  try {
+    for (const route of routeReviewFindingNextActions(findingCapture, verdict,
+      { taskId: task.id, prUrl, headSha, decisionDigest }, await readLedgerUnionRecords(dirname(args.ledgerPath), { step: ["review.finding_routed"], where: row => row.pr_url === prUrl,
+        onUnreadArchive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadLive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadDirectory: () => { throw new Error("finding route history unreadable"); } }))) {
+      try {
+        log("review.finding_routed", route);
+      } catch (error) {
+        console.warn("review.finding_routed receipt unavailable:", error);
+      }
+    }
+  } catch (error) {
+    console.warn("review.finding_routed receipt unavailable:", error);
+  }
   log("review.posted", reviewPostedRow);
   if (inputDigest !== undefined) settleReviewOutboxEntry(args.ledgerPath, prUrl, inputDigest);
   await writeReviewEvidenceRecord(reviewPostedRow, task.catalog).catch(error => {
