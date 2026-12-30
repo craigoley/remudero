@@ -4534,6 +4534,12 @@ export interface components {
           model: string;
           count: number;
         })[];
+        byServedArm: ({
+          step: "implement.step_up" | "fix.step_up";
+          provider: string;
+          model: string | null;
+          count: number;
+        })[];
       };
       preferenceOutcomes: ({
         preferredProvider: string;

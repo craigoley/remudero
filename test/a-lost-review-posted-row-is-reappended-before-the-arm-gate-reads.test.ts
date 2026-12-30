@@ -6,13 +6,14 @@ import { test } from "node:test";
 import { armAutoMergeDetailed, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import type { Config } from "#src/lib/config.js";
 import { reappendLostReviewPosted, tailSafeAppend } from "#src/cli/commands/review.js";
-import { appendLedger } from "#src/lib/ledger.js";
+import { appendLedger, appendLedgerWhole } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 // A namespace import, so this file still LOADS at the merge base (where the helper does not exist)
 // and its tests fail there as tests, which is what lets the reviewer see them discriminate.
 import * as runTask from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // W1-T5516. PR #8887's `review.posted` row was lost to a ledger rotation race on 2026-10-03
 // (fixed at the source by W1-T5514). The arm gate (W1-T230) reads ONLY the ledger, so a lost row
@@ -257,6 +258,34 @@ test("W1-T15940 criterion 1: a partial ENOSPC during review re-append restores t
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19580 criterion 1: a short review verdict append is reported as failed and restores the ledger tail", async (t) => {
+  for (const shortStep of ["review.posted", "review.posted_reappended"]) {
+    await t.test(shortStep, (scope) => {
+      const { dir } = ownedFixtureDir(scope, "short-review-append");
+      const ledgerPath = join(dir, "ledger.ndjson");
+      appendLedger(ledgerPath, { run_id: "RUN-A", task_id: TASK_ID, step: "earlier" });
+      const original = readFileSync(ledgerPath);
+      const steps: string[] = [];
+      const said: string[] = [];
+      const outcome = reappendLostReviewPosted({
+        ledgerPath, runId: "RUN-A", headSha: HEAD_SHA, decisionDigest: "sha256:mine", prUrl: PR_URL, row: ROW,
+        log: (step, extra = {}) => {
+          steps.push(step);
+          return appendLedgerWhole(ledgerPath, { run_id: "RUN-A", task_id: TASK_ID, step, ...extra }, {
+            writeSync: (fd, buffer, offset, length) => writeSync(fd, buffer, offset, step === shortStep ? Math.floor(length / 2) : length),
+          });
+        },
+        say: (msg) => void said.push(msg),
+      });
+
+      assert.equal(outcome, "append_failed");
+      assert.deepEqual(readFileSync(ledgerPath), original);
+      assert.deepEqual(steps, shortStep === "review.posted" ? [shortStep] : ["review.posted", shortStep]);
+      assert.match(said.join("\n"), /short write.*tail was restored/);
+    });
   }
 });
 

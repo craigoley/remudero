@@ -289,7 +289,7 @@ function failedStaticGateFixture() {
   `);
   f.git('add', '.'); f.git('commit', '-m', 'test: failed admitted static gate');
   const exitCode = mod.main([], { root: f.root });
-  return { exitCode, receipt: f.receipt() };
+  return { root: f.root, exitCode, receipt: f.receipt() };
 }
 
 test('the failed static gate case runs clear of an inherited slot marker (W1-T11623)', (t) => {
@@ -318,6 +318,21 @@ test('author static admission takes no suite slot for a failed static gate (W1-T
     assert.equal(receipt.testSlot, undefined);
     assert.equal(receipt.suiteQueue.outcome, 'cancelled');
   });
+});
+
+test("W1-T11618: an inherited slot marker cannot reach the failed-static fixture", (t) => {
+  const sentinel = JSON.stringify({ path: join(fixtureSlotDir, `unowned-${process.pid}`) });
+  withoutInheritedTestSlotContext(t, () => {
+    const isolated = failedStaticGateFixture();
+    assert.equal(isolated.receipt.steps[1].exitCode, 7);
+
+    process.env.RMD_TEST_SLOT_PARENT = sentinel;
+    const unisolated = failedStaticGateFixture();
+    const staticStep = unisolated.receipt.steps[1];
+    assert.equal(staticStep.exitCode, 1);
+    assert.match(readFileSync(join(unisolated.root, staticStep.diagnostics.stderr), 'utf8'),
+      /AssertionError.*failed static work never held a suite slot/);
+  }, sentinel);
 });
 
 test('author preflight refuses shared bare configuration before a real split-config migration can poison sibling worktrees', (t) => {

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
-import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
+import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry, paceGhEntryAsync } from "./github-transport.js";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { appendLedger } from "./ledger.js";
@@ -923,4 +923,59 @@ export async function readCodeScanningAlertsAsync(owner: string, repo: string): 
   try {
     return parseCodeScanningAlerts(await ghTextAsync(["api", `repos/${owner}/${repo}/code-scanning/alerts`, "--paginate"], { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }), { includeAnalysisInstances: true });
   } catch (error) { return { ok: false, error: codeScanningReadError(error), failureReason: codeScanningReadFailureKind(error) }; }
+}
+
+export interface DependabotAlert {
+  number: number;
+  state: string;
+  updatedAt?: string;
+  ghsa?: string;
+  ecosystem?: string;
+  package?: string;
+  manifestPath?: string;
+  vulnerableRange?: string;
+  firstPatchedVersion?: string;
+}
+
+export type DependabotAlertsRead =
+  | { ok: true; alerts: DependabotAlert[] }
+  | { ok: false; error: string; failureReason: CodeScanningReadFailureKind };
+
+interface DependabotAlertResponse {
+  number: number;
+  state: string;
+  updated_at?: string;
+  dependency?: { package?: { ecosystem?: string; name?: string }; manifest_path?: string };
+  security_advisory?: { ghsa_id?: string };
+  security_vulnerability?: { vulnerable_version_range?: string; first_patched_version?: { identifier?: string } | null };
+}
+
+export async function readDependabotAlertsAsync(owner: string, repo: string): Promise<DependabotAlertsRead> {
+  try {
+    const raw = await paceGhEntryAsync(codeScanningReadPacer, isGhRateLimitError, () => ghTextAsync(
+      ["api", `repos/${owner}/${repo}/dependabot/alerts?state=open`, "--paginate"],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 },
+    ));
+    const pages = splitConcatenatedJsonPages(raw);
+    if (!pages.length) throw new Error("GitHub returned no Dependabot response");
+    const alerts = pages.flatMap((page) => {
+      const parsed: unknown = JSON.parse(page);
+      if (!Array.isArray(parsed)) throw new Error("GitHub returned a non-array Dependabot response");
+      return (parsed as DependabotAlertResponse[]).map((alert): DependabotAlert => {
+        if (alert === null || typeof alert !== "object" || !Number.isSafeInteger(alert.number) || typeof alert.state !== "string") {
+          throw new Error("GitHub returned a Dependabot alert without a number or state");
+        }
+        const str = (value: unknown) => typeof value === "string" && value.length ? value : undefined;
+        // The REST response has no installed version. Resolve it from the vulnerable pin in the named manifest.
+        return { number: alert.number, state: alert.state, updatedAt: str(alert.updated_at),
+          ghsa: str(alert.security_advisory?.ghsa_id), ecosystem: str(alert.dependency?.package?.ecosystem),
+          package: str(alert.dependency?.package?.name), manifestPath: str(alert.dependency?.manifest_path),
+          vulnerableRange: str(alert.security_vulnerability?.vulnerable_version_range),
+          firstPatchedVersion: str(alert.security_vulnerability?.first_patched_version?.identifier) };
+      });
+    });
+    return { ok: true, alerts };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error), failureReason: codeScanningReadFailureKind(error) };
+  }
 }
