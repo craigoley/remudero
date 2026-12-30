@@ -41,8 +41,10 @@ happens is a **row** in the **ledger**.
 | Term | Meaning | Do not use | Source |
 |---|---|---|---|
 | plan | The master plan and every task. | backlog (for the whole plan), roadmap | `docs/architecture.md` |
-| task | One unit of planned work, with an id, acceptance criteria and a risk. | ticket, item, shard | `docs/architecture.md` |
-| task file | The YAML file under `plan/tasks.d/` that holds one task. | shard, plan record, task record | `docs/architecture.md` |
+| task | One unit of planned work, with an id, acceptance criteria and a risk. | ticket, item, shard (for this meaning) | `docs/architecture.md` |
+| task file | The YAML file under `plan/tasks.d/` that holds one task. | shard (for this meaning), plan record, task record | `docs/architecture.md` |
+| shard | One task record. | task file (for this meaning) | `plan/tasks.d/` |
+| rung | One stage in a sequence of work. | step (for this meaning) | `plan/` |
 | queue | The tasks that are ready to build, in priority order. | backlog (for this meaning) | `src/lib/queue-judge-gardener.ts` |
 | filing | Adding a task to the plan through a pull request. | minting, registering | `src/lib/machine-filing.ts` |
 | amendment | A reviewed change to a task that is already filed. | edit, tweak | `src/lib/proof-amendment.ts` |

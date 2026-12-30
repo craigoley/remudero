@@ -115,9 +115,11 @@ test("W1-T9953: a full-fallback selection names the file that forced it", (t) =>
   const { status, output } = run(t as never, ["--dry-run"], { root: f.root, select });
   assert.equal(status, 0);
   const lines = output.split("\n");
-  const at = lines.findIndex((line) => line.startsWith("author selection: full-fallback, 6 suite(s)"));
+  // W1-T12507: the selection line counts the bounded set (changed test, set-aside reader, modelled rest), never all six.
+  const at = lines.findIndex((line) => line.startsWith("author selection: bounded-fallback, 3 suite(s)"));
   assert.ok(at >= 0, output);
-  assert.equal(lines[at + 1], `full-fallback because: ${DEPLOY_REASON}`, "the reason follows the selection line");
+  assert.equal(lines[at + 1], `bounded-fallback because: ${DEPLOY_REASON}`, "the reason follows the selection line");
+  assert.deepEqual(f.receipt().suites, [CHANGED, MODELLED, READER], "the receipt lists the bounded set, not every suite");
   assert.deepEqual(f.receipt().reasons, [DEPLOY_REASON], "the receipt keeps its reasons");
 });
 
@@ -175,7 +177,7 @@ test("W1-T9953: a full-fallback run says it is partial and is never green", (t) 
   assert.equal(status, author.OVER_CAPACITY_EXIT);
   assert.equal(receipt.verdict, "over-capacity");
   assert.equal(receipt.selection, "over-capacity");
-  assert.equal(receipt.selectedArm, "full-fallback");
+  assert.equal(receipt.selectedArm, "bounded-fallback");
   const planned: string[] = receipt.partial.planned, ran: string[] = receipt.partial.ran;
   assert.ok(ran.length > 0, "positive control: the partial run executed something");
   assert.ok(ran.every((suite) => planned.includes(suite)), "the executed suites are the planned subset");

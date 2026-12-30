@@ -1947,7 +1947,7 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => [
       "package.json", "package-lock.json", "test/rules/the-open-dependency-alerts-stay-cleared.test.ts",
     ].includes(p)) && readHead?.("test/rules/the-open-dependency-alerts-stay-cleared.test.ts") != null,
-    remedy: "keep every locked minimatch at 7.0.0 or later on 11.0.8 or later" },
+    remedy: "keep every locked minimatch at 7.0.0 or later out of every range its suite names (11.0.25 or later today)" },
   // W1-T17111: run the deny-floor lock and shell-variable regression suite when its rule changes.
   { testFile: "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
     trigger: ({ changed }) => changed.some((p) => [

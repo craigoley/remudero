@@ -366,3 +366,36 @@ test("W1-T19952: a high-risk stop, and a pass with no second model, still go to 
   await alone.pass(1, AT + 60_000, view(1), { settleStandingStop: undefined, dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"] });
   assert.deepEqual([told.length, alone.armed], [1, []]);
 });
+
+/** One pass of an unsure stop on whose head another fix round runs, and ends while the pass reads the live head (#25560). */
+async function passBesideRound(t: TestContext, seed: Row[], replies: Reply[], ends: boolean) {
+  const h = harness(t, seed, replies);
+  const told: unknown[] = [];
+  const runId = `work-fix-dispatch-${TASK}-${ends}-${replies.length}-${seed.length}`;
+  sweep.registerChildWork({ runId, kind: "fix-dispatch", taskId: TASK, prNumber: 1, headSha: headOf(1), fixKey: `${TASK}@${headOf(1)}` });
+  t.after(() => { sweep.settleChildWork(runId); });
+  const extra: Partial<SweepDeps> = {
+    dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"],
+    readLiveHeadSha: async () => { if (ends) sweep.settleChildWork(runId); return headOf(1); },
+  };
+  await h.pass(1, AT + 60_000, view(1), extra);
+  return { h, told, end: () => sweep.settleChildWork(runId), next: () => h.pass(1, AT + 120_000, view(1), extra) };
+}
+
+test("W1-T20006: an unsure stop gets no fix round when another round on its head ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], true);
+  assert.deepEqual([told.length, h.rows("parked_pr.remedy").length, h.armed], [0, 0, []]);
+});
+
+test("W1-T20006: the second model is asked on the pass after the other round ended", async (t) => {
+  const { h, told, end, next } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], false);
+  assert.deepEqual([h.asked.length, told.length], [0, 0], "the model is not asked while the other round runs");
+  end();
+  await next();
+  assert.deepEqual([h.asked.length, labels(h).map(([label]) => label), told.length], [1, ["false_alarm"], 0]);
+});
+
+test("W1-T20006: a high-risk stop still gets its fix round when another round ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1), [], true);
+  assert.deepEqual([told.length, h.asked.length, h.armed], [1, 0, []]);
+});
