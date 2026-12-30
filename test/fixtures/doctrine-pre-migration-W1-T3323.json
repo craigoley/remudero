@@ -6,35 +6,39 @@
   "rules": [
     {
       "id": "run-the-shipped-local-gate-before-your-first-push-not-every-comm",
-      "headline": "Before your FIRST push (not every commit), run `node --import tsx scripts/preflight-author.mjs` on the\n  committed tree; required hosted checks still gate merge.",
+      "headline": "Before your first push (not every commit), run `node --import tsx scripts/preflight-author.mjs`\n  on the committed tree; required hosted checks still gate merge.",
       "bodyBytes": 11510,
       "bodySha256": "fe1050c63c438ebbdbc39f98573804a7cfacbe38cf91c68fb0b099c6bdf3335b",
       "meaningHash": "b4eacf1a3b12dd865fee3b71e56c05fc8b64fc0b960a446e4c148de553d2e69b",
-      "refrozenAt": "2026-12-27",
-      "refrozenReason": "The first-push rule supersedes the earlier full-parity local gate with advisory author feedback from scripts/preflight-author.mjs on the committed tree; required hosted checks still gate merge. Refreeze the current headline, meaning hash and body digest while retaining the original stable id; the earlier bullet remains verbatim as historical evidence in the same doctrine body. W1-T12507 updates the fallback guidance to describe the bounded author selection and the work left to hosted CI."
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "The first-push rule supersedes the earlier full-parity local gate with advisory author feedback from scripts/preflight-author.mjs on the committed tree; required hosted checks still gate merge. Refreeze the current headline, meaning hash and body digest while retaining the original stable id; the earlier bullet remains verbatim as historical evidence in the same doctrine body. W1-T12507 updates the fallback guidance to describe the bounded author selection and the work left to hosted CI. W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-test-run-with-no-tests-summary-is-not-a-result-and-a-summary-o",
-      "headline": "A test run with no `# tests` summary is NOT A RESULT, and a summary over an UNVERIFIED FILE LIST\n  is not one either — `node --test` given a ghost path returns a green count, silently. `ls` first.",
+      "headline": "Before you trust a `node --test` run, `ls` its file list: a ghost path returns a green count,\n  silently. A run with no `# tests` summary is not a result.",
       "bodyBytes": 856,
       "bodySha256": "d0a8e10c3d78e54cf16b2dafef55b356d4aef5c6079cb12f5941b11df106c572",
-      "meaningHash": "f4c160c136c2ed21a1ab145d2779d8b8789b6a3b02e096d8fcb4d87548aa5a95"
+      "meaningHash": "bc167916ce29fd67a567dcf51bb7ecda69d4e8712c50e39fd70e5516ad874bff",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "the-block-must-parse-before-any-proof-in-it-can-run-check-github",
-      "headline": "THE BLOCK MUST PARSE BEFORE ANY PROOF IN IT CAN RUN — check GITHUB'S STORED BODY with\n  `rmd check-acceptance`, never your local file.",
+      "headline": "No proof in a block can run until the block parses. Check GitHub's stored body with\n  `rmd check-acceptance`, never your local file.",
       "bodyBytes": 2733,
       "bodySha256": "837d429fa20235653eca95949bc93584333ad8c70806e7f286eca7e6948feae7",
-      "meaningHash": "29d0a12a83c96f6caa7e701510d2eb441e9e1d2ebafe0e30b3792380f8184b7e"
+      "meaningHash": "6f3f75679752cbe8d496a1087a0f87265ef01ebf379984721ecd00b539d8614d",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "every-proof-needs-a-dialect-prefix-unit-test-or-grep-a-bare-titl",
-      "headline": "EVERY proof needs a dialect prefix — `unit test:` or `grep:`. A bare title is PROSE and never\n  executes.",
+      "headline": "Start every proof with a dialect prefix, `unit test:` or `grep:`. A bare title is prose and\n  never executes.",
       "bodyBytes": 1777,
       "bodySha256": "e6cd599b8e45f030fa94d122805d294222c73adf3c1f16fcdb09d4f33a83db7a",
-      "meaningHash": "f067c0ac8dc0cdc5e6584ba0b7d3d5540e7d1f706a21bfb18a53d493ddd07294",
-      "refrozenAt": "2026-12-27",
-      "refrozenReason": "The plan pre-checks now accept grep-absent in a task record when it names its pattern and file, so the body permits that form. The headline and executable-proof requirement are unchanged."
+      "meaningHash": "988b75dc3b1c8ab3b620507f069af70ce95457b3bfe7f909d91b5671e1b22173",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "The plan pre-checks now accept grep-absent in a task record when it names its pattern and file, so the body permits that form. The headline and executable-proof requirement are unchanged. W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-unit-test-title-is-matched-as-a-literal-substring-after-escapi",
@@ -45,82 +49,102 @@
     },
     {
       "id": "require-a-verbatim-grep-rlf-substring-test-hit-a-passing-scoped",
-      "headline": "Require a verbatim `grep -rlF -- '<substring>' test/` hit — a passing scoped test run is NOT\n  evidence the proof resolves.",
+      "headline": "Require a verbatim `grep -rlF -- '<substring>' test/` hit. A passing scoped test run is not\n  evidence that the proof resolves.",
       "bodyBytes": 321,
       "bodySha256": "884e67e5fa2b85ea83e8effcd508ba167d940d20fb21a600d4826767da2d76fc",
-      "meaningHash": "d0b7885e638a4c7af16f473d42130aedd69b9091b445d5d7f59962382b43e6d2"
+      "meaningHash": "45bf64b4a743111ffcc917c738743e849a9ebacebeb76bc23b23ebfdc8c842e3",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "verify-a-grep-proof-with-the-executor-s-real-invocation-grep-arn",
-      "headline": "Verify a `grep:` proof with the executor's REAL invocation — `grep -arn -- '<pattern>' <path>` —\n  never with `grep -F`.",
+      "headline": "Verify a `grep:` proof with the executor's real invocation, `grep -arn -- '<pattern>' <path>`,\n  never with `grep -F`.",
       "bodyBytes": 1186,
       "bodySha256": "d36317e19037eed881a796ffaf8d69b35a0868711d8248748c7e0eb92ce06144",
-      "meaningHash": "6f2db22908152d8a54fdf5433cfb0e0def75b776e383cf5c45f3d08c2640e42a"
+      "meaningHash": "6f2db22908152d8a54fdf5433cfb0e0def75b776e383cf5c45f3d08c2640e42a",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-grep-proof-must-match-text-on-one-physical-line-a-yaml-block-s",
-      "headline": "A `grep:` proof must match text on ONE PHYSICAL LINE — a YAML block scalar wraps, and the\n  pattern then reads 0 at head with no error.",
+      "headline": "Make a `grep:` proof match text on one physical line. A YAML block scalar wraps, and the pattern\n  then reads 0 at head with no error.",
       "bodyBytes": 388,
       "bodySha256": "4ef0b4bee9cac4a93fef6548870e7129ba04b60273f2dd5620612723cae1f580",
-      "meaningHash": "6bfeeb0865d7ac176950d956797f14800d18894be24e6196e096432b350ed158"
+      "meaningHash": "5ed49f336d41823b30f2a40030bca42a7b798f6608fecd8aa5456833ceb773d1",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-new-ts-file-s-da-line-0-on-a-doc-comment-or-interface-body-is",
-      "headline": "A new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body is EXEMPT — never reorder\n  a file to dodge it.",
+      "headline": "Treat a new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body as exempt. Never\n  reorder a file to dodge it.",
       "bodyBytes": 2004,
       "bodySha256": "95a5c5fa92de171907e199f3ccd69b33b15eda948bd0d59eb042901edfa6b53a",
-      "meaningHash": "c5bfb49a68fa6c822f39ee30291fbf973d0a20779e34db10acf50acc32cc1187",
-      "refrozenAt": "2026-09-23",
-      "refrozenReason": "W1-T4099: the carve-out missed one-line type aliases (#6677 blocked on `export type Owner = \"a\" | \"b\";`); the body now names the hole and its fix. Earlier refreeze (2026-09-11): RENAMED AND REWRITTEN because the gate it described stopped behaving that way. The old form told authors to sandwich type-only declarations between covered functions, citing #777. W1-T171 later added computeTypeOnlyRanges to diff-coverage, which exempts every interface member line by brace context, and isNonExecutableLine already exempted leading doc comments. MEASURED 2026-09-11 on src/lib/ledger-compaction-rung.ts: all five head-placed interface member lines read DA:...,0 in the lcov AND return typeOnly=true from the live function. Obeying the stale form cost a reordering that was reverted in the same branch. This is the one legitimate reason to touch a frozen row: the rule changed, not the migration."
+      "meaningHash": "38fa5398fd16cf48c6acc1e3e696a9df1731e0adb0b8745d66db8d37460ab2c4",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T4099: the carve-out missed one-line type aliases (#6677 blocked on `export type Owner = \"a\" | \"b\";`); the body now names the hole and its fix. Earlier refreeze (2026-09-11): RENAMED AND REWRITTEN because the gate it described stopped behaving that way. The old form told authors to sandwich type-only declarations between covered functions, citing #777. W1-T171 later added computeTypeOnlyRanges to diff-coverage, which exempts every interface member line by brace context, and isNonExecutableLine already exempted leading doc comments. MEASURED 2026-09-11 on src/lib/ledger-compaction-rung.ts: all five head-placed interface member lines read DA:...,0 in the lcov AND return typeOnly=true from the live function. Obeying the stale form cost a reordering that was reverted in the same branch. This is the one legitimate reason to touch a frozen row: the rule changed, not the migration. W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "when-every-test-injects-a-fake-the-seam-s-default-implementation",
-      "headline": "When every test injects a fake, the seam's DEFAULT implementation and each `catch` arm are\n  unreachable — write one test that really shells out, and one per catch arm.",
+      "headline": "If every test injects a fake, the seam's default implementation and each `catch` arm are\n  unreachable. Write one test that really shells out, and one per catch arm.",
       "bodyBytes": 516,
       "bodySha256": "477c44d8ecee72d2952f5a5534894cb17d2012d2f881f7c431450067c898fc79",
-      "meaningHash": "cf1740b5bc587f5a65087e4c756b85fc85d827dbde61f6ffaa9fc4d272b072ab"
+      "meaningHash": "3f9b090bc5e5cb87f8b7756955303d336942dcd896ba461fa9cab90fae446902",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "before-trusting-diff-coverage-ok-prove-the-lcov-instruments-the",
-      "headline": "Before trusting `diff-coverage: OK`, prove the lcov INSTRUMENTS the changed files —\n  `grep -c '^SF:<path>$' <lcov>` must be non-zero for every source file in the diff.",
+      "headline": "Before you trust `diff-coverage: OK`, prove the lcov instruments the changed files:\n  `grep -c '^SF:<path>$' <lcov>` must be non-zero for every source file in the diff.",
       "bodyBytes": 364,
       "bodySha256": "dfcb4ad717a047952861df099301e342256e6b068e274aa8f7d07637086e7131",
-      "meaningHash": "caa34a04a8fc1027d5b28112810e6fbf3d1460d24dae17355c11eebc146a9b0b"
+      "meaningHash": "850593f90f2c1efe364289bbac0d2f4b262e4cbf2c9292bc6117d7644022be49",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "build-the-lcov-and-the-diff-from-the-same-tree-commit-before-mea",
-      "headline": "Build the lcov and the diff from the SAME tree — commit before measuring — AND NAME THE SHA in\n  what you report.",
+      "headline": "Build the lcov and the diff from the same tree, so commit before you measure. Name that SHA in\n  what you report.",
       "bodyBytes": 618,
       "bodySha256": "b8310774c40e4c0d6f1f3db0705d4253379e731e29d8080a90a14c2c1b71688c",
-      "meaningHash": "98d11c41ca1cd62c66a1b9fa01751af58ed8c35c11f052e7c55e28b663dfd18c"
+      "meaningHash": "f5a02294118abef4c61dd962d9130da361662df270d7a95155f9e1250aa467cd",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "diff-coverage-flags-added-lines-so-restructuring-an-untested-reg",
-      "headline": "`diff-coverage` flags ADDED lines, so restructuring an untested region inherits its debt at the\n  gate — measure MAIN's coverage of that region before assuming the PR caused it.",
+      "headline": "`diff-coverage` flags added lines, so a restructured untested region inherits its debt at the\n  gate. Measure main's coverage of that region before you blame the PR.",
       "bodyBytes": 188,
       "bodySha256": "627bbc5ba2ec68c2b37c827bd5fcac050cec8769afa2a87259d0ad3f21aa7054",
-      "meaningHash": "f874cf15692955fe3178a99ba83eaf7b96483b20a942c7b73eff8cd4af07c9a0"
+      "meaningHash": "d55231562035b9c8f1bc4fe4dc9d20ba2a2eec1bec3dd348d801d9338db20c81",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-deps-object-supplying-some-fakes-leaves-every-other-seam-on-it",
-      "headline": "A deps object supplying SOME fakes leaves every other seam on its REAL default — so relaxing a\n  guard can make a previously-dead default FIRE, in a file the diff never touched.",
+      "headline": "A deps object that supplies some fakes leaves every other seam on its real default. Relaxing a\n  guard can then fire a previously-dead default, in a file the diff never touched.",
       "bodyBytes": 428,
       "bodySha256": "94d75005b76f2d3ad6a90eafc36d81cc0c5d77b4e6f18b67f5268e2e8610d417",
-      "meaningHash": "a921e333de17e61ba18dccd3b8972c4fbd0e99af9068ebb6a02431c34ecef557"
+      "meaningHash": "5bc398c52748e3cf007a793d10fa464f662c34dc0377515411be4ba07a65a17e",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "verify-a-new-falsifier-by-deleting-the-fix-and-re-running-fail-n",
-      "headline": "Verify a new falsifier by DELETING the fix and re-running — `# fail N` removed vs `# fail 0`\n  restored is the evidence it is load-bearing.",
+      "headline": "Verify a new falsifier by deleting the fix and re-running. `# fail N` removed vs `# fail 0`\n  restored is the evidence it is load-bearing.",
       "bodyBytes": 94,
       "bodySha256": "605246ea8936795197c2b2f90ac72f63505e7b35534046a2dad693c2b56ce654",
-      "meaningHash": "57da7b6c8a02848341217f0d08f84cf8af00b9fc8784cefc4ec9c783213ed8d0"
+      "meaningHash": "57da7b6c8a02848341217f0d08f84cf8af00b9fc8784cefc4ec9c783213ed8d0",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "zero-a-da-value-inside-the-target-s-own-sf-block-a-whole-file-re",
-      "headline": "ZERO A `DA:` VALUE INSIDE THE TARGET's OWN `SF:` BLOCK — a whole-file replace hits another\n  file's identical line number and returns a FALSE `OK`.",
+      "headline": "Zero a `DA:` value inside the target's own `SF:` block. A whole-file replace hits another file's\n  identical line number and returns a false `OK`.",
       "bodyBytes": 395,
       "bodySha256": "4f5c7bcc8722a527ab0e5d4b199b3ce98ede6fa257072d46e0a070fa7503cbaf",
-      "meaningHash": "d8e6aa56acc92c5c44ccf6ed7c9426765317876de1a85dc8221fcd33bbd737dd"
+      "meaningHash": "d8e6aa56acc92c5c44ccf6ed7c9426765317876de1a85dc8221fcd33bbd737dd",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "derive-which-tasks-are-merged-from-the-remudero-task-trailer-on",
@@ -154,10 +178,12 @@
     },
     {
       "id": "name-a-session-branch-run-taskid-epochms-when-building-a-filed-t",
-      "headline": "NAME A SESSION BRANCH `run-<taskId>-<epochMs>` WHEN BUILDING A FILED TASK.",
+      "headline": "When you build a filed task, name the session branch `run-<taskId>-<epochMs>`.",
       "bodyBytes": 689,
       "bodySha256": "592eb4bdc20091163ddaa47ccd3c043c316da099941c09827986f927cf39293e",
-      "meaningHash": "c0357a842aa128b5a6815554035e656744ba45286eddfe11f1e86c585d666f34"
+      "meaningHash": "7319881d7347a72ade6d2c0f8fabd1d53958abfa18c75a89c0f97990533da6b8",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "before-believing-task-x-is-next-confirm-the-frontier-with-the-re",
@@ -168,17 +194,21 @@
     },
     {
       "id": "a-contested-reservation-is-never-deleted-and-an-unfiled-one-is-n",
-      "headline": "A contested reservation is never deleted and an unfiled one is never free — the\n  LOSER of a race renumbers.",
+      "headline": "Never delete a contested reservation, and never treat an unfiled one as free. The loser of a\n  race renumbers.",
       "bodyBytes": 417,
       "bodySha256": "9721b49ce3b56af987ea3db77f452aee691da157da0237177462a7c7161803e5",
-      "meaningHash": "7270bb9550cfe218c9001127b3bdcf11c7612fbccf1018d1cb5bc55c261b9e82"
+      "meaningHash": "1f9bed8b515d5d3b76d820d7a40f56fbdb689b116fabad9205e0e0276d36f6e5",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "rule15-filing-refuses-a-plan-record-in-files-only-when-an-out-of",
-      "headline": "`rule15-filing` refuses a plan record in `files:` only when an OUT-OF-PLAN path rides along —\n  the record ALONE passes at `verify: auto`.",
+      "headline": "`rule15-filing` refuses a plan record in `files:` only when an out-of-plan path rides along. The\n  record alone passes at `verify: auto`.",
       "bodyBytes": 579,
       "bodySha256": "4e20520cf5aa8131f3b4d0a5783a17476c35ec935dd536a774cf298163a0ab5f",
-      "meaningHash": "c7f7344f13a83adcf50f6ce14a1291f65033e414b3704440b11b8a1f9828e82c"
+      "meaningHash": "c7f7344f13a83adcf50f6ce14a1291f65033e414b3704440b11b8a1f9828e82c",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-shard-s-status-field-is-not-a-completion-signal-it-stays-queue",
@@ -217,10 +247,12 @@
     },
     {
       "id": "a-conflicting-pr-registers-zero-check-runs-total-0-reads-as-stil",
-      "headline": "A CONFLICTING PR registers ZERO check runs. `total: 0` reads as \"still queued\" but means\n  `mergeable_state: dirty` — check mergeability before waiting on CI.",
+      "headline": "Before you wait on CI, check mergeability: a conflicting PR registers zero check runs, so\n  `total: 0` means `mergeable_state: dirty`, not \"still queued\".",
       "bodyBytes": 87,
       "bodySha256": "c5aea1bc9e8ea27a669756840edf1aaae31f973a3a285ff6c6d41af706efd6ac",
-      "meaningHash": "58c1d55acbe6375296ee5bbd05d87a2141932d8413a2dc091855eae48bde6874"
+      "meaningHash": "96bf873c7cbbd4a5e899ebeb33e314f9efdcca01cfc3413443b9441ca787b9a3",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "when-two-prs-append-tests-to-the-same-file-s-tail-the-conflict-r",
@@ -266,17 +298,21 @@
     },
     {
       "id": "a-ledger-line-must-carry-the-reason-from-the-decision-that-produ",
-      "headline": "A ledger line must carry the reason from the DECISION THAT PRODUCED ITS OUTCOME.",
+      "headline": "Make a ledger line carry the reason from the decision that produced its outcome.",
       "bodyBytes": 390,
       "bodySha256": "669c77f5193631d030c5316e0dbd3ef3b41932593c18f24b715403d5c3ce5f06",
-      "meaningHash": "10274fd12c2ed8a18dd39cb6134eb50730f849d45e4b38021c1a82aabf348d8b"
+      "meaningHash": "b878e51a60e6f1e542499584c52ca4b936d6e2798106a8a3cf6841a07b786667",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "on-a-zero-match-node-test-test-name-pattern-still-emits-ok-1-rel",
-      "headline": "On a zero match, `node --test --test-name-pattern` still emits `ok 1 - <RELATIVE test path>` —\n  exclude the wrapper by the RELATIVE path, never the absolute one.",
+      "headline": "On a zero match, `node --test --test-name-pattern` still emits `ok 1 - <RELATIVE test path>`.\n  Exclude the wrapper by the relative path, never the absolute one.",
       "bodyBytes": 382,
       "bodySha256": "c2b2305ed0fd093932fbf58cd3100261b55fb42d370a02d11a18d9f989fb882a",
-      "meaningHash": "fd14d7ce640403fff889b2a505d2c85d204252ea932ca780b177dd15137c91bf"
+      "meaningHash": "fd14d7ce640403fff889b2a505d2c85d204252ea932ca780b177dd15137c91bf",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-fixture-shelling-git-plumbing-fails-on-every-ci-runner-and-pas",
@@ -287,10 +323,12 @@
     },
     {
       "id": "when-a-gate-reads-the-ledger-for-a-record-the-same-function-writ",
-      "headline": "When a gate reads the ledger for a record the SAME function writes, check the WRITE ORDER before\n  believing the gate's stated reason.",
+      "headline": "When a gate reads the ledger for a record the same function writes, check the write order before\n  you believe the gate's stated reason.",
       "bodyBytes": 533,
       "bodySha256": "ec90413671003cb14b6c8f25f371b7f4166144ccf9fca6fe8c7f90c692976bac",
-      "meaningHash": "1dc32932d39784d340084d8fb481427aa719ec0aa1339c8491de66ff11f82668"
+      "meaningHash": "5aca06c8e1f7126416efd1b23fb694f4de7c768621d29cdf355723093e02ff0a",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "rmd-drain-dry-run-is-neither-side-effect-free-nor-able-to-see-yo",
@@ -301,10 +339,12 @@
     },
     {
       "id": "a-bound-that-fires-on-a-healthy-condition-is-this-repo-s-recurri",
-      "headline": "A bound that fires on a HEALTHY condition is this repo's recurring defect — before tuning the\n  number, check the population it is meant to separate has ever been observed.",
+      "headline": "A bound that fires on a healthy condition is this repo's recurring defect. Before you tune the\n  number, check the population it is meant to separate has ever been observed.",
       "bodyBytes": 249,
       "bodySha256": "ac16b8a6e9bb8af9156d8953ec4af0e62b06fd5321e2a6c5ad64cf9f6ef38ba6",
-      "meaningHash": "27cab88891a3eaba07d0aab1f9c22183a04ca36c03cc4f32527efec058d9f527"
+      "meaningHash": "512a02defbd090d97daff7d52971edd6db3b77a595bc8ff15ffaf4e1188ce6c1",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "a-zero-is-not-a-measurement-until-a-positive-control-proves-the",
@@ -322,10 +362,12 @@
     },
     {
       "id": "b-the-grep-in-this-harness-is-a-ugrep-wrapper-with-i-ignore-bina",
-      "headline": "(b) THE `grep` IN THIS HARNESS IS A ugrep WRAPPER WITH `-I` (ignore-binary) INJECTED, so a file\n  holding ONE NUL byte is skipped entirely — no output, exit 1, indistinguishable from real\n  absence.",
+      "headline": "(b) The `grep` in this harness is a ugrep wrapper with `-I` (ignore-binary) injected. It skips a\n  file holding one NUL byte entirely: no output, exit 1, indistinguishable from real absence.",
       "bodyBytes": 580,
       "bodySha256": "3f12f299af3eed9f85b3e44fa566785e7448b3baa85eab0e1840b08bb597e199",
-      "meaningHash": "94c837062f9767b5632efab3a8ee6a9975572a01dbcc27fdae7fa08f41eacae1"
+      "meaningHash": "1effcfb43c7b7a3e354cc12731bc362b5e6bcc7d26fe62e5a6148fbddaa84b3f",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "c-a-glob-that-names-one-file-form-answers-from-the-other-without",
@@ -350,24 +392,30 @@
     },
     {
       "id": "f-the-two-sides-of-a-comparison-must-count-the-same-units-ls-cou",
-      "headline": "(f) THE TWO SIDES OF A COMPARISON MUST COUNT THE SAME UNITS — `ls` COUNTS A DIRECTORY AS ONE\n  ENTRY.",
+      "headline": "(f) Make the two sides of a comparison count the same units: `ls` counts a directory as one\n  entry.",
       "bodyBytes": 999,
       "bodySha256": "2b1c91bc999595388e1f5fa950c6628ad98004a904f892cc29719c77d101e6ec",
-      "meaningHash": "9cb80c30810d2d0ce7bec7e25d313856e1d0daf64872d04ec1eb74e3f5464e8d"
+      "meaningHash": "0972a88d993da3a65ec17e906d7dac148ce699853fd6fb5740db1eb49d370f1d",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "g-a-change-that-removes-an-access-path-must-prove-the-replacemen",
-      "headline": "(g) A CHANGE THAT REMOVES AN ACCESS PATH MUST PROVE THE REPLACEMENT FIRST, FROM A NEW SESSION\n  — AN EXISTING CONNECTION IS NOT EVIDENCE.",
+      "headline": "(g) Before you remove an access path, prove the replacement from a new session. An existing\n  connection is not evidence.",
       "bodyBytes": 425,
       "bodySha256": "85dd9534ee42fb19757af4c047835946e644a96fa179d706cf14dac867a226f5",
-      "meaningHash": "466baf771a3b995d8d64aabf98332046c4d91d816d0794ec3ade65593a0779c0"
+      "meaningHash": "322d5395f582f07c744cd290c256f8e8efc43392c3bfe0802d42a70828eff519",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "h-a-gate-run-from-a-checkout-that-is-behind-answers-about-a-file",
-      "headline": "(h) A GATE RUN FROM A CHECKOUT that is BEHIND answers about a file and a threshold that both\n  moved — run it against `origin/main`'s blobs and report the behind-count.",
+      "headline": "(h) A gate run from a checkout that is behind answers about a file and a threshold that both\n  moved. Run it against `origin/main`'s blobs and report the behind-count.",
       "bodyBytes": 574,
       "bodySha256": "ef8440dfb8b9f817323d36844b766f72ba354fcbbdaf438b6766356c09be3af5",
-      "meaningHash": "87dac8f770e7b1c72326e9177652c3fb9a37ca188dc423df4c6376d6cad0fb03"
+      "meaningHash": "87dac8f770e7b1c72326e9177652c3fb9a37ca188dc423df4c6376d6cad0fb03",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     },
     {
       "id": "i-a-positive-control-proves-the-query-can-see-its-corpus-it-does",
@@ -399,10 +447,12 @@
     },
     {
       "id": "a-fixed-date-constant-compared-against-rows-stamped-at-real-time",
-      "headline": "A fixed date constant compared against rows stamped at REAL time is a time bomb; the signature\n  is a red beginning at a clock boundary with no diff involved.",
+      "headline": "Never compare a fixed date constant against rows stamped at real time: that is a time bomb. Its\n  signature is a red beginning at a clock boundary with no diff involved.",
       "bodyBytes": 193,
       "bodySha256": "88cfe7f1da2c1eb8fcb47674a9a3322e9cf1c03cad05a3dea8fee97090404302",
-      "meaningHash": "50eda68cd19ed6d6422ea69e364e2e5275d1ded00580b838bef6c9510781c699"
+      "meaningHash": "df1f08c7f50a59a9ca04b33529ec08fd9e9d56efa07a2ca597c936e35b244249",
+      "refrozenAt": "2026-12-30",
+      "refrozenReason": "W1-T12042 rewrote this headline in plain language by docs/plain-language.md: a command, normal capitals, at most two sentences of 25 words or fewer. Every code span, path and id is kept and the rule is unchanged; the body is untouched, so bodySha256 and bodyBytes stand. The id is unchanged, and the old headline's slug resolves to the new one through doctrine/merged-rules.json."
     }
   ]
 }
