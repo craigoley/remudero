@@ -1,0 +1,30 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { foldStallChunk, summarizeStallFold } from "#src/lib/loop-stall-profiler.js";
+
+const profile = { startTime: 0, endTime: 10000, nodes: [
+  ...["(root)", "outer", "a", "b", "c", "inner", "other", "(program)", "(idle)"].map((functionName, i) => ({ id: i + 1, callFrame: { functionName, url: i > 0 && i < 7 ? "file:///work.ts" : "", lineNumber: i, columnNumber: 0 }, children: i < 5 ? [i + 2] : [] })),
+], samples: [6, 7, 8, 9], timeDeltas: [0, 6000, 2000, 1000] };
+const fold = () => foldStallChunk(undefined, profile, []);
+test("W1-T13415 criterion 1: bookkeeping time is named", () => {
+  const row = summarizeStallFold(fold());
+  assert.equal(row.program_ms, 1); assert.equal(row.idle_ms, 1);
+});
+test("W1-T13415 criterion 2: distinct stacks take distinct places", () => {
+  const row = summarizeStallFold(fold());
+  assert.equal(row.top_inclusive.length, 5);
+  assert.deepEqual(row.top_chains.map(c => [c.outermost.function, c.innermost.function, c.total_ms]), [["outer", "inner", 6], ["other", "other", 2]]);
+});
+test("W1-T13415 criterion 3: unexplained time closes the profile", () => {
+  const row = summarizeStallFold(fold(), 1);
+  assert.equal(row.unexplained_ms, 4);
+  assert.equal(row.top_chains.reduce((s, c) => s + c.total_ms, row.unexplained_ms), row.profiled_ms);
+});
+test("W1-T13415 criterion 4: old rankings stay fixed and aggregates stay bounded", () => {
+  const once = fold(); const row = summarizeStallFold(once);
+  for (let i = 0; i < 100; i++) foldStallChunk(once, profile, []);
+  assert.equal(once.chains?.size, 2);
+  assert.equal(row.top_chains.length, 2);
+  assert.deepEqual(row.top_inclusive.map(f => f.total_ms), [6, 6, 6, 6, 6]);
+  assert.equal(row.sync_spawn_profiled_ms, 0);
+});
