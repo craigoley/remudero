@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { visibleCriteria } from "./plan.js";
@@ -7,6 +7,7 @@ import {
   execWhitelistedProof,
   execWhitelistedProofAsync,
   grepProofTargetKindAt,
+  grepProofCanOnlyCertifyComments,
   parseWhitelistedProof,
   preexistingProofHits,
   type GrepProofTargetReader,
@@ -259,14 +260,23 @@ export function staleAndUnknownProofs(
   const exec = deps.exec ?? execWhitelistedProof;
 
   const atHead: JudgedGrep[] = [];
+  const commentOnly: StaleProofRow[] = [];
   for (const { c, w } of judgedGreps(criteria, readTargetKind)) {
     try {
-      if (exec(w, cwd) === "pass") atHead.push({ c, w });
+      if (exec(w, cwd) !== "pass") continue;
+      const path = w.args[3]!;
+      if (readTargetKind(path) === "file" && grepProofCanOnlyCertifyComments(w.args[2]!, path, readFileSync(join(cwd, path), "utf8"))) {
+        commentOnly.push({
+          claim: c.claim ?? "",
+          proof: (c.proof ?? "").trim(),
+          why: "every matching line is a comment, so review grades it executed_stale. Use a `unit test:` proof or a grep on a code line the build adds.",
+        });
+      } else atHead.push({ c, w });
     } catch {
       continue; // deliberate: an exec error is an environment gap, never a finding
     }
   }
-  if (atHead.length === 0) return { stale: [], unknown: [] };
+  if (atHead.length === 0) return { stale: commentOnly, unknown: [] };
 
   const dir = makeDir();
   try {
@@ -276,11 +286,11 @@ export function staleAndUnknownProofs(
     const tree = materialiseBaseGrepTree(cwd, baseRev, atHead.map(({ w }) => w.args[3]!), dir, { ...deps, listTree });
     const verdict = judgeAtBase(atHead, tree, dir, exec);
     return {
-      stale: verdict.stale.map(({ c }) => ({
+      stale: [...commentOnly, ...verdict.stale.map(({ c }) => ({
         claim: c.claim ?? "",
         proof: (c.proof ?? "").trim(),
         why: `the same grep also matches at the merge base ${baseRev.slice(0, 9)}, so proof-discrimination grades it executed_stale`,
-      })),
+      }))],
       unknown: verdict.unknown.map(({ c }) => ({
         claim: c.claim ?? "",
         proof: (c.proof ?? "").trim(),
