@@ -7,11 +7,11 @@
     {
       "id": "run-the-shipped-local-gate-before-your-first-push-not-every-comm",
       "headline": "Before your FIRST push (not every commit), run `node --import tsx scripts/preflight-author.mjs` on the\n  committed tree; required hosted checks still gate merge.",
-      "bodyBytes": 10800,
-      "bodySha256": "b11e3e40908feeaccec5d30b4b38677da598712901c20d7630ba8985fc26eac1",
+      "bodyBytes": 11510,
+      "bodySha256": "fe1050c63c438ebbdbc39f98573804a7cfacbe38cf91c68fb0b099c6bdf3335b",
       "meaningHash": "b4eacf1a3b12dd865fee3b71e56c05fc8b64fc0b960a446e4c148de553d2e69b",
       "refrozenAt": "2026-12-27",
-      "refrozenReason": "The first-push rule supersedes the earlier full-parity local gate with advisory author feedback from scripts/preflight-author.mjs on the committed tree; required hosted checks still gate merge. Refreeze the current headline, meaning hash and body digest while retaining the original stable id; the earlier bullet remains verbatim as historical evidence in the same doctrine body."
+      "refrozenReason": "The first-push rule supersedes the earlier full-parity local gate with advisory author feedback from scripts/preflight-author.mjs on the committed tree; required hosted checks still gate merge. Refreeze the current headline, meaning hash and body digest while retaining the original stable id; the earlier bullet remains verbatim as historical evidence in the same doctrine body. W1-T12507 updates the fallback guidance to describe the bounded author selection and the work left to hosted CI."
     },
     {
       "id": "a-test-run-with-no-tests-summary-is-not-a-result-and-a-summary-o",
