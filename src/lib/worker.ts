@@ -6549,6 +6549,18 @@ function depsRootFor(repoDir: string, explicit: string | undefined): string {
   return join(dirname(reposDir), "deps");
 }
 
+/** The package set {@link provisionDependencyTree} already installed for `treeRoot`'s lock file, stamped as used now, or undefined
+ * when there is none. It never installs: the build lane does that while it cuts a run's worktree, before it cuts an engine. */
+export function storedDependencyTree(depsRoot: string, treeRoot: string, nowMs: number): string | undefined {
+  const name = readPackageName(treeRoot);
+  if (name.kind !== "named") return undefined;
+  const tree = join(depsRoot, depsPackageSegment(name.name), lockedPackagesHash(treeRoot));
+  const modules = join(tree, "node_modules");
+  if (!existsSync(modules) || !installHoldsLockedPackages(treeRoot, modules)) return undefined;
+  stampDependencyTreeUse(tree, nowMs);
+  return modules;
+}
+
 /** Take the exclusive lock at `lockPath`, or return "reuse" once `treeNm` exists. Waits at most {@link DEPS_LOCK_WAIT_MS}, and
  * reclaims a lock older than {@link DEPS_LOCK_STALE_MS} (its holder was SIGKILLed or died). */
 function acquireDepsLock(
