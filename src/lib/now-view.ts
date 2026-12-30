@@ -331,8 +331,9 @@ function sweepRepeat(): (row: Row) => boolean {
 }
 
 /** The time of each task's newest ledger row that changed something: the board's join, less sweep repeats. */
-export function changedActivityByTask(rows: ReadonlyArray<Row>): Map<string, string> {
+export function changedActivityByTask(rows: ReadonlyArray<Row>, previousSweeps: ReadonlyArray<Row> = []): Map<string, string> {
   const repeat = sweepRepeat();
+  for (const row of previousSweeps) repeat(row);
   const out = new Map<string, string>();
   for (const row of rows) {
     if (repeat(row) || typeof row.task_id !== "string" || typeof row.ts !== "string") continue;
@@ -1795,8 +1796,28 @@ export function createNowView(opts: NowViewOptions): {
       const deps = { plan: built.plan, ledgerPath, github: built.gateway.github, readLedger: () => rows, now: () => now,
         readCreditStore: () => built.credit.credit, readCreditOverrideFile: () => built.credit.overrides };
       const snapshot = computeBoardSnapshot(deps, { catalog: built.catalog ?? null });
-      const decisions: NowDecisionsData = { decisions: mine.decisions, ...(mine.snoozed ? { snoozed: mine.snoozed } : {}), ...(mine.decisionsMore ? { decisionsMore: mine.decisionsMore } : {}), ...(mine.decisionsReasons ? { decisionsReasons: mine.decisionsReasons } : {}), ...(mine.humanGates ? { humanGates: mine.humanGates } : {}), ...(mine.needsYou ? { needsYou: mine.needsYou } : {}) };
-      const legacy = assembleNowView({ instance: name, snapshot, rows, plan: built.plan, recent: [], health: mine.health, decisions, nowMs: now });
+      // Seed each PR from its preceding fact, independent of the view's order (W1-T19961).
+      const previousSweeps: Row[] = [];
+      const seenPrs = new Set<number>();
+      const db = held.get(name)?.db;
+      const preceding = db?.prepare(`SELECT body FROM fact WHERE step = 'sweep.disposed' AND ts_ms < ?
+        AND json_extract(body, '$.pr_number') = ? ORDER BY ts_ms DESC, seq DESC LIMIT 1`);
+      for (const row of rows) {
+        if (row.step !== "sweep.disposed" || typeof row.pr_number !== "number" || seenPrs.has(row.pr_number)) continue;
+        seenPrs.add(row.pr_number);
+        const at = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
+        if (!Number.isFinite(at)) continue;
+        const prior = preceding?.get(at, row.pr_number);
+        if (prior) previousSweeps.push(JSON.parse(String(prior.body)) as Row);
+      }
+      const activity = changedActivityByTask(rows, previousSweeps);
+      for (const task of snapshot.tasks) {
+        const at = activity.get(task.taskId);
+        if (at && task.catalog !== "ops") task.lastActivityAt = at;
+        else delete task.lastActivityAt;
+      }
+       const decisions: NowDecisionsData = { decisions: mine.decisions, ...(mine.snoozed ? { snoozed: mine.snoozed } : {}), ...(mine.decisionsMore ? { decisionsMore: mine.decisionsMore } : {}), ...(mine.decisionsReasons ? { decisionsReasons: mine.decisionsReasons } : {}), ...(mine.humanGates ? { humanGates: mine.humanGates } : {}), ...(mine.needsYou ? { needsYou: mine.needsYou } : {}) };
+      const legacy = assembleNowView({ instance: name, snapshot, rows, plan: built.plan, recent: [], health: mine.health, decisions, nowMs: now, activity });
       legacy.board.spendTodayUsd = deriveDayCostUsd(spent.rows, built.builtMs);
       const captured = built.probe.health;
       const atProbe = { readLive: () => probeRows, rateLimit: () => captured.rateLimitRemaining, diskFree: () => captured.diskFreeBytes };

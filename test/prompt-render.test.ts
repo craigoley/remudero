@@ -149,8 +149,10 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T8834 adds admitted_outside_files; its proof titles and artifact generators are exercised
   // by the-build-prompt-names-what-the-harness-admits-outside-files.test.ts.
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
+  // W1-T19954 re-baselined implement: its contract says what to do when another task already did the work
+  // (test/ledger/a-builder-says-when-another-task-already-did-the-work.test.ts pins the new words).
   assert.doesNotMatch(implement, /PAPERCUT:/);
-  assert.equal(sha256(implement), "b46e34911e2b4b5758b2fd957e37eeef1cb3595ea3ae5934984bad714c462e93");
+  assert.equal(sha256(implement), "bf87f438c30b69c041cdb562f5a74054478bece290b7e3a68682c948f8c8439d");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {
