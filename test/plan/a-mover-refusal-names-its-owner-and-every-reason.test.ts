@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { selectPlanTaskMigration, type MigrationSelection } from "#src/lib/plan-task-migration.js";
-import { createPlanTaskMover, PLAN_MOVE_STAND_DOWN, runPlanTaskMoveTick } from "#src/lib/plan-task-move-janitor.js";
+import { createPlanTaskMover, PLAN_MOVE_REFUSALS, PLAN_MOVE_STAND_DOWN, runPlanTaskMoveTick } from "#src/lib/plan-task-move-janitor.js";
 import { moveWorld, OPS, PUBLIC, record, shard } from "#test/helpers/plan-move-world.js";
 import { setProcessEnv } from "#test/helpers/process-env.js";
 
@@ -51,13 +51,13 @@ test("W1-T14983 criterion 2: every counted refusal reason is itemized", async t 
   });
   const rows: Record<string, unknown>[] = [];
   const tick = await runPlanTaskMoveTick({ opsDispatchHold: undefined, log: (step, data) => {
-    if (step === PLAN_MOVE_STAND_DOWN) rows.push(data);
+    if (step === PLAN_MOVE_STAND_DOWN || step === PLAN_MOVE_REFUSALS) rows.push(data);
   } }, mover);
 
   assert.deepEqual(tick, { outcome: "stand_down", reason: "nothing_to_move" });
-  assert.equal(rows.length, 1);
+  assert.equal(rows.length, 2);
   assert.deepEqual(rows[0]!.refused_by_reason, { already_moved: 1, merged: 1, not_open: 2, owned: 1, retired: 1, target_not_bound: 1 });
-  const refusals = rows[0]!.refusals as MigrationSelection["refused"];
+  const refusals = rows[1]!.refusals as MigrationSelection["refused"];
   assert.equal(refusals.length, 7);
   assert.deepEqual(Object.fromEntries(refusals.map(({ id, reason }) => [id, reason])), {
     "W1-T1": "not_open", "W1-T2": "retired", "W1-T3": "target_not_bound", "W1-T4": "already_moved",
