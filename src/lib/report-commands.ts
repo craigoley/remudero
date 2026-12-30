@@ -8,7 +8,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, hostname as osHostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
@@ -66,6 +66,7 @@ import {
   buildDoctorReport,
   classifyReadFailure,
   classifyWorktreeBase,
+  judgeTestSlotHolds,
   parseCaptureSurfaceFireHistory,
   readDiskFreeBytes,
   readDiskTotalBytes,
@@ -80,8 +81,11 @@ import {
   type LaunchdServiceReading,
   type MemInfo,
   type ProviderCapacityReading,
+  type TestSlotHoldReading,
   type WorktreeBaseRow,
 } from "./doctor.js";
+import { readTestSlotRecordText, sharedTestSlotDir } from "./static-record-launch.js";
+import { parseTestSlotHolder, readBootId, readCgroupNamespace, readPidNamespace } from "./test-slot.js";
 import { OPENWEIGHT_API_KEY_ENV } from "./worker-provider.js";
 import { readProviderRoutingStatus } from "./provider-routing-status.js";
 import { readInflightLock } from "./inflight-lock.js";
@@ -842,8 +846,62 @@ export interface DoctorDeps extends ReportRepoContext {
   readProviderRoutingStatus?: typeof readProviderRoutingStatus;
   /** W1-T3728: presence only. Doctor never prints or persists the Azure Foundry key. */
   readCashKey?: () => string | undefined;
+  readTestSlotHolds?: () => TestSlotHoldReading;
   launchd?: { platform?: NodeJS.Platform; home?: string; exec?: typeof defaultLifecycleExec };
   hostPieceExists?: (path: string) => boolean;
+}
+
+const DOCTOR_SLOT_SCAN_LIMIT = 1024;
+
+function readTestSlotHolds(): TestSlotHoldReading | undefined {
+  // Share admission's host directory resolution without creating a native-test fallback.
+  const shared = sharedTestSlotDir(process.env);
+  if (!shared) return undefined;
+  const slotDir = resolve(shared.dir);
+  const records: TestSlotHoldReading["records"][number][] = [];
+  let unreadableReason: string | undefined;
+  try {
+    const original = lstatSync(slotDir);
+    if (!original.isDirectory()) throw new Error("expected a directory without a symbolic link");
+    const directory = opendirSync(slotDir);
+    try {
+      let entries = 0;
+      for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
+        if (++entries > DOCTOR_SLOT_SCAN_LIMIT) {
+          unreadableReason = `directory scan exceeded ${DOCTOR_SLOT_SCAN_LIMIT} entries`;
+          break;
+        }
+        const match = /^slot-([1-9][0-9]*)\.json$/.exec(entry.name);
+        if (!match) continue;
+        const slot = Number(match[1]);
+        const path = join(slotDir, entry.name);
+        try {
+          const stat = lstatSync(path);
+          const text = stat.isFile() ? readTestSlotRecordText(path, stat) : null;
+          const holder = text === null ? null : parseTestSlotHolder(text);
+          if (!Number.isSafeInteger(slot) || !holder ||
+              (holder.ownerNonce != null && typeof holder.ownerNonce !== "string") ||
+              (holder.processStart != null && typeof holder.processStart !== "string")) {
+            throw new Error("invalid or unreadable slot record");
+          }
+          records.push({ slot, slotDir, holder });
+        } catch (error) {
+          const reason = classifyReadFailure(error).reason;
+          unreadableReason ??= `${entry.name}: ${reason}`;
+        }
+      }
+    } finally {
+      directory.closeSync();
+    }
+    const current = lstatSync(slotDir);
+    if (!current.isDirectory() || current.dev !== original.dev || current.ino !== original.ino) {
+      throw new Error("directory changed during the scan");
+    }
+  } catch (error) {
+    const reason = classifyReadFailure(error).reason;
+    return { records: [], unreadableReason: `${slotDir}: ${reason}` };
+  }
+  return { records: records.sort((a, b) => a.slot - b.slot), unreadableReason };
 }
 
 export function readCaptureSurfaceFireHistory(root: string): Array<Record<string, unknown>> {
@@ -930,6 +988,7 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
     return { runId: r.runId, taskId: taskIdFromRunBranch(branch), state: classifyWorktreeBase(base, head, isAncestor) };
   });
 
+  const slotHolds = (deps.readTestSlotHolds ?? readTestSlotHolds)();
   const report = buildDoctorReport({
     nowMs,
     noRotatedLedger: noRotatedLedger(ledgerPathFor(config)),
@@ -948,6 +1007,11 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
     deadLocks: dead,
     gitLocks: (deps.readGitLocks ?? readGitLocks)(repoDir, nowMs),
     launchdServices: readDoctorLaunchdServices(deps.launchd),
+    ...(slotHolds === undefined ? {} : {
+      testSlotHolds: judgeTestSlotHolds(slotHolds, {
+        hostname: osHostname(), bootId: readBootId(), pidNs: readPidNamespace(), cgroupNs: readCgroupNamespace(),
+      }, nowMs),
+    }),
     // W1-T3628: a LIVE reading, not the literal 0 that stood here. The arm it feeds could not
     // return anything but OK while this was a constant, and read "0 worker process(es)" on a host
     // carrying two `npm ci` stuck 80 minutes during the 2026-09-16 outage.
