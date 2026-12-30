@@ -122,7 +122,7 @@ drop_code_copy() {
 CODE_SHA="$(docker exec remudero-daemon /bin/sh -c 'umask 077; rm -rf "$2" && git clone --quiet --shared "$1" "$2" >&2 &&
   ln -s "$1/node_modules" "$2/node_modules" && git -C "$2" rev-parse HEAD
   printf "\ncash-key:%s\n" "${RMD_OPENWEIGHT_API_KEY-}"' code-copy "$INSTALL" "$CODE_COPY" 2>&1)" || true
-CASH_KEY=""; CASH_ENV=(); KEY_MARK=$'\ncash-key:'
+CASH_KEY=""; KEY_MARK=$'\ncash-key:'
 if [[ "$CODE_SHA" == *"$KEY_MARK"* ]]; then
   # Error text can arrive after the key, so only the key's own line is taken.
   KEY_TAIL=${CODE_SHA##*"$KEY_MARK"}
@@ -130,8 +130,6 @@ if [[ "$CODE_SHA" == *"$KEY_MARK"* ]]; then
   CODE_SHA=${CODE_SHA%"$KEY_MARK"*}${KEY_TAIL#"$CASH_KEY"}
   CODE_SHA=${CODE_SHA%$'\n'}
 fi
-# Passed by name, so the value never appears in a process list.
-if [[ -n "$CASH_KEY" ]]; then CASH_ENV=(--env RMD_OPENWEIGHT_API_KEY); fi
 if [[ "$CODE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   CODE="$CODE_COPY/"
   # The copy must stay at its commit, so the command does not look for a newer one.
@@ -218,18 +216,28 @@ fi
 rm -f "$PRIVATE_OUT/weekly-site-input"
 ( set -C; printf '%s\n' /tmp/field-trials-site-aggregates /field-trials/site /field-trials/console \
   > "$PRIVATE_OUT/weekly-site-input" ) || echo "field-trials-refresh: could not pass weekly site inputs" >&2
-RMD_OPENWEIGHT_API_KEY="$CASH_KEY" docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${CODE_ENV[@]}"} "${OWN_TMP[@]}" \
-  --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
-  --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
-  ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \
-  --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
-  --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" ${CASH_ENV[@]+"${CASH_ENV[@]}"} \
-  --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
-  -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
-  --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
-  --ledger core=/home/node/Remudero/state --ledger site=/field-trials/site --ledger console=/field-trials/console \
-  --out-dir /home/node/Remudero/state/field-trials \
-  ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_ARG[@]+"${CONSENT_ARG[@]}"} "${REFRESH_ARG[@]}"
+(
+  CASH_ENV=()
+  if [[ -n "$CASH_KEY" ]]; then
+    # Docker reads the value from its environment when given only the name.
+    export RMD_OPENWEIGHT_API_KEY="$CASH_KEY"
+    CASH_ENV=(--env RMD_OPENWEIGHT_API_KEY)
+  else
+    unset RMD_OPENWEIGHT_API_KEY
+  fi
+  exec docker run --rm --network host --volumes-from remudero-daemon ${CODE_ENV[@]+"${CODE_ENV[@]}"} "${OWN_TMP[@]}" \
+    --mount "type=bind,src=$SITE/state,dst=/field-trials/site,readonly" \
+    --mount "type=bind,src=$CONSOLE/state,dst=/field-trials/console,readonly" \
+    ${CASE_MOUNT[@]+"${CASE_MOUNT[@]}"} ${CONSENT_MOUNT[@]+"${CONSENT_MOUNT[@]}"} \
+    --env "GH_APP_ID=$APP_ID" --env "GH_APP_INSTALLATION_ID=$INSTALLATION_ID" \
+    --env "GH_APP_PRIVATE_KEY_PATH=$KEY_PATH" ${CASH_ENV[@]+"${CASH_ENV[@]}"} \
+    --workdir /home/node/Remudero/daemon-install --entrypoint /bin/sh "$IMAGE" \
+    -c 'umask 077; exec "$@"' field-trials-refresh "${CODE:-$INSTALL/}bin/rmd" field-trials \
+    --source core=craigoley/remudero --source site=craigoley/remudero-site --source console=craigoley/remudero-console \
+    --ledger core=/home/node/Remudero/state --ledger site=/field-trials/site --ledger console=/field-trials/console \
+    --out-dir /home/node/Remudero/state/field-trials \
+    ${CASE_ARG[@]+"${CASE_ARG[@]}"} ${CONSENT_ARG[@]+"${CONSENT_ARG[@]}"} "${REFRESH_ARG[@]}"
+)
 }
 SNAPSHOT_EXIT=0
 collect_snapshot || SNAPSHOT_EXIT=$?
