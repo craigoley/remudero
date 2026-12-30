@@ -7039,6 +7039,49 @@ export class WorktreeBaseStaleError extends Error {
   }
 }
 
+export async function measurePrBaseDistance(
+  headSha: string | undefined,
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
+): Promise<{ behind: number; base_sha: string; head_sha: string } |
+  { error: string; base_sha: string | undefined; head_sha: string | undefined }> {
+  let baseSha: string | undefined;
+  try {
+    if (!headSha) throw new Error("Could not resolve PR head");
+    baseSha = await readBaseSha();
+    const behind = await countBehind(headSha, baseSha);
+    if (!Number.isSafeInteger(behind) || behind < 0) throw new Error("Invalid git rev-list count");
+    return { behind, base_sha: baseSha, head_sha: headSha };
+  } catch (error) {
+    return { error: String(error), base_sha: baseSha, head_sha: headSha };
+  }
+}
+
+export async function recordPrBaseDistance(
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
+  log: (step: string, fields: Record<string, unknown>) => void,
+): Promise<void> {
+  const distance = await measurePrBaseDistance(pr.head_sha, readBaseSha, countBehind);
+  if ("error" in distance) log("pr.base_unmeasured", { ...pr, ...distance });
+  else log("pr.base_behind", { ...pr, ...distance });
+}
+
+export async function recordLocalPrBaseDistance(
+  worktreePath: string,
+  pr: Parameters<typeof recordPrBaseDistance>[0],
+  log: Parameters<typeof recordPrBaseDistance>[3],
+): Promise<void> {
+  const gitOptions = { env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }, timeout: 2_000, killSignal: "SIGKILL" as const };
+  await recordPrBaseDistance(
+    pr,
+    async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], gitOptions)).trim(),
+    async (head, base) => Number.parseInt(await hostWorktreeGitAsync(worktreePath, ["rev-list", "--count", `${head}..${base}`], gitOptions), 10),
+    log,
+  );
+}
+
 /** Read the remote independently of the fetch to catch a successful fetch that left the
  * worktree on the wrong base. Throw {@link WorktreeBaseStaleError} for any mismatch before
  * spending on the run. An unreadable remote warns and ledgers `worktree.base_uncheckable`

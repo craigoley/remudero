@@ -172,7 +172,7 @@ import {
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
-import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
+import { DEFAULT_WORKER_QUIET_FLOOR_MS, recordLocalPrBaseDistance } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
 export { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import {
@@ -44150,8 +44150,22 @@ function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: Read
   });
 }
 
+async function ledgerRunPrBaseDistance(
+  worktreePath: string,
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  log: RunTaskContext["log"],
+  say: RunTaskContext["say"],
+): Promise<void> {
+  await recordLocalPrBaseDistance(worktreePath, pr, (step, fields) => {
+    log(step, fields);
+    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${fields.behind} commit(s)`);
+    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${fields.error}`);
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    ledgerRunPrBaseDistance,
     papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },
