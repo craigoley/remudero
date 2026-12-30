@@ -871,3 +871,43 @@ exec '${stat}' "$@"
     assert.match(readFileSync(journal, "utf8"), /\tdecided\tremoval_decided\tDECIDED remove worktree 7h [^\n]*Remudero\/done /);
   } finally { rmSync(fx.root, { recursive: true, force: true }); rmSync(join(gh, ".."), { recursive: true, force: true }); }
 });
+
+test("a retired clone's copy holds every stash and the files of a checkout nested inside it", () => {
+  const fx = setup();
+  try {
+    const repo = clone(fx, "Remudero/stashed");
+    for (const text of ["oldest\n", "middle\n", "newest\n"]) {
+      writeFileSync(join(repo, "README"), text);
+      git(repo, "stash", "push", "--quiet", "-m", text.trim());
+    }
+    const stashes = git(repo, "log", "-g", "--format=%H", "refs/stash").split("\n");
+    assert.equal(stashes.length, 3);
+    const nested = join(repo, ".claude/worktrees/nested");
+    git(join(fx.root, "seed"), "worktree", "add", "--quiet", "--detach", nested);
+    writeFileSync(join(nested, "only-here.txt"), "unsaved\n");
+    const r = helper(fx);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.equal(existsSync(repo), false, r.stdout);
+    const restored = restore(fx, preserved(fx, "Remudero/stashed"), join(fx.root, "restored"));
+    assert.deepEqual(stashes.map((oid) => git(restored, "show", `${oid}:README`)), ["newest", "middle", "oldest"]);
+    assert.equal(readFileSync(join(restored, ".claude/worktrees/nested/only-here.txt"), "utf8"), "unsaved\n");
+    const refs = readFileSync(join(preserved(fx, "Remudero/stashed"), "refs.txt"), "utf8");
+    assert.ok(refs.includes(`${stashes[1]} refs/preserved-stash/1\n`) && refs.includes(`${stashes[2]} refs/preserved-stash/2\n`), refs);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+test("a config that names no retain_days keeps a saved copy for 30 days", () => {
+  const fx = setup({ retain_days: undefined });
+  try {
+    const stamped = (name: string, days: number) => {
+      const copy = join(fx.home, "Remudero-preserved", name);
+      mkdirSync(copy, { recursive: true });
+      writeFileSync(join(copy, "manifest.json"), JSON.stringify({ preserved_at: NOW - days * 24 * HOUR }));
+      return copy;
+    };
+    const kept = stamped("Remudero__kept@20260102T000000Z", 29), expired = stamped("Remudero__expired@20260101T000000Z", 31);
+    const r = helper(fx);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.deepEqual([existsSync(kept), existsSync(expired)], [true, false], r.stdout);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});

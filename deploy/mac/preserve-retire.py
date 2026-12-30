@@ -46,7 +46,7 @@ JOURNAL_REL = ".local/state/remudero/janitor-decisions.tsv"
 JOURNAL = {"path": "", "pass": f"preserve-retire-{int(time.time())}-{os.getpid()}", "identity": None}
 STAMP_REL = ".local/state/remudero/preserve-retire.last"
 MIN_IDLE_HOURS = 6
-DEFAULTS = {"enabled": False, "idle_hours": 24, "retain_days": 7, "interval_hours": 6,
+DEFAULTS = {"enabled": False, "idle_hours": 24, "retain_days": 30, "interval_hours": 6,
             "preserve_root": "Remudero-preserved", "max_untracked_mb": 50, "census_seconds": 180,
             "repack_min_packs": 50, "repack_seconds": 1800, "dump_min_mb": 5, "dump_retain_days": 7,
             "codex_session_days": 0, "codex_archived_days": 1,
@@ -681,6 +681,18 @@ def git_reason(out):
     return lines[-1][:120] or f"exit {out.returncode}"
 
 
+def with_nested_files(path, members):
+    """Git lists a checkout nested in this one as a single `folder/`; name what is inside it instead."""
+    out = []
+    for rel in members:
+        out.append(rel)
+        if rel.endswith("/"):
+            for dirpath, dirs, files in os.walk(os.path.join(path, rel), onerror=_raise):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                out += [os.path.relpath(os.path.join(dirpath, name), path) for name in dirs + files]
+    return out
+
+
 def save_tar(path, members, dest):
     require_action_authorized()
     with tarfile.open(dest, "w:gz") as t:
@@ -718,6 +730,14 @@ def git_snapshot(repo):
             raise Hold("refs-unreadable")
         if repo.kind != "worktree" or parts[1].startswith(PER_WORKTREE_REFS):
             entries.append(parts)
+    # refs/stash names only the newest stash. Older ones live in its reflog, which no bundle carries.
+    if any(ref == "refs/stash" for _, ref in entries):
+        stashes = copy_git(repo, "log", "-g", "--format=%H", "refs/stash")
+        if stashes.returncode:
+            raise Hold("stashes-unreadable")
+        older = stashes.stdout.decode().split()[1:]
+        entries += [[oid, f"refs/preserved-stash/{n}"] for n, oid in enumerate(older, 1)]
+        entries.sort(key=lambda entry: entry[1].encode(errors="surrogateescape"))
     head = copy_git(repo, "rev-parse", "--verify", "HEAD")
     symbolic = copy_git(repo, "symbolic-ref", "-q", "HEAD")
     if head.returncode or not re.fullmatch(b"[0-9a-f]{40}\n?", head.stdout):
@@ -869,7 +889,8 @@ def preserve(repo, published, cfg, home, now):
             listing = repo.git("ls-files", "-z", "--others", *excl_args)
             if listing.returncode != 0:
                 raise Hold("untracked-listing-failed")
-            members = [m for m in listing.stdout.decode(errors="surrogateescape").split("\0") if m]
+            members = with_nested_files(
+                repo.path, [m for m in listing.stdout.decode(errors="surrogateescape").split("\0") if m])
             limit = cfg["max_untracked_mb"] << 20
             for rel in members:
                 full = os.path.join(repo.path, rel)
