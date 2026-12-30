@@ -18,14 +18,18 @@
 // @source-text-subject: src/**/*.ts — the claim is a property of EVERY function the loop can reach,
 // including paths no single execution drives; the same shape as test/gh-transport-census.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { Task } from "#src/lib/plan.js";
+import type { Config } from "#src/lib/config.js";
+import { parkedVerifyHumanCandidateTasks } from "#src/lib/measurement-cadence.js";
+import { loadPlan, type Task } from "#src/lib/plan.js";
 import { readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
 
@@ -439,6 +443,7 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   createWipeTestEvidenceReader: 1,
   daemonCommand: 2,
   decideCashTrial: 1,
+  defaultVerifyHumanCadenceResult: 1,
   evaluateForeignPauseDetectors: 1,
   evaluateIdleCapacityDetectors: 1,
   evaluateReviewerHealthNow: 2,
@@ -1194,7 +1199,7 @@ test("W1-T15738 criterion 4: the daemon-loop merge-credit baseline row equals th
   assert.deepEqual(reads("readMergeCreditedTaskIdsAsync"), ["inboxFingerprintSliced"], "the serve pass reads merge credit through the sliced async reader");
   assert.deepEqual(reads("readMergeCreditedTaskIds"), [], "no serve-path caller reaches the synchronous whole-archive walk");
   // That call site was never one the daemon loop reached, so no loop-reachable site went with it: the row keeps
-  // the scans of the reader itself, held by the loop's own remaining callers (the branch reap and the cadence).
+  // the scans of the reader itself, held by the loop's remaining branch-reap caller.
   const real = population(fns, syncScanCalls).get("readMergeCreditedTaskIds")!;
   assert.equal(SYNC_LEDGER_SCAN_LOOP_BASELINE.readMergeCreditedTaskIds, real, "the row is exactly what the loop still reaches");
   assert.equal(real, 2);
@@ -1216,6 +1221,42 @@ test("W1-T12753 criterion 4: the daemon's verify-human cadence reads its ledger 
   assert.deepEqual(refusals(planted, SYNC_LEDGER_SCAN_LOOP_BASELINE, LEDGER_SCAN_CENSUS), [
     "defaultVerifyHumanCadenceResult makes 1 synchronous ledger scan(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_LEDGER_SCAN_LOOP_BASELINE — await an async ledger reader instead",
   ]);
+});
+
+test("W1-T19220 criterion 1: the verify-human cadence body makes no synchronous merge-credit read", () => {
+  const fns = loopCensusFunctions();
+  const cadence = fns.find((f) => f.name === "defaultVerifyHumanCadenceResult");
+  assert.ok(cadence);
+  assert.ok(loopReachable(fns, "daemonCommand").has(cadence.name));
+  assert.doesNotMatch(cadence.body, /\breadMergeCreditedTaskIds\b/);
+  assert.match(cadence.body, /const\s*\{\s*credited\s*\}\s*=\s*await\s+readMergeCreditedTaskIdsAsync\(ledgerPath\)/);
+});
+
+test("W1-T19220 criterion 2: a merge-credited parked task is still judged merged by the verify-human cadence", async (t) => {
+  const { defaultVerifyHumanCadenceResult } = await import("#test/helpers/run-task-test.js");
+  for (const form of ["live", "plain", "gzip"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "rmd-w1-t19220-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const checkout = join(root, "checkout");
+    mkdirSync(join(checkout, "plan", "tasks.d"), { recursive: true });
+    mkdirSync(join(checkout, ".remudero"), { recursive: true });
+    copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(checkout, ".remudero", "mounts.yaml"));
+    const planPath = join(checkout, "plan", "tasks.yaml");
+    const id = "W1-T192200";
+    writeFileSync(planPath, `- id: ${id}\n  title: parked ruling\n  repo: remudero\n  type: implement\n  verify: human\n  files: [DECISIONS.md]\n  status: queued\n  depends_on: []\n`);
+    const plan = loadPlan(planPath);
+    assert.deepEqual(parkedVerifyHumanCandidateTasks(plan).map((task) => task.id), [id], "without credit this queued shard needs judgment");
+    const credit = { step: "verdict.merged", task_id: id, run_id: "MERGED", ts: new Date().toISOString() };
+    writeLedger(form === "live" ? [credit] : [], {
+      dir: join(root, "state"),
+      rotations: form === "live" ? [] : [{ at: credit.ts, rows: [credit], gz: form === "gzip" }],
+    });
+    const result = await defaultVerifyHumanCadenceResult(checkout, { root, claudeBin: "/unused" } as Config, "VH-CREDIT");
+    assert.notEqual(result.status, "refused", result.refusedReason);
+    assert.equal(result.parked, 0, `${form} merge credit removes the queued shard from judgment`);
+    assert.equal(result.judged, 0);
+    assert.deepEqual(result.judgeFailed, []);
+  }
 });
 
 test("W1-T12954 criterion 6: the sweep's repair-history read lowers its sync-ledger-scan row and no row rises", () => {
