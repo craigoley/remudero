@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
+import { alarmRuleOf, alarmStanding, type AlarmStanding, type AlarmTask } from "./alarm-incidents.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { daemonInstanceRegistryPath, instanceForStateRoot } from "./deployer.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -351,8 +352,9 @@ export function sreLaneRoom(mergedLastDay: number, filedToday: number): number {
 
 // ── state ────────────────────────────────────────────────────────────────────────────────────
 
-/** `count` (W1-T12836) is the incident's event count when it was filed: the base {@link interventionCountDoubled} reads. */
-export type SreLaneStore = Record<string, { ts: string; count?: number }>;
+/** `count` (W1-T12836) is the incident's event count when it was filed: the base {@link interventionCountDoubled} reads.
+ *  W1-T20001, alarms of core's own rules only: `id` is the entry filed last, `finding` the message the rule wrote. */
+export type SreLaneStore = Record<string, { ts: string; count?: number; id?: string; finding?: string }>;
 
 /**
  * W1-T12836: an intervention incident whose count has doubled since it was filed is filed again, even while its
@@ -439,6 +441,45 @@ async function declineRejectedIncident(input: {
     }
     return true;
   }));
+}
+
+// ── an alarm of core's own rules that was filed before (W1-T20001) ─────────────────────────────
+
+/** Each alarm's last judgement: the entry as it was then, and what {@link alarmStanding} answered. */
+type SreLaneAlarmStore = Record<string, { ts: string; entry: string; standing: AlarmStanding }>;
+
+export function sreLaneAlarmsPath(stateDir: string): string {
+  return join(stateDir, "sre-lane-alarms.json");
+}
+
+/** The alarm's standing, judged once a day for each state of its entry: the judgement reads main's history. The day's first
+ *  judgement that an open task covers it is logged, so the firing is on record with the task that is to end it. */
+async function filedAlarmStanding(
+  fingerprint: string, entry: FeedbackEntry, evidence: IncidentEvidence, nowMs: number, deps: Pick<SreLaneInput, "stateDir" | "log"> & Required<Pick<SreLaneInput, "alarmTasks">>,
+): Promise<AlarmStanding> {
+  const path = sreLaneAlarmsPath(deps.stateDir);
+  let store: SreLaneAlarmStore = {};
+  try {
+    if (existsSync(path)) store = JSON.parse(readFileSync(path, "utf8")) as SreLaneAlarmStore;
+  } catch {
+    // deliberate: a torn memory costs one more judgement and one repeated row; it never files or skips.
+  }
+  const key = `${entry.id} ${entry.status}`;
+  const last = store[fingerprint];
+  if (last?.entry === key && nowMs - Date.parse(last.ts) < DAY_MS) return last.standing;
+  let standing: AlarmStanding;
+  try {
+    standing = await alarmStanding(entry, evidence.lastSeenMs, () => deps.alarmTasks(entry));
+  } catch (error) {
+    // Unknown is not judged: the entry counts as it did before W1-T20001, nothing is stored, and the next pass asks again.
+    deps.log("sre_lane.alarm_unjudged", { fingerprint, feedback_id: entry.id, reason: String((error as Error)?.message ?? error).slice(0, 300) });
+    return { kind: entry.status === CLOSED_FEEDBACK_STATUS ? "closed" : "open" };
+  }
+  writeAtomic(path, JSON.stringify({ ...store, [fingerprint]: { ts: fixedClock(nowMs).iso(), entry: key, standing } }) + "\n");
+  if (standing.kind === "covered") {
+    deps.log("sre_lane.alarm_covered", { rule: alarmRuleOf(fingerprint), fingerprint, count: evidence.count, feedback_id: entry.id, covered_by: standing.taskId });
+  }
+  return standing;
 }
 
 // ── the feedback body ────────────────────────────────────────────────────────────────────────
@@ -615,6 +656,8 @@ export type SreLaneInput = Pick<FleetLaneDeps, "stateDir" | "mergedLastDay" | "c
   readRoutingHistory?: InterventionRoutingHistory;
   /** W1-T17899 seam: a hand review's pull request dispositions. Absent, one read of `stateDir`'s ledger union. */
   readDispositions?: DispositionReader;
+  /** W1-T20001: the tasks an alarm's entry stands on, with their state. Absent, a filed alarm is treated like any incident. */
+  alarmTasks?: (entry: FeedbackEntry) => Promise<readonly AlarmTask[]>;
   detectors?: readonly FleetFlowDetector[];
   readFlowRows?: FleetFlowInput["readRows"];
   writeFlowEvent?: FleetFlowInput["writeEvent"];
@@ -694,10 +737,30 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
   // W1-T13368: the landed read is awaited, and one pass asks it once for a fingerprint.
   const landed = new Map<string, FeedbackEntry | null>();
   const landedIsOpen = async (fp: string): Promise<boolean> => {
-    if (!landed.has(fp)) landed.set(fp, await readLanded(incidentFeedbackId(fp)));
+    if (!landed.has(fp)) landed.set(fp, await readLanded(newestId(fp)));
     return landedEntryOpen(fp, landed.get(fp)!);
   };
-  const isOpen = (fp: string) => !doubled(fp) && (fingerprintAlreadyOpen(fp, openOrigins, deps.hasOpenTask) || landedIsOpen(fp));
+  // W1-T20001: an alarm of core's own rules can have been filed more than once; its newest entry speaks for it.
+  const newestId = (fp: string) => (alarmRuleOf(fp) === undefined ? undefined : store[fp]?.id) ?? incidentFeedbackId(fp);
+  const returning = new Set<string>();
+  const { alarmTasks } = deps;
+  // Both walks of a pass ask, and one answer serves them.
+  const alarmsOpen = new Map<string, Promise<boolean | undefined>>();
+  const alarmIsOpen = (fp: string) => {
+    if (!alarmsOpen.has(fp)) alarmsOpen.set(fp, judgeAlarm(fp));
+    return alarmsOpen.get(fp)!;
+  };
+  const judgeAlarm = async (fp: string): Promise<boolean | undefined> => {
+    if (alarmTasks === undefined || alarmRuleOf(fp) === undefined) return undefined;
+    const local = feedback.byId.get(newestId(fp));
+    const entry = (local !== undefined && local.status !== CLOSED_FEEDBACK_STATUS) || !await landedIsOpen(fp) ? local ?? landed.get(fp) : landed.get(fp);
+    if (!entry || entry.origin !== incidentFeedbackOrigin(fp)) return undefined;
+    const standing = await filedAlarmStanding(fp, entry, byFingerprint.get(fp)!, now, { stateDir: deps.stateDir, log: deps.log, alarmTasks });
+    if (standing.kind === "returns") returning.add(fp);
+    return standing.kind === "open" || standing.kind === "covered";
+  };
+  const isOpen = async (fp: string) => !doubled(fp) &&
+    (await alarmIsOpen(fp) ?? (fingerprintAlreadyOpen(fp, openOrigins, deps.hasOpenTask) || landedIsOpen(fp)));
   const worst = await runStepsAsync(worstOpenIncidentSteps(evidence, isOpen));
   if (!worst) return { room };
 
@@ -706,25 +769,31 @@ export async function runSreLanePass(deps: SreLaneInput): Promise<SreLanePass> {
 
   // W1-T14032: the entry the capture would return (the checkout or its queue first, then origin/main), when rejected.
   const rejectedEntry = (fp: string): FeedbackEntry | undefined => {
-    const entry = feedback.byId.get(incidentFeedbackId(fp)) ?? landed.get(fp);
+    if (returning.has(fp)) return undefined;
+    const entry = feedback.byId.get(newestId(fp)) ?? landed.get(fp);
     return entry?.origin === incidentFeedbackOrigin(fp) && entry.status === CLOSED_FEEDBACK_STATUS ? entry : undefined;
   };
   const incident = await declineRejectedIncident({
     evidence, isOpen, passOver: (fp) => (doubled(fp) ? undefined : rejectedEntry(fp)), stateDir: deps.stateDir, nowMs: now, log: deps.log,
   });
   if (!incident) return { room, runbook };
-  const refiled = doubled(incident.fingerprint);
+  const returns = returning.has(incident.fingerprint);
+  const refiled = returns || doubled(incident.fingerprint);
+  const baseId = incidentFeedbackId(incident.fingerprint);
+  // A re-filing is its own entry: the first one's id still names the filing that is open, accepted or closed.
+  const id = returns ? `${baseId}-r${fixedClock(now).iso().slice(0, 10).replaceAll("-", "")}` : refiled ? `${baseId}-n${incident.count}` : baseId;
 
   const frameFiles = deps.framesFor(incident.fingerprint).map((f) => f.file);
   const suspectPrs = suspectPullRequests(await deps.mergedPrsSince(incident.deployShas[0]), frameFiles);
   const staged = await stageFeedbackCaptureAsync(deps.root, deps.landingStateRoot, {
     raw: incidentFeedbackRaw(incident, admission.admitted.get(incident.fingerprint)!, suspectPrs),
     origin: incidentFeedbackOrigin(incident.fingerprint),
-    // A re-filing is its own entry: the first one's id still names the filing that is open or accepted.
-    id: refiled ? `${incidentFeedbackId(incident.fingerprint)}-n${incident.count}` : incidentFeedbackId(incident.fingerprint),
+    id,
   });
   const priorCount = store[incident.fingerprint]?.count;
-  store[incident.fingerprint] = { ts: fixedClock(now).iso(), count: incident.count };
+  const finding = alarmRuleOf(incident.fingerprint) === undefined ? undefined
+    : admission.events.filter((e) => e.fingerprint === incident.fingerprint).sort((a, b) => b.ts - a.ts)[0]?.message;
+  store[incident.fingerprint] = { ts: fixedClock(now).iso(), count: incident.count, ...(finding === undefined ? {} : { id, finding }) };
   writeAtomic(sreLaneStorePath(deps.stateDir), JSON.stringify(store) + "\n");
   deps.log("sre_lane.filed", {
     fingerprint: incident.fingerprint,
@@ -768,7 +837,7 @@ export function startSreLane(deps: SreLaneInput): (pollIntervalMs: number) => { 
  *  `hasOpenTask`/`framesFor` answer nothing yet — the module doc's TRAP. W1-T9615: a filing is staged in the landing
  *  queue of the daemon's state root (the parent of `stateDir` unless named), never landed on the loop. */
 export async function daemonSreLaneInput(
-  input: Pick<SreLaneInput, "stateDir" | "root" | "mergedLastDay" | "log" | "runbookPass" | "flowHistory"> & { ledgerPath: string; owner: string; repo: string; landingStateRoot?: string },
+  input: Pick<SreLaneInput, "stateDir" | "root" | "mergedLastDay" | "log" | "runbookPass" | "flowHistory" | "alarmTasks"> & { ledgerPath: string; owner: string; repo: string; landingStateRoot?: string },
 ): Promise<SreLaneInput> {
   const instance = await resolveSreLaneInstance({
     stateRoot: dirname(input.stateDir),
@@ -798,6 +867,7 @@ export async function daemonSreLaneInput(
     mergedLastDay: input.mergedLastDay,
     log: input.log,
     runbookPass: input.runbookPass,
+    alarmTasks: input.alarmTasks,
   };
 }
 
