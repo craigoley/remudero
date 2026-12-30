@@ -108,7 +108,8 @@ test("W1-T10954: real and duplicate settlement evidence affects only its exact r
       }
       assert.equal(state.utcDay, day);
       assert.deepEqual(state.reservations[requestId], { ...own, settledUsd: actualUsd,
-        accountingState: "usage-rated", usageEstimateUsd: actualUsd, heldUsd: 0 });
+        accountingState: "usage-rated", usageEstimateUsd: actualUsd, heldUsd: 0,
+        tokens: { input: 10, output: 2, cacheRead: 0, cacheCreation: 0 } });
       assert.deepEqual(state.reservations[otherId], before.reservations[otherId]);
       assert.equal(result.budgetSettledUsd, actualUsd);
       assert.equal(result.costUsd, actualUsd);
