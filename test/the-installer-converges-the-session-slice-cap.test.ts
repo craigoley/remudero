@@ -59,14 +59,14 @@ test("the installer renders the session slice cap from host RAM, MemoryHigh only
   });
 });
 
-test("W1-T19089: with the default fleet list the session slice cap is its 24/69 share", () => {
+test("W1-T19089: with the default fleet list the session slice cap is its 24/71 share", () => {
   withTree((root, run) => {
     // Empty is unset to the policy, so this reads the shipped default list rather than the pinned four.
     const install = run(["--install"], { RMD_MEMORY_WEIGHTS: "" });
     assert.equal(install.status, 0, String(install.stderr));
     const text = readFileSync(dropinOf(root), "utf8");
-    assert.match(text, /= weight 24\/69 of a 13940 MiB budget/);
-    assert.deepEqual(directives(text), ["[Slice]", "CPUWeight=30", "MemoryHigh=4864M"]);
+    assert.match(text, /= weight 24\/71 of a 13940 MiB budget/);
+    assert.deepEqual(directives(text), ["[Slice]", "CPUWeight=30", "MemoryHigh=4608M"]);
   });
 });
 
