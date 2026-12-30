@@ -43,6 +43,8 @@ export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
   { file: "scripts/box-cost-report.ts", site: "boxCostReport", cold: "refuses",
     reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
+  { file: "src/lib/docs-gardener.ts", site: "docsGardenPass", cold: "refuses",
+    reason: "reads the current UTC day, and records an unreadable day instead of scanning when that read is incomplete" },
   { file: "src/lib/now-view.ts", site: "rotationRecords", cold: "full-history",
     reason: "reads recurrence rows since the earliest active snooze from local archives without checking coldExcluded" },
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
