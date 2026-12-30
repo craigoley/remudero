@@ -25,7 +25,7 @@ test("W1-T20071 criterion 1: the carried-step limits file is judged on the merge
   put("test/setup/tmp-hygiene.ts", "export {};\n");
   put(FILE, '{"max":1}\n');
   put("src/mine.ts", "export const value = 1;\n");
-  put(SUITE, `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { readFileSync } from 'node:fs';\nimport { value } from '../../src/mine.ts';\ntest('reads main and the PR together', () => { assert.equal(JSON.parse(readFileSync('${FILE}', 'utf8')).max, 2); assert.equal(value, 2); });\n`);
+  put(SUITE, `import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { readFileSync } from 'node:fs';\nimport { value } from '#src/mine.js';\ntest('reads main and the PR together', () => { assert.equal(JSON.parse(readFileSync('${FILE}', 'utf8')).max, 2); assert.equal(value, 2); });\n`);
   repo.git("add", "."); repo.git("commit", "-qm", "base");
   repo.git("checkout", "-qb", "pr");
   put("src/mine.ts", "export const value = 2;\n");
