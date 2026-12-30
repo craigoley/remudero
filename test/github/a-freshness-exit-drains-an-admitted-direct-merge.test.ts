@@ -182,16 +182,49 @@ test("W1-T11503 criterion 2: the latch closes new merge admission and leaves an 
   } finally { write.resolve(); await first; openDirectMergeAdmissions(); }
 });
 
-test("W1-T11503 criterion 2: the real daemon latch refuses a merge admitted after it", async t => {
+test("W1-T20051: a merge is admitted while a decided restart waits for running work, also in the exit's own wait, and the exit waits for it", async t => {
   openDirectMergeAdmissions();
-  const h = latched(t), writes: string[] = [];
+  const h = latched(t), early = deferred<void>(), late = deferred<void>(), writes: string[] = [];
+  const quick = (n: number) => attemptArmAsync(url(n), scene({ mergeDirect: (u: string) => { writes.push(u); } }).deps, HEAD);
+  const first = attemptArmAsync(url(110), scene({ mergeDirect: () => early.promise }).deps, HEAD);
+  await until(() => directMergeOperationsInFlight().length === 1);
+  let second: ReturnType<typeof attemptArmAsync> | undefined;
   try {
     await h.latch(10);
-    const late = await attemptArmAsync(url(103), scene({ mergeDirect: (u: string) => { writes.push(u); } }).deps, HEAD);
-    assert.equal(late.outcome, "direct-merge-preflight-refused");
-    assert.equal(late.directMergePreflight?.reason, "freshness_latch");
-    assert.deepEqual(writes, []);
-  } finally { await h.finish(); openDirectMergeAdmissions(); }
+    assert.equal((await quick(103)).outcome, "direct-merged", "a build still runs, so the restart waits");
+    await h.settle(30);
+    assert.equal(h.row("daemon.freshness_drain.completed"), undefined, "precondition: the exit waits for the first merge");
+    second = attemptArmAsync(url(111), scene({ mergeDirect: () => late.promise }).deps, HEAD);
+    await until(() => directMergeOperationsInFlight().length === 2);
+    early.resolve();
+    await until(() => !!h.row("daemon.freshness_drain.completed"));
+    for (let i = 0; i < 50; i++) await flush();
+    assert.equal(h.row("daemon.freshness_exit"), undefined, "the exit does not leave a merge it admitted while it waited");
+    const refused = await quick(112);
+    assert.equal(refused.directMergePreflight?.reason, "freshness_latch", "the exit's last step admits no more");
+    late.resolve();
+    assert.equal((await h.daemon).stopReason, "stale");
+    assert.equal((await second).outcome, "direct-merged");
+    assert.deepEqual(writes, [url(103)]);
+    assert.equal(h.row("daemon.direct_merge_unresolved"), undefined);
+  } finally { early.resolve(); late.resolve(); await h.finish(); await Promise.all([first, second]); openDirectMergeAdmissions(); }
+});
+
+test("W1-T20051: a drain cancels only the merges it gave up on", async () => {
+  openDirectMergeAdmissions();
+  const gate = deferred<void>(), writes: string[] = [];
+  const held = (n: number) => {
+    let reads = 0;
+    return attemptArmAsync(url(n), scene({ mergeDirect: (u: string) => { writes.push(u); }, contributorAdmission: () => (reads++ === 0 ? undefined : gate.promise) } as any).deps, HEAD);
+  };
+  const given = held(113);
+  await until(() => directMergeOperationsInFlight().length === 1);
+  const unresolved = directMergeOperationsInFlight();
+  const later = held(114);
+  await until(() => directMergeOperationsInFlight().length === 2);
+  assert.equal(cancelUnsubmittedDirectMerges(unresolved), 1);
+  gate.resolve();
+  assert.deepEqual([(await given).outcome, (await later).outcome, writes], ["direct-merge-failed", "direct-merged", [url(114)]]);
 });
 
 test("W1-T11503 criterion 2: a refused write settles as direct-merge-failed with its reason and no leftover registration", async () => {

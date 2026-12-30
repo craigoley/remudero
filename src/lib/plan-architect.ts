@@ -275,6 +275,16 @@ export const PLAN_FILING_RULES: readonly string[] = [
   "",
 ];
 
+/** W1-T12039: the task title row of docs/plain-language.md. The lint only warns, so it is not a {@link PLAN_FILING_RULES} line. */
+const TASK_TITLE_RULES: readonly string[] = [
+  "TASK TITLE: write each new `title:` as one sentence of 15 words or fewer that states what will be true when the task is done.",
+  "Put the evidence in `rationale:`: what was observed, where, when, and the numbers. Do not write a word in capitals for stress.",
+  "  Good title: The fleet retries a plan merge that GitHub refuses",
+  "  Bad title: MERGE REFUSED: 45 failures on 39 heads since 2026-11-07, the arm step gives up and NOTHING retries, so plans wait",
+  "The writing standard is docs/plain-language.md in remudero. The plan lint warns about a title that breaks this rule.",
+  "",
+];
+
 export function planArchitectPrompt(
   mode: PlanMode,
   brief: string,
@@ -315,6 +325,7 @@ export function planArchitectPrompt(
     // proof-grammar.ts — see that module for why there is exactly one copy across both lanes.
     ...ACCEPTANCE_PROOF_GRAMMAR,
     ...PLAN_FILING_RULES,
+    ...TASK_TITLE_RULES,
     // NEW TASK PLACEMENT (impl-FS defect 1). Spliced HERE, in the shared body, for the same reason
     // ACCEPTANCE_PROOF_GRAMMAR is directly above: `create` and `expand` both file new tasks, so a
     // per-mode copy would be two copies that can drift. `clarify` rewrites existing tasks and is
