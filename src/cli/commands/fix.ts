@@ -24,7 +24,7 @@ import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction
   FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
+import { acceptanceProofTargets, ASSERTION_DROP, ASSERTION_TEST_FILE, proofHeldAssertions, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
 import { outdatedTestNote, PIN_REQUEST_STEP, PIN_REQUEST_TRIAL_END_MS, pinRequestJudgeInput, pinRequestKey, pinRequestRefusedBefore, pinsThatAdmit, rulePinRequest } from "../../lib/fix-pin-request.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
@@ -3690,6 +3690,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
   let preflightRefusedBaseSha: string | undefined;
+  const expectationRefusalAt = async (base: string, head: "HEAD" | undefined, evidence: FixEvidence | undefined,
+    pins: { replaced: readonly ReplacedPin[] | undefined; refused?: ReplacedPin[] }) => {
+    // W1-T15067 INVARIANT an-unread-expectation-diff-refuses: what the round changed but could not be read refuses it by name.
+    const unread: string[] = [];
+    const proofs = acceptanceProofTargets((opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []));
+    const refusal = await readExpectationRewriteRefusal(
+      (args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }), opts.worktreePath, base, head,
+      [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
+      (error, { cause, path, side, start }) => {
+        deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error });
+        // The scope and push guards refuse a round whose worktree is gone, as they do for the assertion guard.
+        if (cause instanceof WorktreePointerRefusedError) return;
+        // A start that never parsed states no expectation to hold; an unparsed main was compared without its excuse.
+        if (side === "start" || side === "main") return;
+        // The proof-assertion guard owns a file that holds one of the task's proofs, and records that it does not parse.
+        if (side === "round" && path !== undefined && proofHeldAssertions(path, start ?? "", proofs).size > 0) return;
+        unread.push(error);
+      }, pins.replaced, pins.refused);
+    return unread.length > 0 ? `fix-round-expectation-unreadable: cannot read expectation diff: ${unread.join("; ")}` : refusal;
+  };
   const renameDodgeAt = async (base: string, head?: "HEAD", evidence?: FixEvidence, report?: string,
     pins: { replaced: readonly ReplacedPin[] | undefined; refused?: ReplacedPin[] } = { replaced: opts.task.replaces_pinned }) => {
     const deletion = await readTestDeletionRefusal(opts.worktreePath, base, head, evidence?.review, deps.say);
@@ -3700,10 +3720,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), pins.replaced, pins.refused)
       ?? await readInvariantDropRefusal(opts.worktreePath, base, head)
       // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
-      ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
-        opts.worktreePath, base, head,
-        [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
-        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }), pins.replaced, pins.refused)
+      ?? await expectationRefusalAt(base, head, evidence, pins)
       // W1-T16295: a round that stops matching a grep proof that matched at its start, without amending it, is refused.
       ?? await readProofAnchorRefusal(opts.worktreePath, base, head,
         (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), report);

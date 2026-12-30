@@ -193,9 +193,9 @@ function worker(text: string): WorkerResult {
   };
 }
 
-function failedReview(): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
+function failedReview(headSha: string): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
   const criterion: CriterionVerdict = { claim: "the claim is released", proof: "unit test: released", met: false, reason: "still blocked", proof_exec: "not_executable" };
-  return { state: "failure", criteria: [criterion], testTheater: false, summary: "blocked", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: "head-a", reviewerOutcome: "failure" };
+  return { state: "failure", criteria: [criterion], testTheater: false, summary: "blocked", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha, reviewerOutcome: "failure" };
 }
 
 function issues(): IssueGateway {
@@ -204,21 +204,23 @@ function issues(): IssueGateway {
 
 function rung(root: string, claim: ReturnType<typeof fixRoundBranchClaim>, waitForCiGreen: () => Promise<"green" | "red">) {
   const lines: Array<{ step: string } & Record<string, unknown>> = [];
-  let commits = 0;
+  const repo = gitRepo({ kind: "fix-worktree" });
+  const head = repo.git("rev-parse", "HEAD");
   const run = {
     taskId: "W1-T5955X", runId: "DAEMON-5955", task: { id: "W1-T5955X", title: "release", files: ["src/run-task.ts"] },
-    prUrl: "https://github.com/acme/remudero/pull/9450", branch: "run-W1-T5955X-1", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
+    prUrl: "https://github.com/acme/remudero/pull/9450", branch: "run-W1-T5955X-1", worktreePath: repo.dir,
     initialSessionId: "initial-session", mount: MOUNT, settingsFile: join(root, "settings.json"),
     config: { root, workerProviders: { harnessCommitsFix: true } } as Config, budgetUsd: 10, strikeCap: 2,
-    initialReview: failedReview(),
+    initialReview: failedReview(head),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: MOUNT },
     deps: {
       spawn: async (_args: SpawnWorkerArgs) => worker("REPORT\nfixed\nCOMMIT_MESSAGE: fix(ci): repair the check"),
       waitForCiGreen,
       fetchCiFailures: async () => [{ name: "ci", logTail: "still red" }] as never,
-      runReview: async () => failedReview(),
+      runReview: async () => failedReview(head),
       fetchPrBody: async () => "REPORT",
       push: () => {},
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
       issues: issues(),
       ledgerPath: join(root, "ledger.ndjson"),
       log: (step: string, extra?: Record<string, unknown>) => lines.push({ step, ...(extra ?? {}) }),
@@ -226,7 +228,10 @@ function rung(root: string, claim: ReturnType<typeof fixRoundBranchClaim>, waitF
       account: (result: WorkerResult) => result,
       worktreeHasUncommittedChanges: () => true,
       harnessCommitForShellLessWorker: (input: Parameters<typeof harnessCommitForShellLessWorker>[0]) =>
-        harnessCommitForShellLessWorker(input, { commit: () => ({ committed: true, sha: `new-head-${++commits}`, undeclared: [] }), ahead: () => 1 }),
+        harnessCommitForShellLessWorker(input, { commit: () => {
+          repo.git("commit", "--allow-empty", "-qm", "fix(ci): repair the check");
+          return { committed: true, sha: repo.git("rev-parse", "HEAD"), undeclared: [] };
+        }, ahead: () => 1 }),
       branchClaim: claim,
     },
   };
