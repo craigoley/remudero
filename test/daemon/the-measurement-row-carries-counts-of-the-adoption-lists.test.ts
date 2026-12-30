@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { ADOPTION_MINT_CEILING, buildMeasurementCadenceRow, runMeasurementCadenceReport, summarizeMeasurementValue } from "#src/lib/measurement-cadence.js";
 import { buildSelfMeasurementRoute } from "#src/lib/serve.js";
 import type { Route } from "#src/lib/service.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const ORPHANS = ADOPTION_MINT_CEILING + 2;
@@ -15,7 +16,7 @@ const FILE = "adoption-report-latest.json";
 
 /** A real run over a checkout with ORPHANS uncalled exports, more than one run may propose. */
 function run(prepare: (stateDir: string) => void = () => undefined) {
-  const root = mkdtempSync(join(tmpdir(), "adoption-lists-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}adoption-lists-`));
   const stateDir = join(root, "state");
   mkdirSync(join(root, "src/lib"), { recursive: true });
   mkdirSync(stateDir);
