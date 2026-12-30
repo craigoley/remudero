@@ -234,6 +234,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // daemonCommand > buildSweepHook > sweepCommandHost > checkMergedRiskStops > liveReviewFollowUpFilingPorts
   // > landFeedbackStatusContent > landContent > syncPreflightOf > planPrPreflightAtCommit > planPrPreflight
   // > defaultPreflightChecks > runInTree. The rewrite supplies stateRoot and queues at runtime.
+  // Auto-triage also reaches landFeedbackStatusContent through publishTriageInPlanDestination.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1021,6 +1022,19 @@ test("W1-T9736: a value-position name and a bare call still reach", () => {
   ]) {
     assert.ok(loopReachable([{ name: "caller", file: "caller.ts", body }, SYNC_PROPERTY_FIXTURE], "caller").has("syncThing"), body);
   }
+});
+
+test("W1-T9736: async daemon landing wiring keeps its value edges", () => {
+  const fns = loopCensusFunctions({ valueReferences: true });
+  const reached = loopReachable(fns, "daemonCommand");
+  assert.ok(reached.has("feedbackLandingSweepRungs") && reached.has("sweepFeedbackLandingAsync"));
+  assert.ok(!reached.has("sweepFeedbackLanding"), "the daemon dependency key does not reach the sync sweep");
+
+  const landAsync = fns.find(({ name }) => name === "landContentAsync");
+  assert.ok(landAsync, "the census sees the async landing function");
+  const names = namesIn(landAsync);
+  assert.ok(names.includes("planPrPreflightAtCommitAsync"), "the async fallback is a value reference");
+  assert.ok(!names.includes("planPrPreflight"), "the destructured option does not refer to the sync function");
 });
 
 /** Rows the loop "reached" only through a word in a string or a comment (drainCommand is named in daemonCommand's comments). */
