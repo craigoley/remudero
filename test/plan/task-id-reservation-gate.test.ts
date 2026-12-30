@@ -3,10 +3,19 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { checkOwners } from "#scripts/task-id-reservation-gate.mjs";
 import { formatReservationAnchorMessage, taskIdReservationRef } from "#src/lib/task-id-reservation.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+// @ts-expect-error The executable gate is an .mjs module outside the TypeScript project.
+const { checkOwners } = await import("#scripts/task-id-reservation-gate.mjs") as {
+  checkOwners: (
+    ids: string[],
+    remote: string,
+    branch: string,
+    run: (args: string[]) => { status: number; stdout: string; stderr: string },
+  ) => void;
+};
 
 const ID = "W1-T12030";
 const OTHER_ID = "W1-T12031";
