@@ -542,6 +542,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const clock = options.clock ?? systemClock;
   const observationPath = boardObservationPath(root, owner, repo);
   let state: SnapshotState = {};
+  let released = false;
   // W1-T8912: the content identity of the data file this instance last read or wrote, and that file's own clock.
   let dataIdentity: SnapshotIdentity | undefined;
   let headerObservedAt: string | undefined;
@@ -910,6 +911,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   };
 
   const commit = (channel: keyof SnapshotRows, rows: readonly (BoardPrRest | BoardIssueRest)[]): boolean => {
+    if (released) return false;
     let nextRows: Map<number, BoardPrRest> | Map<string, BoardIssueRest>;
     // W1-T13665: what the checks below learned, so the lines pass neither re-derives nor re-compares a row.
     const kept = new Set<RowKey>();
@@ -1085,6 +1087,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
 
   let openSaved: { key: string; atMs: number } | undefined;
   const commitOpen = (rows: readonly BoardPrRest[], fetchedAtMs: number): boolean => {
+    if (released) return false;
     const key = rows.map((row) => `${row.number}:${row.updatedAt}:${row.headRefOid}`).sort().join(",");
     if (openSaved?.key === key && fetchedAtMs - openSaved.atMs < OPEN_SNAPSHOT_RESAVE_MS) return true;
     const openRows = rows.filter((row) => row.state === "OPEN");
@@ -1123,6 +1126,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const digestJson = new Map<number, { hash: string; source: BoardPrRest }>();
   const cache: BoardSnapshotCache = {
     recordClosedAttempt(outcome) {
+      if (released) return;
       const at = clock.iso(), complete = outcome.ok && outcome.truncated !== true && outcome.persisted === true && state.closed !== undefined;
       if (complete) collectionSuccessAt = at;
       if (state.closed !== digestRows) {
@@ -1145,6 +1149,19 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       }
     },
     commitOpen,
+    release() {
+      if (writing || queued !== undefined || failed !== undefined) return false;
+      released = true;
+      state = {};
+      linesState = {};
+      rowLines.closed.clear();
+      rowLines.issues.clear();
+      digestRows = undefined;
+      digestJson.clear();
+      rowsDigest = null;
+      reobservers.delete(cache);
+      return true;
+    },
     rows: () => state,
     closedSeed() {
       return state.closed ? new Map([...state.closed].map(([number, row]) => [number, { ...row }])) : undefined;
@@ -1153,10 +1170,12 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       return state.issues ? new Map([...state.issues].map(([url, row]) => [url, { ...row }])) : undefined;
     },
     commitClosed(rows) {
+      if (released) return false;
       void sweepStaleStages();
       return commit("closed", rows);
     },
     commitIssues(rows) {
+      if (released) return false;
       void sweepStaleStages();
       return commit("issues", rows);
     },
@@ -1206,6 +1225,9 @@ export interface BoardSnapshotIo {
 }
 
 export interface BoardSnapshotCache {
+  /** Retire this cache and release its row references, preserving maps already returned to callers.
+   * Returns false while a write is in flight, queued or awaiting retry; after success no further writes are accepted. */
+  release?(): boolean;
   recordClosedAttempt?(outcome: { ok: boolean; truncated?: boolean; persisted?: boolean }): void;
   closedSeed(): Map<number, BoardPrRest> | undefined;
   /** W1-T14998: keyed by issue URL — the rows span every repository escalations are filed in. */

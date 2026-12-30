@@ -11,7 +11,7 @@
 import { dirname } from "node:path";
 import { armAutoMergeDetailedAsync, assertOperatorMergeUnheld, mergeDirectViaRestAsync, realArmDepsAsync } from "./arm-auto-merge.js";
 import { fixedClock, type Clock } from "./clock.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS } from "./github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, withActTimeHeadReads } from "./github-transport.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
 import { ledgerRowsFor } from "./ledger-union.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
@@ -193,8 +193,9 @@ export function mergeAtListHead(listHeads: ReadonlyMap<number, string>, ledgerPa
 
 /** A pass on a last good list: a PR whose act-time head cannot be read stands down instead of acting on the old list. */
 export function headReadOrStandDown(read: SweepDeps["readLiveState"] | undefined): NonNullable<SweepDeps["readLiveStateAtAct"]> {
-  return async (pr: OpenPrView) => {
-    const live = await read?.(pr, true);
+  return async (pr: OpenPrView, fresh?: true) => {
+    // Review reclamation also uses this guard, but only acting callers pass `true`.
+    const live = await (fresh === true ? withActTimeHeadReads(() => read?.(pr, true)) : read?.(pr, true));
     if (live?.ok !== true || live.headSha === undefined) {
       throw new Error(`act-time head of PR #${pr.prNumber} is unreadable on the last good open-PR list — standing down`);
     }

@@ -910,7 +910,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
 import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
-import { ratchetEmittedSteps } from "./lib/merged-ratchet-worker.js";
+import { ratchetEmittedSteps, scanLedgerStepsInWorker } from "./lib/merged-ratchet-worker.js";
 import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
@@ -1383,6 +1383,7 @@ import { invariantFindingLedgerLine } from "./lib/incident-invariants.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
+import { readCashDayTotals } from "./lib/worker-provider.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
@@ -31112,7 +31113,7 @@ export async function harnessCommitForShellLessWorker(
   }
   const ledgerEdit = deps.commit === undefined ? await judgeAuthorLedgerRow(input) : {};
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
-    ...(ledgerEdit.recorded ? { admittedLedgerPath: WRITE_ONLY_LEDGER_BASELINE } : {}),
+    ...(ledgerEdit.recorded || ledgerEdit.removed ? { admittedLedgerPath: WRITE_ONLY_LEDGER_BASELINE } : {}),
     admitTests: input.admitTests, admittedTestPaths: input.admittedTestPaths, priorHeadSha: input.priorHeadSha, branch: input.branch,
   });
   if (committed.headMoved) input.log("fix.head_moved_under_round", { ...committed.headMoved, reason: committed.reason });
@@ -31126,6 +31127,7 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.regenerable && committed.regenerable.length > 0 ? { regenerable: committed.regenerable } : {}),
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
     ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
+    ...(ledgerEdit.removed?.length ? { removed_debt_steps: ledgerEdit.removed } : {}),
     ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
     ...(!committed.committed ? { reason: refusalReason, ...prior } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
@@ -31156,12 +31158,12 @@ function readRegularFileOnce(path: string): string | undefined {
 }
 
 /** W1-T17683: may an author commit carry its undeclared edit of the write-only ledger? {@link judgeWriteOnlyBaselineEdit}
- *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author build may only ADD rows,
- *  so an admitted verdict that removes or rewords one of main's is refused too. A fix round (it names its PR's task)
- *  has its own judge at push. Every unread edit is refused. */
+ *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author may retire debt
+ *  only while its step is still emitted and has a reader; main's record-only rows remain protected. A fix round
+ *  (it names its PR's task) has its own judge at push. Every unread edit is refused. */
 async function judgeAuthorLedgerRow(
   input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "prTaskId">,
-): Promise<{ recorded?: string[]; refused?: string[] }> {
+): Promise<{ recorded?: string[]; removed?: string[]; refused?: string[] }> {
   const path = WRITE_ONLY_LEDGER_BASELINE;
   if (input.prTaskId !== undefined || pathIsUnderDeclaredSurface(path, input.declaredPaths)) return {};
   try {
@@ -31175,14 +31177,20 @@ async function judgeAuthorLedgerRow(
     const main = await git(["show", `${base}:${path}`]);
     const presence = new Map<string, StepPresence>();
     const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
-    if (steps.length > 0) {
+    let headScan: Awaited<ReturnType<typeof scanLedgerStepsInWorker>> | undefined;
+    const scanHead = async () => {
+      if (headScan) return headScan;
       const sources = new Map((await readSrcAt(git, "HEAD")).map((source) => [source.path, source]));
       for (const edited of changed.filter((p) => RATCHET_SOURCE_RE.test(p) && pathIsUnderDeclaredSurface(p, input.declaredPaths))) {
         const text = readRegularFileOnce(join(input.worktreePath, edited));
         if (text === undefined) sources.delete(edited);
         else sources.set(edited, { path: edited, text });
       }
-      const atHead = await ratchetEmittedSteps([...sources.values()]);
+      headScan = await scanLedgerStepsInWorker([...sources.values()]);
+      return headScan;
+    };
+    if (steps.length > 0) {
+      const atHead = new Set((await scanHead()).emitted);
       const atBase = await ratchetEmittedSteps(await readSrcAt(git, base));
       for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
@@ -31190,9 +31198,11 @@ async function judgeAuthorLedgerRow(
     if (verdict.kind === "unchanged") return {};
     if (verdict.kind === "refused") return { refused: verdict.reasons };
     const mainRows = (JSON.parse(main) as { recordOnly: Record<string, string> }).recordOnly;
-    const touched = [...verdict.removedDebt, ...verdict.removedRecordOnly, ...verdict.recordedSteps.filter((step) => Object.hasOwn(mainRows, step))];
+    const scan = verdict.removedDebt.length > 0 ? await scanHead() : undefined;
+    const unreadDebt = verdict.removedDebt.filter((step) => !scan!.emitted.includes(step) || scan!.writeOnly.includes(step));
+    const touched = [...unreadDebt, ...verdict.removedRecordOnly, ...verdict.recordedSteps.filter((step) => Object.hasOwn(mainRows, step))];
     if (touched.length > 0) return { refused: [`removes or rewords main's entries ${touched.join(", ")}; an author build only adds rows`] };
-    return { recorded: verdict.recordedSteps };
+    return { recorded: verdict.recordedSteps, removed: verdict.removedDebt };
   } catch (error) {
     return { refused: [`could not read the edit to judge it: ${String((error as Error)?.message ?? error).slice(0, 300)}`] };
   }
@@ -41964,6 +41974,7 @@ export function capabilityInspectCommand(rest: string[], deps: Pick<AuthorityCom
 async function runCashInvoiceReconcile(config: Config, source: CostExportSource & { day: string }, runId: string): Promise<CashInvoiceReconciliation> {
   const stateDir = join(config.root, "state");
   const result = reconcileCashInvoice({ day: source.day, receipts: await readCashInvoiceReceipts(stateDir, source.day),
+      paid: await readCashDayTotals(config, source.day),
     exportCsv: source.text, accounts: cashInvoiceAccounts(config) });
   recordCashInvoiceVerdicts(stateDir, result, source, runId);
   return result;
@@ -41981,6 +41992,7 @@ async function reconcileNewestCostExport(config: Config, clock: Clock): Promise<
   }
   try {
     const result = reconcileCashInvoice({ day: candidate.day, receipts: await readCashInvoiceReceiptsAsync(stateDir, candidate.day),
+      paid: await readCashDayTotals(config, candidate.day),
       exportCsv: candidate.text, accounts: cashInvoiceAccounts(config) });
     recordCashInvoiceVerdicts(stateDir, result, candidate, runId);
   }

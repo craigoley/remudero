@@ -159,7 +159,7 @@ test("W1-T10858: the rmd verb and the measurement cadence reconcile an export an
     mkdirSync(join(stateDir, COST_EXPORTS_DIR, "daily"), { recursive: true });
     writeFileSync(join(stateDir, "ledger.ndjson"), [nano, deepseek].map((row) => JSON.stringify(row)).join("\n") + "\n");
     const file = join(stateDir, COST_EXPORTS_DIR, "daily", "export.csv");
-    writeFileSync(file, csv([...controlBill(0.102, 0.396), ...deepseekBill(0.1919, 0.02828, 0.5151)]));
+    writeFileSync(file, csv([...controlBill(0.102, 0.396), ...deepseekBill(0.1919, 0.02828, 0.5151), ...controlBill(0.01, 0.04, "2026-11-15")]));
     const config = { root, workerProviders: { cashEndpoint: `https://${account}.openai.azure.com/` } } as Config;
     const verdictRows = () => readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n")
       .map((line) => JSON.parse(line) as Row).filter((row) => row.step === CASH_INVOICE_RECONCILED_STEP);
@@ -234,7 +234,7 @@ test("cash invoice: the cadence ledgers once why an export was refused or its re
     assert.match(String(refused[0]!.reason), /lacks the column\(s\) ResourceId/);
 
     // A readable export whose reconcile throws: the day and the file are ledgered with the reason, and not retried.
-    writeFileSync(file, csv([...controlBill(0.102, 0.396), ...deepseekBill(0.1919, 0.02828, 0.5151)]));
+    writeFileSync(file, csv([...controlBill(0.102, 0.396), ...deepseekBill(0.1919, 0.02828, 0.5151), ...controlBill(0.01, 0.04, "2026-11-15")]));
     await twice({ root, get workerProviders(): never { throw new Error("fixture config has no providers"); } } as unknown as Config);
     const failed = failedRows(stateDir).filter((row) => row.day === day);
     assert.equal(failed.length, 1, "the same day and file are not retried");

@@ -300,7 +300,8 @@ export async function judgeCoverage(j: CoverageJudgement): Promise<CoverageVerdi
   const { own, selection } = j;
   // A reach that cannot run leaves the narrow pass nothing but advice to give.
   const adviceOnly = selection.fullRun || (j.passes[0]?.length ?? 0) > j.ceiling;
-  const narrow = j.onlyGaps === true && adviceOnly && own !== undefined && j.isUncovered(own.r.output)
+  // INVALID reports list only directive errors, not every file whose added lines remain uncovered.
+  const narrow = j.onlyGaps === true && adviceOnly && own !== undefined && /^diff-coverage: BLOCKED -- this diff adds/m.test(own.r.output)
     ? listingFor(j.narrow, gapFilesOf(own.r.output)) : j.narrow;
   // Suites that ran over their bound alone are not run again beside others: not here, where the narrow pass holds them,
   // and not in a reach pass below, which runs without them and so can find the lines covered but not uncovered.

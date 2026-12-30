@@ -188,6 +188,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState newestActivityRows",
     "src/lib/papercuts.ts": "readPapercutInventory",
     "src/lib/plan-task-move.ts": "observeStalledMoves",
+    "src/lib/expected-symptom.ts": "readSymptomRows",
     "src/lib/pr-open.ts": "previousRefusedOpen",
     "src/lib/pr-owner-ledger.ts": "readClaimKeys",
     "src/lib/pr-state.ts": "readLedger",

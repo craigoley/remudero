@@ -268,7 +268,7 @@ function armDidNoWork(arm: WipeTestRunResult): boolean {
 
 /** True iff neither arm did any work — a non-measurement whatever caused it; the
  *  ledger-time backstop behind {@link resolveWipeTestPreflight}. Why: docs/forensics/wipe-test.md#iswipetestnullpair. */
-export function isWipeTestNullPair(pair: WipeTestPair): boolean {
+function isWipeTestNullPair(pair: WipeTestPair): boolean {
   return armDidNoWork(pair.armA) && armDidNoWork(pair.armB);
 }
 
