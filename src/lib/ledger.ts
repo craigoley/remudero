@@ -674,6 +674,8 @@ export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.sta
  * HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier: test/ledger-rotation.test.ts.
  * W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
+  "docs_garden.shadow", // The docs garden reads completed days to avoid repeating a pass after restart.
+  "docs_garden.unreadable", // Failed daily attempts also participate in the daily guard.
   "provider.refusal_hold", // Claude eligibility must retain unexpired refusals through rotation.
   // deployTickCadenceMs derives freshness rebuild handoff deadlines; deploy rows retain their health window.
   "deploy.pulled",
