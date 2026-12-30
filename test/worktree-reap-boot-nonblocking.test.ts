@@ -1,8 +1,8 @@
 /**
  * test/worktree-reap-boot-nonblocking.test.ts — W1-T406 acceptance: a failure ANYWHERE in the
  * one-shot boot rung (`logWorktreeReapBootSurvey`, run-task.ts) is caught and never blocks the
- * dispatch that invoked it. Mirrors `logCloneReapSurvey`'s own best-effort shape point for
- * point (try/catch returning `null`, never re-thrown) — this exercises every seam that can
+ * dispatch that invoked it. Its shape is best-effort:
+ * a try/catch returns null and never re-throws — this exercises every seam that can
  * fail: the policy read, the root resolution, and the reaper call itself.
  *
  * Its own file per CLAUDE.md's coverage rule — never appended to test/run-task.test.ts.

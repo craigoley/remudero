@@ -3,9 +3,8 @@
  * W1-T406 one-shot-container boot rung, SHIPS DRY: while `worktreeReapBoot.enabled` is false
  * (its default) the rung surveys and ledgers what it would reclaim, deleting nothing.
  *
- * Mirrors test/clone-reap-wiring.test.ts's own wiring-test shape for the sibling
- * `logCloneReapSurvey` rung — same "inject the reaper itself, assert what dryRun it was
- * called with" technique for the wiring half. The FINAL test below drives the REAL
+ * The wiring half injects the reaper itself and asserts what dryRun it was called with.
+ * The FINAL test below drives the REAL
  * `reapStaleWorktrees` (not injected) against a real fixture, so `dryRun`'s actual
  * disk-facing behaviour — an entry is COUNTED but never removed — is proven directly rather
  * than only asserted through a mock.
