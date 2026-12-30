@@ -1,5 +1,4 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
-import { isRecoveryEscalationCause, reconcilePrRecoveries, type RecoveryObservation } from "./pr-recovery-record.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
@@ -20063,6 +20062,13 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
+/** W1-T20054 — the daemon's row for a fix child that ended at a declined checkout claim. The child's own row, already in
+ *  `history`, names the checkout to probe again; this one does not, so read last it would hide a cause that can clear. */
+function restatesOwnerDecline(row: Record<string, unknown>, history: ReadonlyArray<Record<string, unknown>>): boolean {
+  return isDetachedFixDispatchFailure(row) && typeof row.child_run_id === "string" &&
+    history.some((earlier) => isOwnerClaimDecline(earlier) && earlier.run_id === row.child_run_id);
+}
+
 /** W1-T15455 — a hosted fix round the work host held for review precedence after its memory admission: no child started. */
 function isChildAdmissionYield(line: Record<string, unknown>): boolean {
   return line.step === FIX_CLAIM_YIELDED_STEP && line.surface === "child-admission";
@@ -20398,7 +20404,7 @@ function* fixDispatchHoldAtHeadSteps(
   const history: Record<string, unknown>[] = [];
   for (const row of lines) {
     if (fixDispatchSuccess(row, pr) && row.head_sha === pr.headSha) history.length = 0;
-    else if (atHead(row) && failed(row)) history.push(row);
+    else if (atHead(row) && failed(row) && !restatesOwnerDecline(row, history)) history.push(row);
   }
   const last = history.at(-1);
   if (!last) return undefined;
@@ -20480,7 +20486,8 @@ function* fixDispatchHoldAtHeadSteps(
   } else if (cause.startsWith("owner-held:")) {
     const path = String(last.worktree_path);
     if (!ownerWorktreeExists(path) || (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
-    probe = "present";
+    // W1-T20054: a census that could not be read saw no owner, so its hold still ends with its delay.
+    if (last.owner_recovery_reason !== "process_cwd_probe_unreadable") probe = "present";
   } else if (cause.startsWith("preservation:") && typeof last.worktree_path === "string") {
     if (!ownerWorktreeExists(last.worktree_path) ||
         (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
@@ -29129,63 +29136,6 @@ export async function runSweep(
   }
 }
 
-let recoveryHistoryReader: EscalationTriageHistoryReader | undefined;
-
-const RECOVERY_ACTION: Record<Disposition, string> = {
-  mergeable: "arm or merge",
-  "blocked-fixable": "repair the current head",
-  "refused-escalate": "route the review refusal",
-  stale: "close the stale pull request",
-  "blocked-ambiguous": "route the unresolved blocker",
-  "dep-review": "review the dependency update",
-  "post-review": "review the current head",
-  conflicted: "repair the merge conflict",
-  wait: "recheck the blocker",
-  "held-draft": "wait for ready-for-review",
-  "review-reused": "repost the existing review",
-  "discriminate-only": "rerun proof discrimination",
-};
-
-function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
-  const key = prUrlKey(pr.prUrl)?.toLowerCase();
-  const suffix = `#${pr.prNumber}`;
-  return key?.endsWith(suffix) ? { repo: key.slice(0, -suffix.length), pr_number: pr.prNumber } : undefined;
-}
-
-function recoveryObservations(
-  rows: readonly Record<string, unknown>[],
-  observed: Map<string, RecoveryObservation>,
-  listed: ReadonlySet<string>,
-): RecoveryObservation[] {
-  for (const row of rows) {
-    if (row.step === PR_TERMINAL_STEP && (row.state === "merged" || row.state === "closed")) {
-      const key = prUrlKey(row.pr_url)?.toLowerCase();
-      const pr = typeof row.pr_url === "string" && typeof row.pr_number === "number"
-        ? recoveryPrIdentity({ prUrl: row.pr_url, prNumber: row.pr_number }) : undefined;
-      const at = (row.state === "merged" ? row.merged_at : row.closed_at) ?? row.ts;
-      const atMs = typeof at === "string" ? Date.parse(at) : NaN;
-      if (!key || !pr || (row.state === "closed" && listed.has(key)) || !Number.isFinite(atMs)) continue;
-      const prior = observed.get(key);
-      if (!prior || prior.state === "open" || atMs > prior.atMs) {
-        observed.set(key, { ...pr, state: row.state, atMs, evidence: `${row.step} ${row.pr_url} ${row.state} at ${at}` });
-      }
-    }
-    // The issue birth writes the rendered escalation's exact head and cause in triage_subject.
-    if (row.step !== "escalation.issue_opened" || typeof row.issue_url !== "string" ||
-        !Array.isArray(row.labels) || !row.labels.includes(NEEDS_HUMAN_LABEL)) continue;
-    const subject = row.triage_subject as Partial<Escalation> | undefined;
-    if (subject === undefined || !isRecoveryEscalationCause(subject.cause) || typeof subject.headSha !== "string") continue;
-    const key = prUrlKey(`${subject.summary ?? ""}\n${subject.detail ?? ""}`)?.toLowerCase();
-    const pr = key === undefined ? undefined : observed.get(key);
-    if (pr?.state !== "open" || !pr.failures || subject.headSha.toLowerCase() !== pr.head_sha.toLowerCase()) continue;
-    const failure = pr.failures.find(failure => failure.failureClass === subject.cause);
-    if (failure) failure.escalated ??= row.issue_url;
-    else pr.failures.push({ failureClass: subject.cause, owner: "operator", action: "answer escalation",
-      sinceMs: Date.parse(String(row.ts)), evidence: row.issue_url, escalated: row.issue_url });
-  }
-  return [...observed.values()];
-}
-
 async function runSweepPinned(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -29208,15 +29158,6 @@ async function runSweepPinned(
   const endedEarly = (): SweepSummary => ({ total: openPrs.length, byDisposition: ZERO_COUNTS(), actionsTaken: 0,
     actionsFailed: 0, actions: [], noneCount: 0 });
   if (endsForRestart("start")) return endedEarly();
-  const recoveryListed = new Set([...(sweepDeps.snapshotOpenPrs ?? []), ...openPrs]
-    .map(pr => prUrlKey(pr.prUrl)?.toLowerCase()).filter(key => key !== undefined));
-  const recoveryObserved = new Map<string, RecoveryObservation>();
-  for (const pr of openPrs) {
-    const identity = recoveryPrIdentity(pr);
-    if (identity) recoveryObserved.set(`${identity.repo}#${pr.prNumber}`, {
-      ...identity, state: "open", head_sha: pr.headSha, evidence: pr.prUrl,
-    });
-  }
   if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface !== "light") {
     await sweepDeps.reconcilePrimaryShadowAlert?.();
   }
@@ -32047,22 +31988,6 @@ async function runSweepPinned(
         blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
-    const recoveryPr = recoveryPrIdentity(pr);
-    if (recoveryPr) {
-      const recoveryKey = `${recoveryPr.repo}#${pr.prNumber}`;
-      const backstop = policy.stageBackstops[blocker];
-      const sloMs = blockerDeadlineOf(blocker) ?? (backstop === undefined ? undefined : backstop.minutes * 60_000);
-      recoveryObserved.set(recoveryKey, armOutcome === "direct-merged" ? {
-        ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
-      } : {
-        ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
-        ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
-          failures: [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
-            sinceMs: Date.parse(blockerRow.blocker_since), sloMs, evidence: shownReason,
-            ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }],
-        }),
-      });
-    }
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
       const escalationHandled = (disposition === "blocked-ambiguous" || disposition === "refused-escalate") &&
@@ -37784,42 +37709,6 @@ async function runSweepPinned(
         : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
 
-  // Full and light passes can overlap. Serialize the shadow read and append across processes;
-  // a busy or unreadable history is retried by the next pass.
-  let recoveryLock: DatabaseSync | undefined;
-  let recoveryView: Record<string, unknown> | undefined;
-  try {
-    recoveryHistoryReader ??= createEscalationTriageHistoryReader({ slice: {
-      holder: "sweep.pr-recovery-history",
-      steps: ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
-        PR_TERMINAL_STEP, "escalation.issue_opened"],
-    } });
-    const stateDir = dirname(deps.ledgerPath);
-    let history = await recoveryHistoryReader(stateDir);
-    if (!deps.dryRun) {
-      recoveryLock = new DatabaseSync(join(stateDir, "pr-recovery.lock.sqlite"), { timeout: 0 });
-      recoveryLock.exec("BEGIN IMMEDIATE");
-      // Warm the archives before locking, then take the latest live rows inside the claim.
-      history = recoveryHistoryReader.current(stateDir);
-    }
-    const complete = history.ok && history.coldExcluded === undefined && history.filesRead > 0 && history.torn === 0;
-    const result = reconcilePrRecoveries({
-      priorRows: complete ? history.rows : undefined,
-      observed: complete ? recoveryObservations(history.rows, recoveryObserved, recoveryListed) : [],
-      nowMs: now,
-    });
-    if (deps.dryRun || result.reason) recoveryView = { ...result, dry_run: deps.dryRun === true };
-    if (!deps.dryRun) {
-      for (const row of result.transitions) appendLine(deps.ledgerPath, {
-        run_id: deps.runId, task_id: "SWEEP", pr_url: `https://github.com/${row.key.repo}/pull/${row.key.pr_number}`, ...row,
-      });
-    }
-  } catch (error) {
-    recoveryView = { reason: "reconcile_unreadable", error: String(error), dry_run: deps.dryRun === true };
-  } finally {
-    recoveryLock?.close();
-  }
-
   const summary: SweepSummary = {
     total: openPrs.length + memoryHeld.length,
     byDisposition,
@@ -37837,7 +37726,6 @@ async function runSweepPinned(
     total: summary.total,
     actions_taken: actionsTaken,
     actions_failed: actionsFailed,
-    ...(recoveryView === undefined ? {} : { pr_recovery: recoveryView }),
     ...openEscalationHistoryHeldFields(deps.ledgerPath),
     // W1-T14809: the read plane's head reads made and skipped since the previous summary.
     ...takeHeadReadCounts(dirname(deps.ledgerPath)),

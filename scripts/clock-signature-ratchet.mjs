@@ -10,6 +10,7 @@ import { parseArgs } from "node:util";
 export const DEFAULT_BASELINE_RELATIVE_PATH = "scripts/clock-signature-baseline.json";
 const LEGACY_CLOCK_SHAPE = /\bnow\??:\s*\(\)\s*=>\s*(?:number|string|Date)\b(?!\s*[.(])/g;
 const DATE_NOW = /\bDate\.now\(\)/g;
+const DATE_NOW_REFERENCE = /\bDate\.now\b(?!\s*\()/g;
 const NEW_DATE = /\bnew Date\(/g;
 
 function listTsFiles(dir) {
@@ -131,7 +132,7 @@ export function scanClockSignaturesFromText(text) {
   const code = maskComments(text);
   return {
     legacy: count(LEGACY_CLOCK_SHAPE, code),
-    dateNow: count(DATE_NOW, code),
+    dateNow: count(DATE_NOW, code) + count(DATE_NOW_REFERENCE, code),
     newDate: count(NEW_DATE, code),
   };
 }

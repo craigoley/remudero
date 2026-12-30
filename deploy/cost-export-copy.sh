@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Copy the newest Azure cost export into core's state directory, where the invoice check reads it.
+# Install with install-cost-export-copy.sh on the fleet host. Signs in with the host's managed identity.
+set -euo pipefail
+umask 077
+
+fail() { echo "cost-export-copy: $1" >&2; exit "${2:-1}"; }
+
+ACCOUNT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/remudero/cost-export-account"
+REGISTRY="${RMD_INSTANCE_REGISTRY:-/home/craigoleyagent/rmd-state2/daemon-install/.remudero/daemon-instances.yaml}"
+CONTAINER=cost-exports
+PREFIX=remudero/
+
+test -r "$ACCOUNT_FILE" || fail "no storage account name in $ACCOUNT_FILE" 2
+ACCOUNT="$(tr -d '[:space:]' < "$ACCOUNT_FILE")"
+[[ "$ACCOUNT" =~ ^[a-z0-9]{3,24}$ ]] || fail "the storage account name in $ACCOUNT_FILE is not valid" 2
+test -r "$REGISTRY" || fail "instance registry unreadable" 2
+CORE="$(awk '
+  /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { name=$1; sub(/:$/, "", name); next }
+  name == "core" && /^    state_dir:[[:space:]]*/ {
+    sub(/^    state_dir:[[:space:]]*/, ""); gsub(/^"|"$/, ""); print; exit
+  }
+' "$REGISTRY")"
+case "$CORE" in /*) :;; *) fail "missing absolute state directory" 2;; esac
+test -d "$CORE/state" || fail "state directory absent: $CORE/state" 2
+DEST="$CORE/state/cost-exports"
+mkdir -p "$DEST"
+
+exec 9>"$CORE/state/cost-export-copy.lock"
+if ! flock -n 9; then echo "cost-export-copy: another copy is active"; exit 0; fi
+
+# Keep the identity's session apart from the host owner's own Azure account (as acr-login.sh does).
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rmd-cost-export.XXXXXX")"
+PART=""
+trap 'rm -rf -- "$WORK"; [ -z "$PART" ] || rm -f -- "$PART"' EXIT
+export AZURE_CONFIG_DIR="$WORK/azure"
+mkdir "$AZURE_CONFIG_DIR"
+timeout --kill-after=2s 60s az login --identity --output none >/dev/null 2>&1 || fail "managed identity sign-in failed"
+
+# Every run of the export adds a file with a new name, in a folder named for its billing month. In the first days of a
+# month Azure also rewrites the month before, so take the newest folder first and then the newest file in it.
+ROWS="$(timeout --kill-after=2s 60s az storage blob list --auth-mode login --account-name "$ACCOUNT" \
+  --container-name "$CONTAINER" --prefix "$PREFIX" --num-results '*' --output tsv --only-show-errors \
+  --query "[?ends_with(name, '.csv')].[properties.lastModified, name]" 2>/dev/null)" \
+  || fail "the export container could not be listed"
+BLOB="$(printf '%s\n' "$ROWS" | awk -F '\t' 'NF == 2 { dir=$2; sub(/\/[^\/]*$/, "", dir); print dir "\t" $1 "\t" $2 }' \
+  | LC_ALL=C sort | tail -n 1 | cut -f 3)"
+[ -n "$BLOB" ] || fail "the container holds no export file"
+NAME="${BLOB##*/}"
+[[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.csv$ ]] || fail "the newest export has an unexpected file name"
+if [ -s "$DEST/$NAME" ]; then echo "cost-export-copy: $NAME is already here"; exit 0; fi
+
+# The partial name does not end in .csv, so core never reads a file that is still arriving.
+PART="$(mktemp "$DEST/.copying.XXXXXX")"
+timeout --kill-after=5s 300s az storage blob download --auth-mode login --account-name "$ACCOUNT" \
+  --container-name "$CONTAINER" --name "$BLOB" --file "$PART" --overwrite --no-progress --output none \
+  --only-show-errors >/dev/null 2>&1 || fail "the download of $NAME failed"
+[ -s "$PART" ] || fail "the download of $NAME is empty"
+touch "$PART"
+mv -f -- "$PART" "$DEST/$NAME"
+PART=""
+# Each file holds the whole month so far, so an older copy of the same export is no longer needed.
+find "$DEST" -maxdepth 1 -type f -name 'rmd-daily-actual-cost_*.csv' ! -name "$NAME" -delete
+echo "cost-export-copy: copied $NAME"

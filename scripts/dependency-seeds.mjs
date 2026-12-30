@@ -95,21 +95,23 @@ export function seedIsOpen(seed, uid = process.getuid?.(), exec = execFileSync, 
 
 const LSOF_UNREAD_MOUNT = /^lsof: WARNING: can't stat\(\) \S+ file system (\/[^\\]*)$/;
 const LSOF_INCOMPLETE = /^\s+Output information may be incomplete\.$/;
+const LSOF_ASSUMED_DEVICE = /^\s+assuming "dev=[0-9a-f]+" from mount table$/;
 
 /** True when all lsof wrote to stderr is its warning about a mount it may not read, for mounts that neither hold the
  * seed's store nor lie inside it. W1-T17937: an unprivileged lsof on a Docker host prints that pair of lines for each
- * running container's root and network namespace, so every sweep of such a host kept every unused seed. An escaped
- * path, or a second line that follows no accepted warning, proves nothing and is refused. */
+ * running container's root and network namespace, so every sweep of such a host kept every unused seed. macOS adds a
+ * third line naming the device number it assumed for that same mount. An escaped path, or a further line that does
+ * not directly follow its accepted warning, proves nothing and is refused. */
 export function warnsOnlyElsewhere(stderr, seed) {
   const store = dirname(resolve(seed)), stores = [store];
   try { stores.push(realpathSync(store)); } catch { return stderr.length === 0; }
   const under = (path, dir) => path === dir || path.startsWith(dir.endsWith('/') ? dir : dir + '/');
-  let warned = false;
+  let next;
   for (const line of stderr.split('\n').filter(line => line !== '')) {
-    if (warned && LSOF_INCOMPLETE.test(line)) { warned = false; continue; }
+    if (next?.test(line)) { next = next === LSOF_INCOMPLETE ? LSOF_ASSUMED_DEVICE : undefined; continue; }
     const mount = LSOF_UNREAD_MOUNT.exec(line)?.[1];
     if (mount === undefined || stores.some(dir => under(dir, mount) || under(mount, dir))) return false;
-    warned = true;
+    next = LSOF_INCOMPLETE;
   }
   return true;
 }
