@@ -77,6 +77,8 @@
 # the dispatch.task_record row is written only on implement runs, after recon, not a missing delivery.
 # Residual kept open elsewhere: W1-T2631 reports an unresolvable task-record pointer rendering nothing.
 # Reopen trigger: a dispatch.task_record row with state absent and delivery pointer.
+# Head check before retiring: at this head src/lib/task-record-context.ts sets pointerUnopenable (line 59), maps it to
+# inline delivery (line 83), and src/cli/commands/run-task-verb.ts reads it for the recon brief (line 6133).
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: superseded
