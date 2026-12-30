@@ -32,12 +32,28 @@ test("W1-T19509 criterion 4: a fix round with a shell keeps the census-membershi
   }
 });
 
-test("W1-T19509 criterion 5: a shell-less fix round keeps the ratchet recording rule", () => {
+test("W1-T20187 criterion 1: shell-less rounds omit both unavailable local ratchet commands", () => {
+  const text = prompt(true);
+  assert.doesNotMatch(text, /comment-load-signal/);
+  assert.doesNotMatch(text, /source-size-ratchet/);
+  assert.ok(text.includes(ratchetContractLines({ shellless: true }).join("\n")));
+});
+
+test("W1-T20187 criterion 2: shell-enabled rounds keep both local ratchet commands", () => {
+  for (const harnessCommits of [false, undefined]) {
+    const text = prompt(harnessCommits);
+    assert.match(text, /npm run --silent comment-load-signal/);
+    assert.match(text, /npm run --silent source-size-ratchet/);
+    assert.match(text, /until both print OK/);
+  }
+});
+
+test("a shell-less fix round keeps the no-allowlist rules and the contract after the census block", () => {
   const shellless = ratchetContractLines({ shellless: true }), withShell = ratchetContractLines();
-  assert.ok(prompt(true).includes(shellless.join("\n")), "the prompt carries the shell-less contract");
-  const census = (line: string) => line.startsWith("- THEN ASK WHICH CENSUS SUITES"), plan = (line: string) => line.startsWith("- IF YOUR DIFF TOUCHES `plan/`");
-  const before = withShell.slice(0, withShell.findIndex(census)), after = withShell.slice(withShell.findIndex(plan));
-  assert.ok(before.some((line) => line.includes("comment-load-signal")) && before.some((line) => line.includes("source-size-ratchet")));
-  assert.deepEqual(shellless.slice(0, before.length), before, "both ratchets and the lines no baseline can record");
-  assert.deepEqual(shellless.slice(-after.length), after, "everything after the census block");
+  const noAllowlist = withShell.findIndex((line) => line.startsWith("- THREE OTHER RATCHETS"));
+  assert.ok(noAllowlist >= 0);
+  const census = withShell.findIndex((line) => line.startsWith("- THEN ASK WHICH CENSUS SUITES"));
+  assert.deepEqual(shellless.slice(0, census - noAllowlist), withShell.slice(noAllowlist, census));
+  const after = withShell.slice(withShell.findIndex((line) => line.startsWith("- IF YOUR DIFF TOUCHES `plan/`")));
+  assert.deepEqual(shellless.slice(-after.length), after);
 });
