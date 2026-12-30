@@ -121,7 +121,7 @@ test("W1-T12505 criterion 3: a deploy/ change selects the map's readers, the unk
   });
   const { status, receipt } = f.dryRun(() => ({ path: f.map() }));
   assert.equal(status, 0);
-  assert.notEqual(receipt.selection, "full-fallback");
+  assert.notEqual(receipt.selection, "bounded-fallback");
   assert.equal(receipt.readMapSha, f.base);
   // The unknown suite that names nothing, and the known suite that names the file but never read it, are left out.
   assert.deepEqual(receipt.suites, [...Object.keys(NAMING), "test/reader.test.ts", "test/leaf.test.ts", "test/changed.test.ts"].sort());
@@ -139,7 +139,7 @@ test("W1-T12505: a renamed json file still selects the suites that read it at it
   // A rename out of a path no map can speak for keeps the full run.
   const g = fixture(t, (_write, root) => renameSync(join(root, "package.json"), join(root, "settings/package.json")));
   const moved = g.dryRun(() => ({ path: g.map() }));
-  assert.equal(moved.receipt.selection, "full-fallback");
+  assert.equal(moved.receipt.selection, "bounded-fallback");
   assert.match(String(moved.receipt.readMapFallback), /a child tool may read package\.json/);
 
   // Renames that cannot be read leave the map unused.
@@ -157,8 +157,9 @@ test("W1-T12505 criterion 4: a map that cannot speak gives today's selection and
   ];
   for (const [fetched, why] of cases) {
     const { receipt, output } = f.dryRun(fetched);
-    assert.equal(receipt.selection, "full-fallback");
-    assert.equal((receipt.suites as string[]).length, Object.keys({ ...UNKNOWN, ...KNOWN }).length, "every suite, as without a map");
+    assert.equal(receipt.selection, "bounded-fallback");
+    // W1-T12507: without a usable map the author bounds today's full run to the suites whose text names the unit.
+    assert.deepEqual(receipt.suites, ["test/known-namer.test.ts", "test/unknown-path.test.ts"], "the suites naming the unit, as without a map");
     assert.match(String(receipt.readMapFallback), why);
     assert.equal(receipt.readMapSha, undefined);
     assert.match(output, /author read map: not used; /);

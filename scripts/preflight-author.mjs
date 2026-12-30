@@ -5,7 +5,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { affectedSelectionOrFull, buildAffectedSuitesGraph, changedSymbols, fullRunTrigger, isPlanOnlyDiff,
-  planOnlySelectionOrFull, readAffectedSuitesInput, readMapCanNarrow, readPlanOnlyListing, readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
+  planOnlySelectionOrFull, readAffectedSuitesInput, readMapCanNarrow, readMapPathProblem, readMapProblem, readMapReaders, readPlanOnlyListing,
+  readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
 import { authorCiSplit, callerReachableSuites, readAuthorCiContract } from '../src/lib/ci-parity.ts';
 import { authorTestRunnerArgs } from '../src/lib/test-run-timeout.ts';
 import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readMemoryHeadroom,
@@ -210,25 +211,49 @@ export function fittingSubset(suites, manifest, budget, { changed = [], narrow =
   return { ran: ran.sort(), skipped: [...suites].filter((suite) => !kept.has(suite)).sort(), costMs: used };
 }
 
+/** W1-T12507 — the reason the shared selector's `affectedSelectionOrFull` catch gives when it could not read its input. */
+export const SELECTOR_INPUT_UNREADABLE = 'full run: the selector could not read its input — ';
+
+/** The changed paths a full run sets aside: those the selector cannot model or that its reason names; when none is, or
+ *  its input could not be read, every changed path that is not itself a suite, since the selector modelled none of them. */
+function setAsidePaths(changed, known, reasons, unreadable) {
+  const candidates = changed.filter((file) => !known.has(file));
+  if (unreadable !== undefined) return candidates;
+  const named = candidates.filter((file) => fullRunTrigger([file], false) !== undefined ||
+    reasons.some((reason) => reason.startsWith(`full run: ${file} `) || reason.includes(` ${file} is absent `)));
+  return named.length > 0 ? named : candidates;
+}
+
+/** W1-T12507 — the suites main's read map records reading or listing `path`, when that map can speak for it. */
+function mapReadersOf(readMap, path) {
+  if (readMap?.map === undefined || readMapProblem(readMap) !== undefined || readMapPathProblem(readMap.map, path) !== undefined) return [];
+  const { readers, listers } = readMapReaders(readMap.map, path);
+  return [...readers, ...listers.map(({ suite }) => suite)];
+}
+
 /**
- * W1-T9953 — a full fallback is never run whole: CI runs the full suite on every PR anyway, hours sooner.
- * The changed files that force a full run on their own are SET ASIDE; the partial candidate set is the
- * changed tests, the suites reaching a set-aside file through the import/named-path graph, and the
- * selection `select` gives for the modelled rest. Every other suite is CI's full run. A part that cannot be
- * read is named in `unavailable`, never silently empty.
+ * W1-T9953 / W1-T12507 — a full fallback is never run whole, nor listed whole: CI runs the full suite on every PR anyway,
+ * hours sooner. The changed files the selector could not model are SET ASIDE; the bounded set is the changed tests, the
+ * suites that import a set-aside file, name it, or (with a usable read map) read it, the selection `select` gives for the
+ * modelled rest, and main's recent failures. Every other suite is CI's full run. A part that cannot be read is named
+ * in `unavailable`, never silently empty: `unreadable` is the selector's own input error, so the rest cannot be selected.
  */
-export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, select,
-  readInput = (files) => readAffectedSuitesInput(root, files) }) {
+export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, select, reasons = [], unreadable, readMap,
+  mainFailures = [], readInput = (files) => readAffectedSuitesInput(root, files) }) {
   const known = new Set(suites);
-  const setAside = fullRun ? changed.filter((file) => fullRunTrigger([file], false) !== undefined) : [];
+  const setAside = fullRun ? setAsidePaths(changed, known, reasons, unreadable) : [];
   const asideSet = new Set(setAside);
   const changedTests = changed.filter((file) => known.has(file));
-  const unavailable = [];
-  const setAsideReaders = [];
+  const unavailable = unreadable === undefined ? [] : [`selector input could not be read: ${unreadable}`];
+  const setAsideReaders = setAside.flatMap((path) => mapReadersOf(readMap, path)).filter((suite) => known.has(suite));
   if (setAside.length > 0) {
     try {
-      const { importers } = buildAffectedSuitesGraph(readInput(setAside).files, setAside);
-      const seen = new Set(), queue = [...setAside];
+      const { files } = readInput(setAside);
+      const { importers } = buildAffectedSuitesGraph(files, setAside);
+      // A test file whose text names a set-aside path reads it as surely as an importer does.
+      const namers = [...files.keys()].filter((file) => file.startsWith('test/') && !asideSet.has(file) &&
+        setAside.some((path) => files.get(file).includes(path)));
+      const seen = new Set(), queue = [...setAside, ...namers];
       while (queue.length > 0) {
         const file = queue.shift();
         if (seen.has(file)) continue;
@@ -242,7 +267,8 @@ export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, 
   }
   const rest = changed.filter((file) => !asideSet.has(file));
   let modelled = [];
-  if (setAside.length > 0 && rest.length > 0) {
+  // A rest of changed suites alone is the changed tier already: asking the selector again adds nothing.
+  if (setAside.length > 0 && rest.some((file) => !known.has(file)) && unreadable === undefined) {
     try {
       const restSelection = select(rest, range);
       if (restSelection.fullRun) unavailable.push(`modelled rest fell back too: ${restSelection.reasons.join('; ')}`);
@@ -251,10 +277,20 @@ export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, 
       unavailable.push(`modelled rest could not be selected: ${error.message}`);
     }
   }
+  const failing = [...new Set(mainFailures.filter((suite) => known.has(suite)))].sort();
   const tiers = { changed: [...new Set(changedTests)].sort(), setAsideReaders: [...new Set(setAsideReaders)].sort(),
-    modelled: [...new Set(modelled)].sort() };
-  return { setAside, tiers, suites: [...new Set([...tiers.changed, ...tiers.setAsideReaders, ...tiers.modelled])].sort(),
+    modelled: [...new Set(modelled)].sort(), ...(failing.length > 0 ? { mainRecentFailures: failing } : {}) };
+  return { setAside, tiers, suites: [...new Set([...tiers.changed, ...tiers.setAsideReaders, ...tiers.modelled, ...failing])].sort(),
     ...(unavailable.length > 0 ? { unavailable } : {}) };
+}
+
+/** The workload a host admission prices: the Mac's measured full-fallback rows are the static stage and fitted subset a
+ *  bounded fallback runs, so it is priced by them (W1-T12953), never by the 20 GiB reserve an unknown selection keeps. */
+const admittedWorkload = (selection) => (selection === 'bounded-fallback' ? 'full-fallback' : selection);
+
+/** W1-T12507 — the one console line naming what a bounded fallback left to CI, from the receipt's `ciOwns`. */
+export function ciOwnsLine({ paths, suitesLeft }) {
+  return `ci owns: ${paths.length > 0 ? paths.join(', ') : 'no set-aside path'} and the ${suitesLeft} suite(s) this run did not run`;
 }
 
 /** The part of a full fallback's partial set that fits: changed tests, recently red suites, set-aside readers, then
@@ -667,10 +703,9 @@ const nightlyArtifactCache = () => join(tmpdir(), `rmd-author-nightly-${process.
 
 /** W1-T12505 — `file` of the newest `artifact` a successful coverage-nightly run on main uploaded, as `{ path }` in
  *  `cacheDir`, or `{ problem }`: a failure is always named, never thrown. */
-export function fetchNightlyArtifact({ root, artifact, file, spawn = spawnSync, cacheDir = nightlyArtifactCache(),
-  boundMs = NIGHTLY_ARTIFACT_BOUND_MS }) {
-  const deadline = Date.now() + boundMs;
-  const read = (args) => {
+/** One `gh` read through the transport child, given only the time left before `deadline`; past it, nothing starts. */
+function transportReader({ root, spawn, deadline, boundMs }) {
+  return (args) => {
     const left = deadline - Date.now();
     if (left <= NIGHTLY_ARTIFACT_MARGIN_MS) throw new Error(`its ${boundMs} ms bound passed`);
     const opts = { cwd: root, encoding: 'utf8', timeout: left - NIGHTLY_ARTIFACT_MARGIN_MS, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] };
@@ -680,6 +715,11 @@ export function fetchNightlyArtifact({ root, artifact, file, spawn = spawnSync, 
     if (child.status === 0 && !child.error) return child.stdout;
     throw new Error(String(child.error?.message || child.stderr || `ended ${child.signal ?? child.status}`).trim().slice(-300));
   };
+}
+
+export function fetchNightlyArtifact({ root, artifact, file, spawn = spawnSync, cacheDir = nightlyArtifactCache(),
+  boundMs = NIGHTLY_ARTIFACT_BOUND_MS }) {
+  const read = transportReader({ root, spawn, deadline: Date.now() + boundMs, boundMs });
   try {
     const runs = JSON.parse(read(['run', 'list', '--workflow', 'coverage-nightly.yml', '--branch', 'main', '--status', 'success',
       '--limit', '5', '--json', 'databaseId']));
@@ -706,6 +746,60 @@ export function fetchNightlyArtifact({ root, artifact, file, spawn = spawnSync, 
   } catch (error) {
     return { problem: `the nightly ${artifact} artifact could not be fetched: ${error.message}` };
   }
+}
+
+/** BACKSTOP: what reading main's recent CI failures may take in all. Past it the bounded set goes without the rest, and says so. */
+export const MAIN_RECENT_FAILURES_BOUND_MS = 30_000;
+/** How many of main's newest completed ci.yml runs the bounded fallback reads for failures. */
+export const MAIN_RECENT_FAILURE_RUNS = 10;
+/** test-with-retry.mjs names a shard's first-pass failing files on this line (GitHub prefixes a timestamp). */
+const MAIN_FAILED_FILES = /^(?:\S+Z )?FLAKE-RETRY-FILES: retrying \d+ failed file\(s\)(?: uninstrumented)? — (.+)$/;
+
+/**
+ * W1-T12507 — the test files that failed on main's last `runs` completed ci.yml push runs, each with the number of those
+ * runs it failed in, read the way the selector-shadow main reader reads them (src/lib/garden-registry.ts
+ * `selectorShadowMainFailures`): a failed run's failed `ci-shard`/`test-slow-shard` job logs, their FLAKE-RETRY-FILES
+ * line. Every read goes through the GitHub transport inside one `boundMs`. A read that fails keeps what the runs before it
+ * gave and names why in `reason`; it never reads as an empty, healthy main.
+ */
+export function readMainRecentFailures({ root, spawn = spawnSync, boundMs = MAIN_RECENT_FAILURES_BOUND_MS, runs = MAIN_RECENT_FAILURE_RUNS }) {
+  const suites = {};
+  let read = 0;
+  try {
+    const origin = spawn('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8', timeout: 5000, env: authorEnvironment(process.env) });
+    const slug = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(origin?.stdout ?? '').trim());
+    if (origin?.status !== 0 || !slug) throw new Error('origin names no GitHub repository');
+    const repo = `repos/${slug[1]}/${slug[2]}`;
+    const gh = transportReader({ root, spawn, deadline: Date.now() + boundMs, boundMs });
+    const listed = JSON.parse(gh(['api', `${repo}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=30`,
+      '--jq', '[.workflow_runs[] | {id, status, conclusion}]']));
+    if (!Array.isArray(listed)) throw new Error('GitHub returned no workflow-run list');
+    const completed = listed.filter((run) => run?.status === 'completed' && Number.isInteger(run.id) &&
+      !['cancelled', 'skipped'].includes(run.conclusion)).slice(0, runs);
+    for (const run of completed) {
+      if (run.conclusion !== 'success') {
+        const jobs = JSON.parse(gh(['api', `${repo}/actions/runs/${run.id}/jobs?per_page=100`, '--jq', '[.jobs[] | {id, name, conclusion}]']));
+        if (!Array.isArray(jobs)) throw new Error(`GitHub returned no job list for main run ${run.id}`);
+        const files = new Set();
+        for (const job of jobs.filter((j) => j?.conclusion === 'failure' && Number.isInteger(j.id) && /^(?:ci-shard|test-slow-shard) \(/.test(j.name ?? ''))) {
+          for (const line of gh(['api', `${repo}/actions/jobs/${job.id}/logs`]).split(/\r?\n/)) {
+            for (const file of MAIN_FAILED_FILES.exec(line)?.[1].split(', ') ?? []) if (file.trim()) files.add(file.trim());
+          }
+        }
+        for (const file of files) suites[file] = (suites[file] ?? 0) + 1;
+      }
+      read += 1;
+    }
+    return { suites, runs: read };
+  } catch (error) {
+    return { suites, runs: read, reason: `main's recent failures could not be read after ${read} run(s): ${error.message}` };
+  }
+}
+
+/** Main's recent failures for the bounded fallback. A test-runner process never reads GitHub: a suite injects its own. */
+export function mainRecentFailures({ root, testRunner = Boolean(process.env.NODE_TEST_CONTEXT), read = readMainRecentFailures }) {
+  if (testRunner) return { suites: {}, runs: 0, reason: 'the main recent-failure read is off under the test runner' };
+  return read({ root });
 }
 
 /** Main's nightly read map as a cached file. A test-runner process never fetches: a suite that wants a map injects one. */
@@ -745,7 +839,7 @@ export function authorSelection(root, changed, range, spawn = spawnSync, { fetch
   };
   const { paths, readMap } = authorReadMap(root, changed, range, scoped, fetchReadMap);
   const mapped = readMap === undefined ? {} : { readMap };
-  return affectedSelectionOrFull(paths, () => {
+  const selection = affectedSelectionOrFull(paths, () => {
     const diff = scoped('git', ['diff', '-U0', range, '--', 'src', 'scripts', 'bin']);
     if (diff.status !== 0) throw new Error(`git diff -U0 ${range} exited ${diff.status}: ${diff.stderr.trim().slice(0, 200)}`);
     const readFile = (path) => readFileSync(join(root, path), 'utf8');
@@ -755,6 +849,9 @@ export function authorSelection(root, changed, range, spawn = spawnSync, { fetch
     const symbolSuites = symbols.length === 0 ? [] : callerReachableSuites(symbols, root, scoped).suites;
     return readAffectedSuitesInput(root, paths, { symbolSuites, ...mapped });
   });
+  // W1-T12507: a bounded fallback asks the same map for a set-aside path's readers. It is no part of the selection's record.
+  if (readMap !== undefined) Object.defineProperty(selection, 'readMapInput', { value: readMap });
+  return selection;
 }
 
 /** Judge the publication destination, never the local branch name. Unknown is not a pass.
@@ -1093,7 +1190,7 @@ export function npmUnderRunningNode({ execPath = process.execPath, exists = exis
   return { file: execPath, args: [cli], binDir };
 }
 
-export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap,
+export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap, readMainFailures = mainRecentFailures,
   select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
@@ -1323,27 +1420,46 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     const narrow = selection.fullRun ? undefined : selection.narrow;
     receipt.floorSize = selection.fullRun ? null : selection.suites.length;
     receipt.narrowSize = narrow === undefined ? null : narrow.length;
-    receipt.selection = selection.fullRun ? 'full-fallback' : selection.planOnly ? 'plan-only' : narrow?.length ? 'affected-narrow'
-      : selection.suites.length > 0 ? 'affected-floor' : 'full-fallback';
+    // W1-T12507: the selector's full run (or an empty floor) is BOUNDED here, never listed whole; CI keeps the full run.
+    receipt.selection = selection.fullRun ? 'bounded-fallback' : selection.planOnly ? 'plan-only' : narrow?.length ? 'affected-narrow'
+      : selection.suites.length > 0 ? 'affected-floor' : 'bounded-fallback';
     receipt.reasons = selection.reasons;
     // W1-T12505: which read map chose the readers, or why none did.
     if (selection.readMapSha !== undefined) receipt.readMapSha = selection.readMapSha;
     if (selection.readMapFallback !== undefined) receipt.readMapFallback = selection.readMapFallback;
-    if (!selection.fullRun && receipt.selection === 'full-fallback') receipt.reasons = [...selection.reasons, 'empty affected floor: refusing a zero-test green'];
-    receipt.suites = verifiedSuites(root, receipt.selection === 'full-fallback' ? listTestFiles(root)
-      : receipt.selection === 'affected-narrow' ? narrow : selection.suites);
-    // A plan-only selection may name no suite: plan lint is then its whole check, and it says so.
-    if (receipt.suites.length === 0 && receipt.selection !== 'plan-only') throw new Error('no verified test files in the checkout');
+    if (!selection.fullRun && receipt.selection === 'bounded-fallback') receipt.reasons = [...selection.reasons, 'empty affected floor: refusing a zero-test green'];
+    let partial;
+    // The suites this checkout holds: only counted, so the receipt can say how many are CI's.
+    let inventory = 0;
+    if (receipt.selection === 'bounded-fallback') {
+      const known = listTestFiles(root);
+      inventory = known.length;
+      if (inventory === 0) throw new Error('no verified test files in the checkout');
+      const unreadable = selection.fullRun ? selection.reasons.find((reason) => reason.startsWith(SELECTOR_INPUT_UNREADABLE))
+        ?.slice(SELECTOR_INPUT_UNREADABLE.length) : undefined;
+      const failing = readMainFailures({ root });
+      receipt.mainRecentFailures = { runs: failing.runs, listed: Object.keys(failing.suites).length, ...(failing.reason ? { reason: failing.reason } : {}) };
+      partial = fullFallbackPartialSet({ root, changed: receipt.changedFiles, suites: known, fullRun: Boolean(selection.fullRun),
+        range: `${receipt.baseSha}...${receipt.headSha}`, select, reasons: selection.reasons, unreadable,
+        readMap: selection.readMapInput, mainFailures: Object.keys(failing.suites) });
+      partial.mainFailureRuns = failing.suites;
+      const unread = [...(partial.unavailable ?? []), ...(failing.reason ? [failing.reason] : [])];
+      receipt.bounded = { cause: unreadable !== undefined ? 'unreadable-input' : selection.fullRun ? 'unmodelled-path' : 'empty-floor',
+        setAside: partial.setAside, tiers: partial.tiers, ...(unread.length > 0 ? { unreadable: unread } : {}) };
+      if (partial.suites.length === 0) receipt.reasons = [...receipt.reasons, 'empty bounded set: refusing a zero-test green'];
+      receipt.ciOwns = { paths: partial.setAside, suitesLeft: inventory };
+    }
+    receipt.suites = verifiedSuites(root, partial ? partial.suites : receipt.selection === 'affected-narrow' ? narrow : selection.suites);
+    // A plan-only selection may name no suite: plan lint is then its whole check, and it says so. A bounded set
+    // that names none goes on to refuse a zero-test green where its tests would run, as an empty floor always has.
+    if (receipt.suites.length === 0 && !['plan-only', 'bounded-fallback'].includes(receipt.selection)) throw new Error('no verified test files in the checkout');
     if (receipt.readMapSha) console.log(`author read map: ${receipt.readMapSha} chose the suites that read a changed deploy/ or json file`);
     if (receipt.readMapFallback) console.log(`author read map: not used; ${receipt.readMapFallback}`);
     console.log(`author selection: ${receipt.selection}, ${receipt.suites.length} suite(s) (floor ${receipt.floorSize ?? 'full'}, narrow ${receipt.narrowSize ?? 'none'}); head=${receipt.headSha}, base=${receipt.baseSha}`);
-    // W1-T9953: name why, and set aside what forced it; the partial set is all that may run locally.
-    let partial;
-    if (receipt.selection === 'full-fallback') {
-      for (const reason of receipt.reasons) console.log(`full-fallback because: ${reason}`);
-      partial = fullFallbackPartialSet({ root, changed: receipt.changedFiles, suites: receipt.suites,
-        fullRun: Boolean(selection.fullRun), range: `${receipt.baseSha}...${receipt.headSha}`, select });
-      if (partial.unavailable) for (const why of partial.unavailable) console.log(`full-fallback partial set: ${why}`);
+    // W1-T9953: name why, and set aside what forced it; the bounded set is all that may run locally.
+    if (partial) {
+      for (const reason of receipt.reasons) console.log(`bounded-fallback because: ${reason}`);
+      for (const why of receipt.bounded.unreadable ?? []) console.log(`bounded-fallback set: ${why}`);
     }
     // W1-T17921: the suites that recently went red in CI, which an over-budget selection runs early.
     const recentRed = readRecentRedSuites(root);
@@ -1516,7 +1632,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           admitRuntime('before-static', undefined, partial ? partial.suites : receipt.suites);
           // W1-T12166: a reused static stage takes no host capacity and no static admission.
           const staticReused = Boolean(reuseStage('static-preflight'));
-          const staticCapacity = staticReused ? undefined : admitHost('static-preflight', { selection: receipt.selection, workers: 1 });
+          const staticCapacity = staticReused ? undefined : admitHost('static-preflight', { selection: admittedWorkload(receipt.selection), workers: 1 });
           if (staticCapacity) (receipt.hostCapacity ??= []).push(staticCapacity);
           // Its record names a cold tsc's peak; the nested typecheck sees this ancestor's record and inherits it.
           const staticAdmission = staticReused ? { outcome: 'reused', executionAllowed: true, waitedMs: 0, note: 'static-preflight reused', release() {} }
@@ -1570,7 +1686,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               const slotAcquired = slot?.outcome === 'acquired' && testSlotExecutionAllowed(slot);
               // W1-T16665: on a Mac, width is priced in the measured per-worker row over the headroom admission reads, so
               // the stage asks for the workers admission will grant rather than a width it must refuse whole.
-              const testSizing = macTestSizing({ selection: receipt.selection });
+              const testSizing = macTestSizing({ selection: admittedWorkload(receipt.selection) });
               if (testSizing) receipt.macTestSizing = testSizing;
               const hostInputs = (host ?? readHostCapacityInputs)();
               const sized = testSizing?.headroomBytes !== undefined;
@@ -1590,16 +1706,19 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               let notRun = false;
               let partialSentenceAfterRun;
               if (partial) {
-                // Changed tests, then recently red suites, then set-aside readers, then the modelled rest, within the budget.
-                const subset = partialFittingSubset(partial, manifest, budget, { recentRed: recentRed.suites, joining,
+                // Changed tests, then recently red suites (main's recent failures among them), then set-aside readers, then the
+                // modelled rest, within the budget.
+                const reds = { ...recentRed.suites };
+                for (const [suite, runs] of Object.entries(partial.mainFailureRuns ?? {})) reds[suite] = (reds[suite] ?? 0) + runs;
+                const subset = partialFittingSubset(partial, manifest, budget, { recentRed: reds, joining,
                   ...(runtimeProfile ? { meetsDeadline: (files) => runtimeSelectionFit(files, manifest, runtimeProfile, { workers: executionWorkers,
                     admittedWorkers: slot.concurrency, deadline, staticReserveMs: 0 }).fits } : {}) });
                 if (subset.joinRefused) receipt.recentRed.reason = subset.joinRefused;
-                receipt.selectedArm = 'full-fallback';
+                receipt.selectedArm = 'bounded-fallback';
                 receipt.selection = 'over-capacity';
-                const sentence = partialSentence(subset.ran.length, receipt.suites.length, partial.setAside);
+                const sentence = partialSentence(subset.ran.length, inventory, partial.setAside);
                 receipt.partial = { reasons: receipt.reasons, setAside: partial.setAside, tiers: partial.tiers,
-                  planned: subset.ran, ran: [], leftToCi: receipt.suites.length, costMs: subset.costMs,
+                  planned: subset.ran, ran: [], leftToCi: inventory, costMs: subset.costMs,
                   ...(partial.unavailable ? { unavailable: partial.unavailable } : {}) };
                 if (subset.ran.length === 0) {
                   notRun = true;
@@ -1609,11 +1728,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
                   ranSuites = subset.ran;
                   receipt.tiered = { planned: subset.ran, ran: [], skipped: subset.skipped, costMs: subset.costMs };
                   partialSentenceAfterRun = sentence;
-                  console.log(`full-fallback: SELECTED ${subset.ran.length} of ${receipt.suites.length} suite(s); execution pending`);
+                  console.log(`bounded-fallback: SELECTED ${subset.ran.length} of ${receipt.suites.length} bounded suite(s); execution pending`);
                 }
               } else if (!verdict.fits) {
                 const subset = fittingSubset(receipt.suites, manifest, budget, { changed: receipt.changedFiles,
-                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback', recentRed: recentRed.suites, joining });
+                  narrow: narrow ?? [], recentRed: recentRed.suites, joining });
                 receipt.selectedArm = receipt.selection;
                 receipt.selection = 'over-capacity';
                 const inputs = JSON.stringify(verdict.inputs);
@@ -1636,8 +1755,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               // An over-capacity subset is sized by the arm it was cut from: a narrow arm's subset is narrower still.
               // W1-T10947: an explicit bounded profile is priced against the context this slot was bound to.
               // W1-T12953: a full fallback cut to fewer suites is priced by the workers that subset runs.
-              const testCapacity = admitHost('affected-tests', { selection: receipt.selectedArm ?? receipt.selection, workers: executionWorkers,
-                ...(ranSuites.length < receipt.suites.length ? { overCapacitySubset: true } : {}),
+              const testCapacity = admitHost('affected-tests', { selection: admittedWorkload(receipt.selectedArm ?? receipt.selection), workers: executionWorkers,
+                ...(ranSuites.length < (partial ? inventory : receipt.suites.length) ? { overCapacitySubset: true } : {}),
                 ...(values['author-profile'] === undefined ? {} : { boundedProfile: readAuthorProfile(root, values['author-profile']),
                   context: boundContext ? observeContext() : undefined, bound: boundContext }) });
               if (testCapacity) (receipt.hostCapacity ??= []).push(testCapacity);
@@ -1660,7 +1779,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               receipt.recentRed.ran = ranSuites.filter((suite) => recentRed.suites[suite] > 0).length;
               if (receipt.partial) {
                 receipt.partial.ran = [...ranSuites];
-                receipt.partial.leftToCi = receipt.suites.length - ranSuites.length;
+                receipt.partial.leftToCi = inventory - ranSuites.length;
+                receipt.ciOwns.suitesLeft = receipt.partial.leftToCi;
               }
               if (partialSentenceAfterRun) console.log(partialSentenceAfterRun);
               const judge = closeJudgedRun(judged, ranSuites, { status: tests.status ?? 1, root, role: testsName, prefix: 'preflight-author' });
@@ -1727,7 +1847,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     }
     // An over-capacity run is never green: its tests were skipped, or only the subset that fits ran.
     receipt.verdict = values['dry-run'] ? 'not-run' : !receipt.steps.every((step) => step.ok) ? 'failed'
-      : receipt.selection === 'over-capacity' ? 'over-capacity' : 'passed';
+      : ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
   } catch (error) {
     receipt.verdict = error instanceof MacAuthorCapacityRefusal ? 'over-capacity' : 'refused';
     refusedAt = { refusalClass: error.refusalClass ?? 'other', ...(error instanceof MacAuthorCapacityRefusal
@@ -1753,6 +1873,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   }
   // W1-T11914: the one place a caller reads "may I push?"; derived from the verdict just set, never an input to it.
   Object.assign(receipt, authorPushEligibility(receipt));
+  if (receipt.ciOwns) console.log(ciOwnsLine(receipt.ciOwns));
   receipt.durationMs = Date.now() - startedAt;
   receipt.phaseAccounting = accountAuthorPhases(receipt);
   const rowContext = { ...verdictLedger, ...refusedAt,
