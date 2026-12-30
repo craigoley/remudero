@@ -88,7 +88,6 @@
     "clock-signature-signal": "node scripts/clock-signature-ratchet.mjs --no-record",
     "comment-load-ratchet": "node scripts/comment-load-ratchet.mjs",
     "comment-load-signal": "node scripts/comment-load-ratchet.mjs --no-record",
-    "prose-load": "node scripts/prose-load.mjs",
     "comment-load": "node scripts/comment-load-ratchet.mjs --print",
     "console-parity": "node --import tsx scripts/console-parity-ratchet.mjs",
     "write-only-ledger-step": "node scripts/write-only-ledger-step-ratchet.mjs",
