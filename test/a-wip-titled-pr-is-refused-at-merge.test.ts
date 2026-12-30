@@ -23,6 +23,8 @@ test("W1-T6013 criterion 1: test/a-wip-titled-pr-is-refused-at-merge.test.ts", (
     "chore(WIP)!: reload plan",
     "chore(wip): 1.2.3",
     "chore(release): 1.2.3+wip",
+    "chore(wip):1.2.3",
+    "chore(release):1.2.3+wip",
     "fixup!: wip serve plan reload in place",
   ]) {
     const { status, output } = lint(title);
@@ -36,6 +38,7 @@ test("W1-T6013 criterion 1: test/a-wip-titled-pr-is-refused-at-merge.test.ts", (
     "test(wipetest): run wipetest",
     "fix(search): index wipé",
     "chore(release): 1.2.3+wipetest",
+    "chore(release):1.2.3+wipetest",
     "fixup! chore(serve): wip serve plan reload in place",
   ]) {
     const { status, output } = lint(title);
