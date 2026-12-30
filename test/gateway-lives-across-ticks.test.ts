@@ -142,7 +142,7 @@ test("R-24: the daemon builds ONE projection gateway for its whole lifetime, and
           ttlMs: 1_000,
           now: () => clock,
           exec: recordingExec(ticks, () => tick, () => gateway, 1),
-          commitTrailerIndex: () => null,
+          commitTrailerIndex: () => new Map(),
         });
         built.push(gw);
         gateway = gw;
@@ -233,7 +233,7 @@ test("R-24: resetFailureFlags drops a FAILED half with its verdict, and leaves a
     ttlMs: 60_000,
     now: () => 1_700_000_000_000, // FROZEN: nothing below expires by the clock.
     exec: halfCountingExec(argv, () => failing),
-    commitTrailerIndex: () => null,
+    commitTrailerIndex: () => new Map(),
   });
 
   // Pass 1: the open half succeeds, the closed half throws.
@@ -296,7 +296,7 @@ test("R-24: resetFailureFlags on a HEALTHY gateway is a no-op — it performs no
     ttlMs: 60_000,
     now: () => 1_700_000_000_000,
     exec: halfCountingExec(argv, () => "none"),
-    commitTrailerIndex: () => null,
+    commitTrailerIndex: () => new Map(),
   });
 
   gw.listMergedHeadBranches?.();
