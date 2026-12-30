@@ -8079,7 +8079,7 @@ function riskStopFixRead(lines: ReadonlyArray<Record<string, unknown>>, pr: Open
     return { refused: "the head is not on this task's own run branch, so no fix worker may push to it" };
   }
   const spent = riskStopFixSpent(lines, pr, runId);
-  return spent === undefined ? { reasons } : { refused: spent };
+  return spent === undefined ? { reasons: [...(standingRiskStop(lines, pr)?.opinion?.faults ?? []), ...reasons] } : { refused: spent };
 }
 
 /** W1-T18283 — why the PR's one round is used, or `undefined` while it is not. A taken row counts from the moment it is
@@ -8156,6 +8156,8 @@ function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Ope
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
     taskId, stoppedBy: decision.served_model, ...(change === undefined ? {} : { change }),
+    // Low risk, and stopped only because the judge was unsure: no fault is claimed yet that a fix round could act on.
+    ...(decision.verdict === "low" && said === undefined ? { beforeFix: true } : {}),
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
     dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
@@ -8176,11 +8178,11 @@ function nameOverdueStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, un
 }
 
 /** W1-T19179 — start the settlement of this head's standing stop beside the pass. */
-function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): string {
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, beforeFix: boolean): string {
   const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
   if (stop === undefined) return "";
   const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
-  deps.settleStandingStop!(stop, {
+  deps.settleStandingStop!({ ...stop, beforeFix }, {
     readNotes: (taskId) => {
       if (notes === undefined) throw new Error("the task notes are not wired");
       return notes.readNotes(taskId);
@@ -8190,7 +8192,7 @@ function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown
       : fence(pr, pr.headSha, before, async () => { await deps.close(pr, why); }),
   });
   return stop.opinion?.label === "confirmed" ? "; a second company's model confirms the fault, so the task is built again or dropped"
-    : "; a second company's model is asked whether the fault is real";
+    : `; a second company's model is asked whether the fault is real${beforeFix ? ", before a fix round" : ""}`;
 }
 
 /** The share of a risk-judge reason the stall report repeats; the full text stays on its decision row. */
@@ -25460,6 +25462,7 @@ class LaneChildPids extends Set<number> {
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
+  onAbandon?: () => void;
   latePlanClassification?: true;
   // W1-T16971: the mutex key this attempt claimed. A later view can name another one, since a body edit changes the key.
   reviewKey?: string;
@@ -25697,9 +25700,11 @@ export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: num
 
 /** W1-T11340: forget an aborted review that never settled, so a restart drain and the review count stop waiting on it. */
 export function abandonInProcessReview(settled: Promise<void>): void {
+  const review = inFlightReviewRuns.get(settled);
   releaseLaneDecisionLocks(inFlightReviewStops.get(settled)?.signal); // W1-T16241: one it took after its abort
   if (inFlightReviewRuns.has(settled)) reviewLaneTransition(() => inFlightReviewRuns.delete(settled));
   inFlightReviewStops.delete(settled);
+  review?.onAbandon?.();
 }
 
 /** W1-T18594: each review of this process, with every head it holds and when it was admitted. */
@@ -33973,11 +33978,14 @@ async function runSweepPinned(
         const riskStopFixRefused = riskStopFix === undefined ? undefined : "refused" in riskStopFix ? riskStopFix.refused
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
-        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
+        const askBeforeFix = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
+          !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) && standingRiskStop(ledgerLines, pr)?.beforeFix === true;
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askBeforeFix;
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
-          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
+          (askBeforeFix || riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr, askBeforeFix) : "";
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
@@ -37472,7 +37480,7 @@ async function runSweepPinned(
   const workerCount = Math.min(Math.max(poolWidth, codeLane.jobs.some(carriesOver) ? 1 : 0), codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
-    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
+    beforeStart?: SweepDeps["beforeLightReviewStart"], onAbandon?: () => void): Promise<void> => {
     const { pr } = job;
     const phase = (value: string): void => {
       if (!value.startsWith("plan-only:")) {
@@ -37495,6 +37503,7 @@ async function runSweepPinned(
         () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+      onAbandon,
     });
   };
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
@@ -37606,7 +37615,10 @@ async function runSweepPinned(
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
-        }, recheckOrdinaryRoom).finally(phases.done);
+        }, recheckOrdinaryRoom, countReviewSlots ? () => {
+          phases.done();
+          release();
+        } : undefined).finally(phases.done);
         const work = countReviewSlots ? tracked.finally(release) : tracked;
         if (written) {
           await handOffReview(job.index, written, work);
@@ -37919,10 +37931,13 @@ async function runSweepPinned(
       return workerAdmissionHoldReason(deps) ?? stackParentHold(deps, pr).reason;
     };
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
-      const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
+      const read = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
         bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
         checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
+      // The strike handed this conflict to the sweep. Its ended seed can be retried by the conflict gardener.
+      const seed: FixSeedRead | undefined = read?.kind === "held" && read.hold?.site === "rung.strike" &&
+        read.hold.reason === CONFLICT_REPAIR_HANDOFF_REASON ? { kind: "ended", seed: read.seed } : read;
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),
