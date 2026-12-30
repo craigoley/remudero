@@ -962,6 +962,8 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
 /** Whether the arm gate's ledger has this run's post, needed a re-append, or was unreadable. */
 export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
 
+type ReviewLog = (step: string, extra?: Record<string, unknown>) => unknown;
+
 /** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
 export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
 
@@ -1009,7 +1011,7 @@ export function reappendLostReviewPosted(
     decisionDigest: string;
     prUrl: string;
     row: Record<string, unknown>;
-    log: (step: string, extra?: Record<string, unknown>) => void;
+    log: ReviewLog;
     say: (msg: string) => void;
   },
   readLines: (path: string) => ReadonlyArray<Record<string, unknown>> = readLedgerLines,
@@ -1031,15 +1033,16 @@ export function reappendLostReviewPosted(
       l.review_decision_digest === ctx.decisionDigest,
   );
   if (present) return "present";
-  // W1-T15940: both rows land or neither does; a failed write is its own outcome, never a re-append.
+  // Roll back both rows on a throw or an explicit short-write signal from the ledger writer.
   const appended = appendTailSafe(ctx.ledgerPath, () => {
-    ctx.log("review.posted", ctx.row);
-    ctx.log("review.posted_reappended", {
+    if (ctx.log("review.posted", ctx.row) === false) throw new Error("short write of review.posted");
+    const marker = ctx.log("review.posted_reappended", {
       head_sha: ctx.headSha,
       pr_url: ctx.prUrl,
       review_decision_digest: ctx.decisionDigest,
       reason: "this run's review.posted row was not in the ledger the arm gate reads",
     });
+    if (marker === false) throw new Error("short write of review.posted_reappended");
   });
   if (!appended.ok) {
     ctx.say(`remudero-review: re-appending review.posted for ${ctx.headSha.slice(0, 7)} failed (${appended.error}); ` +
@@ -2237,7 +2240,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   settingsFile: string;
   config: Config;
   budgetUsd?: number;
-  log: (step: string, extra?: Record<string, unknown>) => void;
+  log: ReviewLog;
   say: (msg: string) => void;
   account: (r: WorkerResult) => WorkerResult;
   /** false ⇒ deterministic floor only, no LLM spawn (used by the live proofs). */
@@ -4945,6 +4948,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (step === REVIEW_RECORDED_STEP && !whole) {
       throw new Error(`the ${REVIEW_RECORDED_STEP} row was written short to ${ledgerPath}; it may be torn`);
     }
+    return whole;
   };
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   if (!shadow) {

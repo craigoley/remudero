@@ -2534,7 +2534,11 @@ function rotateLedgerLocked(
   const targetBytes = Math.floor(ceilingBytes * LEDGER_SHED_TARGET_SHARE);
   // W1-T19707: at the backstop no hour of room is left, so the droppable rows go once the target is passed.
   const atBackstop = ceilingBytes >= fixedCeilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER;
-  if (keptBytes + tailBytes >= (atBackstop ? targetBytes : ceilingBytes)) {
+  const needsConvergence = keptBytes + tailBytes >= (atBackstop ? targetBytes : ceilingBytes);
+  const coreTargetBytes = Math.floor(fixedCeilingBytes * LEDGER_CORE_TARGET_SHARE);
+  const shedTargetBytes = Math.min(targetBytes, coreTargetBytes);
+  // Safe-to-shed history must leave room at the core target even when measured writes raise the live ceiling.
+  if (keptBytes >= coreTargetBytes || needsConvergence) {
     // Reserve the pointer line, sized for a 6-digit shed_count.
     shedPointerBytes = Buffer.byteLength(
       JSON.stringify({
@@ -2552,12 +2556,12 @@ function rotateLedgerLocked(
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
-      if (keptBytes + tailBytes + shedPointerBytes < targetBytes) break;
+      if (keptBytes + tailBytes + shedPointerBytes < shedTargetBytes) break;
       stillKept.delete(victim);
       keptBytes -= Buffer.byteLength(victim.raw + "\n", "utf8");
       shedCount++;
     }
-    protectedOverLimit = keptBytes + tailBytes + shedPointerBytes >= targetBytes;
+    protectedOverLimit = needsConvergence && keptBytes + tailBytes + shedPointerBytes >= targetBytes;
     keptCandidates = keptCandidates.filter((p) => stillKept.has(p));
     keptLines = keptCandidates.map((p) => p.raw);
   }
@@ -2565,7 +2569,7 @@ function rotateLedgerLocked(
   if (refusedRemedies.length > 0) {
     const survivorsWithRefusals = new Set(keptCandidates);
     const target = protectedOverLimit ? Math.ceil(keptBytes / LEDGER_SHED_TARGET_SHARE)
-      : shedCount > 0 ? targetBytes - shedPointerBytes : ceilingBytes;
+      : shedCount > 0 ? shedTargetBytes - shedPointerBytes : ceilingBytes;
     let spareBytes = target - keptBytes - tailBytes;
     for (const refusal of refusedRemedies.reverse()) {
       const bytes = Buffer.byteLength(refusal.raw, "utf8") + 1;

@@ -229,8 +229,9 @@ export interface RoutingTelemetrySnapshot {
   /** Step-up receipts emitted when the normal worker tier could not finish the work. */
   stepUps: {
     total: number;
-    byStep: Array<{ step: "implement.step_up" | "fix.step_up"; count: number }>;
+    byStep: Array<{ step: StepUpStep; count: number }>;
     byTargetModel: Array<{ model: string; count: number }>;
+    byServedArm: StepUpArm[];
   };
   /** Frontier preference outcomes, including the selected provider/model after a bypass. */
   preferenceOutcomes: Array<{
@@ -794,7 +795,9 @@ type AnalyticsCheckpointState = {
     buckets: Array<Omit<RoutingTelemetryBucketState, "fallbackReasons"> & { fallbackReasons: Array<[string, number]> }>;
     days: RoutingTelemetryDay[];
     /** Optional so checkpoints written before W1-T4062 remain readable. */
-    stepUps?: Array<{ step: "implement.step_up" | "fix.step_up"; model: string; count: number }>;
+    stepUps?: Array<{ step: StepUpStep; model: string; count: number }>;
+    servedStepUps?: StepUpArm[];
+    pendingStepUps?: Array<[string, StepUpStep[]]>;
     /** Optional so checkpoints written before W1-T4062 remain readable. */
     preferenceOutcomes?: Array<{
       preferredProvider: string;
@@ -1000,6 +1003,9 @@ function boundCheckpointState(acc: AnalyticsAccumulator, nowIso: string): void {
   }
 }
 
+type StepUpStep = "implement.step_up" | "fix.step_up";
+type StepUpArm = { step: StepUpStep; provider: string; model: string | null; count: number };
+
 interface RoutingTelemetryAccumulator {
   folded: FoldedRouting;
   taskTypesByRun: Map<string, string>;
@@ -1024,7 +1030,9 @@ interface RoutingTelemetryAccumulator {
   pendingTerminalsByAssignmentId: Map<string, Readonly<RoutingTerminalReceipt>>;
   bucketsByKey: Map<string, RoutingTelemetryBucketState>;
   daysByDay: Map<string, RoutingTelemetryDay>;
-  stepUpsByKey: Map<string, { step: "implement.step_up" | "fix.step_up"; model: string; count: number }>;
+  stepUpsByKey: Map<string, { step: StepUpStep; model: string; count: number }>;
+  servedStepUpsByArm: Map<string, StepUpArm>;
+  pendingStepUpsByRun: Map<string, StepUpStep[]>;
   preferenceOutcomesByKey: Map<
     string,
     {
@@ -1062,6 +1070,8 @@ function routingTelemetryAccumulator(): RoutingTelemetryAccumulator {
     bucketsByKey: new Map(),
     daysByDay: new Map(),
     stepUpsByKey: new Map(),
+    servedStepUpsByArm: new Map(),
+    pendingStepUpsByRun: new Map(),
     preferenceOutcomesByKey: new Map(),
   };
 }
@@ -1531,6 +1541,12 @@ function accumulateRoutingDecision(acc: RoutingTelemetryAccumulator, assignment:
 function accumulateStepUp(acc: RoutingTelemetryAccumulator, line: Record<string, unknown>): void {
   if (line.step !== "implement.step_up" && line.step !== "fix.step_up") return;
   const step = line.step;
+  const runId = str(line.run_id);
+  if (runId) {
+    const pending = acc.pendingStepUpsByRun.get(runId);
+    if (pending) pending.push(step);
+    else acc.pendingStepUpsByRun.set(runId, [step]);
+  }
   const model = str(line.to) ?? "unreported";
   const key = `${step}\0${model}`;
   const current = acc.stepUpsByKey.get(key);
@@ -1539,6 +1555,20 @@ function accumulateStepUp(acc: RoutingTelemetryAccumulator, line: Record<string,
     return;
   }
   acc.stepUpsByKey.set(key, { step, model, count: 1 });
+}
+
+function servePendingStepUps(acc: RoutingTelemetryAccumulator, assignment: RoutingAssignment): void {
+  const { runId, provider, selectedModel: model } = assignment;
+  if (!runId) return;
+  const pending = acc.pendingStepUpsByRun.get(runId);
+  if (!pending) return;
+  acc.pendingStepUpsByRun.delete(runId);
+  for (const step of pending) {
+    const key = [step, provider, model].join("\0");
+    const current = acc.servedStepUpsByArm.get(key);
+    if (current) current.count += 1;
+    else acc.servedStepUpsByArm.set(key, { step, provider, model, count: 1 });
+  }
 }
 
 function routingTerminalReceipt(line: Record<string, unknown>): RoutingTerminalReceipt {
@@ -1645,6 +1675,7 @@ function accumulateRoutingTelemetryLine(acc: RoutingTelemetryAccumulator, line: 
 
   const assignment = routingAssignmentFromLine(acc, line);
   if (assignment) {
+    servePendingStepUps(acc, assignment);
     if (acc.assignmentsById.has(assignment.id)) {
       acc.benchmarkCounters.duplicateAssignmentRows += 1;
       return;
@@ -1706,6 +1737,16 @@ function accumulateRoutingTelemetryLine(acc: RoutingTelemetryAccumulator, line: 
 
 function snapshotRoutingTelemetry(acc: RoutingTelemetryAccumulator): RoutingTelemetrySnapshot {
   const stepUps = [...acc.stepUpsByKey.values()];
+  const byStep = [...new Set(stepUps.map((row) => row.step))]
+    .map((step) => ({ step, count: stepUps.filter((row) => row.step === step).reduce((total, row) => total + row.count, 0) }))
+    .sort((left, right) => left.step.localeCompare(right.step));
+  const byServedArm = [...acc.servedStepUpsByArm.values()].map((arm) => ({ ...arm }));
+  for (const { step, count } of byStep) {
+    const served = byServedArm.filter((arm) => arm.step === step).reduce((total, arm) => total + arm.count, 0);
+    if (served < count) byServedArm.push({ step, provider: "unserved", model: null, count: count - served });
+  }
+  byServedArm.sort((left, right) => left.step.localeCompare(right.step) || left.provider.localeCompare(right.provider)
+    || (left.model ?? "").localeCompare(right.model ?? ""));
   return {
     version: "routing-v1",
     evidenceState: acc.assignmentsById.size + acc.folded.assignments > 0 ? "observed" : "not-collected-in-retained-ledger",
@@ -1724,12 +1765,11 @@ function snapshotRoutingTelemetry(acc: RoutingTelemetryAccumulator): RoutingTele
     daily: [...acc.daysByDay.values()].sort((left, right) => left.day.localeCompare(right.day)).slice(-30),
     stepUps: {
       total: stepUps.reduce((total, row) => total + row.count, 0),
-      byStep: [...new Set(stepUps.map((row) => row.step))]
-        .map((step) => ({ step, count: stepUps.filter((row) => row.step === step).reduce((total, row) => total + row.count, 0) }))
-        .sort((left, right) => left.step.localeCompare(right.step)),
+      byStep,
       byTargetModel: [...new Set(stepUps.map((row) => row.model))]
         .map((model) => ({ model, count: stepUps.filter((row) => row.model === model).reduce((total, row) => total + row.count, 0) }))
         .sort((left, right) => right.count - left.count || left.model.localeCompare(right.model)),
+      byServedArm,
     },
     preferenceOutcomes: [...acc.preferenceOutcomesByKey.values()].sort(
       (left, right) => right.count - left.count || left.preferredProvider.localeCompare(right.preferredProvider) || left.selectedModel.localeCompare(right.selectedModel),
@@ -2284,6 +2324,9 @@ function resumeRefusal(prior: AnalyticsResumePoint | undefined, current: Analyti
   if (Array.isArray(terminals) && terminals.some((entry) => Array.isArray(entry) && typeof entry[1]?.endedBeforeWorker !== "boolean")) {
     return "checkpoint-predates-ended-before-worker";
   }
+  if (!Array.isArray(state.routingTelemetry.servedStepUps) || !Array.isArray(state.routingTelemetry.pendingStepUps)) {
+    return "checkpoint-predates-step-up-attribution";
+  }
   if (current === undefined) return "source-unreadable";
   const last = prior.source.lastArchive;
   const liveMalformed = state.routingTelemetry.malformedSources.some(([, finding]) => finding.form === "live");
@@ -2328,6 +2371,8 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
       })),
       days: [...acc.routingTelemetry.daysByDay.values()].map((day) => ({ ...day })),
       stepUps: [...acc.routingTelemetry.stepUpsByKey.values()].map((row) => ({ ...row })),
+      servedStepUps: [...acc.routingTelemetry.servedStepUpsByArm.values()].map((row) => ({ ...row })),
+      pendingStepUps: [...acc.routingTelemetry.pendingStepUpsByRun].map(([runId, steps]) => [runId, [...steps]]),
       preferenceOutcomes: [...acc.routingTelemetry.preferenceOutcomesByKey.values()].map((row) => ({ ...row })),
     },
     operatorAgentRows: { memory: acc.operatorAgentRows.memory.map((row) => ({ ...row })) },
@@ -2395,6 +2440,12 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   }
   for (const row of state.routingTelemetry.stepUps ?? []) {
     acc.routingTelemetry.stepUpsByKey.set(`${row.step}\0${row.model}`, { ...row });
+  }
+  for (const row of state.routingTelemetry.servedStepUps ?? []) {
+    acc.routingTelemetry.servedStepUpsByArm.set([row.step, row.provider, row.model].join("\0"), { ...row });
+  }
+  for (const [runId, steps] of state.routingTelemetry.pendingStepUps ?? []) {
+    acc.routingTelemetry.pendingStepUpsByRun.set(runId, [...steps]);
   }
   for (const row of state.routingTelemetry.preferenceOutcomes ?? []) {
     const key = [row.preferredProvider, row.selectedProvider, row.selectedModel, row.outcome, row.reason ?? ""].join("\0");
@@ -2962,12 +3013,15 @@ function freezeAnalyticsSnapshot(value: AnalyticsSnapshot): AnalyticsSnapshot {
   }
   // Additive W1-T4062 fields: checkpoints written before this projection existed remain valid
   // and receive an explicit empty projection rather than failing cache boot.
-  value.routingTelemetry.stepUps ??= { total: 0, byStep: [], byTargetModel: [] };
+  value.routingTelemetry.stepUps ??= { total: 0, byStep: [], byTargetModel: [], byServedArm: [] };
+  value.routingTelemetry.stepUps.byServedArm ??= [];
   value.routingTelemetry.preferenceOutcomes ??= [];
   for (const row of value.routingTelemetry.stepUps.byStep) Object.freeze(row);
   for (const row of value.routingTelemetry.stepUps.byTargetModel) Object.freeze(row);
   Object.freeze(value.routingTelemetry.stepUps.byStep);
   Object.freeze(value.routingTelemetry.stepUps.byTargetModel);
+  for (const row of value.routingTelemetry.stepUps.byServedArm) Object.freeze(row);
+  Object.freeze(value.routingTelemetry.stepUps.byServedArm);
   Object.freeze(value.routingTelemetry.stepUps);
   for (const row of value.routingTelemetry.preferenceOutcomes) Object.freeze(row);
   Object.freeze(value.routingTelemetry.preferenceOutcomes);
@@ -3024,7 +3078,7 @@ export function coldAnalyticsSnapshot(): AnalyticsSnapshot {
       assignmentsWithoutTerminalResult: 0,
       buckets: [],
       daily: [],
-      stepUps: { total: 0, byStep: [], byTargetModel: [] },
+      stepUps: { total: 0, byStep: [], byTargetModel: [], byServedArm: [] },
       preferenceOutcomes: [],
     },
     benchmarkEvidence: unavailableBenchmarkEvidence("no-ledger-union-refresh-yet"),
