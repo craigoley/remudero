@@ -1157,6 +1157,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T12114: `rmd pr-owner-recover` (stale-fix-dispatch-recovery-apply.ts) reads both back.
   "pr_owner.recovery_authorized",
   "pr_owner.recovery_receipt",
+  "review.finding_routed", // Next-action ownership and follow-up harvest.
   "review.finding", // W1-T5019: verifiedReviewFindingsForFix (run-task.ts) feeds repair prompts.
   // W1-T14448: createPlanTaskMover (plan-task-move-janitor.ts) seeds its awaited step PR from the newest
   // janitor_step row; stand-down and plan.move.step rows say why no step runs. Literals avoid an import cycle.

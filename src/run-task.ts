@@ -12526,7 +12526,7 @@ export function ledgerCorpusFiles(stateDir: string): LedgerCorpusEntry[] {
 /** W1-T1013: the `report.followups` / `followup.harvested` / `followup.deduped` lines — the three steps {@link "./lib/retro.js".mineFollowups} reads —
  * matched by {@link resolveLedgerUnion}'s pattern vocabulary. Kept narrow (not "the whole ledger") on purpose: `retroCommand` hands this string ONLY to the
  * follow-up harvest, never to `buildGather`'s marker-scoped miners, so a wide pattern here would waste memory unioning lines nothing downstream reads. */
-const FOLLOWUP_LEDGER_STEP_PATTERN = '"step":"report\\.followups"|"step":"followup\\.harvested"|"step":"followup\\.deduped"';
+const FOLLOWUP_LEDGER_STEP_PATTERN = '"step":"review\\.finding_routed"|"step":"report\\.followups"|"step":"followup\\.harvested"|"step":"followup\\.deduped"';
 
 /** W1-T2833 correctness floor. The production corpus's measured maximum report-to-harvest lag was
  * 17.2 days; 30 days preserves that tail with ~1.7x margin while bounding rotation opens once
@@ -22748,6 +22748,7 @@ async function retroCommand(
     priorGuardZeroStreak: marker?.guard_zero_streak,
     openTaskClasses,
     openTitles: [...openTaskTitles, ...openProposalLines],
+    planOrigins: "plan" in gatherPlanRead ? gatherPlanRead.plan?.tasks.map(task => ({ id: task.id, origin: task.origin })) : undefined,
     mounts: mountsTable,
     // W1-T2642: the plan-coherence census's REAL bytes, read here (buildGather stays fs-free) so
     // the rung answers the fourteen-cycle monolith-vs-shard question by MEASUREMENT on every
