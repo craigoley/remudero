@@ -36,8 +36,8 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
+  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, neededReviewerCalls, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -736,10 +736,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "pr.identity_trailer.refused", // W1-T19149: a hold is re-recorded only when its kind changes; rotated away, it repeats.
   "pr.stuck", // W1-T5900: runSweep dedupes a stalled stage across passes and rotation.
   "pr.stuck.resolved", // Retain its resolution so rotation cannot resolve the same stage again.
-  "pr.recovery.opened", // The shadow reconciler folds the opening and receipts to deduplicate transitions.
-  "pr.recovery.acted",
-  "pr.recovery.woke",
-  "pr.recovery.terminal",
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
@@ -1038,6 +1034,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // PR-21708: the record-only run receipt (review-record.ts REVIEW_RECORDED_STEP), which alone tells apart
   // unmarked judge rows from comparison shadows.
   "review.recorded",
+  REVIEW_PROVIDER_SEED_STEP,
   // reviewerDurationTail fits stops and a record-only judge's shadow-named calls and stops too (reviewer-duration-tail.ts).
   "review.reviewer.tail_stopped",
   "shadow.review.reviewer",
@@ -1275,7 +1272,7 @@ function isHealthOrDeployStep(step: string): boolean {
 
 /** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
 export function retainedStepEnd(step: string): CarriedStepEnd | undefined {
-  return carriedStepEnd(step, (s) => AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
+  return carriedStepEnd(step, (s) => s === RISK_RECORDED_STEP || AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
 }
 
 /** How far back a health-bounded step survives rotation: well beyond deployer.ts's 45s health window, while
@@ -2460,6 +2457,11 @@ function rotateLedgerLocked(
       capped.push(p);
       continue;
     }
+    // W1-T20045: a ruling for the record that outcomeNeeds no longer asks for: its live readers look back RISK_RECORD_WINDOW_MS, as that test does.
+    if (p.step === RISK_RECORDED_STEP) {
+      archivedLineCount++;
+      continue;
+    }
     // W1-T19708: a comparison shadow's call: reviewerDurationTail never counts it, and its other readers take the archives.
     if (p.step === "shadow.review.reviewer" && p.json !== undefined && p.json.record_only !== true && !recordedRuns.has(String(p.json.run_id))) {
       archivedLineCount++;
@@ -2491,8 +2493,15 @@ function rotateLedgerLocked(
     if (!key.startsWith("shadow.review.reviewer") || !key.endsWith("judged")) continue;
     for (const p of group) if (p.json?.record_only !== true && typeof p.json?.run_id === "string") legacyJudgeRuns.add(p.json.run_id);
   }
+  const reviewerCalls = neededReviewerCalls(candidates, MAX_RETAINED_LINES_PER_STEP);
   for (const [key, group] of byStep.entries()) {
     const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key.split(MODEL_QUOTA_SEPARATOR)[0]!;
+    if (step === "review.reviewer" && reviewerCalls) {
+      const needed = group.filter((p) => reviewerCalls.has(p));
+      archivedLineCount += group.length - needed.length;
+      capped.push(...needed);
+      continue;
+    }
     if (
       step === "sweep.disposed" ||
       step === SWEEP_OPEN_PRS_STEP ||

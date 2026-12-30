@@ -41,6 +41,8 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "scripts/box-cost-report.ts", site: "boxCostReport", cold: "refuses",
+    reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
   { file: "src/lib/now-view.ts", site: "rotationRecords", cold: "full-history",
     reason: "reads recurrence rows since the earliest active snooze from local archives without checking coldExcluded" },
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
@@ -71,6 +73,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "the projector forgets an archive that leaves the listing, so a move would drop its rows" },
   { file: "src/lib/plan-gardener.ts", site: "record", cold: "refuses",
     reason: "onColdExcluded holds the census, so the day is not recorded" },
+  { file: "src/lib/plain-language-gardener.ts", site: "readSessions", cold: "full-history",
+    reason: "counts 30 days of worker.assignment rows with no cold check, so a moved archive lowers the count" },
   { file: "src/lib/progress-watchdog-drain-memo.ts", site: "nowMs", cold: "full-history",
     reason: "progress watchdog: reads every archive for drain rows, with no cold check" },
   { file: "src/lib/review.ts", site: "priorPostedReviewRow", cold: "full-history",

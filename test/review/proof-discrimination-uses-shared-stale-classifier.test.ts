@@ -88,7 +88,7 @@ test("W1-T15936 criterion 1: the real shared rule, over a real base and head, na
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "base");
   const base = repo.git("rev-parse", "HEAD");
-  put(repo.dir, "src/new.ts", "const other = 1; // marker-added\n");
+  put(repo.dir, 'src/new.ts', 'const markerAdded = "marker-added"; // marker-added\n');
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "head");
 

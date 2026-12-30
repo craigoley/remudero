@@ -35,6 +35,6 @@
 # W1-T19894 and W1-T19918 say their declared files do not hold the production producer they must change.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
-status: open
-falsifier: 'grep: deliverableOutsideFiles in src/lib/task-linter.ts'
+status: adopted
+falsifier: 'grep: createdPathUndeclaredViolations in src/lib/task-linter.ts'
 source: 'R124 mint; DEBT (22)'

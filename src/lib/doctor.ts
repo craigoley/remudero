@@ -178,8 +178,14 @@ export function judgeMemory(availableBytes: number | undefined, totalBytes: numb
  *  passes this host's own observed dispatch cadence plus a derivation string, so the printed
  *  threshold explains itself. A non-empty pool sitting past that bound renders identically to a
  *  healthy queue in `rmd status`, which is the defect this catches. */
-export function judgeDispatchStall(candidateCount: number, sinceMs: number | undefined, boundMs: number | undefined, boundDerivation?: string): Check {
+export function judgeDispatchStall(candidateCount: number, sinceMs: number | undefined, boundMs: number | undefined, boundDerivation?: string, unknownReason?: string): Check {
   const threshold = boundMs === undefined ? "no observed cadence yet" : `<= ${humanMs(boundMs)}${boundDerivation ? ` (${boundDerivation})` : ""}`;
+  if (unknownReason !== undefined) {
+    return {
+      name: "dispatch-stall", verdict: "WARN", measured: `eligible pool UNKNOWN — ${unknownReason}`, threshold,
+      detail: "Eligibility could not be measured; do not read this as an empty queue.",
+    };
+  }
   if (candidateCount === 0) {
     return { name: "dispatch-stall", verdict: "OK", measured: "0 eligible candidate(s)", threshold };
   }
@@ -909,6 +915,7 @@ export interface DoctorInputs {
   ledgerLines: ReadonlyArray<Record<string, unknown>>;
   captureSurfaceFires?: ReadonlyArray<Record<string, unknown>>;
   candidateCount: number;
+  candidatesUnknownReason?: string;
   dispatchSinceMs?: number;
   dispatchBoundMs?: number;
   dispatchBoundDerivation?: string;
@@ -1313,7 +1320,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
   const fresh = inputs.hostPieces !== undefined && isNewMachine(inputs) ? judgeNewMachine(ledgerFreshness, inputs.hostPieces) : undefined;
   const checks: Check[] = [
     fresh?.ledger ?? ledgerFreshness,
-    judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation),
+    judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation, inputs.candidatesUnknownReason),
     judgeRepairStall(inputs.repairDisposedCount ?? 0, inputs.repairDispatchSinceMs, inputs.repairDispatchBoundMs, inputs.repairDispatchBoundDerivation),
     judgeDispatchStarvation(readCurrentRunAlivePhases(inputs.ledgerLines)),
     judgeTickStep(stuckTickStep(inputs.ledgerLines, inputs.nowMs, ledger.boundMs)),
