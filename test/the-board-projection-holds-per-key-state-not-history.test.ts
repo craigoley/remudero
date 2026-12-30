@@ -914,6 +914,34 @@ test("W1-T19899 criterion 3: a check that repairs a fact during a cold fold prev
   assert.equal(fresh.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "none");
 });
 
+test("W1-T19899 criterion 3: taskless removed facts are classified by the saved board's readers", (t) => {
+  const w = world(t);
+  const unretained = duplicateFact(w, "automerge.hold_released");
+  const first = resuming(w);
+  drain(first.board);
+  healBoardFacts(w, unretained);
+  const next = resuming(w);
+  const cold = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(cold.caughtUp, true);
+  assert.equal(cold.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n));
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved",
+    "the released hold dirties the cross task answer even without a task id");
+
+});
+
+test("W1-T19899 criterion 3: a failed resume watch reports unreadable and cold-loads", (t) => {
+  const w = world(t);
+  const saved = resuming(w);
+  drain(saved.board);
+  w.db.exec("DROP TABLE board_resume_guard; CREATE VIEW board_resume_guard AS SELECT 1 AS id, 0 AS revision, 0 AS invalid");
+  const next = resuming(w);
+  const update = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(update.caughtUp, true);
+  assert.equal(update.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), "the failed watch reads the store in full");
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "unreadable");
+  assert.match(String(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.error), /board_resume_guard/);
+});
+
 test("W1-T18931 criterion 1: a kept row holds its readers' fields only, and the week's rules hold no run placeholder", (t) => {
   const w = world(t);
   // Two runs of one task that no reader's newest row needs: only their placeholders speak for them this week.
