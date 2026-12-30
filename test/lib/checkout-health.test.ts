@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { readCheckoutHealth } from "#src/lib/checkout-health.js";
 import { doctorCommand } from "#src/lib/report-commands.js";
 import type { Check } from "#src/lib/doctor.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
@@ -174,4 +178,124 @@ exec "${native}" "$@"
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
   }
+});
+
+function isolatedCheckoutRoot(t: TestContext): string {
+  const root = realpathSync(ownedFixtureDir(t, "checkout-health").dir);
+  t.mock.method(os, "homedir", () => root);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return root;
+}
+
+function denied(path: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`cannot read ${path}`), { code: "EACCES", path });
+}
+
+test("Mac discovery reports an eligible Developer checkout and continues past unreadable scan directories", (t) => {
+  const root = isolatedCheckoutRoot(t);
+  t.mock.property(process, "platform", "darwin");
+  const developer = join(root, "Developer");
+  const eligible = join(developer, "remudero-operator");
+  const unrelated = join(developer, "another-project");
+  const unreadable = join(root, "worktrees", "unreadable");
+  const hidden = join(unreadable, "hidden-checkout");
+  const managed = join(root, "worktrees", "managed");
+  mkdirSync(developer);
+  mkdirSync(unreadable, { recursive: true });
+  const { clone } = originWithClone(eligible, { scope: t, seed: { "tracked.txt": "base" } });
+  for (const path of [unrelated, hidden, managed]) clone.git("clone", "-q", eligible, path);
+  for (const path of [eligible, unrelated, hidden, managed]) unlinkSync(join(path, ".git", "index"));
+
+  const openDirectory = fs.opendirSync;
+  const inaccessible = new Set([unreadable]);
+  t.mock.method(fs, "opendirSync", (path: string) => {
+    if (inaccessible.has(path)) throw denied(path);
+    return openDirectory(path);
+  });
+  syncBuiltinESMExports();
+
+  const measurements = () => readCheckoutHealth(root, root, NOW).map((finding) => finding.measured).sort();
+  const missing = (path: string) => `${path}: ${join(path, ".git", "index")} is missing with a populated HEAD`;
+  assert.deepEqual(measurements(), [missing(eligible), missing(managed)]);
+  inaccessible.add(developer);
+  assert.deepEqual(measurements(), [missing(managed)]);
+});
+
+test("alternate warnings distinguish an unreadable store from unverified ownership", (t) => {
+  const root = isolatedCheckoutRoot(t);
+  const repo = gitRepo({ scope: t });
+  const objects = join(realpathSync(repo.dir), ".git", "objects");
+  const alternates = join(objects, "info", "alternates");
+  const blockedStore = join(root, "inaccessible");
+  const unverifiedOwner = join(root, "unverified");
+  const unverifiedStore = join(unverifiedOwner, "objects");
+  const approvedStore = join(root, "approved");
+  for (const path of [blockedStore, unverifiedStore, approvedStore]) mkdirSync(path, { recursive: true });
+  writeFileSync(alternates, `${blockedStore}\n${unverifiedStore}\n${approvedStore}\n`);
+
+  const access = fs.accessSync;
+  const stat = fs.statSync;
+  t.mock.method(fs, "accessSync", (path: fs.PathLike, mode?: number) => {
+    if (path === blockedStore) throw denied(blockedStore);
+    access(path, mode);
+  });
+  t.mock.method(fs, "statSync", (...args: Parameters<typeof fs.statSync>) => {
+    if (args[0] === unverifiedOwner) throw denied(unverifiedOwner);
+    return stat(...args);
+  });
+  syncBuiltinESMExports();
+
+  const prefix = `${realpathSync(repo.dir)}: ${alternates} points to `;
+  assert.deepEqual(readCheckoutHealth(repo.dir, root, NOW).map((finding) => finding.measured), [
+    `${prefix}${blockedStore} (unreadable object directory)`,
+    `${prefix}${unverifiedStore} outside the approved owner boundary`,
+  ]);
+});
+
+test("checkout inspection skips a refused git directory and propagates an unexpected pinning throw", (t) => {
+  const root = isolatedCheckoutRoot(t);
+  const worktrees = join(root, "worktrees");
+  const malformed = join(worktrees, "malformed");
+  mkdirSync(malformed, { recursive: true });
+  const marker = join(malformed, ".git");
+  writeFileSync(marker, "not a gitdir pointer\n");
+  const { clone } = originWithClone(join(worktrees, "valid"), { scope: t, seed: { "tracked.txt": "base" } });
+  const index = join(clone.dir, ".git", "index");
+  unlinkSync(index);
+  assert.deepEqual(readCheckoutHealth(root, root, NOW).map((finding) => finding.measured), [
+    `${clone.dir}: ${index} is missing with a populated HEAD`,
+  ]);
+
+  const { dev, ino } = lstatSync(marker);
+  const stat = fs.fstatSync;
+  const unexpected = Symbol("unexpected pinning failure");
+  t.mock.method(fs, "fstatSync", (fd: number) => {
+    const result = stat(fd);
+    if (result.dev === dev && result.ino === ino) throw unexpected;
+    return result;
+  });
+  syncBuiltinESMExports();
+  assert.throws(() => readCheckoutHealth(root, root, NOW), (error) => error === unexpected);
+});
+
+test("the disposable update probe honors a linked worktree's sparse checkout rules", (t) => {
+  const root = isolatedCheckoutRoot(t);
+  const { clone } = originWithClone(join(root, "upstream"), { scope: t, seed: { "tracked.txt": "base" } });
+  const worktree = clone.addWorktree(join(root, "operator"), "operator");
+  writeFileSync(join(clone.dir, "incoming.txt"), "upstream addition");
+  clone.git("add", "incoming.txt");
+  clone.git("update-ref", TRACKING, commitAt(clone, "2026-01-31T12:00:00Z"));
+  writeFileSync(join(worktree.dir, "incoming.txt"), "local work");
+
+  const blocked = () => readCheckoutHealth(worktree.dir, root, NOW).filter((finding) => finding.name === "checkout-update-blocked");
+  assert.equal(blocked().length, 1);
+  assert.match(blocked()[0]!.measured, /predicted overwrite conflict.*incoming\.txt/);
+  worktree.git("sparse-checkout", "set", "--no-cone", "/tracked.txt");
+  const before = snapshot(root);
+  assert.deepEqual(blocked(), []);
+  assert.deepEqual(snapshot(root), before);
 });
