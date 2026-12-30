@@ -50,7 +50,6 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
-  "review.finding_routed", // Open-PR fix/replay receipts; retro ownership and harvest also read the archives.
   "fix.remedy_path_execution", // W1-T10955: both of its readers take the archives too.
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
   "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
@@ -68,6 +67,12 @@ const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 
 /** W1-T5318: one row per closed PR, merged or not, written by the sweep from GitHub's own closed state. */
 export const PR_TERMINAL_STEP = "pr.terminal";
+
+/**
+ * W1-T11888: a finding's next action, always written with its `pr_url`, so only that url ends it. The fix prompt asks for an
+ * open (or closed, then reopened) pull request's routes; the retro's ownership and harvest read the archives too.
+ */
+const FINDING_ROUTED_STEP = "review.finding_routed";
 
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
@@ -140,7 +145,8 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
 export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
 
 /** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
-const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff"]);
+const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
+  FINDING_ROUTED_STEP]);
 
 /**
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
@@ -347,6 +353,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
   const carried = rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
+    if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
     if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);
