@@ -26,7 +26,7 @@ import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
+import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, gardenPassDue, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
@@ -35,6 +35,7 @@ import { FLEET_STANDARD_FAILED_STEP, fleetStandardDue, runFleetStandardPass, typ
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
+import { plainLanguageGardenSpec, PROSE_LOAD_SCRIPT, runPlainLanguageGarden } from "./plain-language-gardener.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, ISSUE_REVALIDATION_MIN_INTERVAL_MS, runIssueRevalidationGarden, type IssueRevalidationPolicy, type IssueRevalidationPorts,
 } from "./issue-revalidation-garden.js";
@@ -1285,6 +1286,8 @@ export function flowGardenPass(
   const minutes = io.shadow ? undefined : io.minutes;
   const standard = io.shadow || io.standard === undefined ? undefined
     : { ...io.standard, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args: string[]) => ghJsonAsync(args)) };
+  // W1-T12044: the self pass also hosts the daily plain-language garden, on the flow checkout, whose every land is a new task file.
+  const plain = io.shadow || !existsSync(join(d.repoRoot, PROSE_LOAD_SCRIPT)) ? undefined : plainLanguageGardenSpec(d, { mintTaskId });
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1300,6 +1303,13 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (plain !== undefined) {
+      try {
+        await runPlainLanguageGarden(plain, d);
+      } catch (e) {
+        d.log(`${plain.name}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (standard !== undefined && fleetStandardDue(standard, d.clock)) {
       try {
         await runFleetStandardPass(standard);
@@ -1314,7 +1324,7 @@ export function flowGardenPass(
       d.log(ACTIONS_MINUTES_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
     }
   };
-  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
+  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) || (plain !== undefined && gardenPassDue(plain, d)) ||
     (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) || (standard !== undefined && fleetStandardDue(standard, d.clock)) });
 }
 
