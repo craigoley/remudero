@@ -1,9 +1,12 @@
 // W1-T16370, W1-T19364: each measurement-cadence fire replays a few recent failed-review cases with no case row, and files a
 // proposal when the paired readout is significant. The replay entry and the ledger are real; its workers are fakes.
 import assert from "node:assert/strict";
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { FIXTURE_CONFIG_PATH_SEGMENTS, type Config } from "#src/lib/config.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
@@ -13,13 +16,13 @@ import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import {
-  measurementCadenceChildMain, measurementThenFixLineage, noteMeasurementCadencePhase, readMeasurementCadenceCompletions,
+  MEASUREMENT_CADENCE_CHILD_CONFIG_ENV, MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildMain, noteMeasurementCadencePhase, readMeasurementCadenceCompletions,
   runFixLineageCadence, type MeasurementCadenceRunResult,
 } from "#src/lib/measurement-cadence.js";
 import { resolveProducerIdentity } from "#src/lib/producer-identity.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import { withTempDir } from "#src/lib/tmp.js";
-import { fixLineageCadencePorts } from "#src/measurement-cadence-child.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const NOW = Date.now();
@@ -485,15 +488,17 @@ function childRun(dir: string) {
     noteMeasurementCadencePhase("spend_per_merged");
     return { knowledge: { status: "measured" } } as unknown as MeasurementCadenceRunResult;
   });
-  return { runId, measure, state: () => JSON.parse(readFileSync(statePath, "utf8")) as { status: string; result?: { knowledge?: unknown } } };
+  return { runId, statePath, measure, state: () => JSON.parse(readFileSync(statePath, "utf8")) as { status: string; result?: { knowledge?: unknown } } };
 }
 
 test("W1-T19365 criterion 1: the run's result is recorded before the replay starts, and a replay that dies leaves it", async () => {
+  const { recordFixLineageReplay } = await import("#src/lib/measurement-cadence.js");
   await withTempDir("t19365", async dir => {
     seed(dir, failedCase("W1-T1", 10));
     const run = childRun(dir);
     const seen: unknown[] = [];
-    const code = await measurementThenFixLineage(run.runId, run.measure, () => ({ stateDir: dir, replay: () => {
+    assert.equal(await run.measure(), 0);
+    const code = await recordFixLineageReplay(run.runId, () => ({ stateDir: dir, replay: () => {
       seen.push(run.state().status, run.state().result?.knowledge);
       throw new Error("the replay died");
     } }));
@@ -501,24 +506,23 @@ test("W1-T19365 criterion 1: the run's result is recorded before the replay star
     assert.equal(code, 0);
     assert.equal(run.state().status, "done");
     assert.deepEqual((await readMeasurementCadenceCompletions(dir)).map(completion => completion.runId), [run.runId]);
-    // A run that failed is not followed by a replay, and unreadable ports cost the replay only.
-    assert.equal(await measurementThenFixLineage(run.runId, async () => 1, () => assert.fail("no replay after a failed run")), 1);
-    assert.equal(await measurementThenFixLineage(run.runId, async () => 0, () => { throw new Error("no config"); }), 0);
+    assert.equal(await recordFixLineageReplay(run.runId, () => { throw new Error("no config"); }), 0);
   });
 });
 
 test("W1-T19365 criterion 2: the replay writes its own row, and a second replay starts nothing while one works", async () => {
+  const { recordFixLineageReplay } = await import("#src/lib/measurement-cadence.js");
   await withTempDir("t19365", async dir => {
     seed(dir, failedCase("W1-T1", 10));
     const f = cadence(dir);
     let replays = 0;
     const ports = { stateDir: dir, replay: (argv: string[]) => { replays++; return fixLineageReplayCommand(argv, f.ports); } };
     const working = acquireDrainLock(join(dir, "fix-lineage-replay.lock"));
-    assert.equal(await measurementThenFixLineage("second", async () => 0, () => ports), 0);
+    assert.equal(await recordFixLineageReplay("second", () => ports), 0);
     assert.deepEqual([replays, f.spawned], [0, []]);
     working.release();
-    assert.equal(await measurementThenFixLineage("third", async () => 0, () => ports), 0);
-    assert.equal(await measurementThenFixLineage("fourth", async () => 0, () => ports), 0, "the lock is given back");
+    assert.equal(await recordFixLineageReplay("third", () => ports), 0);
+    assert.equal(await recordFixLineageReplay("fourth", () => ports), 0, "the lock is given back");
     const rows = await read(dir, "fix.lineage_replay.run");
     assert.deepEqual(rows.map(row => [row.run_id, row.status, row.pending_cases]), [["second", "refused", 0], ["third", "measured", 1], ["fourth", "measured", 0]]);
     assert.equal(rows[0]!.refused_reason, `another replay is working (pid ${process.pid})`);
@@ -540,7 +544,104 @@ function homeConfig(t: TestContext, dir: string): Config {
   return config;
 }
 
+async function waitForReplay<T>(readValue: () => T | undefined | Promise<T | undefined>): Promise<T> {
+  const deadline = Date.now() + 45_000;
+  do {
+    const value = await readValue();
+    if (value !== undefined) return value;
+    await delay(25);
+  } while (Date.now() < deadline);
+  assert.fail("timed out waiting for replay");
+}
+
+async function withRunningReplay(t: TestContext, check: (run: ReturnType<typeof childRun>, state: string, interrupt: () => void) => Promise<void>) {
+  await withTempDir("t19886", async dir => {
+    const config = homeConfig(t, dir);
+    const state = join(config.root, "state");
+    mkdirSync(state, { recursive: true });
+    seed(state, failedCase("W1-T1", 10));
+    const run = childRun(state);
+    const marker = join(state, "replay-pid");
+    const release = join(state, "release-replay");
+    const preload = join(dir, "ports.mjs");
+    // Keep both entry modes real. Replace only the fleet-dependent measurement hooks and replay input.
+    writeFileSync(preload, `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { registerHooks } from "node:module";
+      import { setTimeout as delay } from "node:timers/promises";
+      import { noteMeasurementCadencePhase } from ${JSON.stringify(import.meta.resolve("#src/lib/measurement-cadence.js").replace(/\.js$/, ".ts"))};
+      registerHooks({ resolve(specifier, context, nextResolve) {
+        if (specifier === "./run-task.js") return { url: import.meta.url, shortCircuit: true };
+        return nextResolve(specifier, context);
+      } });
+      export const buildMeasurementCadenceDaemonHooks = () => ({ runMeasurementCadence: async () => {
+        noteMeasurementCadencePhase("spend_per_merged");
+        return { knowledge: { status: "measured" } };
+      } });
+      export const fixLineageProductionInput = () => ({ readRows: async () => {
+        const signal = AbortSignal.timeout(20_000);
+        writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+        while (!existsSync(${JSON.stringify(release)})) await delay(25, undefined, { signal });
+        return [];
+      } });
+    `);
+    const child = spawn(process.execPath, ["--import", "tsx", "--import", preload,
+      join(REPO_ROOT, "src/measurement-cadence-child.ts"), MEASUREMENT_CADENCE_CHILD_FLAG, run.statePath, run.runId], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: dir, GH_APP_ID: "",
+        [MEASUREMENT_CADENCE_CHILD_CONFIG_ENV]: JSON.stringify(config) },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    const exited = once(child, "exit");
+    let replayPid: number | undefined;
+    try {
+      replayPid = await waitForReplay(() => {
+        assert.ok(child.exitCode === null || child.exitCode === 0, stderr);
+        const pid = existsSync(marker) ? Number(readFileSync(marker, "utf8")) : 0;
+        return pid > 0 ? pid : undefined;
+      });
+      assert.notEqual(replayPid, child.pid, "the replay must have its own process");
+      const exit = await Promise.race([exited, delay(10_000, [null, "timeout"], { ref: false })]);
+      assert.deepEqual(exit, [0, null], `measurement exits while replay is blocked: ${stderr}`);
+      assert.equal(run.state().status, "done");
+      process.kill(replayPid, 0);
+      await check(run, state, () => {
+        assert.equal(process.kill(replayPid!, "SIGKILL"), true);
+        replayPid = undefined;
+      });
+      replayPid = undefined;
+    } finally {
+      if (replayPid !== undefined && replayPid !== child.pid && !existsSync(release)) process.kill(replayPid, "SIGKILL");
+      child.kill();
+      await exited;
+      child.stderr.destroy();
+    }
+  });
+}
+
+test("W1-T19886 criterion 1: measurement child records its fire result while fix-lineage replay is still running", async t => {
+  await withRunningReplay(t, async (run, state) => {
+    assert.deepEqual(run.state().result?.knowledge, { status: "measured" });
+    assert.deepEqual(await read(state, "fix.lineage_replay.run"), []);
+    writeFileSync(join(state, "release-replay"), "");
+    const replay = await waitForReplay(async () => (await read(state, "fix.lineage_replay.run"))[0]);
+    assert.deepEqual([replay.run_id, replay.status, replay.pending_cases], [run.runId, "measured", 1]);
+  });
+});
+
+test("W1-T19886 criterion 2: an interrupted detached replay leaves the completed measurement report available", async t => {
+  await withRunningReplay(t, async (run, state, interrupt) => {
+    interrupt();
+    assert.deepEqual(run.state().result?.knowledge, { status: "measured" });
+    assert.deepEqual((await readMeasurementCadenceCompletions(state)).map(completion => completion.runId), [run.runId]);
+    assert.deepEqual(await read(state, "fix.lineage_replay.run"), []);
+  });
+});
+
 test("fix-lineage cadence: the child's production ports run the replay verb and refuse another root", async t => {
+  const { fixLineageCadencePorts } = await import("#src/measurement-cadence-child.js");
   await withTempDir("t16370", async dir => {
     const config = homeConfig(t, dir);
     const state = join(config.root, "state");

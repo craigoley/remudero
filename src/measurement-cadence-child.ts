@@ -1,6 +1,8 @@
 // W1-T5723: the measurement cadence's child-process entry, spawned by `childMeasurementCadenceSpawn`. W1-T11179: it
 // mints and renews its own App token, as the daemon does, instead of reading the GH_TOKEN it was spawned with.
 // W1-T6495: it measures the config the daemon named, never one from $HOME, resolved inside the run (a bad one fails).
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { dirname } from "node:path";
 import type { Clock } from "./lib/clock.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
@@ -8,7 +10,7 @@ import { fixLineageReplayCommand } from "./lib/fix-lineage-replay.js";
 import { installGhHeldTokenGuard } from "./lib/github-transport.js";
 import { appendLedger, type LedgerLine } from "./lib/ledger.js";
 import { ledgerPathFor } from "./lib/ledger-path.js";
-import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, measurementThenFixLineage, namedMeasurementCadenceChildConfig, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
+import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, namedMeasurementCadenceChildConfig, recordFixLineageReplay, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
 import { loadConfig, type Config } from "./lib/config.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
@@ -69,13 +71,39 @@ export function fixLineageCadencePorts(named: Config | undefined): FixLineageCad
   };
 }
 
-const [flag, statePath, runId] = process.argv.slice(2);
-if (flag === MEASUREMENT_CADENCE_CHILD_FLAG && statePath && runId) {
+const FIX_LINEAGE_REPLAY_CHILD_FLAG = "--fix-lineage-replay-child";
+
+async function launchFixLineageReplay(runId: string): Promise<void> {
+  try {
+    const replay = spawn(process.execPath, [...process.execArgv, process.argv[1]!, FIX_LINEAGE_REPLAY_CHILD_FLAG, runId], {
+      detached: true,
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    await once(replay, "spawn");
+    replay.unref();
+  } catch (e) {
+    process.stderr.write(`fix-lineage replay did not start: ${String(e)}\n`);
+  }
+}
+
+const [flag, ...args] = process.argv.slice(2);
+const [statePath, measurementRunId] = args;
+if (flag === MEASUREMENT_CADENCE_CHILD_FLAG && statePath && measurementRunId) {
+  const runId = measurementRunId;
   const run = measurementCadenceChildRun(
     process.env,
     (config, { recordFire }) => buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }),
     measurementCadenceChildAttempt(statePath, runId),
   );
-  void withMeasurementCadenceChildToken({ runId, run: () => sampledMeasurement(runId, () => measurementThenFixLineage(runId,
-    () => measurementCadenceChildMain(statePath, runId, run), () => fixLineageCadencePorts(namedMeasurementCadenceChildConfig(process.env)))) }).then((code) => process.exit(code));
+  void withMeasurementCadenceChildToken({
+    runId, run: () => sampledMeasurement(runId, () => measurementCadenceChildMain(statePath, runId, run)),
+  }).then(async (code) => {
+    if (code === 0) await launchFixLineageReplay(runId);
+    process.exit(code);
+  });
+} else if (flag === FIX_LINEAGE_REPLAY_CHILD_FLAG && args[0]) {
+  const runId = args[0];
+  void withMeasurementCadenceChildToken({
+    runId, run: () => recordFixLineageReplay(runId, () => fixLineageCadencePorts(namedMeasurementCadenceChildConfig(process.env))),
+  }).then((code) => process.exit(code));
 }
