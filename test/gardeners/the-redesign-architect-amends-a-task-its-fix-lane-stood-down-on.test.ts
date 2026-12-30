@@ -243,7 +243,8 @@ test("a machine record's amendment drops its stale ruling and parks for its judg
     writeFileSync(join(w.root, rel), "export {};\n");
   }
   const unpinned = machine("0".repeat(64));
-  writeFileSync(join(w.root, REL), machine(taskRulingPin(parseTasksFromYaml(unpinned, REL)[0]!)));
+  const judged = machine(taskRulingPin(parseTasksFromYaml(unpinned, REL)[0]!));
+  writeFileSync(join(w.root, REL), judged);
   assert.ok(base);
   assert.equal(machineShardFilingRefusal(w.read(), REL, { pathExists: () => true }), undefined, "the judged record lands as filed");
   await runGardenAsync(redesignGardenSpec(w.deps, w.sources), w.deps);
@@ -253,13 +254,26 @@ test("a machine record's amendment drops its stale ruling and parks for its judg
   assert.equal(after!.verify, "human", "and the record parks for the machine-filing judge");
   assert.deepEqual(after!.acceptance!.map((c) => c.claim), [CLAIM]);
   assert.equal(machineShardLandingRefusal(w.root, [REL], () => true), undefined);
-  // An amendment the guard would refuse (a second concern at risk: low) is refused before landing, never re-asked.
-  const wide = world(t, { answers: [AMEND.replace("test/worker/prompt-render.test.ts", "src/cli/commands/fix.ts")] });
-  await runGardenAsync(redesignGardenSpec(wide.deps, wide.sources), wide.deps);
-  assert.equal(wide.landed.length, 0);
-  assert.ok(wide.rows.some((r) => r.step === REDESIGN_JUDGED_STEP && r.outcome === "refused" && /sizing/.test(String(r.reason))));
-  assert.equal(redesignCandidates(wide.sources as RedesignSources).length, 0, "the refused signature is not asked again");
-  assert.equal(wide.read(), shard(), "the shard is untouched");
+  // An amendment the guard would refuse (a machine record may declare no new test) is refused before landing, never re-asked.
+  const fresh = world(t, { answers: [AMEND.replace("test/worker/prompt-render.test.ts", "test/worker/not-written-yet.test.ts")] });
+  writeFileSync(join(fresh.root, REL), judged);
+  await runGardenAsync(redesignGardenSpec(fresh.deps, fresh.sources), fresh.deps);
+  assert.equal(fresh.landed.length, 0);
+  assert.ok(fresh.rows.some((r) => r.step === REDESIGN_JUDGED_STEP && r.outcome === "refused" && /exist in neither the checkout/.test(String(r.reason))));
+  assert.equal(redesignCandidates(fresh.sources as RedesignSources).length, 0, "the refused signature is not asked again");
+  assert.equal(fresh.read(), judged, "the shard is untouched");
+});
+
+test("an amendment that adds a second subsystem lands at risk high, and its pull request says so", async (t) => {
+  // Until 2026-12-30 Rule 19 sizing refused this draft and its one repair, so every such task became a page.
+  const w = world(t, { answers: [AMEND.replace("test/worker/prompt-render.test.ts", "src/cli/commands/fix.ts")] });
+  await runGardenAsync(redesignGardenSpec(w.deps, w.sources), w.deps);
+  assert.equal(w.landed.length, 1);
+  assert.equal(w.prompts.length, 1, "no repair was asked for");
+  const [after] = parseTasksFromYaml(w.read(), REL);
+  assert.equal(after!.risk, "high");
+  assert.equal(after!.band_meaning, "span");
+  assert.match(w.landed[0]!.body, /risk raised to high: the files now span .*fix.* \(Rule 19 sizing\)/);
 });
 
 test("the pointer stamp is read only from the head refusal-amendment.ts writes", () => {

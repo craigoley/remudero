@@ -27,6 +27,8 @@
 # its 20 gate-side ships: 90 of 103 repeat, all 23 Merged-since-marker rows among them; 13 are new. No writer change (DR-18(i)).
 # R162: the 15:34Z marker precedes a ledger-credit batch stamped 15:56:17Z, so 30 of 95 union ships repeat R161's entry; 65 are
 # new, all 44 Merged-since-marker rows among them. No writer change (DR-18(i)); the falsifier does not match.
+# R163: the 20:03Z marker precedes every ledger-credit batch R162 had already read (the last at 00:55:09Z), so 43 of 63 union ships
+# repeat R162's entry; 19 are new and W1-T11028 is credited for the first time. No writer change (DR-18(i)).
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

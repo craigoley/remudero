@@ -34,6 +34,8 @@ import {
 import { loadPlan, loadPlanFromYaml, type Plan, type Task } from "../src/lib/plan.js";
 import { nextRunnable, type MergedSet } from "../src/lib/drain.js";
 import { importsModule } from "./helpers/import-sweep.js";
+import { durableDependencyCredit, type CreditStore } from "#src/lib/status.js";
+import * as taskLinter from "#src/lib/task-linter.js";
 
 /** A minimal, otherwise-clean Task fixture — every test overrides only what it needs. */
 function task(over: Partial<Task> & { id: string }): Task {
@@ -51,6 +53,98 @@ function task(over: Partial<Task> & { id: string }): Task {
     ...over,
   };
 }
+
+function criterionConflictPlan() {
+  const plan = loadPlanFromYaml(`
+- id: W1-T1
+  title: Write a checkpoint
+  repo: remudero
+  type: implement
+  verify: auto
+  origin: architect
+  status: queued
+  files: [src/lib/checkpoint.ts]
+  acceptance:
+    - claim: Creates the checkpoint directory
+      satisfied_by: '#41'
+    - claim: Writes the checkpoint
+      proof: 'grep: writeCheckpoint( in src/lib/checkpoint.ts'
+- id: W1-T2
+  title: Change checkpoint handling
+  repo: remudero
+  type: implement
+  verify: auto
+  origin: architect
+  files: [src/lib/checkpoint.ts]
+  acceptance:
+    - claim: Keeps current checkpoint metadata
+      proof: 'unit test: preserves checkpoint metadata'
+    - claim: Removes writeCheckpoint( from the writer
+      proof: 'unit test: uses the new checkpoint writer'
+`, "criterion-conflict fixture");
+  const mergedTask = plan.byId.get("W1-T1")!;
+  const filedTask = plan.byId.get("W1-T2")!;
+  const store: CreditStore = {
+    [mergedTask.id]: { "head-branch": {
+      source: "head-branch", prUrl: "https://github.com/craigoley/remudero/pull/42", prNumber: 42, prState: "MERGED",
+    } },
+  };
+  const machineFilingAdmission = {
+    plan,
+    releasedIds: new Set<string>(),
+    dependencyEvidence: (candidate: Task) => durableDependencyCredit(store, candidate.id, "craigoley/remudero", []),
+  };
+  return { mergedTask, filedTask, machineFilingAdmission };
+}
+
+test("W1-T19982 criterion 1: a claim that removes a pinned token is reported as a conflict", () => {
+  const { mergedTask, filedTask } = criterionConflictPlan();
+  assert.deepEqual(taskLinter.criterionConflict(filedTask, [mergedTask]), [{
+    mergedTask, criterion: 2, token: "writeCheckpoint(", path: "src/lib/checkpoint.ts",
+  }]);
+
+  for (const claim of ["no longer writes writeCheckpoint(", "replaces writeCheckpoint(",
+    "writes a marker instead of writeCheckpoint(", "drops writeCheckpoint("]) {
+    const changed = { ...filedTask, acceptance: [{ ...filedTask.acceptance![1]!, claim }] };
+    assert.equal(taskLinter.criterionConflict(changed, [mergedTask]).length, 1, claim);
+  }
+  const wrongPath = { ...filedTask, files: ["src/lib/other.ts"] };
+  assert.deepEqual(taskLinter.criterionConflict(wrongPath, [mergedTask]), []);
+  assert.deepEqual(taskLinter.criterionConflict(filedTask, [{ ...mergedTask, repo: "another-repo" }]), []);
+  for (const proof of ["unit test: writeCheckpoint( in src/lib/checkpoint.ts",
+    "grep-absent: writeCheckpoint( in src/lib/checkpoint.ts", "grep: writeCheckpoint("]) {
+    assert.deepEqual(taskLinter.criterionConflict(filedTask, [{ ...mergedTask, acceptance: [{ claim: "Proof control", proof }] }]), []);
+  }
+});
+
+test("W1-T19982 criterion 2: the lint finding names the merged task, the criterion and the token", () => {
+  const { mergedTask, filedTask, machineFilingAdmission } = criterionConflictPlan();
+  const options = { machineFilingAdmission };
+  const finding = lintTask(filedTask, options).violations.find((v) => v.check === "criterion-conflict");
+  assert.ok(finding);
+  assert.equal(finding.severity, "warn");
+  assert.match(finding.message, /task W1-T2 criterion 2.*"writeCheckpoint\(".*merged task W1-T1.*src\/lib\/checkpoint\.ts/);
+
+  const withoutCredit = { ...machineFilingAdmission, dependencyEvidence: undefined };
+  assert.deepEqual(lintTask(filedTask, { machineFilingAdmission: withoutCredit }), lintTask(filedTask));
+  const projected = { machineFilingAdmission: withoutCredit, mergedTaskIds: new Set([mergedTask.id]) };
+  assert.deepEqual(lintTask(filedTask, projected).violations.find((v) => v.check === finding.check), finding);
+});
+
+test("W1-T19982 criterion 4: a non-conflicting task gets no conflict finding", () => {
+  const { filedTask, machineFilingAdmission } = criterionConflictPlan();
+  const options = { machineFilingAdmission };
+  assert.ok(lintTask(filedTask, options).violations.some((v) => v.check === "criterion-conflict"));
+
+  const nonConflicting = { ...filedTask, acceptance: [
+    { claim: "Keeps writeCheckpoint( in the writer", proof: "unit test: retains the checkpoint writer" },
+    { claim: "Drops the old retry counter", proof: "unit test: checks the new retry counter" },
+    { claim: "A criterion with a pre-existing lint finding", proof: "works" },
+  ] };
+  const baseline = lintTask(nonConflicting);
+  assert.ok(baseline.violations.some((v) => v.check === "proof-dialect"));
+  assert.deepEqual(lintTask(nonConflicting, options), baseline);
+});
 
 // ── moduleIdFromPath ──────────────────────────────────────────────────────────
 

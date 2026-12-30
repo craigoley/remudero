@@ -6,6 +6,8 @@ import { parse as parseYaml } from "yaml";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import type { ProductBuildSharePolicy } from "./product-build-share.js";
 
+export const DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS = 30;
+
 /**
  * The fleet's operating-constants policy, loaded as data rather than scattered source literals
  * (P34/P37; W1-T252). Parses `plan/policy.yaml` and validates it into a typed {@link Policy},
@@ -152,6 +154,7 @@ export interface PolicyValues {
   retro: {
     mergesThreshold: number;
     daysThreshold: number;
+    planHealthQuietAgeDays?: number;
   };
   /** The daemon's auto-triage rung (recon-DC #2). Default off — spends unsupervised. Why:
    *  docs/forensics/policy.md#autotriage. */
@@ -400,6 +403,7 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "wipeTestCadence.settledHalfWidthTurns": "net-new",
   "retro.mergesThreshold": "lifted",
   "retro.daysThreshold": "lifted",
+  "retro.planHealthQuietAgeDays": "lifted",
   "headroom.curve": "lifted",
   "headroom.reservePct": "lifted",
   "headroom.enabled": "lifted",
@@ -1012,6 +1016,9 @@ export function validatePolicy(raw: unknown): Policy {
     : { enabled: true, minIntervalMinutes: 120, maxPerDay: 12, baseShare: 0.05, settledHalfWidthTurns: 2 };
   const retroMergesThreshold = numberField("retro.mergesThreshold", retroRaw.mergesThreshold, origin);
   const retroDaysThreshold = numberField("retro.daysThreshold", retroRaw.daysThreshold, origin);
+  const planHealthQuietAgeDays = retroRaw.planHealthQuietAgeDays === undefined
+    ? DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS
+    : numberField("retro.planHealthQuietAgeDays", retroRaw.planHealthQuietAgeDays, origin, bounds);
 
   const headroomRaw = raw.headroom;
   if (!isPlainObject(headroomRaw)) throw new PolicyError("policy.yaml: 'headroom' must be a mapping.");
@@ -1152,7 +1159,7 @@ export function validatePolicy(raw: unknown): Policy {
       },
       fix: fixPolicy,
       drain: { max: drainMax },
-      retro: { mergesThreshold: retroMergesThreshold, daysThreshold: retroDaysThreshold },
+      retro: { mergesThreshold: retroMergesThreshold, daysThreshold: retroDaysThreshold, planHealthQuietAgeDays },
       autoTriage,
       measurementCadence,
       digestCadence,

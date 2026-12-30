@@ -12,6 +12,8 @@
 # six-hour window: a wall-clock fixture again.
 # R162: W1-T19914 (#25495) reports a heartbeat fixture's raw counter failing at the eight-day clock shift, and W1-T19826 (#25425) a
 # warm-typecheck headroom test that fails under instrumented coverage load and passes on the plain retry.
+# R163: W1-T11137 (#25516) reports a parked-daemon wake fixture that misses its 15-second deadline on both origin/main and its branch.
+# W1-T19976 (#25526) made the headroom test R162 named tolerate coverage load; that is one test, not the class.
 id: P79
 title: 'A required check fed by the wall clock or a shared counter goes red for every PR and none may clear it'
 status: open

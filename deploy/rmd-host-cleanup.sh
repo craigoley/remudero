@@ -2719,9 +2719,17 @@ retire_held_scratch_unit() {
   log "REMOVE $p: $why expired after $HOLD_EXPIRE_DAYS idle days; preserved then retired (${bytes:-unknown} bytes; copy: $final)"
   act rm -rf -- "$p" && tally "hold-expired ${p%/*}" "$bytes"
 }
+tally_scratch_partial_reclaim() {
+  local p="$1" before="$2" after
+  [ -n "$before" ] || return 0
+  after="$(du_bytes "$p")" || return 0
+  [ -n "$after" ] && [ "$before" -gt "$after" ] || return 0
+  tally "sweep ${p%/*}" "$(( before - after ))" "$p" partial
+}
 sweep_scratch_unit() {
   local summary_class=sweep summary_path="$1"
   local p="$1" mount_policy="${2:-all}" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
+  local measured_bytes=""
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   # Empty when the unit holds no repository: healthy, and it still passes every check below.
   # ${a[@]+...} because Bash before 4.4 calls an empty array unbound under `set -u` (W1-T6594).
@@ -2789,7 +2797,7 @@ sweep_scratch_unit() {
     [ -n "$entry" ] || continue
     if ! archive_scratch_bundle "$entry"; then keep_scratch_for_repo "$p" "bundle could not be archived safely" "$entries"; return; fi
   done <<< "$bundles"
-  bytes="$(du_bytes "$p")"
+  if bytes="$(du_bytes "$p")"; then measured_bytes="$bytes"; fi
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
     if [ "$mount_policy" = regenerable-entry ]; then
@@ -2815,13 +2823,21 @@ sweep_scratch_unit() {
       # A container-form serve generation: its caller removes the record after the tree (sweep_serve_git_entry).
       if [ -n "${REGEN_CONTAINER_GITDIR:-}" ] && [ "$repo" = "${p%/}" ]; then continue; fi
       if ! act rgit "$repo" worktree remove -- "$repo"; then
-        log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"; return
+        log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"
+        tally_scratch_partial_reclaim "$p" "$measured_bytes"
+        return
       fi
     fi
   done
   log "REMOVE $p"
   [ "$DRY_RUN" = 1 ] && log "DRYRUN would reclaim ${bytes:-unknown} bytes from $p"
-  act rm -rf -- "$p" && tally "sweep ${p%/*}" "$bytes"
+  if act rm -rf -- "$p"; then
+    tally "sweep ${p%/*}" "$bytes"
+  else
+    status=$?
+    tally_scratch_partial_reclaim "$p" "$measured_bytes"
+    return "$status"
+  fi
 }
 sweep_scratch_root() {
   local summary_class=sweep summary_path="$1"
