@@ -6,7 +6,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const { rankQuarantineCandidates } = await import("#scripts/test-quarantine-candidates.mjs" as string) as {
+// @ts-expect-error The JavaScript script has no declaration file.
+const { rankQuarantineCandidates } = await import("#scripts/test-quarantine-candidates.mjs") as {
   rankQuarantineCandidates(
     costs: Record<string, number>,
     failures: Record<string, number>,
@@ -107,4 +108,22 @@ test("W1-T11917 criterion 3: reports from existing formats and leaves every inpu
   assert.equal(partial.status, 1);
   assert.match(partial.stderr, /expected complete suite results/);
   assert.equal(partial.stdout, "");
+
+  write("invalid-mutation.json", { schemaVersion: "1.0", files: [] });
+  const invalid = run("invalid-mutation.json");
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /invalid-mutation\.json: expected a Stryker JSON report/);
+  assert.equal(invalid.stdout, "");
+
+  write("duplicate-mutants.json", {
+    schemaVersion: "1.0",
+    files: { "src/library.ts": { mutants: [
+      { id: "1", status: "Survived" },
+      { id: "1", status: "Survived" },
+    ] } },
+  });
+  const duplicate = run("duplicate-mutants.json");
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /duplicate-mutants\.json: missing or duplicate mutant ID for src\/library\.ts/);
+  assert.equal(duplicate.stdout, "");
 });
