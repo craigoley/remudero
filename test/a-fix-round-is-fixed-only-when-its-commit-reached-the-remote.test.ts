@@ -54,6 +54,7 @@ async function round(opts: {
   const rows: Row[] = [];
   let ciWaits = 0;
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t9618-`));
+  execFileSync("git", ["-C", opts.worktree, "update-ref", "HEAD", opts.dispatchedHead]);
   const outcome = await runFixRung({
     taskId: TASK, runId: "DAEMON-9618", task: { id: TASK, title: "the fix lands", files: ["src/fix.ts"] },
     prUrl: "https://github.com/craigoley/remudero/pull/11918", branch: BRANCH, worktreePath: opts.worktree,
@@ -76,18 +77,24 @@ async function round(opts: {
       // The pushed head's provenance is read from the worktree, never from GitHub.
       readHeadShaForProvenance: () => execFileSync("git", ["-C", opts.worktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
       harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input,
-        { commit: () => ({ committed: true, sha: typeof opts.committed === "string" ? opts.committed : opts.committed(), undeclared: [] }), ahead: () => 1 }),
+        { commit: () => {
+          const sha = typeof opts.committed === "string" ? opts.committed : opts.committed();
+          execFileSync("git", ["-C", opts.worktree, "update-ref", "HEAD", sha]);
+          return { committed: true, sha, undeclared: [] };
+        }, ahead: () => 1 }),
     },
   });
   const done = rows.filter((r) => r.step === "fix.done");
   return { outcome, rows, done, ciWaits };
 }
 
-const PRIOR = "f1f3f1654f1f3f1654f1f3f1654f1f3f1654f1f3";
-const ROUND = "70b73ea8370b73ea8370b73ea8370b73ea8370b7";
+const FIXTURE_REPO = gitRepo({ kind: "w1-t9618-commits" });
+const PRIOR = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): repair the red");
+const ROUND = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 async function usernameRound() {
-  const repo = gitRepo({ kind: "w1-t9618-username" });
+  const repo = gitRepo({ kind: "w1-t9618-username", cloneFrom: FIXTURE_REPO.dir });
   return round({ worktree: repo.dir, dispatchedHead: PRIOR, committed: ROUND,
     push: () => { throw new FixRoundPushError("git-push-failed", undefined, USERNAME); } });
 }
@@ -108,15 +115,16 @@ test("W1-T9618: a round whose push failed records the failure on its done row an
   assert.equal(run.outcome.outcome, "stood_down");
 
   // A push that throws something other than FixRoundPushError still leaves a not-landed done row before it propagates.
-  const repo = gitRepo({ kind: "w1-t9618-throw" });
+  const repo = gitRepo({ kind: "w1-t9618-throw", cloneFrom: FIXTURE_REPO.dir });
   await assert.rejects(round({ worktree: repo.dir, dispatchedHead: PRIOR, committed: ROUND,
     push: () => { throw new Error("spawn git ENOENT"); } }).then((r) => r), /ENOENT/);
 });
 
 test("W1-T9618: a push that returned but left the remote on another head is not landed", async () => {
-  const repo = gitRepo({ kind: "w1-t9618-stale" });
+  const repo = gitRepo({ kind: "w1-t9618-stale", cloneFrom: FIXTURE_REPO.dir });
   const run = await round({ worktree: repo.dir, dispatchedHead: PRIOR, committed: ROUND, push: () => {},
     readRemoteBranchHead: async () => PRIOR });
+  assert.equal(run.done.length, 1, JSON.stringify(run.rows));
   const done = run.done[0]!;
   assert.equal(done.push_outcome, "not_on_remote");
   assert.equal(done.fix_outcome, "NOT_LANDED");
@@ -128,12 +136,12 @@ test("W1-T9618: a push that returned but left the remote on another head is not 
   assert.match(String(run.outcome.reason), /fix round push did not land \(not_on_remote\)/);
 
   // An unreadable remote is not evidence the commit landed either.
-  const unread = await round({ worktree: gitRepo({ kind: "w1-t9618-unread" }).dir, dispatchedHead: PRIOR, committed: ROUND,
+  const unread = await round({ worktree: gitRepo({ kind: "w1-t9618-unread", cloneFrom: FIXTURE_REPO.dir }).dir, dispatchedHead: PRIOR, committed: ROUND,
     push: () => {}, readRemoteBranchHead: async () => { throw new Error(USERNAME); } });
   assert.equal(unread.done[0]!.push_outcome, "remote_unreadable");
   assert.equal(unread.done[0]!.fix_outcome, "NOT_LANDED");
   // The control: the remote holds the round's commit, so the round landed and is FIXED.
-  const landed = await round({ worktree: gitRepo({ kind: "w1-t9618-landed" }).dir, dispatchedHead: PRIOR, committed: ROUND,
+  const landed = await round({ worktree: gitRepo({ kind: "w1-t9618-landed", cloneFrom: FIXTURE_REPO.dir }).dir, dispatchedHead: PRIOR, committed: ROUND,
     push: () => {}, readRemoteBranchHead: async () => ROUND });
   assert.equal(landed.done[0]!.push_outcome, "landed");
   assert.equal(landed.done[0]!.fix_outcome, "FIXED");

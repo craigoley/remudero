@@ -417,8 +417,8 @@ function findingNames(finding: readonly string[], path: string, title: string): 
  * existing test's expected value in a test `answered` (the review finding it answers) does not name, or undefined.
  * W1-T17631: an old expectation in a file a `replaces_pinned` entry names, holding that entry's value as a whole token, is
  * named by the task itself and is not refused.
- * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`
- * and lets the round continue; W1-T15067 makes that fail closed. Each refused expectation is also added to `pins`.
+ * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`;
+ * callers refuse on those errors (W1-T15067). Each refused expectation is also added to `pins`.
  */
 export async function readExpectationRewriteRefusal(
   git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
@@ -460,14 +460,14 @@ export async function readExpectationRewriteRefusal(
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
         pins.push(...gone.map((one) => ({ path: from, value: one.text })));
       } catch (error) {
-        // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
+        // Report each unreadable file so the caller can refuse the round with its read errors.
         reason(`${path}: ${String(error)}`);
       }
     }
     return refused.length === 0 ? undefined
       : `${EXPECTATION_REWRITE} the round changes a test's expected value the answered finding does not name at ${refused.join("; ")}`;
   } catch (error) {
-    // An unreadable diff is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
+    // The caller refuses an unreadable diff with the reason reported through `unread`.
     return reason(error);
   }
 }
