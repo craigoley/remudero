@@ -156,6 +156,13 @@ export const AGED_FIELDS = [
     offsetDays: 0,
   },
   {
+    field: "snoozed_until",
+    threshold: "escalation snooze wake time",
+    source: "src/lib/now-view.ts",
+    evidence: ["Date.parse(row.snoozed_until) > now"],
+    offsetDays: 0,
+  },
+  {
     field: "freshUntil",
     threshold: "operator preference evaluation time",
     source: "src/lib/preference-policy.ts",
