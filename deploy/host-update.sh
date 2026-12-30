@@ -857,6 +857,16 @@ state_snapshot_fail() {
   state_snapshot_failed=1
   if [ -z "${state_snapshot_reason}" ]; then state_snapshot_reason="$1"; fi
 }
+# W1-T10778: the one line of a failed snapshot child's output that says why. Node's uncaught form
+# `<Name>Error[ [CODE]]: <message>` wins; else the last line that is no stack frame, caret or banner.
+state_snapshot_cause() {
+  printf '%s\n' "$1" | awk '
+    { gsub(/\r/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+    /^[A-Za-z_$][A-Za-z0-9_$.]*(Error|Exception)( \[[^]]*\])?: / || /^(Error|Exception)( \[[^]]*\])?: / { print; found = 1; exit }
+    $0 == "" || /^at / || /^[\^~]+$/ || /^Node\.js v/ { next }
+    { last = $0 }
+    END { if (!found) print (last == "" ? "it printed nothing" : last) }'
+}
 # W1-T12174: config may hold secrets. A fresh private directory prevents destination symlinks;
 # -P also prevents dereferencing a source replaced by a link after the regular-file check.
 snapshot_container_config() (
@@ -1070,7 +1080,8 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     read -r _snap_tag snap_name snap_files snap_linked snap_vanished snap_trimmed <<<"${snap_line}" || true
     is_snapshot_name "${snap_name:-}" || snap_name=""
     if [ "${snap_rc}" -ne 0 ]; then
-      state_snapshot_fail "host-update: STATE SNAPSHOT FAILED — the snapshot of ${snap_state} exited ${snap_rc}:"
+      # The bound is the heartbeat's own one-line bound (scripts/fleet-heartbeat.sh, mem_one_line).
+      state_snapshot_fail "$(printf '%s' "host-update: STATE SNAPSHOT FAILED — the snapshot of ${snap_state} exited ${snap_rc}: $(state_snapshot_cause "${snap_out}")" | cut -c1-400)"
       printf '%s\n' "${snap_out}" | sed 's/^/  /' >&2
       continue
     fi
