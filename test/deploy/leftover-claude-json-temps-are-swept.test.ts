@@ -1,7 +1,7 @@
 /** Runs the real Azure janitor (deploy/rmd-host-cleanup.sh) over leftover claude.json temps in a fixture fleet store (W1-T16391). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { age, fixture, run, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 
@@ -193,5 +193,96 @@ test("a dry run or a zero window removes no claude.json temp", () => {
     const off = ok(fx, { RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS: "0" });
     assert.ok(existsSync(p), off);
     assert.equal(off.includes(p), false, off);
+  });
+});
+
+test("W1-T19915 criterion 1: an idle account seed temp is removed and tallied", () => {
+  withFixture(fx => {
+    const p = file(join(fx.home, ".claude.json.rmd-seed.Ab12Cd"), "account seed\n");
+    age(p, 13);
+    const extra = { IDLE_MINUTES: "600" };
+    const dry = ok(fx, { ...extra, DRY_RUN: "1" });
+    assert.ok(existsSync(p), dry);
+    assert.ok(dry.includes(`DRYRUN would: rm -f -- ${p}`), dry);
+    const out = ok(fx, extra);
+    assert.equal(existsSync(p), false, out);
+    assert.ok(has(out, `REMOVE ${p}: leftover Claude account seed idle 600 min`), out);
+    const total = out.split("\n").find(l => l.startsWith(`rmd-host-cleanup: reclaim-total claude-account-seed-temps ${fx.home}: `));
+    assert.match(total ?? "", /: reclaimed \d+ MB \([1-9]\d* bytes\) in 1 entries$/, out);
+  });
+});
+
+test("W1-T19915 criterion 2: active or uninspectable account seed temps are kept", () => {
+  withFixture(fx => {
+    const seed = (suffix: string, hours = 13) => {
+      const p = file(join(fx.home, `.claude.json.rmd-seed.${suffix}`), "account seed\n");
+      age(p, hours); return p;
+    };
+    const young = seed("Young1", 8), host = seed("Host01"), container = seed("Ctr001");
+    const mounted = seed("Mount1"), gone = seed("Idle01");
+    writeFileSync(fx.lsofList, `${host}\n/home/node/${container.split("/").at(-1)}\n`);
+    writeFileSync(join(fx.root, "bin/docker"),
+      `#!/bin/bash\nif [ "$1" = ps ]; then echo c1; elif [[ "$*" = *Mounts* ]]; then echo '${mounted}'; fi\n`, { mode: 0o755 });
+    const out = ok(fx, { IDLE_MINUTES: "600", RMD_CLEANUP_CONTAINER_MAP: `${fx.home}:/home/node` });
+    for (const [p, why] of [[young, "written within 600 min"], [host, "held open by a process"],
+      [container, "held open by a process"], [mounted, "running container mount"]]) {
+      assert.ok(existsSync(p), p + out);
+      assert.ok(has(out, `KEEP ${p}: ${why}`), out);
+    }
+    assert.equal(existsSync(gone), false, "an idle neighbour proves the seed pass ran\n" + out);
+  });
+  for (const probe of ["activity", "ctime", "identity", "lsof", "docker", "parent-mount"]) {
+    withFixture(fx => {
+      const p = file(join(fx.home, ".claude.json.rmd-seed.Hold01"), "account seed\n");
+      age(p, 13);
+      let extra: Record<string, string> = {};
+      let why: string;
+      if (probe === "activity") {
+        const find = join(fx.root, "bin/find-no-seeds");
+        writeFileSync(find, `#!/bin/bash\ncase "$*" in *rmd-seed*) exit 1 ;; esac\nexec '${fx.env.RMD_CLEANUP_FIND}' "$@"\n`, { mode: 0o755 });
+        extra = { RMD_CLEANUP_FIND: find }; why = "activity probe failed (unknown)";
+      } else if (probe === "ctime") {
+        extra = { RMD_CLEANUP_FIND: "find" }; why = "written within 360 min";
+      } else if (probe === "identity") {
+        writeFileSync(join(fx.root, "bin/stat"),
+          '#!/bin/bash\ncase "$*" in *rmd-seed*) echo "stat: account seed unavailable" >&2; exit 1 ;; esac\nPATH="$TEST_HOST_PATH" exec stat "$@"\n', { mode: 0o755 });
+        extra = { PATH: `${join(fx.root, "bin")}:${process.env.PATH}`, TEST_HOST_PATH: process.env.PATH ?? "/usr/bin:/bin" };
+        why = "temp file identity unreadable: read=stat: account seed unavailable (unknown)";
+      } else if (probe === "lsof") {
+        extra = { FAKE_LSOF_FAIL: "1" }; why = "lsof failed (fail closed)";
+      } else if (probe === "parent-mount") {
+        writeFileSync(join(fx.root, "bin/docker"),
+          `#!/bin/bash\nif [ "$1" = ps ]; then echo c1; elif [[ "$*" = *Mounts* ]]; then echo '${fx.home}'; fi\n`, { mode: 0o755 });
+        why = "running container mount";
+      } else {
+        writeFileSync(join(fx.root, "bin/docker"), "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+        why = "Docker mount snapshot failed (fail closed)";
+      }
+      const out = ok(fx, extra);
+      assert.ok(existsSync(p), probe + out);
+      assert.ok(has(out, `KEEP ${p}: ${why}`), out);
+    });
+  }
+});
+
+test("W1-T19915 criterion 3: the root temp pass leaves the fleet login and projects byte-identical", () => {
+  withFixture(fx => {
+    const s = store(fx);
+    for (const name of [".claude.json", ".credentials.json", "settings.json", "projects/-p/session.jsonl"]) {
+      file(join(s.root, name), `${name}\n`);
+    }
+    const homeFiles = [".claude.json", ".rmd-claude-account.json", "notes.txt", "nested/.claude.json.rmd-seed.Keep01",
+      ".claude.json.rmd-seed.directory/payload"].map(name => file(join(fx.home, name), `${name}\n`));
+    symlinkSync(join(fx.home, "notes.txt"), join(fx.home, ".claude.json.rmd-seed.Link01"));
+    age(fx.home, 13);
+    const before = snapshot(s.root);
+    const bytes = homeFiles.map(p => readFileSync(p));
+    const gone = file(join(fx.home, ".claude.json.rmd-seed.Gone01"), "account seed\n");
+    age(gone, 13);
+    const out = ok(fx);
+    assert.equal(existsSync(gone), false, "the seed pass ran\n" + out);
+    assert.deepEqual(snapshot(s.root), before, out);
+    assert.deepEqual(homeFiles.map(p => readFileSync(p)), bytes, out);
+    assert.ok(existsSync(join(fx.home, ".claude.json.rmd-seed.Link01")), out);
   });
 });
