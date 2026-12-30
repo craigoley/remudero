@@ -30,18 +30,21 @@ function edited(from: string, to: string, source = REAL): string {
   return source.replace(from, () => to);
 }
 const withRow = (row = ROW): string => edited(OPEN, OPEN + row);
-const FIRST = REAL.slice(REAL.indexOf(OPEN) + OPEN.length).split("},\n")[0] + "},\n";
+// Chosen by content: a build may add its row above every other one, and then the first row can hold another value.
+const KEPT: string = REAL.slice(REAL.indexOf(OPEN) + OPEN.length).split(/(?<=\},\n)/)
+  .find((row) => row.startsWith("  { file: ") && row.includes('cold: "refuses"')) ?? "";
+assert.ok(KEPT, 'the real registry holds a whole row with cold: "refuses"');
 
 const REFUSED: Array<[string, string]> = [
   ["nothing changed", REAL],
-  ["an existing row changed", edited(FIRST, FIRST.replace('cold: "refuses"', 'cold: "never-reaches"'))],
-  ["an existing row changed beside a new one", edited(FIRST, ROW + FIRST.replace('cold: "refuses"', 'cold: "never-reaches"'))],
-  ["an existing row removed", edited(FIRST, "")],
-  ["an existing row removed beside a new one", edited(FIRST, ROW)],
+  ["an existing row changed", edited(KEPT, KEPT.replace('cold: "refuses"', 'cold: "never-reaches"'))],
+  ["an existing row changed beside a new one", edited(KEPT, ROW + KEPT.replace('cold: "refuses"', 'cold: "never-reaches"'))],
+  ["an existing row removed", edited(KEPT, "")],
+  ["an existing row removed beside a new one", edited(KEPT, ROW)],
   ["a name added to a declare list", edited(LIST_NAME, LIST_NAME.replace('Filing"', 'Filing readsNew"'))],
   ["a line added to a declare list", edited(LIST_NAME, `${LIST_NAME},\n    "src/lib/new-reader.ts": "readsNew"`)],
   ["a new declare list", withRow('  ...declare("never-reaches", LIVE_ONLY, { "src/lib/new-reader.ts": "readsNew" }),\n')],
-  ["a row a kept row already declares", withRow(FIRST)],
+  ["a row a kept row already declares", withRow(KEPT)],
   ["the same row twice", withRow(ROW + ROW)],
   ["a reason that is not plain text", withRow(ROW.replace('"reads every archive with no cold check"', "UNION_READ"))],
   ["a blank reason", withRow(ROW.replace("reads every archive with no cold check", " "))],

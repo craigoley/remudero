@@ -1479,15 +1479,20 @@ function lostLease(e: unknown): boolean {
 }
 
 /** W1-T15032: the failure text names the error and every cause in its chain; a cause is where the real reason is. */
-export function pushFailure(branch: string, e: unknown): string {
+export function causeChain(e: unknown): string {
   const parts: string[] = [];
   const seen = new Set<unknown>();
   for (let link: unknown = e; link !== undefined && link !== null && !seen.has(link); link = (link as { cause?: unknown }).cause) {
     seen.add(link);
     parts.push(String((link as Error)?.message ?? link));
   }
-  if (answerLost(e)) return `the answer to the push of ${branch} was lost, so the next pass reads the branch before it pushes: ${parts.join(": caused by ")}`;
-  return `${branch} was not pushed, and no lease was lost, so nothing was re-derived: ${parts.join(": caused by ")}`;
+  return parts.join(": caused by ");
+}
+
+export function pushFailure(branch: string, e: unknown): string {
+  const detail = causeChain(e);
+  if (answerLost(e)) return `the answer to the push of ${branch} was lost, so the next pass reads the branch before it pushes: ${detail}`;
+  return `${branch} was not pushed, and no lease was lost, so nothing was re-derived: ${detail}`;
 }
 
 function* tipAuthor(net: LandingNet, sha: string | undefined): Generator<LandingAsk, string | undefined, AskReply> {
@@ -4695,7 +4700,7 @@ function* taskFilesLandingSteps(
     });
     return wait(error);
   } catch (e) {
-    result.error = String((e as Error)?.message ?? e);
+    result.error = e == null ? String(e) : causeChain(e);
     try {
       result.waiting = queued().map((f) => f.relPath);
     } catch {

@@ -136,7 +136,6 @@ test("W1-T16297 criterion 3: a live pass over a sixty-day-idle store leaves the 
     const claude = join(fx.home, ".claude");
     file(join(s.root, ".credentials.json"), '{"claudeAiOauth":{"accessToken":"fixture"}}\n');
     file(join(s.root, ".claude.json"), '{"userID":"fixture"}\n');
-    file(join(s.root, ".claude.json.tmp.1234.5678"), "{}\n");
     file(join(s.root, "backups/.claude.json.backup.1"), "{}\n");
     file(join(s.root, "sessions/4242.json"), '{"pid":4242}\n');
     file(join(s.root, "session-env/abc/hook-1.sh"), "export X=1\n");

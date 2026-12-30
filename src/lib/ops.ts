@@ -12,6 +12,7 @@ import {
   feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatus, stageFeedbackCapture,
   type FeedbackEntry, type FeedbackOrigin,
 } from "./feedback.js";
+import { belowFloorRetirementReason, recaptureReason } from "./feedback-record-merge.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
@@ -666,23 +667,27 @@ export function staleAlertFeedbackIds(
 
 /** As this reconciler's below-floor retirement wrote it; a human's own rejection carries no such reason. */
 function isBelowFloorRetirement(record: { status?: unknown; settled_reason?: unknown } | undefined): boolean {
-  return record?.status === "rejected" && record.settled_reason === BELOW_FLOOR_REASON;
+  return record?.status === "rejected" && (record.settled_reason === BELOW_FLOOR_REASON
+    || (typeof record.settled_reason === "string" && /^below the capture floor \(retirement #[1-9][0-9]*\)$/.test(record.settled_reason)));
 }
 
-/**
- * How to undo entry `id`'s below-floor retirement. `requeue`: it still waits in the landing queue, so it goes
- * back to `new` there. `successor`: the checkout holds it, so it has landed, and the merge rule never moves a
- * record back to `new`: a new entry is filed instead. A landed, unsynced retirement waits for the sync.
- */
+/** Numbered retirements return in place; only landed legacy retirements need a successor. */
 function recaptureRoute(
   root: string, id: string, waiting: QueuedFeedbackRecord | undefined,
-): "requeue" | "successor" | undefined {
+): { kind: "requeue" | "successor"; reason: string } | undefined {
   const held = heldAlertRecord(root, id);
   if (isBelowFloorRetirement(held)) {
     const ours = !waiting || isBelowFloorRetirement(waiting) || (waiting.status === "new" && waiting.settled_reason === RECAPTURE_REASON);
-    return ours ? "successor" : undefined;
+    if (!ours) return undefined;
+  } else if (!isBelowFloorRetirement(waiting) || (held && held.status !== "new")) {
+    return undefined;
   }
-  return isBelowFloorRetirement(waiting) && (!held || held.status === "new") ? "requeue" : undefined;
+  const retired = isBelowFloorRetirement(waiting) ? waiting : held;
+  const number = /^below the capture floor \(retirement #([1-9][0-9]*)\)$/.exec(String(retired?.settled_reason));
+  return {
+    kind: number || !isBelowFloorRetirement(held) ? "requeue" : "successor",
+    reason: number ? recaptureReason(Number(number[1])) : RECAPTURE_REASON,
+  };
 }
 
 /**
@@ -840,9 +845,11 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       const waiting = queued!.get(feedbackEntryRepoPath(feedbackId));
       const route = recaptureRoute(deps.root, feedbackId, waiting);
       if (!route) continue;
-      const successorId = route === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
+      const previous = latest.get(feedbackId);
+      if (route.kind === "requeue" && previous?.step === OPS_FEEDBACK_RECAPTURED_STEP && previous.reason === route.reason) continue;
+      const successorId = route.kind === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
       if (successorId === undefined) {
-        setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: RECAPTURE_REASON });
+        setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: route.reason });
       } else {
         file(alert, successorId, `\n\nCaptured again: it rose into the capture floor after ${feedbackId} was retired below it.`);
         // A queued move back to `new` that the landed retirement overtook can never land.
@@ -857,7 +864,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
         step: OPS_FEEDBACK_RECAPTURED_STEP,
         feedback_id: feedbackId,
         ...(successorId === undefined ? {} : { successor_id: successorId }),
-        reason: RECAPTURE_REASON,
+        reason: route.reason,
       });
     }
     // RECONCILE the other direction (impl-EV): the capture loop above only ever ADDS. An entry
@@ -869,14 +876,17 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
     );
     for (const feedbackId of stale) {
       const belowFloor = openIds.has(feedbackId);
-      setFeedbackStatus(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: BELOW_FLOOR_REASON } : {}) });
+      const held = queued?.get(feedbackEntryRepoPath(feedbackId)) ?? heldAlertRecord(deps.root, feedbackId);
+      const recaptured = /^alert rose into the capture floor \(after retirement #([1-9][0-9]*)\)$/.exec(String(held?.settled_reason));
+      const reason = belowFloor ? belowFloorRetirementReason(1 + Number(recaptured?.[1] ?? 0)) : "alert is no longer open (dismissed or fixed)";
+      setFeedbackStatus(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: reason } : {}) });
       reconciled.push(feedbackId);
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId,
         task_id: "OPS",
         step: OPS_FEEDBACK_RECONCILED_STEP,
         feedback_id: feedbackId,
-        reason: belowFloor ? BELOW_FLOOR_REASON : "alert is no longer open (dismissed or fixed)",
+        reason,
       });
     }
     appendLedger(deps.ledgerPath, {

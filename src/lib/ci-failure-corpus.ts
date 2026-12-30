@@ -21,7 +21,7 @@
 // returns data cannot launder anything, and the fetching lives at the call site where the existing
 // pacing and gateway already are.
 
-import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt, rollupProducerKey, type RollupCheckEntry } from "./sweep.js";
+import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt, rollupProducerKey, withoutDownstreamGateFailure, type RollupCheckEntry } from "./sweep.js";
 import { checkRunListingSteps, combinedStatusRestArgs, rollupFromRest, runGhReadSteps } from "./open-prs-rest.js";
 import type { LedgerLine } from "./ledger.js";
 
@@ -81,6 +81,9 @@ export interface CiFailurePair {
   greenSha?: string;
   repairFiles?: string[];
   state: CiFailurePairState;
+  /** On every red commit of this pair, the check was red only because a check it collects was red. A gate's fire rate
+   *  still counts it; no lesson is learned from it, because it names no cause. */
+  collected?: true;
 }
 
 export interface CiFullyObservedGatePr {
@@ -235,6 +238,16 @@ export function refusalLocalityReport(
   return { counts, alreadyCatchable, total: jobs.length, lines };
 }
 
+/** The checks of one commit that are red only because a check they collect is red, by the sweep's own rule
+ *  ({@link withoutDownstreamGateFailure}). No job collects a commit status such as the review, so a status explains
+ *  nothing. */
+function redOnlyBecauseCollected(entries: readonly RollupCheckEntry[]): Set<string> {
+  const red = entries.filter((entry) => entry.name !== undefined && REQUIRED_CHECK_FAIL.has(gateState(entry)))
+    .map((entry) => ({ name: gateName(entry), logTail: "", conclusion: gateState(entry) }));
+  const own = new Set(withoutDownstreamGateFailure(red).map((failure) => failure.name));
+  return new Set(red.map((failure) => failure.name).filter((name) => !own.has(name)));
+}
+
 export function collectCiFailureCorpus(input: CiFailureCorpusInput): CiFailureCorpus {
   const pairs: CiFailurePair[] = [];
   const unreadableShas: string[] = [];
@@ -251,7 +264,9 @@ export function collectCiFailureCorpus(input: CiFailureCorpusInput): CiFailureCo
         unreadableShas.push(commit.sha);
         continue; // NEVER read as green: an unread gate is not a passing one.
       }
-      for (const entry of dedupeRollupByLatestAttempt(commit.rollup)) {
+      const entries = dedupeRollupByLatestAttempt(commit.rollup);
+      const collected = redOnlyBecauseCollected(entries);
+      for (const entry of entries) {
         const gate = gateName(entry);
         if (!gate) continue;
         const producer = rollupProducerKey(entry);
@@ -260,9 +275,13 @@ export function collectCiFailureCorpus(input: CiFailureCorpusInput): CiFailureCo
           terminalGates.add(gate);
         }
         if (REQUIRED_CHECK_FAIL.has(state)) {
-          if (openByGate.has(producer.key)) continue; // already tracking this gate's red on this PR
+          const tracked = openByGate.get(producer.key);
+          if (tracked) { // already tracking this gate's red on this PR
+            if (!collected.has(gate)) delete tracked.collected; // now red with nothing to explain it
+            continue;
+          }
           const pair: CiFailurePair = { pr: pr.number, gate, redSha: commit.sha, state: "open",
-            ...(producer.known ? { producerKey: producer.key } : {}) };
+            ...(producer.known ? { producerKey: producer.key } : {}), ...(collected.has(gate) ? { collected: true as const } : {}) };
           openByGate.set(producer.key, pair);
           pairs.push(pair);
         } else if (REQUIRED_CHECK_OK.has(state)) {

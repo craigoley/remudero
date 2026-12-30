@@ -900,7 +900,9 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const scores = models.map((m) => scoreCalibrationModel(m, runs));
   for (const score of scores) {
     const key = `${score.provider}:${score.model}`;
-    const role = incidentRoleOf(score, incidents);
+    const incident = deps.incidentId === undefined
+      ? incidentRoleOf(score, incidents)?.incident
+      : incidents.find((i) => i.id === deps.incidentId);
     deps.log({
       // W1-T15450: a pass that started no case scored nothing; a success-shaped row over it hid that calibration never ran.
       step: REVIEW_CALIBRATION_RESULT_STEP, outcome: ran === 0 ? "no-cases" : "scored", epoch: current.epoch, provider: score.provider, model: score.model,
@@ -909,7 +911,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       stopped: decisions.filter((d) => d.decided && d.pair.includes(key)).map((d) => ({
         pair: d.pair, metric: d.metric, decision: `decided: ${d.better} is right more often`, p_value: d.pValue, cases_spent: d.casesSpent,
       })),
-      ...(role === undefined ? {} : { incident_id: role.incident.id, baseline_models: role.incident.baselineModels }),
+      ...(incident === undefined ? {} : { incident_id: incident.id, baseline_models: incident.baselineModels }),
       ...runFor,
     });
   }

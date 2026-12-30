@@ -1,5 +1,5 @@
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { acquireInflightLock, parseInflightLockInfo, type InflightLockHandle } from "./inflight-lock.js";
@@ -317,10 +317,10 @@ function appendThreadMessageHeld(identity: ThreadIdentity, role: ThreadMessageRo
   const seq = existing.messages.reduce((max, message) => Math.max(max, message.seq), 0) + 1;
   const message: ThreadMessage = { threadId, role, body, seq, ts: now(), ...(extra ? { extra } : {}) };
   if (!owns()) throw new InboxThreadMutationError();
-  mkdirSync(dirname(deps.threadStorePath), { recursive: true });
   const fd = openSync(deps.threadStorePath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
-    if (!fstatSync(fd).isFile()) throw new Error("inbox-thread: the message store is not a regular file");
+    const store = fstatSync(fd);
+    if (!store.isFile() || store.nlink !== 1) throw new Error("inbox-thread: the message store must be a private regular file");
     const bytes = Buffer.from(JSON.stringify(message) + "\n", "utf8");
     for (let at = 0; at < bytes.length;) { const count = writeSync(fd, bytes, at, bytes.length - at); if (count <= 0) throw new Error("inbox-thread: incomplete message write"); at += count; }
     fsyncSync(fd);
@@ -498,7 +498,10 @@ function syncThreadFile(path: string): void {
   syncThreadDirectory(dirname(path));
 }
 function withThreadStoreMutation<T>(deps: ThreadStoreDeps, action: (owns: () => boolean) => T): T {
-  const dir = join(dirname(deps.threadStorePath), "inbox-thread-locks"), path = join(dir, "write.lock");
+  const storeDir = resolve(dirname(deps.threadStorePath));
+  mkdirSync(storeDir, { recursive: true });
+  if (!lstatSync(storeDir).isDirectory()) throw new Error("inbox-thread: the store directory must be a real directory");
+  const dir = join(storeDir, "inbox-thread-locks"), path = join(dir, "write.lock");
   const acquire = (): InflightLockHandle => acquireInflightLock(dir, "write", { run_id: `inbox-thread:${randomUUID()}`, reclaim: false });
   let lock: InflightLockHandle;
   try { lock = acquire(); }

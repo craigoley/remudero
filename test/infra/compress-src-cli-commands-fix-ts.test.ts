@@ -130,3 +130,20 @@ test("W1-T19661: the compressed file keeps its executable tokens", () => {
   if (pair === undefined) return;
   assertSameTokens(pair.actual.tokens, pair.base.tokens, "executable tokens match the pre-compression source");
 });
+
+test("W1-T19962: comment compression preserves executable code", (t) => {
+  const pair = compressionSnapshots();
+  if (pair === undefined) return;
+  const { base, actual } = pair;
+  t.diagnostic(`comment lines ${base.commentLines} -> ${actual.commentLines}; bytes ${base.commentBytes} -> ${actual.commentBytes}`);
+  assertSameTokens(actual.tokens, base.tokens, "executable tokens match the pre-compression source");
+  assert.equal(actual.syntaxDigest, base.syntaxDigest, "newline-sensitive syntax is preserved");
+  assert.ok(actual.commentLines < base.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease");
+});
+
+test("W1-T19962: the compressed file keeps its executable tokens", () => {
+  const pair = compressionSnapshots();
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.base.tokens, "executable tokens match the pre-compression source");
+});

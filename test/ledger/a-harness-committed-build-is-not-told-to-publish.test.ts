@@ -38,7 +38,8 @@ test("a build worker the harness commits for keeps the report lines and check ru
 });
 
 test("a build worker with a shell keeps the exact contract it had", () => {
-  // The digest was taken from origin/main at 32d0c208d, before the harness version changed.
+  // Re-taken for W1-T19954: the contract now says what to do when another task already did the work
+  // (test/ledger/a-builder-says-when-another-task-already-did-the-work.test.ts pins the new words).
   const digest = createHash("sha256").update(outputContractLines("T").join("\n")).digest("hex");
-  assert.equal(digest, "da6424bd6ffd4737451be896efe9330cd75eb09bf13cfc8af294db4f5d5dc314");
+  assert.equal(digest, "b9dd009c8f2744f41fd4bcad4c75ecdcae5c75a8e5e9f2c000121f9640816152");
 });

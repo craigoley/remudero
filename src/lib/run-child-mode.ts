@@ -68,6 +68,8 @@ export interface RunChildModeEvidence {
   mode: RunChildAutoMode;
   /** W1-T9816: ledger files the window read could not read; any holds shadow. */
   unread?: readonly string[];
+  /** A child was lost and nothing has round-tripped the contract since. Detached work demotes on it (`detachedWorkModeNow`). */
+  lossUnanswered?: boolean;
 }
 
 export interface RunChildModeDecision {
@@ -112,6 +114,7 @@ export function classifyRunChildLoss(row: Record<string, unknown>): "oom_kill" |
 /** Folds one ledger row into `evidence` (mutated and returned). Rows of any other step change nothing. */
 export function foldRunChildModeEvidence(evidence: RunChildModeEvidence, row: Record<string, unknown>): RunChildModeEvidence {
   const cycle = evidence.current;
+  const { roundTrips, lost } = cycle;
   switch (row.step) {
     case "daemon.start":
       evidence.windowStart = evidence.bootTs;
@@ -158,6 +161,8 @@ export function foldRunChildModeEvidence(evidence: RunChildModeEvidence, row: Re
     default:
       break;
   }
+  if (cycle.lost > lost) evidence.lossUnanswered = true;
+  else if (cycle.roundTrips > roundTrips) evidence.lossUnanswered = false;
   return evidence;
 }
 

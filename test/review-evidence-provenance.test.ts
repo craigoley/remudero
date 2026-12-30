@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeTempDir } from "#src/lib/tmp.js";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AcceptanceCriterion } from "#src/lib/plan.js";
@@ -168,4 +170,28 @@ test("W1-T1100 wiring: runTaskBody threads the fetch outcome into the flag it ju
     /report: reviewReport,\s*\n\s*reportIsSubstitute: reviewReportIsSubstitute,/,
     "the flag must actually reach runReviewFn, not just be computed and dropped",
   );
+});
+
+test("W1-T17667 criterion 3: review evidence stays inside the materialized review checkout", async (t) => {
+  const { writeMaterializedReviewEvidence } = await import("#src/cli/commands/review.js");
+  const root = makeTempDir("review-evidence-boundary");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const checkout = join(root, "checkout");
+  const gitDir = join(checkout, ".git");
+  mkdirSync(checkout);
+  symlinkSync(root, gitDir, "dir");
+  assert.throws(() => writeMaterializedReviewEvidence(checkout, "input", { report: "fixture" }), /real checkout and Git directory/);
+  unlinkSync(gitDir);
+  mkdirSync(gitDir);
+  const outside = join(root, "outside.json");
+  writeFileSync(outside, "untouched");
+  symlinkSync(outside, join(gitDir, "rmd-review-proofs.json"));
+  assert.throws(() => writeMaterializedReviewEvidence(checkout, "proofs", { executions: [] }), { code: "EEXIST" });
+  assert.equal(readFileSync(outside, "utf8"), "untouched");
+  const alias = join(root, "alias");
+  symlinkSync(root, alias, "dir");
+  const checkoutThroughAlias = join(alias, "checkout");
+  const input = writeMaterializedReviewEvidence(checkoutThroughAlias, "input", { report: "fixture" });
+  assert.equal(input, join(checkoutThroughAlias, ".git", "rmd-review-input.json"));
+  assert.deepEqual(JSON.parse(readFileSync(input, "utf8")), { report: "fixture" });
 });

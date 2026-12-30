@@ -237,7 +237,7 @@ import { chmodSync, renameSync } from "node:fs";
 // readPauseAgeMs, refuseUnsupportedArgs, classifyReadFailure, readDiskTotalBytes,
 // classifyWorktreeBase, MemInfo, WorktreeBaseRow, readNvmrcVersion) moved with doctorCommand to src/lib/report-commands.ts
 // (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
-import { loadProposalRecords } from "./lib/plan-proposals.js";
+import { loadProposalRecords, retroProposalParityRefusal } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./lib/poll-interval.js";
@@ -653,6 +653,8 @@ import {
 // (readGhRateLimitRemaining, unrelated cadence, unchanged) — reads BOTH gh api rate_limit
 // buckets off one exec call for runDaemon's own `readGhQuota` dep, wired below.
 import {
+  DAEMON_GONE_AFTER_MS,
+  goneDaemonLastSeen,
   isBucketExhausted,
   readGhRateLimitBuckets,
   type GhRateLimitBuckets,
@@ -23205,8 +23207,9 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
+    const violations = preflight.ok ? retroProposalParityRefusal(worktreePath, "origin/main") : undefined;
     // A draft that failed its check, or that is about to be published, is never taken up again.
-    dropRetroDraft(draftPath, preflight.ok ? "publishing" : "check-failed", log);
+    dropRetroDraft(draftPath, preflight.ok && !violations ? "publishing" : "check-failed", log);
     if (!preflight.ok) {
       // W1-T2803: name what SURVIVES, never a branch that does not. The previous wording claimed the
       // run's diagnostic branch was kept at `worktreePath`, and was false twice over: `gitPushRunBranch`
@@ -23235,6 +23238,13 @@ async function retroCommand(
       return 1;
     }
     yieldPhase = undefined;
+
+    if (violations) {
+      log("retro.proposal_parity_refused", { violations });
+      say(`retro proposal parity refused — marker unchanged: ${violations.join("; ")}`);
+      worktreeRemove(repoDir, worktreePath);
+      return 1;
+    }
 
     // Publication begins only after the local gate passes. A premature owned PR is updated in
     // place by pushing this same branch; the normal path publishes the branch for the first time.
@@ -37542,6 +37552,22 @@ function parkedTaskOfAsk(askId: string, plan: Plan): string | undefined {
   return task?.verify === "human" && task.status === "queued" ? taskId : undefined;
 }
 
+/** W1-T19008: why a release into this state root would reach no daemon, or undefined when one may read it. */
+function unreadStateRefusal(verb: string, id: string, root: string, nowMs: number): string | undefined {
+  const live = readLedgerLines(ledgerPathFor({ root })); // ledger-read-intent: live — an archive is read below, only to clear a refusal.
+  if (goneDaemonLastSeen(live, nowMs) === undefined) return undefined;
+  // Rotation keeps old boot rows and archives the ticks, so just after one a live daemon's newest row is in the newest archive.
+  const { rows: rotated, coldExcluded } = readLedgerUnionRecordsSync(join(root, "state"), { order: "newest-first", maxRotations: 1,
+    where: (row) => typeof row.step === "string" && row.step.startsWith("daemon.") });
+  // An archive moved off this host may hold the last day's ticks, so it is no evidence that the daemon is gone.
+  if (coldExcluded !== undefined &&
+      (coldExcluded.throughTs === undefined || nowMs - Date.parse(coldExcluded.throughTs) <= DAEMON_GONE_AFTER_MS)) return undefined;
+  const lastSeen = goneDaemonLastSeen(rotated, nowMs);
+  return lastSeen === undefined ? undefined
+    : `rmd ${verb}: cannot release '${id}': no daemon reads the state root ${root} (its last daemon row is ${lastSeen}) — nothing released. ` +
+      "Approve in the Console, or run this command on the fleet's host.";
+}
+
 /** W1-T4050 — the proposal `approveParkedTask` stages when `risk.verifyHumanReleaseEnabled` is
  *  `false`, rather than writing the release row directly. Derived from `taskId` alone, so
  *  naming the same parked task twice while the switch stays off stages one proposal, not two
@@ -37867,6 +37893,11 @@ export async function approveCommand(
   const bareTokens = rest.filter((t, i) => !t.startsWith("--") && !(i > 0 && rest[i - 1] === "--note"));
   if (proposalId && bareTokens.length === 1 && namesATask(proposalId)) {
     const config = deps.config ?? loadConfig();
+    const unread = unreadStateRefusal("approve", proposalId, config.root, (deps.clock ?? systemClock).now());
+    if (unread !== undefined) {
+      console.error(unread);
+      return 1;
+    }
     const stateDir = join(config.root, "state");
     const replayArg = rest.find((arg, index) => rest[index - 1] !== "--note" && arg.startsWith(APPROVE_PUBLIC_REPLAY_FLAG));
     const expectedPublicDigest = replayArg?.slice(APPROVE_PUBLIC_REPLAY_FLAG.length);
@@ -37939,6 +37970,15 @@ export async function approveCommand(
   // The whole registry composes the plan, as the Inbox's does; only this ask decides whether the catalog is read.
   const registry = parseProposalRegistry(readFileIfExists(registryPath));
   const catalogState = dirname(ledgerPathFor(config));
+  // W1-T19008: before the plan load, which throws when the daemon's target checkout is gone. A reframed ask files a pull request.
+  if (/^(?:verify-human|machine-judge):/.test(proposalId) && namesATask(deriveTaskReferent(proposalId) ?? "") &&
+      !registry.some((p) => p.id === proposalId && (p.reframeHistory ?? []).some((round) => !round.retracted))) {
+    const unread = unreadStateRefusal("approve", proposalId, config.root, (deps.clock ?? systemClock).now());
+    if (unread !== undefined) {
+      console.error(unread);
+      return 1;
+    }
+  }
   const publicPlan = loadPlan(planPath);
   const plan = await readAskTaskPlan(publicPlan, registry, catalogState,
     deps.readInboxCatalog ?? ((pub) => readBoardCatalogs(pub, catalogState, deps.taskLookup?.api)),
@@ -41392,7 +41432,7 @@ async function correctCommand(rest: string[]): Promise<number> {
  * (status.ts) read exactly like a `pr.opened` reset, so the task is dispatchable on the daemon's next tick. Best-effort closes the task's open
  * circuit-breaker needs-human issue (`dispatch.circuit_broken.escalated`'s `issue_url`, if one exists and has not already gone terminal) with a pointer to
  * the release row — a close failure is reported but never blocks the release itself, since the ledger row is what dispatch reads. */
-async function releaseCommand(rest: string[]): Promise<number> {
+export async function releaseCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("release", rest.slice(1), ["--reason"], []);
   if (badArg) {
@@ -41403,6 +41443,14 @@ async function releaseCommand(rest: string[]): Promise<number> {
   if (!reason) {
     console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + usageOf("release"));
     return 2;
+  }
+
+  const configuredState = instanceStateDirIfConfigured();
+  const unread = configuredState === undefined ? undefined
+    : unreadStateRefusal("release", taskId, dirname(configuredState), systemClock.now());
+  if (unread !== undefined) {
+    console.error(unread);
+    return 1;
   }
 
   // W1-T10925: in a consumer instance cwd is the ENGINE checkout, whose plan never holds the target's ids.
