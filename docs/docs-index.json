@@ -884,6 +884,12 @@
       "grepHint": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671"
     },
     {
+      "path": "docs/forensics/foreign-namespace-test-slot-owner-native-verification.md",
+      "title": "Foreign-namespace test-slot owner native verification",
+      "summary": "Recorded 2026-12-30 UTC against checkout",
+      "grepHint": "Foreign-namespace test-slot owner native verification"
+    },
+    {
       "path": "docs/forensics/foreign-task-quiet-admission.md",
       "title": "Foreign-task quiet-admission hold",
       "summary": "The live cause is indeterminate: the available source and public PR evidence do not identify",
