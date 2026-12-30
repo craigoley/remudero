@@ -33,6 +33,8 @@
 # R162: fix rounds on W1-T19826 (#25425), W1-T19864 (#25443), W1-T19854 (#25463), W1-T10767 (#25458) and W1-T19655 (#25452) could
 # not run their tests because the checkout had no `tsx` or linked dependencies; W1-T19922 (#25455) and W1-T19902 (#25478)
 # lacked localhost.
+# R164: W1-T19888 (#25581) and W1-T20019 (#25608) could not finish suites that need localhost, and W1-T20000 (#25585) measured source size
+# against a stale origin/main because its Git metadata is read-only.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open
