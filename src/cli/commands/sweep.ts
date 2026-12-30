@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
@@ -1186,6 +1187,26 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   };
 }
 
+async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<unknown> {
+  let live: string;
+  try {
+    live = await readFile(ledgerPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  for (const line of live.split("\n").reverse()) {
+    if (!line.includes(SWEEP_OPEN_PRS_STEP)) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row?.step === SWEEP_OPEN_PRS_STEP && row.repo === repository) return row.open_prs;
+    } catch (error) {
+      console.error(`ledger: dropping unparseable open PR snapshot in ${ledgerPath}:`, error);
+    }
+  }
+  return undefined;
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1421,8 +1442,8 @@ export function buildSweepHook(
       if (!tickRead) {
         const repository = `${owner}/${repo}`;
         const open_prs = [...new Set(openPrs.map(({ prNumber }) => `${repository}#${prNumber}`))].sort();
-        const previous = readLedgerLines(ledgerPath).findLast((row) => row.step === SWEEP_OPEN_PRS_STEP && row.repo === repository);
-        if (JSON.stringify(previous?.open_prs) !== JSON.stringify(open_prs)) {
+        const previous = await readRecordedOpenPrSet(ledgerPath, repository);
+        if (JSON.stringify(previous) !== JSON.stringify(open_prs)) {
           log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });
         }
       }
