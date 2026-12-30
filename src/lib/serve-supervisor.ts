@@ -32,6 +32,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { systemClock, type Clock } from "./clock.js";
 import type { GithubHookListenerHandle } from "./github-hook-listener.js";
 import type { ServeOnlyVerdict } from "./serve-own-code.js";
@@ -528,15 +529,18 @@ const commandEntries = new WeakMap<GenerationCommand, GenerationEntry>();
 export const generationEntryOf = (command: GenerationCommand): GenerationEntry | undefined => commandEntries.get(command);
 
 /**
- * How a slot runs serve. W1-T9117 (ADR 0008, "Serve"): it asks the slot's resolver ({@link slotGenerationEntry}) and,
- * when it answers bundle, starts `<slot>/dist/child-entries/run-task.mjs serve …` under plain node with source maps on
- * and no tsx loader. On any doubt it returns the tsx command exactly as before. Either way the entry and the reason
- * ride with the command ({@link generationEntryOf}) onto the `serve.generation_forked` row.
+ * Adapt the shared child entry choice to cluster's separate exec and execArgv. The slot's own resolver also checks
+ * its worker bundles and arms its boot attempt (ADR 0008). A miss runs with the slot's tsx loader.
  */
 export function generationCommand(serveArgs: string[], resolveEntry: (dir: string) => GenerationEntry = (dir) => slotGenerationEntry(dir)): (slot: PreparedSlot) => GenerationCommand {
   return (slot) => {
-    const entry = resolveEntry(slot.dir);
+    const launch = childEntryArgv(slot.dir, "run-task", "src/run-task.ts", serveArgs, (dir) => {
+      const verdict = resolveEntry(dir);
+      return { current: verdict.kind === "bundle", reason: verdict.reason, bundle: verdict.bundle };
+    }, { root: false });
     const loader = pathToFileURL(join(slot.dir, "node_modules", "tsx", "dist", "loader.mjs")).href;
+    const entry: GenerationEntry = { kind: launch.kind, reason: launch.reason };
+    if (launch.kind === "bundle") entry.bundle = launch.argv[0]!;
     // --expose-gc: a shed request must be able to collect what it dropped (serve-generation.ts onShedRequest).
     const command: GenerationCommand = entry.kind === "bundle" && entry.bundle !== undefined
       ? { exec: entry.bundle, execArgv: ["--expose-gc", "--enable-source-maps", "--import", childrenKeepTsxImport(loader)], args: serveArgs, cwd: slot.dir }
@@ -996,6 +1000,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     });
     // W1-T9117: the generation's boot row names which entry it starts from and why.
     opts.log("serve.generation_forked", { generation: id, sha: slot.sha, dir: slot.dir, pid: proc.pid, ...(entry ? { entry_kind: entry.kind, entry_reason: entry.reason } : {}) });
+    if (entry) opts.log(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", "serve", entry));
     return generation;
   };
 
