@@ -63,6 +63,8 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "security.codeql_summary_wording_captured",
   "security.codeql_summary_wording_escalated",
   "sweep.repeat_escalated",
+  // W1-T11751: recovery rows are scoped to the PR head; archive readers retain their history.
+  "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
