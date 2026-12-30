@@ -27,6 +27,8 @@ import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftr
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { configPath, loadConfig } from "./config.js";
@@ -380,6 +382,110 @@ export function readHostPressure(read: (path: string) => string = (path) => read
   if (cpuStallPercent !== undefined) sample.cpuStallPercent = cpuStallPercent;
   if (load1 !== undefined && Number.isFinite(load1) && load1 >= 0) sample.load1 = load1;
   return sample.cpuStallPercent === undefined && sample.load1 === undefined ? undefined : sample;
+}
+
+/** W1-T12004 — the CPU reading a static stage waits on beside another live static holder: review capacity's tier. */
+export interface StaticCpuReading {
+  tier: "calm" | "hold" | "shed";
+  /** PSI `full avg10`, the starvation signal the review shed decides on. */
+  fullPct: number;
+  somePct?: number;
+  /** This container's cpu.weight share from the host tuner's cpu-weights.json; unread, the tier holds and never sheds. */
+  weightShare?: number;
+  /** The review policy's `cpuPsiLowPct` row, and the line above which `full` is the shed tier. */
+  lowPct: number;
+  shedLinePct?: number;
+}
+
+/** Where {@link readStaticCpuPressure} reads; each default is the review lane's own source. */
+export interface StaticCpuPorts {
+  read?: (path: string) => string;
+  /** The instance state directory (`<root>/state`) holding cpu-weights.json; default the configured root's. */
+  stateDir?: () => string | undefined;
+  /** Default `sweep.reviewCapacity.cpuPsiLowPct` in this install's plan/policy.yaml (policy.ts `installPolicyPath`). */
+  lowPct?: () => number | undefined;
+  nowMs?: () => number;
+}
+
+let policyCpuPsiLowPct: { value: number | undefined } | undefined;
+function readPolicyCpuPsiLowPct(): number | undefined {
+  if (policyCpuPsiLowPct) return policyCpuPsiLowPct.value;
+  let value: unknown;
+  try {
+    const policy = parseYaml(readFileSync(fileURLToPath(new URL("../../plan/policy.yaml", import.meta.url)), "utf8")) as { sweep?: { reviewCapacity?: { cpuPsiLowPct?: { value?: unknown } } } } | null;
+    value = policy?.sweep?.reviewCapacity?.cpuPsiLowPct?.value;
+  } catch (error) {
+    // No readable policy row: no low line, so the stage is judged on memory alone, as a host with no reading is.
+    void error;
+  }
+  policyCpuPsiLowPct = { value: typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined };
+  return policyCpuPsiLowPct.value;
+}
+
+function configuredStateDir(): string | undefined {
+  try { return existsSync(configPath()) ? join(loadConfig().root, "state") : undefined; }
+  catch (error) {
+    // An unloadable config names no root: the share is unread, so the tier holds and never sheds.
+    void error;
+    return undefined;
+  }
+}
+
+/**
+ * W1-T12004 — the CPU observation review capacity judges (review-capacity.ts `readReviewHostObservation`, lane-governor.ts
+ * `readCpuWeightShare`, `cpuPressureTier`), read from the same places and judged by the same rule: `full` PSI beyond the
+ * larger of the low line and what the cpu.weight share predicts, plus one low-line width, is the shed tier. Both modules
+ * reach this one at load (lane-governor.ts reads its constants), so importing them here would close an import ring; a
+ * test pins this to `cpuPressureTier`. Undefined when no PSI `full` or no low line reads: memory then judges alone.
+ */
+export function readStaticCpuPressure(ports: StaticCpuPorts = {}): StaticCpuReading | undefined {
+  const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
+  const tryRead = (path: string): string | undefined => {
+    try { return read(path); }
+    catch (error) {
+      // An absent pressure or weights file is an unread input, as review capacity reads it.
+      void error;
+      return undefined;
+    }
+  };
+  const pressure = tryRead("/sys/fs/cgroup/cpu.pressure") ?? tryRead("/proc/pressure/cpu");
+  const avg10 = (kind: "some" | "full"): number | undefined => {
+    const match = new RegExp(`^${kind}\\s+[^\\n]*\\bavg10=(\\d+(?:\\.\\d+)?)\\b`, "m").exec(pressure ?? "");
+    return match ? Number(match[1]) : undefined;
+  };
+  const fullPct = avg10("full"), somePct = avg10("some"), lowPct = (ports.lowPct ?? readPolicyCpuPsiLowPct)();
+  if (fullPct === undefined || !Number.isFinite(fullPct) || lowPct === undefined || !Number.isFinite(lowPct)) return undefined;
+  const weightShare = staticCpuWeightShare(ports, tryRead);
+  const reading: StaticCpuReading = { tier: "hold", fullPct, ...(somePct === undefined ? {} : { somePct }),
+    ...(weightShare === undefined ? {} : { weightShare }), lowPct };
+  if (weightShare === undefined || !(weightShare > 0)) return reading;
+  const share = Math.min(1, weightShare);
+  const some = somePct !== undefined && Number.isFinite(somePct) && somePct >= fullPct ? somePct : 0;
+  reading.shedLinePct = Math.max(lowPct, (1 - share) * some) + lowPct;
+  reading.tier = fullPct > reading.shedLinePct ? "shed" : fullPct > lowPct ? "hold" : "calm";
+  return reading;
+}
+
+/** lane-governor.ts `readCpuWeightShare`: own weight over the running weights, from a record no older than twice its own interval. */
+function staticCpuWeightShare(ports: StaticCpuPorts, tryRead: (path: string) => string | undefined): number | undefined {
+  const dir = (ports.stateDir ?? configuredStateDir)();
+  const text = dir === undefined ? undefined : tryRead(join(dir, "cpu-weights.json"));
+  let record: unknown;
+  try { record = text ? JSON.parse(text) : undefined; }
+  catch (error) {
+    // A torn record is an unread share, as the review lane's reader treats it.
+    void error;
+  }
+  if (typeof record !== "object" || record === null) return undefined;
+  const { self, weights, updated_at_s: at, previous_updated_at_s: before } = record as Record<string, unknown>;
+  if (typeof self !== "string" || typeof weights !== "object" || weights === null) return undefined;
+  if (typeof at !== "number" || typeof before !== "number" || !(at > before)) return undefined;
+  if ((ports.nowMs ?? Date.now)() / 1000 - at > 2 * (at - before)) return undefined;
+  const values = Object.values(weights as Record<string, unknown>);
+  const own = (weights as Record<string, unknown>)[self];
+  if (!values.every((w) => typeof w === "number") || typeof own !== "number" || !Number.isFinite(own) || own <= 0) return undefined;
+  const total = (values as number[]).filter((w) => Number.isFinite(w) && w > 0).reduce((sum, w) => sum + w, 0);
+  return total <= 0 ? undefined : Math.min(1, own / Math.max(total, own));
 }
 
 /**
@@ -2476,6 +2582,8 @@ export interface TestSlotOptions {
   memoryHeadroom?: () => number | undefined;
   /** W1-T15479 — the host's total memory in bytes; default {@link readMemoryTotal} on this options' platform. */
   memoryTotal?: () => number | undefined;
+  /** W1-T12004 — the host's CPU tier a static stage waits on beside another live static holder; default {@link readStaticCpuPressure}. */
+  cpuPressure?: () => StaticCpuReading | undefined;
   /** The darwin `vm_stat` report the driver reads once per poll when no `memoryHeadroom` is injected (W1-T9952);
    *  default {@link readVmStat} (sync driver) or {@link readVmStatAsync} (async driver). */
   vmStat?: () => string | undefined;
@@ -3991,6 +4099,8 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive, pidNamespace = opts.pidNamespace ?? (() => readPidNamespace());
   const waitBoundMs = opts.waitBoundMs ?? TEST_SLOT_WAIT_BOUND_MS, pollMs = opts.pollMs ?? TEST_SLOT_POLL_MS;
   const mib = (bytes: number): number => Math.round(bytes / 1024 ** 2);
+  const round = (value: number): number => Math.round(value * 100) / 100;
+  const cpuOf = opts.cpuPressure ?? (() => readStaticCpuPressure());
   const viaSlot = (why: string): { slotReason: string } => ({ slotReason: why });
   if (opts.ownershipProtocol || opts.privateCoordinationRequired || opts.privateParentPolicy) return viaSlot("private coordination configured");
   let dir: string;
@@ -4177,21 +4287,30 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     const roomAsStart = startRoom !== undefined && startRoom >= projectedNeed;
     const projectedShort = projected !== undefined && projected < projectedNeed && !roomAsStart;
     const beside = projected === undefined ? "" : `; projection ${mib(projected)} MiB after the workers' claims, ${mib(projectedNeed)} MiB needed of it${roomAsStart ? `, which the ${mib(startRoom)} MiB a start has holds` : ""}`;
-    if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) return admit("open", "static admission OPEN: no memory reading on this host");
-    if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
-      return admit("admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`);
+    let fits: [StaticAdmission["outcome"], string] | undefined;
+    if (!projectedShort && (headroom === undefined || Number.isNaN(headroom))) fits = ["open", "static admission OPEN: no memory reading on this host"];
+    else if (projected !== undefined && !projectedShort && headroom! >= opts.memoryBytes) {
+      fits = ["admitted", `static admission by projection: ${mib(projected)} MiB holds ${mib(projectedNeed)} MiB for this stage and ${mib(uncharged)} MiB the projection has not charged; headroom ${mib(headroom!)} MiB${beside}`];
+    } else if (projected === undefined && (seen.holders.length === 0 || headroom! >= need)) {
+      fits = ["admitted", `static admission by memory: headroom ${mib(headroom!)} MiB holds ${mib(need)} MiB for this stage and ${seen.holders.length} live holder(s)${beside}`];
     }
-    if (projected === undefined && (seen.holders.length === 0 || headroom! >= need)) {
-      return admit("admitted", `static admission by memory: headroom ${mib(headroom!)} MiB holds ${mib(need)} MiB for this stage and ${seen.holders.length} live holder(s)${beside}`);
-    }
+    // W1-T12004: beside another live static holder, the host's CPU in review capacity's shed tier holds this stage too, under
+    // the same bound. As filed: five were admitted together by memory alone at a 1-minute load of 100 on 8 cores. The only
+    // static holder is never held, so one always runs; no reading leaves memory to judge alone.
+    const cpu = seen.counted.some((held) => !held.slot) ? cpuOf() : undefined, cpuShed = cpu?.tier === "shed";
+    if (fits && !cpuShed) return admit(fits[0], fits[1]);
+    const cpuNote = cpu && cpuShed ? `; CPU in the shed tier: PSI full ${cpu.fullPct}% over the ${round(cpu.shedLinePct!)}% shed line (some ${cpu.somePct ?? "unread"}%, cpu.weight share ${round(cpu.weightShare!)}, low line ${cpu.lowPct}%)` : "";
+    const cpuFields = cpu ? { cpuTier: cpu.tier, cpuPsiFullPct: cpu.fullPct, ...(cpu.shedLinePct === undefined ? {} : { cpuShedLinePct: round(cpu.shedLinePct) }) } : {};
+    const heldBy = [...(fits ? [] : ["memory"]), ...(cpuShed ? ["cpu"] : [])];
     if (waited() >= waitBoundMs) {
-      log(JSON.stringify({ step: "test_slot.static_wait_bound_exceeded", label, waitedMs: waited(), holders: seen.holders }));
-      return admit("wait_bound_exceeded", `static admission WAIT BOUND EXCEEDED after ${Math.round(waited() / 1000)}s headroom ${mib(headroom ?? 0)} MiB < ${mib(need)} MiB beside ${seen.holders.join("; ")}${beside}; ran anyway`);
+      log(JSON.stringify({ step: "test_slot.static_wait_bound_exceeded", label, waitedMs: waited(), holders: seen.holders, heldBy, ...cpuFields }));
+      const memory = fits ? `headroom ${mib(headroom ?? 0)} MiB holds ${mib(need)} MiB` : `headroom ${mib(headroom ?? 0)} MiB < ${mib(need)} MiB`;
+      return admit("wait_bound_exceeded", `static admission WAIT BOUND EXCEEDED after ${Math.round(waited() / 1000)}s ${memory} beside ${seen.holders.join("; ")}${cpuNote}${beside}; ran anyway`);
     }
     if (!announced) {
       announced = true;
-      log(JSON.stringify({ step: "test_slot.static_waiting", label, headroomMiB: mib(headroom ?? 0), needMiB: mib(need), holders: seen.holders,
-        ...(projected === undefined ? {} : { projectedMiB: mib(projected), projectedNeedMiB: mib(projectedNeed) }) }));
+      log(JSON.stringify({ step: "test_slot.static_waiting", label, heldBy, headroomMiB: mib(headroom ?? 0), needMiB: mib(need), holders: seen.holders,
+        ...(projected === undefined ? {} : { projectedMiB: mib(projected), projectedNeedMiB: mib(projectedNeed) }), ...cpuFields }));
     }
     yield Math.min(pollMs, Math.max(0, waitBoundMs - waited()));
   }
