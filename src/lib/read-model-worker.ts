@@ -1318,7 +1318,7 @@ function registeredProjectPages(keys: readonly string[], registered: ReadonlySet
 function withoutProjectPages(entry: ReadModelBodyEntry): ReadModelBodyEntry {
   if (entry.view !== READ_MODEL_STATUS_VIEW) return entry;
   const data = entry.body.data as { shadow?: ShadowReadiness[] } | null | undefined;
-  if (!data?.shadow?.some(row => row.projectPages !== undefined)) return entry;
+  if (data?.shadow === undefined || data.shadow.every(row => row.projectPages === undefined)) return entry;
   return { ...entry, body: { ...entry.body, data: { ...data, shadow: data.shadow.map(({ projectPages: _pages, ...row }) => row) } } };
 }
 
