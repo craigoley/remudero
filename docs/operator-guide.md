@@ -2440,7 +2440,9 @@ export rows and have no unclassified meter. It is measured each day, never a con
   and the band.
 - `unreconcilable`: unclassified meter, no traffic that day, no control deployment that day, no
   export rows for it, or incomplete receipts. A reconciliation never sends a request to make
-  traffic.
+  traffic. A receipt is also incomplete when it adds up several requests, passes the model's
+  long-context line only in total, and does not say which requests did: Azure picks that rate per
+  request. Receipts written since W1-T20106 say so in `tokens.longContext`.
 
 **One-time setup: a daily actual-cost export.** Run this once from a session signed in to the
 subscription that holds the cash accounts (it needs the `costmanagement` CLI extension and a storage

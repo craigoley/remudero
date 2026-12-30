@@ -200,6 +200,7 @@ import {
   type StderrSink,
 } from "./worker-containment.js";
 import {
+  type CashRequestTokens,
   abandonProviderWindowMeasurement,
   beginProviderWindowMeasurement,
   claudeCapacityFromUsage,
@@ -298,6 +299,9 @@ export interface TokenUsage {
   output: number;
   cacheRead: number;
   cacheCreation: number;
+  /** W1-T20106: the part of these counts whose requests were billed at the model's long-context rate. Present, zeros
+   *  included, only on a cash run of a model whose rate depends on one request's size. */
+  longContext?: CashRequestTokens;
 }
 
 /** SDK 0.3.209 ModelUsage: map keys name models actually used, possibly different from the requested model. */

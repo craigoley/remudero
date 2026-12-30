@@ -68,6 +68,7 @@ export interface CashInvoiceDeploymentFigures {
   /** True when the price row carries `unbilledAzureOpenAi429`: a control, never verdicted. */
   control: boolean;
   receipts: number;
+  /** Receipts whose token counts are partial, or whose long-context share is not recorded. */
   incompleteReceipts: number;
   exportRows: number;
   /** Billed dollars on rows under this deployment's stem whose meter name names no meter. */
@@ -191,24 +192,56 @@ function meterOf(meterName: string): CashInvoiceMeter | undefined {
   return undefined;
 }
 
-/** The metered dollars of one receipt row, split by meter. Cached tokens go to the input meter when the row prices
- *  no separate cached rate; cache writes are input. */
-function meteredRow(deployment: string, price: OpenWeightPrice, tokens: Record<string, unknown>): Record<CashInvoiceMeter, number> {
-  const input = finite(tokens.input);
-  const cached = finite(tokens.cacheRead);
-  const written = finite(tokens.cacheCreation);
-  // Foundry Claude reports uncached input apart from cache reads and writes; the chat adapters include both in it.
-  const uncached = isFoundryClaudeDeployment(deployment) ? input : Math.max(0, input - cached - written);
-  const prompt = uncached + cached + written;
-  const rate = price.longContext && (price.longContext.thresholdInputTokens < 0 || prompt > price.longContext.thresholdInputTokens)
-    ? price.longContext : price;
-  const cachedRate = rate.cachedInputUsdPerMillion ?? price.cachedInputUsdPerMillion;
+type MeteredUsd = Record<CashInvoiceMeter, number>;
+
+/** `tokens` priced at one rate, split by meter. Cached tokens go to the input meter when the row prices no separate
+ *  cached rate; cache writes are input. */
+function meteredAt(deployment: string, rate: OpenWeightPrice | NonNullable<OpenWeightPrice["longContext"]>, cachedRate: number | undefined,
+  tokens: Record<string, unknown>): MeteredUsd {
+  const { uncached, cached, written } = promptOf(deployment, tokens);
   return {
     input: (uncached * rate.inputUsdPerMillion + written * (rate.cacheWriteUsdPerMillion ?? rate.inputUsdPerMillion) +
       (cachedRate === undefined ? cached * rate.inputUsdPerMillion : 0)) / 1_000_000,
     "cached input": cachedRate === undefined ? 0 : cached * cachedRate / 1_000_000,
     output: finite(tokens.output) * rate.outputUsdPerMillion / 1_000_000,
   };
+}
+
+/** Foundry Claude reports uncached input apart from cache reads and writes; the chat adapters include both in it. */
+function promptOf(deployment: string, tokens: Record<string, unknown>): { uncached: number; cached: number; written: number } {
+  const input = finite(tokens.input), cached = finite(tokens.cacheRead), written = finite(tokens.cacheCreation);
+  return { uncached: isFoundryClaudeDeployment(deployment) ? input : Math.max(0, input - cached - written), cached, written };
+}
+
+/** How many requests one receipt adds up; 1 when the row does not say. */
+function requestsOf(row: Record<string, unknown>): number {
+  return Array.isArray(row.request_efforts)
+    ? row.request_efforts.reduce((total: number, entry: { requests?: unknown } | null) => total + finite(entry?.requests), 0)
+    : typeof row.num_turns === "number" ? row.num_turns : 1;
+}
+
+/** The metered dollars of one receipt row, split by meter. Azure picks the long-context rate per request (W1-T20106), so
+ *  a receipt of several requests is priced from its own `tokens.longContext` count, never from its total.
+ *  `tierUnknown` marks one that passes the line in total and carries no such count: it is priced at the base rate and
+ *  must not be judged. */
+function meteredRow(deployment: string, price: OpenWeightPrice, row: Record<string, unknown>): { usd: MeteredUsd; tierUnknown: boolean } {
+  const tokens = row.tokens as Record<string, unknown>;
+  const { longContext } = price;
+  const base = (of: Record<string, unknown>): MeteredUsd => meteredAt(deployment, price, price.cachedInputUsdPerMillion, of);
+  if (!longContext) return { usd: base(tokens), tierUnknown: false };
+  const long = (of: Record<string, unknown>): MeteredUsd =>
+    meteredAt(deployment, longContext, longContext.cachedInputUsdPerMillion ?? price.cachedInputUsdPerMillion, of);
+  if (longContext.thresholdInputTokens < 0) return { usd: long(tokens), tierUnknown: false };
+  const { uncached, cached, written } = promptOf(deployment, tokens);
+  if (uncached + cached + written <= longContext.thresholdInputTokens) return { usd: base(tokens), tierUnknown: false };
+  if (tokens.longContext !== null && typeof tokens.longContext === "object") {
+    const above = tokens.longContext as Record<string, unknown>;
+    const rest = Object.fromEntries((["input", "output", "cacheRead", "cacheCreation"] as const)
+      .map((key) => [key, Math.max(0, finite(tokens[key]) - finite(above[key]))]));
+    const [a, b] = [long(above), base(rest)];
+    return { usd: { input: a.input + b.input, "cached input": a["cached input"] + b["cached input"], output: a.output + b.output }, tierUnknown: false };
+  }
+  return requestsOf(row) > 1 ? { usd: base(tokens), tierUnknown: true } : { usd: long(tokens), tierUnknown: false };
 }
 
 /** A produced cash receipt row: the unit the reconciler meters. */
@@ -234,9 +267,9 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
     for (const row of input.receipts) {
       if (row.model !== deployment || !cashReceipt(row) || String(row.ts ?? "").slice(0, 10) !== input.day) continue;
       receipts++;
-      if (row.token_usage_state === "partial" || row.token_usage_state === "unavailable") incompleteReceipts++;
-      const split = meteredRow(deployment, price, row.tokens as Record<string, unknown>);
-      for (const meter of METERS) metered[meter] += split[meter];
+      const { usd, tierUnknown } = meteredRow(deployment, price, row);
+      if (tierUnknown || row.token_usage_state === "partial" || row.token_usage_state === "unavailable") incompleteReceipts++;
+      for (const meter of METERS) metered[meter] += usd[meter];
     }
     const stems = [INVOICE_METER_STEMS[deployment] ?? deployment].flat().map(normalise);
     const account = input.accounts?.[deployment]?.toLowerCase();
