@@ -79,6 +79,8 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   // W1-T20049: the first is read from the archives only, the others by one open pull request or its head, and by gardens from the archives.
   // `fix.commit_refused` and `fix.stood_down` stay: they end a TASK's round (sweep.ts's readFixRungEnd), whose `fix.dispatch` row stays too.
   "fix.self_check", "fix.learnings_outcome", "fix.pin_request", "sweep.fix.dispatch_failed",
+  // W1-T11751: recovery rows are scoped to the PR head; archive readers retain their history.
+  "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
