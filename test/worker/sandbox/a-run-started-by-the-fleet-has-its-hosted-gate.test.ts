@@ -8,9 +8,9 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
@@ -78,17 +78,25 @@ process.exit(await runChildMain(process.argv.slice(2), {
   env.NODE_V8_COVERAGE = undefined; // delete is a no-op under a coverage session
   const child = spawnSync(process.execPath, ["--import", "tsx", driver, "--run-dir", dir], { cwd: REPO_ROOT, env, encoding: "utf8" });
   const status = readStatus(dir);
-  assert.ok(status.ok && status.value.failure, `the child wrote no failure: ${child.stderr}`);
-  return status.value.failure.message;
+  assert.ok(status.ok && (status.value.failure || status.value.result), `the child wrote no failure or result: ${child.stderr}`);
+  return status.value.failure?.message ?? `verdict: ${status.value.result?.verdict}`;
 }
 
 /** One run of task D whose worker writes `text`: in a run child, or here with the pre-push checks stood in for. `scanFrom` is the
  *  commit the scan starts at, main when absent. */
-async function build(t: TestContext, { text, scanFrom, core = "remudero", child = false }: { text: string; scanFrom?: string; core?: string; child?: boolean }) {
+async function build(t: TestContext, { text, scanFrom, core = "remudero", child = false, ends = STOP_AT_PUSH }: {
+  text: string; scanFrom?: string; core?: string; child?: boolean; ends?: typeof STOP_AT_PUSH | "verdict: failed";
+}) {
   // A worker's home may not sit inside a git work tree, so the run's root is a plain folder.
   const root = { dir: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hosted-gate-`)) };
   const origin = gitRepo({ bare: true, scope: t });
   const seed = gitRepo({ scope: t });
+  // Worktrees share the test checkout's node_modules; give the synthetic repo the same lockfile identity so
+  // its dependency link is a faithful setup rather than a best-effort mismatch warning.
+  const dependencyRoot = dirname(realpathSync(join(REPO_ROOT, "node_modules")));
+  for (const file of ["package.json", "package-lock.json"]) cpSync(join(dependencyRoot, file), join(seed.dir, file));
+  seed.git("add", "package.json", "package-lock.json");
+  seed.git("commit", "--quiet", "-m", "match dependency manifest");
   seed.addRemote("origin", origin.dir);
   seed.git("push", "--quiet", "origin", "main");
   const install = gitRepo({ scope: t });
@@ -127,9 +135,9 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero", child 
     for (const dir of [gh.dir, root.dir]) rmSync(dir, { recursive: true, force: true });
   });
 
-  if (child) assert.match(runInChild(root.dir, install.dir), new RegExp(STOP_AT_PUSH));
+  if (child) assert.match(runInChild(root.dir, install.dir), new RegExp(ends));
   else {
-    await assert.rejects(withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runUntilPush("D", {}, {
+    const run = withLiveWritesAllowed(() => withLiveSpawnAllowed(() => runUntilPush("D", {}, {
       root: root.dir, installRoot: install.dir, claudeBin: join(bin, "claude"),
       runPushGate: async (cwd, onScanned) => {
         const at = (rev: string) => seed.git("-C", cwd, "rev-parse", rev);
@@ -137,7 +145,9 @@ async function build(t: TestContext, { text, scanFrom, core = "remudero", child 
         onScanned?.(key);
         return { kind: "pass", reused: false, key };
       },
-    }))), new RegExp(STOP_AT_PUSH));
+    })));
+    if (ends === STOP_AT_PUSH) await assert.rejects(run, new RegExp(STOP_AT_PUSH));
+    else assert.equal((await run).verdict, "failed");
   }
   const head = readFileSync(join(root.dir, "gated-head"), "utf8");
 
@@ -163,14 +173,14 @@ test("W1-T18531 criterion 1: a run started through runTask sends its committed h
 
 test("W1-T18531 criterion 2: a run started through runTask sends nothing when a new commit holds a secret or the scan fails", async (t) => {
   await t.test("a new commit holds a secret", async (t) => {
-    const { row, head, refs, events } = await build(t, { text: `export const key = "${KEY}";\n` });
+    const { row, head, refs, events } = await build(t, { text: `export const key = "${KEY}";\n`, ends: "verdict: failed" });
     assert.equal(row.hosted_outcome, "not_pushed");
     assert.equal(row.hosted_reason, `a secret pattern matches the diff of ${head}`);
     assert.deepEqual([refs, events], [[], []]);
     assert.ok(!JSON.stringify(row).includes(KEY), "the row never holds the value");
   });
   await t.test("the run child's own pre-push checks see it first, in the build and in its repair round", async (t) => {
-    const { rows, refs, events } = await build(t, { text: `export const key = "${KEY}";\n`, child: true });
+    const { rows, refs, events } = await build(t, { text: `export const key = "${KEY}";\n`, child: true, ends: "verdict: failed" });
     assert.deepEqual(rows.map((one) => [one.result, one.push_gate, one.hosted_outcome, one.hosted_reason]),
       Array(2).fill(["fail", "refused", "not_pushed", "the pre-push checks did not pass: refused"]));
     assert.deepEqual([refs, events], [[], []]);
