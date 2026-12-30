@@ -1,5 +1,6 @@
 import { routeReviewFindingNextActions } from "../../lib/review-finding-routes.js";
 import { logText } from "../../lib/log-text.js";
+import { oneLogLine } from "../../lib/log-rotation.js";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions, type TaskLookupResult } from "../../lib/task-lookup.js";
@@ -4416,14 +4417,14 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
   }
 }
 
-/** W1-T15438: removes a record this run wrote but could not row. A removal that fails is named on stderr: the run exits 1 regardless. */
-function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): void {
+function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): string | undefined {
   try {
     remove(path);
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
-    console.error(`rmd review: the record at ${path} could not be removed (${reason})`);
+    return reason;
   }
+  return undefined;
 }
 
 /** W1-T15438 C4: the sha of the code this process loaded, read as this module is evaluated: in a bundle, right after
@@ -4592,18 +4593,23 @@ export async function writeRecordOnlyReview(args: {
     args.exit.as("record-unwritten");
     const refused = `rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
       `(${String((logError as Error)?.message ?? logError)}) for ${args.path}`;
-    if (earlierRecord === undefined) {
-      removeRecord(args.path, args.remove);
-    } else {
+    let restored = false;
+    if (earlierRecord !== undefined) {
       try {
         writeAtomic(args.path, earlierRecord, { mode: 0o600, tmpTag: "record" });
+        restored = true;
       } catch (restoreError) {
-        removeRecord(args.path, args.remove);
         console.error(`rmd review: the earlier decision at ${args.path} was lost because it could not be restored ` +
           `(${String((restoreError as Error)?.message ?? restoreError)})`);
       }
     }
-    console.error(refused);
+    if (restored) {
+      console.error(refused);
+    } else {
+      const reason = removeRecord(args.path, args.remove);
+      const outcome = reason === undefined ? "was removed" : `is still on disk: it could not be removed (${reason})`;
+      console.error(`${refused}; the record at ${args.path} ${outcome}`);
+    }
     return 1;
   }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
@@ -5475,7 +5481,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T14177: a claim refusal is returned, never discarded — another run's live claim holds this head.
     if (claimHeld !== undefined) {
       log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason: claimHeld });
-      console.log(`rmd review: PR #${view.number} not reviewed — ${logText(claimHeld)}`);
+      console.log(oneLogLine(`rmd review: PR #${view.number} not reviewed — ${claimHeld}`));
       exit.as("review-claim-held");
       return 2;
     }
@@ -5807,12 +5813,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     }
 
     console.log(
-      `\nremudero-review=${verdict.state} ${verdict.verdictWithheld ? "WITHHELD" : replayStatusAction ?? "posted"} to ${logText(view.url)} (head ${verdict.headSha.slice(0, 7)})` +
+      "\n" + oneLogLine(`remudero-review=${verdict.state} ${verdict.verdictWithheld ? "WITHHELD" : replayStatusAction ?? "posted"} to ${logText(view.url)} (head ${verdict.headSha.slice(0, 7)})` +
         (verdict.verdictWithheld ? ` — ${logText(verdict.verdictWithheld)}` : "") +
         (reviewVerdictAnnotation(verdict) ? ` — ${logText(reviewVerdictAnnotation(verdict))}` : "") +
         // W1-T1085: the same three-way fact the status itself renders — a plan-only PR is not a
         // degraded one, and saying "not certified" here contradicts the status posted seconds ago.
-        (cappedWordingApplies(verdict) ? " — CAPPED: not certified (0 proofs executed)" : ""),
+        (cappedWordingApplies(verdict) ? " — CAPPED: not certified (0 proofs executed)" : "")),
     );
     // W1-T14241: a capped code pass held as pending is withheld, yet the override that releases it is still followable.
     const cappedHoldWithheld = verdict.verdictWithheld?.startsWith(UNCERTIFIED_PASS_HELD) === true;
