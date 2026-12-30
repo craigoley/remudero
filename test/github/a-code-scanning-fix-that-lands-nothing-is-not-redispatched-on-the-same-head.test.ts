@@ -146,6 +146,7 @@ test("the scanner reads the fix child's result even when only its carried dispat
   const h = harness();
   await h.pass();
   const child = { run_id: "fix-child", round_id: "child-round" };
+  h.rung(CODE_SCANNING_FIX_DISPATCH_STEP, { phase: "child_started", child_run_id: child.run_id });
   h.rung("fix.dispatch", { ...child, mode: "ci-log", ci_failures: h.fixFailures[0]!.map(ciFailureLedgerEntry) });
   await h.pass();
   assert.deepEqual(h.escalations, []);
@@ -156,6 +157,21 @@ test("the scanner reads the fix child's result even when only its carried dispat
   assert.deepEqual(h.fixes, [HEAD]);
   assert.equal(h.escalations.length, 1);
   assert.match(h.escalations[0]!, /fix\.commit_refused.*commit preflight refused/);
+});
+
+test("an unrelated same-head fix run cannot release the scanner dispatch owner hold", async () => {
+  const h = harness();
+  await h.pass();
+  h.rung(CODE_SCANNING_FIX_DISPATCH_STEP, { phase: "child_started", child_run_id: "owned-child" });
+  h.rung("fix.dispatch", { run_id: "unrelated-run", mode: "ci-log",
+    ci_failures: h.fixFailures[0]!.map(ciFailureLedgerEntry) });
+  h.rung("fix.commit_refused", { run_id: "unrelated-run", reason: "unrelated repair refused" });
+
+  await h.pass();
+  await h.pass();
+  assert.deepEqual(h.fixes, [HEAD]);
+  assert.deepEqual(h.judged, [HEAD]);
+  assert.deepEqual(h.escalations, []);
 });
 
 test("the scanner counts a hosted child's refusal before its fix dispatch receipt even after rotation", async t => {

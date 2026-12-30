@@ -22725,16 +22725,9 @@ function codeScanningDispatchRead(
     return { kind: "empty", reason: "no fix row was recorded within the fix lane's round bound", silent: true };
   }
   const scannerReceipt = identified && effectiveOwner !== ownerRunId && after.some(line => {
-    if (line.pr_number !== prNumber || line.head_sha !== headSha) return false;
-    if (line.step === CODE_SCANNING_FIX_DISPATCH_STEP && line.phase === "child_started") {
-      return line.run_id === ownerRunId && line.child_run_id === effectiveOwner;
-    }
-    if (line.step !== "fix.dispatch" || line.run_id !== effectiveOwner || line.task_id !== taskId || !Array.isArray(line.ci_failures)) return false;
-    const numbers = line.ci_failures.flatMap(failure => {
-      const match = /^CodeQL alert #(\d+) \(/.exec(String(failure?.check));
-      return match ? [Number(match[1])] : [];
-    });
-    return codeScanningAlertsMatch(intent.alert_numbers, numbers);
+    return line.pr_number === prNumber && line.head_sha === headSha &&
+      line.step === CODE_SCANNING_FIX_DISPATCH_STEP && line.phase === "child_started" &&
+      line.run_id === ownerRunId && line.child_run_id === effectiveOwner;
   });
   if (effectiveOwner !== ownerRunId && !scannerReceipt) return endedAtBoot
     ? { kind: "retry", reason: "the latest code-scanning continuation ended at a clean boot" }
