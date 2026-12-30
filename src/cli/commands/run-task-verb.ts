@@ -44,6 +44,7 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
+import { withAddedCredentialCheck } from "../../lib/preopen-credential-check.js";
 import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
@@ -7138,16 +7139,16 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return baseGate ? baseGate(path, signal) : { kind: "pass", durationMs: 0 };
     };
     // The task's own filed `grep:` proofs, at the worker's head: a miss is a named step in this repair round, not a terminal pr_open.refused.
-    const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
+    const preopenGate = reconciledGate === undefined ? undefined : withAddedCredentialCheck(withFiledProofCheck(
       reconciledGate,
       (opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [],
       runProofOnPushedTree,
       { owner, repo: task.repo },
       () => leftOut.paths.length > 0,
-    );
+    ));
     // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
-    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
+    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: Awaited<ReturnType<NonNullable<typeof preopenGate>>> } | { yielded: RunResult }> => {
       const settled = new AbortController();
       const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
@@ -7180,6 +7181,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
+        ...(gate.credentialCheck ? { credential_check: gate.credentialCheck } : {}),
         backstop_ms, backstop_basis, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
         ...(failedDetail ? { failed_detail: failedDetail } : {}),
         ...(gate.kind === "unmeasured" || gate.kind === "skipped" ? { reason: gate.reason } : {}), ...gateFields });
@@ -7219,10 +7221,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
         log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
+          ...(repairedGate.credentialCheck ? { credential_check: repairedGate.credentialCheck } : {}),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
           ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
           ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
         updatePreopenGateAlert({ ...gateHistory, log });
+        const remainingCredentials = repairedGate.credentialCheck?.places ?? [];
+        if (remainingCredentials.length > 0) {
+          const reason = `${taskId}: credential-shaped value remains at ${remainingCredentials.join(", ")}`;
+          keepUnpushedRunHead("preopen.credential", { cause: "secret-refused", built: true });
+          log("verdict", { verdict: "failed", reason, stage: "preopen.credential", branch, cost_usd: costUsd,
+            billing_mode: billingMode(impl.childEnvKeys), account_label: impl.accountLabel, ...terminalVerdictFields(impl) });
+          say(`verdict: failed — ${reason}`);
+          return { taskId, runId, merged: false, costUsd, verdict: "failed" };
+        }
         // W1-T10752: a run never opens a PR over an unresolved merge. The worktree stays as evidence and the restored head is kept.
         const stillConflicted = reconcilePaths.length === 0 ? [] : unresolvedMainConflicts(worktreePath, reconcilePaths);
         if (stillConflicted.length > 0) {
