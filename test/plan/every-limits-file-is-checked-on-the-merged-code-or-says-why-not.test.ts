@@ -20,7 +20,7 @@ test("W1-T20071 criterion 1: the carried-step limits file is judged on the merge
     mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
     writeFileSync(join(repo.dir, path), text);
   };
-  put("package.json", '{"type":"module"}\n');
+  put("package.json", '{"type":"module","imports":{"#src/*":"./src/*"}}\n');
   put("package-lock.json", '{}\n');
   put("test/setup/tmp-hygiene.ts", "export {};\n");
   put(FILE, '{"max":1}\n');
