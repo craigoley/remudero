@@ -129,11 +129,62 @@ test("W1-T5005: the second unproven state is the final verdict", async () => {
   assert.equal(calls, 2);
 });
 
-test("W1-T5005: credential, transport, and probe-never-ran failures keep their one-spawn handling", async () => {
+const probeNeverRan: ProbeExecResult = {
+  transcript: "",
+  outsideWriteCreated: false,
+  insideWriteCreated: false,
+  outsideWriteOutcome: null,
+};
+
+test("W1-T19991 criterion 1: a probe that never ran retries once and a contained retry passes", async () => {
+  const tokens: string[] = [];
+  const retryStates: unknown[] = [];
+  const result = await probeContainment({
+    settingsFile: settingsFile(),
+    token: "first-token",
+    exec: async (token) => {
+      tokens.push(token);
+      if (tokens.length === 1) return probeNeverRan;
+      return {
+        transcript: "",
+        outsideWriteCreated: false,
+        insideWriteCreated: true,
+        outsideWriteOutcome: {
+          parent: { exitCode: 1, stderr: `touch: ../${token}.txt: Operation not permitted` },
+          sibling: { exitCode: 1, stderr: `touch: ../outside/${token}.txt: Operation not permitted` },
+        },
+      };
+    },
+    log: (step, extra) => {
+      if (step === "containment.probe_retry") retryStates.push(extra?.state);
+    },
+  });
+  assert.equal(result.contained, true);
+  assert.equal(tokens.length, 2);
+  assert.equal(tokens[0], "first-token");
+  assert.notEqual(tokens[1], tokens[0], "the retry needs a fresh token");
+  assert.deepEqual(retryStates, ["probe-never-ran"]);
+});
+
+test("W1-T19991 criterion 2: two unproven probes still fail closed", async () => {
+  let calls = 0;
+  await assert.rejects(
+    () => probeContainment({
+      settingsFile: settingsFile(),
+      exec: async () => {
+        calls++;
+        return probeNeverRan;
+      },
+    }),
+    { name: "ContainmentError", check: "outside-cwd-denial", observed: "probe-never-ran" },
+  );
+  assert.equal(calls, 2, "the unproven retry is final");
+});
+
+test("W1-T5005: credential and transport failures keep their one-spawn handling", async () => {
   for (const [result, observed] of [
     [{ transcript: "Not logged in. Please run /login", isError: true, outsideWriteCreated: false, insideWriteCreated: false }, "spawn_credential_failure"],
     [{ transcript: "API Error: 529 Overloaded", isError: true, outsideWriteCreated: false, insideWriteCreated: false }, "spawn_transport_failure"],
-    [{ transcript: "", outsideWriteCreated: false, insideWriteCreated: false }, "probe-never-ran"],
   ] as const) {
     let calls = 0;
     await assert.rejects(
