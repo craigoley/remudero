@@ -84,6 +84,19 @@ test("W1-T14054: restoring an activity slot considers the worker stand-in", (t) 
   assert.deepEqual(f.parity(extended), [[TASK, "worker", time(25)]]);
 });
 
+test("W1-T14054 criterion 2: a withdrawn stand-in's slot goes to its run's worker row before an older run's activity", (t) => {
+  const f = fixture(t);
+  f.append(
+    sweep("newer", 1), activity("older", 10),
+    row("worker.activity", "newer", 20, { event_kind: "working", requested_model: "sonnet" }),
+  );
+  const extended = f.board();
+  assert.deepEqual(f.parity(extended), [[TASK, "newer", time(20)]]);
+  // The repeat empties the slot that skips repeats. The worker row at 20 takes it, so "older" at 10 must not come back.
+  f.append(sweep("newer", 30));
+  assert.deepEqual(f.parity(extended), []);
+});
+
 test("W1-T14054 criterion 3: a second deletion during reset is included in the same update", (t) => {
   const f = fixture(t);
   f.append(fact("anchor", 1), fact("older", 10), fact("newer", 20));
