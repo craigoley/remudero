@@ -1,8 +1,8 @@
+import { createRequire } from "node:module";
 import { systemClock, type Clock } from "./clock.js";
 import { parse } from "yaml";
-import { parseSync } from "@swc/core";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 
 export type DocsRead = (path: string) => string;
 export interface DocsFinding { kind: "unmapped_doc" | "stale_policy_value" | "undocumented_flag"; path: string; detail: string }
@@ -26,6 +26,9 @@ export function scanDocsDrift(read: DocsRead) {
       }
     }
   }
+  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and every
+  // rmd command imports this module, the read-only inspection included.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
   const source = parseSync(commands, { syntax: "typescript" });
   const entries: { name: string; syntax: string }[] = [];
   for (const item of source.body) {
@@ -67,10 +70,19 @@ export function scanDocsDrift(read: DocsRead) {
 export function docsGardenPass(stateDir: string, repoRoot: string, log: (step: string, data: Record<string, unknown>) => void, clock: Clock = systemClock) {
   return async () => {
     const day = clock.iso().slice(0, 10);
-    const history = readLedgerUnionRecordsSync(stateDir, { step: ["docs_garden.shadow", "docs_garden.unreadable"],
-      sinceTs: `${day}T00:00:00.000Z`, refuseIncomplete: true });
-    if (!history.ok || history.coldExcluded !== undefined) { log("docs_garden.unreadable", { path: history.unread.join(","), day, reason: "daily history incomplete", coldExcluded: history.coldExcluded }); return; }
-    if (history.rows.some(row => (row.step === "docs_garden.shadow" || row.step === "docs_garden.unreadable") && row.day === day)) return;
+    const unread: string[] = [];
+    const gap: { coldExcluded?: unknown } = {};
+    const missed = (file: string) => { unread.push(file); };
+    for await (const row of openLedgerUnion(stateDir, {
+      sinceTs: `${day}T00:00:00.000Z`, step: ["docs_garden.shadow", "docs_garden.unreadable"],
+      onUnreadArchive: missed, onUnreadLive: missed, onUnreadDirectory: missed,
+      onColdExcluded: cold => { gap.coldExcluded = cold; missed("ledger-cold"); },
+    })) {
+      if ((row.step === "docs_garden.shadow" || row.step === "docs_garden.unreadable") && row.day === day) return;
+    }
+    // No row was found. That proves the day is open only if every ledger file was read, and a file of no known kind was not.
+    unread.push(...listedLedgerFiles(stateDir, realLedgerFs).unclassified);
+    if (unread.length > 0) { log("docs_garden.unreadable", { path: unread.join(","), day, reason: "daily history incomplete", ...gap }); return; }
     let path = "docs/";
     try {
       const sha = (await hostWorktreeGitAsync(repoRoot, ["rev-parse", "origin/main"])).trim();

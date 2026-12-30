@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { fixedClock } from "#src/lib/clock.js";
 import { LEDGER_COLD_DIRNAME, ledgerColdIndexPath } from "#src/lib/ledger-cold-index.js";
 import { originWithClone } from "#test/helpers/git-repo.js";
@@ -83,4 +84,26 @@ test("W1-T14534 criterion 4: an unreadable source writes one unreadable row with
   await g.pass(DAY);
   await g.pass(DAY + HOUR);
   assert.deepEqual(g.rows.map(r => [r.step, r.path, r.counts]), [["docs_garden.unreadable", "plan/policy.yaml", undefined]]);
+});
+
+test("W1-T14534 criterion 4: a day recorded in a rotated archive is not scanned again", async t => {
+  const g = garden(t, seed);
+  const recorded = { ts: fixedClock(DAY).iso(), step: "docs_garden.shadow", day: "2026-12-30" };
+  writeFileSync(join(g.stateDir, "ledger.2026-12-30T10-00-00-000Z.ndjson.gz"), gzipSync(JSON.stringify(recorded) + "\n"));
+  await g.pass(DAY + 2 * HOUR);
+  assert.deepEqual(g.rows, []);
+  await g.pass(DAY + 24 * HOUR);
+  assert.deepEqual(g.rows.map(r => [r.step, r.day]), [["docs_garden.shadow", "2026-12-31"]], "control: the next day is scanned");
+});
+
+test("W1-T14534 criterion 4: a ledger file the daily check could not read is named once, with no count", async t => {
+  for (const name of ["ledger.2026-12-30T08-00-00-000Z.ndjson.gz", "ledger.of-no-known-kind"]) {
+    const g = garden(t, seed);
+    const path = join(g.stateDir, name);
+    writeFileSync(path, "not a ledger archive");
+    await g.pass(DAY);
+    await g.pass(DAY + HOUR);
+    assert.deepEqual(g.rows.map(r => [r.step, r.path, r.reason, r.counts]),
+      [["docs_garden.unreadable", path, "daily history incomplete", undefined]], name);
+  }
 });
