@@ -4668,12 +4668,17 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "gpt-5-nano": { inputUsdPerMillion: 0.05, outputUsdPerMillion: 0.4, unbilledAzureOpenAi429: true, readAt: "2026-09-15" },
   // gpt-5-mini was REMOVED, not demoted: Luna is cheaper on both axes and spends fewer reasoning tokens.
   // gpt-5.6-luna and gpt-5.6-terra price rows were retired with the cash ladder's predecessors (W1-T4081).
-  // Foundry Global Standard, 2026-09-24; requests above 272K input use long-context rates.
+  // Foundry Global Standard; requests above 272K input use long-context rates. W1-T14518 adds the cache rates, by Azure
+  // Retail Prices API meter (Foundry Models, Global Standard): "6-luna ShortCo Cd Inp" 0.01, "6-luna ShortCo Cd Wr" 0.125,
+  // "6-luna LongCo Cd Inp" 0.02, "6-luna LongCo Cd Wr" 0.25. Azure's own bill for 2026-12-29 carries the ShortCo pair;
+  // the LongCo pair is from LiteLLM's azure/gpt-6-luna row, which cites that API (read 2026-12-30).
+  // No reservationInputUsdPerMillion: a request still reserves at its input rate, and a settlement never exceeds it.
   "gpt-6-luna": {
     unbilledAzureOpenAi429: true,
-    inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.5,
-    longContext: { thresholdInputTokens: 272_000, inputUsdPerMillion: 0.2, outputUsdPerMillion: 0.75 },
-    readAt: "2026-09-24",
+    inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.5, cachedInputUsdPerMillion: 0.01, cacheWriteUsdPerMillion: 0.125,
+    longContext: { thresholdInputTokens: 272_000, inputUsdPerMillion: 0.2, outputUsdPerMillion: 0.75,
+      cachedInputUsdPerMillion: 0.02, cacheWriteUsdPerMillion: 0.25 },
+    readAt: "2026-12-30",
   },
   // Azure Global Standard, verified 2026-10-02; long context bills the entire request.
   "gpt-6.1-sol": {
