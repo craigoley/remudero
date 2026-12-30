@@ -911,3 +911,21 @@ test("a config that names no retain_days keeps a saved copy for 30 days", () => 
     assert.deepEqual([existsSync(kept), existsSync(expired)], [true, false], r.stdout);
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
+
+test("a clone whose removal would be refused for its worktree list is held before a copy is made", () => {
+  const fx = setup();
+  const closed = join(fx.root, "closed");
+  try {
+    const repo = clone(fx, "Remudero/listed");
+    mkdirSync(closed);
+    git(repo, "worktree", "add", "--quiet", "--detach", join(closed, "elsewhere"));
+    chmodSync(closed, 0o000);
+    for (const pass of [1, 2]) {
+      const r = helper(fx);
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      assert.match(r.stdout, /HOLD store-of-a-keep-scoped-checkout \(keep-inspection-unknown .*Remudero\/listed/);
+      assert.equal(existsSync(repo), true);
+      assert.deepEqual(readdirSync(join(fx.home, "Remudero-preserved")), [], `pass ${pass}`);
+    }
+  } finally { chmodSync(closed, 0o700); rmSync(fx.root, { recursive: true, force: true }); }
+});

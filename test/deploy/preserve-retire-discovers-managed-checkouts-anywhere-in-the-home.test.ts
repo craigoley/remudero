@@ -244,14 +244,21 @@ test("an alternates file that cannot be read holds every clone, and an idle work
     mkdirSync(join(wt, ".."), { recursive: true });
     git(store, "worktree", "add", "--quiet", "-b", "agent-x", wt);
     const lender = clone(fx, "Developer/agent-y/lender");
-    // iCloud evicts a file under Documents and the read then fails. A dangling link fails the same way.
     const info = join(clone(fx, "Documents/agent/borrower"), ".git/objects/info");
     mkdirSync(info, { recursive: true });
-    symlinkSync(join(fx.root, "evicted"), join(info, "alternates"));
-
-    const r = helper(fx);
+    writeFileSync(join(info, "alternates"), join(lender, ".git/objects") + "\n");
+    // iCloud evicts a file under Documents and reading it then fails with EDEADLK. Only this run sees that: a
+    // file that is really unreadable in the shared temp folder would stop the census of a suite beside this one.
+    const args = preserveRetireFixtureArgs(fx.home, HELPER, ["--home", fx.home, "--now", String(NOW), "--apply"]);
+    args[3] = args[3]!.replace("m.account_home =", `import errno, os
+def evicted(path, *a, **k):
+    if path == ${JSON.stringify(join(info, "alternates"))}: raise OSError(errno.EDEADLK, os.strerror(errno.EDEADLK))
+    return open(path, *a, **k)
+m.open = evicted
+m.account_home =`);
+    const r = spawnSync("python3", args, { encoding: "utf8", timeout: 300_000, env: { ...GIT_ENV, PATH: `${fx.bin}:${process.env.PATH}` } });
     assert.equal(r.status, 0, r.stderr + r.stdout);
-    assert.match(r.stdout, /CENSUS-INCOMPLETE alternates-unreadable \(.+\) .*Documents\/agent\/borrower\/\.git\/objects\/info\n/);
+    assert.match(r.stdout, /CENSUS-INCOMPLETE alternates-unreadable \(Resource deadlock avoided\) .*Documents\/agent\/borrower\/\.git\/objects\/info\n/);
     assert.match(r.stdout, /RETIRED worktree .*\/home\/Developer\/agent-x\/wt\n/);
     assert.equal(existsSync(wt), false, r.stdout);
     assert.match(r.stdout, /HOLD lender-unverified .*\/home\/Developer\/agent-y\/lender\n/);

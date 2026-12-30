@@ -575,6 +575,8 @@ def borrower_census(home, seconds, extra=()):
                 with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
                     lines = alternates.readlines()
             except OSError as error:
+                if not os.path.lexists(os.path.join(dirpath, "alternates")):
+                    continue  # deleted since it was listed: it no longer borrows anything
                 say("CENSUS-INCOMPLETE", f"alternates-unreadable ({error.strerror})", dirpath)
                 return None
             for line in lines:
@@ -1366,6 +1368,15 @@ def main_authorized():
                 why = "worktree-locked"
             if why:
                 keep[r.path] = why
+    # Removal asks this too, but only after the copy is made: a store it always refuses would then
+    # gain one more full copy on every pass.
+    store_holds = {}
+    for r in repos:
+        if r.path not in keep and r.store:
+            if r.store not in store_holds:
+                store_holds[r.store] = store_keep_scope(r.store, repos)
+            if store_holds[r.store]:
+                keep[r.path] = store_holds[r.store]
     lenders_ok = home_private(home)
     # A clone in a temp folder may borrow from a home checkout whether or not temp roots are scanned.
     census_extra = sorted({cfg["temp_base"], os.path.realpath(tempfile.gettempdir())})
