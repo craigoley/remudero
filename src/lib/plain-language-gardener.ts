@@ -9,9 +9,8 @@
  * origin/main and keeps both measurements in {@link plainLanguageRewritesPath}. A class is credited or debited by that
  * change, never by the merge of the filing.
  */
-import { existsSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { stagedTaskFileOrigins } from "./feedback-landing.js";
@@ -26,17 +25,21 @@ import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { retirementHoldsOrigin, taskLandedOnMain, type Task } from "./plan.js";
 import { selectorShadowPlanTasks } from "./selector-shadow-gardener.js";
+import { execFileRouted } from "./spawn-helper.js";
+import { withTempDir } from "./tmp.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PLAIN_LANGUAGE_GARDEN_NAME = "plain-language";
 /** The measurement this gardener reads. A checkout without it has nothing to garden. */
-export const PROSE_LOAD_SCRIPT = "scripts/prose-load.mjs";
+export const PROSE_LOAD_SCRIPT = join("scripts", "prose-load.mjs");
 /** It has to name the words not to use, so its own count of them is no defect, and it is never ranked. */
 const GLOSSARY = "docs/glossary.md";
 const REWRITE = "rewrite";
 const DAY_MS = 24 * 60 * 60_000;
 /** bound kind: calibrated. Sessions older than this say little about what is read now. */
 const SESSION_WINDOW_DAYS = 30;
+/** bound kind: backstop. The script takes about a second on this repository; one that hangs must not hold the pass. */
+const PROSE_LOAD_TIMEOUT_MS = 10 * 60_000;
 
 /** The kinds whose entries are files a task can rewrite. A commit subject and a filed title are records, and a command's
  *  help is one entry of a shared source file. */
@@ -47,15 +50,6 @@ type RewriteKind = (typeof REWRITE_KINDS)[number];
 export interface ProseMeasurements { longSentences: number; capitalWords: number; avoidedWords: number }
 type ProseFile = ProseMeasurements & { file: string };
 interface ProseReport { glossary: { unread?: string }; kinds: Record<string, { unread?: string; worstFiles?: ProseFile[] }> }
-/** What this gardener uses of scripts/prose-load.mjs. */
-interface ProseLoad {
-  measure(root: string): ProseReport;
-  measureKind(texts: { file: string; text: string }[], terms: string[]): ProseMeasurements;
-  avoidedTerms(glossary: string): string[];
-  commentBlocks(file: string, source: string): string[];
-  proseLiterals(source: string): string[];
-}
-
 type RewriteTask = Pick<Task, "id" | "status" | "origin" | "retirement" | "superseded_by" | "files" | "repo">;
 interface RewriteTarget { kind: RewriteKind; file: string; measured: ProseMeasurements }
 interface RankedText extends RewriteTarget { reads: number; rank: number }
@@ -119,15 +113,29 @@ export function readMeasuredRewrites(stateDir: string): MeasuredRewrite[] {
   return rewrites as MeasuredRewrite[];
 }
 
-async function loadProseLoad(root: string): Promise<ProseLoad> {
-  return (await import(pathToFileURL(join(root, PROSE_LOAD_SCRIPT)).href)) as ProseLoad;
+/** The JSON line scripts/prose-load.mjs prints last for the tree at `root`. The script never fails on what it measures. */
+async function proseLoad(repoRoot: string, root: string): Promise<ProseReport> {
+  const { stdout } = await execFileRouted(process.execPath, [join(repoRoot, PROSE_LOAD_SCRIPT), "--root", root],
+    { cwd: repoRoot, encoding: "utf8", maxBuffer: 1 << 26, timeout: PROSE_LOAD_TIMEOUT_MS });
+  const report = JSON.parse(stdout.trimEnd().split("\n").at(-1)!) as ProseReport;
+  // Without the glossary every count of its words is zero, which would read as an improvement.
+  if (report.glossary.unread !== undefined) throw new Error(`plain-language: the glossary was not read: ${report.glossary.unread}`);
+  return report;
 }
 
-/** One file's text, measured the way scripts/prose-load.mjs measures its kind. The report itself lists only the ten
- *  worst files of a kind, and a file that was rewritten well has left that list. */
-function measureText(prose: ProseLoad, terms: string[], kind: RewriteKind, file: string, source: string): ProseMeasurements {
-  const texts = kind === "code-comments" ? prose.commentBlocks(file, source) : kind === "escalations" ? prose.proseLiterals(source) : [source];
-  return countsOf(prose.measureKind(texts.map((text) => ({ file, text })), terms));
+/** One file's text, measured by the same script in a tree that holds only it and the glossary. The report of the whole
+ *  repository lists the ten worst files of a kind, and a file that was rewritten well has left that list. */
+function measureText(repoRoot: string, kind: RewriteKind, file: string, text: string): Promise<ProseMeasurements> {
+  return withTempDir("plain-language", async (root) => {
+    for (const [path, content] of [[GLOSSARY, readFileIfExists(join(repoRoot, GLOSSARY)) ?? ""], [file, text]] as const) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), content);
+    }
+    const measured = (await proseLoad(repoRoot, root)).kinds[kind];
+    if (measured?.worstFiles === undefined) throw new Error(`plain-language: ${file} was not measured: ${measured?.unread}`);
+    // Only a file with something to count is listed.
+    return countsOf(measured.worstFiles.find((row) => row.file === file) ?? { longSentences: 0, capitalWords: 0, avoidedWords: 0 });
+  });
 }
 
 /** A generated file is changed by its generator, so a rewrite of it is lost at the next run. */
@@ -185,11 +193,7 @@ async function readInventory(deps: GardenerDeps, sources: PlainLanguageSources, 
   const staged = stagedTaskFileOrigins(join(deps.stateDir, "..")).map(({ origin }) => parseRewriteOrigin(origin));
   const tasks = await readTasks(deps, sources);
   const git = (args: string[]) => hostWorktreeGitAsync(deps.repoRoot, args, { maxBuffer: 1 << 26 });
-  const prose = await loadProseLoad(deps.repoRoot);
-  const report = prose.measure(deps.repoRoot);
-  // Without the glossary every count of its words is zero, which would read as an improvement.
-  if (report.glossary.unread !== undefined) throw new Error(`plain-language: the glossary was not read: ${report.glossary.unread}`);
-  const terms = prose.avoidedTerms(readFileIfExists(join(deps.repoRoot, GLOSSARY)) ?? "");
+  const report = await proseLoad(deps.repoRoot, deps.repoRoot);
 
   const rewrites = readMeasuredRewrites(deps.stateDir);
   const settled: MeasuredRewrite[] = [];
@@ -210,7 +214,7 @@ async function readInventory(deps: GardenerDeps, sources: PlainLanguageSources, 
       continue;
     }
     const present = (await git(["ls-tree", "--name-only", "origin/main", "--", target.file])).trim() !== "";
-    const after = present ? measureText(prose, terms, target.kind, target.file, await git(["show", `origin/main:${target.file}`])) : null;
+    const after = present ? await measureText(deps.repoRoot, target.kind, target.file, await git(["show", `origin/main:${target.file}`])) : null;
     settled.push({ task_id: task.id, kind: target.kind, file: target.file, before: target.measured, after,
       improved: after && proseScore(after) < proseScore(target.measured), measured_at: clock.iso() });
   }

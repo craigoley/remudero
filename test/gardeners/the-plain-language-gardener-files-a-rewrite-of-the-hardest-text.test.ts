@@ -47,7 +47,7 @@ function world(t: TestContext, files: Record<string, string>, rows: Record<strin
   };
   commit({
     "docs/glossary.md": GLOSSARY, "docs/plain-language.md": "# The writing standard\n", "plan/tasks.yaml": "[]\n",
-    "scripts/prose-load.mjs": `export * from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "scripts/prose-load.mjs")).href)};\n`, ...files,
+    "scripts/prose-load.mjs": `import { main } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "scripts/prose-load.mjs")).href)};\nprocess.exitCode = main(process.argv.slice(2));\n`, ...files,
   }, "seed");
   const deps = (): GardenerDeps => ({
     stateDir, repoRoot: repo.dir, clock: fixedClock(box.now), seed: 1, mergedPlanLint: () => undefined, prState: () => "merged",
@@ -218,14 +218,21 @@ test("W1-T12044 criterion 3: a landed rewrite is recorded before and after, and 
   assert.equal((await w.pass())!.task.origin, "plain-language:documents:docs/stuck.md#long0-capitals21-glossary0");
 });
 
-test("W1-T12044 criterion 3: a rewrite whose file is gone from main is recorded without a verdict", async (t) => {
-  const w = world(t, { "docs/gone.md": hard(8), "docs/other.md": hard(2) });
-  const filing = (await w.pass())!;
-  w.plan(filing);
-  w.remove("docs/gone.md", filing.task);
+test("W1-T12044 criterion 3: only a source file's comments are measured, and a rewrite whose file is gone from main gives no verdict", async (t) => {
+  const w = world(t, { "docs/gone.md": hard(8), "src/code.ts": comment(6), "docs/other.md": hard(2) });
+  const gone = (await w.pass())!;
+  w.plan(gone);
+  w.remove("docs/gone.md", gone.task);
+  const code = (await w.pass())!;
+  assert.equal(code.task.origin, "plain-language:code-comments:src/code.ts#long0-capitals6-glossary0");
+  assert.deepEqual(w.record(), { alpha: 3, beta: 1 }, "no verdict, no score");
+  w.plan(code);
+  w.rewrite(code.task, { "src/code.ts": `${comment(1)}export const text = "${hard(9)}";\n` });
   assert.equal((await w.pass())!.task.files![0], "docs/other.md");
-  assert.deepEqual(readMeasuredRewrites(w.stateDir).map(({ file, after, improved }) => ({ file, after, improved })), [{ file: "docs/gone.md", after: null, improved: null }]);
-  assert.deepEqual(w.record(), { alpha: 3, beta: 1 });
+  assert.deepEqual(readMeasuredRewrites(w.stateDir).map(({ file, after, improved }) => ({ file, after, improved })), [
+    { file: "docs/gone.md", after: null, improved: null },
+    { file: "src/code.ts", after: { longSentences: 0, capitalWords: 1, avoidedWords: 0 }, improved: true },
+  ]);
 });
 
 test("W1-T12044 criterion 4: the self flow pass runs the gardener each day, and a managed repository's pass never does", async (t) => {
