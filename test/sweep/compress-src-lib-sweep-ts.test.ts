@@ -342,3 +342,16 @@ test("W1-T20000: the compressed file keeps its executable tokens", (t) => {
   assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
     "the token comparison must accompany a real comment reduction");
 });
+
+test("W1-T20000: compressed comments retain historical measurements", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  const evidence = ["1,794 passes", "38 s median", "111 s p90", "383 s maximum"];
+  for (const figure of evidence) {
+    assert.ok(source.includes(figure), `compressed comments must retain ${figure}`);
+    assert.ok(before.includes(figure), `pinned source must contain ${figure}`);
+  }
+  assert.ok(executableTokens(source).join(" ") === executableTokens(before).join(" "),
+    "historical evidence retention must not alter executable code");
+});

@@ -20579,7 +20579,8 @@ export type LightPassProgress = (event: { readonly step: LightPassWaitStep; read
 const lightPassProgressScope = new AsyncLocalStorage<LightPassProgress>();
 
 /** BACKSTOP (W1-T19778): bound each light-pass PR walk; retry it next pass. Await any running effect.
- * The 2026-12-28 prior-day maximum was 383 s; this allowance exceeds three times that maximum. */
+ * On 2026-12-28, 1,794 passes took 38 s median, 111 s p90 and 383 s maximum; this allowance exceeds
+ * three times that maximum. */
 export const LIGHT_PASS_WALK_LIMIT_MS = 20 * 60_000;
 /** The row a pass writes for each pull request it goes on without. */
 export const WALK_LEFT_BEHIND_STEP = "sweep.light_pass.walk_left_behind";
