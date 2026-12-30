@@ -3,10 +3,10 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { reservationHolderBranch } from "#src/lib/task-id-reservation.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
+import { nextTaskIdCommand } from "#test/helpers/run-task-test.js";
 
 const filingBranch = "filing-branch";
 
@@ -19,37 +19,38 @@ function fixture(t: TestContext) {
   work.git("commit", "--quiet", "-m", "seed plan");
   work.addRemote("origin", origin.dir);
   work.git("push", "--quiet", "origin", "HEAD:refs/heads/main");
+  work.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  work.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
+  setProcessEnv(t, { HOME: work.dir, GITHUB_HEAD_REF: undefined });
   return { origin, work };
 }
 
-function mint(cwd: string, args: string[] = []) {
-  const cli = pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href;
-  const script = `
-    import { nextTaskIdCommand } from ${JSON.stringify(cli)};
-    process.exitCode = await nextTaskIdCommand(process.argv.slice(1), {}, {
-      openPrTexts: () => [], destinationStateDir: () => undefined,
+async function mint(t: TestContext, cwd: string, args: string[] = []) {
+  const stdout = t.mock.method(console, "log", () => {});
+  const stderr = t.mock.method(console, "error", () => {});
+  try {
+    const status = await nextTaskIdCommand(["--reserve", ...args], {}, {
+      repoRoot: cwd,
+      runGit: (argv) => spawnSync("git", argv, { cwd, encoding: "utf8" }),
+      openPrTexts: () => [],
+      destinationStateDir: () => undefined,
     });
-  `;
-  return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "--eval", script, "--", "--reserve", ...args], {
-    cwd, encoding: "utf8", timeout: 120_000,
-    env: {
-      ...process.env,
-      HOME: cwd,
-      GITHUB_HEAD_REF: undefined,
-      GIT_AUTHOR_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
-      GIT_AUTHOR_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
-      GIT_COMMITTER_NAME: GIT_REPO_FIXTURE_IDENTITY.name,
-      GIT_COMMITTER_EMAIL: GIT_REPO_FIXTURE_IDENTITY.email,
-    },
-  });
+    return {
+      status,
+      stdout: stdout.mock.calls.map(({ arguments: values }) => values.join(" ")).join("\n"),
+      stderr: stderr.mock.calls.map(({ arguments: values }) => values.join(" ")).join("\n"),
+    };
+  } finally {
+    stdout.mock.restore();
+    stderr.mock.restore();
+  }
 }
 
-test("W1-T15036 criterion 1: a detached mint with no --branch refuses and reserves nothing", (t) => {
+test("W1-T15036 criterion 1: a detached mint with no --branch refuses and reserves nothing", async (t) => {
   const { origin, work } = fixture(t);
   work.git("switch", "--quiet", "--detach");
 
-  const result = mint(work.dir);
-  assert.ifError(result.error);
+  const result = await mint(t, work.dir);
   assert.equal(result.status, 2, result.stderr || result.stdout);
   assert.match(result.stderr, /^### rmd next-task-id --reserve: REFUSED\n  no branch to hold this id; pass --branch <name>$/m);
   assert.equal(result.stdout, "");
@@ -57,20 +58,17 @@ test("W1-T15036 criterion 1: a detached mint with no --branch refuses and reserv
   assert.equal(origin.git("for-each-ref", "refs/rmd-id/"), "");
 });
 
-test("W1-T15036 criterion 2: a named branch still reserves with its holder", (t) => {
+test("W1-T15036 criterion 2: a named branch still reserves with its holder", async (t) => {
   const { origin, work } = fixture(t);
-  const named = mint(work.dir);
-  assert.ifError(named.error);
+  const named = await mint(t, work.dir);
   assert.equal(named.status, 0, named.stderr);
   assert.equal(reservationHolderBranch(origin.git("log", "-1", "--format=%B", "refs/rmd-id/W1-T1")), filingBranch);
 
   work.git("switch", "--quiet", "--detach");
-  const refused = mint(work.dir);
-  assert.ifError(refused.error);
+  const refused = await mint(t, work.dir);
   assert.equal(refused.status, 2, refused.stderr || refused.stdout);
 
-  const explicit = mint(work.dir, ["--branch", "explicit-filing-branch"]);
-  assert.ifError(explicit.error);
+  const explicit = await mint(t, work.dir, ["--branch", "explicit-filing-branch"]);
   assert.equal(explicit.status, 0, explicit.stderr);
   assert.equal(reservationHolderBranch(origin.git("log", "-1", "--format=%B", "refs/rmd-id/W1-T2")), "explicit-filing-branch");
 });
