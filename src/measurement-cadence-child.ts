@@ -86,7 +86,8 @@ export async function launchFixLineageReplay(
     await once(replay, "spawn");
     replay.unref();
   } catch (e) {
-    writeError(`fix-lineage replay did not start: ${String(e)}\n`);
+    const reason = String(e);
+    writeError(`fix-lineage replay did not start: ${reason}\n`);
   }
 }
 
