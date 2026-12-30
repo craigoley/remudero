@@ -1225,6 +1225,82 @@ test("selected private recycler preserves configured app and heap fields after i
   } finally { fixture.cleanup(); }
 });
 
+function selectedDiagnosticFilter(input: string) {
+  return spawnSync("bash", ["-c",
+    'source "$1"; SELECTED_REGISTRY_CALLER=recycle-container; ' +
+      'SELECTED_REGISTRY_DIAGNOSTIC_COMPLETION=fixture-end-frame; selected_registry_diagnostic_filter',
+    "fixture", SCRIPT], { cwd: REPO_ROOT, encoding: "utf8", input, timeout: 10000 });
+}
+
+test("W1-T13584: the selected filter names the worker smoke verdict and code, never its message", () => {
+  const longestCode = "E" + "X".repeat(39);
+  const result = selectedDiagnosticFilter([
+    "WORKER-SMOKE FAIL ENOENT: open FAILED /private-smoke/credentials.json",
+    "  WORKER-SMOKE FAIL EACCES permission denied /private-smoke/state",
+    "\t  smoke-output| WORKER-SMOKE FAIL E_2: REFUSING /private-smoke/log",
+    "smoke-output| WORKER-SMOKE PASS OK",
+    `WORKER-SMOKE PASS ${longestCode}: secret-value --dry-run`,
+    "fixture-end-frame",
+    "WORKER-SMOKE FAIL AFTER_COMPLETION: /private-smoke/after",
+    "",
+  ].join("\n"));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, [
+    "recycle-container: worker smoke verdict: FAIL ENOENT",
+    "recycle-container: worker smoke verdict: FAIL EACCES",
+    "recycle-container: worker smoke verdict: FAIL E_2",
+    "recycle-container: worker smoke verdict: PASS OK",
+    `recycle-container: worker smoke verdict: PASS ${longestCode}`,
+    "",
+  ].join("\n"));
+  assert.doesNotMatch(result.stdout, /private-smoke|credentials|permission denied|secret-value|AFTER_COMPLETION/);
+  assert.equal(result.stderr, "");
+  const capped = selectedDiagnosticFilter("WORKER-SMOKE FAIL ENOENT: /private-smoke/state\n".repeat(65) + "fixture-end-frame\n");
+  assert.equal(capped.status, 0, capped.stderr);
+  assert.equal(capped.stdout, "recycle-container: worker smoke verdict: FAIL ENOENT\n".repeat(64));
+  const incomplete = selectedDiagnosticFilter("WORKER-SMOKE FAIL ENOENT: /private-smoke/state");
+  assert.equal(incomplete.status, 2, incomplete.stderr);
+  assert.equal(incomplete.stdout, "recycle-container: worker smoke verdict: FAIL ENOENT\n");
+});
+
+test("W1-T13584: a worker smoke line without a code token stays withheld", () => {
+  const invalid = [
+    "WORKER-SMOKE FAIL missing /private-smoke/state",
+    "  smoke-output| WORKER-SMOKE FAIL E: /private-smoke/state",
+    `WORKER-SMOKE FAIL E${"X".repeat(40)}: /private-smoke/state`,
+    ...["1BAD", "_BAD", "ERROR-PATH", "ENOENT/path", "ENOENT\tmessage", "ENOENT.message"].map(
+      token => `WORKER-SMOKE FAIL ${token}: /private-smoke/state`),
+    "WORKER-SMOKE FAIL",
+    "WORKER-SMOKE UNKNOWN ENOENT: /private-smoke/state",
+    "other-prefix WORKER-SMOKE FAIL ENOENT: /private-smoke/state",
+  ];
+  const result = selectedDiagnosticFilter([...invalid,
+    "WORKER-SMOKE FAIL missing: FAILED /private-smoke/state",
+    "WORKER-SMOKE FAIL missing: --dry-run /private-smoke/state",
+    "recycle-container: REFUSING -- selected registry unavailable (missing).",
+    "  Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy/recycle-container.sh --instance fixture, or add --leave-selected-registry with no selection to leave it.",
+    "REFUSING private-value", "FAILED /private-smoke/state", "--dry-run private-value", "private-value", "  ",
+    "fixture-end-frame", "",
+  ].join("\n"));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout,
+    "recycle-container: selected lifecycle diagnostic (private details withheld).\n".repeat(invalid.length) + [
+      "recycle-container: selected lifecycle reported refusal/failure (private details withheld).",
+      "recycle-container: selected lifecycle dry-run; image capability and live effects NOT RUN.",
+      "recycle-container: REFUSING -- selected registry unavailable (missing).",
+      "Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy/recycle-container.sh --instance fixture, or add --leave-selected-registry with no selection to leave it.",
+      "recycle-container: selected lifecycle reported refusal/failure (private details withheld).",
+      "recycle-container: selected lifecycle reported refusal/failure (private details withheld).",
+      "recycle-container: selected lifecycle dry-run; image capability and live effects NOT RUN.",
+      "recycle-container: selected lifecycle diagnostic (private details withheld).", "",
+    ].join("\n"));
+  assert.doesNotMatch(result.stdout, /worker smoke verdict:|private-smoke|private-value/);
+  assert.equal(result.stderr, "");
+  const oversized = selectedDiagnosticFilter("x".repeat(8193));
+  assert.equal(oversized.status, 2, oversized.stderr);
+  assert.equal(oversized.stdout, "recycle-container: selected lifecycle oversized diagnostic withheld.\n");
+});
+
 test("selected private shared guards cover mount aliases unknown syntax and diagnostic completion", () => {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}selected-shared-guards-`));
   const selected = join(root, "private.yaml"), safe = join(root, "safe"), alias = join(root, "alias");
