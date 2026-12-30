@@ -190,8 +190,28 @@ export interface SkillEvalVerdict {
   perTask: SkillEvalTaskRate[];
   /** Mean over measurable tasks of (with-skill pass rate − without-skill pass rate); null when none is measurable. */
   delta: number | null;
+  /** Exact one-sided Fisher p-value for pooled measurable attempts, or null when none were measurable. */
+  pValueOneSided: number | null;
+  tasksImproved: string[];
+  tasksMeasured: number;
   measurableTasks: number;
   totalCostUsd: number;
+}
+
+/** Upper hypergeometric tail conditional on the pooled pass count and the two arm sizes. */
+function pooledPassPValue(withPasses: number, withTrials: number, withoutPasses: number, withoutTrials: number): number {
+  const passes = withPasses + withoutPasses;
+  const trials = withTrials + withoutTrials;
+  if (withPasses === Math.max(0, passes - withoutTrials)) return 1;
+  const ln = [0];
+  for (let i = 1; i <= trials; i += 1) ln.push(ln[i - 1]! + Math.log(i));
+  const lnChoose = (n: number, k: number): number => ln[n]! - ln[k]! - ln[n - k]!;
+  const denominator = lnChoose(trials, withTrials);
+  let tail = 0;
+  for (let k = withPasses; k <= Math.min(withTrials, passes); k += 1) {
+    tail += Math.exp(lnChoose(passes, k) + lnChoose(trials - passes, withTrials - k) - denominator);
+  }
+  return Math.min(1, tail);
 }
 
 /**
@@ -200,23 +220,33 @@ export interface SkillEvalVerdict {
  * pass rate is below its without-skill rate, whatever the mean.
  */
 export function skillEvalVerdict(attempts: readonly Pick<SkillEvalAttempt, "taskId" | "arm" | "verdict" | "costUsd">[]): SkillEvalVerdict {
+  const pooled = { withPasses: 0, withTrials: 0, withoutPasses: 0, withoutTrials: 0 };
   const scored = [...new Set(attempts.map((a) => a.taskId))].map((taskId) => {
     const own = attempts.filter((a) => a.taskId === taskId);
-    const rate = (arm: SkillEvalArm): number | null => {
+    const count = (arm: SkillEvalArm) => {
       const runs = own.filter((a) => a.arm === arm);
-      return runs.length === 0 ? null : runs.filter((a) => a.verdict === "pass").length / runs.length;
+      return { trials: runs.length, passes: runs.filter((a) => a.verdict === "pass").length };
     };
-    const [withSkill, withoutSkill] = [rate("with-skill"), rate("without-skill")];
-    const diff = own.every((a) => a.verdict !== "unmeasurable") && withSkill !== null && withoutSkill !== null ? withSkill - withoutSkill : null;
-    const measured = diff !== null;
-    const row: SkillEvalTaskRate = { taskId, measurable: measured, passRateWith: measured ? withSkill : null,
-      passRateWithout: measured ? withoutSkill : null };
-    return { row, diff };
+    const withSkill = count("with-skill"), withoutSkill = count("without-skill");
+    if (withSkill.trials === 0 || withoutSkill.trials === 0 || own.some((a) => a.verdict === "unmeasurable")) {
+      return { row: { taskId, measurable: false, passRateWith: null, passRateWithout: null }, diff: null };
+    }
+    pooled.withPasses += withSkill.passes;
+    pooled.withTrials += withSkill.trials;
+    pooled.withoutPasses += withoutSkill.passes;
+    pooled.withoutTrials += withoutSkill.trials;
+    const passRateWith = withSkill.passes / withSkill.trials;
+    const passRateWithout = withoutSkill.passes / withoutSkill.trials;
+    return { row: { taskId, measurable: true, passRateWith, passRateWithout }, diff: passRateWith - passRateWithout };
   });
   const perTask = scored.map((s) => s.row);
   const diffs = scored.flatMap((s) => (s.diff === null ? [] : [{ taskId: s.row.taskId, diff: s.diff }]));
   const delta = diffs.length === 0 ? null : diffs.reduce((sum, d) => sum + d.diff, 0) / diffs.length;
-  const base = { perTask, delta, measurableTasks: diffs.length, totalCostUsd: attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0) };
+  const pValueOneSided = diffs.length === 0 ? null
+    : pooledPassPValue(pooled.withPasses, pooled.withTrials, pooled.withoutPasses, pooled.withoutTrials);
+  const tasksImproved = diffs.filter((d) => d.diff > 0).map((d) => d.taskId);
+  const base = { perTask, delta, pValueOneSided, tasksImproved, tasksMeasured: diffs.length, measurableTasks: diffs.length,
+    totalCostUsd: attempts.reduce((sum, a) => sum + (a.costUsd ?? 0), 0) };
   const refuse = (reason: SkillEvalVerdictReason, detail: string): SkillEvalVerdict => ({ verdict: "refuse", reason, detail, ...base });
   if (delta === null || diffs.length < SKILL_EVAL_HELD_OUT_TASKS) {
     return refuse("too-few-measurable-tasks", `${diffs.length} of ${SKILL_EVAL_HELD_OUT_TASKS} held-out tasks were measurable`);
@@ -382,6 +412,7 @@ async function skillEvalRun(input: SkillEvalRunInput, control?: SkillEvalControl
   const verdict = skillEvalVerdict(attempts);
   input.log(SKILL_EVAL_STEPS.result, { ...tag, verdict: verdict.verdict, reason: verdict.reason, detail: verdict.detail,
     per_task: verdict.perTask, delta: verdict.delta, measurable_tasks: verdict.measurableTasks, total_cost_usd: verdict.totalCostUsd,
+    pValueOneSided: verdict.pValueOneSided, tasksImproved: verdict.tasksImproved, tasksMeasured: verdict.tasksMeasured,
     attempts: attempts.length });
   return { state: "evaluated", verdict, attempts };
 }
