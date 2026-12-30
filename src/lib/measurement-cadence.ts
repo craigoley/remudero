@@ -404,7 +404,8 @@ export interface AdoptionFinding {
   reach?: AdoptionSymbolReach;
 }
 
-export type AdoptionSymbolReach = "own-file" | "tests" | "none";
+/** `held`: reachable code takes the function as a value, so it is in use though nothing calls it by name. */
+export type AdoptionSymbolReach = "held" | "own-file" | "tests" | "none";
 
 /** Hand-written shape-4 predicate: no generic query proves "ever true". `ledgerLinePattern`
  * bounds the step; unparseable rows or rows lacking `field` are outside the population. */
@@ -484,6 +485,11 @@ function escapeAdoptionRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** A file that a process starts from: the CLI, the `*-main` or `*-child` module of another process, or a script. */
+function isAdoptionEntry(path: string): boolean {
+  return path === "src/run-task.ts" || /^src\/(?:.*-main|[^/]+-child)\.ts$/.test(path) || /^(?:scripts|bin)\//.test(path);
+}
+
 interface AdoptionCorpusFile {
   rel: string;
   text: string;
@@ -495,8 +501,9 @@ interface AdoptionImport {
   localNames: Map<string, string>;
 }
 
+/** Code that can call a `src/lib` export. A script counts: `rmd` is not the only way in, and CI and the host run scripts by path. */
 function isAdoptionSourcePath(path: string): boolean {
-  return /^src\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path);
+  return /^(?:src|scripts|bin)\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) && !isAdoptionTestPath(path);
 }
 
 // A slash after an expression divides; elsewhere it can start a regular expression.
@@ -541,8 +548,10 @@ function stripAdoptionText(text: string, eraseStrings: boolean): string {
 }
 
 function resolveAdoptionImport(from: string, specifier: string, sourceRels: Set<string>): string | undefined {
-  if (!specifier.startsWith(".")) return undefined;
-  const raw = posix.normalize(posix.join(posix.dirname(from), specifier));
+  // `#src/x.js` is the package's own alias of `./src/x.js`.
+  const alias = /^#((?:src|scripts)\/.+)$/.exec(specifier)?.[1];
+  if (!alias && !specifier.startsWith(".")) return undefined;
+  const raw = posix.normalize(alias ?? posix.join(posix.dirname(from), specifier));
   const stem = raw.replace(/\.(?:[cm]?[jt]s|[jt]sx)$/, "");
   const candidates = [
     raw,
@@ -566,6 +575,17 @@ function importsInAdoptionSource(from: string, text: string, sourceRels: Set<str
       if (parsed && !item.trim().startsWith("type ")) localNames.set(parsed[1], parsed[2] ?? parsed[1]);
     }
     imports.push({ target, localNames });
+  }
+  // `const { a, b: c } = await import("./x.js")` binds names as a static import does. A bare `import("./x.js")` or
+  // `new URL("./x.ts", …)` only makes the module reachable; `import("./x.js").Name` is a type.
+  for (const match of withoutComments.matchAll(/\bconst\s*\{([^{}]*)\}\s*=\s*await\s+import\(\s*["']([^"']+)["']\s*\)/g)) {
+    const target = resolveAdoptionImport(from, match[2], sourceRels);
+    const bound = match[1].split(",").map((item) => /^(\w+)(?:\s*:\s*(\w+))?$/.exec(item.trim())).filter((parsed) => parsed !== null);
+    if (target) imports.push({ target, localNames: new Map(bound.map((parsed) => [parsed[1], parsed[2] ?? parsed[1]])) });
+  }
+  for (const match of withoutComments.matchAll(/\b(?:import|new URL)\(\s*["']([.#][^"']+)["']\s*[,)](?!\.\w+\b(?!\())/g)) {
+    const target = resolveAdoptionImport(from, match[1], sourceRels);
+    if (target) imports.push({ target, localNames: new Map() });
   }
   return imports;
 }
@@ -594,7 +614,7 @@ function reachableAdoptionSources(corpus: AdoptionCorpusFile[]): {
   const reachable = new Set<string>();
   // Without a CLI root, fixtures can prove cross-file calls but not negative reachability.
   // Preserve the all-source fallback only when that root is absent.
-  const pending = sourceRels.has("src/run-task.ts") ? ["src/run-task.ts"] : [...sourceRels];
+  const pending = sourceRels.has("src/run-task.ts") ? [...sourceRels].filter(isAdoptionEntry) : [...sourceRels];
   while (pending.length) {
     const current = pending.pop()!;
     if (reachable.has(current)) continue;
@@ -783,6 +803,7 @@ function* adoptionShipDateStore(
 }
 
 const ADOPTION_REACH_DETAIL: Record<AdoptionSymbolReach, string> = {
+  held: " that calls it by name; reachable code takes it as a value, so the export is in use",
   "own-file": " (its own module uses it; only the export is unneeded)",
   tests: " (only tests name it)",
   none: "",
@@ -863,7 +884,7 @@ function scanUnadoptedSymbols(
 
       const isPlainValueConst = m[2] !== undefined && !FUNCTION_VALUE_RE.test(file.text.slice(m.index! + m[0].length));
 
-      let reached = false;
+      let reached = false, held = false;
       for (const candidate of sources.reachable) {
         if (candidate === file.rel) continue;
         const executable = isPlainValueConst
@@ -883,6 +904,7 @@ function scanUnadoptedSymbols(
             reached = true;
             break;
           }
+          held ||= new RegExp(`${notMember}${local}(?![\\w$])`).test(sources.executableTextWithoutImports.get(candidate) ?? "");
           // Parse only likely fallback callers, once per file. The token sequence alone can also
           // occur in an argument to a function that returns the callee, as in `get(override ?? fn)()`.
           if (!isPlainValueConst && new RegExp(`\\?\\?\\s*${local}\\s*\\)\\s*\\(`).test(executable)) {
@@ -897,7 +919,7 @@ function scanUnadoptedSymbols(
       }
       if (!reached) {
         const reach: AdoptionSymbolReach =
-          (ownTokens.get(name) ?? 0) > 1 ? "own-file" : testTokens.has(name) ? "tests" : "none";
+          held ? "held" : (ownTokens.get(name) ?? 0) > 1 ? "own-file" : testTokens.has(name) ? "tests" : "none";
         findings.push({
           shape: "symbol-no-caller",
           mechanism: name,
@@ -1359,8 +1381,9 @@ export function renderVerbCensusDigestLine(r: VerbCensusCadenceResult): string {
 // Why: docs/forensics/measurement-cadence.md#the-adoption-reports-proposal-mint.
 const MINTABLE_ADOPTION_SHAPES: ReadonlySet<AdoptionShape> = new Set(["symbol-no-caller", "field-no-writer", "script-no-invoker"]);
 
+/** An export that running code holds is a fact for the report, not debt: a task to remove it could only be refused. */
 function isMintableAdoptionFinding(f: AdoptionFinding): boolean {
-  return MINTABLE_ADOPTION_SHAPES.has(f.shape);
+  return MINTABLE_ADOPTION_SHAPES.has(f.shape) && f.reach !== "held";
 }
 
 /** PRIMARY CONTROL, never a BACKSTOP: nothing upstream stops a mint loop when the mintable set
@@ -1381,7 +1404,7 @@ export function adoptionProposalId(finding: Pick<AdoptionFinding, "shape" | "mec
 export interface AdoptionLatest {
   /** ISO timestamp of the scan that produced this, so a stale file is visible rather than trusted. */
   generatedAt: string;
-  /** Every finding's derived proposal id, UNFILTERED by the mint ceiling — a superset of what was
+  /** The derived proposal id of every finding but a `held` export, UNFILTERED by the mint ceiling — a superset of what was
    *  ever minted, which is the only safe direction: absence here means the finding is really gone,
    *  never that this fire simply declined to mint it. */
   proposalIds: string[];
@@ -1409,7 +1432,8 @@ export function adoptionLatestRecord(
   for (const f of report.findings) shapes.add(f.shape);
   return {
     generatedAt,
-    proposalIds: report.findings.map((f) => adoptionProposalId(f)),
+    // Left out, so an open proposal about a held export retires.
+    proposalIds: report.findings.filter((f) => f.reach !== "held").map((f) => adoptionProposalId(f)),
     shapesObserved: [...shapes],
   };
 }
