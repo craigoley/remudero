@@ -374,8 +374,10 @@ test("W1-T20c PRESERVED: an UNREADABLE head still fails CLOSED for a commit-cred
   assert.equal(p.merged, false, "unreadable head fails closed, commit evidence or not");
 });
 
-test("W1-T2387: a gateway with no commit surface at all behaves exactly as it did before the union", () => {
+test("W1-T2387: a gateway with a failed commit surface projects indeterminate", () => {
   const gh = buildBatchedGithub("o", "r", { fetchAll: () => [pr({ number: 3008, headRefName: "fix/x", body: "no trailer" })] , commitTrailerIndex: () => null });
   const p = projectPlan(onePlan("W1-T2326"), { ledgerPath: emptyLedger(), github: gh }).get("W1-T2326")!;
   assert.equal(p.merged, false, "an unbuildable commit index fails CLOSED — never a credit");
+  assert.equal(p.indeterminate, true);
+  assert.equal(p.unavailableReason, "commit_trailer_read_failed");
 });
