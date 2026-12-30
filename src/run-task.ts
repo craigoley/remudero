@@ -16945,19 +16945,14 @@ function mintForReservationAttempt(mint: MintedTaskIdWithHistory, heldId: number
   return { ...mint, id: heldTaskId, n: heldId, maxSeen, reservationMax: maxSeen };
 }
 
-/** W1-T2324 (Q2) — the ONE degradation that makes `next-task-id --reserve`'s ATOMIC CLAIM on origin unsafe. `--reserve` is the one verb this binds: printing
- * a degraded id (the unflagged verb, and `rmd triage`/`rmd plan`'s own advisory mint — both OUT of this task's scope, see plan/tasks.d/W1-T2326-*.yaml's
- * note "W1-T2324 IS NOT AMENDED BY THIS... this task fixes what happens to the reservation AFTER a number exists") costs nothing a caller cannot re-check;
- * ATOMICALLY CLAIMING one on origin is what makes a collision durable — the 2026-08-26 incident this task is filed over: the mint printed "DEGRADED:
- * open-prs (cannot enumerate open PRs: ... GraphQL: API rate limit already exceeded ...)" and reserved anyway. REFUSE ONLY WHEN THE MISSING SURFACE IS
- * OPEN-PRs, not on any degraded source. `shards` and `history` are monotone and already-merged — a degraded read there is a smaller, still-safe ceiling,
- * and refusing on it would make an atomic claim a fleet-wide intake stop over a read that cannot itself hide a live id (a mint that refuses on every
- * degraded surface is a fleet that stops intake, and an intake rung that stops during a budget shortfall is a worse failure than a rare collision — the
- * task's own asymmetry argument). Open PRs are the ONE surface that can hold an id claimed but not yet visible anywhere else — the entire population an id
- * mint can collide with. NOT the "read fine but uncorroborated" arm ({@link UNTRUSTED_SOURCE_REASON_PREFIX}, `mintNextTaskId`'s own `MAX_MENTION_LEAD`
- * guard): that source DID answer — it was dropped because its highest mention leads the plan's own ceiling by an implausible margin, prose that most likely
- * names an id nothing has filed — and the mint already falls back safely to the plan's own ceiling. Only a source that FAILED TO READ AT ALL (a rate limit,
- * a network blip, an unauthenticated `gh`) counts as "the open-PR surface specifically is unavailable" here. */
+/** W1-T2324 (Q2): refuse `next-task-id --reserve` only when the open-PR surface failed to read
+ * (rate limit, network, unauthenticated `gh`). On 2026-08-26 it printed DEGRADED open-prs yet reserved,
+ * making an id collision durable. Open PRs alone can hide live claims; degraded `shards`/`history`
+ * only lower a monotone ceiling, so refusing those would unnecessarily stop fleet intake.
+ * {@link UNTRUSTED_SOURCE_REASON_PREFIX} is not an outage: `mintNextTaskId`'s `MAX_MENTION_LEAD`
+ * rejected an implausible mention and safely fell back to the plan ceiling.
+ * Advisory printing (`next-task-id`, `rmd triage`/`rmd plan`) is unchanged. W1-T2326 handles reservations
+ * after a number exists; see plan/tasks.d/W1-T2326-*.yaml: "W1-T2324 IS NOT AMENDED BY THIS...". */
 function openPrSurfaceOutage(degraded: readonly MintDegradation[]): MintDegradation | undefined {
   return degraded.find((d) => d.source === "open-prs" && !d.reason.startsWith(UNTRUSTED_SOURCE_REASON_PREFIX));
 }
@@ -24448,19 +24443,14 @@ function readAvailableMibBounded(
  *  uses (8 pages, 100/page = 800 rows), never a per-branch lookup. */
 const RUN_BRANCH_CLOSED_PR_MAX_PAGES = 8;
 
-/** W1-T1207 — the ONE additional read {@link DrainDeps.readClosedRunBranchPrs} needs: a batched, paginated `pulls?state=closed` sweep, over the SAME
- * `boardPrsRestArgs` shape `rmd reap-branches` already reads (design (iii): "the capability is precedented and the cost is ONE additional batched call per
- * pass, never one lookup per branch"). Returns raw `<head-ref>\t<unmerged>` rows for {@link closedUnmergedRunBranchRefs} (drain.ts) to parse ONCE PER PASS,
- * above the dispatch loop — never re-read per candidate, mirroring `readPushedRunBranchesOutput`'s own contract. `state=closed` returns BOTH merged and
- * unmerged pull requests — GitHub has no separate "abandoned" state — so `merged_at != null` is the discriminator; a merged row is emitted too (as
- * `unmerged=false`) rather than filtered here, so the raw-output contract stays a straight transcription of what the API returned and every interpretation
- * lives in the one parser that already owns it. BOUNDED, sorted newest-updated-first (`boardPrsRestArgs`'s own `sort=updated&direction=desc`): a run branch
- * is a RECENT artifact (its name embeds the epoch millis it was pushed at) and `rmd reap-branches` already accepts this same bound for the identical "did
- * this branch's PR close" question, so this read stops at {@link RUN_BRANCH_CLOSED_PR_MAX_PAGES} pages, or the first page shorter than a full page,
- * whichever comes first. FAILS TOWARD STILL BLOCKING, THE OPPOSITE DIRECTION FROM `readPushedRunBranchesOutput`'s OWN FAIL OPEN: a throw here (network
- * blip, auth, rate limit) yields `""`, which parses to an EMPTY exclusion set (drain.ts's `closedUnmergedRunBranchRefs("")`), so every pushed run branch
- * keeps blocking exactly as it did before this dependency existed — see that field's own doc for why this direction, not the other one, is the only safe
- * default for a guard deciding whether a duplicate build starts. */
+/** W1-T1207: one batched `pulls?state=closed` walk per pass, never per candidate, for
+ * {@link DrainDeps.readClosedRunBranchPrs}. Emit raw `<head-ref>\t<unmerged>` rows for
+ * {@link closedUnmergedRunBranchRefs} (drain.ts), including merged rows as `unmerged=false`:
+ * GitHub has no abandoned state, so `merged_at != null` distinguishes them.
+ * Use `boardPrsRestArgs` / `rmd reap-branches`' newest-updated-first ordering and stop at
+ * {@link RUN_BRANCH_CLOSED_PR_MAX_PAGES} or a short page; run branches are recent artifacts.
+ * Network/auth/rate-limit throws return "": an empty exclusion set keeps every pushed branch
+ * blocking duplicate builds. This deliberately differs from `readPushedRunBranchesOutput`'s fail-open. */
 export function readRunBranchClosedPrsOutput(owner: string, repo: string, fetch: GhApiFetcher = ghJson): string {
   const lines: string[] = [];
   try {
@@ -33407,20 +33397,11 @@ export interface DaemonTarget {
   dryRun: boolean;
 }
 
-/** Resolve which repo/plan a `rmd daemon` run targets — PURE (no I/O), so the guard is
- * unit-testable. The daemon reads its plan from the CHECKOUT it runs in by default and scoped
- * the status gateway to a hardcoded "remudero"; this makes the target EXPLICIT:
- *   --repo <name>         scope the gateway to THIS checkout's owner/<name> (bare name keeps
- *                          the default owner — unchanged from before W1-T1062)
- *   --repo <owner>/<name> scope the gateway to a FOREIGN owner's <name> — resolved through the
- *                          SAME `resolveReviewTarget` splitter `rmd review --repo` already uses
- *                          (W1-T1062: no parallel parser) — and read the plan from that clone
- *   --plan <path>   read the plan from an explicit file (overrides the derived path)
- *   --allow-self-target  acknowledge draining the daemon's OWN source repo (deliberate self-host)
- *   --dry-run       preview only (harmless — allowed even for self)
- * GUARD (W1-T12d): a bare `rmd daemon` would silently drain the repo that holds the daemon's own
- * source (self) unattended — REFUSED unless --allow-self-target (or --dry-run). Commissioning
- * targets the sandbox explicitly: `rmd daemon --repo remudero-sandbox`. */
+/** Pure `rmd daemon` target resolution (W1-T1062): `--repo <name>` retains this checkout's owner;
+ * `--repo <owner>/<name>` uses `resolveReviewTarget` (also used by `rmd review --repo`) and that clone's
+ * plan. `--plan <path>` overrides it; the default is this checkout's plan, not hardcoded remudero.
+ * W1-T12d: refuse unattended self-draining unless `--allow-self-target` acknowledges it or
+ * `--dry-run` only previews. Commission explicitly with `rmd daemon --repo remudero-sandbox`. */
 export function resolveDaemonTarget(
   env: { selfOwner: string; selfRepo: string; repoRoot: string; reposDir: string },
   rest: string[],
@@ -33681,19 +33662,14 @@ export async function feedbackReconcileCommand(rest: string[], configOverride?: 
 // (observed live: feedback 04eac2 + 728bc1, both INCONSISTENT with empty diffs).
 export const TRIAGE_WORKER_TOOLS = ["Read", "Write", "Edit", "Grep", "Glob", "WebSearch"];
 
-/** W1-T3749: MEASURED (`cashCanServeToolSurface` over every declared spawn surface in the tree, live squeeze 2026-09-17) — offering TRIAGE_WORKER_TOOLS
- * verbatim to a blocked-auction divert REFUSES ("not implementable by cash"), and dropping WebSearch alone is the ONE change that flips the answer to
- * DIVERTABLE; every other entry is already implemented by the check-runner. THE DECISION (the task's option (b), "triage needs it only sometimes" — not (a)
- * "genuinely needs the network", not (c) "never uses it"): keep WebSearch on the CLAUDE surface above — `LEARNINGS.md` ("`WebSearch`... Grant them to the
- * Architect only") already treats it as an Architect-tier privilege, and triagePrompt's own STEP 2 (lib/triage.ts) already conditions research on "a
- * genuine platform-facts gap", instructing the worker to "skip this step entirely" otherwise — WebSearch was never promised unconditionally, so a run
- * diverted to cash without it degrades on the rare external-fact question rather than breaking. Drop it only from the surface a squeeze diverts to, the
- * same shape `fixRoundGitOwnership`/`FIX_CASH_TOOLS` (lib/fix-fence.ts) already gives the fix rung for its own reason. NOT ADDED TO `OPENWEIGHT_FUNCTIONS`
- * (lib/worker-provider.ts) — the task rules that out by name: triage reads UNTRUSTED INBOUND TEXT (a feedback entry), and W1-T210 bounded the fix rung so
- * an untrusted prompt payload could never reach the network; triage shares that exposure. NOT WIRED THROUGH
- * `DISPATCH_LANE_TOOL_BOUNDS`/`cashDivertSpawnFields` (lib/worker.ts): this task's declared scope is `src/run-task.ts` alone, so the spawn call below
- * passes this list directly as `cashTools` — the same standalone-constant shape `FIX_CASH_TOOLS` already uses, next to the surface it derives from rather
- * than in the shared table. */
+/** W1-T3749: `cashCanServeToolSurface` (2026-09-17 live squeeze) refused TRIAGE_WORKER_TOOLS as
+ * "not implementable by cash"; dropping only WebSearch made it DIVERTABLE. Keep WebSearch on Claude:
+ * `LEARNINGS.md` reserves it for the Architect; triagePrompt STEP 2 (lib/triage.ts) researches only
+ * "a genuine platform-facts gap" and otherwise says "skip this step entirely". Cash degrades only there.
+ * W1-T210: untrusted feedback must not gain network access, so do not add it to `OPENWEIGHT_FUNCTIONS`
+ * (lib/worker-provider.ts). Like `fixRoundGitOwnership`/`FIX_CASH_TOOLS` (lib/fix-fence.ts), pass this
+ * standalone list directly as `cashTools`, beside its source surface; this run-task.ts-only change
+ * does not route through `DISPATCH_LANE_TOOL_BOUNDS`/`cashDivertSpawnFields` (lib/worker.ts). */
 export const TRIAGE_CASH_TOOLS: readonly string[] = TRIAGE_WORKER_TOOLS.filter((tool) => tool !== "WebSearch");
 
 /** Report tracked and untracked changes before the bookkeeping commit. Triage and plan share
@@ -41218,22 +41194,14 @@ export function bundleCommand(rest: string[]): number {
   return 2;
 }
 
-/** `rmd bundle import <file> --pin <hash>` (W1-T2702, design (ii)): the receiving side of {@link
- * bundleExportCommand}. Two phases, in order:
- *
- * 1. THE LEARNINGS HALF (W1-T2580/W1-T425, unchanged): delegates to {@link learningsImportCommand}
- *    verbatim — same pin check ({@link verifyBundlePin}), same write to the RMD-GLOBAL artifact
- *    path. A phase-1 failure (bad pin, unreadable file, missing `--pin`) stops here; phase 2 never
- *    runs against a bundle that failed its OWN entries check.
- * 2. THE POLICY-PROPOSALS HALF (W1-T2702, new): an INDEPENDENT tamper check over `policy_proposals`
- *    ({@link verifyBundlePolicyProposalsPin} — `verifyBundlePin` above only ever covers `entries`,
- *    never this section, by design; see bundle.ts's `computePolicyProposalsHash` doc for why it is
- *    a separate pin rather than folded into the one hash), then {@link stageBundleProposals}
- *    (inbox.ts) — the ONLY write this phase performs. `plan/policy.yaml` is NEVER written by this
- *    command; only `rmd approve` merging a plan PR moves a value into it.
- *
- * `opts.registryPath` is injectable (tests) the same way every other registry-writing command in
- * this file takes one; defaults to the real `<config.root>/state/inbox-proposals.json`. */
+/** `rmd bundle import <file> --pin <hash>` receives {@link bundleExportCommand} (W1-T2702, design (ii)).
+ * First delegate to {@link learningsImportCommand} (W1-T2580/W1-T425): {@link verifyBundlePin}
+ * checks entries and writes the RMD-GLOBAL artifact. Bad pin, unreadable file or missing `--pin`
+ * stops both phases. Then {@link verifyBundlePolicyProposalsPin} independently checks policy_proposals
+ * (see bundle.ts's `computePolicyProposalsHash`); the entries pin never covers that section.
+ * Phase two only calls {@link stageBundleProposals} (inbox.ts). Never write `plan/policy.yaml`:
+ * only `rmd approve` merging a plan PR changes it. Injectable `opts.registryPath` defaults to
+ * `<config.root>/state/inbox-proposals.json`. */
 export function bundleImportCommand(rest: string[], opts: { registryPath?: string } = {}): number {
   const file = rest[0];
   const badArg = unknownArgError("bundle import", rest.slice(1), ["--pin"], []);
@@ -43255,23 +43223,12 @@ function logUnhandledRejection(reason: unknown): void {
  *  boolean could only be exercised by installing a real `process.exit` listener on the runner. */
 const unhandledRejectionGuardedTargets = new WeakSet<object>();
 
-/** THE ONE `unhandledRejection` REGISTRATION IN THIS REPO. Before it, `git grep -c
- * unhandledRejection -- src bin` read 0: any promise rejection nobody awaited killed the process
- * with Node's default handling — no ledger row, no named exit code, and for a long-running service
- * under launchd's 60 s restart throttle, an outage per occurrence.
- *
- * It is a BACKSTOP, not a recovery: the handler ledgers, prints, and halts with
- * {@link CLI_EXIT_UNHANDLED_REJECTION}. Continuing past a rejection whose origin is unknown would
- * leave the process in a state no caller has reasoned about, which is worse than a supervised
- * restart. What changes is that the escape is now VISIBLE — a named code and a `cli.unhandled_rejection`
- * row — rather than a stack on a stderr nobody reads.
- *
- * Under `node --test` this is harmless: the runner runs each test FILE in its own child, so the
- * halt is scoped to that file and the run still prints its `# tests`/`# pass`/`# fail` summary
- * (MEASURED — a run with an escaped rejection reported `# tests 6 / # fail 1` and exited 1, the
- * failure attributed to the leaking test exactly as without the guard).
- *
- * @returns whether this call installed the listener — `false` on every real call after the first. */
+/** The single `unhandledRejection` registration: ledger `cli.unhandled_rejection`, print and halt
+ * with {@link CLI_EXIT_UNHANDLED_REJECTION}. Never recover into an unknown process state.
+ * Previously Node killed unawaited rejections without a ledger row or named code; launchd's
+ * 60 s restart throttle made each one an outage. Under `node --test`, only the leaking file's
+ * child exits, preserving the runner's `# tests`/`# pass`/`# fail` summary (measured: 6 tests, 1 fail).
+ * @returns whether this call installed the listener; subsequent calls return `false`. */
 export function installUnhandledRejectionGuard(deps: UnhandledRejectionGuardDeps = {}): boolean {
   const target = deps.target ?? process;
   if (unhandledRejectionGuardedTargets.has(target)) return false;
