@@ -6,6 +6,7 @@ import { ENV_REGISTRY } from "#src/lib/config-schema.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @source-text-subject: Registry reader paths must cover references in the source tree.
+// @census-reads: src/
 test("test/infra/rmd-main-entry-registry-entry-names-every-source-reader-and-every-setter-excluding-run-task.test.ts: readBy lists every source reader", () => {
   const sourceReaders: string[] = [];
   for (const file of readdirSync(join(REPO_ROOT, "src"), { recursive: true, withFileTypes: true })) {
