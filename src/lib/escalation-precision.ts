@@ -9,7 +9,7 @@
  *
  * This module owns TWO things: (1) the closed set of dispositions a mark-handled action now MUST
  * choose between (panel-actions.ts's `buildEscalationMarkHandledRoute` validates against it), and
- * (2) the pure arithmetic turning a class's disposed history into an acted-on PRECISION and, from
+ * (2) the pure arithmetic turning a class's resolution history into an acted-on PRECISION and, from
  * that, the SIGNAL TIER (issue -> digest -> board) its escalations currently deserve. Both are
  * computed fresh off the ledger every call — no persisted "current tier" row, so there is no
  * separate memory for either to drift from.
@@ -60,51 +60,72 @@ export const MIN_SAMPLE_FOR_DEMOTION = 5;
  *  "we have no evidence yet" (`precision: null`) from "we have evidence and it is exactly zero". */
 export interface ClassPrecision {
   class: string;
-  /** Disposed `panel.escalation_marked_handled` rows recorded for this class — the denominator. An
-   *  issue a human closed on GitHub directly, bypassing mark-handled, carries no disposition and so
-   *  is invisible here: 'unrecorded' means "we do not know", never "false positive". */
+  /** Approved or explicitly disposed issues for this class, plus dispositions recorded without an issue URL. */
   sampleSize: number;
   actedCount: number;
   precision: number | null;
 }
 
-interface LedgerLineLike {
-  step?: unknown;
-  class?: unknown;
-  disposition?: unknown;
+function disposedClass(line: Record<string, unknown>): string | undefined {
+  if (line.step === "panel.escalation_marked_handled" && typeof line.class === "string" && typeof line.disposition === "string") {
+    return line.class;
+  }
 }
 
-function isMarkedHandledRow(line: LedgerLineLike, escalationClass: string): boolean {
-  return line.step === "panel.escalation_marked_handled" && line.class === escalationClass && typeof line.disposition === "string";
+function* approvedIssues(lines: ReadonlyArray<Record<string, unknown>>) {
+  const openingClasses = new Map<string, string>();
+  // The last opening in ledger order supplies the class for this issue.
+  for (const line of lines) {
+    if (line.step === "escalation.issue_opened" && typeof line.issue_url === "string" && typeof line.class === "string") {
+      openingClasses.set(line.issue_url, line.class);
+    }
+  }
+  for (const line of lines) {
+    if (line.step === "panel.manual_approved" && typeof line.issue_url === "string" && line.issue_url) {
+      yield { issueUrl: line.issue_url, escalationClass: openingClasses.get(line.issue_url) ?? "MANUAL" };
+    }
+  }
 }
 
 /**
- * Acted-on precision for ONE escalation class over the given ledger lines: `acted` rows over every
- * disposed row for that class (any of the four {@link ESCALATION_DISPOSITIONS}). `precision` is
- * `null`, never `NaN` or `0`, when nothing has been disposed yet — a genuinely different answer from
- * "disposed, and every one of them was noise".
+ * Acted-on precision for one class. Each issue contributes once, using its latest explicit
+ * disposition when present. An approval counts as acted. Precision is null with no samples.
  */
 export function escalationClassPrecision(lines: ReadonlyArray<Record<string, unknown>>, escalationClass: string): ClassPrecision {
   let sampleSize = 0;
   let actedCount = 0;
+  const actedByIssue = new Map<string, boolean>();
   for (const line of lines) {
-    if (!isMarkedHandledRow(line, escalationClass)) continue;
-    sampleSize += 1;
-    if (line.disposition === "acted") actedCount += 1;
+    if (disposedClass(line) !== escalationClass) continue;
+    const acted = line.disposition === "acted";
+    if (typeof line.issue_url === "string" && line.issue_url) {
+      actedByIssue.set(line.issue_url, acted);
+    } else {
+      sampleSize += 1;
+      if (acted) actedCount += 1;
+    }
+  }
+  for (const { issueUrl, escalationClass: approvedClass } of approvedIssues(lines)) {
+    if (approvedClass === escalationClass && !actedByIssue.has(issueUrl)) {
+      actedByIssue.set(issueUrl, true);
+    }
+  }
+  sampleSize += actedByIssue.size;
+  for (const acted of actedByIssue.values()) {
+    if (acted) actedCount += 1;
   }
   return { class: escalationClass, sampleSize, actedCount, precision: sampleSize === 0 ? null : actedCount / sampleSize };
 }
 
-/** Every class named by a disposed `panel.escalation_marked_handled` row in the ledger, sorted — the
- *  retro's own iteration set, so a demoted class earns its way back the same way it earned its way
- *  down (by the ledger's evidence), never off a hardcoded list this module would otherwise drift
- *  from `escalate.ts`'s `EscalationClass` union. */
+/** Every class with an approval or explicit disposition in the ledger, sorted. */
 export function escalationClassesInLedger(lines: ReadonlyArray<Record<string, unknown>>): string[] {
   const classes = new Set<string>();
   for (const line of lines) {
-    if (line.step === "panel.escalation_marked_handled" && typeof line.class === "string" && typeof line.disposition === "string") {
-      classes.add(line.class);
-    }
+    const escalationClass = disposedClass(line);
+    if (escalationClass !== undefined) classes.add(escalationClass);
+  }
+  for (const { escalationClass } of approvedIssues(lines)) {
+    classes.add(escalationClass);
   }
   return [...classes].sort();
 }
@@ -140,7 +161,7 @@ export function escalationClassSignal(lines: ReadonlyArray<Record<string, unknow
   return { class: escalationClass, precision, tier: escalationClassTier(escalationClass, precision) };
 }
 
-/** Every disposed class's signal, sorted by class name — the whole-ledger pass a retro run (design
+/** Every sampled class's signal, sorted by class name — the whole-ledger pass a retro run (design
  *  point ii/iii) walks each cycle to decide which classes currently earn a demotion. */
 export function escalationClassSignals(lines: ReadonlyArray<Record<string, unknown>>): EscalationClassSignal[] {
   return escalationClassesInLedger(lines).map((escalationClass) => escalationClassSignal(lines, escalationClass));

@@ -181,10 +181,12 @@ selected_registry_diagnostic_filter() {
     const line=text=>{
       const reason=/REFUSING -- selected registry unavailable \(([a-z_]+)\)[.]$/.exec(text)?.[1];
       const remedy=/^\s*Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy\/recycle-container\.sh --instance ([a-zA-Z0-9_-]+|<instance>), or add --leave-selected-registry with no selection to leave it\.$/.exec(text);
+      const smoke=/^\s*(?:smoke-output\| )?WORKER-SMOKE (PASS|FAIL) ([A-Z][A-Z0-9_]{1,39})(?=[: ]|$)/.exec(text);
       if(remedy && caller==="recycle-container"){
         if(count++<64) process.stdout.write("Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy/recycle-container.sh --instance "+remedy[1]+", or add --leave-selected-registry with no selection to leave it.\n");
       }
       else if(reason && reasons.has(reason)) emit("REFUSING -- selected registry unavailable ("+reason+").");
+      else if(smoke) emit("worker smoke verdict: "+smoke[1]+" "+smoke[2]);
       else if(text.includes("REFUSING")||text.includes("FAILED")) emit("selected lifecycle reported refusal/failure (private details withheld).");
       else if(text.includes("--dry-run")) emit("selected lifecycle dry-run; image capability and live effects NOT RUN.");
       else if(text.trim()) emit("selected lifecycle diagnostic (private details withheld).");
@@ -3345,7 +3347,7 @@ if [ "${#CODEX_MOUNT_ARGS[@]}" -gt 0 ] && [ -f "${SCRIPT_DIR:-}/codex-sessions-m
   echo "recycle-container: codex sessions ${CODEX_SESSIONS_NOTE}"
 fi
 
-echo "recycle-container: docker run -d --name ${CONTAINER_NAME} ${REF}"
+echo "recycle-container: docker run -d --name ${CONTAINER_NAME} ${PULLED_IMAGE_ID} (${REF})"
 # Bash 3.2 treats an empty array as unset under `set -u`, even when it was initialized with `=()`.
 # Build one non-empty argv instead: the mandatory daemon/runtime arguments keep its expansion safe,
 # while optional mounts are appended only when their host directories actually exist.
@@ -3433,9 +3435,9 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
   fi
 fi
 DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
-LAUNCH_IMAGE="${REF}"
-if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ -n "${LOCAL_IMAGE_ID}" ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
-DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
+# TRAP (2026-12-30): launch the id this run pulled and smoked, never ${REF}. The host lock is released for the
+# wait, so another recycle's pull can move the tag; section 7 then failed a container that was running well.
+DOCKER_RUN_ARGS+=("${PULLED_IMAGE_ID}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
 selected_registry_recheck
 selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"
 { ! declare -F registry_shadow_mount_args >/dev/null 2>&1 || registry_shadow_mount_args "${DOCKER_RUN_ARGS[@]}"; }

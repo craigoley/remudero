@@ -4125,9 +4125,8 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
     // W1-T15480: outside the initial namespace, the container root still sees every sandbox it holds.
     const rootView = scan.complete ? undefined : containerRootView(now, dir, self, opts.pidNamespaceListing ?? (() => listPidNamespaces()));
     for (const { name, st: judgedStat, text: judgedText, held, memoryBytes } of foreign) {
-      if ((scan.complete && !scan.starts.has(held.processStart!)) || endedUnderContainerRoot(held, self, rootView)) {
-        // Match the admission scan: remove a foreign record only after a complete initial-namespace scan proves its
-        // kernel start ended. The exact inode and bytes are rechecked so a replacement record is never removed.
+      if ((scan.complete && !scan.starts.has(held.processStart!)) || endedUnderContainerRoot(held, self, rootView) || waitedPastBound(held, now)) {
+        // Match the admission scan: remove a foreign record only when its writer is proven ended. The exact inode and bytes are rechecked so a replacement record is never removed.
         const path = join(dir, name);
         let removed = false;
         try {
@@ -4213,6 +4212,15 @@ function containerRootView(nowMs: number, dir: string, self: Required<Projection
 function endedUnderContainerRoot(held: TestSlotHolder, self: Required<ProjectionPublisher>, namespaces: ReadonlySet<string> | undefined): string | undefined {
   if (!namespaces || held.pidNs === undefined || held.pidNs === self.pidNs || held.bootId !== self.bootId || !sameHost(held.host, self.host)) return undefined;
   return namespaces.has(held.pidNs) ? undefined : `no process of this container is in ${held.pidNs}`;
+}
+
+/** W1-T20178: past the wait bound a waiter is always admitted and marks its record, so a record that still waits after it has no
+ *  writer. This needs no view of the writer's container. The margin covers a busy host's late poll. */
+const STATIC_WAIT_OVERRUN_MS = 5 * 60_000;
+function waitedPastBound(held: TestSlotHolder & { admittedAt?: string }, nowMs: number): string | undefined {
+  const waitedMs = nowMs - Date.parse(held.startedAt);
+  return held.admittedAt === undefined && waitedMs > TEST_SLOT_WAIT_BOUND_MS + STATIC_WAIT_OVERRUN_MS
+    ? `still waiting ${Math.round(waitedMs / 60_000)} minutes after it started, past the wait bound` : undefined;
 }
 
 /** The admission both drivers step: each yield is a poll's sleep; `slotReason` hands the judgment to a slot. */
@@ -4344,6 +4352,8 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       const ended = !slot && linux && ownNs ? ownNamespaceEnded(held, stale) : undefined;
       if (ended && !ownAncestor && removeDead(record, "own-namespace", ended)) continue;
       if (stale) continue;
+      const overdue = slot || ownAncestor ? undefined : waitedPastBound(held, clock.now());
+      if (overdue && removeDead(record, "wait-bound", overdue)) continue;
       if (ownAncestor) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
       // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
       // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages

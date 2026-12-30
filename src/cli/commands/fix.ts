@@ -31,7 +31,7 @@ import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-in
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
-import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
+import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, checksFailedAgainAfterRerun, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { requireGhVersion, ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -4195,6 +4195,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // W1-T13378: read own verbs from the committed commands diff and their registration rows from the diff against HEAD.
   const prVerbGit = (args: string[]) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 });
   const ownVerbRows = async () => ownVerbRegistrationPaths(await withPrAddedVerbs(host.readRegistrationChanges(opts.worktreePath, VERB_REGISTRATION_PATHS), prVerbGit));
+  const startConflictMerge = () => (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath);
   const scopeWork = (paths: string[], amendmentNumber: number) => ({ root: opts.config.root,
     worktreePath: opts.worktreePath, taskId: opts.taskId, prNumber: prNumber!, amendmentNumber, paths });
   // W1-T2671: at most one base-gap read/update per invocation. A successful update ends it, since update-branch is
@@ -6256,6 +6257,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         currentMergeConflict ??= conflict;
         conflictRepairMainSha = admitted;
       }
+      // Git starts no merge over changed files, so a conflict round takes main in first and the saved work is replayed onto
+      // it. OBSERVED 2026-12-30: PR #25652 lost both strikes in 71 seconds to its own restored work. The round start below
+      // finds this merge, or reports why it did not start.
+      if (currentMergeConflict !== undefined && scopeMergeSha === undefined && host.fixRoundGitOwnership(opts.config).harnessCommits) {
+        startConflictMerge();
+      }
       let recovery: Record<string, unknown>;
       let restored: readonly string[] | undefined;
       try {
@@ -6507,6 +6514,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, lane: "fix" }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    // OBSERVED 2026-12-25 to 12-30: 14 of 19 refuted FLAKE answers came after the sweep had re-run the same red check.
+    const failedAgain = refutedFlake ? [] : checksFailedAgainAfterRerun([...roundLedger], priorHeadSha, priorCiFailures ?? []);
     const crossJobFailures = refutedFlake ? [] : testsReproducedAcrossJobs(priorCiFailures ?? []);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
@@ -6542,6 +6551,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
+      ...(failedAgain.length > 0 ? [`Already re-run at ${priorHeadSha}, and failed again: ` +
+        `${failedAgain.map((failure) => JSON.stringify(failure.name)).join(", ")}. A FLAKE answer for that gets no other rerun and spends the strike. ` +
+        "Make a real fix, or answer NEEDS_SCOPE or BASE_RED." +
+        (failedAgain.some((failure) => failure.name === "flake-screen")
+          ? " flake-screen runs each test file this pull request adds several times, so a test that fails there only sometimes is this pull request's own defect." : "")] : []),
       ...(crossJobFailures.length > 0 ? [`Separate machines already reproduced these failed tests at ${priorHeadSha}: ` +
         crossJobFailures.map(({ test, file, checks }) =>
           `${JSON.stringify(test)} in ${JSON.stringify(file)} (jobs ${checks.map((check) => JSON.stringify(check)).join(", ")})`).join("; ") +
@@ -6652,7 +6666,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T4458 (i): the harness starts the merge a shell-less round cannot run, so the worker only
     // resolves the conflict markers it leaves.
     const merged = fixHarnessOwnsGit && currentMergeConflict !== undefined
-      ? (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath) : undefined;
+      ? startConflictMerge() : undefined;
     // #10787: main is already in the branch and a red is known — route to it: no strike, no refused round.
     const mergeUpToDateRed = merged?.reason === host.MERGE_UP_TO_DATE_REASON && noReviewYet && (currentCiFailures?.length ?? 0) > 0;
     // W1-T13990: a round whose merge did not start is told apart by its id (adaptive-wip.ts reads the marker).

@@ -957,6 +957,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.base_refreshed", // ci-friction-gardener prices a round by it (CI_FRICTION_LEDGER_STEPS).
   "sweep.check_requeued", // W1-T5935: requeuedCheckKeysFromLedger (sweep.ts) bounds one requeue per head and check.
   "sweep.check_requeue.deferred", // W1-T5920: voids a spent key in that same fold.
+  "fix.flake_requeue_failed", // W1-T20112: checksFailedAgainAfterRerun; forgotten, a request that failed reads as a re-run.
   "sweep.ci_gate_reaggregated", // W1-T5958: reaggregatedCiGateKeysFromLedger, once per head and sibling run.
   "main.run_gap.dispatched", // mainRunGapHistoryFromLedger: lost, a gap commit's workflows dispatch again.
   "main.repair.bisecting", // W1-T7760 mainBisectionFromLedger: lost, a probe in flight is dispatched a second time.
@@ -2726,8 +2727,9 @@ export const STATE_BACKUP_PROPOSALS_REGISTER_RELPATH = "inbox-proposals.json";
 /** Only proven rederivable state/ paths are excluded: status.json (W1-T234); leased reviewer checkouts in
  *  engines/worktrees (W1-T13222); daemon-slots' deploy checkouts (W1-T14890, whose dangling .bin link failed a
  *  snapshot); proof-dependency-seeds npm installs (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE); and
- *  cache/rotation-digests, rebuilt from archives. */
-export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests"]);
+ *  cache/rotation-digests, rebuilt from archives; and field-trials-code, one pass's clone of the installation, whose
+ *  node_modules link points outside state/ and so nowhere inside the backup container (failed 2026-12-30). */
+export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests", "field-trials-code"]);
 
 /** One completed snapshot. */
 export interface StateBackupSnapshot {

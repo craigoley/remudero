@@ -7,6 +7,8 @@ import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { Escalation } from "./escalate.js";
+import { buildThatChangedOnlyItsTest, expectedSymptomAsk, expectedSymptomPrompt, parseExpectedSymptom, readSymptomRows, scoutSymptomStep, symptomRowKinds, symptomWriters,
+  type ExpectedSymptomEvidence } from "./expected-symptom.js";
 import { landTaskFilesAsync, PLAN_PREFLIGHT_REFUSED, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
@@ -160,6 +162,8 @@ export interface RedesignSources {
   readShard: (rel: string, taskId?: string) => string;
   /** Rows of exactly the named steps since `sinceIso`. */
   ledger: (steps: readonly string[], sinceIso: string) => readonly Row[];
+  /** W1-T20150: rows of one step since `since`, or of one task, read off the event loop. Rejects when an archive can't be read. */
+  symptomRows: (query: Parameters<typeof readSymptomRows>[1]) => Promise<readonly Row[]>;
   /** What the repo path is: a directory would grant every file under it, so only a file or a new test is declared. */
   pathKind: (rel: string) => PathKind;
   /** One tool-less Architect spawn. */
@@ -520,7 +524,7 @@ async function ledgerStepMenu(sources: RedesignSources): Promise<string> {
   }
 }
 
-export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): string {
+export function redesignPrompt(candidate: RedesignCandidate, stepMenu = "", symptom?: ExpectedSymptomEvidence): string {
   return [
     "You are the plan Architect (MASTER-PLAN §5B). A fix worker could not build this task and stood down, so its PR waits on",
     "a person. Propose the SMALLEST amendment to the task record that lets the next build satisfy the SAME claims.",
@@ -568,6 +572,7 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
     ...(premiseGone(candidate.text) ? PREMISE_GONE_ASK : []),
     ...(awaitsOperatorInput(candidate.text) ? [...OPERATOR_INPUT_ASK, "", stepMenu] : []),
+    ...(symptom === undefined ? [] : expectedSymptomAsk(symptom)),
   ].join("\n");
 }
 
@@ -1032,6 +1037,23 @@ async function retirementConfirmation(
 }
 
 /**
+ * W1-T20150: what shows whether a held scout task's step is a fault at all, or undefined when the step can't end the task
+ * that way: a live pull request, a build that changed more than its own test, or no code on main that names the step.
+ */
+async function expectedSymptomEvidence(
+  candidate: RedesignCandidate, task: Task | undefined, sources: RedesignSources, repoRoot: string,
+): Promise<ExpectedSymptomEvidence | undefined> {
+  const step = task === undefined || candidate.heldHeads !== undefined ? undefined : scoutSymptomStep(task);
+  if (task === undefined || step === undefined) return undefined;
+  const build = buildThatChangedOnlyItsTest(task, await sources.symptomRows({ steps: ["pr.open_refused"], taskIds: [task.id] }));
+  const main = build === undefined ? undefined : readOriginMainSha(repoRoot);
+  if (build === undefined || main === undefined) return undefined;
+  const writers = await symptomWriters(repoRoot, main, step, task.files ?? []);
+  const rows = writers === "" ? [] : await sources.symptomRows({ steps: [step], since: fixedClock(sources.clock.now() - EVIDENCE_WINDOW_MS).iso() });
+  return rows.length === 0 ? undefined : { step, ...build, writers, rows: symptomRowKinds(rows) };
+}
+
+/**
  * W1-T13398: the one question a held task the Architect could not amend or retire gives the operator. It names the task,
  * the Architect's reason (or the code's refusal) and the worker's pointer, and carries the evidence signature, so the
  * judged row that records its url is the key a later pass with the same evidence finds.
@@ -1079,7 +1101,8 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
   const outcomes: RedesignInventory["outcomes"] = [];
   let repairUsed = false;
   for (const candidate of candidates.slice(0, REDESIGN_MAX_PER_PASS)) {
-    const prompt = redesignPrompt(candidate, awaitsOperatorInput(candidate.text) ? await ledgerStepMenu(sources) : undefined);
+    const symptom = await expectedSymptomEvidence(candidate, plan.open.find((t) => t.id === candidate.id), sources, deps.repoRoot);
+    const prompt = redesignPrompt(candidate, awaitsOperatorInput(candidate.text) ? await ledgerStepMenu(sources) : undefined, symptom);
     const answer = await sources.judgeText(prompt);
     const parsed = parseRedesignAnswer(answer);
     const action = { target: candidate.id, shard: candidate.shard, signature: candidate.signature, keys: candidate.keys,
@@ -1175,9 +1198,18 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
       const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
-      const confirmation = "refused" in draft ? undefined : await retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
+      let confirmation = "refused" in draft ? undefined : await retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
+      let unconfirmed = "origin/main does not confirm the task is done or overtaken";
+      // W1-T20150: a scout task about a step that is no fault. A separate model, told nothing of this answer, must agree.
+      if (!("refused" in draft) && confirmation === undefined && symptom !== undefined && parsed.edit.retirement === "withdrawn") {
+        const second = parseExpectedSymptom(await sources.judgeText(expectedSymptomPrompt(symptom)), symptom);
+        if ("agreed" in second) {
+          confirmation = `Build ${symptom.branch} (${symptom.headSha.slice(0, 12)}) changed only its own test, and a second check agrees: ${second.agreed}`;
+          parsed.edit.reason += ` A second check agrees: ${second.agreed}`;
+        } else unconfirmed = `${unconfirmed}, and ${second.refused}`;
+      }
       const refused = "refused" in draft ? draft.refused : confirmation === undefined
-        ? "origin/main does not confirm the task is done or overtaken" : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
+        ? unconfirmed : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
       if (refused === undefined && confirmation !== undefined) {
         actions.push({ ...action, class: "retire", reason: parsed.edit.reason, edit: parsed.edit, confirmation, original: candidate.text });
       }
@@ -1291,6 +1323,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
         throw error;
       }
     },
+    symptomRows: (query) => readSymptomRows(deps.stateDir, query),
     proofResolvesAt: (proof, head) => proofResolvesAt(deps.repoRoot, proof, head),
     ledgerSteps: () => recordedSteps ??= recordedLedgerSteps(deps.stateDir),
     operatorReleasedAt: (task) => {

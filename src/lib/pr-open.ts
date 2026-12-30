@@ -348,6 +348,8 @@ export function recordRefusedPrOpen(
     ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
     ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
     ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
+    // W1-T20150: the redesign step reads that this build changed only tests.
+    ...(isTestOnlyDiff(at.changedFiles) ? { changed_files: [...at.changedFiles!] } : {}),
     ...(at.proofCorrection ? { proof_correction: at.proofCorrection.outcome } : {}),
     ...at.leftOut?.fields,
     ...(at.leftOut?.proofPassesWithThem === undefined ? {} : { passes_with_left_out: at.leftOut.proofPassesWithThem }),

@@ -572,9 +572,9 @@ function readTextOr(path: string, fallback: string): string {
   }
 }
 
-/** A row's place in `rows`: by its time, then by when it was offered (W1-T9436). Array order is exactly this order. */
-type Ord = readonly [tsMs: number, ins: number];
-const ordCompare = (a: Ord, b: Ord): number => a[0] - b[0] || a[1] - b[1];
+/** Cold-load order at one instant is facts, workers, then activity, each in its table's seq order. */
+type Ord = readonly [tsMs: number, kind: number, seq: number];
+const ordCompare = (a: Ord, b: Ord): number => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 
 /** What a retention rule may ask of a row beyond its fields. */
 export interface BoardRowFacts {
@@ -750,11 +750,10 @@ interface StepBucket {
 
 interface TaskBucketEntry {
   readonly row: Row;
-  readonly key: readonly [tsMs: number, kind: number, seq: number];
+  readonly key: Ord;
 }
 
-const taskBucketOrder = (a: TaskBucketEntry, b: TaskBucketEntry): number =>
-  a.key[0] - b.key[0] || a.key[1] - b.key[1] || a.key[2] - b.key[2];
+const taskBucketOrder = (a: TaskBucketEntry, b: TaskBucketEntry): number => ordCompare(a.key, b.key);
 
 const workerEntry = (r: Row): TaskBucketEntry => ({
   row: { ...runWorkerRow(String(r.body), String(r.fields)), step: WORKER_ACTIVITY_STAND_IN_STEP },
@@ -907,6 +906,8 @@ function extendPlanOnly(sets: PlanOnlySets, more: readonly StepRow[]): PlanOnlyS
   return { filing, reviewed, rows: sets.rows + more.length, bytes };
 }
 
+type ActivityCandidate = { row: Row; ord: Ord; bytes: number; repeat?: boolean; standing?: Map<string, Row>; key?: string };
+
 type Held1 = { row: Row; ord: Ord; window?: number };
 type RuleRows = {
   one: Map<string, Held1>;
@@ -923,8 +924,9 @@ interface BoardFold {
   /** Each of `rows`' {@link SWEEP_REPEATS} judgements. */
   repeats: Array<boolean | undefined>;
   rules: RuleRows[];
+  activityFallbacks: Array<Map<string, ActivityCandidate>>;
   numbers: {
-    ins: number; lastSeq: number; keptBytes: number; crossCount: number; crossSeq: number; filingCount: number; filingSeq: number;
+    factCount: number; lastSeq: number; keptBytes: number; crossCount: number; crossSeq: number; filingCount: number; filingSeq: number;
     activitySeq: number; workerSeq: number; latestTsMs: number; latestParsedTsMs?: number; readerNowMs?: number;
   };
   crossSteps: Map<string, { count: number; seq: number }>;
@@ -946,7 +948,7 @@ interface BoardFold {
 export function boardFoldCode(): string {
   const parts: unknown[] = [
     createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold,
-    windowRules, windowStartOf, currentWindowStart, digestWith, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
+    windowRules, windowStartOf, currentWindowStart, digestWith, workerEntry, activityEntry, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
     HOLD_ENGAGED, HOLD_RELEASED, BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP, BOARD_INTERN_MAX_CHARS, BOARD_PROJECTION_VERSION, ALL_RULES, DIGEST_MOD, PLAN_ONLY_REVIEW_MARKER_STEP,
     [...RUN_SPEND_STEPS], [...PLAN_ONLY_STEPS], [...BOARD_CROSS_TASK_STEPS], [...BOARD_UNREAD_STEPS], [...BOARD_ROW_UNREAD_FIELDS], [...BOARD_ROW_PROBE_FIELDS], FIELDS_OF_EVERY_STEP, BOARD_ROW_PASSING_READS,
     ...BOARD_ROW_RETENTION.flatMap((rule) => [rule.reader, rule.steps, rule.fields, rule.kind, rule.window ?? "", rule.key]),
@@ -1035,6 +1037,8 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     seqFact: db.prepare("SELECT seq, ts_ms, step, body FROM fact WHERE seq = ?"),
     stepFacts: db.prepare("SELECT seq, ts_ms, body FROM fact WHERE step = ? AND seq <= ? ORDER BY ts_ms, seq"),
     planOnlyFacts: db.prepare(`SELECT step, body FROM fact WHERE step IN ('pr.opened', 'review.posted', ?) AND seq <= ? AND json_type(body, '$.plan_only') = 'true'`),
+    factState: db.prepare(`SELECT (SELECT count(*) FROM fact) - (SELECT count(*) FROM fact WHERE seq > ?) AS n,
+      (SELECT max(seq) FROM fact) AS high`),
     maxSeq: db.prepare("SELECT MAX(seq) AS seq FROM fact"),
     // Index-only (fact_step holds step, ts_ms and the rowid): what a deleted row would move, read without a body.
     stepDigest: db.prepare(`SELECT count(*) AS n, sum(seq) AS s, sum(ts_ms % ${DIGEST_MOD}) AS t FROM fact WHERE step = ? AND seq <= ?`),
@@ -1061,7 +1065,8 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const kept = new Map<Row, KeptRow>();
   /** Rows every holder released since the last compaction; `rows` drops them at the end of the ingest. */
   const dropped = new Set<Row>();
-  let ins = 0;
+  let factCount = 0;
+  let resetNeeded = false;
   // W1-T6253: every in-place change to `rows` (or the sentinel's ts) is a new generation, so an index held for the
   // old contents is never served for the new ones.
   let rowsGeneration = 0;
@@ -1103,6 +1108,10 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const lastDisposition = new Map<number, { ord: Ord; disposition: unknown }>();
   /** Per rule, the rows it holds by key; per windowed rule, the window each key belongs to. */
   const ruleState = BOARD_ROW_RETENTION.map((rule): RuleRows & { rule: BoardRetentionRule } => ({ rule, one: new Map(), all: new Map(), runs: new Map() }));
+  // Only the two task activity rules can lose a newest slot when a run stand-in is withdrawn.
+  const activitySlots = ruleState.slice(0, 2);
+  const activityFallbacks = activitySlots.map(() => new Map<string, ActivityCandidate>());
+  const restoreActivity = new Set<string>();
   /** The readers' "now": each windowed rule keeps from its day or week. Set by the first update, and never moved back. */
   let readerNowMs: number | undefined;
   const retainFrom = (): number => readerNowMs ?? clock.now();
@@ -1261,7 +1270,10 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       if (base === undefined) continue;
       const window: number | undefined = rule.window ? windowStartOf(rule.window, row) : undefined;
       const key: string = window === undefined ? base : `${base}@${window}`;
-      if (state.one.get(key)?.row === row) state.one.delete(key);
+      if (state.one.get(key)?.row === row) {
+        state.one.delete(key);
+        if (activitySlots.includes(state)) restoreActivity.add(key);
+      }
       state.all.get(key)?.rows.delete(row);
     }
     const k = kept.get(row)!;
@@ -1272,7 +1284,14 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   /** Places a held row by its time, after the rows of its instant (a bulk load appends and sorts at its tail). */
   function place(row: Row, tsMs: number, bytes: number, bulk: boolean): void {
     let at = rows.length;
-    if (!bulk) while (rowTsMs[at - 1]! > tsMs) at--;
+    if (!bulk) {
+      const ord = kept.get(row)!.ord;
+      while (at > 1) {
+        const previous = kept.get(rows[at - 1]!);
+        if (previous && ordCompare(previous.ord, ord) <= 0) break;
+        at--;
+      }
+    }
     if (at === rows.length) {
       rows.push(row);
       rowTsMs.push(tsMs);
@@ -1298,15 +1317,14 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   }
 
   /** Offers a run's stand-in, cut to its readers' fields as a fact row is; true when a rule keeps it. */
-  function standIn(standing: Map<string, Row>, key: string, whole: Row, tsMs: number, bytes: number): boolean {
+  function standIn(standing: Map<string, Row>, key: string, whole: Row, ord: Ord, bytes: number): boolean {
     const row = keepAll ? whole : readerRow(whole, fieldsOf(whole.step));
     noteParsedTs(row.ts);
-    latestTsMs = Math.max(latestTsMs, tsMs);
-    const ord: Ord = [tsMs, ++ins];
+    latestTsMs = Math.max(latestTsMs, ord[0]);
     if (offer(row, ord, { standIn: true, repeat: false }) === 0) return false;
     if (keepAll) kept.set(row, { ord, bytes: 0, holds: 1 });
     kept.get(row)!.standIn = { key, worker: standing === workerRows };
-    place(row, tsMs, bytes, false);
+    place(row, ord[0], bytes, false);
     standing.set(key, row);
     return true;
   }
@@ -1326,7 +1344,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const [body, fields] = [String(r.body), String(r.fields)];
       const was = workerRows.get(key);
       // The new stand-in is offered before the old one goes, so a rule holding the old one moves to it.
-      standIn(workerRows, key, { ...runWorkerRow(body, fields), step: WORKER_ACTIVITY_STAND_IN_STEP }, Number(r.ts_ms), body.length + fields.length);
+      standIn(workerRows, key, { ...runWorkerRow(body, fields), step: WORKER_ACTIVITY_STAND_IN_STEP }, [Number(r.ts_ms), 1, seq], body.length + fields.length);
       withdraw(was);
       moved = true;
     }
@@ -1360,11 +1378,56 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const was = activityRows.get(key);
       if (tsMs > newestFactMsOf(taskId, runId)) {
         const ts = String(r.ts);
-        standIn(activityRows, key, { ts, step: BOARD_RUN_ACTIVITY_STEP, task_id: taskId, run_id: runId }, tsMs, ts.length + taskId.length + runId.length);
+        standIn(activityRows, key, { ts, step: BOARD_RUN_ACTIVITY_STEP, task_id: taskId, run_id: runId }, [tsMs, 2, seq], ts.length + taskId.length + runId.length);
       }
       withdraw(was);
     }
     return moved;
+  }
+
+  // Keep one fact fallback per slot. Read the run candidates only when a slot loses its stand-in.
+  function restoreActivitySlots(): void {
+    if (restoreActivity.size === 0) return;
+    const sources = taskRunStatements();
+    for (const taskId of restoreActivity) {
+      let newest: ActivityCandidate | undefined;
+      const consider = (entry: TaskBucketEntry, standing: Map<string, Row>, bytes: number): void => {
+        const key = `${taskId}|${String(entry.row.run_id)}`;
+        if (!newest || ordCompare(entry.key, newest.ord) > 0) newest = {
+          row: standing.get(key) ?? readerRow(entry.row, fieldsOf(entry.row.step)),
+          ord: entry.key, bytes, standing, key,
+        };
+      };
+      for (const r of sources.worker?.iterate(taskId) ?? []) {
+        consider(workerEntry(r), workerRows, String(r.body).length + String(r.fields).length);
+      }
+      for (const r of sources.activity?.iterate(taskId) ?? []) {
+        if (Number(r.ts_ms) > newestFactMsOf(taskId, String(r.run_id))) {
+          consider(activityEntry(r, taskId), activityRows, String(r.ts).length + taskId.length + String(r.run_id).length);
+        }
+      }
+      for (const [at, slot] of activitySlots.entries()) {
+        const fallback = activityFallbacks[at]!.get(taskId);
+        const next = fallback && (!newest || ordCompare(fallback.ord, newest.ord) > 0) ? fallback : newest;
+        const current = slot.one.get(taskId);
+        if (!next || (current && ordCompare(current.ord, next.ord) >= 0)) continue;
+        const { row, ord, bytes, standing, key } = next;
+        const existing = kept.get(row);
+        if (existing) existing.holds++;
+        else {
+          kept.set(row, { ord, bytes: 0, holds: 1 });
+          if (standing && key !== undefined) {
+            kept.get(row)!.standIn = { key, worker: standing === workerRows };
+            standing.set(key, row);
+          }
+          if (next.repeat !== undefined) SWEEP_REPEATS.set(row, next.repeat);
+          place(row, ord[0], bytes, false);
+        }
+        slot.one.set(taskId, { row, ord });
+        if (current) release(current.row);
+      }
+    }
+    restoreActivity.clear();
   }
 
   function compact(): void {
@@ -1385,7 +1448,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     touched();
   }
 
-  function ingest(limit: number, deadline = Number.POSITIVE_INFINITY): { fresh: number; caughtUp: boolean } {
+  function ingest(limit: number, deadline = Number.POSITIVE_INFINITY, feedAfter = 0): { fresh: number; caughtUp: boolean } {
     let fresh = 0;
     let cut = false;
     // The first load is sorted once; afterwards a live row a few ms early walks back a step or two.
@@ -1401,6 +1464,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       lastSeq = seq;
       const tsMs = Number(r.ts_ms);
       fresh++;
+      factCount++;
       if (BOARD_UNREAD_STEPS.has(String(r.step))) {
         if (tsMs > latestTsMs) {
           sentinel.ts = String(r.ts);
@@ -1414,7 +1478,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const row = withoutUnreadFields(JSON.parse(body) as Row);
       noteParsedTs(row.ts);
       latestTsMs = Math.max(latestTsMs, tsMs);
-      if (onIngest) ingested.push(row);
+      if (onIngest && seq > feedAfter) ingested.push(row);
       // W1-T9604: a row of a cached step, or a plan-only row, extends the cache from this read; no index reads it again.
       const step = String(r.step);
       if (stepCache.has(step)) (stepPending.get(step) ?? stepPending.set(step, []).get(step)!).push({ row, tsMs, seq, bytes: body.length, step });
@@ -1422,17 +1486,24 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
         planOnlyDigest = digestWith(planOnlyDigest!, seq, tsMs);
         if (row.plan_only === true) planOnlyPending.push({ row, tsMs, seq, bytes: body.length, step });
       }
-      const ord: Ord = [tsMs, ++ins];
+      const ord: Ord = [tsMs, 0, seq];
       const repeat = keepAll ? false : sweepRepeatOf(row, ord);
       // The kept row is the readers' cut of it (W1-T18931); every other use below and above takes the whole row.
       const keptRow = keepAll ? row : readerRow(row, fieldsOf(row.step));
+      if (!keepAll && typeof keptRow.task_id === "string") {
+        for (const [at, fallbacks] of activityFallbacks.entries()) {
+          if (at === 1 && repeat) continue;
+          const previous = fallbacks.get(keptRow.task_id);
+          if (!previous || ordCompare(ord, previous.ord) > 0) fallbacks.set(keptRow.task_id, { row: keptRow, ord, bytes: body.length, repeat });
+        }
+      }
       if (offer(keptRow, ord, { standIn: false, repeat }) > 0) {
         if (keepAll) kept.set(keptRow, { ord, bytes: 0, holds: 1 });
         else if (row.step === "sweep.disposed" && typeof row.pr_number === "number") SWEEP_REPEATS.set(keptRow, repeat);
         if (bulk) outOfOrder ||= tsMs < rowTsMs[rows.length - 1]!;
         place(keptRow, tsMs, body.length, bulk);
       }
-      if (boardDirtForRow(row, rules).all) noteCrossRow(row, seq);
+      if (boardDirtForRow(row, rules).all) noteCrossRow(row, seq, seq > feedAfter);
       const named = boardDirtForRow(row, { alias: rules.alias, crossTask: false });
       for (const id of named.all ? [] : named.tasks) {
         taskCount.set(id, (taskCount.get(id) ?? 0) + 1);
@@ -1470,11 +1541,64 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     }
     const workers = ingestWorkers();
     const activity = ingestActivity();
+    compact();
+    restoreActivitySlots();
     // The cold load's per-run times have served the run tables' first read; later rows ask the store.
     bulkNewestFactMs = undefined;
     compact();
     if (activity || workers || fresh > 0) pending = true;
     return { fresh, caughtUp };
+  }
+
+  function factState(): { count: number; high: number } {
+    const state = sql.factState.get(lastSeq);
+    return { count: Number(state?.n ?? 0), high: Number(state?.high ?? 0) };
+  }
+
+  function resetFold(): void {
+    dropStepCache();
+    resetNeeded = false;
+    delete sentinel.ts;
+    rows.length = rowTsMs.length = 1;
+    kept.clear();
+    dropped.clear();
+    strings?.clear();
+    stringRefs.clear();
+    for (const state of ruleState) {
+      state.one.clear();
+      state.all.clear();
+      state.runs.clear();
+    }
+    for (const fallback of activityFallbacks) fallback.clear();
+    restoreActivity.clear();
+    for (const map of [crossSteps, reviewedHeads, filingUrls, taskCount, taskSeq, lastRunStartMs,
+      activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition]) map.clear();
+    factCount = lastSeq = keptBytes = crossCount = crossSeq = filingCount = filingSeq = 0;
+    activitySeq = workerSeq = latestTsMs = savedThrough = 0;
+    latestParsedTsMs = undefined;
+    bulkOpen = bulkOutOfOrder = false;
+    bulkNewestFactMs = new Map();
+    pending = true;
+    touched();
+  }
+
+  function ingestCurrent(limit: number, deadline = Number.POSITIVE_INFINITY): { fresh: number; caughtUp: boolean } {
+    const result = ingest(limit, deadline);
+    if (!result.caughtUp) return result;
+    const { count, high } = factState();
+    if (!resetNeeded && count === factCount && high >= lastSeq) return result;
+    if (!resetNeeded) stepReads.resets[high < lastSeq ? "behind" : "deleted"]++;
+    let feedThrough = lastSeq;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = db.meta("generation");
+      resetFold();
+      ingest(Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, feedThrough);
+      feedThrough = Math.max(feedThrough, lastSeq);
+      const state = factState();
+      if (state.count === factCount && state.high === lastSeq && db.meta("generation") === generation) return result;
+    }
+    resetNeeded = true;
+    return { fresh: result.fresh, caughtUp: false };
   }
 
   /** W1-T18574: the code this fold may be resumed by; undefined when this projection neither saves nor resumes. */
@@ -1487,7 +1611,8 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     const startedAt = clock.now();
     const fold: BoardFold = {
       rows, rowTsMs, kept, repeats: rows.map((row) => SWEEP_REPEATS.get(row)), rules: ruleState.map(({ one, all, runs }) => ({ one, all, runs })),
-      numbers: { ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs },
+      activityFallbacks,
+      numbers: { factCount, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs },
       crossSteps, reviewedHeads, filingUrls, taskCount, taskSeq, lastRunStartMs, activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition,
       extra: opts.resume!.save(),
     };
@@ -1524,8 +1649,9 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     }
     const into = <K, V>(to: Map<K, V>, from: Map<K, V>): void => { for (const [k, v] of from) to.set(k, v); };
     into(kept, fold.kept);
+    for (const [at, fallback] of fold.activityFallbacks.entries()) into(activityFallbacks[at]!, fallback);
     for (const [at, { one, all, runs }] of fold.rules.entries()) Object.assign(ruleState[at]!, { one, all, runs });
-    ({ ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs } = fold.numbers);
+    ({ factCount, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs } = fold.numbers);
     into(crossSteps, fold.crossSteps);
     into(reviewedHeads, fold.reviewedHeads);
     for (const url of fold.filingUrls) filingUrls.add(url);
@@ -1548,10 +1674,10 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
 
   const parse = (body: unknown): Row => withoutUnreadFields(JSON.parse(String(body)) as Row);
 
-  function noteCrossRow(row: Row, seq: number): void {
+  function noteCrossRow(row: Row, seq: number, fresh: boolean): void {
     crossCount++;
     crossSeq = seq;
-    if (lastDeriveAt !== undefined) crossRowsPending++;
+    if (fresh && lastDeriveAt !== undefined) crossRowsPending++;
     const step = String(row.step);
     if (BOARD_CROSS_TASK_STEPS.has(step)) {
       const held = crossSteps.get(step);
@@ -1652,6 +1778,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     if (!reason) return;
     dropStepCache();
     stepReads.resets[reason]++;
+    resetNeeded = true;
   }
 
   /** `step`'s cached rows as of `upTo`: read in full at `lastSeq` on the first ask, so the ingest extends it from there. */
@@ -2224,7 +2351,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
         readerNowMs = readers;
         releasePastWindows();
       }
-      const { fresh: newRows, caughtUp } = ingest(chunkRows, startedAt + chunkMs);
+      const { fresh: newRows, caughtUp } = ingestCurrent(chunkRows, startedAt + chunkMs);
       if (!caughtUp) return { derived: false, deferred: false, caughtUp, newRows, rederived: [], reused: 0, full: false, elapsedMs: clock.now() - startedAt };
       const now = clock.now();
       const oracleDue = lastOracleAt === undefined ? false : now - lastOracleAt >= BOARD_ORACLE_INTERVAL_MS;
@@ -2314,7 +2441,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     creditRead: () => lastCredit,
     save: saveFold,
     oracle(): BoardOracleResult {
-      ingest(Number.POSITIVE_INFINITY);
+      ingestCurrent(Number.POSITIVE_INFINITY);
       const { plan, credit, overrides, stampOf } = inputs();
       return oracleWith(plan, credit, overrides, stampOf);
     },
