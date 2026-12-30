@@ -18004,7 +18004,7 @@ function observeParkedPr(pr: OpenPrView, redChecks: readonly string[], dispositi
  * has not had: a stronger worker, then an acceptance amendment proposal, then one operator question. Each is one
  * `fix.stall_remedy` row. After every remedy, no round runs for it until the operator answers. */
 async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<string, unknown>[], policy: SweepPolicy,
-  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "dryRun" | "parkedPr" | "now" | "actionable">,
+  deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine" | "escalate" | "draftRefusalAmendments" | "dryRun" | "parkedPr" | "now" | "actionable" | "readTaskContractRevision" | "log">,
   readOpenEscalations: () => Promise<OpenIssue[]>,
 ): Promise<{ kind: "dispatch"; stallRemedy?: NonNullable<FixDispatchEvidence["stallRemedy"]> } | { kind: "hold"; reason: string }> {
   if (deps.dryRun) return { kind: "dispatch" };
@@ -18016,6 +18016,13 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
   const stalled = currentRed.map(key => ({ key, rounds: sameCriterionStall(input.rounds, key) }))
     .filter(s => s.rounds >= threshold).sort((a, b) => b.rounds - a.rounds)[0];
   if (stalled === undefined) return { kind: "dispatch" };
+  const lastRevision = input.rounds.findLast(round => round.completed)?.contractRevision;
+  if (lastRevision !== undefined && pr.taskId !== undefined) {
+    let currentRevision: string | undefined;
+    try { currentRevision = deps.readTaskContractRevision?.(pr.taskId); }
+    catch (error) { deps.log?.("sweep.progress_contract_unreadable", { task_id: pr.taskId, error: String(error) }); }
+    if (currentRevision !== undefined && currentRevision !== lastRevision) return { kind: "dispatch" };
+  }
   const { key: criterion, rounds } = stalled;
   const tried = stallRemedyRows(ledgerLines, pr.prNumber, criterion);
   const approaches = failedApproaches(input.rounds, criterion);
