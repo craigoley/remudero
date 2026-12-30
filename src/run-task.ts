@@ -454,7 +454,8 @@ import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } fro
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
-import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
+import { openIncidentFeedbackOrigins, readSreLaneStore } from "./lib/sre-lane.js";
+import { alarmRetryNote, alarmTriageNote, citedAlarmRefusal } from "./lib/alarm-incidents.js";
 import { hostAlarmRowReaders } from "./lib/host-alarm-rows.js";
 import { fileConsumerVia, gitHeartbeatSource, hostPageIssues, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
@@ -34303,15 +34304,18 @@ async function triageCommandLocked(
     let changedTaskLint: PlanLintOutcome | undefined;
     const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
       await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
-    const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
+    type TriageRound = { decision: ReturnType<typeof decideTriage>; changedFiles: string[] };
+    const loop = await runRelintLoop<TriageRound>({
       lane: "triage",
       filedIds: reservedIds,
       initialPrompt: triagePrompt(entry, runId, reservedHeadTaskId, reservedIds.slice(1), triageFeedbackBlock)
         + replyChainBlock(entry, replyChain)
+        // W1-T20001: an alarm of core's own rules needs more than a task that existed before it fired.
+        + alarmTriageNote(entry.origin, readSreLaneStore(join(config.root, "state"))[entry.origin.replace(/^incident#/, "")]?.finding)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
         + architectFilingNote(view, source),
       log,
-      run: async (prompt, attempt, previous) => {
+      run: async function triageRound(prompt, attempt, previous, askedAgain = false): Promise<TriageRound> {
         worker = await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -34341,9 +34345,16 @@ async function triageCommandLocked(
         const changedFiles = worktreeChangedFiles(worktreePath);
         const verdict = parseTriageVerdict(workerTranscript(worker));
         // W1-T13390: a cited id the public plan lacks is looked up in the ops catalog, where new tasks are filed.
-        const citation = verdict?.kind === "already_decided"
-          ? unresolvedCitationReferents(verdict.citation, await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }))
-          : undefined;
+        const evidence = verdict?.kind === "already_decided"
+          ? await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }) : undefined;
+        const citation = verdict?.kind === "already_decided" && evidence ? unresolvedCitationReferents(verdict.citation, evidence) : undefined;
+        // W1-T20001: asked once more in this run; a second such answer stands, and the SRE lane files the alarm again if it still fires.
+        const refusal = verdict?.kind === "already_decided" && evidence && !askedAgain && changedFiles.length === 0
+          ? await citedAlarmRefusal(entry, verdict.citation, evidence, (args) => hostWorktreeGitAsync(entryRoot, args, { maxBuffer: 1 << 26 })) : undefined;
+        if (refusal !== undefined) {
+          log("triage.alarm_closure_refused", { feedback_id: feedbackId, attempt, reason: refusal });
+          return triageRound(prompt + alarmRetryNote(refusal), attempt, previous, true);
+        }
         const decision = decideTriage({ verdict, changedFiles, citation, unapplied });
         // A verdictless repair may retain only the proposal whose complete file scope it preserves.
         const result = decision.action === "error" && decision.cause === "unparseable_verdict" &&
