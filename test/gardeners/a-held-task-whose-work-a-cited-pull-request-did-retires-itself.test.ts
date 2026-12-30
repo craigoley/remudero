@@ -107,7 +107,8 @@ for (const [why, [refusals, commits]] of Object.entries(ASKS)) {
 test("W1-T20052 only the task's own repository's pull requests count as cited", () => {
   const text = `see acme/remudero-ops#7, core#8, #9, #9 and ${LINK}; [#10](https://github.com/acme/remudero-ops/pull/10)`;
   assert.deepEqual(citedPullRequests(text, "remudero"), [PR, 9]);
-  assert.deepEqual(citedPullRequests("no number", "remudero"), []);
+  const elsewhere = ["https://github.com.example.test/acme", "https://example.test/github.com/acme", "https://evilgithub.com/acme", "https://["];
+  assert.deepEqual(citedPullRequests(elsewhere.map((host) => `${host}/remudero/pull/12`).join(" "), "remudero"), [], "only GitHub's own address counts");
 });
 
 test("W1-T20052 a pull request stands on main by its own title, until a commit names its revert", async (t) => {

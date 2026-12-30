@@ -985,7 +985,11 @@ export function applyRedesignSplit(
 
 /** The pull requests of the task's own repository that a text cites. A link to another repository's drops its number: the two count apart. PURE. */
 export function citedPullRequests(text: string, repo: string): number[] {
-  const links = [...text.matchAll(/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/(\d+)/g)].map(([, name, n]) => ({ own: name === repo, n: Number(n) }));
+  const links = [...text.matchAll(/https:\/\/[^\s()<>[\]"'`]+/g)].flatMap(([address]) => {
+    const url = URL.parse(address);
+    const [, name, n] = (url?.host === "github.com" && /^\/[^/]+\/([^/]+)\/pull\/(\d+)(?:\/|$)/.exec(url.pathname)) || [];
+    return n === undefined ? [] : [{ own: name === repo, n: Number(n) }];
+  });
   const foreign = new Set(links.filter((link) => !link.own).map((link) => link.n));
   const bare = [...text.matchAll(/(?<![\w/-])#(\d+)\b/g)].map(([, n]) => Number(n)).filter((n) => !foreign.has(n));
   return [...new Set([...links.filter((link) => link.own).map((link) => link.n), ...bare])];
