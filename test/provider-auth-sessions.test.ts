@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
@@ -75,6 +76,26 @@ function codexStore(t: TestContext, over: Partial<ConstructorParameters<typeof P
 function emit(child: FakeChild, value: unknown): void {
   child.stdout.emit("data", Buffer.from(`${JSON.stringify(value)}\n`));
 }
+
+test("Codex cancellation logs only the error code when staging cleanup fails", async (t) => {
+  const { store, child } = codexStore(t);
+  const started = await store.start({ provider: "codex", profileId: "codex-personal" });
+  const log = t.mock.method(console, "error", () => {});
+  const removal = t.mock.method(fs, "rmSync", () => {
+    throw Object.assign(new Error("private staging path"), { code: "EACCES" });
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(store.cancel(started.sessionId)?.state, "cancelled");
+    assert.deepEqual(log.mock.calls.map(({ arguments: args }) => args), [
+      ["provider-auth: a Codex login folder was not removed (EACCES); the next sweep removes it."],
+    ]);
+  } finally {
+    removal.mock.restore();
+    syncBuiltinESMExports();
+    child.emit("exit", null, "SIGTERM");
+  }
+});
 
 test("provider auth projection redacts tokens paths transcripts and raw provider payloads", async (t) => {
   let validated = 0;
