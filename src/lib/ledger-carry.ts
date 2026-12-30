@@ -15,6 +15,8 @@ export interface CarriedRow {
   step?: string;
 }
 
+export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
+
 /**
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
  * never read from the live file. `main.health.observed`: sweep.ts `mainLatestRunFromLedger` keeps
@@ -24,6 +26,7 @@ export interface CarriedRow {
  * `plan.move.stand_down` row (W1-T14448 keeps the live file showing why the mover last stood down): newest per reason.
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
+  [SWEEP_OPEN_PRS_STEP, (row: Record<string, unknown>) => String(row.repo)],
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
@@ -277,6 +280,29 @@ function sweepPrKey(row: Record<string, unknown>): string | undefined {
 export function prUrlKey(prUrl: unknown): string | undefined {
   const match = typeof prUrl === "string" ? /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(prUrl) : null;
   return match ? `${match[1]}#${match[2]}` : undefined;
+}
+
+export function recordedOpenPrTest(rows: readonly CarriedRow[]): (row: Record<string, unknown>) => boolean {
+  const latest = new Map<string, unknown[]>();
+  for (const { step, json } of rows) {
+    if (step === SWEEP_OPEN_PRS_STEP && typeof json?.repo === "string" && Array.isArray(json.open_prs)) {
+      latest.set(json.repo, json.open_prs);
+    }
+  }
+  const keys = new Set<string>();
+  const numbers = new Set<number>();
+  for (const [repo, openPrs] of latest) {
+    for (const key of openPrs) {
+      if (typeof key !== "string" || !key.startsWith(`${repo}#`)) continue;
+      keys.add(key);
+      numbers.add(Number(key.slice(repo.length + 1)));
+    }
+  }
+  if (keys.size === 0) return () => false;
+  return (row) => {
+    const key = prUrlKey(row.pr_url);
+    return key === undefined ? typeof row.pr_number === "number" && numbers.has(row.pr_number) : keys.has(key);
+  };
 }
 
 /**
