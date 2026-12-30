@@ -14,7 +14,7 @@ const NO_CONSUMER_PROFILE: Record<string, string> = {
   "craigoley/remudero-ops": "the catalog runs its record lint (W1-T16310)",
 };
 
-/** What each product's own files said on 2026-12-24: the CI lines its profile has to find, by workflow file. */
+/** What each product's own files said on 2026-12-24 (rogue-descent: 2026-12-30): the CI lines its profile has to find, by workflow file. */
 const PRODUCTS: Record<string, { ci: Record<string, string[]>; scripts: Record<string, string>; runs: string[] }> = {
   "wild-trails": {
     ci: { "ci.yml": ["npm run lint", "npm test", "npm run build"] },
@@ -22,6 +22,11 @@ const PRODUCTS: Record<string, { ci: Record<string, string[]>; scripts: Record<s
     runs: ["run lint", "run test -- --maxWorkers=1", "run build"],
   },
   "neon-drift": {
+    ci: { "ci.yml": ["npm run lint", "npm test", "npm run build"] },
+    scripts: { lint: "eslint .", test: "vitest run", build: "tsc && vite build" },
+    runs: ["run lint", "run test -- --maxWorkers=1", "run build"],
+  },
+  "rogue-descent": {
     ci: { "ci.yml": ["npm run lint", "npm test", "npm run build"] },
     scripts: { lint: "eslint .", test: "vitest run", build: "tsc && vite build" },
     runs: ["run lint", "run test -- --maxWorkers=1", "run build"],
