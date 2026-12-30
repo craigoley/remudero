@@ -2269,7 +2269,9 @@ export function planHealthSweep(
   readQuietFacts: (candidates: readonly Task[]) => QuietFactsRead = readQuietFactsFromPlanHistory,
   policyFile: string = installPolicyPath(),
 ): PlanHealthReport {
-  const { planHealthQuietAgeDays: quietAgeDays = DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS } = loadPolicy(policyFile).values.retro;
+  const quietAgeDays = fsMarker.existsSync(policyFile)
+    ? loadPolicy(policyFile).values.retro.planHealthQuietAgeDays
+    : DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS;
   const flags: PlanHealthFlag[] = [];
   const correctiveTasks: CorrectiveTaskProposal[] = [];
   const open = tasks.filter(
