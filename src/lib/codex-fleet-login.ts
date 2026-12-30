@@ -19,6 +19,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { sharedClaudeCredentialDir } from "./worker-home.js";
+import { boundChildByLoopTime } from "./loop-bounded-child.js";
 
 const LOGIN_PREFIX = ".codex-login-";
 const LOGIN_ENTRY = /^(\.codex-login-[A-Za-z0-9]{6})(\..+)?$/;
@@ -151,14 +152,15 @@ export function readCodexAccount(read: CodexAccountRead): Promise<CodexAccount |
     }
     let buffer = "";
     let settled = false;
+    let bound: ReturnType<typeof boundChildByLoopTime> | undefined;
     const settle = (account?: CodexAccount): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      bound?.cancel();
       child.kill("SIGTERM");
       resolve(account);
     };
-    const timer = setTimeout(settle, read.timeoutMs ?? ACCOUNT_READ_TIMEOUT_MS);
+    bound = boundChildByLoopTime(child, read.timeoutMs ?? ACCOUNT_READ_TIMEOUT_MS, { onExpire: () => settle() });
     const send = (message: Record<string, unknown>): unknown => child.stdin.write(`${JSON.stringify(message)}\n`);
     child.once("error", () => settle());
     child.once("exit", () => settle());
@@ -236,14 +238,21 @@ function isSameLogin(current: Buffer, installed: Buffer): boolean {
 function readStagedSignIn(dir: string): Buffer | undefined {
   const mine = (stat: { uid: number; mode: number }): boolean =>
     (process.getuid === undefined || stat.uid === process.getuid()) && (stat.mode & 0o077) === 0;
-  const folder = lstatSync(dir, { throwIfNoEntry: false });
-  if (!folder?.isDirectory() || !mine(folder)) return undefined;
+  let folder;
+  try { folder = lstatSync(dir); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (folder.isDirectory() === false || mine(folder) === false) return undefined;
   const file = join(dir, "auth.json");
-  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return undefined;
-  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  let fd: number;
+  try { fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch (error) {
+    if (["ENOENT", "EISDIR", "ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined;
+    throw error;
+  }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600 || !mine(stat) || stat.size > MAX_SIGN_IN_BYTES) return undefined;
+    if (stat.isFile() === false || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600 || mine(stat) === false || stat.size > MAX_SIGN_IN_BYTES) return undefined;
     const bytes = readFileSync(fd);
     return signInTokens(bytes) === undefined ? undefined : bytes;
   } finally {

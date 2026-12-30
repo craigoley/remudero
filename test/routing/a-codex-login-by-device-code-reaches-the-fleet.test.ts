@@ -337,7 +337,7 @@ test("W1-T19904: a daemon refuses a staged file that is not a private ChatGPT si
     return lines.join();
   };
   const invalid = "codex-login: refused (staged-sign-in-invalid)";
-  assert.equal(await refusal((dir) => chmodSync(join(dir, "auth.json"), 0o644)), invalid);
+  assert.equal(await refusal((dir) => { rmSync(join(dir, "auth.json")); mkdirSync(join(dir, "auth.json")); }), invalid);
   assert.equal(await refusal((dir) => chmodSync(dir, 0o755)), invalid);
   assert.equal(await refusal((dir) => rmSync(join(dir, "auth.json"))), invalid);
   assert.equal(await refusal((dir) => { rmSync(join(dir, "auth.json")); symlinkSync(f.fleetFile, join(dir, "auth.json")); }), invalid);
