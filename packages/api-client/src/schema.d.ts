@@ -4534,11 +4534,9 @@ export interface components {
           model: string;
           count: number;
         })[];
-        byServedArm?: ({
+        byServedArm: ({
           step: "implement.step_up" | "fix.step_up";
-          /** Selected provider from the next assignment in the run or unserved. */
           provider: string;
-          /** Selected model from that assignment or null for unserved step-ups. */
           model: string | null;
           count: number;
         })[];

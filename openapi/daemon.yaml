@@ -10824,7 +10824,7 @@ components:
                 description: Terminal receipts without an observed API-equivalent price.
         stepUps:
           type: object
-          required: [total, byStep, byTargetModel]
+          required: [total, byStep, byTargetModel, byServedArm]
           properties:
             total: {type: integer}
             byStep:
@@ -10833,6 +10833,9 @@ components:
             byTargetModel:
               type: array
               items: {type: object, required: [model, count], properties: {model: {type: string}, count: {type: integer}}}
+            byServedArm:
+              type: array
+              items: {type: object, required: [step, provider, model, count], properties: {step: {type: string, enum: [implement.step_up, fix.step_up]}, provider: {type: string}, model: {type: [string, "null"]}, count: {type: integer}}}
         preferenceOutcomes:
           type: array
           items:
