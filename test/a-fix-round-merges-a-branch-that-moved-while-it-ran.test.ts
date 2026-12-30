@@ -17,7 +17,7 @@ const load = async () => (await import(reapplyModule.href)) as typeof import("..
 
 interface Pair { upstream: GitRepo; wt: GitRepo; base: string; committed: string }
 
-function roundOnMovedBranch(kind: string, upstreamFile: string, upstreamText: string): Pair {
+function roundOnMovedBranch(kind: string, upstreamFile: string, upstreamText: string, roundChange: "edit" | "delete" = "edit"): Pair {
   const upstream = gitRepo({ kind: `${kind}-upstream`, seedCommit: true, branch: "main" });
   writeFileSync(join(upstream.dir, "shared.txt"), "base\n");
   upstream.git("add", "-A");
@@ -26,8 +26,12 @@ function roundOnMovedBranch(kind: string, upstreamFile: string, upstreamText: st
   wt.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   wt.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   const base = wt.git("rev-parse", "HEAD");
-  writeFileSync(join(wt.dir, "shared.txt"), "base\nthe round's fix\n");
-  wt.git("commit", "-am", "fix: the round's own edit");
+  if (roundChange === "delete") {
+    wt.git("rm", "shared.txt");
+  } else {
+    writeFileSync(join(wt.dir, "shared.txt"), "base\nthe round's fix\n");
+  }
+  wt.git("commit", "-am", `fix: the round's own ${roundChange}`);
   const committed = wt.git("rev-parse", "HEAD");
   writeFileSync(join(upstream.dir, upstreamFile), upstreamText);
   upstream.git("add", "-A");
@@ -69,6 +73,48 @@ test("a moved branch whose change conflicts with the round's edit is refused and
     assert.deepEqual(log[0]!.conflicted_paths, ["shared.txt"]);
     assert.equal(wt.git("rev-parse", "HEAD"), committed, "the round's commit is untouched");
     assert.equal(existsSync(join(wt.dir, wt.git("rev-parse", "--git-path", "MERGE_HEAD"))), false, "no merge is left half-done");
+  } finally {
+    wt.cleanup();
+    upstream.cleanup();
+  }
+});
+
+test("W1-T19985 criterion 1: a moved-tip reapply preserves the fix round's file deletion", async () => {
+  const { reapplyFixRoundOnMovedTip, realFixRoundReapplyPorts } = await load();
+  const { upstream, wt, base, committed } = roundOnMovedBranch("reapply-delete-clean", "other.txt", "a concurrent refresh\n", "delete");
+  try {
+    const remoteTip = upstream.git("rev-parse", "HEAD");
+    assert.equal(upstream.git("show", `${remoteTip}:shared.txt`), "base");
+    const result = await reapplyFixRoundOnMovedTip({ wt: wt.dir, branch: "main", leaseBaseSha: base, committedSha: committed },
+      realFixRoundReapplyPorts, () => {});
+    assert.ok(result.reapplied, "a moved branch deleting the round's file is merged");
+    assert.equal(result.remoteTip, remoteTip);
+    assert.deepEqual(wt.git("show", "-s", "--format=%P", result.mergedHeadSha).split(" "), [committed, remoteTip]);
+    assert.equal(wt.git("ls-tree", result.mergedHeadSha, "--", "shared.txt"), "");
+    assert.equal(wt.git("show", `${result.mergedHeadSha}:other.txt`), "a concurrent refresh");
+  } finally {
+    wt.cleanup();
+    upstream.cleanup();
+  }
+});
+
+test("W1-T19985 criterion 2: a moved-tip edit to the round-deleted file conflicts and stands down", async () => {
+  const { reapplyFixRoundOnMovedTip, realFixRoundReapplyPorts } = await load();
+  const { upstream, wt, base, committed } = roundOnMovedBranch("reapply-delete-conflict", "shared.txt", "a concurrent edit\n", "delete");
+  try {
+    const remoteTip = upstream.git("rev-parse", "HEAD");
+    const log: Array<{ step: string; conflicted_paths: unknown }> = [];
+    const result = await reapplyFixRoundOnMovedTip({ wt: wt.dir, branch: "main", leaseBaseSha: base, committedSha: committed },
+      realFixRoundReapplyPorts, (step, extra) => log.push({ step, conflicted_paths: extra?.conflicted_paths }));
+    assert.equal(result.reapplied, false);
+    assert.ok("superseded" in result && result.superseded);
+    assert.equal(result.remoteTip, remoteTip);
+    assert.deepEqual(result.conflictedPaths, ["shared.txt"]);
+    assert.deepEqual(log, [{ step: "fix.round_reapply_superseded", conflicted_paths: ["shared.txt"] }]);
+    assert.equal(wt.git("rev-parse", "HEAD"), committed);
+    assert.equal(existsSync(join(wt.dir, "shared.txt")), false);
+    assert.equal(wt.git("status", "--porcelain"), "");
+    assert.equal(existsSync(join(wt.dir, wt.git("rev-parse", "--git-path", "MERGE_HEAD"))), false);
   } finally {
     wt.cleanup();
     upstream.cleanup();
