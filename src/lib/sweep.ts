@@ -37792,7 +37792,7 @@ async function runSweepPinned(
     const stateDir = dirname(deps.ledgerPath);
     let history = await recoveryHistoryReader(stateDir);
     if (!deps.dryRun) {
-      recoveryLock = new DatabaseSync(`${deps.ledgerPath}.pr-recovery.lock`, { timeout: 0 });
+      recoveryLock = new DatabaseSync(join(stateDir, "pr-recovery.lock.sqlite"), { timeout: 0 });
       recoveryLock.exec("BEGIN IMMEDIATE");
       // Warm the archives before locking, then take the latest live rows inside the claim.
       history = recoveryHistoryReader.current(stateDir);
@@ -37805,7 +37805,9 @@ async function runSweepPinned(
     });
     if (deps.dryRun || result.reason) recoveryView = { ...result, dry_run: deps.dryRun === true };
     if (!deps.dryRun) {
-      for (const row of result.transitions) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...row });
+      for (const row of result.transitions) appendLine(deps.ledgerPath, {
+        run_id: deps.runId, task_id: "SWEEP", pr_url: `https://github.com/${row.key.repo}/pull/${row.key.pr_number}`, ...row,
+      });
     }
   } catch (error) {
     recoveryView = { reason: "reconcile_unreadable", error: String(error), dry_run: deps.dryRun === true };
