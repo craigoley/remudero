@@ -162,7 +162,6 @@ test("W1-T14145 criterion 1: four warm merge-probe checks under a headroom that 
   let firstChild: ChildProcess | undefined;
   let waiters = 0;
   t.after(() => firstChild?.kill());
-  // W1-T19976 criterion 2: coverage-load tolerance marker
   // Keep the first check running until all peers report contention, even if coverage delays their setup.
   const testSlot = {
     dir: slots, memoryHeadroom: () => 1.5 * GiB, pollMs: 10, waitBoundMs: 120_000,
@@ -187,7 +186,7 @@ test("W1-T14145 criterion 1: four warm merge-probe checks under a headroom that 
     },
   })));
   assert.deepEqual(results.map((r) => r.outcome), ["passes", "passes", "passes", "passes"], JSON.stringify(results));
-  assert.equal(waiters, 3, "each peer waited for the first check");
+  assert.equal(waiters, 3, "W1-T19976 criterion 2: coverage-load tolerance marker — each peer waited for the first check");
   assert.equal(most, 1, "no two warm checks ran at once under a headroom that holds one");
   for (const own of records) {
     const admitted = own.filter((r) => r.label === "typecheck:merge-probe" && r.name.startsWith("static-"));
