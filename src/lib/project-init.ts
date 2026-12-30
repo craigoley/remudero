@@ -192,7 +192,7 @@ module.exports = {
 `;
 }
 
-function tsStrictConfigContent(web: boolean): string {
+function tsStrictConfigContent(web: boolean, declaration: boolean): string {
   const lib = web ? '["ES2022", "DOM", "DOM.Iterable"]' : '["ES2022"]';
   return (
     JSON.stringify(
@@ -210,9 +210,10 @@ function tsStrictConfigContent(web: boolean): string {
           forceConsistentCasingInFileNames: true,
           esModuleInterop: true,
           skipLibCheck: true,
-          declaration: true,
+          declaration,
           outDir: "dist",
         },
+        "//": "declaration is off for typechecking with --noEmit: TypeScript still computes declaration-only diagnostics when it is on. Set declaration: true if you publish .d.ts output.",
         include: ["src/**/*.ts"],
       },
       null,
@@ -313,7 +314,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
     archFitnessFile: ".dependency-cruiser.cjs",
     archFitnessContent: tsArchFitnessContent,
     strictConfigFile: "tsconfig.json",
-    strictConfigContent: () => tsStrictConfigContent(false),
+    strictConfigContent: () => tsStrictConfigContent(false, false),
     ciSteps: () =>
       `      - uses: ${CHECKOUT}\n` +
       `      - uses: ${SETUP_NODE}\n` +
@@ -347,7 +348,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
     archFitnessFile: ".dependency-cruiser.cjs",
     archFitnessContent: tsArchFitnessContent,
     strictConfigFile: "tsconfig.json",
-    strictConfigContent: () => tsStrictConfigContent(true),
+    strictConfigContent: () => tsStrictConfigContent(true, false),
     ciSteps: () =>
       `      - uses: ${CHECKOUT}\n` +
       `      - uses: ${SETUP_NODE}\n` +
