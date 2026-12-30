@@ -525,7 +525,7 @@ bare origins, and every janitor pass reported `removed=0`.
 
 `preserve-retire.py` runs as the last phase of every pass. It does nothing until the
 account writes an owner-private (0600) `~/.local/state/remudero/preserve-retire.json`
-below private parents, for example `{"enabled": true, "idle_hours": 24, "retain_days": 7}`.
+below private parents, for example `{"enabled": true, "idle_hours": 24, "retain_days": 30}`.
 It scans `~/Remudero`, `~/rmd-work`, `~/.codex/work-artifacts`,
 `~/Developer/remudero-operator-worktrees`, every `~/Developer/remudero-operator-recovered-worktrees-*`
 every `~/Downloads/remudero-*` folder and `~/.local/share/remudero/source-recovery` (never
@@ -588,7 +588,9 @@ alternate object store), a locked worktree, an untracked file over `max_untracke
 for activity just before removal. Worktrees go through `git worktree remove --force`,
 then `git worktree prune`. Copies older than `retain_days` are expired; folders the
 phase did not stamp are never touched. After expiry, unpublished work exists nowhere
-else, so set `retain_days` to how long you might want it back.
+else, so set `retain_days` (default 30) to how long you might want it back.
+Every stash of a clone is saved, the older ones as `refs/preserved-stash/<n>`, and so are
+the files of a checkout nested inside the retired one.
 
 The same pass then does housekeeping that changes no history. On 2026-10-21 one
 clone held 8.6 GiB in 1,640 packs (repeated fetches with automatic gc off) that repacked

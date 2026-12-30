@@ -1,4 +1,4 @@
-import { systemClock } from "./clock.js";
+import { systemClock, type Clock } from "./clock.js";
 import { parse } from "yaml";
 import { parseSync } from "@swc/core";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -63,10 +63,12 @@ export function scanDocsDrift(read: DocsRead) {
   return { findings, skipped };
 }
 
-export function docsGardenPass(stateDir: string, repoRoot: string, log: (step: string, data: Record<string, unknown>) => void) {
+/** One scan of origin/main's docs per UTC day, told in one ledger row. It writes nothing else. */
+export function docsGardenPass(stateDir: string, repoRoot: string, log: (step: string, data: Record<string, unknown>) => void, clock: Clock = systemClock) {
   return async () => {
-    const day = systemClock.iso().slice(0, 10);
-    const history = readLedgerUnionRecordsSync(stateDir, { step: ["docs_garden.shadow", "docs_garden.unreadable"], refuseIncomplete: true });
+    const day = clock.iso().slice(0, 10);
+    const history = readLedgerUnionRecordsSync(stateDir, { step: ["docs_garden.shadow", "docs_garden.unreadable"],
+      sinceTs: `${day}T00:00:00.000Z`, refuseIncomplete: true });
     if (!history.ok || history.coldExcluded !== undefined) { log("docs_garden.unreadable", { path: history.unread.join(","), day, reason: "daily history incomplete", coldExcluded: history.coldExcluded }); return; }
     if (history.rows.some(row => (row.step === "docs_garden.shadow" || row.step === "docs_garden.unreadable") && row.day === day)) return;
     let path = "docs/";

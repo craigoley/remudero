@@ -1,9 +1,13 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fixedClock } from "#src/lib/clock.js";
+import { LEDGER_COLD_DIRNAME, ledgerColdIndexPath } from "#src/lib/ledger-cold-index.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { scanDocsDrift } from "#src/lib/docs-gardener.js";
+import { docsGardenPass, scanDocsDrift } from "#src/lib/docs-gardener.js";
 const sources: Record<string, string> = {
   "docs/": "docs/a.md\ndocs/b.md",
   "docs/README.md": "[a](a.md)",
@@ -36,4 +40,47 @@ test("W1-T14534 criterion 3: real registry reports run-task flags despite earlie
   assert.ok(flags.includes("run-task --allow-stale"));
   assert.ok(flags.includes("run-task --rerun"));
   assert.ok(flags.every(flag => !flag.startsWith("operator-reviewer ")));
+});
+
+const DAY = Date.parse("2026-12-30T09:00:00.000Z");
+const HOUR = 60 * 60_000;
+
+/** The production pass over a real clone and a real ledger, whose older archives have been moved to cold storage. */
+function garden(t: TestContext, files: Record<string, string>) {
+  const { dir } = ownedFixtureDir(t, "docs-garden");
+  const stateDir = join(dir, "state"), checkout = join(dir, "checkout"), ledger = join(stateDir, "ledger.ndjson");
+  mkdirSync(stateDir);
+  writeFileSync(ledger, "");
+  mkdirSync(join(stateDir, LEDGER_COLD_DIRNAME));
+  writeFileSync(ledgerColdIndexPath(stateDir), JSON.stringify({ archive: "ledger.ndjson.1", last_ts: "2026-11-01T00:00:00.000Z" }) + "\n");
+  originWithClone(checkout, { scope: t, seed: files });
+  const rows: Record<string, unknown>[] = [];
+  const pass = (at: number) => docsGardenPass(stateDir, checkout, (step, data) => {
+    const row = { ts: fixedClock(at).iso(), step, ...data };
+    rows.push(row);
+    appendFileSync(ledger, JSON.stringify(row) + "\n");
+  }, fixedClock(at))();
+  return { rows, pass, stateDir, checkout };
+}
+const { "docs/": _listing, ...seed } = sources;
+
+test("W1-T14534 criterion 4: a pass writes one shadow row a UTC day and no other file", async t => {
+  const g = garden(t, seed);
+  const before = readdirSync(g.stateDir).sort();
+  await g.pass(DAY);
+  await g.pass(DAY + HOUR);
+  assert.deepEqual(g.rows.map(r => r.step), ["docs_garden.shadow"]);
+  assert.deepEqual(g.rows[0]!.counts, { unmapped_doc: 2, stale_policy_value: 1, undocumented_flag: 1 });
+  await g.pass(DAY + 24 * HOUR);
+  assert.deepEqual(g.rows.map(r => r.day), ["2026-12-30", "2026-12-31"]);
+  assert.deepEqual(readdirSync(g.stateDir).sort(), before);
+  assert.equal(readFileSync(join(g.checkout, "docs/README.md"), "utf8"), seed["docs/README.md"]);
+});
+
+test("W1-T14534 criterion 4: an unreadable source writes one unreadable row with its path and no count", async t => {
+  const { "plan/policy.yaml": _policy, ...withoutPolicy } = seed;
+  const g = garden(t, withoutPolicy);
+  await g.pass(DAY);
+  await g.pass(DAY + HOUR);
+  assert.deepEqual(g.rows.map(r => [r.step, r.path, r.counts]), [["docs_garden.unreadable", "plan/policy.yaml", undefined]]);
 });

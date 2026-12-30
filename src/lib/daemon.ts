@@ -4815,8 +4815,8 @@ export function startPrActionPump(
 
 /** W1-T18328: a pass posted on GitHub is merged when GitHub reports it; on 2026-12-23 one waited a median 10 minutes to be noticed and 8 to merge. Each
  * reported head gets its own small light pass, one at a time beside the ordinary ones, skipping their two slots ({@link LIGHT_PASSES_ALIVE}). A stop,
- * operator pause (not a recycle's, W1-T18718), latched restart or failure drops the head for the next sweep. W1-T18477: `decidedRestart` answers only for a
- * decided restart; a merely likely one dropped 10 of the first 11. */
+ * operator pause (not a recycle's, W1-T18718), signal drain, exit or failure drops the head for the next sweep. W1-T18477: `decidedRestart` answers only for
+ * a decided restart; a merely likely one dropped 10 of the first 11. W1-T20051: one that is decided and still waits merges it. */
 export function startPostedPassLane(
   deps: Pick<DaemonDeps, "watchPostedPasses" | "sweepLight" | "checkStop" | "checkPause">,
   decidedRestart: () => RestartAdmission | undefined,
@@ -4832,14 +4832,15 @@ export function startPostedPassLane(
     for (const postedHead of waiting) {
       waiting.delete(postedHead);
       const pause = deps.checkPause?.();
+      const restart = decidedRestart();
       const heldBy = stopped ? "lane_stopped" : deps.checkStop?.() ? "stop"
-        : pause && !isRecyclePauseDetail(pause) ? "pause" : decidedRestart() ? "restart_latch" : undefined;
+        : pause && !isRecyclePauseDetail(pause) ? "pause" : restart && restart.decided !== true ? "restart_latch" : undefined;
       if (heldBy) {
         log("daemon.sweep_light.held", { phase: "posted-pass", head_sha: postedHead, reason: heldBy });
         continue;
       }
       try {
-        await sweepLight(hold({ reviewOnly: true, scope: "posted-pass", postedHead }));
+        await sweepLight(hold({ reviewOnly: true, scope: "posted-pass", postedHead, ...(restart ? { admit: restart } : {}) }));
       } catch (error) {
         log("daemon.sweep_light.failed", { phase: "posted-pass", head_sha: postedHead, error: String((error as Error)?.message ?? error) });
       }
@@ -7629,8 +7630,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   // W1-T18477: a restart that is only LIKELY has not closed merging, so it drops no posted pass; a decided one does.
   // Declared before the lane starts: a pass left from before the boot is read at once.
   let preparedFreshnessExit: Promise<FreshnessPass> | undefined;
-  const decidedRestart = (): RestartAdmission | undefined =>
-    signalAdmissionHolds.get(deps) ?? (restartWindow !== undefined || preparedFreshnessExit !== undefined ? restartAdmission : undefined);
+  // W1-T20051: while a decided restart waits for running work the pass still merges, and `decided` keeps it from starting a
+  // judge's question. Only the exit's last step closes merging.
+  let exitClosedMerges = false;
+  const decidedRestart = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? (exitClosedMerges ? restartAdmission
+    : restartWindow !== undefined || preparedFreshnessExit !== undefined ? decidedAdmission : undefined);
   postedPassLaneRef.stop = startPostedPassLane(deps, decidedRestart, log, (scope) => heapHeldLightPass(deps, log, scope)).stop;
   let sweepEndedEarly = false;
   const sweepStopsForRestart = (): boolean => {
@@ -7640,7 +7644,6 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
   const beginLatchDrain = (latchAtMs: number, handoverDeadline?: DrainDeadline): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
-    closeDirectMergeAdmissions("freshness_latch");
     const lengths = measuredReviewLength();
     const deadline = deriveLatchDrainDeadline(latchAtMs, freshnessMaxDrainWaitMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
@@ -7721,6 +7724,29 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       log("daemon.freshness_pre_exit_pass_abandoned", { pre_exit_pass: pass.kind, max_drain_wait_ms: freshnessMaxDrainWaitMs,
         limit_at: fixedClock(limitAtMs).iso(), ...(outcome === "standby_ready" ? { ended_by: "standby_ready" } : {}) });
     }
+  };
+  /** Cancel the merges a drain gave up on that have no write out yet, and name each once. Merges admitted since are left alone. */
+  const givenUpMerges = new Set<Promise<void>>();
+  const giveUpOnMerges = (unresolved: DirectMergeOperation[], boundMs: number): void => {
+    cancelUnsubmittedDirectMerges(unresolved);
+    for (const operation of unresolved) {
+      if (givenUpMerges.has(operation.settled)) continue;
+      givenUpMerges.add(operation.settled);
+      log("daemon.direct_merge_unresolved", {
+        pr: operation.prNumber ?? null, pr_url: operation.prUrl, head_sha: operation.headSha ?? null, phase: operation.phase,
+        outcome: operation.phase === "write-submitted" ? "unknown_write" : "cancelled_before_write",
+        age_ms: Math.max(0, daemonClock.now() - operation.admittedAtMs), bound_ms: boundMs,
+      });
+    }
+  };
+  /** W1-T20051: the exit's last step. Merging stayed open while the restart waited; from 12-26 to 12-30 closing it at the decision
+   * held merges back for up to 30 minutes. A merge admitted late gets the same time as other late work, counted from its admission. */
+  const closeMergesForExit = async (): Promise<void> => {
+    exitClosedMerges = true;
+    closeDirectMergeAdmissions("freshness_exit");
+    const newestAtMs = Math.max(...directMergeOperationsInFlight().map((operation) => operation.admittedAtMs));
+    const boundMs = Math.max(0, newestAtMs + sweepWallClockBoundMs - daemonClock.now());
+    giveUpOnMerges(await drainDirectMergeOperations({ boundMs }), boundMs);
   };
   const drainBeforeRestart = async (
     stepPrefix: "daemon.freshness_drain" | "daemon.memory_drain" | "daemon.signal_drain", latchAtMs?: number, pass?: ExitPass,
@@ -7849,14 +7875,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             }); }, closeRefills: placements.review?.placement !== "child" }).then(countAbandonedReviews),
         ]);
       }
-      if (unresolvedMerges.length > 0) cancelUnsubmittedDirectMerges();
-      for (const operation of unresolvedMerges) {
-        log("daemon.direct_merge_unresolved", {
-          pr: operation.prNumber ?? null, pr_url: operation.prUrl, head_sha: operation.headSha ?? null, phase: operation.phase,
-          outcome: operation.phase === "write-submitted" ? "unknown_write" : "cancelled_before_write",
-          age_ms: Math.max(0, daemonClock.now() - operation.admittedAtMs), bound_ms: detachedBoundMs,
-        });
-      }
+      giveUpOnMerges(unresolvedMerges, detachedBoundMs);
       for (const action of abandoned) {
         const release = await abandonDetachedSweepAction(action);
         log("daemon.detached_action_abandoned", {
@@ -7932,7 +7951,6 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     dispatchLatchAtMs?: number,
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
-    closeDirectMergeAdmissions("freshness_exit");
     try { pendingRebuild = rebuildState?.pending(); }
     catch (error) { log("daemon.freshness_rebuild_handoff", { action: "state_error", reason: String(error) }); }
     // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
@@ -8016,6 +8034,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const handoff = handoffStart ? await handoffStart : undefined;
     const standbyAvailable = measuredStandbyReady === undefined || await measuredStandbyReady;
     const handedOff = handoff && standbyAvailable ? await handoff.ready() : false;
+    await closeMergesForExit();
     const requested = freshness.restartRequest;
     const detail = requested
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
