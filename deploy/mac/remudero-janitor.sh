@@ -1045,6 +1045,239 @@ clean_scratch_file() {
   fi
 }
 
+warn_checkout_health() {
+  local line
+  command -v python3 >/dev/null 2>&1 || return
+  while IFS= read -r line; do log "$line"; done < <(python3 -I - "$USER_HOME" "$NOW" "$@" <<'PYTHON'
+import os, pathlib, re, stat, subprocess, sys, tempfile
+
+home, now, *checkouts = sys.argv[1:]
+now = int(now)
+uid = os.getuid()
+tracking = 'refs/remotes/origin/main'
+oid = r'(?:[0-9a-f]{40}|[0-9a-f]{64})'
+index_limit = 32 * 1024 * 1024
+
+def read(path, limit=65536):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError('metadata is non-regular or too large')
+        data = file.read(info.st_size + 1)
+        if len(data) != info.st_size:
+            raise ValueError('metadata size changed')
+        return data
+
+def owned(path, root):
+    if os.path.commonpath((path, root)) != root:
+        return False
+    while os.stat(path).st_uid == uid:
+        if path == root:
+            return True
+        path = os.path.dirname(path)
+    return False
+
+def runner(repo, gitdir, common=None):
+    env = {key: val for key, val in os.environ.items() if not re.fullmatch(
+        r'GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|'
+        r'NAMESPACE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)', key)}
+    env.update(GIT_DIR=gitdir, GIT_WORK_TREE=repo, GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1',
+               GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1', LC_ALL='C')
+    if common is not None:
+        env['GIT_COMMON_DIR'] = common
+    def run(*args):
+        return subprocess.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', *args],
+                              env=env, capture_output=True, timeout=2)
+    return run
+
+def answer(git, *args):
+    result = git(*args)
+    return os.fsdecode(result.stdout).rstrip('\n') if result.returncode == 0 else ''
+
+def warn(repo, kind, evidence, guidance):
+    # Keep paths and Git's evidence on one log row.
+    print(f'WARN checkout-{kind} {repo}: {evidence}. {guidance}'.replace('\n', '\\n').replace('\r', '\\r'))
+
+def unquote(entry):
+    quoted = re.fullmatch(rb'"((?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*)"', entry)
+    if not quoted:
+        return entry
+    escapes = dict(zip(b'abfnrtv"\\', b'\a\b\f\n\r\t\v"\\'))
+    return re.sub(rb'\\([0-3][0-7]{2}|.)', lambda m: bytes([int(m[1], 8) if len(m[1]) == 3 else escapes[m[1][0]]]), quoted[1])
+
+def alternates(repo, common):
+    objects = os.path.join(common, 'objects')
+    file = os.path.join(objects, 'info', 'alternates')
+    try:
+        entries = read(file).split(b'\n')
+    except (OSError, ValueError):
+        return
+    for line in entries:
+        if not line or line.startswith(b'#'):
+            continue
+        entry = os.fsdecode(unquote(line))
+        if not entry or '\0' in entry:
+            continue
+        target = os.path.join(objects, entry)
+        try:
+            target = str(pathlib.Path(target).resolve(strict=True))
+            readable = os.path.isdir(target) and os.access(target, os.R_OK | os.X_OK)
+            approved = readable and (owned(target, home) or owned(target, repo))
+        except (OSError, RuntimeError, ValueError):
+            readable = approved = False
+        if approved:
+            continue
+        reason = 'outside the approved owner boundary' if readable else 'unreadable object directory'
+        warn(repo, 'alternate', f'{file} points to {os.path.abspath(target)} ({reason})',
+             'If the lender is available, run a full repack (git repack -a, without --local) to copy borrowed objects. '
+             'Drop the alternate only after verifying local connectivity independently of the lender.')
+
+def lag(git, head, upstream):
+    if not re.fullmatch(oid, upstream) or head == upstream or git('merge-base', '--is-ancestor', head, upstream).returncode:
+        return None
+    history = answer(git, 'rev-list', '--timestamp', '--first-parent', '--max-count=65537', f'{head}..{upstream}').splitlines()
+    if not history or len(history) == 65537:
+        return None
+    match = re.fullmatch(rf'(\d+) ({oid})', history[-1])
+    if match and now - int(match[1]) > 86400:
+        return f'oldest missing first-parent commit {match[2]} is {now - int(match[1])}s old'
+    return None
+
+def can_read_objects(git):
+    # Older Git can hydrate objects despite GIT_NO_LAZY_FETCH.
+    promisor = git('config', '--get-regexp', r'^(extensions\.partialclone|remote\..*\.promisor)$')
+    return (promisor.returncode == 1 and not promisor.stderr) or (
+        promisor.returncode == 0 and git('--no-lazy-fetch', '--version').returncode == 0)
+
+def inspect_index(repo, gitdir, common, git):
+    def missing_index(evidence):
+        size = answer(git, 'cat-file', '-s', 'HEAD^{tree}')
+        if size.isdecimal() and int(size) > 0:
+            warn(repo, 'index', f'{index_path} {evidence} with a populated HEAD',
+                 'Verify there are no tracked edits to preserve before an index-only reset to HEAD (git reset --mixed HEAD).')
+    index_path = os.path.join(gitdir, 'index')
+    try:
+        index = read(index_path, index_limit)
+    except FileNotFoundError:
+        missing_index('is missing')
+        return
+    if len(index) < 12 or index[:4] != b'DIRC':
+        return
+    head = answer(git, 'rev-parse', '--verify', 'HEAD^{commit}')
+    if not re.fullmatch(oid, head):
+        return
+    upstream = answer(git, 'rev-parse', '--verify', tracking + '^{commit}')
+    age = lag(git, head, upstream)
+    if index[8:12] != b'\0\0\0\0' and not age:
+        return
+    # Dry-run Git still locks its index and can freshen a split-index file.
+    with tempfile.TemporaryDirectory(prefix='rmd-checkout-health-') as temp:
+        scratch = pathlib.Path(temp)
+        (scratch / 'HEAD').write_bytes(read(os.path.join(gitdir, 'HEAD')))
+        (scratch / 'index').write_bytes(index)
+        for file in ('config.worktree', 'info/sparse-checkout'):
+            try:
+                contents = read(os.path.join(gitdir, file))
+            except FileNotFoundError:
+                continue
+            dest = scratch / file
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_bytes(contents)
+        probe = runner(repo, temp, common)
+        if not can_read_objects(probe):
+            return
+        entries = probe('ls-files', '--cached', '-z')
+        shared = re.search(rf'\b(sharedindex\.{oid}): index file open failed:', os.fsdecode(entries.stderr))
+        if shared:
+            (scratch / shared[1]).write_bytes(read(os.path.join(gitdir, shared[1]), index_limit))
+            entries = probe('ls-files', '--cached', '-z')
+        if entries.returncode or entries.stderr:
+            return
+        if not entries.stdout:
+            missing_index('has zero entries')
+            return
+        if not age:
+            return
+        filters = probe('config', '--name-only', '--null', '--get-regexp', r'^filter\..*\.(clean|process)$')
+        if filters.returncode not in (0, 1):
+            return
+        names = {key.rsplit('.', 1)[0] for key in os.fsdecode(filters.stdout).split('\0') if key}
+        safe = []
+        for name in sorted(names):
+            safe += ['-c', f'{name}.clean=', '-c', f'{name}.process=', '-c', f'{name}.required=true']
+        result = probe(*safe, 'read-tree', '--dry-run', '-m', '-u', '--no-recurse-submodules',
+                       '--exclude-per-directory=.gitignore', head, upstream)
+        evidence = os.fsdecode(result.stderr).strip()
+        refusal = (r"error: (?:Entry '.+' (?:not uptodate|would be overwritten by merge)\. Cannot merge\.|"
+                   r"Untracked working tree file '.+' would be (?:overwritten|removed) by merge\.|"
+                   r"Updating '.+' would lose untracked files in it)")
+        if result.returncode not in (1, 128) or not evidence or not all(re.fullmatch(refusal, line) for line in evidence.split('\n')):
+            return
+        if read(index_path, index_limit) == index and answer(git, 'rev-parse', 'HEAD', tracking) == head + '\n' + upstream:
+            warn(repo, 'update-blocked', f'{age}; predicted overwrite conflict: {evidence}',
+                 'Preserve the local work named above before retrying the update.')
+
+def inspect(repo):
+    marker = pathlib.Path(repo, '.git')
+    mode = marker.lstat()
+    if mode.st_uid != uid:
+        return
+    if stat.S_ISDIR(mode.st_mode):
+        gitdir = str(marker)
+    elif stat.S_ISREG(mode.st_mode):
+        pointer = re.fullmatch(r'gitdir: (.+)\n?', os.fsdecode(read(marker)))
+        if not pointer:
+            return
+        gitdir = str(pathlib.Path(repo, pointer[1]).resolve(strict=True))
+        back = os.fsdecode(read(os.path.join(gitdir, 'gitdir'))).rstrip('\n')
+        if pathlib.Path(gitdir, back).resolve(strict=True) != marker:
+            return
+    else:
+        return
+    if not (owned(gitdir, home) or owned(gitdir, repo)):
+        return
+    git = runner(repo, gitdir)
+    if answer(git, 'rev-parse', '--is-bare-repository') != 'false':
+        return
+    common = answer(git, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if not os.path.isabs(common):
+        return
+    common = str(pathlib.Path(common).resolve(strict=True))
+    if not (owned(common, home) or owned(common, repo)):
+        return
+    alternates(repo, common)
+    if can_read_objects(git):
+        inspect_index(repo, gitdir, common, git)
+
+# Retained discovery prunes managed lane/state namespaces to protect them from cleanup.
+for namespace in ('lanes', 'state/worktrees', 'state/daemon-slots/worktrees'):
+    root = os.path.join(home, 'Remudero', namespace)
+    try:
+        if not owned(os.path.realpath(root), home):
+            continue
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    checkouts.append(entry.path)
+    except OSError:
+        continue
+
+seen = set()
+for candidate in checkouts:
+    try:
+        repo = str(pathlib.Path(candidate).resolve(strict=True))
+        if repo not in seen and os.stat(repo).st_uid == uid:
+            seen.add(repo)
+            inspect(repo)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        continue
+PYTHON
+  )
+}
+
+warn_checkout_health "${RETAINED_CHECKOUTS[@]+"${RETAINED_CHECKOUTS[@]}"}"
+
 repair_alternates() {
   local repo="$1" stamp line alternate head_path
   command -v python3 >/dev/null 2>&1 || return

@@ -18,11 +18,14 @@ export interface DaemonSweepWorld {
   prs: OpenPrView[];
   judge: NonNullable<SweepDeps["judgeHandedOffHead"]>;
   mainTip?: string;
+  /** The second model's settler and the fix lane; without them a settled stop is ignored and a fix round fails the test. */
+  settleStop?: NonNullable<SweepDeps["settleStandingStop"]>;
+  dispatchFix?: SweepDeps["dispatchFix"];
 }
 
-/** Runs the pass and lets what it started without waiting take a few turns. Arming, closing, fixing or escalating fails the test. */
+/** Runs the pass and lets what it started without waiting take a few turns. Arming, closing, an unexpected fix or escalating fails the test. */
 export async function runDaemonSweep(name: "full" | "light", world: DaemonSweepWorld): Promise<void> {
-  const { root, rows, prs, judge, mainTip } = world;
+  const { root, rows, prs, judge, mainTip, settleStop, dispatchFix } = world;
   const argvLength = process.argv.length;
   process.argv.push("--repo-root", REPO_ROOT);
   const { buildSweepHook, buildSweepLightHook } = await import("#src/cli/commands/sweep.js");
@@ -31,7 +34,7 @@ export async function runDaemonSweep(name: "full" | "light", world: DaemonSweepW
   const effects = {
     readLiveState: (pr: OpenPrView) => ({ ok: true, state: "OPEN", headSha: pr.headSha }), readLedger: () => rows,
     readLedgerUnion: () => ({ complete: true, lines: rows }), appendLine: (_path: string, row: Row) => { rows.push(row); },
-    arm: () => assert.fail("nothing is armed while checks run"), close: () => assert.fail("closed"), dispatchFix: () => assert.fail("fixed"),
+    arm: () => assert.fail("nothing is armed while checks run"), close: () => assert.fail("closed"), dispatchFix: dispatchFix ?? (() => assert.fail("fixed")),
     escalate: () => assert.fail("escalated"), reviewerCodeStaleThisPass: () => undefined,
     ...(mainTip === undefined ? {} : { readMainTip: () => mainTip }),
   };
@@ -40,6 +43,7 @@ export async function runDaemonSweep(name: "full" | "light", world: DaemonSweepW
     ...sweepCommandHost(), buildSweepEffects: () => effects, buildInboxDraftHook: () => nothing, createPlanFilingClassificationTelemetry: () => nothing,
     buildEscalationTriageRuntime: nothing, sweepPostFixReverification: () => ({ results: [] }), tickReadReverificationDeps: () => ({}),
     updatedForWorkflowFromLedger: () => () => false, buildRereadPrAtAct: nothing, handedOffHeadRiskJudge: () => judge,
+    ...(settleStop === undefined ? {} : { standingRiskStopSettler: () => settleStop }),
     checkMergedRiskStops: nothing, codeScanningJudgeDeps: () => ({}), sweepEscalationReconcile: nothing, sweepPrTerminalRung: nothing,
     runTmpSweepRung: nothing, runWorkerTailSweepRung: nothing, runInflightLockSweepRung: nothing, runWorkerStallDetectorRung: nothing,
     runMountRecommenderRung: nothing,

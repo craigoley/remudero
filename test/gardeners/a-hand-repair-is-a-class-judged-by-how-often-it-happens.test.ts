@@ -14,6 +14,7 @@ import { qualifyingHandFixClasses } from "#src/lib/measurement-cadence.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 const NOW = Date.UTC(2026, 10, 30, 12);
@@ -305,12 +306,106 @@ test("W1-T19795: the lessons drawn from hand fixes leave these classes to this g
   assert.deepEqual(qualifyingHandFixClasses({ rows, now: new Date(NOW) }, []).map(c => c.cause), ["own-red:fix-lane"]);
 });
 
-test("a merge commit made by hand is never a hand repair, whatever its message says", () => {
+test("raw intervention parsing classifies a merge by its parents without attaching file evidence", () => {
   const commit = (oid: string, parents: number, message: string) => ({ commit: { oid: SHA(oid), committedDate: iso(-5), message,
     parents: { totalCount: parents, nodes: [{ oid: SHA("f") }] }, author: { user: { login: "craigoley" } } } });
   const found = interventionsFromPullRequest(10, { author: { login: "remudero-fleet" }, state: "OPEN", commits: { nodes: [
     commit("a", 2, "chore: merge main into W1-T9100"), commit("b", 2, "chore: take in the refreshed branch"),
     commit("c", 2, "Merge branch 'main' into run-W1-T9100-1"), commit("d", 1, "chore: merge main into the list by hand")] } }, 0);
   assert.deepEqual(found.map(i => i.kind), ["update-branch", "update-branch", "update-branch", "push"]);
-  assert.deepEqual(found.filter(i => i.evidence !== undefined).map(i => i.evidence!.commit), [SHA("d")], "a merge carries the diff of what it took in, not of the hand");
+  assert.deepEqual(found.filter(i => i.evidence !== undefined).map(i => i.evidence!.commit), [SHA("d")], "raw parsing leaves merge file evidence to the collector");
+});
+
+function handCommitNode(oid: string, prior: string, parents: number) {
+  return { commit: { oid, committedDate: iso(-5), parents: { totalCount: parents, nodes: [{ oid: prior }] },
+    author: { user: { login: "craigoley" } } } };
+}
+
+const fleetNode = (commit: ReturnType<typeof handCommitNode>) => ({
+  author: { login: "remudero-fleet" }, state: "MERGED", commits: { nodes: [commit] },
+});
+
+function handMerge(t: TestContext, conflict: boolean, readFromClone = false) {
+  const repo = gitRepo({ scope: t });
+  const edit = (path: string, content: string) => writeFileSync(join(repo.dir, path), `${content}\n`);
+  edit("README.md", "base");
+  repo.git("add", "README.md");
+  repo.git("commit", "-m", "base");
+  repo.git("switch", "-c", "fleet");
+  edit("README.md", "fleet side");
+  repo.git("commit", "-am", "fleet change");
+  const prior = repo.git("rev-parse", "HEAD");
+  const reader = readFromClone ? gitRepo({ scope: t, cloneFrom: repo.dir }) : repo;
+  repo.git("switch", "main");
+  edit("incoming.txt", "incoming only");
+  repo.git("add", "incoming.txt");
+  if (conflict) edit("README.md", "incoming side");
+  repo.git("commit", "-am", "incoming changes");
+  repo.git("switch", "fleet");
+  if (conflict) {
+    assert.throws(() => repo.git("merge", "--no-ff", "main"));
+    edit("README.md", "hand resolution");
+    repo.git("commit", "-am", "resolve conflict");
+  } else {
+    repo.git("merge", "--no-ff", "--no-edit", "main");
+  }
+  return { repoRoot: reader.dir, commit: handCommitNode(repo.git("rev-parse", "HEAD"), prior, 2), prior };
+}
+
+test("W1-T20012 counts a merge-only hand repair from resolution files", async (t) => {
+  const { repoRoot, commit, prior } = handMerge(t, true, true);
+  const pr = { ...fleetNode(commit), number: 10, createdAt: iso(-20), mergedAt: iso(-1) };
+  const sources = { owner: "acme", repo: "remudero", repoRoot,
+    changeFiles: async (head: string) => { assert.equal(head, prior); return ["README.md"]; },
+    commitFiles: async () => assert.fail("merge resolutions use Git's replay") };
+  const read = await withGh(t, [
+    { when: "pullRequests(first:100", stdout: JSON.stringify({ data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [pr] } } } }) },
+    { when: "p10:pullRequest", stdout: JSON.stringify({ data: { repository: { p10: pr } } }) },
+  ], () => readOperatorInterventions(sources, [], NOW - 14 * DAY));
+  const result = await withHandChanges(sources, read, EMPTY, [], NOW - 14 * DAY, NOW);
+  assert.deepEqual(result.read.ok && result.read.interventions.map(i => [i.kind, i.evidence?.files, i.evidence?.prior_head]),
+    [["update-branch", ["README.md"], prior]]);
+  assert.deepEqual(result.book.days[iso(-1).slice(0, 10)], { merged: 1, repaired: { [LIST]: 1 } });
+  const inventory = fixLaneInventoryOf([], [], new Map(), result.read, NOW);
+  assert.deepEqual(inventory.interventions.fresh.map(row => row.evidence?.files), [["README.md"]]);
+  assert.equal(inventory.interventions.total, 0, "the wider scan keeps its existing pricing population");
+  assert.deepEqual(await withHandChanges({ ...sources, changeFiles: async () => assert.fail("cached resolution") },
+    read, result.book, [], NOW - 14 * DAY, NOW), result);
+});
+
+test("W1-T20012 keeps clean branch refreshes out of hand repairs", async (t) => {
+  const { repoRoot, commit } = handMerge(t, false);
+  const read = readOf(interventionsFromPullRequest(10, fleetNode(commit), 0), [[10, -1]]);
+  const result = await withHandChanges({ owner: "acme", repo: "remudero", repoRoot,
+    changeFiles: async () => assert.fail("a clean refresh needs no baseline file list") }, read, EMPTY, [], NOW - 14 * DAY, NOW);
+  assert.deepEqual(result.read, read);
+  assert.equal(read.ok && read.interventions[0]?.kind, "update-branch");
+  assert.equal(read.ok && read.interventions[0]?.evidence, undefined);
+  assert.deepEqual(result.book.commits[commit.commit.oid]?.files, []);
+  assert.deepEqual(result.book.days[iso(-1).slice(0, 10)], { merged: 1, repaired: {} });
+});
+
+test("W1-T20012 preserves ordinary hand push file evidence", async () => {
+  const oid = SHA("a"), prior = SHA("f");
+  const read = readOf(interventionsFromPullRequest(10, fleetNode(handCommitNode(oid, prior, 1)), 0), [[10, -1]]);
+  const result = await withHandChanges({ owner: "acme", repo: "remudero",
+    changeFiles: async head => { assert.equal(head, prior); return [PATHS.own]; },
+    commitFiles: async head => { assert.equal(head, oid); return [{ path: PATHS.own, additions: 3, deletions: 2 }]; } },
+  read, EMPTY, [], NOW - 14 * DAY, NOW);
+  assert.deepEqual(result.read.ok && result.read.interventions[0]?.evidence,
+    { commit: oid, prior_head: prior, files: [PATHS.own], files_total: 1, insertions: 3, deletions: 2 });
+  assert.deepEqual(result.book.days[iso(-1).slice(0, 10)], { merged: 1, repaired: { [CODE]: 1 } });
+});
+
+test("W1-T20012 leaves unsupported merges unread and preserves day counts", async (t) => {
+  const { repoRoot, commit, prior } = handMerge(t, true);
+  const day = iso(-1).slice(0, 10), kept: HandRepairBook = { days: { [day]: { merged: 4, repaired: { [LIST]: 2 } } }, commits: {} };
+  for (const unread of [handCommitNode(commit.commit.oid, prior, 3), handCommitNode(commit.commit.oid, SHA("f"), 2)]) {
+    const read = readOf(interventionsFromPullRequest(10, fleetNode(unread), 0), [[10, -1]]);
+    const reasons: unknown[] = [];
+    const result = await withHandChanges({ owner: "acme", repo: "remudero", repoRoot }, read, kept, [], 0, NOW,
+      (_step, extra) => reasons.push(extra?.reason));
+    assert.deepEqual(result, { read, book: kept });
+    assert.match(String(reasons[0]), /parents? (?:information for|for) merge/);
+  }
 });

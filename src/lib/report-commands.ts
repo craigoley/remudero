@@ -110,6 +110,7 @@ import { extractTaskTrailerId } from "./review.js";
 import { mapRestPr, singlePrRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { createGhCallPacer, ghExecFile, ghJson, GH_RATE_LIMIT_BUCKET_UNKNOWN } from "./github-transport.js";
 import { worktreesDir, readWorktreeBase } from "./worker.js";
+import { readCheckoutHealth } from "./checkout-health.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { systemClock } from "./clock.js";
@@ -833,6 +834,7 @@ export interface DoctorDeps extends ReportRepoContext {
   readLockFiles?: (dir: string) => { locks: string[]; unreadableReason?: string };
   /** W1-T2332 — the `checkout-depth` arm's only measurement. Defaults to {@link readCheckoutDepth}. */
   readCheckoutDepth?: (cwd: string) => { shallow: boolean; commitCount: number } | undefined;
+  readCheckoutHealth?: typeof readCheckoutHealth;
   /** R-49 — the `node-version-pin` arm's only measurement. Defaults to {@link readNvmrcVersion}. */
   readNvmrcVersion?: (root: string) => string | undefined;
   /** W1-T3472 — persisted feedback-docket fires. Defaults to `state/last-feedback-docket.json`. */
@@ -1023,6 +1025,7 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
       (deps.readWorkerProcesses ?? readWorkerProcesses)(),
     )),
     ...(((v) => (v === undefined ? {} : { checkoutDepth: v }))((deps.readCheckoutDepth ?? readCheckoutDepth)(repoDir))),
+    checkoutFindings: (deps.readCheckoutHealth ?? readCheckoutHealth)(repoDir, root, nowMs),
     worktreeBases,
     // R-49: THIS process's own running interpreter, measured here — the caller — exactly like
     // every other injected reading above, never read inside buildDoctorReport itself.
