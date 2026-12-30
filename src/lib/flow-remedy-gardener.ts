@@ -115,6 +115,8 @@ export interface LadderKind {
   declaredOwners?: boolean;
   /** W1-T11097: the modules that measure this ladder's own cause; a remedy scoped to one is a relabel, so it escalates. */
   ownModules?: readonly string[];
+  /** This ladder's causes are refusals and holds, so its remedy must also keep the check that refuses. A cause with its own rules is no refusal. */
+  refusalStillApplies?: boolean;
   /** W1-T17862, W1-T18952: the fields this ladder reads of a step's rows. A digest and a read hold these alone, `step` aside;
    *  a step without an entry keeps whole rows. */
   rowFields?: Readonly<Record<string, readonly string[]>>;
@@ -892,6 +894,7 @@ export function draftShard(action: FlowAction, taskId: string, search: OwnerSear
   const stem = slug(flowCauseLabel(action.price.key), 80);
   const testPath = newTestPath(`${kind.stem}-${stem}`, [files[0]!.file], "flow-remedy-gardener");
   const rules = kind.causeRules?.(action.price.key);
+  const label = flowCauseLabel(action.price.key);
   const evidence = new Map<number, { hours: number; reason: string }>();
   for (const c of action.charges) {
     const prior = evidence.get(c.pr);
@@ -903,10 +906,17 @@ export function draftShard(action: FlowAction, taskId: string, search: OwnerSear
     acceptance: [{ claim: kind.claim(action.price.key),
       proof: `grep: test("${taskId}: ${kind.stem}-${stem} clears without a person" in ${testPath}` }],
     invariants: { declared: [{ slug: "other-blockers-still-hold",
-      statement: `the remedy clears ${flowCauseLabel(action.price.key)} and nothing else; a PR held by any other blocker is still held exactly as before.`,
-      claim: `a PR held by a blocker other than ${flowCauseLabel(action.price.key)} is still held after the change`,
+      statement: `the remedy clears ${label} and nothing else; a PR held by any other blocker is still held exactly as before.`,
+      claim: `a PR held by a blocker other than ${label} is still held after the change`,
       proof: `grep: test("${taskId}: ${kind.stem}-${stem} leaves other blockers held" in ${testPath}`,
-      guard: true }] }, // W1-T14924: preserves every other blocker's hold
+      guard: true }, // W1-T14924: preserves every other blocker's hold
+    // OBSERVED 2026-12-29: the filing judge sent 7 of 16 fix-lane records to a person, asking each time what keeps the refusal in
+    // force. Four of them gained this guard and nothing else, and it released all four.
+    ...(kind.refusalStillApplies && !rules ? [{ slug: "refusal-still-applies",
+      statement: `while the condition that ${label} reports is still true of a PR, that PR is still refused or held exactly as before; the remedy clears only a PR whose condition is gone, and it never removes or weakens the check that found it.`,
+      claim: `a PR that still meets the condition behind ${label} is still refused or held after the change`,
+      proof: `grep: test("${taskId}: ${kind.stem}-${stem} still refuses while its cause is real" in ${testPath}`,
+      guard: true }] : [])] },
     note: `Filed by ${kind.stem} at rung ${action.rung}; ${rules ? rules.measuredBy : "measure the cause's share of PR-hours after the build merges."}`,
     rationale: [action.reason, kind.ownerLine(action), ...(rules ? [rules.task] : []),
       `Source owner: ${owner?.line ?? files[0]!.file}. Top five PRs by observed hours, with original blocker reasons:`,
