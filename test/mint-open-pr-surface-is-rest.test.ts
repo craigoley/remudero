@@ -263,7 +263,7 @@ test("W1-T2324 (Q2): with NO reserver injected the claim still runs through rese
   const cap = capture();
   let code: number;
   try {
-    code = await nextTaskIdCommand(["--reserve"], {}, { repoRoot: mintRepo.dir, runGit: git.run, holderOf: () => "unknown", openPrTexts: () => [] });
+    code = await nextTaskIdCommand(["--reserve", "--branch", "filing-branch"], {}, { repoRoot: mintRepo.dir, runGit: git.run, holderOf: () => "unknown", openPrTexts: () => [] });
   } finally {
     cap.restore();
   }
@@ -285,7 +285,7 @@ test("W1-T2324 (Q2): the open-PR refusal returns BEFORE that path — no anchor 
   let code: number;
   try {
     code = await nextTaskIdCommand(
-      ["--reserve"],
+      ["--reserve", "--branch", "filing-branch"],
       {},
       {
         repoRoot: mintRepo.dir,
@@ -302,7 +302,7 @@ test("W1-T2324 (Q2): the open-PR refusal returns BEFORE that path — no anchor 
   assert.equal(code, 2, "fail-closed");
   assert.equal(git.calls.filter((a) => a[0] === "push").length, 0, "nothing was claimed on origin");
   assert.equal(git.calls.filter((a) => a[0] === "commit-tree").length, 0, "not even an anchor was minted — the refusal precedes the whole path");
-  assert.match(cap.err.join("\n"), /REFUSED/);
+  assert.match(cap.err.join("\n"), /REFUSED — the open-PR surface is degraded/);
 });
 
 // ══ (Q3, open-vs-open half) an added id another OPEN PR already claims is refused ══════════════
