@@ -133,6 +133,24 @@ ONE worker; a refused, missing or unproven slot is never execution capacity, and
 `plan-author-runtime` width is an estimate only. The separate 2026-10-23 low-footprint
 warning-admission ceiling below (at most four explicit files, one worker) is unchanged.
 
+### The affected tests come from main's impact map when it can speak
+
+Since W1-T12508 the author run no longer always runs the module-level affected floor named above. When main's nightly
+per-test impact map is fresh and can place the change, the run takes, in this order: the changed tests, the suites main's
+coverage saw execute a changed function body, the suites that read a changed path, and the suites that name the changed
+code and only load its module. The floor is then left to CI.
+
+A suite runs while its expected catch value is above its cost. The value is its red rate over the recorded pull request
+runs times the minutes one red costs when CI finds it; a suite never seen red takes the upper Wilson bound of the fleet's
+mean rate. The cost is its runtime plus its share of the wait for the test slot. The whole run costs no more than one such
+red, and the changed tests run whatever they are worth.
+
+The receipt's `selection` is then `affected-impact`. `impactSha` and `impactDistance` name the map, `impactBudget` names each
+input and its source, `floorLeftToCi` says the floor is CI's, and `suitesLeftToCi` lists every suite of the arm that did not
+run, with its reason. When the map is missing, stale or cannot place the change, or this host has no measured cost of a red,
+`impactFallback` names why and the selection is the one described above: the narrow set, else the floor. In CI the arm
+remains shadow evidence and selects nothing.
+
 ### Explicit low-footprint local checks
 
 Operator-approved 2026-10-17: the Mac may run an explicitly scoped check below the ordinary
