@@ -879,7 +879,7 @@ verdict_field() {
 # RMD_SELF_SYNC_DONE=1 skips checkCliFreshness, which would fetch and fast-forward the tree the
 # workers run on -- the very mutation refresh_deploy_code's idle gate exists to withhold.
 read_progress_verdict() {
-  local code rmd out rc err errfile tmo=()
+  local code rmd out rc err errfile tmo=() cred=()
   daemon_code_resolve 2>/dev/null || :
   code="${DAEMON_CODE:-$STATE_DIR/remudero}"
   rmd="$code/bin/rmd"
@@ -887,12 +887,13 @@ read_progress_verdict() {
   [ -x "$rmd" ] || return 0
   if declare -F build_host_entries >/dev/null; then build_host_entries; fi
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
+  [ -z "${HOST_ALERT_GH_APP_ID+x}" ] || host_github_cred_args
   # W1-T14732: the verb's stderr is kept so an unreadable verdict can name why (exit code, last line).
   errfile="$(mktemp 2>/dev/null)" || errfile=/dev/null
   # W1-T9627: the revival log is the verdict's evidence of a container that died before node wrote
   # any ledger row, so the verb reads it by name (src/lib/progress-watchdog.ts preNodeDeathRun).
   rc=0
-  out="$(cd "$code" && RMD_SELF_SYNC_DONE=1 RMD_REVIVAL_LOG="$REVIVAL_LOG" ${tmo[@]+"${tmo[@]}"} "$rmd" progress-watchdog --json --state-root "$STATE_DIR/state" 2>"$errfile")" || rc=$?
+  out="$(cd "$code" && env RMD_SELF_SYNC_DONE=1 RMD_REVIVAL_LOG="$REVIVAL_LOG" ${cred[@]+"${cred[@]}"} ${tmo[@]+"${tmo[@]}"} "$rmd" progress-watchdog --json --state-root "$STATE_DIR/state" 2>"$errfile")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     err="$(grep -v '^[[:space:]]*$' "$errfile" 2>/dev/null | tail -n 1 || true)"
     [ "$errfile" = /dev/null ] || rm -f -- "$errfile"
@@ -1530,6 +1531,13 @@ render_host_alerts() {
   printf 'HOST_ALERT_GH_APP_ID=%q\nHOST_ALERT_GH_APP_INSTALLATION_ID=%q\nHOST_ALERT_GH_APP_PRIVATE_KEY_PATH=%q\n' \
     "$GH_APP_ID_V" "$GH_APP_INST_V" "$(host_alert_key_path)"
   cat <<'HOST_ALERTS'
+host_github_cred_args() {
+  # Append to the caller's local cred array using Bash's dynamic scope.
+  if [ -n "${HOST_ALERT_GH_APP_ID:-}" ]; then cred+=("GH_APP_ID=$HOST_ALERT_GH_APP_ID"); fi
+  if [ -n "${HOST_ALERT_GH_APP_INSTALLATION_ID:-}" ]; then cred+=("GH_APP_INSTALLATION_ID=$HOST_ALERT_GH_APP_INSTALLATION_ID"); fi
+  if [ -n "${HOST_ALERT_GH_APP_PRIVATE_KEY_PATH:-}" ]; then cred+=("GH_APP_PRIVATE_KEY_PATH=$HOST_ALERT_GH_APP_PRIVATE_KEY_PATH"); fi
+}
+
 host_alert() {
   local condition="$1" code rmd out tmo=() cred=()
   daemon_code_resolve 2>/dev/null || :
@@ -1538,9 +1546,7 @@ host_alert() {
   shift
   [ -x "$rmd" ] || return 0
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
-  if [ -n "${HOST_ALERT_GH_APP_ID:-}" ]; then cred+=("GH_APP_ID=$HOST_ALERT_GH_APP_ID"); fi
-  if [ -n "${HOST_ALERT_GH_APP_INSTALLATION_ID:-}" ]; then cred+=("GH_APP_INSTALLATION_ID=$HOST_ALERT_GH_APP_INSTALLATION_ID"); fi
-  if [ -n "${HOST_ALERT_GH_APP_PRIVATE_KEY_PATH:-}" ]; then cred+=("GH_APP_PRIVATE_KEY_PATH=$HOST_ALERT_GH_APP_PRIVATE_KEY_PATH"); fi
+  [ -z "${HOST_ALERT_GH_APP_ID+x}" ] || host_github_cred_args
   if out="$(cd "$code" && env RMD_SELF_SYNC_DONE=1 ${cred[@]+"${cred[@]}"} ${tmo[@]+"${tmo[@]}"} "$rmd" host-alert --state-root "$STATE_DIR/state" \
       --instance "${HOST_ALERT_INSTANCE:-}" --condition "$condition" "$@" --json 2>/dev/null)"; then
     echo "rmd-relaunch: host alert -- $(printf '%s\n' "$out" | grep -E '^\{' | tail -n 1)"
