@@ -20062,6 +20062,13 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
+/** W1-T20054 — the daemon's row for a fix child that ended at a declined checkout claim. The child's own row, already in
+ *  `history`, names the checkout to probe again; this one does not, so read last it would hide a cause that can clear. */
+function restatesOwnerDecline(row: Record<string, unknown>, history: ReadonlyArray<Record<string, unknown>>): boolean {
+  return isDetachedFixDispatchFailure(row) && typeof row.child_run_id === "string" &&
+    history.some((earlier) => isOwnerClaimDecline(earlier) && earlier.run_id === row.child_run_id);
+}
+
 /** W1-T15455 — a hosted fix round the work host held for review precedence after its memory admission: no child started. */
 function isChildAdmissionYield(line: Record<string, unknown>): boolean {
   return line.step === FIX_CLAIM_YIELDED_STEP && line.surface === "child-admission";
@@ -20397,7 +20404,7 @@ function* fixDispatchHoldAtHeadSteps(
   const history: Record<string, unknown>[] = [];
   for (const row of lines) {
     if (fixDispatchSuccess(row, pr) && row.head_sha === pr.headSha) history.length = 0;
-    else if (atHead(row) && failed(row)) history.push(row);
+    else if (atHead(row) && failed(row) && !restatesOwnerDecline(row, history)) history.push(row);
   }
   const last = history.at(-1);
   if (!last) return undefined;
@@ -20479,7 +20486,8 @@ function* fixDispatchHoldAtHeadSteps(
   } else if (cause.startsWith("owner-held:")) {
     const path = String(last.worktree_path);
     if (!ownerWorktreeExists(path) || (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
-    probe = "present";
+    // W1-T20054: a census that could not be read saw no owner, so its hold still ends with its delay.
+    if (last.owner_recovery_reason !== "process_cwd_probe_unreadable") probe = "present";
   } else if (cause.startsWith("preservation:") && typeof last.worktree_path === "string") {
     if (!ownerWorktreeExists(last.worktree_path) ||
         (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
@@ -34281,6 +34289,13 @@ async function runSweepPinned(
     // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
     // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
     let standDownReason: string | undefined = dedupStandDownReason;
+    let passHold: { reason: string; holdClass: ReviewHoldClass } | undefined;
+    const standDownFor = (d: Disposition, fallback = "deferred to full sweep (light pass)"): string => {
+      let holdClass: ReviewHoldClass | undefined = deps.repairAdmissionSurface === "light" ? "other" : undefined;
+      const reason = deps.standDownReasonFor?.(d, (recorded) => { holdClass = recorded; }) ?? fallback;
+      if (holdClass !== undefined) passHold = { reason, holdClass };
+      return reason;
+    };
     const standDownForNewPathRefusal = () => {
       if (!newPathHold) return false;
       const revision = readWitnessContractRevision(newPathHold.taskId);
@@ -34401,7 +34416,7 @@ async function runSweepPinned(
       acted = false;
       standDownReason = !settled ? "waiting for CI on the handed-off fix head" : workerAdmissionHoldReason(deps);
       if (settled && standDownReason === undefined && deps.actionable?.("blocked-fixable", pr) === false) {
-        standDownReason = deps.standDownReasonFor?.("blocked-fixable") ?? "CI handoff deferred by this pass";
+        standDownReason = standDownFor("blocked-fixable", "CI handoff deferred by this pass");
       }
       if (settled && standDownReason === undefined) {
         try {
@@ -34429,9 +34444,7 @@ async function runSweepPinned(
       if (deps.actionable && !deps.actionable(disposition, pr) && !conflictNoWorkerOnly) {
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence every gated disposition has always recorded, unchanged.
-        standDownReason = deps.standDownReasonFor?.(disposition, (holdClass) => {
-          extraDisposedFields = { ...extraDisposedFields, hold_class: holdClass };
-        }) ?? "deferred to full sweep (light pass)";
+        standDownReason = standDownFor(disposition);
       } else {
         try {
           // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
@@ -36264,7 +36277,7 @@ async function runSweepPinned(
               // waits for the full sweep, with the sentence every gated disposition records.
               if (conflictNoWorkerOnly) {
                 acted = false;
-                standDownReason = deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
+                standDownReason = standDownFor(disposition);
                 break;
               }
               if (standDownForNewPathRefusal()) break;
@@ -37093,8 +37106,13 @@ async function runSweepPinned(
       reason = `${reason}; ${sloRungDecision.reason}`;
     }
     // Pressed heads dispose now; only overflow waits for the admission's final settlement.
-    const finalize = () => finalizeDisposition(prIndex, pr, disposition, reason, question, acted, alreadyDone, actionError,
-      fixHolder?.reason ?? admissionReasons.get(pr.prNumber) ?? standDownReason, depReviewOutcome, armOutcome, spent, baseCausedMainTipSha, extraDisposedFields);
+    const finalize = () => {
+      const overridingReason = fixHolder?.reason ?? admissionReasons.get(pr.prNumber);
+      const fields = overridingReason === undefined && passHold !== undefined && passHold.reason === standDownReason
+        ? { ...extraDisposedFields, hold_class: passHold.holdClass } : extraDisposedFields;
+      return finalizeDisposition(prIndex, pr, disposition, reason, question, acted, alreadyDone, actionError,
+        overridingReason ?? standDownReason, depReviewOutcome, armOutcome, spent, baseCausedMainTipSha, fields);
+    };
     if (refreshAdmission.has(pr.prNumber) && !refreshAdmission.settled(pr.prNumber)) admissionFinalizations.push(finalize);
     else await finalize();
     if (contradictoryCheckpoint) {
@@ -40460,8 +40478,12 @@ async function runSweepLightPassCore(
           ? turnStopReason() === undefined
           : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
-          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d, recordHoldClass);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => {
+          const stop = d === "mergeable" ? turnStopReason() : undefined;
+          if (stop === undefined) return laneReason?.(d, recordHoldClass);
+          recordHoldClass?.("capacity");
+          return stop;
+        };
 
         const arm = scopedDeps.arm;
         const append = scopedDeps.appendLine ?? appendLedger;
@@ -40498,9 +40520,13 @@ async function runSweepLightPassCore(
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
-        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
-          ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
-          : laneReason?.(d, recordHoldClass);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => {
+          if (d !== "mergeable") return laneReason?.(d, recordHoldClass);
+          const atCapacity = planMergeClaimHeldElsewhere || passIntervalBudgetMs === undefined ||
+            planMergeBudget.spentMs >= passIntervalBudgetMs;
+          recordHoldClass?.(atCapacity ? "capacity" : "other");
+          return planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass";
+        };
       }
       if (pr.isPlanFiling === true) {
         const arm = scopedDeps.arm;
