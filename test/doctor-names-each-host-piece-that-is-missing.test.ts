@@ -36,6 +36,7 @@ async function runDoctor(hostPieceExists: (path: string) => boolean) {
   const exitCode = await doctorCommand([], {
     out: (line) => lines.push(line),
     loadConfig: () => ({ root: CTX.stateRoot, claudeBin: "/bin/true" }),
+    loadPlan: () => ({ tasks: [], byId: new Map() }),
     nowMs: Date.parse("2026-08-20T12:00:00Z"),
     readLedgerLines: () => [
       { step: "daemon.alive", phase: "dispatch", ts: "2026-08-20T11:59:00Z", poll_interval_ms: 300_000 },
