@@ -65,7 +65,7 @@ rmd_janitor_refresh() ( # $1 = 1 to install, 0 to report only
   case "$checkout" in /*) ;; *) kept 'install-source names no absolute checkout' ;; esac
   guards='workspace-retirement-guard.sh:deploy/workspace-retirement-guard.sh'
   cache='dependency-seed-guard.sh:deploy/dependency-seed-guard.sh tmp-reclaim.sh:deploy/mac/tmp-reclaim.sh cache-reclaim.py:deploy/mac/cache-reclaim.py'
-  janitor='retire-legacy-sweeper.py:deploy/mac/retire-legacy-sweeper.py preserve-retire.py:deploy/mac/preserve-retire.py remudero-janitor.sh:deploy/mac/remudero-janitor.sh'
+  janitor='preserve-retire.py:deploy/mac/preserve-retire.py remudero-janitor.sh:deploy/mac/remudero-janitor.sh'
   case "$layout" in
     home-bin) installer=deploy/mac/install-janitor.sh files="$guards $cache $janitor" ;;
     shared) installer=deploy/mac/install-janitor.sh files="$guards $cache $janitor"
