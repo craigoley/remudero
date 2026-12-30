@@ -2828,7 +2828,7 @@ interface RegisteredDirectMerge extends DirectMergeOperation {
 const directMergeOperations = new Map<Promise<void>, RegisteredDirectMerge>();
 let directMergeAdmissionsClosedBy: string | undefined;
 
-/** Close NEW direct-merge admissions (the freshness latch). An operation already admitted is untouched. */
+/** Close NEW direct-merge admissions (a freshness exit's last step, or a signal). An operation already admitted is untouched. */
 export function closeDirectMergeAdmissions(reason: string): void {
   directMergeAdmissionsClosedBy ??= reason;
 }
@@ -2843,11 +2843,11 @@ export function directMergeOperationsInFlight(): DirectMergeOperation[] {
   return [...directMergeOperations.values()].map(({ settle: _settle, cancelRequested: _cancel, ...operation }) => operation);
 }
 
-/** Ask every operation that has NOT yet submitted its write to refuse at the write. Returns how many were asked. */
-export function cancelUnsubmittedDirectMerges(): number {
+/** Ask every operation, or only those in `only`, that has NOT yet submitted its write to refuse at the write. Returns how many were asked. */
+export function cancelUnsubmittedDirectMerges(only?: readonly DirectMergeOperation[]): number {
   let asked = 0;
   for (const operation of directMergeOperations.values()) {
-    if (operation.phase !== "preflight") continue;
+    if (operation.phase !== "preflight" || (only && !only.some(({ settled }) => settled === operation.settled))) continue;
     operation.cancelRequested = true;
     asked++;
   }
