@@ -338,7 +338,7 @@ export async function dailyRoutingReview({ sources, outDir, asOf = systemClock.i
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: { source: { type: "string", multiple: true }, "out-dir": { type: "string" },
-    "quarantine-resolutions": { type: "string" } } });
+    "quarantine-resolutions": { type: "string" }, "as-of": { type: "string" } } });
   const sources = (values.source ?? []).map((value) => {
     const at = value.indexOf("=");
     const label = value.slice(0, at), stateDir = value.slice(at + 1);
@@ -372,6 +372,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } finally {
     if (resolutionFd !== undefined) closeSync(resolutionFd);
   }
-  const result = await dailyRoutingReview({ sources, outDir: values["out-dir"], quarantineResolutions });
+  const result = await dailyRoutingReview({ sources, outDir: values["out-dir"], asOf: values["as-of"], quarantineResolutions });
   console.log(result.text.trimEnd());
 }
