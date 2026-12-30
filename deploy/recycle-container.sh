@@ -3345,7 +3345,7 @@ if [ "${#CODEX_MOUNT_ARGS[@]}" -gt 0 ] && [ -f "${SCRIPT_DIR:-}/codex-sessions-m
   echo "recycle-container: codex sessions ${CODEX_SESSIONS_NOTE}"
 fi
 
-echo "recycle-container: docker run -d --name ${CONTAINER_NAME} ${REF}"
+echo "recycle-container: docker run -d --name ${CONTAINER_NAME} ${PULLED_IMAGE_ID} (${REF})"
 # Bash 3.2 treats an empty array as unset under `set -u`, even when it was initialized with `=()`.
 # Build one non-empty argv instead: the mandatory daemon/runtime arguments keep its expansion safe,
 # while optional mounts are appended only when their host directories actually exist.
@@ -3433,9 +3433,9 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
   fi
 fi
 DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
-LAUNCH_IMAGE="${REF}"
-if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ -n "${LOCAL_IMAGE_ID}" ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
-DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
+# TRAP (2026-12-30): launch the id this run pulled and smoked, never ${REF}. The host lock is released for the
+# wait, so another recycle's pull can move the tag; section 7 then failed a container that was running well.
+DOCKER_RUN_ARGS+=("${PULLED_IMAGE_ID}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
 selected_registry_recheck
 selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"
 { ! declare -F registry_shadow_mount_args >/dev/null 2>&1 || registry_shadow_mount_args "${DOCKER_RUN_ARGS[@]}"; }
