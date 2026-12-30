@@ -23,6 +23,6 @@
 # equality assertion requires it there, because that file does read the variable. The merged entry lists it.
 id: P100
 title: 'A filed task''s criterion contradicts one a merged task still enforces, and only a fix round finds it'
-status: open
+status: adopted
 falsifier: 'grep: criterionConflict in src/lib/task-linter.ts'
 source: 'R146 mint; DEBT (30)'
