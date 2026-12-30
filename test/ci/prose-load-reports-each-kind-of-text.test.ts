@@ -146,6 +146,54 @@ test("W1-T12043 criterion 2: every kind of text is measured, and a machine-read 
   );
 });
 
+test("fenced code is excluded and prose after either fence is measured", (t) => {
+  const root = tree(t, {
+    "docs/glossary.md": GLOSSARY,
+    "README.md": [
+      "The operator reads.",
+      "```ts",
+      BAD,
+      "```",
+      "The operator decides.",
+      "~~~sh",
+      BAD,
+      "~~~",
+      "The operator acts.",
+    ].join("\n"),
+  });
+  const docs = measure(root, { gitLog: () => "" }).kinds.documents!;
+  const control = measure(tree(t, { "docs/glossary.md": GLOSSARY }), { gitLog: () => "" }).kinds.documents!;
+  assert.equal(docs.words - control.words, 9);
+  assert.equal(docs.sentences - control.sentences, 3);
+  assert.equal(docs.longSentences, 0);
+  assert.equal(docs.capitalWords, 0);
+  assert.equal(docs.avoidedWords, control.avoidedWords);
+});
+
+test("multiword glossary terms count repeated whole phrases without matching longer words", (t) => {
+  const root = tree(t, {
+    "docs/glossary.md": "| preferred | meaning | old phrase, absent phrase | source |\n",
+    "README.md": "Old phrase and OLD PHRASE replace old phrases and threshold phrase.\n",
+  });
+  const report = measure(root, { gitLog: () => "" });
+  assert.equal(report.glossary.terms, 2);
+  assert.equal(report.kinds.documents!.avoidedWords, 4, "two uses in the document and two terms in the glossary");
+  assert.deepEqual(report.kinds.documents!.worstFiles.map(({ file, avoidedWords }) => ({ file, avoidedWords })), [
+    { file: "README.md", avoidedWords: 2 },
+    { file: "docs/glossary.md", avoidedWords: 2 },
+  ]);
+});
+
+test("the default git reader measures real history and reports a failed git log", (t) => {
+  const history = measure(REPO_ROOT).kinds["commit-subjects"]!;
+  assert.equal(history.unread, undefined);
+  assert.ok(history.files > 0);
+  assert.ok(history.sentences > 0);
+  const missing = measure(tree(t, { "docs/glossary.md": GLOSSARY })).kinds["commit-subjects"]!;
+  assert.match(missing.unread ?? "", /^git log: .*not a git repository/s);
+  assert.equal(missing.sentences, undefined);
+});
+
 /** The environment for a child with no git variables of its own. */
 function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
