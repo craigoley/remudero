@@ -1732,7 +1732,7 @@ export function buildSweepLightHook(
   const {
     createPlanFilingClassificationTelemetry, fixRungAllowedBesideInFlight, buildSweepEffects,
     inFlightTaskIdsFrom, blockedFixableIsRequeueOnly, lightPassActionable, reviewOnlyLightPassDeps,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, codeScanningJudgeDeps, createLightPassCompareReader,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, standingRiskStopSettler, codeScanningJudgeDeps, createLightPassCompareReader,
   } = host;
   const legacyResequenceShape = typeof reviewerCodeRecoveryOrIsMerged === "function";
   const reviewerCodeRecovery = legacyResequenceShape ? undefined : reviewerCodeRecoveryOrIsMerged;
@@ -1920,6 +1920,8 @@ export function buildSweepLightHook(
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           judgeBesideChecks: true,
           checkMergeBesideCi: (pr, mainSha) => mergedHeadDeps(() => config).checkBesideCi(pr.prUrl, pr.headSha, mainSha),
+          // This pass starts fix rounds too, so it also asks the second model first about a stop the judge was only unsure of (#25585).
+          settleStandingStop: (stop, hands) => standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log)(stop, hands),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
