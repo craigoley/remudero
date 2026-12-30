@@ -2431,8 +2431,8 @@ and an Azure Cost Management actual-cost export file, and compares per deploymen
 export rows for the deployment's account and meter). The account is the first host label of the
 deployment's cash endpoint; the meter is matched by the model's meter-name stem
 (`INVOICE_METER_STEMS` in `src/lib/cash-invoice-reconcile.ts`, else the deployment id). The noise band
-is the largest divergence among the same day's Azure OpenAI deployments that carried traffic and have
-export rows. It is measured each day, never a constant. Each open-weight deployment gets one
+is the largest divergence among the same day's Azure OpenAI deployments that carried traffic, have
+export rows and have no unclassified meter. It is measured each day, never a constant. Each open-weight deployment gets one
 `cash.invoice.reconciled` row:
 
 - `reconciled`: every meter is inside the band.
@@ -2469,6 +2469,18 @@ file, and writes `cash.invoice.reconcile_failed` with the reason when it cannot.
 ```bash
 rmd cash-reconcile --day 2026-11-16 --export <state>/cost-exports/<file>.csv
 ```
+
+**Copying the file without a person.** On the fleet host, as the service account, run this once. Give the host's
+managed identity the role Storage Blob Data Reader on the `cost-exports` container first.
+
+```bash
+deploy/install-cost-export-copy.sh --install --account <storage-account>
+```
+
+It adds one cron line. Four times a day the job signs in as the machine, finds the newest export and copies it to
+`<state>/cost-exports/`. A file that is already there is not fetched again. The account name stays in
+`~/.config/remudero/cost-export-account` on the host, and the job's log is `~/.local/state/remudero/cost-export-copy.log`.
+`deploy/install-cost-export-copy.sh --check` says whether the job is installed and current.
 
 ### The cash shadow of the ci judge and the fix-progress judge (W1-T13364)
 
