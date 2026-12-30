@@ -1287,6 +1287,9 @@ What to watch in the ledger:
 
 - `daemon.spawn_helper`, one row for each boot. `started: true` with the helper's `pid`, or `started: false`
   with a `reason`: `switch_off`, or `start_failed: <message>`. `value` is the switch value (`unset` when none).
+- Serve's `spawn.routed` is one row per window (60 seconds), with `calls`, `helper`, `direct`, summed `sync_ms`,
+  `sync_ms_max`, `window_ms`, and `commands` and `reasons` counts (16 named keys each, then `other`). Stop flushes the open window.
+  A daemon-style helper still writes per call; the daemon boot summary described below remains unchanged.
 - `spawn.routed`, one row a minute that counts the ordinary starts through the helper: `starts`, and `by` command, git
   command and caller. A start that failed, or ran `via: direct`, has a row of its own. `via: direct` with a `reason`
   such as `helper_exited: SIGKILL` means the helper is gone and spawns fork from the daemon again. That costs
