@@ -478,6 +478,7 @@ function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal
 /** Every kind of finding gets its turn: the kind whose last clean draft is oldest goes first, then one finding per kind, round
  *  after round. Ordered by id alone, 860 waiting findings kept every later kind from being drafted (2026-12-29). */
 function takeTurnsByKind(ranked: Proposal[], receipts: readonly Record<string, unknown>[]): Proposal[] {
+  if (ranked.length <= DAEMON_DRAFT_BATCH_CAP) return ranked; // Every finding has a place in this batch, so none has to wait.
   // An id that names no kind, such as `P42`, shares one turn with the others like it.
   const kindOf = (id: string): string => inboxKind(id) === id ? "" : inboxKind(id);
   const lastDraft = new Map<string, string>();
