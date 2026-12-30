@@ -1,32 +1,11 @@
 import { basename, dirname } from "node:path";
 import { median, MIN_POINTS, SIGNAL_SIGMAS } from "./host-resource-gardener.js";
+import { isHealthyReviewerCall, REVIEWER_TAIL_RECENT_CALLS } from "./ledger-carry.js";
 import { ledgerLineDigests, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
 
+export { REVIEWER_TAIL_RECENT_CALLS };
+
 export const REVIEWER_DURATION_TAIL = "reviewer-duration-tail";
-
-/** W1-T15942: a call that served no model (a swallowed sign-in failure logged as a "success") never trains the bound.
- *  It is marked by all three at once: OBSERVED usage of 0 input and 0 output tokens, and no served model. A reply whose
- *  usage was unavailable (counters default to 0), or that names its served model, or that carries real tokens with
- *  `served_model` null (adapters that report none), still counts. */
-function servedNoModel(row: Record<string, unknown>): boolean {
-  const tokens = row.tokens;
-  if (typeof tokens !== "object" || tokens === null) return false;
-  const { input, output } = tokens as Record<string, unknown>;
-  const usageObserved = row.token_usage_state === undefined || row.token_usage_state === "observed";
-  return input === 0 && output === 0 && usageObserved && row.served_model == null;
-}
-
-/** How many of a model's latest calls the bound is fit to. MEASURED on the fleet's review status timelines: from the
- *  merge of W1-T14038 (Dec 2 12:20 UTC) to Dec 5 14:00 UTC, 139 of 679 review runs (20%) were taken over as "owner
- *  proven dead", against 19 of 915 (2%) in the four days before, and those runs held 24% of review lane time. The
- *  remudero-ops withheld-verdict holds (#2668, #2702, #3032) name every withheld attempt in those chains
- *  reviewer-duration-tail. A fit to the whole live ledger is fixed at what a quiet host takes, so when a burst slows
- *  every review, the slow ones are stopped and rerun from the start, on the host that is already short of lanes.
- *  A fit to the latest calls judges a run against what reviews take now. MEASURED, the durations are right-skewed and
- *  their spread is a multiple, not a fixed number of ms: the log sd is 1.34 for sonnet and 0.40 for gpt-6.2-sol. A
- *  three-sigma rule on raw ms puts a heavy-tailed model's bound near its median and stops its healthy slow reviews, so
- *  the bound is fit to log durations, where that spread is symmetric. */
-export const REVIEWER_TAIL_RECENT_CALLS = 50;
 
 /** The row each duration-tail stop writes (src/cli/commands/review.ts) when it aborts the reviewer. */
 export const REVIEWER_TAIL_STOPPED_STEP = "review.reviewer.tail_stopped";
@@ -78,10 +57,7 @@ function recentReviewerCalls(
       const stopped = row.observed_duration_ms;
       return typeof stopped === "number" && Number.isFinite(stopped) && stopped > 0 ? [{ ms: stopped, stopped: true }] : [];
     }
-    const ms = row.worker_duration_ms;
-    return isStep(row, "review.reviewer") && row.subtype === "success" &&
-      (row.verdict === undefined || row.verdict === "success") && row.worker_exit !== "signal" && !servedNoModel(row) &&
-      typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [{ ms, stopped: false }] : [];
+    return isStep(row, "review.reviewer") && isHealthyReviewerCall(row) ? [{ ms: row.worker_duration_ms as number, stopped: false }] : [];
   });
   const firstCompletion = calls.findIndex((call) => !call.stopped);
   return (firstCompletion < 0 ? [] : calls.slice(firstCompletion)).slice(-REVIEWER_TAIL_RECENT_CALLS);

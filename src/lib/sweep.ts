@@ -194,7 +194,7 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_BOUND_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
   riskStopFindings,
 } from "./ledger-carry.js";
 import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
@@ -4319,7 +4319,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log,
         // W1-T11149: the provider bound learns from this pass's ledger and from the sample's own provider reading.
         observeReviewPhases: (provider, width, legacyWidth) => {
-          seedReviewProviderBound(ledgerLines);
+          seedReviewProviderBound(ledgerLines, log);
           observeReviewProviderReading(provider, legacyWidth);
           observeOrdinaryWidth?.(legacyWidth);
           return startedReviewPhaseSplit(width);
@@ -39627,12 +39627,19 @@ export function sustainedReviewJudgeConcurrency(rows: ReadonlyArray<Record<strin
   return best > 0 ? best : undefined;
 }
 
-/** Seeds the provider bound once per process from the ledger it is first given. */
-export function seedReviewProviderBound(rows: ReadonlyArray<Record<string, unknown>>): void {
+/** Seeds the provider bound once per process from the ledger it is first given: the highest concurrency an earlier start
+ *  recorded, or a higher one in the calls the ledger holds, which it then records (W1-T20050). */
+export function seedReviewProviderBound(rows: ReadonlyArray<Record<string, unknown>>,
+  log?: (step: string, fields: Record<string, unknown>) => void): void {
   if (reviewProviderBoundSeeded) return;
   reviewProviderBoundSeeded = true;
-  const sustained = sustainedReviewJudgeConcurrency(rows);
-  if (sustained !== undefined && reviewProviderBoundValue === undefined) reviewProviderBoundValue = sustained;
+  const measured = sustainedReviewJudgeConcurrency(rows);
+  const recorded = rows.reduce((highest, row) => row.step === REVIEW_PROVIDER_BOUND_SEED_STEP && typeof row.value === "number"
+    ? Math.max(highest, row.value) : highest, 0);
+  const sustained = Math.max(measured ?? 0, recorded);
+  if (sustained === 0) return;
+  if (sustained > recorded) log?.(REVIEW_PROVIDER_BOUND_SEED_STEP, { value: sustained });
+  reviewProviderBoundValue ??= sustained;
 }
 
 /** One provider reading: a fresh refusal halves the bound once per refusal; an unreadable reading holds it. */

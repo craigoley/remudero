@@ -16,6 +16,9 @@ export interface CarriedRow {
 }
 
 export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
+/** W1-T20050: the most review judge calls that ever ran at once with no refusal among them, where the provider bound starts
+ *  (sweep.ts's seedReviewProviderBound). While this row is in the live log, no old call is kept to work that number out. */
+export const REVIEW_PROVIDER_BOUND_SEED_STEP = "review.provider_bound_seed";
 
 /**
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
@@ -30,6 +33,7 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
+  [REVIEW_PROVIDER_BOUND_SEED_STEP, () => ""], // each row holds the highest value so far
   ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
   ["dispatch.cost_of_delay.ready", () => ""],
@@ -39,6 +43,57 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   // W1-T8621: a busy run writes several a minute, so a count of rows would drop the newest one of a run gone quiet.
   ["worker.state", (row: Record<string, unknown>) => String(row.run_id)],
 ]);
+
+/** W1-T15942: a call that served no model (a swallowed sign-in failure logged as a "success") never trains the bound.
+ *  It is marked by all three at once: OBSERVED usage of 0 input and 0 output tokens, and no served model. A reply whose
+ *  usage was unavailable (counters default to 0), or that names its served model, or that carries real tokens with
+ *  `served_model` null (adapters that report none), still counts. */
+function servedNoModel(row: Record<string, unknown>): boolean {
+  const tokens = row.tokens;
+  if (typeof tokens !== "object" || tokens === null) return false;
+  const { input, output } = tokens as Record<string, unknown>;
+  const usageObserved = row.token_usage_state === undefined || row.token_usage_state === "observed";
+  return input === 0 && output === 0 && usageObserved && row.served_model == null;
+}
+
+/** How many of a model's latest calls the bound is fit to. MEASURED on the fleet's review status timelines: from the
+ *  merge of W1-T14038 (Dec 2 12:20 UTC) to Dec 5 14:00 UTC, 139 of 679 review runs (20%) were taken over as "owner
+ *  proven dead", against 19 of 915 (2%) in the four days before, and those runs held 24% of review lane time. The
+ *  remudero-ops withheld-verdict holds (#2668, #2702, #3032) name every withheld attempt in those chains
+ *  reviewer-duration-tail. A fit to the whole live ledger is fixed at what a quiet host takes, so when a burst slows
+ *  every review, the slow ones are stopped and rerun from the start, on the host that is already short of lanes.
+ *  A fit to the latest calls judges a run against what reviews take now. MEASURED, the durations are right-skewed and
+ *  their spread is a multiple, not a fixed number of ms: the log sd is 1.34 for sonnet and 0.40 for gpt-6.2-sol. A
+ *  three-sigma rule on raw ms puts a heavy-tailed model's bound near its median and stops its healthy slow reviews, so
+ *  the bound is fit to log durations, where that spread is symmetric. */
+export const REVIEWER_TAIL_RECENT_CALLS = 50;
+
+/** A reviewer call whose duration trains its model's bound (reviewer-duration-tail.ts), whatever its step name. */
+export function isHealthyReviewerCall(row: Record<string, unknown>): boolean {
+  const ms = row.worker_duration_ms;
+  return row.subtype === "success" && (row.verdict === undefined || row.verdict === "success") && row.worker_exit !== "signal" &&
+    !servedNoModel(row) && typeof ms === "number" && Number.isFinite(ms) && ms > 0;
+}
+
+/**
+ * W1-T20050: which `review.reviewer` rows a rotation keeps by count. The medians take the newest rows of the step, `newest`
+ * of them. The duration bound is fit to each model's latest {@link REVIEWER_TAIL_RECENT_CALLS} calls: that many healthy
+ * ones always cover it, because a fit that also counts a stopped call counts fewer of them. The provider bound starts from
+ * its own row. Without that row this answers undefined, and each model keeps its own newest rows, as since #21768.
+ */
+export function neededReviewerCalls<T extends CarriedRow>(rows: readonly T[], newest: number): ReadonlySet<T> | undefined {
+  const seed = rows.find((row) => row.step === REVIEW_PROVIDER_BOUND_SEED_STEP);
+  if (typeof seed?.json?.value !== "number") return undefined;
+  const calls = rows.filter((row) => row.step === "review.reviewer");
+  const healthy = new Map<unknown, T[]>();
+  for (const call of calls) {
+    if (!call.json || !isHealthyReviewerCall(call.json)) continue;
+    const model = healthy.get(call.json.routed_model) ?? [];
+    model.push(call);
+    healthy.set(call.json.routed_model, model);
+  }
+  return new Set([...calls.slice(-newest), ...[...healthy.values()].flatMap((model) => model.slice(-REVIEWER_TAIL_RECENT_CALLS))]);
+}
 
 /**
  * W1-T18004: steps whose rows no live-file reader asks for once their pull request has MERGED. Each reader of a step
