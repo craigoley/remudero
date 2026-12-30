@@ -29,7 +29,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -421,6 +421,12 @@ interface Context {
   limits: WalkLimits;
 }
 
+function prepareLedgerDirectory(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o777 });
+  const stat = statSync(dir);
+  if ((stat.mode & 0o777) !== 0o777 && stat.uid === process.getuid?.()) chmodSync(dir, 0o777);
+}
+
 function contextOf(deps: HostMemoryLedgerOptions): Context {
   const location = (deps.location ?? defaultMemoryLedgerLocation)();
   const clock = deps.clock ?? systemClock;
@@ -431,14 +437,14 @@ function contextOf(deps: HostMemoryLedgerOptions): Context {
     clock,
     probe: deps.probe ?? defaultProbe,
     write: deps.write ?? ((path, content) => {
-      mkdirSync(location.dir, { recursive: true });
+      prepareLedgerDirectory(location.dir);
       writeAtomic(path, content);
     }),
     read: deps.read ?? ((path) => readFileSync(path, "utf8")),
     list: deps.list ?? ((dir) => readdirSync(dir)),
     remove: deps.remove ?? ((path) => rmSync(path, { force: true })),
     createSentinel: deps.createSentinel ?? ((path, content) => {
-      mkdirSync(dirname(path), { recursive: true });
+      prepareLedgerDirectory(dirname(path));
       writeFileSync(path, content, { flag: "wx", mode: 0o666 });
     }),
     listProcesses: deps.listProcesses ?? ((limits) => defaultListProcesses(limits, clock)),
