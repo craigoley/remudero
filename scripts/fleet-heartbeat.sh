@@ -1882,6 +1882,35 @@ gc_mount_targets() (
   done <<< "$MEM_STATE_DIRS"$'\n'"remudero-serve ${serve_state:--} serve -"
 )
 
+# Repair only the install clone's own stale heartbeat reflog warning.
+heal_own_gc_log() (
+  unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+  node - "$INSTALL_DIR" "$REMOTE" "$BRANCH" <<'HEAL_GC'
+const fs = require("node:fs");
+const { execFileSync } = require("node:child_process");
+const path = require("node:path");
+const [dir, remote, branch] = process.argv.slice(2);
+const git = (...args) => execFileSync("git", ["-C", dir, ...args], {encoding:"utf8", stdio:["ignore","pipe","ignore"]}).trim();
+try {
+  const log = path.resolve(dir, git("rev-parse", "--git-path", "gc.log"));
+  if (!fs.lstatSync(log).isFile()) process.exit(0);
+  const bytes = fs.readFileSync(log);
+  const ref = `refs/remotes/${remote}/${branch}`;
+  const warning = `warning: reflog of '${ref}' references pruned commits`;
+  const lines = bytes.toString("utf8").split("\n").filter(line => line !== "");
+  if (!lines.length || lines.some(line => line !== warning)) process.exit(0);
+  git("update-ref", "-d", ref);
+  if (!fs.readFileSync(log).equals(bytes)) process.exit(0);
+  fs.unlinkSync(log);
+  console.log(ref);
+  console.log(lines[0]);
+} catch (error) {
+  if (error.code !== "ENOENT") console.error(`fleet-heartbeat: gc repair unavailable: ${error.message}`);
+}
+HEAL_GC
+)
+GC_REPAIRED="$(heal_own_gc_log)"
+GC_REPAIRED="${GC_REPAIRED:-none}"
 GC_VERDICT="unknown — gc probe unavailable"
 GC_DISABLED_REASON=none
 GC_LINES=""
@@ -2551,6 +2580,7 @@ host_install_dir=${INSTALL_DIR}
 host_install_tsx=${TSX_PRESENT}${RMD_INSTANCE_LINES}
 install_head_sha=${INSTALL_SHA}
 runtime_contract_verdict=${RUNTIME_HEALTH_VERDICT}
+gc_repaired=${GC_REPAIRED//$'\n'/ }
 gc_verdict=${GC_VERDICT}
 gc_disabled_reason=${GC_DISABLED_REASON}${GC_LINES}
 unresolvable_refs=${UNRESOLVABLE_REFS}
