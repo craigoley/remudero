@@ -1401,6 +1401,7 @@ export interface MastCategoryDistribution {
   byCategory: Record<string, number>;
   /** Every unmapped failure verdict, named and visible, never folded into a guessed category. */
   unmapped: Record<string, number>;
+  unmappedMembers: Pick<RunSummary, "runId" | "taskId" | "verdict" | "subtype">[];
   /** Standing rule 28: members whose PR merged despite a blocked verdict, never counted above. */
   reconciled: ReconciledCensusMember[];
   /** Members the census could not join to merge state — unconfirmed, never counted as failures. */
@@ -1425,6 +1426,7 @@ export function mastCategoryDistribution(
 ): MastCategoryDistribution {
   const byCategory: Record<string, number> = {};
   const unmapped: Record<string, number> = {};
+  const unmappedMembers: MastCategoryDistribution["unmappedMembers"] = [];
   const unconfirmed: Record<string, number> = {};
   const reconciled: ReconciledCensusMember[] = [];
   for (const r of runs) {
@@ -1443,12 +1445,15 @@ export function mastCategoryDistribution(
     } else {
       const key = r.subtype ? `${r.verdict}:${r.subtype}` : r.verdict;
       unmapped[key] = (unmapped[key] ?? 0) + 1;
+      unmappedMembers.push({ runId: r.runId, taskId: r.taskId, verdict: r.verdict,
+        ...(r.subtype !== undefined ? { subtype: r.subtype } : {}) });
     }
   }
   reconciled.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
   return {
     byCategory: sortedCountRecord(byCategory),
     unmapped: sortedCountRecord(unmapped),
+    unmappedMembers,
     reconciled,
     unconfirmed: sortedCountRecord(unconfirmed),
     mergeStateSource: mergeState.source,
@@ -1507,6 +1512,8 @@ export function mastDistributionTable(
       ? "Unmapped verdict classes (named, never guessed):"
       : "Unmapped verdict classes: (none)",
     ...unmappedLines,
+    ...(dist.unmappedMembers.length ? ["", "Unmapped verdict members:",
+      ...dist.unmappedMembers.map((m) => `- ${m.taskId} (${m.runId}): verdict=${m.verdict}${m.subtype !== undefined ? `, subtype=${m.subtype}` : ""}`)] : []),
     "",
     ...mergeStateLines(dist, unavailableReason),
   ].join("\n");
