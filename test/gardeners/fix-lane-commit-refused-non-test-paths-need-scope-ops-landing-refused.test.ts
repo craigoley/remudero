@@ -67,7 +67,7 @@ async function attemptScope(t: TestContext, refusals: number, blocker = "landing
           plan: mergePlanBlobs([{ label: "tasks.yaml", text: record(["src/fix.ts"]) }]) },
           readLastGood: async () => ({ outcome: "none", reason: "no_record" }) },
         io: {
-          destination: () => ({ outcome: "named", owner: "acme", repo: "ops", checkoutDir: repo.dir }),
+          destination: () => ({ outcome: "named", owner: "acme", repo: "ops", checkoutDir: repo.dir, kinds: [] }),
           readRecord: async () => ({ path: planPath, text: record(["src/fix.ts"]), pin: headSha }),
           land: async () => {
             cuts++;
