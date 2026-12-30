@@ -20,6 +20,21 @@ test("W1-T13415 criterion 3: unexplained time closes the profile", () => {
   assert.equal(row.unexplained_ms, 4);
   assert.equal(row.top_chains.reduce((s, c) => s + c.total_ms, row.unexplained_ms), row.profiled_ms);
 });
+test("W1-T13415 criterion 3: prefix chains group and missing samples stay unexplained", () => {
+  const prefixProfile = {
+    ...profile,
+    samples: [6, 4, 7, 99, 8, 9],
+    timeDeltas: [0, 3000, 2000, 1000, 2000, 1000],
+  };
+  const row = summarizeStallFold(foldStallChunk(undefined, prefixProfile, []), 1);
+  assert.equal(row.top_chains.length, 1);
+  assert.deepEqual([row.top_chains[0]!.outermost.function, row.top_chains[0]!.innermost.function,
+    row.top_chains[0]!.total_ms], ["outer", "inner", 5]);
+  assert.equal(row.program_ms, 1);
+  assert.equal(row.idle_ms, 1);
+  assert.equal(row.unexplained_ms, 5);
+  assert.equal(row.top_chains.reduce((sum, chain) => sum + chain.total_ms, row.unexplained_ms), row.profiled_ms);
+});
 test("W1-T13415 criterion 4: old rankings stay fixed and aggregates stay bounded", () => {
   const once = fold(); const row = summarizeStallFold(once);
   for (let i = 0; i < 100; i++) foldStallChunk(once, profile, []);
