@@ -30,7 +30,7 @@ const noise = (): Row[] => Array.from({ length: 200 }, (_, i) =>
   ({ ts: at(), run_id: "n", task_id: "n", step: "cli.invoked", pad: "x".repeat(400), i }));
 
 /** Shared rows for `pr`, shaped as their producers write them: most carry the number and no url. */
-const spent = (pr: number): Row[] => [
+const shaped = (pr: number): Row[] => [
   row(pr, "refresh.clearance", { arm: "fix-rung", refresh: false, evidence: "merged-probe", main_sha: MAIN, test_files: ["test/a.test.ts"] }),
   row(pr, "fix.progress_judged", { verdict: "continue", round_count: 2, reason: "r", input_key: "k" }),
   row(pr, "fix.progress_reused", { verdict: "continue", input_key: "k" }),
@@ -62,7 +62,14 @@ const spent = (pr: number): Row[] => [
   row(pr, "review.post_failed", { pr_url: url(pr), attempted_state: "pending" }),
   row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
   row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
+  row(pr, "sweep.repeat_escalated", { disposition: "blocked-fixable", streak: 50 }),
 ];
+/** The shaped rows, and a plain row for each spent step that has none: a new spent step needs no edit here. */
+const spent = (pr: number): Row[] => {
+  const rows = shaped(pr);
+  const have = new Set(rows.map(each => each.step));
+  return [...rows, ...[...MERGED_PR_SPENT_STEPS].filter(step => !have.has(step)).map(step => row(pr, step, { pr_url: url(pr) }))];
+};
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });
 
@@ -91,7 +98,7 @@ const answers = (rows: Row[], pr: number) => {
 
 test("W1-T18004 criterion 1: a merged pull request's spent rows leave the live file and the archive holds them", t => {
   const rows = [
-    ...spent(1), row(1, "sweep.repeat_escalated", { disposition: "blocked-fixable", streak: 50 }), ended(1, "merged"),
+    ...spent(1), ended(1, "merged"),
     ...spent(2), swept(2),
   ];
   assert.deepEqual(spentRowsOf(rows, 1), [...MERGED_PR_SPENT_STEPS].sort(), "the fixture covers every spent step");
