@@ -7039,17 +7039,17 @@ export class WorktreeBaseStaleError extends Error {
   }
 }
 
-export function measurePrBaseDistance(
+export async function measurePrBaseDistance(
   headSha: string | undefined,
-  readBaseSha: () => string,
-  countBehind: (headSha: string, baseSha: string) => number,
-): { behind: number; base_sha: string; head_sha: string } |
-  { error: string; base_sha: string | undefined; head_sha: string | undefined } {
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
+): Promise<{ behind: number; base_sha: string; head_sha: string } |
+  { error: string; base_sha: string | undefined; head_sha: string | undefined }> {
   let baseSha: string | undefined;
   try {
     if (!headSha) throw new Error("Could not resolve PR head");
-    baseSha = readBaseSha();
-    const behind = countBehind(headSha, baseSha);
+    baseSha = await readBaseSha();
+    const behind = await countBehind(headSha, baseSha);
     if (!Number.isSafeInteger(behind) || behind < 0) throw new Error("Invalid git rev-list count");
     return { behind, base_sha: baseSha, head_sha: headSha };
   } catch (error) {
@@ -7057,27 +7057,27 @@ export function measurePrBaseDistance(
   }
 }
 
-export function recordPrBaseDistance(
+export async function recordPrBaseDistance(
   pr: { pr_url: string; branch: string; head_sha?: string },
-  readBaseSha: () => string,
-  countBehind: (headSha: string, baseSha: string) => number,
+  readBaseSha: () => string | Promise<string>,
+  countBehind: (headSha: string, baseSha: string) => number | Promise<number>,
   log: (step: string, fields: Record<string, unknown>) => void,
-): void {
-  const distance = measurePrBaseDistance(pr.head_sha, readBaseSha, countBehind);
+): Promise<void> {
+  const distance = await measurePrBaseDistance(pr.head_sha, readBaseSha, countBehind);
   if ("error" in distance) log("pr.base_unmeasured", { ...pr, ...distance });
   else log("pr.base_behind", { ...pr, ...distance });
 }
 
-export function recordLocalPrBaseDistance(
+export async function recordLocalPrBaseDistance(
   worktreePath: string,
   pr: Parameters<typeof recordPrBaseDistance>[0],
   log: Parameters<typeof recordPrBaseDistance>[3],
-): void {
+): Promise<void> {
   const gitOptions = { env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" }, timeout: 2_000, killSignal: "SIGKILL" as const };
-  recordPrBaseDistance(
+  await recordPrBaseDistance(
     pr,
-    () => hostWorktreeGit(worktreePath, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], gitOptions).trim(),
-    (head, base) => Number.parseInt(hostWorktreeGit(worktreePath, ["rev-list", "--count", `${head}..${base}`], gitOptions), 10),
+    async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], gitOptions)).trim(),
+    async (head, base) => Number.parseInt(await hostWorktreeGitAsync(worktreePath, ["rev-list", "--count", `${head}..${base}`], gitOptions), 10),
     log,
   );
 }

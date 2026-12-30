@@ -105,7 +105,7 @@ test("W1-T18983 criterion 6: a stale base at worktree creation still throws befo
 const headSha = "worker-head";
 const baseSha = "observed-main";
 
-test("W1-T18983 criterion 2: a head three commits behind origin/main reports behind 3 and the base it measured", (t) => {
+test("W1-T18983 criterion 2: a head three commits behind origin/main reports behind 3 and the base it measured", async (t) => {
   const repo = gitRepo({ scope: t });
   const head = repo.git("rev-parse", "HEAD");
   for (let i = 1; i <= 3; i++) repo.git("commit", "--allow-empty", "-m", `main advance ${i}`);
@@ -114,22 +114,22 @@ test("W1-T18983 criterion 2: a head three commits behind origin/main reports beh
 
   const pr = { pr_url: "https://github.com/acme/project/pull/1", branch: "run-fixture", head_sha: head };
   const rows: unknown[] = [];
-  recordLocalPrBaseDistance(repo.dir, pr, (step, fields) => rows.push({ step, ...fields }));
+  await recordLocalPrBaseDistance(repo.dir, pr, (step, fields) => rows.push({ step, ...fields }));
   assert.deepEqual(rows, [{ step: "pr.base_behind", ...pr, behind: 3, base_sha: base }]);
 });
 
-test("W1-T18983 criterion 3: a head level with origin/main reports behind 0", () => {
-  const distance = measurePrBaseDistance(headSha, () => headSha, (head, base) => {
+test("W1-T18983 criterion 3: a head level with origin/main reports behind 0", async () => {
+  const distance = await measurePrBaseDistance(headSha, () => headSha, (head, base) => {
     assert.equal(head, base);
     return 0;
   });
   assert.deepEqual(distance, { behind: 0, base_sha: headSha, head_sha: headSha });
 });
 
-test("W1-T18983 criterion 4: an unreadable origin/main writes pr.base_unmeasured and never throws", () => {
+test("W1-T18983 criterion 4: an unreadable origin/main writes pr.base_unmeasured and never throws", async () => {
   const rows: unknown[] = [];
   const pr = { pr_url: "https://github.com/acme/project/pull/1", branch: "run-fixture", head_sha: headSha };
-  recordPrBaseDistance(pr, () => baseSha, () => {
+  await recordPrBaseDistance(pr, () => baseSha, async () => {
     throw new Error("git rev-list could not read the base commit");
   }, (step, fields) => rows.push({ step, ...fields }));
   assert.deepEqual(rows, [{
@@ -137,9 +137,9 @@ test("W1-T18983 criterion 4: an unreadable origin/main writes pr.base_unmeasured
   }]);
 });
 
-test("W1-T18983 criterion 5: the measurement reads only the injected count and never gates the PR open", () => {
+test("W1-T18983 criterion 5: the measurement reads only the injected count and never gates the PR open", async () => {
   const calls: string[] = [];
-  const distance = measurePrBaseDistance(headSha, () => {
+  const distance = await measurePrBaseDistance(headSha, () => {
     calls.push("resolve local base");
     return baseSha;
   }, () => {

@@ -44150,16 +44150,16 @@ function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: Read
   });
 }
 
-function ledgerRunPrBaseDistance(
+async function ledgerRunPrBaseDistance(
   worktreePath: string,
   pr: { pr_url: string; branch: string; head_sha?: string },
   log: RunTaskContext["log"],
   say: RunTaskContext["say"],
-): void {
-  recordLocalPrBaseDistance(worktreePath, pr, (step, receipt) => {
-    log(step, receipt);
-    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${receipt.behind} commit(s)`);
-    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${receipt.error}`);
+): Promise<void> {
+  await recordLocalPrBaseDistance(worktreePath, pr, (step, fields) => {
+    log(step, fields);
+    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${fields.behind} commit(s)`);
+    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${fields.error}`);
   });
 }
 

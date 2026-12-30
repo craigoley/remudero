@@ -210,7 +210,7 @@ export interface RunTaskCommandHost {
     pr: { pr_url: string; branch: string; head_sha?: string },
     log: RunTaskContext["log"],
     say: RunTaskContext["say"],
-  ) => void;
+  ) => Promise<void>;
   readonly papercutTool: (repoRoot: string, repositoryPaths?: ReadonlySet<string>) => PapercutToolResolver;
   /** W1-T15527: the review lane's reviewer spawn for the pre-open self-check; absent under the test runner. */
   readonly runImplementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
@@ -7770,7 +7770,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
     const openedHead = headProvenanceFields(worktreePath);
     log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...openedHead });
-    host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
+    await host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
     say(`PR: ${prUrl}`);
 
     // ── IRREVERSIBILITY SIGNAL (W1-T947, W1-T919 ruling): computed ONCE after the PR exists and reused at both arm-time gates,
