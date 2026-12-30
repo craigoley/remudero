@@ -235,6 +235,30 @@ print(json.dumps([attempt(args[0], "root"), attempt(args[2], "managed-remote"), 
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
+test("an alternates file that cannot be read holds every clone, and an idle worktree still retires", () => {
+  const fx = setup();
+  try {
+    const store = clone(fx, "Remudero/store");
+    touchActive(store);
+    const wt = join(fx.home, "Developer/agent-x/wt");
+    mkdirSync(join(wt, ".."), { recursive: true });
+    git(store, "worktree", "add", "--quiet", "-b", "agent-x", wt);
+    const lender = clone(fx, "Developer/agent-y/lender");
+    // iCloud evicts a file under Documents and the read then fails. A dangling link fails the same way.
+    const info = join(clone(fx, "Documents/agent/borrower"), ".git/objects/info");
+    mkdirSync(info, { recursive: true });
+    symlinkSync(join(fx.root, "evicted"), join(info, "alternates"));
+
+    const r = helper(fx);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    assert.match(r.stdout, /CENSUS-INCOMPLETE alternates-unreadable \(.+\) .*Documents\/agent\/borrower\/\.git\/objects\/info\n/);
+    assert.match(r.stdout, /RETIRED worktree .*\/home\/Developer\/agent-x\/wt\n/);
+    assert.equal(existsSync(wt), false, r.stdout);
+    assert.match(r.stdout, /HOLD lender-unverified .*\/home\/Developer\/agent-y\/lender\n/);
+    assert.equal(existsSync(lender), true, "the unread file may name this clone as its lender");
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
 test("home-wide discovery over a synthetic home of 24,000 folders stays fast and finds only managed checkouts", () => {
   const fx = setup();
   try {

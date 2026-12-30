@@ -559,7 +559,8 @@ def home_private(home):
 
 def borrower_census(home, seconds, extra=()):
     """Map lender git dir -> borrower git dirs for every alternates file in this home and in
-    `extra` folders. Returns None when the walk did not finish within its budget."""
+    `extra` folders. Returns None when the walk did not finish within its budget, or when an
+    alternates file could not be read (iCloud can evict one): its lender is then unknown."""
     deadline = time.monotonic() + seconds
     borrowers = {}
     for dirpath, dirs, files in (w for top in (home, *extra) for w in os.walk(top)):
@@ -570,8 +571,12 @@ def borrower_census(home, seconds, extra=()):
             dirs[:] = [d for d in dirs if d == "info"]
         if dirpath.endswith("/objects/info") and "alternates" in files:
             store = os.path.realpath(os.path.dirname(os.path.dirname(dirpath)))
-            with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
-                lines = alternates.readlines()
+            try:
+                with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
+                    lines = alternates.readlines()
+            except OSError as error:
+                say("CENSUS-INCOMPLETE", f"alternates-unreadable ({error.strerror})", dirpath)
+                return None
             for line in lines:
                 line = line.strip()
                 if line and not line.startswith("#"):
