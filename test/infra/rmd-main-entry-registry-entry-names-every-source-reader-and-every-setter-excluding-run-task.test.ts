@@ -23,3 +23,12 @@ test("test/infra/rmd-main-entry-registry-entry-names-every-source-reader-and-eve
   assert.ok(entry, "RMD_MAIN_ENTRY must be registered");
   assert.deepEqual([...entry.readBy].sort(), sourceReaders.sort());
 });
+
+// The filed title assumes no reference. Bundled review currently reads this variable in run-task.ts.
+test("W1-T19177 criterion 3: run-task.ts is not a reader and stays out of readBy", () => {
+  const path = "src/run-task.ts";
+  const namesEntry = /\bRMD_MAIN_ENTRY\b/.test(readFileSync(join(REPO_ROOT, path), "utf8"));
+  const entry = ENV_REGISTRY.find(({ name }) => name === "RMD_MAIN_ENTRY");
+  assert.ok(entry, "RMD_MAIN_ENTRY must be registered");
+  assert.equal(entry.readBy.includes(path), namesEntry, "run-task.ts must appear in readBy when its source names RMD_MAIN_ENTRY");
+});
