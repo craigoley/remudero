@@ -4094,6 +4094,39 @@ sweep_claude_fleet_store_temps() {
   done
 }
 
+# entrypoint.sh seeds the account through a home-level temp; an interrupted seed can leave it behind.
+sweep_claude_account_seed_temps() {
+  local summary_class=claude-account-seed-temps summary_path="$CLEAN_HOME"
+  local home="${CLEAN_HOME%/}" real f identity idle_status bytes temps=()
+  [ -d "$home" ] && [ ! -L "$home" ] || return 0
+  for f in "$home"/.claude.json.rmd-seed.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && temps+=("$f")
+  done
+  [ "${#temps[@]}" -gt 0 ] || return 0
+  real="$(cd -P -- "$home" 2>&1 && pwd -P)" || { log "KEEP $home: home path unreadable: read=$real (fail closed)"; return; }
+  snapshot_docker
+  snapshot_open
+  for f in "${temps[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    summary_path="$f"
+    keep_container_path "$f" && continue
+    if [ "$OPEN_OK" != 1 ]; then log "KEEP $f: $OPEN_FAILURE (fail closed)"; continue; fi
+    identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
+    if is_open "$f" || is_open "$real/${f##*/}" || is_open "/home/node/${f##*/}"; then
+      log "KEEP $f: held open by a process"; continue
+    fi
+    is_idle "$f"; idle_status=$?
+    case "$idle_status" in
+      0) ;;
+      1) log "KEEP $f: written within ${IDLE_MINUTES} min"; continue ;;
+      *) log "KEEP $f: activity probe failed (unknown)"; continue ;;
+    esac
+    bytes="$(du_bytes "$f")"
+    log "REMOVE $f: leftover Claude account seed idle ${IDLE_MINUTES} min"
+    act rm -f -- "$f" && tally "claude-account-seed-temps $home" "$bytes" "$f"
+  done
+}
+
 # Agent scratch roots (~/rmd-work): operators leave notes, logs, probe scripts and copied trees as
 # immediate children. A Git-holding child is the worktree sweep's to judge; any other child goes once
 # everything in it is idle and nothing holds it, unless it holds state, keys or coordination files.
@@ -4567,6 +4600,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   if [ -n "$CLAUDE_FLEET_OLDER_STORE" ]; then
     sweep_claude_fleet_store_temps "$CLAUDE_FLEET_OLDER_STORE" older
   fi
+  sweep_claude_account_seed_temps
   phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"

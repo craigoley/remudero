@@ -7619,8 +7619,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           head = healed.head;
           expectedHeadShaForPush = head;
           result = await preflight(head);
-          // W1-T19175: only a full pass shows the red test green again; a re-check that ran short of it keeps the refusal.
-          if (refusal.reason === "affected-suite-red" && (result.outcome === "skipped" || result.outcome === "partial")) {
+          // An unread re-check cannot clear a known red; affected tests also need their full suite run.
+          if (result.outcome === "skipped" || (refusal.reason === "affected-suite-red" && result.outcome === "partial")) {
             result = refusal;
           }
           // The acceptance run measured the commit the repair replaced.

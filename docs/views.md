@@ -168,6 +168,11 @@ reads no file and no SQLite.
   on average (`SHADOW_READY_HOURS`). Both ask for at least three times the view's daily requests in samples. A real difference
   starts both again. More than six hours with no matching sample (`SHADOW_HOURS_GAP_MS`) starts an unfinished count of hours
   again; a full one stays, because a ready view is no longer woken. Views judged page by page (`inbox`) use the daily rule only.
+  For per-project views (`now` and `agent`), every registered project with a committed page must earn its own daily or
+  hourly count. A quiet project remains required while its page is committed, and a newly committed project must earn
+  its count before the view can serve in `auto`. A real difference resets every project's count. If the committed page
+  list cannot be read, readiness is refused. Aggregate counts saved by earlier builds cannot qualify a project.
+  After a serve restart, a saved ready verdict stands only if it covered every page that the registered projects have now.
 - **GitHub fetcher (Phase 1 cutover).** `"github"?: "serve"|"worker"` in the same file picks who keeps
   serve's GitHub gateway warm. Absent or `serve`, serve does. `worker` hands the keep-warm to the
   read-model worker only while its thread is heard from and holds the core lease; otherwise serve's

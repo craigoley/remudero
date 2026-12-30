@@ -23863,11 +23863,14 @@ export function fixRungStalledWithoutNewHead(lines: Array<Record<string, unknown
 }
 
 /** W1-T10339 — the rung's end as `fixRungStalledWithoutNewHead` reads it, plus the `fix.stood_down` row that ended it
- *  (absent when any other row ended it, or a later dispatch, review or resolution superseded it). */
-function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | undefined):
+ *  (absent when any other row ended it, or a later dispatch, review or resolution superseded it).
+ *  W1-T19858: `scopeAnswered` says the task record changed since a conflict round asked for more files; that request,
+ *  while it is the rung's newest end and no later dispatch started a round, has then ended the rung. */
+function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | undefined, scopeAnswered = false):
   { stalled: boolean; standDown?: Record<string, unknown> } {
   if (!taskId) return { stalled: false };
   let stalled = false;
+  let scopeAsked = false;
   let standDown: Record<string, unknown> | undefined;
   let dispatched = false;
   let silentEndHead: unknown;
@@ -23878,9 +23881,11 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
     if (line.task_id !== taskId) continue;
     if (line.step === "fix.dispatch" || line.step === "fix.review" || line.step === "fix.resolved" ||
         line.step === "fix.ci_not_green" || line.step === "fix.commit_refused") standDown = undefined;
+    if (line.step === "fix.done") scopeAsked = line.fix_outcome === "NEEDS_SCOPE";
     if (line.step === "fix.dispatch") {
       dispatched = true;
       stalled = false;
+      scopeAsked = false;
       awaitingAmendment = undefined;
       // A review round may still be followed by its review; these two modes leave nothing behind a round that pushed nothing.
       silentEndHead = line.mode === "ci-log" || line.mode === "merge-conflict" ? line.head_sha : undefined;
@@ -23929,6 +23934,7 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
     line.step === PR_TERMINAL_STEP && (line.state === "merged" || line.state === "closed") && Number(line.pr_number) === awaitingAmendment)) {
     return { stalled: true };
   }
+  if (scopeAnswered && scopeAsked) stalled = true;
   // W1-T1210: no owning `fix.dispatch` row at all ⇒ treated as stalled — see the doc above.
   return { stalled: stalled || !dispatched, ...(stalled && standDown ? { standDown } : {}) };
 }
@@ -24253,6 +24259,7 @@ export function fixSeedRead(
   pr: Pick<OpenPrView, "prNumber" | "headSha" | "taskId">,
   runId: string,
   current?: FixRungInputs,
+  scopeAnswered = false,
 ): FixSeedRead | undefined {
   const taskId = fixLedgerTaskIdFor(pr) ?? reviewLedgerKeyFor(undefined, pr.prNumber);
   const disposed = (line: Record<string, unknown>) => line.step === "sweep.disposed" && line.pr_number === pr.prNumber;
@@ -24313,7 +24320,7 @@ export function fixSeedRead(
     if (seed.runId !== undefined && seed.runId !== runId) return { kind: "orphaned", seed };
     return { kind: fixRungStalledWithoutNewHead([...lines], taskId) ? "ended" : "live", seed };
   }
-  const end = earlyStandDown === undefined ? readFixRungEnd(window, taskId) : { stalled: true, standDown: earlyStandDown };
+  const end = earlyStandDown === undefined ? readFixRungEnd(window, taskId, scopeAnswered) : { stalled: true, standDown: earlyStandDown };
   if (end.stalled) {
     const standDown = end.standDown;
     if (standDown !== undefined && atHead(standDown)) {
@@ -30421,6 +30428,15 @@ async function runSweepPinned(
     if (read === undefined) amendmentMergeReads.set(url, read = deps.readAmendmentMergedAt!(url));
     return read;
   };
+  // W1-T19858: the newest round at this head asked for more files, it names the record it read, and the record read now differs.
+  const conflictScopeRequestAnswered = (pr: OpenPrView): boolean => {
+    const taskId = fixLedgerTaskIdFor(pr);
+    if (pr.taskId === undefined || priorRoundRuling(ledgerLines, taskId, pr.headSha) !== "NEEDS_SCOPE") return false;
+    const asked = ledgerLines.findLast(row => row.step === "fix.done" && row.task_id === taskId && row.head_sha === pr.headSha);
+    if (typeof asked?.contract_revision !== "string") return false;
+    const current = readWitnessContractRevision(pr.taskId);
+    return current !== undefined && current !== asked.contract_revision;
+  };
   const readSweepPriorRoundHold = async (pr: OpenPrView) => {
     if (priorRoundHistory === undefined) {
       const archived = deps.readLedger === undefined ? await readRepairArchive() : undefined;
@@ -34069,7 +34085,9 @@ async function runSweepPinned(
         const metadataRed = disposition === "blocked-fixable" && metadataOnlyRed(pr) !== undefined &&
           !metadataRedRuledOut(ledgerLines, pr);
         // W1-T9999: the seed's own rung decides, never an earlier rung's; an earlier run's seed with no rung row is settled.
-        const seedRead = dispatchedThisHead ? fixSeedRead(ledgerLines, pr, deps.runId) : undefined;
+        // W1-T19858: a conflict round that asked for more files has ended once the record it read is no longer the task's.
+        const scopeAnswered = dispatchedThisHead && disposition === "conflicted" && conflictScopeRequestAnswered(pr);
+        const seedRead = dispatchedThisHead ? fixSeedRead(ledgerLines, pr, deps.runId, undefined, scopeAnswered) : undefined;
         // W1-T13953: the round that asked the design question read the old record, so it is not this amendment's conflict round.
         alreadyDone = designAmendmentRound?.dispatched === false || terminalDesignHold?.amended === true || terminalDesignHold?.mainAdoption === true || designReleasedByBody || opsAmendmentRepair || metadataRed || emptyDiffReviewFailure(pr)
           ? false

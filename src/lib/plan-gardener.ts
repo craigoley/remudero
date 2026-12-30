@@ -60,6 +60,8 @@ export interface PlanOpsCatalog {
   shards: Map<string, string>;
   /** Record path → the bytes read at the pin, which an ops edit is made on. */
   sources: Map<string, string>;
+  /** Record path → the catalog binding’s blob at the same pin as the source bytes. */
+  blobs?: ReadonlyMap<string, string>;
   /** W1-T16794: the ops repository's name, as an ops-repo task's `repo:` names it. */
   repo?: string;
   /** W1-T16794: task id → the newest commit reachable from the pin that carries its Remudero-Task trailer and changes a
@@ -217,6 +219,7 @@ export function planInventory(
   return {
     open, all, shards: planShards(repoRoot),
     ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources,
+      ...(ops.blobs === undefined ? {} : { blobs: ops.blobs }),
       ...(ops.repo === undefined ? {} : { repo: ops.repo }), ...(ops.landed === undefined ? {} : { landed: ops.landed }) } } : {}),
     ...(opsRead.outcome === "unavailable" || reserved === "unreadable" || upstreamIds === undefined
       ? {} : { known: new Set([...all.map((t) => t.id), ...upstreamIds, ...reserved]) }),
@@ -534,6 +537,7 @@ export function opsLandingInputs(ops: PlanOpsCatalog, actions: readonly PlanGard
     if (rel === undefined || content === undefined) continue;
     inputs.push({
       relPath: rel, content,
+      ...(ops.blobs?.has(rel) ? { baseBlob: ops.blobs.get(rel)! } : {}),
       claim: `the gardener's ${a.class} of ${a.target} is written in its record`,
       proof: planGardenProof(a, rel),
     });
@@ -836,7 +840,9 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     } catch (error) {
       o.log("plan.ops_trailers_unreadable", { error: String((error as Error)?.message ?? error) });
     }
-    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources, repo: destination.repo, ...(landed ? { landed } : {}) };
+    const shardDir = relative(destination.checkoutDir, join(resolveRepoLayout(destination.checkoutDir).planDir, "tasks.d"));
+    const blobs = new Map(Object.entries(snapshot.binding.shardBlobs).map(([name, blob]) => [join(shardDir, name), blob]));
+    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources, blobs, repo: destination.repo, ...(landed ? { landed } : {}) };
   };
   const land = (inputs: readonly TaskFileInput[], pin: string): void => {
     const destination = planDestinationRepository(o.stateDir);

@@ -7,7 +7,11 @@
 # after the next freshness restart, with no image and no recycle.
 # Why: docs/forensics/entrypoint.md#the-second-stage.
 
-log "restart throttle: a NON-ZERO exit will sleep ${RESTART_THROTTLE_S}s before exiting, so docker restarts at that rate"
+if [ "$supervise_daemon" -eq 1 ]; then
+  log "daemon restart throttle: up to ${RESTART_THROTTLE_S}s, based on recent lifetimes"
+else
+  log "restart throttle: a NON-ZERO exit will sleep ${RESTART_THROTTLE_S}s before exiting, so docker restarts at that rate"
+fi
 
 # Duplicated from `DAEMON_EXIT_STALE` (src/lib/daemon.ts) — this script runs before any node
 # process exists, so it cannot import the constant. test/entrypoint-boot.test.ts greps both this
@@ -380,6 +384,126 @@ DAEMON_EXIT_EVIDENCE
   then log "could not persist daemon exit evidence (exit $code)"; fi
 }
 
+throttle_daemon_crash() {
+  local decision tier recent_crashes sleep_s reason
+  if ! decision="$(node --input-type=commonjs - "$CONFIG_ROOT/state/ledger.ndjson" "$1" "$RESTART_THROTTLE_S" <<'DAEMON_CRASH_THROTTLE'
+const fs = require('node:fs');
+const { dirname, join } = require('node:path');
+const { gunzipSync } = require('node:zlib');
+const [ledger, runId, configured] = process.argv.slice(2);
+const cap = Number(configured);
+const now = Date.now();
+// Start at the smallest exact halving of the cap that still buys at least a second.
+const topTier = cap > 0 ? Math.floor(Math.log2(cap)) + 1 : 0;
+
+function readHistory() {
+  const boots = new Map();
+  const shortCrashes = new Set();
+  // Read the live tail first and then the newest rotations, within the ledger's 64 MiB archive read budget.
+  let remaining = 64 * 1024 * 1024;
+  function read(source) {
+    const fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw new Error('crash history is not a regular file');
+      const compressed = source.endsWith('.gz');
+      if (compressed && stat.size > remaining) return false;
+      const bytes = Buffer.alloc(Math.min(stat.size, remaining));
+      const offset = stat.size - bytes.length;
+      if (fs.readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) {
+        throw new Error('crash history changed during read');
+      }
+      const data = compressed ? gunzipSync(bytes, { maxOutputLength: remaining }) : bytes;
+      remaining -= data.length;
+      const lines = data.toString('utf8').split('\n');
+      // A byte tail can start partway through a record.
+      for (let index = offset > 0 ? 1 : 0; index < lines.length; index++) {
+        const line = lines[index];
+        if (!/"step"\s*:\s*"daemon\.(?:boot|crash_throttle)"/.test(line)) continue;
+        const row = JSON.parse(line);
+        if (row.task_id !== 'DAEMON' || typeof row.run_id !== 'string') continue;
+        const at = Date.parse(row.ts);
+        if (!Number.isFinite(at)) throw new Error('invalid daemon timestamp');
+        if (at > now) continue;
+        if (row.step === 'daemon.boot') boots.set(row.run_id, at);
+        if (row.step === 'daemon.crash_throttle' && row.reason === 'short_lifetime') shortCrashes.add(row.run_id);
+      }
+      return remaining > 0 && boots.size <= topTier;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  if (read(ledger)) {
+    const dir = dirname(ledger);
+    const archives = fs.readdirSync(dir)
+      .filter((name) => /^ledger\.\d{4}-\d{2}-\d{2}T[^/]*\.ndjson(?:\.gz)?$/.test(name)).sort();
+    // Compaction groups rows by UTC day. Include the first cut after the boot day for a rotation spanning midnight.
+    const currentBoot = boots.get(runId);
+    const bootDay = currentBoot === undefined ? undefined : new Date(currentBoot).toISOString().slice(0, 10);
+    const crossing = bootDay === undefined ? -1 : archives.findIndex((name) => name.split('T', 1)[0] > `ledger.${bootDay}`);
+    for (let i = crossing < 0 ? archives.length - 1 : crossing; i >= 0; i--) {
+      if (!read(join(dir, archives[i]))) break;
+    }
+  }
+  const ordered = [...boots].sort((a, b) => b[1] - a[1]);
+  return { boots: ordered.slice(0, topTier + 1), shortCrashes };
+}
+
+let tier = topTier, recentCrashes = null, sleep = cap, reason = 'disabled';
+if (cap > 0) {
+  reason = 'insufficient_history';
+  try {
+    const { boots, shortCrashes } = readHistory();
+    if (boots.length > 1 && boots[0][0] === runId) {
+      const lifetimes = boots.slice(1).map((boot, i) => boots[i][1] - boot[1]).sort((a, b) => a - b);
+      const middle = Math.floor(lifetimes.length / 2);
+      const median = (lifetimes[middle] + lifetimes[Math.floor((lifetimes.length - 1) / 2)]) / 2;
+      recentCrashes = 0;
+      if (now - boots[0][1] > median) {
+        tier = 0;
+        sleep = 0;
+        reason = 'isolated';
+      } else {
+        recentCrashes = 1;
+        for (const [id] of boots.slice(1)) {
+          // A prior decision proves the run crashed and was short against the baseline at its exit.
+          if (!shortCrashes.has(id)) break;
+          recentCrashes++;
+        }
+        tier = Math.min(recentCrashes, topTier);
+        sleep = cap / 2 ** (topTier - tier);
+        reason = 'short_lifetime';
+      }
+    }
+  } catch (error) {
+    console.error(`rmd-entrypoint: could not read daemon crash history (${error.message})`);
+    reason = 'unreadable_history';
+  }
+}
+const step = 'daemon.crash_throttle';
+try {
+  fs.appendFileSync(ledger, JSON.stringify({
+    ts: new Date(now).toISOString(), run_id: runId, task_id: 'DAEMON', step,
+    tier, recent_crashes: recentCrashes, sleep_s: sleep, reason,
+  }) + '\n');
+} catch (error) {
+  console.error(`rmd-entrypoint: could not persist ${step} (${error.message})`);
+}
+console.log(`${tier} ${recentCrashes} ${sleep} ${reason}`);
+DAEMON_CRASH_THROTTLE
+)"; then
+    decision="top null $RESTART_THROTTLE_S decision_failed"
+  fi
+  read -r tier recent_crashes sleep_s reason <<< "$decision"
+  local fields="tier=$tier recent_crashes=$recent_crashes sleep_s=$sleep_s reason=$reason"
+  if [ "$sleep_s" = 0 ] && [ "$reason" != disabled ]; then
+    log "exited $2 — handing off immediately ($fields)"
+  else
+    log "exited $2 — sleeping ${sleep_s}s before exiting ($fields)"
+    sleep "$sleep_s"
+  fi
+}
+
 freshness_restarts=0
 blocked_restarts=0
 environmental_restarts=0
@@ -392,6 +516,7 @@ while :; do
   rc=0
   child_rc=""
   signal_forwarded=""
+  crash_run_id=""
   # Establish the observation boundary BEFORE Node can decide to sleep. A control or human
   # approval arriving after that decision but before exit 78 must be newer than this marker.
   if [ "${RMD_IDLE_STARVED_SUPERVISED:-}" = "1" ]; then
@@ -402,6 +527,7 @@ while :; do
   SUPERVISE_DAEMON_STARTED=1
   if [ "$supervise_daemon" -eq 1 ]; then
     export REMUDERO_RUN_ID="DAEMON-$(date +%s%3N)-$$"
+    crash_run_id="$REMUDERO_RUN_ID"
     mkdir -p "$CONFIG_ROOT/state"
     heap_line_path="$CONFIG_ROOT/state/.daemon-heap-line-$$"
     : > "$heap_line_path"
@@ -490,6 +616,7 @@ async function forwardLine(line) {
     rm -f -- "$HANDOFF_DIR/successor.pid"
     successor_run="${successor#* }"
     successor="${successor%% *}"
+    crash_run_id="$successor_run"
     log "exited $rc (handed off) — watching successor pid $successor${successor_run:+ ($successor_run)} instead of starting a daemon"
     # A stop the exiting daemon already took is owed to the successor, which now holds the run.
     if [ -n "$signal_forwarded" ]; then
@@ -625,7 +752,11 @@ async function forwardLine(line) {
   if [ "$rc" -eq "$DAEMON_EXIT_ENVIRONMENTAL" ]; then
     log "exited $rc (environmental) — but ${ENVIRONMENTAL_RESTART_MAX} in-container restarts are already spent, so this one goes to docker's count"
   fi
-  log "exited $rc — sleeping ${RESTART_THROTTLE_S}s before exiting so the restart is rate-limited, not just counted"
-  sleep "$RESTART_THROTTLE_S"
+  if [ "$supervise_daemon" -eq 1 ]; then
+    throttle_daemon_crash "$crash_run_id" "$rc"
+  else
+    log "exited $rc — sleeping ${RESTART_THROTTLE_S}s before exiting so the restart is rate-limited, not just counted"
+    sleep "$RESTART_THROTTLE_S"
+  fi
   exit "$rc"
 done

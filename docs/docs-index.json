@@ -260,6 +260,12 @@
       "grepHint": "Sticky reviewer history: pattern and memo-version audit"
     },
     {
+      "path": "docs/audits/review-claim-ending-rows.md",
+      "title": "Review claims that throw before an ending row",
+      "summary": "A successful GitHub pending post can outlive a rejected claim call: ownership reaches the review callers only after the claim's ledger appends finish.",
+      "grepHint": "Review claims that throw before an ending row"
+    },
+    {
       "path": "docs/audits/reviewer-calibration-surface.md",
       "title": "Reviewer known-answer calibration, divergence incidents and refusal",
       "summary": "Production paths from historical verdict outcomes to frozen reviewer cases, model divergence incidents and code-PR review eligibility.",
@@ -882,6 +888,12 @@
       "title": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671",
       "summary": "The three PRs had different repairs; the inspected `Analyze (actions)` reds were cancelled jobs,",
       "grepHint": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671"
+    },
+    {
+      "path": "docs/forensics/foreign-namespace-test-slot-owner-native-verification.md",
+      "title": "Foreign-namespace test-slot owner native verification",
+      "summary": "Recorded 2026-12-30 UTC against checkout",
+      "grepHint": "Foreign-namespace test-slot owner native verification"
     },
     {
       "path": "docs/forensics/foreign-task-quiet-admission.md",

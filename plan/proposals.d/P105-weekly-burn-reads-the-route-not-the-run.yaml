@@ -1,0 +1,21 @@
+# P105 — minted by R162 (RETRO-1798592151776). Highest prior id was P104 across the records and the MASTER-PLAN index.
+# aggregateWeeklyBurnByModelClass (src/lib/retro.ts) sets each run's model with resolveMountForClass(mounts, type, risk,
+# class).mount.model: the model today's mount table would route that run to. It never reads the model the run used, and
+# RunSummary has no field for it. When a lane runs on another provider, the table still prints the Claude route.
+# R162 evidence, one gather: the burn table prints opus 99 runs and sonnet 81, with 20 unresolved and no GPT row. G-17's
+# table covers the whole of that week and reads the model from the ledger rows: of 301 implement verdict rows, 284 name a
+# GPT model (gpt-6.1-sol x151, gpt-6.2-sol x132, gpt-6-luna x1), 16 name a Claude model and 1 is unattributed.
+# Why it matters: the table's stated objective is weekly-limit burn per model class. It charges Claude's weekly limit for
+# turns GPT ran, and editing a mount row would restate a week that has already happened.
+# Remedy: carry the model from the run's own rows into RunSummary (runModelIndex in the same file already joins it for
+# G-17), group burn by that, and print a run with no recorded model as unattributed instead of falling back to its route.
+# Distinct from P53 (a share cut on a key most rows do not carry): 300 of the 301 implement rows resolve a model here.
+# Distinct from P72 (a column with no stated input coverage): full coverage would not help, because the input is the
+# configuration, not the run.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P105
+title: 'The weekly-burn table names the model the mount table would route, not the model that ran'
+status: open
+falsifier: 'grep: observedRunModel in src/lib/retro.ts'
+source: 'R162 mint'

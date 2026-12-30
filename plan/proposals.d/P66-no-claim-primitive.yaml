@@ -3,6 +3,9 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # A dispatch-claim module now exists; whether hand-branch lanes take a claim is unverified.
+# R162: four tasks were worked by a recorded run and by a second branch no recorded run owns, whose PR merged each time: W1-T19909
+# #25394, W1-T19948 #25460, W1-T19952 #25476 and W1-T19954 #25496. By branch epoch the run started second on the first three
+# (5, 29 and 72 minutes later). On W1-T19954 the run started first (21:06Z) and opened #25472; the second branch dates from 23:23Z.
 id: P66
 title: 'Two authoring lanes draw from one board with no claim primitive, so one task id is worked twice'
 status: open

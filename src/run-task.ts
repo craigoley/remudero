@@ -172,7 +172,7 @@ import {
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
-import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
+import { DEFAULT_WORKER_QUIET_FLOOR_MS, recordLocalPrBaseDistance } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
 export { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import {
@@ -249,7 +249,7 @@ import {
 } from "./lib/doctor.js";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { boundChildByLoopTime, LoopBoundedChildTimeout, type LoopBound } from "./lib/loop-bounded-child.js";
-import { bootSpawnHelper, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
+import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
@@ -29007,7 +29007,8 @@ export async function serveCommand(
   const githubEventWakeSecret = readGithubWebhookSecret(resolveGithubWebhookSecretFilePath(undefined));
 
   // W1-T13664: serve's own helper, started while this process is small, so its child spawns fork the helper's heap.
-  const spawnHelper = bootSpawnHelper(log, process.env, "serve.spawn_helper");
+  const spawnWindow = createRoutedSpawnWindow(log);
+  const spawnHelper = bootSpawnHelper(spawnWindow.note, process.env, "serve.spawn_helper");
   if (boardPlanReadFailure) log("serve.board_plan_unreadable", { reason: boardPlanReadFailure });
 
   // W1-T2568 + W1-T152: SEAMED AND NON-FATAL, and it sits below `log` so a degraded read is
@@ -29223,7 +29224,7 @@ export async function serveCommand(
       for (const listener of realRequestListeners) listener(req, res);
     }));
   }
-  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); });
+  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); spawnWindow.stop(); });
   const precomputeBoard = async (): Promise<void> => {
     if (!buildInitialBoardSnapshot) return;
     log("serve.board_precompute_started", {});
@@ -29300,7 +29301,7 @@ export async function serveCommand(
     console.error(`### rmd serve — failed to listen on ${hosts.join(", ")}:${port}: ${(e as Error).message}`);
     log("serve.bind_failed", { hosts, port, error: (e as Error).message });
     for (const m of mirrors) m.close();
-    stopBootedSpawnHelper(spawnHelper);
+    stopBootedSpawnHelper(spawnHelper); spawnWindow.stop();
     return 1;
   }
 
@@ -29328,6 +29329,7 @@ export async function serveCommand(
   await new Promise<void>((resolve) => {
     const shutdown = () => {
       log("serve.stop", {});
+      spawnWindow.stop();
       // W1-T13238: a stopped serve must not stay the port an Inbox CLI dials first.
       try {
         retractLocalServePort(config.root, port);
@@ -44152,8 +44154,22 @@ function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: Read
   });
 }
 
+async function ledgerRunPrBaseDistance(
+  worktreePath: string,
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  log: RunTaskContext["log"],
+  say: RunTaskContext["say"],
+): Promise<void> {
+  await recordLocalPrBaseDistance(worktreePath, pr, (step, fields) => {
+    log(step, fields);
+    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${fields.behind} commit(s)`);
+    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${fields.error}`);
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    ledgerRunPrBaseDistance,
     papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },

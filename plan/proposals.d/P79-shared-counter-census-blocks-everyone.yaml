@@ -10,6 +10,8 @@
 # the base is green. The test they cite injects its own NOW, so the clock-reading fixture is not yet located.
 # R159: W1-T9054 (#25166) asks for scope over the failing tests' timing setup so their landing assertions can run after the
 # six-hour window: a wall-clock fixture again.
+# R162: W1-T19914 (#25495) reports a heartbeat fixture's raw counter failing at the eight-day clock shift, and W1-T19826 (#25425) a
+# warm-typecheck headroom test that fails under instrumented coverage load and passes on the plain retry.
 id: P79
 title: 'A required check fed by the wall clock or a shared counter goes red for every PR and none may clear it'
 status: open

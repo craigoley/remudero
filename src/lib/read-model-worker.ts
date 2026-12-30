@@ -1304,6 +1304,24 @@ function fileIno(path: string): string | undefined {
   }
 }
 
+function registeredProjectPages(keys: readonly string[], registered: ReadonlySet<string>): Map<string, string> {
+  const pages = new Map<string, string>();
+  for (const key of keys) {
+    const instances = new URLSearchParams(key).getAll("instance");
+    if (instances.length !== 1 || !instances[0]) throw new Error(`committed page ${key} has no unique project`);
+    if (registered.has(instances[0])) pages.set(key, instances[0]);
+  }
+  return pages;
+}
+
+/** The status body as serve publishes it: the page lists behind per-project verdicts are the worker's own evidence. The ETag still covers them. */
+function withoutProjectPages(entry: ReadModelBodyEntry): ReadModelBodyEntry {
+  if (entry.view !== READ_MODEL_STATUS_VIEW) return entry;
+  const data = entry.body.data as { shadow?: ShadowReadiness[] } | null | undefined;
+  if (data?.shadow === undefined || data.shadow.every(row => row.projectPages === undefined)) return entry;
+  return { ...entry, body: { ...entry.body, data: { ...data, shadow: data.shadow.map(({ projectPages: _pages, ...row }) => row) } } };
+}
+
 /** The worker's per-tick work, runnable in any thread. Every instance fails and backs off alone. */
 export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTicker {
   const clock = opts.clock ?? systemClock;
@@ -1356,6 +1374,13 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     checkAfter: 0,
     checkPending: false,
   }));
+  const registered = new Set(opts.instances.map(instance => instance.name));
+  const projectPages = Object.fromEntries(views.filter(view => view.perInstance).map(({ name }) => [name, () => {
+    const db = slots[0]?.db;
+    if (!db) throw new Error("home view store is unavailable");
+    const keys = db.prepare("SELECT key FROM view_body WHERE view = ?").all(name).map(row => String(row.key));
+    return registeredProjectPages(keys, registered);
+  }]));
   const units = views.flatMap((view): ViewUnit[] => (view.perInstance ? slots.map((slot) => ({ view, slot, dueAt: 0 })) : [{ view, dueAt: 0 }]));
   let lastSolo = false;
   const lastEtag = new Map<string, string>();
@@ -1820,7 +1845,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     if (comparator?.db !== home.db) {
       const store = fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications);
       comparator = { db: home.db, shadow: createViewShadow({
-        clock, log, qualifications,
+        clock, log, qualifications, projectPages,
         // Retry only persistence: comparing again would count the same sample and requests twice.
         store: { ...store, save: (...args) => retryBusy(() => store.save(...args)) },
         ...(inboxPopulations ? { populations: inboxPopulations, populationViews: [INBOX_VIEW_NAME] } : {}),
@@ -2408,7 +2433,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   function readViewReadiness(home: ReadModelDb, now: number): ShadowReadiness[] | undefined {
     if (comparator?.db === home && slots[0]?.lease !== undefined) return comparator.shadow.readiness();
     try {
-      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined);
+      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined, projectPages);
       shadowReadError = undefined;
       return readiness;
     } catch (error) {
@@ -3848,7 +3873,35 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   let switches = DEFAULT_READ_MODEL_SWITCHES;
   let at: number | undefined;
   const home = opts.instances[0]?.name ?? "core";
-  const warm = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+  const registered = new Set(opts.instances.map(instance => instance.name));
+  const loadWarmBodies = (): ReturnType<typeof loadCommittedViewBodies> => {
+    const loaded = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+    const status = loaded.bodies.find(entry => entry.view === READ_MODEL_STATUS_VIEW);
+    if (!status) return loaded;
+    const data = status.body.data as { shadow?: ShadowReadiness[] } | undefined;
+    let changed = false;
+    for (const readiness of data?.shadow ?? []) {
+      // A ready row with no page list predates per-project counts. An agent row of another generation is refused by shownReadiness.
+      const perProject = readiness.projectPages !== undefined || readiness.view === NOW_VIEW_NAME
+        || (readiness.view === AGENT_VIEW_NAME && readiness.qualificationGeneration === AGENT_QUALIFICATION_GENERATION);
+      if (!readiness.ready || !perProject) continue;
+      try {
+        const keys = loaded.bodies.filter(entry => entry.view === readiness.view).map(entry => entry.key);
+        const counted = new Set(readiness.projectPages ?? []);
+        const current = [...registeredProjectPages(keys, registered).keys()];
+        if (current.length > 0 && current.every(key => counted.has(key))) continue;
+        readiness.reason = "committed project pages need current per-project shadow counts";
+      } catch (error) {
+        const reason = `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}`;
+        readiness.reason = reason;
+      }
+      readiness.ready = false;
+      changed = true;
+    }
+    if (changed) status.etag = viewEtag(status.view, status.version, status.body.stale, data);
+    return { ...loaded, bodies: loaded.bodies.map(withoutProjectPages) };
+  };
+  const warm = loadWarmBodies();
   const inboxOwner = opts.instances[0];
   const inboxScope = inboxOwner?.name && inboxOwner.repo && /^[^/\s]+\/[^/\s]+$/.test(inboxOwner.repo) ? { instance: inboxOwner.name, repository: inboxOwner.repo } : undefined;
   const inboxIdentityFrom = (snapshot: typeof warm): string => inboxScope && snapshot.inboxPopulation?.scope.instance === inboxScope.instance && snapshot.inboxPopulation.scope.repository === inboxScope.repository
@@ -4099,9 +4152,10 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
         opts.log?.("read_model.qualification_unknown", { view: INBOX_VIEW_NAME, reason: matches ? "population message arrived without its complete page batch" : "population message does not match configured scope or generation" });
       }
     } else if (msg.type === "body") {
-      bodies.set(readModelBodyKey(msg.entry.view, msg.entry.key), msg.entry);
-      posted.add(readModelBodyKey(msg.entry.view, msg.entry.key));
-      for (const listener of bodyListeners) listener(msg.entry);
+      const entry = withoutProjectPages(msg.entry);
+      bodies.set(readModelBodyKey(entry.view, entry.key), entry);
+      posted.add(readModelBodyKey(entry.view, entry.key));
+      for (const listener of bodyListeners) listener(entry);
     } else if (msg.type === "log") opts.log?.(msg.step, msg.extra);
     else if (msg.type === "drop") forget(readModelBodyKey(msg.view, msg.key)); else if (msg.type === "sources") {
       for (const source of msg.sources) sourceClocks.set(source.name, source);
@@ -4248,7 +4302,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       return carried.length > 0 ? carried : [{ name: CARRIED_BODY_SOURCE, asOf: null, state: "stale", phase: "warming", reason: CARRIED_BODY_REASON }];
     },
     reload: () => {
-      const again = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+      const again = loadWarmBodies();
       inboxQualification = inboxIdentityFrom(again);
       inboxQualificationSnapshot = inboxQualification === INBOX_QUALIFICATION_PENDING ? undefined : again.inboxPopulation?.snapshotKey;
       committedAt = committedTickTimes(opts.stateDir, opts.instances);

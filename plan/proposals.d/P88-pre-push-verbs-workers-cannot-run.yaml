@@ -30,6 +30,9 @@
 # could not run the census precheck or either ratchet; W1-T10374 and W1-T10735 could not finish typecheck or loopback suites.
 # R161: W1-T11977 (#25353) twice could not run a suite that needs localhost, and W1-T18480 (#25393) had no harness
 # census checks.
+# R162: fix rounds on W1-T19826 (#25425), W1-T19864 (#25443), W1-T19854 (#25463), W1-T10767 (#25458) and W1-T19655 (#25452) could
+# not run their tests because the checkout had no `tsx` or linked dependencies; W1-T19922 (#25455) and W1-T19902 (#25478)
+# lacked localhost.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

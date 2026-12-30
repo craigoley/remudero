@@ -3578,7 +3578,8 @@ components:
           enum: [acted, false_positive, duplicate, snoozed_until]
         snoozedUntil:
           type: string
-          description: Required exactly when disposition is snoozed_until.
+          format: date-time
+          description: Required exactly when disposition is snoozed_until. Must be an RFC 3339 UTC instant after the request time.
 
     MarkEscalationHandledResult:
       type: object
@@ -13071,6 +13072,16 @@ components:
             decisionsMore:
               type: integer
               description: How many open decisions past the cap `decisions` leaves out.
+            snoozed:
+              type: array
+              description: Open escalations held until their snooze expires or a new escalation occurs.
+              items:
+                type: object
+                required: [taskId, issueUrl, snoozedUntil]
+                properties:
+                  taskId: {type: string}
+                  issueUrl: {type: string, format: uri}
+                  snoozedUntil: {type: string, format: date-time}
             humanGates:
               description: Optional, uncapped source-qualified decision projection; preserves version-3 consumers.
               $ref: "#/components/schemas/HumanGateProjection"
