@@ -458,6 +458,7 @@ export async function readExpectationRewriteRefusal(
           try {
             return source === undefined ? [] : expectationsOf(source, file, mode);
           } catch (cause) {
+            // Preserve the parser failure in the unread detail for a fail-closed refusal.
             unread(`${path}: ${String(cause)}`, { cause, path, side, start });
             return undefined;
           }
