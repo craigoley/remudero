@@ -1533,6 +1533,11 @@ retro:
     origin: "lifted:src/lib/retro.ts:2304 (DEFAULT_RETRO_DAYS_THRESHOLD)"
     min: 1
     max: 90
+  planHealthQuietAgeDays:
+    value: 30
+    origin: "lifted:src/lib/policy.ts:9 (DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS)"
+    min: 1
+    max: 365
 
 # The daemon's headroom ceiling curve (src/lib/daemon.ts's `buildDefaultHeadroomPolicy`):
 # at/under 24h-to-window-reset the ceiling is 100% (no reason to hold back headroom that
