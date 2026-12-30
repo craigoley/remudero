@@ -423,7 +423,7 @@ export function backlogOpsLandingInputs(ops: PlanOpsCatalog, actions: readonly B
     const source = rel === undefined ? undefined : ops.sources.get(rel);
     const content = source === undefined ? undefined : backlogEdit(source, rel!, action, now);
     if (content === undefined) continue;
-    inputs.push({ relPath: rel!, content, claim: `${action.target} carries the proposed backlog decision`, proof: backlogProof(action, rel!) });
+    inputs.push({ relPath: rel!, content, ...(ops.blobs?.has(rel!) ? { baseBlob: ops.blobs.get(rel!)! } : {}), claim: `${action.target} carries the proposed backlog decision`, proof: backlogProof(action, rel!) });
   }
   return inputs;
 }

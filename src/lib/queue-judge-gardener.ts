@@ -1153,7 +1153,7 @@ export function queueJudgeOpsLandingInputs(
     const text = rel === undefined ? undefined : ops.sources.get(rel);
     if (rel === undefined || text === undefined) return [];
     const content = queueJudgeEdit(text, action, now, () => noop(action, rel));
-    return content === undefined ? [] : [{ action, input: { relPath: rel, content, claim: landedClaim(action), proof: landedProof(action, rel, now) } }];
+    return content === undefined ? [] : [{ action, input: { relPath: rel, content, ...(ops.blobs?.has(rel) ? { baseBlob: ops.blobs.get(rel)! } : {}), claim: landedClaim(action), proof: landedProof(action, rel, now) } }];
   });
 }
 
