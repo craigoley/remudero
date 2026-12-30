@@ -70,11 +70,27 @@ test("W1-T13764 criterion 2: a configured unreadable overlay refuses instead of 
   const { root, core, overlay, pointer } = fixture(t);
   writeFileSync(managedReposPath(core), '{"repos":["stale/core"]}');
   pointer();
+  mkdirSync(managedReposPath(overlay));
   assert.throws(() => loadManagedRepos(core), error => error instanceof ManagedReposError && error.message.includes("overlay_managed_repos_unreadable"));
   await assert.rejects(() => pollManaged(core, root), ManagedReposError);
-  mkdirSync(managedReposPath(overlay));
   assert.throws(() => repoSummarySync({ root: core }, Date.now()), ManagedReposError);
   assert.equal(knownPlanRepos(core), undefined);
+});
+
+test("a missing overlay checkout or managed list falls back to the core copy", t => {
+  const { root, core, pointer } = fixture(t);
+  const coreList = JSON.stringify({ repos: ["owner/core"] });
+  writeFileSync(managedReposPath(core), coreList);
+  pointer();
+  assert.deepEqual(loadManagedRepos(core), [{ owner: "owner", repo: "core" }]);
+
+  // The configured repository's checkout does not exist.
+  rmSync(join(root, "repos", "home"), { recursive: true, force: true });
+  assert.deepEqual(loadManagedRepos(core), [{ owner: "owner", repo: "core" }]);
+
+  // The checkout exists, but this repository has no managed-repos file yet.
+  mkdirSync(join(root, "repos", "home", ".remudero"), { recursive: true });
+  assert.deepEqual(loadManagedRepos(core), [{ owner: "owner", repo: "core" }]);
 });
 
 test("no pointer or a pointer for other files preserves the core fallback", t => {

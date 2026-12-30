@@ -42,13 +42,14 @@ function isObject(v: unknown): v is Record<string, unknown> {
 /**
  * Load + validate `.remudero/managed-repos.json` — `{"repos": ["owner/repo", ...]}`. Missing
  * core file -> `[]` (nothing managed yet). A declared overlay uses the host's local checkout;
- * an unreadable pointer or overlay refuses with ManagedReposError, never an empty list. A present
+ * an unreadable pointer or present-but-unreadable overlay refuses with ManagedReposError, never an empty list. A present
  * but malformed file FAILS LOUD (Standing rule: validate before any read consumer trusts it)
  * rather than silently skipping bad entries.
  */
 export function loadManagedRepos(root: string): ManagedRepo[] {
   let path = managedReposPath(root);
   let overlay = false;
+  let overlayText: string | undefined;
   try {
     const pointer = readFileIfExists(join(root, ".remudero", "overlay-home.json"));
     if (pointer !== undefined) {
@@ -60,6 +61,17 @@ export function loadManagedRepos(root: string): ManagedRepo[] {
         }
         // The daemon provisions named plan repositories at <config.root>/repos/<name>.
         path = managedReposPath(join(loadConfig().root, "repos", home.repo.split("/")[1]!));
+        // Most hosts, including CI, do not check out the overlay repository. An absent
+        // checkout/file means the overlay copy is unavailable, so preserve the core list.
+        // readFileIfExists only converts ENOENT; other read failures remain refusals.
+        const overlayContents = readFileIfExists(path);
+        if (overlayContents === undefined) {
+          overlay = false;
+          path = managedReposPath(root);
+        } else {
+          // Keep the read contents to avoid reopening the overlay after checking it.
+          overlayText = overlayContents;
+        }
       }
     }
   } catch (error) {
@@ -70,7 +82,7 @@ export function loadManagedRepos(root: string): ManagedRepo[] {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(overlayText ?? readFileSync(path, "utf8"));
   } catch (err) {
     if (overlay) throw new ManagedReposError(`overlay_managed_repos_unreadable: ${String(err)}`);
     throw new ManagedReposError(`.remudero/managed-repos.json is not valid JSON: ${String(err)}`);
