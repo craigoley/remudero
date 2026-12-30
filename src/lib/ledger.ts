@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, riskOutcomeRowTest, settledLapRow,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -736,6 +736,10 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "pr.identity_trailer.refused", // W1-T19149: a hold is re-recorded only when its kind changes; rotated away, it repeats.
   "pr.stuck", // W1-T5900: runSweep dedupes a stalled stage across passes and rotation.
   "pr.stuck.resolved", // Retain its resolution so rotation cannot resolve the same stage again.
+  "pr.recovery.opened", // The shadow reconciler folds the opening and receipts to deduplicate transitions.
+  "pr.recovery.acted",
+  "pr.recovery.woke",
+  "pr.recovery.terminal",
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
@@ -832,6 +836,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "correction.provenance",
   // W1-T11445: cadence derives start-to-start intervals from completed light-pass pairs.
   "sweep.pass",
+  SWEEP_OPEN_PRS_STEP,
   "sweep.summary",
   "sweep.disposed",
   "sweep.repeat_escalated",
@@ -1157,6 +1162,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T12114: `rmd pr-owner-recover` (stale-fix-dispatch-recovery-apply.ts) reads both back.
   "pr_owner.recovery_authorized",
   "pr_owner.recovery_receipt",
+  "review.finding_routed", // Next-action ownership and follow-up harvest.
   "review.finding", // W1-T5019: verifiedReviewFindingsForFix (run-task.ts) feeds repair prompts.
   // W1-T14448: createPlanTaskMover (plan-task-move-janitor.ts) seeds its awaited step PR from the newest
   // janitor_step row; stand-down and plan.move.step rows say why no step runs. Literals avoid an import cycle.
@@ -2437,7 +2443,9 @@ function rotateLedgerLocked(
   // sweep.disposed, health, deploy, render and refused remedy rows have their own bounds. ──────
   const gateNeeds = riskGateRowTest(candidates);
   const outcomeNeeds = riskOutcomeRowTest(candidates, nowMs);
+  const isRecordedOpenPr = recordedOpenPrTest(originalOrder);
   const byStep = new Map<string, ParsedLedgerLine[]>();
+  const openByStep = new Map<string, ParsedLedgerLine[]>();
   const refusedRemedies: ParsedLedgerLine[] = [];
   const capped: ParsedLedgerLine[] = [];
   const recordedRuns = new Set(candidates.flatMap((p) => p.step === "review.recorded" && typeof p.json?.run_id === "string" ? [p.json.run_id] : []));
@@ -2458,28 +2466,36 @@ function rotateLedgerLocked(
       continue;
     }
     const key = restartCycleQuotaKey(p, recordedRuns);
-    const group = byStep.get(key) ?? [];
+    const groups = p.step !== undefined && DECISION_RELEVANT_LEDGER_STEPS.has(p.step) &&
+      p.json !== undefined && isRecordedOpenPr(p.json) ? openByStep : byStep;
+    const group = groups.get(key) ?? [];
     group.push(p);
-    byStep.set(key, group);
+    groups.set(key, group);
   }
+  for (const group of openByStep.values()) for (const p of group) capped.push(p);
   // W1-T12756: keep the first sweep.review_eligible row of each kept repush head (W1-T12534's key).
   const repushHeads = new Set<string>();
   const repushGroup = byStep.get("sweep.absent_repush") ?? [];
   const repushKept = repushGroup.length <= MAX_RETAINED_LINES_PER_STEP
     ? repushGroup : repushGroup.slice(repushGroup.length - MAX_RETAINED_LINES_PER_STEP);
-  for (const p of repushKept) {
+  for (const p of [...repushKept, ...(openByStep.get("sweep.absent_repush") ?? [])]) {
     if (typeof p.json?.new_head === "string") repushHeads.add(`${String(p.json.pr_number)}@${p.json.new_head}`);
   }
   // W1-T14203: each PR with a kept sweep.disposed row keeps its first review_eligible row (re-entry key).
-  const disposedPrs = new Set((byStep.get("sweep.disposed") ?? []).flatMap((p) =>
+  const disposedPrs = new Set([...(byStep.get("sweep.disposed") ?? []), ...(openByStep.get("sweep.disposed") ?? [])].flatMap((p) =>
     (typeof p.json?.pr_number === "number" ? [String(p.json.pr_number)] : [])));
   const legacyJudgeRuns = new Set([...byStep].flatMap(([key, group]) => key.startsWith("shadow.review.reviewer") && key.endsWith("judged") // an unmarked
     ? group.slice(-MAX_RETAINED_LINES_PER_STEP) : []).flatMap((p) => p.json?.record_only !== true && typeof p.json?.run_id === "string"
     ? [p.json.run_id] : [])); // record-only call counts by its run's receipt (reviewer-duration-tail.ts): keep the receipt with it
+  for (const [key, group] of openByStep) {
+    if (!key.startsWith("shadow.review.reviewer") || !key.endsWith("judged")) continue;
+    for (const p of group) if (p.json?.record_only !== true && typeof p.json?.run_id === "string") legacyJudgeRuns.add(p.json.run_id);
+  }
   for (const [key, group] of byStep.entries()) {
     const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key.split(MODEL_QUOTA_SEPARATOR)[0]!;
     if (
       step === "sweep.disposed" ||
+      step === SWEEP_OPEN_PRS_STEP ||
       step === OPS_CATALOG_HOLD_STEP ||
       isHealthOrDeployStep(step) ||
       (!isModelAttributionStep(step) && isRenderRelevantStep(step)) ||

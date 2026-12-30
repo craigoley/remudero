@@ -2203,8 +2203,11 @@ function verifiedReviewFindingsForFix(
         !["low", "medium", "high"].includes(String(row.severity)) ||
         typeof row.mechanism !== "string" || !row.mechanism.trim() || row.mechanism.length > 500 ||
         !(row.remedy === null || typeof row.remedy === "string" && row.remedy.length <= 500) || seen.has(row.finding_id)) continue;
+    if (rows.some(route => route.step === "review.finding_routed" && route.pr_url === prUrl && route.head_sha === headSha &&
+      route.finding_id === row.finding_id && route.review_decision_digest === row.review_decision_digest && route.route !== "same-pr-fix")) continue;
     seen.add(row.finding_id);
-    findings.push({ criterionIndex: Number(row.criterion_index), path: anchor.path, line: Number(anchor.line),
+    findings.push({ findingId: row.finding_id, lineageKey: typeof row.lineage_key === "string" ? row.lineage_key : undefined,
+      prUrl, headSha, criterionIndex: Number(row.criterion_index), path: anchor.path, line: Number(anchor.line),
       ...(producer && typeof producer.path === "string" ? { changedProducer: { path: producer.path, line: Number(producer.line) } } : {}),
       mechanism: row.mechanism, remedy: row.remedy as string | null });
   }

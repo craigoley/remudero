@@ -114,3 +114,47 @@ test("W1-T19655 criterion 5: an unadmitted review keeps its stand_down_reason te
   assert.equal(row.reason, "checks pending 6m, review never posted — running one exact-input review alongside CI through the bounded post-review lane");
   assert.equal(row.hold_class, "capacity");
 });
+
+async function overlappingPasses(t: TestContext) {
+  const f = fixture(t);
+  const candidate = pr(1);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const reviewStarted = new Promise<void>((resolve) => { started = resolve; });
+  const first = runSweepLightPass([candidate], {
+    ...f.deps,
+    postReview: async () => {
+      f.reviewed.push(candidate.prNumber);
+      started();
+      await gate;
+    },
+  }, DEFAULT_SWEEP_POLICY);
+  let inFlight;
+  let admitted;
+  try {
+    await reviewStarted;
+    admitted = f.disposed(candidate.prNumber);
+    await runSweepLightPass([candidate], f.deps, DEFAULT_SWEEP_POLICY);
+    inFlight = f.disposed(candidate.prNumber);
+    assert.deepEqual(f.reviewed, [candidate.prNumber], "the overlapping pass starts no second review");
+  } finally {
+    release();
+    await first;
+  }
+  return { inFlight, admitted };
+}
+
+test("W1-T20027 criterion 1: an overlapping light pass names hold_class other on its in-flight row", async (t) => {
+  const { inFlight } = await overlappingPasses(t);
+  assert.equal(inFlight.acted, false);
+  assert.equal(inFlight.stand_down_reason,
+    "review already in flight for this head (admitted by an overlapping light pass)");
+  assert.equal(inFlight.hold_class, "other");
+});
+
+test("W1-T20027 criterion 2: the admitted row of an overlapping pair carries no hold_class field", async (t) => {
+  const { admitted } = await overlappingPasses(t);
+  assert.equal(admitted.acted, true);
+  assert.equal(Object.hasOwn(admitted, "hold_class"), false);
+});

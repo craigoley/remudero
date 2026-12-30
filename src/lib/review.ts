@@ -548,8 +548,7 @@ export async function claimReviewDecision(opts: {
   return { kind: "owned", release: () => handle.release() };
 }
 
-/** Diagnostic only (W1-T305). Forward references are head-absent shard declarations or unchanged filing targets.
- * See {@link shardDeclaredFilesInDiff} and {@link FILING_FORWARD_ADVISORY}. */
+/** Diagnostic only (W1-T305): forward references are head-absent shards or unchanged filing targets. See {@link shardDeclaredFilesInDiff} and {@link FILING_FORWARD_ADVISORY}. */
 export type ProofSkipReason =
   | "no-dialect"
   | "dialect-parse-error"
@@ -1099,8 +1098,7 @@ function isFixtureDataPath(path: string): boolean {
   return /(^|\/)test\/fixtures\//.test(path);
 }
 
-/** Test theater: added test code that asserts nothing or a tautology. Added lines in test files only, excluding
- * fixture data. W1-T18272: `readHead` may only clear the answer ({@link headClearsTheater}). */
+/** Test theater: assertion-free or tautological added tests, excluding fixtures. W1-T18272: `readHead` may only clear findings ({@link headClearsTheater}). */
 export function detectTestTheater(diff: string, readHead?: HeadFileReader): boolean {
   let inTestFile = false;
   let file = "";
@@ -1186,8 +1184,7 @@ export interface WhitelistedProof {
   args: string[];
   /** Human-legible label for reasons (the matched path, or the fenced command). */
   label: string;
-  /** `kind==="test"` compiled from a bare test name (`--test-name-pattern`, W1-T72). TRAP: zero matches still
-   * exit 0, so {@link execWhitelistedProof} must count it as FAIL. */
+  /** Bare-name test (`--test-name-pattern`, W1-T72): zero matches exit 0; {@link execWhitelistedProof} must FAIL them. */
   nameFiltered?: boolean;
   /** True only for the legacy fenced grep (W1-T2294), whose author picks the flags; the dialect form's argv is fixed BRE. */
   authorSelectedArgv?: boolean;
@@ -1278,8 +1275,7 @@ function suiteExactReFor(roots: readonly SuiteRoot[]): RegExp {
   return isDefaultSuite(roots) ? TEST_PATH_EXACT_RE : suitePathExactRe(roots);
 }
 
-/** The checkout's OWN Vitest CLI — same pinning argument as {@link ownBrowserInstall}: `npx`
- *  resolves a NAME and on a cache miss fetches a different Vitest than this checkout installed. */
+/** Use the checkout’s Vitest CLI: `npx` may fetch another version on a cache miss (see {@link ownBrowserInstall}). */
 export function pinnedVitestCli(cwd: string): string {
   return join(cwd, "node_modules", "vitest", "vitest.mjs");
 }
@@ -1296,8 +1292,7 @@ function matchGrepAbsent(text: string): RegExpMatchArray | null {
 }
 const DIALECT_TEST_RE = /^unit test:\s*(.+)$/i;
 const DIALECT_TEST_FILE_RE = /^unit test file:\s*(.*)$/i;
-/** Third dialect (W1-T277): `demonstration:` declares a proof the harness declines to check. {@link
- * parseWhitelistedProof} always refuses it; task-linter.ts owns its `verify:human` legality. */
+/** W1-T277: {@link parseWhitelistedProof} refuses `demonstration:`; task-linter.ts governs its `verify:human` legality. */
 const DIALECT_DEMO_RE = /^demonstration:\s*(.+)$/i;
 
 /** Whole-string code span with matching end backtick runs (`\1`); preserve interior backticks. */
@@ -1357,8 +1352,7 @@ const PROSE_PUNCTUATION_RE = /[,;:()]|--|—|–|\.\.\./;
 /** Longer bodies are prose regardless of punctuation. */
 const BARE_TEST_NAME_MAX_LEN = 60;
 
-/** Does a name-filtered body read as long prose (W1-T161, #349)? {@link certainHeadRefusals} skips such. TRAP:
- * #349 hard-blocked a green PR. */
+/** Skip prose-like name filters in {@link certainHeadRefusals} (W1-T161); #349 wrongly blocked a green PR. */
 export function looksLikeProseDescription(body: string): boolean {
   const trimmed = body.trim();
   if (trimmed.length > BARE_TEST_NAME_MAX_LEN) return true;
@@ -1559,8 +1553,7 @@ function dialectGrepSelfLineFilteringApplies(path: string): boolean {
   return /^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(path);
 }
 
-/** W1-T3208: drop the one `-arn` output line carrying this proof's own declaration ({@link
- * dialectGrepSelfLineRe}); if nothing is left, the proof fails. */
+/** W1-T3208: exclude this proof’s own `-arn` line ({@link dialectGrepSelfLineRe}); no remaining match means failure. */
 function dialectGrepOutputLines(stdout: string): string[] {
   return stdout.split("\n").filter((line) => line.trim().length > 0);
 }
@@ -1907,8 +1900,7 @@ function nameFilterArgs(pattern: string): string[] {
   return pattern.startsWith("-") ? [`${NAME_FILTER_FLAG}=${pattern}`] : [NAME_FILTER_FLAG, pattern];
 }
 
-/** `args` without its node name filter, in either form {@link nameFilterArgs} writes, so a reader of the argv's test
- *  files never takes the filter's value for a file. */
+/** Remove either {@link nameFilterArgs} form so argv file readers never mistake the filter value for a file. */
 function withoutNameFilter(args: readonly string[]): readonly string[] {
   const at = args.findIndex((arg) => arg === NAME_FILTER_FLAG || arg.startsWith(`${NAME_FILTER_FLAG}=`));
   if (at < 0) return args;
@@ -1925,8 +1917,7 @@ export function testFileProofText(path: string): string {
   return parsed?.label === path && parsed.nameFiltered !== true ? `unit test: ${path}` : encodedTestFileProof(path);
 }
 
-/** A `grep:` refusal built from {@link explainGrepProofRefusal}'s real sentence (W1-T2762); throws if an example
- * stops refusing. */
+/** W1-T2762: use {@link explainGrepProofRefusal}’s wording; throw if the example stops refusing. */
 function grepRefusalExample(when: string, proof: string): { when: string; proof: string; message: string } {
   const message = explainGrepProofRefusal(proof);
   if (!message) throw new Error(`PROOF_DIALECT: example ${JSON.stringify(proof)} did not refuse — fixture is stale`);
@@ -2107,8 +2098,7 @@ export interface ResolvedProofText {
   note?: string;
 }
 
-/** Rewrite a proof's test path via {@link resolveTestPath}. Fails closed: exact hit, absent/ambiguous basename or
- * a non-re-parsing rewrite returns it unchanged. No `tree` = checkout files. */
+/** Resolve via {@link resolveTestPath}; exact, absent, ambiguous or non-re-parsing results stay unchanged. No `tree` means checkout files. */
 export function resolveProofTestPath(
   proof: string,
   root: string,
@@ -2162,8 +2152,7 @@ export function defaultProofTimeoutMs(): number {
 const npmCiPrimed = new Set<string>();
 const npmCiPending = new Map<string, { install: Promise<void>; seed: boolean }>();
 const refusedProofPrimes = new Map<string, DependencyGenerationRefusalReceipt>();
-/** Process-wide latch for {@link ensureBrowsersOnce} — see its doc comment for why
- * this is NOT keyed by cwd the way {@link npmCiPrimed} is. */
+/** Process-wide {@link ensureBrowsersOnce} latch; unlike {@link npmCiPrimed}, never keyed by cwd. */
 let browserPreflightDone = false;
 let browserPreflightPending: Promise<void> | undefined;
 /** The module {@link ownBrowserInstall} resolves this installation's Playwright from. */
@@ -2195,8 +2184,7 @@ export const PROOF_ENV_ALLOWLIST = [
 /** `GIT_CONFIG_*` keys forwarded only together (W1-T1096): a count above the supplied pairs makes git exit 128. */
 const GIT_CONFIG_TRIPLE = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] as const;
 
-/** The declared child env: allowlisted keys only; the {@link GIT_CONFIG_TRIPLE} crosses as a consistent unit
- * (W1-T1096). */
+/** Allowlisted child env; forward {@link GIT_CONFIG_TRIPLE} atomically (W1-T1096). */
 export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {};
   const tripleIsConsistent =
@@ -2525,8 +2513,7 @@ function originUrlFromGitConfig(text: string): string | undefined {
   return values.length === 1 ? values[0] : undefined;
 }
 
-/** Masked git config bound over the shared one: only the credential-free origin url ({@link
- * credentialFreeOriginUrl}), or empty. No includes. */
+/** Masked shared git config: only {@link credentialFreeOriginUrl}, or empty; no includes. */
 export function proofMaskedGitConfig(sharedConfig: string): string {
   let config: string;
   try {
@@ -2801,8 +2788,7 @@ export function proofExecutionSlots(load: HostLoad = readHostLoad()): number {
   return Math.max(1, Math.min(defaultTestSlots(load.cores), testRunConcurrency(load)));
 }
 
-/** Production {@link ProofSpawner}: no shell, stdout captured, hard timeout and a declared env.
- *  Exported so `checkProofCommand` can wrap it for diagnostics (W1-T387). */
+/** Production {@link ProofSpawner}: shell-free, captured stdout, hard timeout, declared env. Exported for `checkProofCommand` diagnostics (W1-T387). */
 export const defaultProofSpawner: ProofSpawner = (command, args, cwd, timeoutMs) => {
   const child = prepareProofChild(command, args, cwd);
   try {
@@ -3001,8 +2987,7 @@ function reviewProofCpuPorts(): ProofCpuAdmissionPorts {
 export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith(
   signal => acquireProofCpuAdmission({ ...reviewProofCpuPorts(), signal }), () => proofCpuLine(reviewProofCpuPorts()));
 
-/** W1-T4587: checkouts the reviewer itself created for proof execution (the PR head and base
- *  worktrees). {@link ensureDeps} may replace a partial node_modules only in one of these. */
+/** W1-T4587: reviewer-created head/base proof worktrees; only here may {@link ensureDeps} replace partial node_modules. */
 const reviewerOwnedCheckouts = new Set<string>();
 // One failed staged install per canonical install and lockfile hash per reviewer process. A
 // network timeout cannot become a two-minute retry for every criterion in the same review.
@@ -3011,12 +2996,10 @@ export function registerReviewerCheckout(path: string): void {
   reviewerOwnedCheckouts.add(resolve(path));
 }
 
-/** W1-T6124: install with `--ignore-scripts` so the PR's lifecycle scripts never run; esbuild and @swc/core still
- * work (measured). */
+/** W1-T6124: `--ignore-scripts` blocks PR lifecycle scripts; esbuild and @swc/core still work. */
 export const PROOF_INSTALL_ARGS: readonly string[] = ["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
 
-/** Install env is the {@link buildProofEnv} allowlist (no credentials); HOME stays the daemon's for npm's cache
- * within 120s. */
+/** Install with {@link buildProofEnv}’s credential-free allowlist and daemon HOME for npm’s cache within 120s. */
 export function proofInstallEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return buildProofEnv(parent);
 }
@@ -3650,8 +3633,7 @@ export function requiredChromiumDirs(browsersJsonText: string): string[] {
   return wanted;
 }
 
-/** Everything {@link ensureBrowsers} touches outside itself, injected so the decision logic is provable without a
- * filesystem, a network fetch, or a 180MB download. */
+/** Inject {@link ensureBrowsers}’ external effects to test decisions without filesystem, network or a 180MB download. */
 export interface BrowserPreflightDeps {
   /** The pinned Playwright's `browsers.json`, or null when it could not be read (no `node_modules` yet, a truncated install) — NOT evidence of anything. */
   browsersJsonText: string | null;
@@ -3662,8 +3644,7 @@ export interface BrowserPreflightDeps {
   log?: (msg: string) => void;
 }
 
-/** Mirror CI's browser install once per process; see {@link requiredChromiumDirs}. Best-effort, never throws or
- * decides a verdict. */
+/** Mirror CI’s browser install once per process ({@link requiredChromiumDirs}); best-effort, never throws or decides verdicts. */
 export function ensureBrowsers(deps: BrowserPreflightDeps): "ok" | "installed" | "failed" | "unreadable" {
   if (deps.browsersJsonText === null) return "unreadable";
   let required: string[];
@@ -3732,8 +3713,7 @@ function installFor(missing: readonly string[], proofStartsBrowser: boolean): Br
   return undefined;
 }
 
-/** Production {@link ensureBrowsers} wiring. The download is tried once per process — the browser cache is HOST-global (not
- * per-checkout like `node_modules`), so one try covers every proof a review goes on to run. */
+/** Production {@link ensureBrowsers}: try downloading once per process because the browser cache is host-wide, unlike node_modules. */
 function ensureBrowsersOnce(cwd: string, proofStartsBrowser = false): void {
   const missing = missingChromiumDirs(cwd);
   if (missing.length === 0) return;
@@ -4341,8 +4321,7 @@ function outputText(value: string | Buffer | null | undefined): string {
 export const PROOF_FAILURE_EXCERPT_LINES = 40;
 export const PROOF_FAILURE_EXCERPT_CHARS = 3000;
 
-/** Redacted last {@link PROOF_FAILURE_EXCERPT_LINES} lines of stdout then stderr, capped at {@link
- * PROOF_FAILURE_EXCERPT_CHARS}; `""` if silent. */
+/** Redacted stdout-then-stderr tail: {@link PROOF_FAILURE_EXCERPT_LINES} lines, {@link PROOF_FAILURE_EXCERPT_CHARS} characters; empty if silent. */
 export function proofFailureTail(stdout: string, stderr = ""): string {
   return formatTail(stdout, stderr, PROOF_FAILURE_EXCERPT_LINES, PROOF_FAILURE_EXCERPT_CHARS);
 }
@@ -4529,8 +4508,7 @@ export async function execWhitelistedProofAsync(
   return execWhitelistedProofAsync(whitelisted, cwd, timeoutMs, spawn, { ...deps, loadRetried: true });
 }
 
-/** (W1-T1077) The only `not ok` names the file wrapper: no verdict. {@link judgeCriterion} records `proof_skip:
- * "runtime-broken"`. */
+/** W1-T1077: only the wrapper is `not ok`; {@link judgeCriterion} records `proof_skip: "runtime-broken"`, no verdict. */
 class PureProofNeverExecutedError extends Error {
   constructor(
     readonly wrapperName: string,
@@ -4545,8 +4523,7 @@ class PureProofNeverExecutedError extends Error {
   }
 }
 
-/** (W1-T2740) Real subtest results, then no summary. {@link judgeCriterion} records `proof_skip:
- * "incomplete-run"`. */
+/** W1-T2740: subtests without a summary yield `proof_skip: "incomplete-run"` in {@link judgeCriterion}. */
 class PureProofIncompleteRunError extends Error {
   constructor(readonly run: { completedResults: number; trailerCarried: string[]; trailerLacked: string[]; lastSubtestDurationMs?: number }) {
     super(
@@ -4593,8 +4570,7 @@ function pureTestIncompleteRunResultCount(stdout: string): PureProofIncompleteRu
     trailerLacked: trailer.filter(line => !carried.has(line)), lastSubtestDurationMs: lastCompletedSubtestDurationMs(stdout) };
 }
 
-/** (W1-T1077) The wrapper name when every `not ok` is the file's own ({@link isFileWrapperResultName}); else
- * `undefined`. */
+/** W1-T1077: wrapper name if all `not ok` results name it ({@link isFileWrapperResultName}); otherwise undefined. */
 function pureTestNeverExecutedWrapperName(stdout: string): string | undefined {
   let wrapperName: string | undefined;
   for (const line of stdout.split("\n")) {
@@ -4835,8 +4811,7 @@ export function vitestNameFilteredOutcome(stdout: string, stderr = ""): ProofRes
 /** PR-head checkout a criterion's proof may be executed against (W1-T65). */
 export interface ProofExecContext {
   cwd: string;
-  /** W1-T11132 — see {@link ReviewEvidence.hostedCiFilePassed}, {@link ReviewEvidence.priorInconclusiveLoad1} and
-   *  {@link ReviewEvidence.sampleLoad}. */
+  /** W1-T11132: see {@link ReviewEvidence.hostedCiFilePassed}, {@link ReviewEvidence.priorInconclusiveLoad1}, {@link ReviewEvidence.sampleLoad}. */
   hostedCiFilePassed?: ReadonlyMap<string, "passed" | "failed">;
   /** See {@link ReviewEvidence.hostedCiFilesAsked}. */
   hostedCiFilesAsked?: () => void;
@@ -4849,8 +4824,7 @@ export interface ProofExecContext {
   proofFormCorrections?: ReadonlyMap<string, string | undefined>;
   missingExportNotes?: ReadonlyMap<string, string | undefined>;
   exec?: ProofExecutor;
-  /** (W1-T3525) Mirrors {@link ReviewEvidence.target} so `unit test:` resolves against the same target; absent =
-   * this repo. */
+  /** W1-T3525: mirror {@link ReviewEvidence.target} for `unit test:` resolution; absent means this repo. */
   target?: SuiteRegistryTarget;
   /** (W1-T273) mirrors {@link ReviewEvidence.baseCheckoutDir} — the merge-base checkout a `grep:` proof's pattern is
    * re-run against to test for non-discrimination. Absent ⇒ {@link preexistingProofHits} always reports `false`. */
@@ -4859,11 +4833,9 @@ export interface ProofExecContext {
   baseUnreadablePaths?: ReadonlySet<string>;
   /** (R-11) True only when `baseCwd` is a real merge-base checkout; else `unit test:` base outcomes are `base_unknown`. */
   baseIsCheckout?: boolean;
-  /** (W1-T3190) `test/**` paths this diff adds, copied into the base by {@link buildBaseProofDir}; a grep on one
-   * must not read the copy. */
+  /** W1-T3190: added `test/**` paths copied by {@link buildBaseProofDir}; base grep must exclude those copies. */
   addedTestFiles?: ReadonlySet<string>;
-  /** (W1-T456) Paths a `unit test:` proof may forward-reference: {@link shardDeclaredFilesInDiff} plus the task's
-   * `files:`. */
+  /** W1-T456: forward-referenceable `unit test:` paths: {@link shardDeclaredFilesInDiff} plus task `files:`. */
   forwardReferenceFiles?: ReadonlySet<string>;
   /** Omit absent exact-path unit tests that belong to the resolved filing's build. */
   filingBuildCriteria?: boolean;
@@ -5117,8 +5089,7 @@ export function judgeCriterion(
   reportSubstituted?: boolean,
   /** A bounded trailing clause the reviewer attached to a FAIL line naming what would answer the claim (W1-T2263). Consulted ONLY where `semantic === false && met`: it never rescues a proof and never annotates a PASS. */
   semanticClause?: string,
-  /** WHY `reportSubstituted` is true -- consulted ONLY for the refusal's wording, never for the
-   *  verdict. See {@link ReviewEvidence.reportSubstituteCause}. */
+  /** Refusal wording only: why `reportSubstituted` is true ({@link ReviewEvidence.reportSubstituteCause}); never affects verdicts. */
   reportSubstituteCause?: ReportSubstituteCause,
   /** Supplies claim keywords for scoring the report. Adding proof keywords made coverage always 1.0 (W1-T2713, #3665). */
   floorKeywords: "proof" | "claim" = "proof",
@@ -5656,8 +5627,7 @@ export interface MergedClaimUncheckable {
   proof: string;
 }
 
-/** The full report {@link auditMergedTaskClaims} returns — REPORT ONLY, per design (2):
- *  nothing here closes, reopens, or re-scores a task; it just makes the gap visible. */
+/** {@link auditMergedTaskClaims} report (design 2): exposes gaps without closing, reopening or re-scoring tasks. */
 export interface MergedClaimAuditReport {
   findings: MergedClaimFinding[];
   uncheckable: MergedClaimUncheckable[];
@@ -5721,8 +5691,7 @@ export function auditMergedTaskClaims(
   return { findings, uncheckable, tasksAudited: tasks.length, executableClaimsChecked };
 }
 
-/** A body's own claim about its changeset that {@link bodyContradictsDiff} proved false against the
- *  diff it actually shipped. */
+/** A changeset claim disproved by {@link bodyContradictsDiff} against the shipped diff. */
 export interface ChangesetClaimContradiction {
   /** The exact phrase from the report/body asserting the (false) claim. */
   claim: string;
@@ -5995,8 +5964,7 @@ export function recognizeChangesetClaims(report: string, diffFiles: string[]): C
   return { recognisedCount, contradictions: out, staleCountClaims: staleCounts, fenceUnbalancedAtEof };
 }
 
-/** {@link bodyContradictsDiff}'s result plus what makes silence legible (W1-T1264); changes nothing about
- * recognition. */
+/** {@link bodyContradictsDiff} result with legible silence (W1-T1264); recognition unchanged. */
 export interface ChangesetClaimRecognition {
   /** Recognised claims, agreeing or not (>= `contradictions.length`). {@link CHANGESET_CLAIM_FALSIFIER_NOTE}
    * explains a `0`. */
@@ -6180,8 +6148,7 @@ export interface ReviewScopeContext {
   widenedFiles: string[];
 }
 
-/** Path context for the semantic reviewer, reusing {@link judgeReview}'s own diff walker and scope comparison so
- * they can't disagree. */
+/** Semantic-review path context shares {@link judgeReview}’s diff walker and scope comparison to prevent disagreement. */
 export function reviewScopeContext(
   diff: string,
   declaredFiles: readonly string[] | undefined,
@@ -6794,8 +6761,7 @@ function decisionsEntryHasProvenance(addedLines: readonly string[]): boolean {
   return DECISIONS_PROVENANCE_MARKERS.some((marker) => joined.includes(marker));
 }
 
-/** DECISIONS.md provenance floor (W1-T352): each added `## ` entry needs a {@link DECISIONS_PROVENANCE_MARKERS}
- * line among its own added lines. Diff only; no semantics. */
+/** W1-T352: each added DECISIONS.md `## ` entry needs an added {@link DECISIONS_PROVENANCE_MARKERS} line; no semantics. */
 export function decisionsEntryProvenanceViolations(diff: string): string[] {
   const lines = walkDiff(diff).filter((l) => l.file === DECISIONS_MD_PATH);
   const violations: string[] = [];
@@ -6827,8 +6793,7 @@ function planOnlyFromFiles(diffFiles: string[], enforcementData: string[]): bool
   return true;
 }
 
-/** {@link planOnlyFromFiles} over a raw unified diff — the form run-task.ts's spawn gate needs, since it holds the
- *  diff text. Same predicate, one definition: a change to plan-only classification lands in both callers or neither. */
+/** {@link planOnlyFromFiles} on raw unified diff for run-task.ts’s spawn gate; both callers share one predicate. */
 export function planOnlyDiff(diff: string): boolean {
   const diffFiles = planClassificationFiles(diff);
   return planOnlyFromFiles(diffFiles, enforcementDataInDiff(diffFiles));
@@ -7897,8 +7862,7 @@ function planOnlySummary(criteriaCount: number, lint?: PlanLintOutcome): string 
 
 // Re-review suppresses success-to-failure regressions only for the same SHA with a passing floor (W1-T178, W1-T102).
 
-/** The most recent `review.posted` verdict recovered from the ledger for a PR — {@link applyVerdictStability}'s
- * `prior` argument. */
+/** Latest ledger `review.posted` verdict for a PR; {@link applyVerdictStability}’s `prior`. */
 export interface PriorReviewVerdict {
   headSha: string;
   state: ReviewState;
@@ -7913,8 +7877,7 @@ export interface PriorReviewVerdict {
   cappedFieldAbsent?: true;
   /** Recorded `partially_executed` (W1-T1020); absent means not partial. */
   partiallyExecuted?: boolean;
-  /** W1-T3704: recorded `own_diff_digest`. Absent means unreadable, never "unchanged" ({@link
-   * ReviewReuseVerdict}). */
+  /** W1-T3704: recorded `own_diff_digest`; absent means unreadable, never unchanged ({@link ReviewReuseVerdict}). */
   ownDiffDigest?: string;
   /** W1-T3704 (design i) — the recorded `merge_base_sha`, same absent-means-unreadable rule as {@link ownDiffDigest}. */
   mergeBaseSha?: string;
@@ -8489,8 +8452,7 @@ export function floorDegradedAnnotation(criteriaCount: number): string {
   );
 }
 
-/** True when the task declares `principles: {tdd: strict}`, which {@link judgeReview} uses to call zero execution
- * CAPPED (W1-T185). */
+/** Task declares `principles: {tdd: strict}`: {@link judgeReview} calls zero execution CAPPED (W1-T185). */
 export function isTddStrict(principles?: Record<string, unknown>): boolean {
   return principles?.tdd === "strict";
 }
@@ -8665,8 +8627,7 @@ export function resolveAutoMergeArm(
 /** Login of the dedicated reviewer identity, read by the orchestrator only, never given to workers. */
 export const REVIEWER_IDENTITY_ENV = "REMUDERO_REVIEWER_LOGIN";
 
-/** The dedicated identity's token, used as `GH_TOKEN` by {@link postReviewStatus}; unset = ambient auth (ships
- * dark; docs/review-gate.md). */
+/** Dedicated {@link postReviewStatus} `GH_TOKEN`; absent means ambient auth (ships dark; docs/review-gate.md). */
 export const REVIEWER_TOKEN_ENV = "REMUDERO_REVIEWER_TOKEN";
 
 // ── The pin precondition (W1-T2442) ── A null `checks[].app_id` is no pin. Pinning before the reviewer identity
@@ -9022,8 +8983,7 @@ export function resolveReviewProvenance(
   return entry.state;
 }
 
-/** Arm-time check of the live trusted status, orthogonal to {@link decideAutoMergeArm}; both must say yes.
- * Refusals never say "failure" for absent/untrusted. */
+/** Live trusted-status check at arming; it and {@link decideAutoMergeArm} must agree. Absent/untrusted never means failure. */
 export function decideAutoMergeArmAtSha(entry: ReviewStatusEntry | undefined, trustedLogin: string): ArmDecision {
   const resolved = resolveReviewProvenance(entry, trustedLogin);
   if (resolved === "success") {
@@ -9241,8 +9201,7 @@ export type ReviewFailureClass =
   | "changeset_contradiction" | "unprovenanced_decisions_entry" | "weakened_test_bound" | "instrument_entangled"
   | "unmet_criteria" | "plan_lint_refusal" | "holdout_unmet" | "test_theater";
 
-/** Countable key for the structural failure path (W1-T304), mirroring {@link failSummary}'s precedence. TRAP:
- * #1193 ledgered failures with empty reasons. */
+/** W1-T304: structural failure key follows {@link failSummary} precedence; #1193 recorded empty reasons. */
 export function reviewFailureClass(
   verdict: Pick<ReviewVerdict, "criteriaTampered" | "changesetContradictions" | "instrumentEntangled" | "instrumentEntanglementPolicy"> &
     Partial<Pick<ReviewVerdict, "taskIdCollisions" | "taskIdOwnership" | "refusalContradictions" |
@@ -10035,8 +9994,7 @@ function stripQuotes(s: string, isProof = false): string {
   return text.replace(/\\(["\\])/g, "$1");
 }
 
-/** W1-T14913: unescaped double-quoted body proofs mapped to their text as written, for legacy bodies ({@link
- * bodyProofsAgainstRecord}). */
+/** W1-T14913: legacy unescaped double-quoted body proofs as written ({@link bodyProofsAgainstRecord}). */
 const quotedProofAsWritten = new WeakMap<AcceptanceCriterion, string>();
 
 /** W1-T14913: compare proofs by index under one reading for the whole body. Use legacy raw text only if every raw proof matches the record. Otherwise use YAML-decoded text. Mixing readings can falsely accept (#20963). */
@@ -10385,8 +10343,7 @@ export interface AcceptanceAuthorTimeResult {
 // The signal is identity, not plan-only-ness (W1-T1004, `src/lib/status.ts`): refuse only when the diff adds the
 // shard declaring the named task. Empty `introducedTaskIds` (including uncomputable) fails open.
 
-/** {@link filingSelfCreditCheck}'s verdict. `ok: false` means this PR both FILES a task and claims
- *  to implement it. */
+/** {@link filingSelfCreditCheck}: `ok: false` means the PR files a task and claims to implement it. */
 export interface FilingSelfCreditResult {
   ok: boolean;
   /** The trailered task, only when `!ok`. */
@@ -12046,8 +12003,7 @@ export function changedLineIsExecutable(text: string): boolean {
   return /[A-Za-z0-9_$]/.test(out);
 }
 
-/** Does this file's patch change executable code? Uses hunk headers for {@link GRADING_POWER_DECLARATIONS}.
- * `true` when unreadable. */
+/** Does the patch change executable code? Use hunk headers for {@link GRADING_POWER_DECLARATIONS}; unreadable means true. */
 export function srcChangeIsExecutable(diff: string, file: string): boolean {
   let current = "";
   let context = "";
@@ -12102,8 +12058,7 @@ function scriptStem(path: string): string {
   return base.replace(/\.(mjs|[cm]?[jt]s|sh|json)$/, "");
 }
 
-/** The one workflow {@link CI_PARITY_TABLE} mirrors — see test/preflight-ci-parity.test.ts, which asserts that table
- *  against THIS file in both directions. */
+/** Workflow mirrored by {@link CI_PARITY_TABLE}; test/preflight-ci-parity.test.ts checks both directions. */
 const CI_WORKFLOW_PATH = ".github/workflows/ci.yml";
 const CI_GATE_WORKFLOW_PATH = ".github/workflows/ci-gate.yml";
 
@@ -12389,8 +12344,7 @@ function commonTokens(a: readonly string[], b: readonly string[]): Array<[number
   return out;
 }
 
-/** Each token's partner across the hunk via {@link commonTokens} within a change block, so whitespace/line-break
- * moves keep partners. */
+/** Pair hunk tokens via {@link commonTokens} within change blocks, preserving partners across whitespace and line breaks. */
 function tokenPartners(tokens: readonly InstrumentToken[]): Map<number, number> {
   const partner = new Map<number, number>();
   let block: Record<"del" | "add", number[]> = { del: [], add: [] };
@@ -13211,8 +13165,7 @@ export function semanticJudgementRefusal(fact: SemanticJudgementFact): string | 
 /** W1-T14241 (invariant capped-is-not-green): the reason a capped code pass stays unpublished. */
 export const UNCERTIFIED_PASS_HELD = "capped-not-certified";
 
-/** W1-T14241 (capped-is-not-green): a CAPPED success publishes only if plan-only (W1-T205) or with a {@link
- * CappedOverride} for that head. */
+/** W1-T14241 (capped-is-not-green): publish CAPPED success only for plan-only (W1-T205) or a head-bound {@link CappedOverride}. */
 export function cappedCertificationRefusal(verdict: { capped?: unknown; planOnly?: unknown } | undefined,
   override: CappedOverride | undefined): string | undefined {
   if (verdict?.capped !== true || verdict.planOnly === true || override !== undefined) return undefined;
@@ -13221,12 +13174,10 @@ export function cappedCertificationRefusal(verdict: { capped?: unknown; planOnly
 
 // ── gh poster (runs outside the sandbox; TLS fails under Seatbelt) ──────────
 
-/** Total attempts for a transient status post (W1-T135), the bound of {@link
- * "./classify.js".MAX_TRANSIENT_RETRIES}. */
+/** Transient status-post attempt bound (W1-T135), matching {@link "./classify.js".MAX_TRANSIENT_RETRIES}. */
 export const POST_REVIEW_STATUS_MAX_ATTEMPTS = 4;
 
-/** Base delay (ms) for {@link postReviewStatus}'s exponential backoff between
- * retries — attempt N's wait is `POST_REVIEW_STATUS_BASE_DELAY_MS * 2**(N-1)`. */
+/** {@link postReviewStatus} retry N waits `POST_REVIEW_STATUS_BASE_DELAY_MS * 2**(N-1)` ms. */
 export const POST_REVIEW_STATUS_BASE_DELAY_MS = 500;
 
 /** Injectable dependencies for {@link postReviewStatus}'s retry-with-backoff — the same DI shape classify.ts's
@@ -13350,8 +13301,7 @@ export function reviewEvidenceStrength(
   return executed ? "executed" : "no_evidence";
 }
 
-/** Last `review.posted` sha, state and evidence for `taskId`, {@link decideReviewStatusPost}'s `prior`; separate
- * from {@link PriorReviewVerdict}. */
+/** Last `review.posted` sha, state and evidence for `taskId`; {@link decideReviewStatusPost}’s `prior`, distinct from {@link PriorReviewVerdict}. */
 export interface PostedReviewStatusRecord {
   headSha: string;
   state: ReviewState;
@@ -13670,8 +13620,7 @@ export function liveReviewHeadHolders(ledgerPath: string, headSha: string, opts:
   return liveReviewHeadHolds(ledgerPath, opts).filter((record) => record.head_sha === headSha);
 }
 
-/** W1-T15389: every live review head hold, whatever its head; unreadable directory throws (as {@link
- * liveReviewHeadHolders}). */
+/** W1-T15389: all live review head holds; unreadable directory throws ({@link liveReviewHeadHolders}). */
 export function liveReviewHeadHolds(ledgerPath: string, opts: LiveReviewHeadHoldersOpts = {}): ReviewHeadHoldRecord[] {
   const dir = reviewHeadHoldDir(ledgerPath);
   let names: string[];
@@ -13845,8 +13794,7 @@ export function isDuplicateReviewComment(newBody: string, standing: PrCommentRec
   return standing !== undefined && standing.body === newBody;
 }
 
-/** Injectable seam for {@link postReviewCommentGuarded} — mirrors every other guarded-write DI
- * shape in this module: real defaults, tests override to avoid a real `gh` spawn/network. */
+/** {@link postReviewCommentGuarded} dependencies: real defaults; tests override `gh` and network effects. */
 export interface PostReviewCommentDeps {
   /** Compatibility seam for older callers; production reads formal reviews via {@link fetchNewestPrReview}. */
   fetchNewest?: (prUrl: string) => PrCommentRecord | undefined;
@@ -14520,8 +14468,7 @@ export async function renewReviewClaimOnGitHub(opts: {
   }
 }
 
-/** W1-T18701: renew every {@link REVIEW_CLAIM_RENEW_MS} until stopped or {@link REVIEW_LOCK_TTL_MS} expires.
- * The timer never keeps the process open. */
+/** W1-T18701: renew each {@link REVIEW_CLAIM_RENEW_MS} until stopped or {@link REVIEW_LOCK_TTL_MS} expires; timer never keeps process open. */
 export function keepReviewClaimRenewed(renew: () => Promise<string | undefined>, onKept: (reason: string) => void,
   timing: { everyMs?: number; forMs?: number } = {}): () => void {
   const everyMs = timing.everyMs ?? REVIEW_CLAIM_RENEW_MS;

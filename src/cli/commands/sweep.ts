@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
@@ -7,6 +8,7 @@ import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
+import { SWEEP_OPEN_PRS_STEP } from "../../lib/ledger-carry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
@@ -1185,6 +1187,26 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   };
 }
 
+async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<unknown> {
+  let live: string;
+  try {
+    live = await readFile(ledgerPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  for (const line of live.split("\n").reverse()) {
+    if (!line.includes(SWEEP_OPEN_PRS_STEP)) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row?.step === SWEEP_OPEN_PRS_STEP && row.repo === repository) return row.open_prs;
+    } catch (error) {
+      console.error(`ledger: dropping unparseable open PR snapshot in ${ledgerPath}:`, error);
+    }
+  }
+  return undefined;
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1417,6 +1439,14 @@ export function buildSweepHook(
           isMerged,
           ...planReads,
         }));
+      if (!tickRead) {
+        const repository = `${owner}/${repo}`;
+        const open_prs = [...new Set(openPrs.map(({ prNumber }) => `${repository}#${prNumber}`))].sort();
+        const previous = await readRecordedOpenPrSet(ledgerPath, repository);
+        if (JSON.stringify(previous) !== JSON.stringify(open_prs)) {
+          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });
+        }
+      }
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);
       thisPassReviewInputViews = openPrs.map(({ prNumber, prUrl, headSha, reviewInputDigest, reviewState, taskId }) =>
@@ -1732,7 +1762,7 @@ export function buildSweepLightHook(
   const {
     createPlanFilingClassificationTelemetry, fixRungAllowedBesideInFlight, buildSweepEffects,
     inFlightTaskIdsFrom, blockedFixableIsRequeueOnly, lightPassActionable, reviewOnlyLightPassDeps,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, codeScanningJudgeDeps, createLightPassCompareReader,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, standingRiskStopSettler, codeScanningJudgeDeps, createLightPassCompareReader,
   } = host;
   const legacyResequenceShape = typeof reviewerCodeRecoveryOrIsMerged === "function";
   const reviewerCodeRecovery = legacyResequenceShape ? undefined : reviewerCodeRecoveryOrIsMerged;
@@ -1920,6 +1950,8 @@ export function buildSweepLightHook(
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           judgeBesideChecks: true,
           checkMergeBesideCi: (pr, mainSha) => mergedHeadDeps(() => config).checkBesideCi(pr.prUrl, pr.headSha, mainSha),
+          // This pass starts fix rounds too, so it also asks the second model first about a stop the judge was only unsure of (#25585).
+          settleStandingStop: (stop, hands) => standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log)(stop, hands),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),

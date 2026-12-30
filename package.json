@@ -122,7 +122,7 @@
     "changelog": "commit-and-tag-version"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.354",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@swc/core": "^1.16.32",
     "acorn": "8.19.2",
@@ -138,7 +138,7 @@
     "@commitlint/config-conventional": "^21.2.0",
     "@stryker-mutator/core": "^9.6.1",
     "@types/node": "^24.19.1",
-    "commit-and-tag-version": "^13.6.1",
+    "commit-and-tag-version": "^13.6.3",
     "dependency-cruiser": "18.9.1",
     "fast-check": "^4.11.0",
     "jscpd": "^5.4.4"

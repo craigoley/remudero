@@ -89,9 +89,9 @@ function inWindow<T extends { startTs: string }>(runs: readonly T[], sinceTs: st
 /**
  * One row per task class seen in the window, credited as merged, listed open, or filed.
  *
- * `merged` counts `shipped` credits joined to a class by run id, so a class is never credited
- * from the ledger verdict alone. The denominator is `filed` when filings are supplied, else
- * dispatched attempts; a rate below {@link CLOSURE_POPULATION_FLOOR} is refused.
+ * `merged` counts distinct credited runs by merge time. The rate population combines them
+ * with attempts started in the window, counting each run once. Filing counts have no task
+ * identity to join to credits. A population below {@link CLOSURE_POPULATION_FLOOR} is refused.
  * `costPerMerge` divides every in-window run's cost, refused runs included, by `merged`, so
  * refusing more can never lower it; it is `null` at zero merges rather than a false 0.
  */
@@ -112,17 +112,19 @@ export function closureByClass(
     startOfRun.set(r.runId, r.startTs);
   }
   const classes = new Set<string>();
-  const mergedRunIds = new Map<string, string[]>();
+  const mergedRunIds = new Map<string, Set<string>>();
   const mergeTsByRun = new Map<string, string>();
   for (const s of shipped) {
     if (sinceTs && s.mergeTs !== undefined && !(Date.parse(s.mergeTs) > Date.parse(sinceTs))) continue;
     const c = classOfRun.get(s.runId) ?? classOfTask.get(s.taskId) ?? UNKNOWN_CLASS;
     classes.add(c);
-    mergedRunIds.set(c, [...(mergedRunIds.get(c) ?? []), s.runId]);
+    const credits = mergedRunIds.get(c) ?? new Set<string>();
+    credits.add(s.runId);
+    mergedRunIds.set(c, credits);
     if (s.mergeTs !== undefined) mergeTsByRun.set(s.runId, s.mergeTs);
   }
   const costByClass = new Map<string, number>();
-  const attemptsByClass = new Map<string, number>();
+  const attemptsByClass = new Map<string, Set<string>>();
   const unpricedByClass = new Map<string, number>();
   const unpricedRunIds = new Set<string>();
   for (const r of windowed) {
@@ -133,7 +135,9 @@ export function closureByClass(
       unpricedByClass.set(c, (unpricedByClass.get(c) ?? 0) + 1);
       unpricedRunIds.add(r.runId);
     } else costByClass.set(c, (costByClass.get(c) ?? 0) + r.costUsd);
-    attemptsByClass.set(c, (attemptsByClass.get(c) ?? 0) + 1);
+    const attempts = attemptsByClass.get(c) ?? new Set<string>();
+    attempts.add(r.runId);
+    attemptsByClass.set(c, attempts);
   }
   const openByClass = new Map<string, number>();
   for (const c of openTaskClasses) {
@@ -150,11 +154,11 @@ export function closureByClass(
   }
   const out: ClassClosure[] = [];
   for (const taskClass of [...classes].sort()) {
-    const mergedIds = mergedRunIds.get(taskClass) ?? [];
+    const mergedIds = [...(mergedRunIds.get(taskClass) ?? [])];
     const merged = mergedIds.length;
     const open = openByClass.get(taskClass) ?? 0;
     const filed: number | "not supplied" = filedByClass ? (filedByClass.get(taskClass) ?? 0) : "not supplied";
-    const denominator = typeof filed === "number" ? filed : (attemptsByClass.get(taskClass) ?? 0);
+    const denominator = new Set([...(attemptsByClass.get(taskClass) ?? []), ...mergedIds]).size;
     const mergeRate: MergeRate =
       denominator < CLOSURE_POPULATION_FLOOR
         ? { kind: "refused", merged, denominator, floor: CLOSURE_POPULATION_FLOOR }
@@ -182,10 +186,10 @@ export function closureByClass(
 }
 
 /** The merge-rate cell as prose: the rate with its denominator, or the refusal with the floor. */
-export function mergeRateCell(rate: MergeRate, population: "attempts" | "filings" = "attempts"): string {
+export function mergeRateCell(rate: MergeRate): string {
   return rate.kind === "rate"
-    ? `${rate.value} (${rate.merged} of ${rate.denominator} ${population})`
-    : `REFUSED (population ${rate.denominator} below floor ${rate.floor}, P48; ${rate.merged} of ${rate.denominator} ${population})`;
+    ? `${rate.value} (${rate.merged} of ${rate.denominator} attempts)`
+    : `REFUSED (population ${rate.denominator} below floor ${rate.floor}, P48; ${rate.merged} of ${rate.denominator} attempts)`;
 }
 
 /** The cost-per-merge cell: the figure, or `n/a`, with `unpriced: <n>` beside it (W1-T6466). */
@@ -205,7 +209,7 @@ export function renderClosureByClass(rows: readonly ClassClosure[]): string {
     "|---|---|---|---|---|---|---|",
     ...rows.map(
       (r) =>
-        `| ${r.taskClass} | ${r.filed} | ${r.merged} | ${r.open} | ${mergeRateCell(r.mergeRate, typeof r.filed === "number" ? "filings" : "attempts")} | ` +
+        `| ${r.taskClass} | ${r.filed} | ${r.merged} | ${r.open} | ${mergeRateCell(r.mergeRate)} | ` +
         `${closureCostCell(r)} | ${r.lastMergeTs ?? "(none)"} |`,
     ),
   ].join("\n");

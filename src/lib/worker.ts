@@ -909,11 +909,9 @@ export function workerLedgerFields(r: WorkerResult): {
     // Fixture defaults only; collectWorkerResult populates both explicitly (W1-T2245).
     compaction_configured: r.compactionConfigured ?? false,
     compaction_failures: r.compactionFailures ?? [],
-    // Per-call wall-clock, mirrored verbatim off `WorkerResult.workerDurationMs`. `undefined`, never a guessed 0, on a fixture that never
-    // spawned; JSON.stringify then drops the key entirely — the same "absent, never guessed" discipline `max_turns` keeps (W1-T477).
+    // Mirror workerDurationMs; unspawned fixtures omit it rather than guessing 0 (W1-T477).
     worker_duration_ms: r.workerDurationMs,
-    // Additive and observational: a row with no safeguard refusal and no observed stop reason carries none of these keys, so
-    // it stays byte-identical to before. `safeguard_refusal_category` is `null` (key present) when a refusal named none.
+    // Omit unobserved safeguard/stop keys; a refusal without a category records null.
     ...(r.safeguardRefusal
       ? {
           safeguard_refusal_category: r.safeguardRefusal.category,
@@ -1919,10 +1917,8 @@ export function resolveDispatchLaneToolBound(lane: string, provider: string = "c
   }
   const bound = byProvider[provider];
   if (bound !== undefined) return bound;
-  // FAIL CLOSED ON THE PROVIDER AXIS TOO (W1-T3656). A lane with no entry for this provider has not been ruled eligible for it -- alert_fix
-  // is the live example, since it commits and pushes and the check-runner deliberately cannot. Falling back to the Claude list would route
-  // a lane whose surface the adapter cannot honour, and the spawn would throw deeper in with a worse message; falling back to a SMALLER
-  // list would be W1-T3616's narrowing by the back door.
+  // Fail closed for ineligible providers (W1-T3656): alert_fix needs git writes the check-runner lacks.
+  // Claude fallback could exceed the adapter's surface; a smaller list silently narrows it (W1-T3616).
   throw new Error(
     `dispatch lane '${lane}' declares no tool bound for provider '${provider}' — refusing rather than ` +
       `borrowing another provider's list (W1-T3656). Declare one, or do not route this lane there.`,
@@ -6547,6 +6543,18 @@ function depsRootFor(repoDir: string, explicit: string | undefined): string {
   const reposDir = dirname(repoDir);
   if (reposDir.split(sep).pop() !== "repos") failDeps("no_deps_root", `${repoDir} is not under <config.root>/repos`);
   return join(dirname(reposDir), "deps");
+}
+
+/** The package set {@link provisionDependencyTree} already installed for `treeRoot`'s lock file, stamped as used now, or undefined
+ * when there is none. It never installs: the build lane does that while it cuts a run's worktree, before it cuts an engine. */
+export function storedDependencyTree(depsRoot: string, treeRoot: string, nowMs: number): string | undefined {
+  const name = readPackageName(treeRoot);
+  if (name.kind !== "named") return undefined;
+  const tree = join(depsRoot, depsPackageSegment(name.name), lockedPackagesHash(treeRoot));
+  const modules = join(tree, "node_modules");
+  if (!existsSync(modules) || !installHoldsLockedPackages(treeRoot, modules)) return undefined;
+  stampDependencyTreeUse(tree, nowMs);
+  return modules;
 }
 
 /** Take the exclusive lock at `lockPath`, or return "reuse" once `treeNm` exists. Waits at most {@link DEPS_LOCK_WAIT_MS}, and

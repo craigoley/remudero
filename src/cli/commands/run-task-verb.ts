@@ -23,7 +23,7 @@ import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsP
 import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
+import { WORKER_CHANGED_NOTHING_REASON, type TaskScratchOmission } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -44,6 +44,7 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
+import { withAddedCredentialCheck } from "../../lib/preopen-credential-check.js";
 import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
@@ -659,7 +660,7 @@ export interface RunTaskCommandHost {
     fetchChangedFiles?: (prNumber: string) => Promise<string[] | undefined>;
   }) => (owner: string, repo: string) => GitHub;
   readonly readRegistrationChanges: (repoDir: string, paths: readonly string[], baseRef?: string, git?: PublishAbandonedFixOwnerAheadDeps["runGit"], headRef?: string) => RegistrationChange[];
-  readonly commitWorkerEdits: (repoDir: string, declaredPaths: readonly string[], message: string, deps?: PublishAbandonedFixOwnerAheadDeps, acceptance?: readonly AcceptanceCriterion[], options?: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter }) => WorkerEditCommit;
+  readonly commitWorkerEdits: (repoDir: string, declaredPaths: readonly string[], message: string, deps?: PublishAbandonedFixOwnerAheadDeps, acceptance?: readonly AcceptanceCriterion[], options?: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; taskId?: string; aliasRewriter?: TestAliasRewriter }) => WorkerEditCommit;
   readonly fixRoundGitOwnership: (config: Pick<Config, "workerProviders">) => { harnessCommits: boolean; cashTools: string[] | undefined };
   readonly MISSING_COMMIT_MESSAGE_REASON: string;
   readonly harnessCommitForShellLessWorker: (input: {
@@ -1245,6 +1246,7 @@ export interface MaterializationFailure {
 }
 
 export interface WorkerEditCommit {
+  readonly omittedScratch?: TaskScratchOmission;
   /** True only when the worker's edits were committed onto the branch. */
   readonly committed: boolean;
   /** The new HEAD sha, present only when `committed`. */
@@ -1560,17 +1562,19 @@ function watchDispatchSpawn(
       if ((spawnArgs.workerClass ?? "implement") !== "implement") return { ended: false, reason: "not an implement worker" };
       const cwd = spawnArgs.cwd;
       let undeclaredPaths: readonly string[] = [];
+      let omittedScratch: TaskScratchOmission | undefined;
       try {
         // The W1-T7697 checkpoint path (yieldAtWorkerBoundary): retain the disk work, push it, then release the lane.
         if ((seams.hasUncommittedChanges ?? worktreeHasUncommittedChanges)(cwd)) {
           const checkpoint = (seams.commit ?? commitWorkerEdits)(cwd, task.files ?? [],
             `${checkpointCommitSubject(`yield at ${trigger === "recycle" ? "container recycle" : trigger === "restart" ? "daemon restart" : "quiet worker"}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume\nfailed: none\n\nRemudero-Task: ${taskId}`,
-            {}, task.acceptance, { checkpoint: true });
+            {}, task.acceptance, { checkpoint: true, taskId });
           // W1-T8008: a checkpoint keeps undeclared work too; only what git forces (markers, unresolved paths) refuses.
           if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) {
             return { ended: false, reason: `checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}` };
           }
           undeclaredPaths = checkpoint.undeclared;
+          omittedScratch = checkpoint.omittedScratch;
         }
         await pushRestartCheckpoint(cwd, seams.push); // W1-T8397: the recycle/quiet/restart round end skips the PR gate too
       } catch (error) {
@@ -1578,6 +1582,7 @@ function watchDispatchSpawn(
       }
       const checkpointSha = (seams.headSha ?? ((dir: string) => hostWorktreeGit(dir, ["rev-parse", "HEAD"]).trim()))(cwd);
       state.ended = new QuietRoundEndedError({ checkpointSha, reason, ...(trigger ? { trigger } : {}),
+        ...(omittedScratch ? { omittedScratch } : {}),
         ...(undeclaredPaths.length > 0 ? { undeclaredPaths: [...undeclaredPaths] } : {}) });
       abort.abort();
       return { ended: true, checkpointSha };
@@ -1590,8 +1595,11 @@ function watchDispatchSpawn(
   });
 }
 
-function checkpointUndeclaredFields(undeclared: readonly string[]): { undeclared_paths?: string[] } {
-  return undeclared.length === 0 ? {} : { undeclared_paths: [...undeclared] };
+function checkpointUndeclaredFields(undeclared: readonly string[], omittedScratch?: TaskScratchOmission): {
+  undeclared_paths?: string[]; omitted_scratch_entries?: string[]; omitted_scratch_files?: number; omitted_scratch_bytes?: number;
+} {
+  return { ...(undeclared.length === 0 ? {} : { undeclared_paths: [...undeclared] }),
+    ...(omittedScratch ? { omitted_scratch_entries: omittedScratch.entries, omitted_scratch_files: omittedScratch.files, omitted_scratch_bytes: omittedScratch.bytes } : {}) };
 }
 
 async function commitAndPushRestartCheckpoint(
@@ -1601,15 +1609,17 @@ async function commitAndPushRestartCheckpoint(
   waitingOn: string,
   seams: { push?: typeof gitPushRunBranchAsync; hasUncommittedChanges?: RunTaskCommandHost["worktreeHasUncommittedChanges"];
     mergedMainSha?: string; typecheck?: (cwd: string) => Promise<unknown> } = {},
-): Promise<{ undeclared: readonly string[] }> {
+): Promise<Pick<WorkerEditCommit, "undeclared" | "omittedScratch">> {
   const { commitWorkerEdits, worktreeHasUncommittedChanges } = helperHost;
   let undeclared: readonly string[] = [];
+  let omittedScratch: TaskScratchOmission | undefined;
   if ((seams.hasUncommittedChanges ?? worktreeHasUncommittedChanges)(worktreePath)) {
     const checkpoint = commitWorkerEdits(worktreePath, task.files ?? [],
       `${checkpointCommitSubject(`yield at ${waitingOn}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume ${waitingOn}\nfailed: none\n\nRemudero-Task: ${taskId}`,
-      {}, task.acceptance, { checkpoint: true });
+      {}, task.acceptance, { checkpoint: true, taskId });
     if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
     undeclared = checkpoint.undeclared;
+    omittedScratch = checkpoint.omittedScratch;
   }
   if (seams.mergedMainSha) {
     try {
@@ -1619,7 +1629,7 @@ async function commitAndPushRestartCheckpoint(
     }
   }
   await pushRestartCheckpoint(worktreePath, seams.push);
-  return { undeclared };
+  return { undeclared, ...(omittedScratch ? { omittedScratch } : {}) };
 }
 
 async function pushRestartCheckpoint(worktreePath: string, push: typeof gitPushRunBranchAsync = gitPushRunBranchAsync): Promise<void> {
@@ -1629,9 +1639,10 @@ async function pushRestartCheckpoint(worktreePath: string, push: typeof gitPushR
 
 function freshnessYieldRows(a: {
   waitingOn: string; branch: string; headSha: string; undeclared: readonly string[];
+  omittedScratch?: TaskScratchOmission;
   freshness?: { oldSha: string; newSha: string }; recycle?: string;
 }): Array<{ step: string; fields: Record<string, unknown> }> {
-  const undeclared = checkpointUndeclaredFields(a.undeclared);
+  const undeclared = checkpointUndeclaredFields(a.undeclared, a.omittedScratch);
   return [
     { step: "run.freshness_handoff", fields: { waiting_on: a.waitingOn, branch: a.branch, head_sha: a.headSha,
       ...(a.freshness ? { old_sha: a.freshness.oldSha, new_sha: a.freshness.newSha } : { trigger: "recycle", detail: a.recycle }), ...undeclared } },
@@ -1644,7 +1655,7 @@ function roundEndedHandoffRows(
   branch: string,
 ): Array<{ step: string; fields: Record<string, unknown> }> {
   const headSha = detail.checkpointSha ?? null;
-  const undeclared = checkpointUndeclaredFields(detail.undeclaredPaths ?? []);
+  const undeclared = checkpointUndeclaredFields(detail.undeclaredPaths ?? [], detail.omittedScratch);
   if (detail.trigger !== "recycle" && detail.trigger !== "restart") {
     return [{ step: "verdict", fields: { verdict: "handed_off", reason: "quiet_worker_round_ended", branch, head_sha: headSha, detail: detail.reason, ...undeclared } }];
   }
@@ -6537,8 +6548,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const recycle = freshness ? undefined : recyclePending();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
+      let omittedScratch: TaskScratchOmission | undefined;
       try {
-        ({ undeclared } = await commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn, { mergedMainSha: restoredReconcile?.merged ? restoredReconcile.mainSha : undefined }));
+        ({ undeclared, omittedScratch } = await commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn, { mergedMainSha: restoredReconcile?.merged ? restoredReconcile.mainSha : undefined }));
       } catch (error) {
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_failed", waiting_on: waitingOn,
           detail: String((error as Error)?.message ?? error), branch, cost_usd: costUsd, ...terminalVerdictFields(impl) });
@@ -6547,7 +6559,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
-      for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared,
+      for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared, omittedScratch,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
         const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };
         log(row.step, row.step === "verdict" ? { ...fields, cost_usd: costUsd, ...terminalVerdictFields(impl) } : fields);
@@ -7138,16 +7150,16 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return baseGate ? baseGate(path, signal) : { kind: "pass", durationMs: 0 };
     };
     // The task's own filed `grep:` proofs, at the worker's head: a miss is a named step in this repair round, not a terminal pr_open.refused.
-    const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
+    const preopenGate = reconciledGate === undefined ? undefined : withAddedCredentialCheck(withFiledProofCheck(
       reconciledGate,
       (opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [],
       runProofOnPushedTree,
       { owner, repo: task.repo },
       () => leftOut.paths.length > 0,
-    );
+    ));
     // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
-    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
+    const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: Awaited<ReturnType<NonNullable<typeof preopenGate>>> } | { yielded: RunResult }> => {
       const settled = new AbortController();
       const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
@@ -7180,6 +7192,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
+        ...(gate.credentialCheck ? { credential_check: gate.credentialCheck } : {}),
         backstop_ms, backstop_basis, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
         ...(failedDetail ? { failed_detail: failedDetail } : {}),
         ...(gate.kind === "unmeasured" || gate.kind === "skipped" ? { reason: gate.reason } : {}), ...gateFields });
@@ -7219,10 +7232,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
         log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
+          ...(repairedGate.credentialCheck ? { credential_check: repairedGate.credentialCheck } : {}),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
           ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
           ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
         updatePreopenGateAlert({ ...gateHistory, log });
+        const remainingCredentials = repairedGate.credentialCheck?.places ?? [];
+        if (remainingCredentials.length > 0) {
+          const reason = `${taskId}: credential-shaped value remains at ${remainingCredentials.join(", ")}`;
+          keepUnpushedRunHead("preopen.credential", { cause: "secret-refused", built: true });
+          log("verdict", { verdict: "failed", reason, stage: "preopen.credential", branch, cost_usd: costUsd,
+            billing_mode: billingMode(impl.childEnvKeys), account_label: impl.accountLabel, ...terminalVerdictFields(impl) });
+          say(`verdict: failed — ${reason}`);
+          return { taskId, runId, merged: false, costUsd, verdict: "failed" };
+        }
         // W1-T10752: a run never opens a PR over an unresolved merge. The worktree stays as evidence and the restored head is kept.
         const stillConflicted = reconcilePaths.length === 0 ? [] : unresolvedMainConflicts(worktreePath, reconcilePaths);
         if (stillConflicted.length > 0) {

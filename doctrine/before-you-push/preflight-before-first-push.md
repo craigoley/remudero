@@ -22,12 +22,18 @@ Commit first, then run `node --import tsx scripts/preflight-author.mjs` before t
 pins `origin/main`, verifies the committed tree and each selected test path, checks the shipped
 census counts before expensive validation, runs default static preflight (less the steps left to CI) and the module-level affected floor, and refuses missing/zero test
 summaries. A test helper, a `.remudero/` file or a `hooks/` file selects the suites that import, name or read it
-(W1-T12506), and every suite when none does. A `deploy/` file, or a json file that is neither at the root nor under a
+(W1-T12506). A `deploy/` file, or a json file that is neither at the root nor under a
 dot-directory, selects its readers from main's newest nightly read map: the suites recorded reading it, plus the suites
 whose reads are not all recorded and that name it, its file name or a directory above it (W1-T12505). The receipt's
-`readMapSha` names the map used. When no map can speak, `readMapFallback` names why and every suite is selected. Other
-configuration, dependency, fixture, unknown and empty-floor changes, and a `.github/` file no suite names, fall back to
-every suite, without full-suite coverage instrumentation. A failing test is not
+`readMapSha` names the map used, or `readMapFallback` names why no map could speak. The author run never runs or lists
+every suite (W1-T12507): where the shared selector answers a full run (an unmodelled configuration, dependency, fixture
+or unknown path, a path no suite reads, or an input it cannot read) or an empty floor, the selection is
+`bounded-fallback`. It sets the paths it could not model aside and runs, within the author budget and in reach order,
+the changed tests, the suites that import, name or (with a usable read map) read each set-aside path, the selector's
+answer for the modelled rest, and the suites that failed on main's last 10 completed ci.yml runs (read within 30 s).
+`bounded.unreadable` names each part that could not be read; a bounded set empty after every arm refuses a zero-test
+green. The receipt's `ciOwns` (`paths`, `suitesLeft`) and one `ci owns:` console line name what is left to CI's full
+run, which the shared selector still answers for ci.yml and the build lane. No coverage instrumentation runs. A failing test is not
 retried into a green verdict. An unsuccessful static gate stops before affected tests: the receipt cannot
 pass, retains the selected floor and native static outcome, and explicitly records why tests were not run.
 Use the full-parity commands below when deliberately collecting further diagnostic evidence.

@@ -76,7 +76,7 @@ test('W1-T12953 criterion 1: a full-fallback static stage is priced by the stati
     {bytes: priced(row), basis: 'measured-static-preflight', row: 'full-fallback-static-preflight', measuredPeakBytes: row});
   // The CLI bump's case through the production run: 18,398,715,904 bytes free, refused before this task.
   const {status, receipt, seen} = await fullFallbackRun(t, 18_398_715_904);
-  assert.equal(receipt.selectedArm, 'full-fallback', JSON.stringify(receipt.error));
+  assert.equal(receipt.selectedArm, 'bounded-fallback', JSON.stringify(receipt.error));
   assert.equal(status, 3, 'a full fallback is never green');
   const staticRow = seen.find(row => row.stage === 'static-preflight');
   assert.equal(staticRow?.workload.selection, 'full-fallback');
