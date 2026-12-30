@@ -90,24 +90,17 @@ test("W1-T68 criterion 2: the check reports an unused import planted in a source
   });
 });
 
-test("W1-T68 criterion 3: the export surface of each listed module matches origin/main", t => {
-  const testPath = "test/ci/no-source-file-declares-an-unused-local.test.ts";
-  const base = execFileSync("git", ["rev-parse", "origin/main"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-  // This cleanup's preservation guard retires after landing; future API changes remain possible.
-  const landed = execFileSync("git", ["ls-tree", "--name-only", base, "--", testPath],
-    { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-  if (landed === testPath) {
-    t.skip("the export preservation guard applies to the PR adding this check");
-    return;
-  }
+test("W1-T68 criterion 3: the export surface of each listed module matches origin/main", () => {
+  // Immutable origin/main snapshot measured for this task; no remote ref or fetch is required.
+  const base = "ba3415783417b210d85af12d56eef014fed83714";
   const files = execFileSync("git", ["ls-tree", "-r", "--name-only", base, "--", ...listedModules],
-    { cwd: REPO_ROOT, encoding: "utf8" }).trim().split("\n").filter(Boolean);
+    { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).trim().split("\n").filter(Boolean);
   assert.ok(files.length > 0);
   for (const file of listedModules) {
     assert.equal(existsSync(join(REPO_ROOT, file)), files.includes(file), `${file}: module presence must match origin/main`);
   }
   const sources = new Map(files.map(file => [join(REPO_ROOT, file),
-    execFileSync("git", ["show", `${base}:${file}`], { cwd: REPO_ROOT, encoding: "utf8" })]));
+    execFileSync("git", ["show", `${base}:${file}`], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })]));
   const before = withSourceProject(sources, project => exportSurface(project, files));
   const after = withSourceProject(new Map(), project => exportSurface(project, files));
   assert.deepEqual(after, before, "export names and declared types must match origin/main");
