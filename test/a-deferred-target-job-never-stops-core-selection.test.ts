@@ -229,6 +229,8 @@ test("W1-T14600 criterion 1: only a job that dispatched in this tick ends the ti
 test("W1-T19638 criterion 1: core refills a free lane while an admitted target job child is unsettled", async () => {
   const run = await drive({ laneCount: 3, ticks: 1, core: ["C1", "C2"], holdTargetUntilCore: true,
     admission: { wipLimit: 2, observedOpenCount: 0 } });
+  assert.deepEqual(run.events.filter((event) => event.tick === 1).map((event) => [event.kind, event.id]),
+    [["target", "WRECK-T1"], ["core", "C1"]], "the admitted job and core both start in the same tick");
   assert.deepEqual(run.coreWhileTargetUnsettled, [{ tick: 1, kind: "core", id: "C1" }]);
 });
 
