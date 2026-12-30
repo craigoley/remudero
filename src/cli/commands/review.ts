@@ -4416,14 +4416,14 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
   }
 }
 
-/** W1-T15438: removes a record this run wrote but could not row. A removal that fails is named on stderr: the run exits 1 regardless. */
-function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): void {
+function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): string | undefined {
   try {
     remove(path);
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
-    console.error(`rmd review: the record at ${path} could not be removed (${reason})`);
+    return reason;
   }
+  return undefined;
 }
 
 /** W1-T15438 C4: the sha of the code this process loaded, read as this module is evaluated: in a bundle, right after
@@ -4592,18 +4592,23 @@ export async function writeRecordOnlyReview(args: {
     args.exit.as("record-unwritten");
     const refused = `rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
       `(${String((logError as Error)?.message ?? logError)}) for ${args.path}`;
-    if (earlierRecord === undefined) {
-      removeRecord(args.path, args.remove);
-    } else {
+    let restored = false;
+    if (earlierRecord !== undefined) {
       try {
         writeAtomic(args.path, earlierRecord, { mode: 0o600, tmpTag: "record" });
+        restored = true;
       } catch (restoreError) {
-        removeRecord(args.path, args.remove);
         console.error(`rmd review: the earlier decision at ${args.path} was lost because it could not be restored ` +
           `(${String((restoreError as Error)?.message ?? restoreError)})`);
       }
     }
-    console.error(refused);
+    if (restored) {
+      console.error(refused);
+    } else {
+      const reason = removeRecord(args.path, args.remove);
+      const outcome = reason === undefined ? "was removed" : `is still on disk: it could not be removed (${reason})`;
+      console.error(`${refused}; the record at ${args.path} ${outcome}`);
+    }
     return 1;
   }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
