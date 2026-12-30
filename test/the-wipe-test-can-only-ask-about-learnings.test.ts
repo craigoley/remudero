@@ -14,10 +14,10 @@ import type { ProbeExecResult } from "#src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "#src/lib/isolation.js";
 import { loadReconArtifact, main, runTask, wipeTestCommand, writeReconArtifact } from "#src/run-task.js";
 import type { RunResult } from "#src/lib/run-result.js";
+import * as wipeTest from "#src/lib/wipe-test.js";
 import {
   aggregateWipeTestPairs,
   computeWipeTestDelta,
-  isWipeTestNullPair,
   ledgerWipeTestPair,
   resolveWipeTestFactor,
   wipeTestFactorMasksLearnings,
@@ -548,14 +548,24 @@ test("a pair reconstructed WITHOUT a factor field (as any pre-W1-T2512 pair or l
 // ═══ criterion 7: both zero-work backstops still refuse a pair neither arm measured, for every
 // factor ══════════════════════════════════════════════════════════════════════════════════════
 
-test("isWipeTestNullPair: a recon-factor pair where neither arm did any work is still a null pair", () => {
-  const nullPair: WipeTestPair = {
-    taskId: "W1-T1",
-    factor: "recon",
-    armA: noWorkResult("A1"),
-    armB: noWorkResult("B1"),
-  };
-  assert.equal(isWipeTestNullPair(nullPair), true);
+test("W1-T20114 criterion 1: isWipeTestNullPair is not exported", () => {
+  assert.equal(Object.hasOwn(wipeTest, "isWipeTestNullPair"), false);
+});
+
+test("W1-T20114 criterion 2: a null recon-factor pair writes no wipetest.pair line and leaves the ledger byte-unchanged", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-wipe-test-factor-null-"));
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, '{"step":"unrelated.line"}\n', "utf8");
+    const before = readFileSync(ledgerPath);
+    const nullPair: WipeTestPair = { taskId: "W1-T1", factor: "recon", armA: noWorkResult("A1"), armB: noWorkResult("B1") };
+    const delta = ledgerWipeTestPair(ledgerPath, "RUN-NULL", nullPair);
+    assert.equal(delta.factor, "recon");
+    assert.deepEqual(readFileSync(ledgerPath), before);
+    assert.equal(readLedgerLines(ledgerPath).filter((line) => line.step === WIPE_TEST_PAIR_STEP).length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("ledgerWipeTestPair: a null recon-factor pair writes NO wipetest.pair line, ledger left byte-unchanged", () => {

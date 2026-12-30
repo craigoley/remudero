@@ -94,7 +94,8 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { resolveRepoLayout } from "../../lib/repo-layout.js";
-import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsInjection, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsRoundsToGreen } from "../../lib/fix-rounds-to-green.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { diffAnchor, removedLineAbsentCriterion } from "../../lib/main-repair-acceptance.js";

@@ -8,7 +8,7 @@ import { readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { WRITE_ONLY_LEDGER_BASELINE as LEDGER } from "#src/lib/baseline-self-serve.js";
+import { judgeWriteOnlyBaselineEdit, WRITE_ONLY_LEDGER_BASELINE as LEDGER } from "#src/lib/baseline-self-serve.js";
 import { GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { prBranchRepo } from "#test/helpers/pr-branch-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -67,7 +67,7 @@ async function leavesBaselineOut(t: TestContext, text: string, reason: RegExp, s
   assert.equal(readFileSync(join(b.repo.dir, LEDGER), "utf8"), text, "the refused edit stays in the worktree");
 }
 
-test("W1-T17683 criterion 1: a record-only row for the build's own new step is committed", async (t) => {
+test("W1-T19431 criterion 6: a record-only row for the build's own new step still commits beside its source", async (t) => {
   const b = build(t);
   b.write(SOURCE, EMITS_NEW);
   b.write(LEDGER, withRow);
@@ -91,7 +91,7 @@ test("W1-T17683 criterion 1: a row added in a later turn, for the step the first
   assert.deepEqual(b.committed(), [LEDGER, SOURCE]);
 });
 
-test("W1-T17683 invariant: a writeOnly addition is still refused", async (t) => {
+test("W1-T19431 criterion 4: an author build still refuses to add a writeOnly entry", async (t) => {
   await leavesBaselineOut(t, edited((doc) => { doc.writeOnly.push(NEW_STEP); }), /adds zz\.author_new_step to "writeOnly"/);
   // A good row does not carry a loosening in with it.
   await leavesBaselineOut(t, edited((doc) => { doc.recordOnly[NEW_STEP] = REASON; doc.writeOnly.push("zz.more_debt"); }),
@@ -140,7 +140,7 @@ test("W1-T17683: an empty reason is refused", async (t) => {
   await leavesBaselineOut(t, edited((doc) => { doc.recordOnly[NEW_STEP] = "  "; }), /has an empty reason/);
 });
 
-test("W1-T17683: removing or rewording an entry main holds is refused, even beside a good row", async (t) => {
+test("W1-T19431 criterion 5: an author build still refuses to remove or reword a main recordOnly row", async (t) => {
   await leavesBaselineOut(t, edited((doc) => { doc.recordOnly[NEW_STEP] = REASON; delete doc.recordOnly[MAIN_ROW]; }), /removes or rewords main's entries/);
   await leavesBaselineOut(t, edited((doc) => { doc.recordOnly[NEW_STEP] = REASON; doc.writeOnly.shift(); }), /removes or rewords main's entries/);
   // Main holds this row although no source on main emits its step, so the shared judge alone would admit the rewording.
@@ -191,4 +191,47 @@ test("W1-T17683: a fix round's commit does not admit the row; its own judge at p
   const row = await b.commit({ prTaskId: "W1-T1" });
   assert.deepEqual(row.undeclared, [LEDGER]);
   assert.equal(row.ledger_edit_refused, undefined);
+});
+
+const DEBT = MAIN.writeOnly[0]!;
+const withoutDebt = edited((doc) => { doc.writeOnly = doc.writeOnly.filter((step) => step !== DEBT); });
+const EMITS_DEBT = `log("${DEBT}", {});\n`;
+const READS_DEBT = `export const reads = (row) => row.step === "${DEBT}";\n`;
+
+test("W1-T19431 criterion 1: an author build retires a debt entry its own change gives a reader", async (t) => {
+  const b = build(t);
+  b.write(SOURCE, EMITS_DEBT);
+  await b.commit();
+  b.write("src/lib/other.ts", READS_DEBT);
+  b.write(LEDGER, withoutDebt);
+  const row = await b.commit({ declaredPaths: [SOURCE, "src/lib/other.ts"] });
+  assert.equal(row.step, "implement.harness_commit");
+  assert.equal(row.undeclared, undefined);
+  assert.deepEqual(row.removed_debt_steps, [DEBT]);
+  assert.deepEqual(b.committed(), [LEDGER, SOURCE, "src/lib/other.ts"]);
+  assert.equal(b.repo.git("show", `HEAD:${LEDGER}`), withoutDebt.trim());
+  assert.equal(b.repo.git("status", "--porcelain"), "");
+});
+
+test("W1-T19431 criterion 2: a debt removal whose step stays write-only is still refused", async (t) => {
+  await leavesBaselineOut(t, withoutDebt, /removes or rewords main's entries/, EMITS_DEBT);
+  await leavesBaselineOut(t, withoutDebt, /removes or rewords main's entries/, EMITS_DEBT + READS_DEBT);
+  await leavesBaselineOut(t, withoutDebt, /removes or rewords main's entries/, READS_DEBT);
+});
+
+test("W1-T19431 criterion 3: a reader the commit leaves out does not admit a debt removal", async (t) => {
+  const b = build(t);
+  b.write(SOURCE, EMITS_DEBT);
+  b.write("src/lib/other.ts", READS_DEBT);
+  b.write(LEDGER, withoutDebt);
+  const row = await b.commit();
+  assert.deepEqual(row.undeclared, [LEDGER, "src/lib/other.ts"]);
+  assert.match((row.ledger_edit_refused as string[]).join("\n"), /removes or rewords main's entries/);
+  assert.equal(row.removed_debt_steps, undefined);
+  assert.deepEqual(b.committed(), [SOURCE]);
+});
+
+test("W1-T19431 criterion 7: the shared ledger judge still admits a debt removal with no reader", () => {
+  assert.deepEqual(judgeWriteOnlyBaselineEdit({ before: MAIN_TEXT, after: withoutDebt, main: MAIN_TEXT, presence: new Map() }),
+    { kind: "admitted", removedDebt: [DEBT], removedRecordOnly: [], recordedSteps: [] });
 });
