@@ -4,8 +4,16 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { rankQuarantineCandidates } from "#scripts/test-quarantine-candidates.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const { rankQuarantineCandidates } = await import("#scripts/test-quarantine-candidates.mjs" as string) as {
+  rankQuarantineCandidates(
+    costs: Record<string, number>,
+    failures: Record<string, number>,
+    runCount: number,
+    killsBySuite: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Array<{ suite: string; costMs: number; runCount: number; coveringSuite: string }>;
+};
 
 const slow = "test/slow.test.ts";
 const medium = "test/medium.test.ts";
