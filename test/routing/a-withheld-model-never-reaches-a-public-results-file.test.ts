@@ -1,11 +1,14 @@
 /**
  * W1-T17697 — a model whose vendor has not released its results never reaches a public results file.
  *
- * OBSERVED 2026-12-21 at main 32d0c208d: every public Field Trials file adds a new model by itself once it has enough
+ * ORIGINAL OBSERVATION for W1-T17697, 2026-12-21 at main 32d0c208d (historical baseline, not current proof):
+ * every public Field Trials file adds a new model by itself once it has enough
  * rows, and no file had a way to leave one out. A model used under a vendor's preview terms would have been published.
+ * Later, 2a48e221b3 added only a digest to withheld-models.ts; it did not change this test or the filtering behavior.
+ * W1-T19954 provenance clarification: that digest-only update is distinct from the original observation above.
  *
  * INVARIANT withheld-results-stay-private: each derivation drops a withheld model's rows, and an update whose finished
- * files or PR text still name one is refused whole. The model here is invented; the real list names no model.
+ * files or PR text still name one is refused whole. The model here is invented; the real list holds only digests.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
