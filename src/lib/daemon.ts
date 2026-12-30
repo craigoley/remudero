@@ -5257,10 +5257,7 @@ export async function freshnessRebuildHandoff(input: {
 export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]):
   Promise<DaemonSummary> & { idle?: ReturnType<typeof createFixtureIdleSignal> } {
   const idle = createFixtureIdleSignal("daemon");
-  return Object.assign(withFixtureIdleSignal(idle, () => runDaemonTracked(...args)), { idle });
-}
-
-async function runDaemonTracked(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
+  return Object.assign(withFixtureIdleSignal(idle, async () => {
   let [plan, deps, opts = {}] = args;
   args.splice(0);
   openDirectMergeAdmissions();
@@ -12557,6 +12554,7 @@ async function runDaemonTracked(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       throw reason;
     }
   }
+  }), { idle });
 }
 
 // Crash recovery (W1-T12c): CLI wiring discovers dead-process worktrees/run branches; this pure module judges parsed orphans. Check GitHub before rerunning: a
