@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { boardClosedCollectionPath, createBoardSnapshotCache, writeSnapshotFileAsync } from "#src/lib/board-snapshot-cache.js";
 
 test("W1-T9766: dropping the issue rows frees only their own bytes", { timeout: 180_000 }, (t) => {
   const scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-issue-retention-`));
@@ -32,4 +33,61 @@ test("W1-T9766: dropping the issue rows frees only their own bytes", { timeout: 
     assert.ok(issues.retained_bytes < 2 * 1024 * 1024, JSON.stringify(issues));
     t.diagnostic(`run ${run + 1}: issues=${issues.retained_bytes}, closed control=${closed.retained_bytes}`);
   }
+});
+
+
+test("W1-T9766: cache release preserves extracted rows and refuses further writes", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-release-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cache = createBoardSnapshotCache(root, "o", "r");
+  const stamp = new Date().toISOString();
+  const closed = [{ number: 1, url: "https://github.com/o/r/pull/1", state: "MERGED",
+    headRefName: "run-W1-T9766-1", headRefOid: "sha", body: "closed body", title: "closed",
+    autoMergeRequest: null, updatedAt: stamp }];
+  const issues = [{ number: 2, url: "https://github.com/o/r/issues/2", state: "OPEN", title: "issue", updatedAt: stamp }];
+  assert.equal(cache.commitClosed(closed), true);
+  assert.equal(cache.commitIssues(issues), true);
+  cache.recordClosedAttempt!({ ok: true, persisted: true });
+  const receipt = boardClosedCollectionPath(root, "o", "r");
+  const before = readFileSync(receipt, "utf8");
+  const rows = cache.rows!();
+  assert.equal(cache.release!(), true);
+  assert.equal(cache.release!(), true, "release is idempotent");
+  assert.deepEqual([...rows.closed!.values()], closed);
+  assert.deepEqual([...rows.issues!.values()], issues);
+  assert.deepEqual(cache.rows!(), {});
+  assert.equal(cache.closedSeed(), undefined);
+  assert.equal(cache.issueSeed(), undefined);
+  assert.equal(cache.commitClosed(closed), false);
+  assert.equal(cache.commitIssues(issues), false);
+  assert.equal(cache.commitOpen!(closed, Date.now()), false);
+  cache.recordClosedAttempt!({ ok: false });
+  assert.equal(readFileSync(receipt, "utf8"), before, "a released cache cannot replace a collection receipt");
+});
+
+test("W1-T9766: cache release waits for pending writes and failed-write retries", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-release-write-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let finish!: () => void;
+  let settled = new Promise<void>((resolve) => { finish = resolve; });
+  let fail = true;
+  const cache = createBoardSnapshotCache(root, "o", "r", {
+    writeBehind: { write: async (stage, path, buffers) => {
+      if (fail) throw new Error("injected write failure");
+      await writeSnapshotFileAsync(stage, path, buffers);
+    } },
+    log: (event) => { if (event === "board_snapshot.commit_refused" || event === "board_snapshot.committed") finish(); },
+  });
+  const issues = [{ number: 2, url: "https://github.com/o/r/issues/2", state: "OPEN", updatedAt: new Date().toISOString() }];
+  assert.equal(cache.commitIssues(issues), true);
+  assert.equal(cache.release!(), false, "the queued write still owns its rows");
+  await settled;
+  assert.equal(cache.release!(), false, "a failed write must retain its retry");
+  assert.equal(cache.issueSeed()!.size, 1);
+  fail = false;
+  settled = new Promise<void>((resolve) => { finish = resolve; });
+  assert.equal(cache.commitIssues(issues), true);
+  await settled;
+  assert.equal(cache.release!(), true);
+  assert.deepEqual([...createBoardSnapshotCache(root, "o", "r").issueSeed()!.values()], issues);
 });

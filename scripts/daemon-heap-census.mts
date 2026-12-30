@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { writeHeapSnapshot } from "node:v8";
+import { setFlagsFromString, writeHeapSnapshot } from "node:v8";
 import { gzipSync } from "node:zlib";
 import type { DaemonMemoryGrowthRow } from "../src/lib/daemon-memory-census.js";
 import { buildChildEntries } from "./build-child-entries.mjs";
@@ -40,6 +40,9 @@ if (!gc) {
   console.error("daemon-heap-census: run with node --expose-gc --import tsx (it measures retained heap by collecting)");
   process.exit(2);
 }
+// heapUsed includes unswept dead rows until concurrent sweeping finishes. Offline collections must finish that work
+// before sampling; otherwise the temporary loader's closed rows can be charged to the independent issue map.
+setFlagsFromString("--no-concurrent-sweeping");
 const out = flag("--out");
 const synthetic = flag("--synthetic");
 const stateCopy = flag("--state");
@@ -310,17 +313,20 @@ const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
     name: "board snapshot cache, closed PR rows with bodies (rows().closed)", holder: "board-snapshot.closed", calibrationKey: "board.closed-pr",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts", "src/lib/status.ts"],
     build: () => {
-      const closed = createBoardSnapshotCache(corpusRoot, owner, repo).rows!().closed;
+      const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
+      const closed = cache.rows!().closed;
+      if (!cache.release!()) throw new Error("census cache still owns pending writes");
       return { value: closed, entries: closed?.size ?? 0 };
     },
   },
   {
-    // NOT calibrated: with the daemon's module graph loaded, this reading swings between ~1 and ~37 MiB from run to run
-    // (a deferred release of the snapshot just loaded, mechanism not traced), so the live row walks the ~600 rows.
+    // The one-shot loader owns both channels; release its references before measuring either extracted map.
     name: "board snapshot cache, issue rows (rows().issues)", holder: "board-snapshot.issues",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts"],
     build: () => {
-      const issues = createBoardSnapshotCache(corpusRoot, owner, repo).rows!().issues;
+      const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
+      const issues = cache.rows!().issues;
+      if (!cache.release!()) throw new Error("census cache still owns pending writes");
       return { value: issues, entries: issues?.size ?? 0 };
     },
   },
