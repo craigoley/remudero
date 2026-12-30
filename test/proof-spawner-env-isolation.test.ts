@@ -285,9 +285,12 @@ for (const [kind, title] of [
     const module = pathToFileURL(join(REPO_ROOT, "src/lib/run-child.ts")).href;
     const childCode = `require('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify({now: Date.now(), guard: process.env.NODE_TEST_CONTEXT ?? null}))`;
     const before = performance.timeOrigin + performance.now();
-    execFileSync(process.execPath, ["--import", "tsx", "--import", preload, "--input-type=module", "-e", `
+    // Load the TypeScript graph before shifting fs timestamps used by tsx's loader cache.
+    // The parent is still shifted before it spawns, and the child gets only the inherited preload.
+    execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       import { once } from 'node:events';
       import { ${kind === "run" ? "defaultRunChildSpawn" : "defaultProbeSpawn"} } from ${JSON.stringify(module)};
+      await import(${JSON.stringify(preload)});
       process.env.NODE_TEST_CONTEXT = 'child-v8';
       const args = ['-e', ${JSON.stringify(childCode)}];
       const child = ${kind === "run"
