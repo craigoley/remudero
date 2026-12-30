@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { buildStatusBoard, renderStatusBoardText } from "#src/lib/status-board.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 function board(t: TestContext, ids: string[]) {
-  const root = mkdtempSync(join(tmpdir(), "status-cache-newest-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}status-cache-newest-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ts = "2026-12-30T00:00:00.000Z";
   const lines = ids.flatMap((run_id, i) => [
