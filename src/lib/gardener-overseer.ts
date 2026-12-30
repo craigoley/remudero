@@ -497,6 +497,15 @@ function retroStreakEvent(attempt: Pick<RetroAttemptRecord, "retroAttemptAt" | "
       (typeof check === "string" ? `the newest failed pre-publish check ended \`${check}\`` : "no pre-publish check recorded a failure") } };
 }
 
+/** The gardens the registry ran inside the window and no longer lists. Only a registered garden writes `garden.pass`, so a
+ *  loop that never was one is not here: its silence is still judged. An unread or empty registry removes nothing. */
+function removedGardens(rows: readonly Row[], registered: readonly string[] | undefined): Set<string> {
+  if (registered === undefined || registered.length === 0) return new Set();
+  const listed = new Set(registered.map(legacyName));
+  return new Set(rows.filter((row) => row.step === "garden.pass" && typeof row.name === "string")
+    .map((row) => legacyName(row.name as string)).filter((name) => !listed.has(name)));
+}
+
 /** W1-T18951: how many passes failed. A failed pass writes its garden's own failure rows and then one `garden.pass` row, so
  *  the rows written while that pass ran are the same failure. A row with no such pass around it counts on its own. */
 function failedPassCount(failures: readonly GardenerEvent[]): number {
@@ -893,6 +902,7 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const registered = deps.registeredGardenNames?.();
   const rows = deps.readRows().filter(row => tsOf(row) >= nowMs - OVERSEER_LEDGER_WINDOW_MS && tsOf(row) <= nowMs);
   const events = groupEvents(rows, registered);
+  const removed = removedGardens(rows, registered);
   const streak = retroStreakEvent(deps.retroAttempt?.(), events.get("retro") ?? [], nowMs);
   if (streak) events.set("retro", [...(events.get("retro") ?? []), streak].sort((a, b) => a.at - b.at));
   for (const [name, list] of events) {
@@ -1039,8 +1049,11 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   // LIVENESS — notice, then heal, then escalate once per episode.
   for (const name of names) {
     const list = events.get(legacyName(name)) ?? [];
-    const { health, cadence } = judgeHealth(list, nowMs, mtimeOf(legacyName(name)), FAILURE_ONLY_LOOPS.has(legacyName(name)));
+    const { health: judged, cadence } = judgeHealth(list, nowMs, mtimeOf(legacyName(name)), FAILURE_ONLY_LOOPS.has(legacyName(name)));
     cadences.set(name, cadence);
+    // A garden that was removed or switched off has no next pass, so neither its silence nor its last failure can end.
+    const gone = removed.has(legacyName(name));
+    const health = gone ? undefined : judged;
     if (!health) {
       const recovered = state.episodes[name];
       if (recovered?.escalatedAt !== undefined && deps.closeIssue && deps.readEscalationRows) {
@@ -1062,7 +1075,9 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
           const passing = passAt && FAILURE_ONLY_LOOPS.has(legacyName(name)) ? `\`${String(passAt.row.step)}\` row` : "scorecard";
           closedThisPass = true;
           try {
-            deps.closeIssue(url, `Recovered: first passing ${passing} at ${recoveredAt}. Closing automatically; a relapse opens its own issue.`);
+            deps.closeIssue(url, gone
+              ? `The ${name} gardener is no longer one of the gardens this daemon runs, so no pass is due. Closing automatically.`
+              : `Recovered: first passing ${passing} at ${recoveredAt}. Closing automatically; a relapse opens its own issue.`);
           } catch (error) {
             deps.log(`${OVERSEER_NAME}.clear_failed`, { gardener: name, issue_url: url, error: String((error as Error)?.message ?? error) });
             continue;

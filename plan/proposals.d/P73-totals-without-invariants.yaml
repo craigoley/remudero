@@ -55,6 +55,6 @@
 # 89 against calibration's 40 runs.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
-status: open
-falsifier: 'grep: total >= in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: keep-retro-closure-merge-counts-within-their-published-population in test/learning/keep-retro-closure-merge-counts-within-their-published-population.test.ts'
 source: 'R50 mint'

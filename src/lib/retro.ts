@@ -1,5 +1,6 @@
 /** `rmd retro`: deterministic ledger/LEARNINGS gather for an Architect plan-only PR; publication stays human-owned. */
 
+import { findingNextActionStates } from "./review-finding-routes.js";
 import { fixDispatchCountsAttributed } from "./workflow-mining.js";
 import { filingDatesFromPlanHistory } from "./dispatch-value.js";
 import { quietOpenState } from "./plan-gardener.js";
@@ -1401,6 +1402,7 @@ export interface MastCategoryDistribution {
   byCategory: Record<string, number>;
   /** Every unmapped failure verdict, named and visible, never folded into a guessed category. */
   unmapped: Record<string, number>;
+  unmappedMembers: Pick<RunSummary, "runId" | "taskId" | "verdict" | "subtype">[];
   /** Standing rule 28: members whose PR merged despite a blocked verdict, never counted above. */
   reconciled: ReconciledCensusMember[];
   /** Members the census could not join to merge state — unconfirmed, never counted as failures. */
@@ -1425,6 +1427,7 @@ export function mastCategoryDistribution(
 ): MastCategoryDistribution {
   const byCategory: Record<string, number> = {};
   const unmapped: Record<string, number> = {};
+  const unmappedMembers: MastCategoryDistribution["unmappedMembers"] = [];
   const unconfirmed: Record<string, number> = {};
   const reconciled: ReconciledCensusMember[] = [];
   for (const r of runs) {
@@ -1443,12 +1446,15 @@ export function mastCategoryDistribution(
     } else {
       const key = r.subtype ? `${r.verdict}:${r.subtype}` : r.verdict;
       unmapped[key] = (unmapped[key] ?? 0) + 1;
+      unmappedMembers.push({ runId: r.runId, taskId: r.taskId, verdict: r.verdict,
+        ...(r.subtype !== undefined ? { subtype: r.subtype } : {}) });
     }
   }
   reconciled.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
   return {
     byCategory: sortedCountRecord(byCategory),
     unmapped: sortedCountRecord(unmapped),
+    unmappedMembers,
     reconciled,
     unconfirmed: sortedCountRecord(unconfirmed),
     mergeStateSource: mergeState.source,
@@ -1507,6 +1513,8 @@ export function mastDistributionTable(
       ? "Unmapped verdict classes (named, never guessed):"
       : "Unmapped verdict classes: (none)",
     ...unmappedLines,
+    ...(dist.unmappedMembers.length ? ["", "Unmapped verdict members:",
+      ...dist.unmappedMembers.map((m) => `- ${m.taskId} (${m.runId}): verdict=${m.verdict}${m.subtype !== undefined ? `, subtype=${m.subtype}` : ""}`)] : []),
     "",
     ...mergeStateLines(dist, unavailableReason),
   ].join("\n");
@@ -1859,6 +1867,7 @@ export interface RetroGather {
   taskDefectCounts: Record<string, number>;
   /** W1-T105: unharvested follow-ups over the FULL ledger, deduped against `opts.openTitles`. */
   followups: FollowupHarvest;
+  findingNextActions?: ReturnType<typeof findingNextActionStates>;
   /** Read failures in the retained window, including before publication advanced the marker. */
   followupRecordCheckErrors?: string[];
   /** Lifetime mutation kill/survive/escape record over the FULL ledger (W1-T393/D-10). */
@@ -1891,6 +1900,7 @@ export function buildGather(opts: {
   priorMastCategoryCounts?: Record<string, number>;
   /** Open titles and proposal text for follow-up dedup (W1-T105 iv); omit and every follow-up mints. */
   openTitles?: string[];
+  planOrigins?: { id: string; origin?: string }[];
   /** Loaded mounts table (W1-T250); omit and `weeklyBurnByModelClass` is omitted. */
   mounts?: Mounts;
   /** Epoch ms defining "this week", injected so buildGather stays pure. Ignored without `mounts`. */
@@ -1933,6 +1943,7 @@ export function buildGather(opts: {
   const proceduralCandidates = mineProceduralCandidates(merged, records);
   const failedReviewFeedback = failedReviewFeedbackForRuns(scoped, records);
   const followups = mineFollowups(followupRecords, opts.openTitles ?? []);
+  const findingNextActions = findingNextActionStates(followupRecords.filter(row => row.step === "review.finding_routed"), opts.planOrigins ?? []);
   const followupRecordCheckErrors = records
     .filter(r => r.step === "followup.record_check_unavailable")
     .map(r => `${r.ts ?? "unknown time"}: ${String(r.error)}`);
@@ -1984,6 +1995,7 @@ export function buildGather(opts: {
     // The FULL ledger, never `scoped`: a followup must survive past the marker window, and
     // W1-T1013 makes "full" the archive ∪ live union, because rotation truncates the live file.
     followups,
+    findingNextActions,
     ...(followupRecordCheckErrors.length > 0 ? { followupRecordCheckErrors } : {}),
     // FULL `records`: a LIFETIME figure truncated to one cycle is not a lifetime figure (D-10).
     mutationGateLifetime: mutationGateLifetime(records),
@@ -2132,6 +2144,7 @@ export function renderGather(g: RetroGather): string {
     renderSkillDrafts(g.skillDrafts),
     "",
     renderFollowupCandidates(g.followups),
+    ...(g.findingNextActions ?? []).map(row => `Finding ${row.finding_id}: ${row.state}${"linkedTaskId" in row ? ` ${row.linkedTaskId}` : ""}; owner ${row.task_id} ${row.pr_url}; next: ${row.next_action}`),
     ...(g.followupRecordCheckErrors?.length ? [
       "", "Origin/main record checks were unavailable; the absent-record routing arm was inactive:",
       ...g.followupRecordCheckErrors.map(error => `- ${error}`),
@@ -2968,7 +2981,10 @@ function decorativeStatusFlipReason(text: string): string | undefined {
  * Entry id run_id:ts:index (W1-T2252) prevents collisions across call sites. openTitles dedupes covered work. */
 export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []): FollowupHarvest {
   const processed = new Set<string>();
+  const routeKey = (row: LedgerRecord) => JSON.stringify([row.finding_id, row.head_sha, row.review_decision_digest]);
+  const unknownRoutes = new Set<string>();
   for (const r of records) {
+    if (r.step === "review.finding_routed" && r.route === "unknown") unknownRoutes.add(routeKey(r));
     if (r.step === "followup.harvested" || r.step === "followup.deduped") {
       const id = typeof r.entry_id === "string" ? r.entry_id : undefined;
       if (id) processed.add(id);
@@ -2980,15 +2996,19 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
   const deduped: FollowupCandidate[] = [];
   const harvestLines: LedgerLine[] = [];
   for (const r of records) {
-    if (r.step !== "report.followups") continue;
-    const entries = Array.isArray(r.entries) ? (r.entries as Array<{ type?: string; text?: string }>) : [];
+    const routed = r.step === "review.finding_routed";
+    if (routed && (r.route !== "follow-up" || unknownRoutes.has(routeKey(r)))) continue;
+    if (r.step !== "report.followups" && !routed) continue;
+    const entries = routed ? [{ type: "task", text: `Review finding ${r.finding_id}: ${r.pr_url} head ${r.head_sha}, ${r.path}:${r.line}. ${String(r.mechanism ?? "").slice(0, 500)}` }] :
+      Array.isArray(r.entries) ? (r.entries as Array<{ type?: string; text?: string }>) : [];
     entries.forEach((e, i) => {
       const type = e?.type;
       const text = e?.text;
       if (type !== "research" && type !== "task" && type !== "action") return;
       if (typeof text !== "string" || !text.trim()) return;
-      const entryId = `${r.run_id ?? "?"}:${r.ts ?? "?"}:${i}`;
+      const entryId = routed ? `finding:${r.finding_id}` : `${r.run_id ?? "?"}:${r.ts ?? "?"}:${i}`;
       if (processed.has(entryId)) return;
+      processed.add(entryId);
       const candidate: FollowupCandidate = {
         entryId,
         type,

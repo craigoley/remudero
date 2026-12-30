@@ -174,8 +174,11 @@ export function isNonAnswer(line: unknown): boolean {
 }
 
 const HARNESS_GLOSSARY: Readonly<Record<string, string>> = {
-  lane: "work queue", gate: "review step", sweep: "review pass",
-  shard: "task record", rung: "stage", ratchet: "cost check",
+  lane: "place for a run",
+  gate: "check that must pass",
+  sweep: "pass in which the daemon visits every open pull request and acts on each one",
+  shard: "task record", rung: "stage",
+  ratchet: "limit that may only move in one direction",
 };
 const HARNESS_TERMS = /\b(?:lanes?|gates?|sweeps?|shards?|rungs?|ratchets?)\b/i;
 const SOURCE_PEOPLE = /\b(?:developers?|engineers?|people|persons?|workers?|humans?)\b/i;

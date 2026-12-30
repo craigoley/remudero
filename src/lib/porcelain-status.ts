@@ -66,6 +66,19 @@ export function sandboxPlaceholderPaths(dir: string, rawStatus: string, declared
     }));
 }
 
+export interface TaskScratchOmission { entries: string[]; files: number; bytes: number }
+
+/** Only untracked root entries owned by this task, outside its declared surface. */
+export function taskScratchPaths(rawStatus: string, taskId: string, declaredPaths: readonly string[] = []): Set<string> {
+  const prefix = `.${taskId.toLowerCase()}`;
+  return new Set(porcelainStatusEntries(rawStatus).filter(({ code, path }) => {
+    const root = path.split("/")[0]!.toLowerCase();
+    return code === "??" && root.startsWith(prefix) &&
+      (root.length === prefix.length || /^[^a-z0-9]/.test(root.slice(prefix.length))) &&
+      !pathIsUnderDeclaredSurface(path, declaredPaths);
+  }).map(({ path }) => path));
+}
+
 /** `git add -A` for the whole worktree, without `placeholders`. */
 export function addAllArgs(placeholders: ReadonlySet<string>): string[] {
   return placeholders.size === 0 ? ["add", "-A"] : ["add", "-A", "--", ".", ...[...placeholders].map((path) => `:(exclude,literal)${path}`)];

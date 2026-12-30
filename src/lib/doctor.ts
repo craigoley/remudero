@@ -933,6 +933,7 @@ export interface DoctorInputs {
   /** W1-T2332 — the checkout's history horizon, measured by the caller. `undefined` means the
    *  read failed; `judgeCheckoutDepth` reports that as unreadable, never a healthy full checkout. */
   checkoutDepth?: { shallow: boolean; commitCount: number };
+  checkoutFindings?: readonly import("./checkout-health.js").CheckoutFinding[];
   /** W1-T2627 — one entry per live in-flight run, already classified by the caller. Defaults to
    *  `[]`, which {@link judgeWorktreeBases} reads as "0 live worktree(s)" — never a finding. */
   worktreeBases?: readonly WorktreeBaseRow[];
@@ -1322,6 +1323,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeLaneLessWorkers(inputs.oldestWorkerEtimeS, inputs.workerCount, inputs.workersUnreadableReason),
     judgeStaleGitLocks(inputs.gitLocks),
     judgeCheckoutDepth(inputs.checkoutDepth),
+    ...(inputs.checkoutFindings ?? []).map((finding): Check => ({ ...finding, verdict: "WARN" })),
     judgeWorktreeBases(inputs.worktreeBases ?? []),
     judgeDiskHeadroom(inputs.diskFreeBytes, inputs.diskTotalBytes),
     judgeMemory(inputs.mem.availableBytes, inputs.mem.totalBytes, inputs.mem.swapTotalBytes),
