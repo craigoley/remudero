@@ -13,6 +13,7 @@ import {
   grepProofCanOnlyCertifyComments,
   isDialectPrefixed,
   parseWhitelistedProof,
+  PROOF_DIALECT,
   registeredSuiteTarget,
   wrappedGrepPattern,
   type GrepProofTargetReader,
@@ -63,6 +64,7 @@ export type LintCheck =
   | "proof-engine-divergence"
   | "proof-scope"
   | "proof-self-path"
+  | "criterion-conflict"
   | "record-task"
   | "proof-name-resolution"
   | "proof-unit-test-unresolvable"
@@ -1030,6 +1032,56 @@ export function proofGrepSafetyViolations(task: Task, opts: LintOpts = {}): Lint
 function proofGrepPatternAndPath(w: WhitelistedProof): { pattern: string; path: string } | undefined {
   if (w.kind !== "grep" || w.args[1] !== "--") return undefined;
   return { pattern: w.args[2], path: w.args[3] };
+}
+
+const CRITERION_REMOVAL_PHRASE = /\b(?:removes|no\s+longer|replaces|instead\s+of|drops)\b/i;
+
+/** Find removal claims that name the text of a merged task's positive grep proof. */
+export function criterionConflict(task: Task, mergedTasks: readonly Task[]): {
+  mergedTask: Task;
+  criterion: number;
+  token: string;
+  path: string;
+}[] {
+  const files = new Set(task.files);
+  if (files.size === 0) return [];
+  const claims = (task.acceptance ?? []).flatMap(({ claim }, i) =>
+    CRITERION_REMOVAL_PHRASE.test(claim) ? [{ claim, criterion: i + 1 }] : []);
+  if (claims.length === 0) return [];
+
+  return mergedTasks.flatMap((mergedTask) => {
+    if (mergedTask.id === task.id || mergedTask.repo !== task.repo) return [];
+    return (mergedTask.acceptance ?? []).flatMap((pinned) => {
+      if (pinned.satisfied_by) return [];
+      const body = pinned.proof.trimStart().replace(/^`+\s*/, "");
+      if (!PROOF_DIALECT.grep.prefixRe.test(body)) return [];
+      const proof = parseWhitelistedProof(pinned.proof);
+      const target = proof && proofGrepPatternAndPath(proof);
+      if (!target || !files.has(target.path)) return [];
+      const { pattern: token, path } = target;
+      return claims.flatMap(({ claim, criterion }) =>
+        claim.includes(token) ? [{ mergedTask, criterion, token, path }] : []);
+    });
+  });
+}
+
+function criterionConflictViolations(task: Task, opts: LintOpts): LintViolation[] {
+  const admission = opts.machineFilingAdmission;
+  if (!admission || (!admission.dependencyEvidence && !opts.mergedTaskIds) ||
+      NON_OPEN_FILING_STATUSES.has(task.status) || opts.mergedTaskIds?.has(task.id)) return [];
+
+  // Changed-task lint carries the filing plan and its merge-evidence reader. Resolve credit only
+  // for text matches, since the offline reader loads durable credit lazily.
+  return criterionConflict(task, admission.plan.tasks).flatMap<LintViolation>(({ mergedTask, criterion, token, path }) => {
+    if (opts.mergedTaskIds?.has(mergedTask.id) !== true &&
+        admission.dependencyEvidence?.(mergedTask).state !== "merged") return [];
+    return [{
+      check: "criterion-conflict",
+      severity: "warn",
+      message: `task ${task.id} criterion ${criterion} may remove ${JSON.stringify(token)}, ` +
+        `which merged task ${mergedTask.id} still pins in ${path} with a grep proof. Reconcile the criteria before filing.`,
+    }];
+  });
 }
 
 /** The 0-based line of a case-only match, by literal search; undefined omits the quote. */
@@ -3889,6 +3941,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofGrepSafetyViolations(task, opts));
   violations.push(...proofScopeViolations(task, opts));
   violations.push(...proofSelfPathViolations(task, opts));
+  violations.push(...criterionConflictViolations(task, opts));
   violations.push(...recordTaskViolations(task));
   violations.push(...proofNameResolutionViolations(task, opts));
   violations.push(...proofUnitTestUnresolvableViolations(task, opts));

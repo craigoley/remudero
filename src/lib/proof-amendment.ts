@@ -596,10 +596,10 @@ export function newAmendedBlockers(baseText: string, amendedText: string, label:
 }
 
 /** Rule 19's own remedy for a sizing block, applied as a line edit: `risk:` becomes `high` (its
- *  trailing comment replaced to name the subsystems and the amendment PR), and `band_meaning: span`
+ *  trailing comment replaced to name the subsystems and `by`, the edit that widened them), and `band_meaning: span`
  *  is added only when the task declares none. Returns `undefined` when the task's mapping is not in
  *  an editable block shape. */
-function raiseRiskToHigh(source: string, taskId: string, subsystems: string, prNumber: number, build = false): string | undefined {
+export function raiseRiskToHigh(source: string, taskId: string, subsystems: string, by: string): string | undefined {
   let text = source;
   const find = () => {
     const doc = parseDocument(text);
@@ -609,7 +609,7 @@ function raiseRiskToHigh(source: string, taskId: string, subsystems: string, prN
   };
   const lineEnd = (at: number) => { const i = text.indexOf("\n", at); return i < 0 ? text.length : i; };
   const lineStart = (at: number) => text.lastIndexOf("\n", at - 1) + 1;
-  const comment = `# Rule 19 span: widened to ${subsystems} by a scope amendment for ${build ? "its build" : `#${prNumber}`}`;
+  const comment = `# Rule 19 span: widened to ${subsystems} by ${by}`;
   let task = find();
   if (!task) return undefined;
   const risk = task.get("risk", true);
@@ -982,7 +982,8 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
     const sizing = verdict.blockers.filter((v) => v.check === "sizing" && verdict!.task !== undefined && verdict!.task.risk !== "high");
     if (sizing.length === verdict.blockers.length) {
       const subsystems = /\((.*?)\) at risk:/.exec(sizing[0]!.message)?.[1] ?? "more than one subsystem";
-      const raised = raiseRiskToHigh(text, request.taskId, subsystems, request.prNumber, request.kind === "build");
+      const raised = raiseRiskToHigh(text, request.taskId, subsystems,
+        `a scope amendment for ${request.kind === "build" ? "its build" : `#${request.prNumber}`}`);
       if (raised !== undefined && parseDocument(raised).errors.length === 0) {
         text = raised;
         riskRaise = { subsystems };

@@ -927,8 +927,7 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
     if (i.kind !== "push" || commit === undefined || i.evidence?.files !== undefined || known) { out.push(i); continue; }
     try {
       if (unanswered !== undefined) throw new Error(unanswered);
-      const { files, files_total } = fileEvidence(await filesOf(commit));
-      out.push({ ...i, evidence: { ...i.evidence, files, files_total } });
+      out.push({ ...i, evidence: { ...fileEvidence(await filesOf(commit)), ...i.evidence } });
     } catch (error) {
       // The push is still an intervention: its row is kept, and `files_unread` says why it names no files.
       out.push({ ...i, evidence: { ...i.evidence, files_unread: String((error as Error)?.message ?? error).slice(0, 200) } });
@@ -981,7 +980,7 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
           try {
             before ??= new Set(await askTwice(() => ownOf(own[0]!.evidence!.prior_head!, pr)));
             const files = await askTwice(() => filesOf(oid));
-            commits[oid] = { at: i.at, change: handChangeOf(files, before) ?? null, files: fileEvidence(files).files! };
+            commits[oid] = { at: i.at, change: handChangeOf(files, before) ?? null, ...fileEvidence(files), files: fileEvidence(files).files! };
           } catch (error) {
             if (!(error instanceof HeadUnreadError && error.gone)) throw error;
             commits[oid] = { at: i.at, change: null, files: [] };
@@ -989,8 +988,8 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
           unansweredInARow = 0;
           save({ ...book, commits }); // a pass cut off by a restart asks for the rest alone
         }
-        const { change, files } = commits[oid]!;
-        if (change !== null) named.set(i, { ...i, change, evidence: { ...i.evidence, files, files_total: i.evidence?.files_total ?? files.length } });
+        const { change, at: _at, ...changed } = commits[oid]!;
+        if (change !== null) named.set(i, { ...i, change, evidence: { files_total: changed.files.length, ...changed, ...i.evidence } });
       }
     } catch (error) {
       unansweredInARow += 1;
@@ -1022,6 +1021,36 @@ function mayHoldHandPush(p: ListedPullRequest): boolean {
     nodes.some(({ commit }) => Date.parse(commit.committedDate) >= Date.parse(p.createdAt) && !isFleetCommit(commit.author)));
 }
 
+/** What GitHub said, without the command that failed: an `execFile` error quotes the whole query first, some 9 KB of it. */
+function saidByGh(error: unknown): string {
+  const message = String((error as Error)?.message ?? error);
+  return message.startsWith("Command failed:") ? message.trim().split("\n").slice(1).join(" ").trim() || message.split(" -f ")[0]! : message;
+}
+
+/**
+ * `read(size)`, and again with half the size while GitHub gives up on the question; the size that worked comes back for the
+ * next one. MEASURED 2026-12-30: the question about 25 pull requests failed on all 29 passes since 2026-12-28 12:00Z, and
+ * hand work was unknown for two days. A refusal that a smaller question can't change (a 4xx, a spent budget) is thrown at once.
+ */
+async function inSmallerParts<T>(size: number, read: (size: number) => Promise<T>): Promise<{ answer: T; size: number }> {
+  for (;;) {
+    try { return { answer: await read(size), size }; } catch (error) {
+      const said = saidByGh(error);
+      if (size <= 1 || /HTTP 4\d\d\b|rate limit/i.test(said)) throw new Error(said, { cause: error });
+      size = Math.floor(size / 2);
+    }
+  }
+}
+
+/** `items` read in batches of 25 at most, each as large as GitHub answers for. */
+async function inBatches<I>(items: readonly I[], read: (batch: readonly I[]) => Promise<void>): Promise<void> {
+  for (let offset = 0, size = 25; offset < items.length;) {
+    const { size: worked } = await inSmallerParts(Math.min(size, items.length - offset), n => read(items.slice(offset, offset + n)));
+    offset += worked;
+    size = Math.min(25, worked * 2); // one heavy pull request must not make every later question small
+  }
+}
+
 /**
  * Every pull request opened since `sinceMs`, newest first, without its files. MEASURED 2026-12-28: this read asked for
  * the newest 100 once a day while 200 to 375 were opened a day, so most hand work was never seen, and the report called
@@ -1029,15 +1058,20 @@ function mayHoldHandPush(p: ListedPullRequest): boolean {
  */
 async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">, sinceMs: number): Promise<ListedPullRequest[]> {
   const found: ListedPullRequest[] = [];
-  for (let after = "", page = 1; ; page += 1) {
+  const readPage = async (after: string, page: number, size: number) => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ` +
-      `pullRequests(first:100${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
+      `pullRequests(first:${size}${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
       "nodes { number headRefName author { login } createdAt state mergedAt mergeCommit { oid } " +
       `commits(last:${LISTED_COMMITS}) { totalCount nodes { commit { committedDate author { name user { login } } } } } } } } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: { pullRequests?:
       { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: ListedPullRequest[] } } | null } | null };
     const list = body.data?.repository?.pullRequests;
     if (body.errors || !list || !list.nodes) throw new Error(`fix-lane pull request page ${page} is unreadable`);
+    return { pageInfo: list.pageInfo, nodes: list.nodes };
+  };
+  for (let after = "", page = 1, size = 100; ; page += 1) {
+    const { answer: list, size: worked } = await inSmallerParts(size, n => readPage(after, page, n));
+    size = worked;
     found.push(...list.nodes);
     const oldest = list.nodes.at(-1);
     if (!list.pageInfo.hasNextPage || !oldest || Date.parse(oldest.createdAt) < sinceMs) return found;
@@ -1048,8 +1082,7 @@ async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">
 /** The first 100 changed files of each of `prs`; one the answer leaves out throws, so a missing list is never an empty one. */
 async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[]): Promise<Map<number, NonNullable<ListedPullRequest["files"]>>> {
   const files = new Map<number, NonNullable<ListedPullRequest["files"]>>();
-  for (let offset = 0; offset < prs.length; offset += 25) {
-    const batch = prs.slice(offset, offset + 25);
+  await inBatches(prs, async batch => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
       `p${pr}:pullRequest(number:${pr}) { files(first:100) { nodes { path additions deletions } } }`).join(" ")} } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as
@@ -1059,7 +1092,7 @@ async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, p
       if (body.errors || !nodes) throw new Error(`fix-lane PR #${pr}: its changed files are unreadable`);
       files.set(pr, nodes);
     }
-  }
+  });
   return files;
 }
 
@@ -1069,21 +1102,20 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
   records: readonly LedgerRecord[] = []): Promise<InterventionRead> {
   try {
     const found: OperatorIntervention[] = [];
-    const readEach = async (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => {
-      for (let offset = 0; offset < asked.length; offset += 25) {
-        const batch = asked.slice(offset, offset + 25);
-        const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
-          `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message additions deletions parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
-        const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
-        const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
-        if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
-        for (const pr of batch) {
-          const node = repository[`p${pr}`];
-          if (node === undefined || node === null) throw new Error(`fix-lane PR #${pr} missing from the GraphQL answer`);
-          found.push(...interventionsFromPullRequest(pr, node, sinceMs).filter(wanted));
-        }
+    const readEach = (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => inBatches(asked, async batch => {
+      const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
+        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
+      const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
+      const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
+      if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
+      const read: OperatorIntervention[] = [];
+      for (const pr of batch) {
+        const node = repository[`p${pr}`];
+        if (node === undefined || node === null) throw new Error(`fix-lane PR #${pr} missing from the GraphQL answer`);
+        read.push(...interventionsFromPullRequest(pr, node, sinceMs).filter(wanted));
       }
-    };
+      found.push(...read);
+    });
     await readEach(prs, () => true);
     const listed = await pullRequestsSince(sources, sinceMs);
     const asked = new Set(prs);
@@ -1104,7 +1136,7 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
     const mergedFleet = listed.filter(p => isFleetActor(p.author?.login) && Date.parse(p.mergedAt ?? "") >= sinceMs).map(p => ({ pr: p.number, at: p.mergedAt! }));
     return { ok: true, interventions: found, ...(mergedFleet.length ? { mergedFleet } : {}) };
   } catch (error) {
-    return { ok: false, reason: String((error as Error)?.message ?? error) };
+    return { ok: false, reason: saidByGh(error) };
   }
 }
 

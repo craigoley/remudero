@@ -792,7 +792,7 @@ function isRatchetHeadroomShape(task: Task): boolean {
 const SCOUT_TEST_FILE = /^test\/(?:[\w-]+\/){0,2}scout-[\w.-]+\.test\.ts$/;
 
 /** A scout draft (W1-T8523): the symptom's files, then the NEW test/scout-*.test.ts as the LAST declared file. */
-function isScoutDraftShape(task: Task): boolean {
+export function isScoutDraftShape(task: Task): boolean {
   const files = task.files ?? [];
   return task.origin?.startsWith("scout:") === true && files.length > 0 && SCOUT_TEST_FILE.test(files[files.length - 1]!);
 }
