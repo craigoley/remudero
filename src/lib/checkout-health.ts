@@ -73,6 +73,7 @@ function readMetadata(path: string, limit = METADATA_LIMIT): Buffer | null | und
       closeSync(fd);
     }
   } catch (error) {
+    // Only ENOENT establishes absence. Every other I/O failure leaves the measurement unknown.
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
 }
@@ -278,7 +279,9 @@ function inspectIndex(pin: PinnedWorktreeGit, common: string, git: GitRead, nowM
     const evidence = result.stderr?.trim();
     if ((result.status !== 128 && result.status !== 1) || !evidence ||
         !evidence.split("\n").every((line) => OVERWRITE_REFUSAL.test(line))) return [];
-    if (!readMetadata(indexPath, INDEX_LIMIT)?.equals(index) ||
+    const currentIndex = readMetadata(indexPath, INDEX_LIMIT);
+    if (currentIndex === null || currentIndex === undefined) return [];
+    if (!currentIndex.equals(index) ||
         answer(git, "rev-parse", "HEAD", TRACKING_REF)?.trim() !== `${head}\n${upstream}`) return [];
     return [{
       name: "checkout-update-blocked",
