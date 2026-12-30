@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, neededReviewerCalls, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_BOUND_SEED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_BOUND_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -736,10 +736,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "pr.identity_trailer.refused", // W1-T19149: a hold is re-recorded only when its kind changes; rotated away, it repeats.
   "pr.stuck", // W1-T5900: runSweep dedupes a stalled stage across passes and rotation.
   "pr.stuck.resolved", // Retain its resolution so rotation cannot resolve the same stage again.
-  "pr.recovery.opened", // The shadow reconciler folds the opening and receipts to deduplicate transitions.
-  "pr.recovery.acted",
-  "pr.recovery.woke",
-  "pr.recovery.terminal",
   // W1-T2594: provider-diverse reviewer routing resolves this row by exact task + PR + head.
   // Rotating it away would make an unchanged head route differently after maintenance.
   "pr.head_provider",
@@ -1276,7 +1272,7 @@ function isHealthOrDeployStep(step: string): boolean {
 
 /** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
 export function retainedStepEnd(step: string): CarriedStepEnd | undefined {
-  return carriedStepEnd(step, (s) => AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
+  return carriedStepEnd(step, (s) => s === RISK_RECORDED_STEP || AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
 }
 
 /** How far back a health-bounded step survives rotation: well beyond deployer.ts's 45s health window, while
@@ -2459,6 +2455,11 @@ function rotateLedgerLocked(
     // W1-T19157: nor on a stop whose outcome is not written yet.
     if (p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json) || outcomeNeeds(p.json))) {
       capped.push(p);
+      continue;
+    }
+    // W1-T20045: a ruling for the record that outcomeNeeds no longer asks for: its live readers look back RISK_RECORD_WINDOW_MS, as that test does.
+    if (p.step === RISK_RECORDED_STEP) {
+      archivedLineCount++;
       continue;
     }
     // W1-T19708: a comparison shadow's call: reviewerDurationTail never counts it, and its other readers take the archives.
