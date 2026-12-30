@@ -196,6 +196,21 @@ test("a dry run or a zero window removes no claude.json temp", () => {
   });
 });
 
+test("an account seed sweep without regular temp files leaves the activity snapshots alone", () => {
+  withFixture(fx => {
+    const payload = file(join(fx.home, ".claude.json.rmd-seed.directory/payload"), "keep\n");
+    symlinkSync(payload, join(fx.home, ".claude.json.rmd-seed.Link01"));
+    const dockerCalls = join(fx.root, "docker.calls"), lsofCalls = join(fx.root, "lsof.calls");
+    for (const [probe, calls] of [["docker", dockerCalls], ["lsof", lsofCalls]]) {
+      writeFileSync(join(fx.root, "bin", probe), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${calls}'\n`, { mode: 0o755 });
+    }
+    const out = ok(fx);
+    assert.deepEqual(readFileSync(dockerCalls, "utf8").trim().split("\n"), ["ps -q"], out);
+    assert.deepEqual(readFileSync(lsofCalls, "utf8").trim().split("\n"), ["-Fn"], out);
+    assert.equal(readFileSync(payload, "utf8"), "keep\n", out);
+  });
+});
+
 test("W1-T19915 criterion 1: an idle account seed temp is removed and tallied", () => {
   withFixture(fx => {
     const p = file(join(fx.home, ".claude.json.rmd-seed.Ab12Cd"), "account seed\n");

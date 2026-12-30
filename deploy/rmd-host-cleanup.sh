@@ -4091,12 +4091,16 @@ sweep_claude_fleet_store_temps() {
 # entrypoint.sh seeds the account through a home-level temp; an interrupted seed can leave it behind.
 sweep_claude_account_seed_temps() {
   local summary_class=claude-account-seed-temps summary_path="$CLEAN_HOME"
-  local home="${CLEAN_HOME%/}" real f identity idle_status bytes
+  local home="${CLEAN_HOME%/}" real f identity idle_status bytes temps=()
   [ -d "$home" ] && [ ! -L "$home" ] || return 0
+  for f in "$home"/.claude.json.rmd-seed.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && temps+=("$f")
+  done
+  [ "${#temps[@]}" -gt 0 ] || return 0
   real="$(cd -P -- "$home" 2>&1 && pwd -P)" || { log "KEEP $home: home path unreadable: read=$real (fail closed)"; return; }
   snapshot_docker
   snapshot_open
-  for f in "$home"/.claude.json.rmd-seed.*; do
+  for f in "${temps[@]}"; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     summary_path="$f"
     keep_container_path "$f" && continue
