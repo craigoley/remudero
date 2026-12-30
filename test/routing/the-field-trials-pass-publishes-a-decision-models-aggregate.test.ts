@@ -259,6 +259,16 @@ test("W1-T15907 criterion 3: a model newly listed under decision_models appears 
     triage: [], triageRequests: [] }).input.judges[0]!.modelId, aliasId, "the same name always maps to the same id");
 });
 
+test("W1-T16113 criterion 2: a cell with no recorded served model keeps its alias", async (t) => {
+  const derivation = derived({ asOf: NOW,
+    cells: [cell("fix-progress", "haiku", "2026-11-30", figures(12, 9), { modelSurface: "text", side: "primary" })],
+    triage: [], triageRequests: [] });
+  const { pushed } = await importPass(t, derivation);
+  const artifact = JSON.parse(pushed.get(SITE_DECISION_MODELS_FILE)!);
+  assert.deepEqual(artifact.judges.map(({ modelId, primary, settled }: { modelId: string; primary: boolean; settled: number }) =>
+    [modelId, primary, settled]), [["haiku", true, 12]]);
+});
+
 test("W1-T15907 criterion 4: the site import stages data/decision-models.json beside the field note in one PR, and an unchanged artifact opens nothing", async (t) => {
   const derivation = deriveDecisionModelsInput({ asOf: NOW, cells: cells(), triage: TRIAGE, triageRequests: REQUESTS });
   const staged = await importPass(t, derivation);
