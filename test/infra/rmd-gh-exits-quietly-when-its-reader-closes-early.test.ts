@@ -38,13 +38,16 @@ async function runRead(closeReader: boolean) {
     env: { ...process.env, RMD_GH_CACHE_HOME: cache, NODE_V8_COVERAGE: undefined },
     stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
+  const { stdout: childStdout, stderr: childStderr } = child;
+  assert.ok(childStdout);
+  assert.ok(childStderr);
   let out = "", err = "";
   let counts: unknown;
-  child.stdout.on("data", chunk => { out += chunk; });
-  child.stderr.on("data", chunk => { err += chunk; });
+  childStdout.on("data", chunk => { out += chunk; });
+  childStderr.on("data", chunk => { err += chunk; });
   child.on("message", message => {
     if (message === "ready") {
-      if (closeReader) child.stdout.destroy();
+      if (closeReader) childStdout.destroy();
       child.send("reply");
     } else counts = message;
   });
