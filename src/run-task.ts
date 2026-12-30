@@ -168,7 +168,7 @@ import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCre
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
 import {
-  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
+  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, taskScratchPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
@@ -3865,8 +3865,8 @@ export function watchDispatchSpawn(
  * `run.freshness_handoff` receipt and `freshness_yield` verdict as `yieldAtWorkerBoundary`, so the next run restores the
  * pushed checkpoint (`pendingWorkerBoundaryHandoffs`) instead of starting over. */
 /** W1-T8008: the exact undeclared paths a restart checkpoint kept (`undeclared_paths`), absent when there are none. */
-export function checkpointUndeclaredFields(undeclared: readonly string[]): { undeclared_paths?: string[] } {
-  return runTaskCommandHelpers(runTaskCommandHost()).checkpointUndeclaredFields(undeclared);
+export function checkpointUndeclaredFields(undeclared: readonly string[], omittedScratch?: WorkerEditCommit["omittedScratch"]) {
+  return runTaskCommandHelpers(runTaskCommandHost()).checkpointUndeclaredFields(undeclared, omittedScratch);
 }
 
 /** W1-T8008: the W1-T7697 restart checkpoint of `yieldAtWorkerBoundary`, as one seamed step: commit EVERY worker change
@@ -3877,7 +3877,7 @@ export async function commitAndPushRestartCheckpoint(
   taskId: string,
   waitingOn: string,
   seams: { push?: typeof gitPushRunBranchAsync; hasUncommittedChanges?: typeof worktreeHasUncommittedChanges } = {},
-): Promise<{ undeclared: readonly string[] }> {
+): Promise<Pick<WorkerEditCommit, "undeclared" | "omittedScratch">> {
   return runTaskCommandHelpers(runTaskCommandHost()).commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn, seams);
 }
 
@@ -3890,6 +3890,7 @@ export async function pushRestartCheckpoint(worktreePath: string, push: typeof g
 /** W1-T8008: the `run.freshness_handoff` and `freshness_yield` verdict fields of a boundary yield, naming the undeclared paths. */
 export function freshnessYieldRows(a: {
   waitingOn: string; branch: string; headSha: string; undeclared: readonly string[];
+  omittedScratch?: WorkerEditCommit["omittedScratch"];
   freshness?: { oldSha: string; newSha: string }; recycle?: string;
 }): Array<{ step: string; fields: Record<string, unknown> }> {
   return runTaskCommandHelpers(runTaskCommandHost()).freshnessYieldRows(a);
@@ -30600,9 +30601,8 @@ export function commitWorkerEdits(
   // exists to prevent, and there is nothing this verb needs that the push verb did not.
   deps: PublishAbandonedFixOwnerAheadDeps = {},
   acceptance: readonly AcceptanceCriterion[] = [],
-  // `checkpoint` (W1-T8008): a restart checkpoint keeps EVERY worker change, declared or not -- the undeclared paths are
-  // staged too and returned in `undeclared` (named, never dropped); scope is judged later, on the ordinary push path.
-  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; admittedLedgerPath?: string; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
+  // A checkpoint keeps undeclared work too, except sandbox placeholders and task-owned scratch; scope is judged on push.
+  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; admittedLedgerPath?: string; priorHeadSha?: string; branch?: string; checkpoint?: boolean; taskId?: string; aliasRewriter?: TestAliasRewriter } = {},
 ): WorkerEditCommit & { readonly ignored_declared?: readonly string[] } {
   const runGit = deps.runGit ?? ((args: string[]) => hostWorktreeGit(
     repoDir,
@@ -30639,7 +30639,13 @@ export function commitWorkerEdits(
 
   const status = runGit(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
   const placeholders = sandboxPlaceholderPaths(repoDir, status, declaredPaths);
-  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path));
+  const scratch = options.checkpoint && options.taskId ? taskScratchPaths(status, options.taskId, declaredPaths) : new Set<string>();
+  const omissions = scratch.size === 0 ? {} : { omittedScratch: {
+    entries: [...new Set([...scratch].map((path) => path.split("/")[0]!))].sort(),
+    files: scratch.size,
+    bytes: [...scratch].reduce((total, path) => total + lstatSync(join(repoDir, path)).size, 0),
+  } };
+  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path) && !scratch.has(path));
   if (changed.length === 0) {
     const existing = declaredPaths.filter((path) => existsSync(join(repoDir, path)));
     const ignored = existing.length === 0 ? [] : runGit([
@@ -30655,7 +30661,7 @@ export function commitWorkerEdits(
       return { committed: false, undeclared: [], ignored_declared,
         reason: `declared path ignored by .gitignore: ${details.join(", ")}` };
     }
-    return { committed: false, undeclared: [], reason: WORKER_CHANGED_NOTHING_REASON };
+    return { committed: false, undeclared: [], reason: WORKER_CHANGED_NOTHING_REASON, ...omissions };
   }
 
   // W1-T4450: a REGISTERED REGENERABLE ARTIFACT (a gate's own baseline, whose failure message names
@@ -30773,6 +30779,7 @@ export function commitWorkerEdits(
     committed: true,
     sha,
     undeclared,
+    ...omissions,
     ...(regenerable.length > 0 ? { regenerable } : {}),
     ...(proofMatchedTests.length > 0 ? { proofMatchedTests } : {}),
     ...(admittedTests.length > 0 ? { admittedTests } : {}),
