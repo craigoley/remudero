@@ -1382,6 +1382,7 @@ import { invariantFindingLedgerLine } from "./lib/incident-invariants.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
+import { readCashDayTotals } from "./lib/worker-provider.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
@@ -41961,6 +41962,7 @@ export function capabilityInspectCommand(rest: string[], deps: Pick<AuthorityCom
 async function runCashInvoiceReconcile(config: Config, source: CostExportSource & { day: string }, runId: string): Promise<CashInvoiceReconciliation> {
   const stateDir = join(config.root, "state");
   const result = reconcileCashInvoice({ day: source.day, receipts: await readCashInvoiceReceipts(stateDir, source.day),
+      paid: await readCashDayTotals(config, source.day),
     exportCsv: source.text, accounts: cashInvoiceAccounts(config) });
   recordCashInvoiceVerdicts(stateDir, result, source, runId);
   return result;
@@ -41978,6 +41980,7 @@ async function reconcileNewestCostExport(config: Config, clock: Clock): Promise<
   }
   try {
     const result = reconcileCashInvoice({ day: candidate.day, receipts: await readCashInvoiceReceiptsAsync(stateDir, candidate.day),
+      paid: await readCashDayTotals(config, candidate.day),
       exportCsv: candidate.text, accounts: cashInvoiceAccounts(config) });
     recordCashInvoiceVerdicts(stateDir, result, candidate, runId);
   }

@@ -7,7 +7,7 @@ import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
+import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type CashDayTotal, type OpenWeightPrice } from "./worker-provider.js";
 
 /**
  * W1-T10858: AN OPEN-WEIGHT ARM CANNOT LEAD A CASH ROW ON A LIST PRICE.
@@ -74,6 +74,9 @@ export interface CashInvoiceDeploymentFigures {
   /** Billed dollars on rows under this deployment's stem whose meter name names no meter. */
   unclassifiedUsd: number;
   meters: CashInvoiceMeterFigure[];
+  /** Present when the figures come from the day's paid requests: `receipts` then counts requests, and this is how many
+   *  more had no answer about their cost. */
+  heldRequests?: number;
 }
 
 export type CashInvoiceVerdict =
@@ -103,6 +106,9 @@ export interface CashInvoiceInput {
   /** Deployment to Azure account name (the endpoint's first host label). A deployment not named here is matched on
    *  its meter name alone. */
   accounts?: Readonly<Record<string, string>>;
+  /** W1-T20107: every request the day paid for, per deployment, whatever became of its run. A deployment whose total is
+   *  whole is metered from it; the others are metered from `receipts`. */
+  paid?: Readonly<Record<string, CashDayTotal>>;
   prices?: Readonly<Record<string, OpenWeightPrice>>;
 }
 
@@ -264,7 +270,13 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
     const billed: Record<CashInvoiceMeter, number> = { input: 0, "cached input": 0, output: 0 };
     let receipts = 0;
     let incompleteReceipts = 0;
-    for (const row of input.receipts) {
+    const total = input.paid !== undefined && Object.hasOwn(input.paid, deployment) ? input.paid[deployment]! : undefined;
+    const paid = total !== undefined && total.unmetered === 0 && total.requests > 0 ? total : undefined;
+    if (paid) {
+      receipts = paid.requests;
+      Object.assign(metered, meteredRow(deployment, price, { num_turns: paid.requests, tokens: paid.tokens }).usd);
+    }
+    for (const row of paid ? [] : input.receipts) {
       if (row.model !== deployment || !cashReceipt(row) || String(row.ts ?? "").slice(0, 10) !== input.day) continue;
       receipts++;
       const { usd, tierUnknown } = meteredRow(deployment, price, row);
@@ -289,7 +301,8 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
       meter, meteredUsd: metered[meter], billedUsd: billed[meter],
       divergence: metered[meter] > 0 ? Math.abs(billed[meter] - metered[meter]) / metered[meter] : null,
     }));
-    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters };
+    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters,
+      ...(paid ? { heldRequests: paid.held } : {}) };
   });
   const traffic = (f: CashInvoiceDeploymentFigures): boolean => f.meters.some((m) => m.meteredUsd > 0);
   const controls = figures.filter((f) => f.control && traffic(f) && f.incompleteReceipts === 0 && f.exportRows > 0);

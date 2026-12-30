@@ -2444,6 +2444,12 @@ export rows and have no unclassified meter. It is measured each day, never a con
   long-context line only in total, and does not say which requests did: Azure picks that rate per
   request. Receipts written since W1-T20106 say so in `tokens.longContext`.
 
+**What counts as metered.** A receipt exists only for a run that ended with a result, but Azure bills every request.
+So the allowance file (`openweight-allowance.json`, or the fleet's shared one) keeps each day's paid requests per
+deployment for 14 days, in `cashDaily`. When that total is whole, the day is metered from it, `receipts` in the row
+counts requests, and `heldRequests` counts those whose cost was never reported. When a paid request in it has no token
+count, for example one recorded by an instance on older code, that deployment is metered from its receipts.
+
 **One-time setup: a daily actual-cost export.** Run this once from a session signed in to the
 subscription that holds the cash accounts (it needs the `costmanagement` CLI extension and a storage
 account you own):

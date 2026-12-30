@@ -1,3 +1,5 @@
+import type { CashRequestTokens } from "./worker-provider.js";
+
 /** W1-T10954: unknown cash stays reserved; a receipt settles only its exact attempt once. */
 export interface CashRequestIdentity {
   requestId: string;
@@ -18,6 +20,8 @@ export interface CashReservation {
   usageEstimateUsd?: number | null;
   billedUsd?: number | null;
   heldUsd?: number;
+  /** W1-T20107: what a paid request was billed for. Absent when it was not given or nothing was billed. */
+  tokens?: CashRequestTokens;
 }
 
 export interface CashAccountingEvidence {
@@ -25,6 +29,7 @@ export interface CashAccountingEvidence {
   actualUsd?: number;
   reason?: string;
   unbilled?: boolean;
+  tokens?: CashRequestTokens;
 }
 
 export function cashEndpointIdentity(endpoint: string): string {
@@ -54,6 +59,7 @@ export function recordCashAccounting(row: CashReservation, evidence: CashAccount
     usageEstimateUsd: settledUsd === null || evidence.unbilled ? null : settledUsd,
     billedUsd: evidence.unbilled ? 0 : null,
     heldUsd: settledUsd === null ? row.reservedUsd : 0,
+    ...(settledUsd !== null && !evidence.unbilled && evidence.tokens ? { tokens: { ...evidence.tokens } } : {}),
     ...(evidence.reason === undefined ? {} : settledUsd === null ? { heldReason: evidence.reason } : { settledReason: evidence.reason }),
   };
 }
