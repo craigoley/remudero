@@ -112,3 +112,33 @@ test("W1-T17993 criterion 4: a report cut inside a record is refused", (t) => {
   const malformed = stage(t, "SF:src/example.ts\nDA:1,not-a-count\nLF:1\nLH:0\nend_of_record\n");
   assert.equal(lcovSourceCount(readFileSync(malformed.lcov, "utf8")), 0);
 });
+
+test("W1-T17993: normalized LCOV rows and refusals are observable", (t) => {
+  const valid = stage(t, [
+    "TN:", "SF:src/normalized.ts", "FN:1,covered", "FNDA:2,covered", "FN:bad,discarded",
+    "FNDA:nope,discarded", "FNF:1", "FNH:1", "DA:1,2", "BRDA:1,0,0,-", "BRDA:1,0,1,3",
+    "LF:88", "LH:88", "BRF:88", "BRH:88", "end_of_record", "",
+  ].join("\n"));
+  const result = valid.run();
+  assert.equal(result.status, 0, result.stderr);
+  const report = readFileSync(valid.lcov, "utf8");
+  assert.match(report, /^FN:1,covered$/m);
+  assert.match(report, /^FNDA:2,covered$/m);
+  assert.doesNotMatch(report, /discarded|FN:bad/);
+  assert.match(report, /^FNF:1$/m);
+  assert.match(report, /^FNH:1$/m);
+  assert.match(report, /^BRDA:1,0,0,0$/m);
+  assert.match(report, /^BRDA:1,0,1,3$/m);
+  assert.match(report, /^BRF:2$/m);
+  assert.match(report, /^BRH:1$/m);
+
+  const invalidDa = stage(t, "SF:src/invalid-da.ts\nDA:1,broken\nend_of_record\n");
+  const invalidDaResult = invalidDa.run();
+  assert.notEqual(invalidDaResult.status, 0);
+  assert.match(invalidDaResult.stderr, /invalid DA row/);
+
+  const invalidRow = stage(t, "SF:src/invalid-row.ts\nZZ:unsupported\nend_of_record\n");
+  const invalidRowResult = invalidRow.run();
+  assert.notEqual(invalidRowResult.status, 0);
+  assert.match(invalidRowResult.stderr, /invalid row: ZZ:unsupported/);
+});
