@@ -22235,7 +22235,7 @@ export function planHealthSweepSectionFor(
       }),
       isMerged,
       undefined,
-      existsSync(policyPath(repoRoot)) ? policyPath(repoRoot) : undefined,
+      policyPath(repoRoot),
     );
     return `\n\n${renderPlanHealth(report)}`;
   } catch (e) {
