@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
-import { createFixtureIdleSignal } from "./fixture-idle-signal.js";
+import { createFixtureIdleSignal, currentFixtureIdleSignal } from "./fixture-idle-signal.js";
 import { rawCallSites } from "./raw-call-sites.js";
 import { startLoopStallProfiler, type LoopLagReading, type LoopStallProfiler, type LoopStallProfilerOptions,
   type StallLog, type LagIntervalReading, type SyncSpawnEntry, type SyncSpawnCallerTotal } from "./loop-stall-profiler.js";
@@ -521,6 +521,8 @@ export function keepLastServe<F extends () => Promise<unknown>, G extends object
   return Object.assign(stamp(fullPass), { lastServe: fullPass.lastServe });
 }
 
+let planeSequence = 0;
+
 /** `idle` is always set here; it is optional so that a plane a caller substitutes need not carry one (W1-T19082). */
 export function startReadPlane<I, O>(options: {
   workerUrl: URL;
@@ -531,7 +533,8 @@ export function startReadPlane<I, O>(options: {
   clock?: Clock;
 }): { read(input: I): Promise<ReadGeneration<O>>; stop(): Promise<void>;
   idle?: ReturnType<typeof createFixtureIdleSignal> } {
-  const idle = createFixtureIdleSignal("read-plane");
+  const planeIdle = createFixtureIdleSignal("read-plane");
+  const planeId = ++planeSequence;
   const now = (options.clock ?? systemClock).now;
   let thread: Worker | undefined;
   let stopped = false;
@@ -569,33 +572,43 @@ export function startReadPlane<I, O>(options: {
     return held;
   };
   return {
-    idle,
+    idle: planeIdle,
     read(input) {
+      const idle = currentFixtureIdleSignal() ?? planeIdle;
       const id = ++generation;
       const captured = structuredClone(input);
-      idle.ownRead.begin(String(id));
+      const readId = idle === planeIdle ? String(id) : `${planeId}:${id}`;
+      idle.ownRead.begin(readId);
       const run = async (): Promise<ReadGeneration<O>> => {
         try {
           if (stopped) throw new Error("read plane stopped");
           const readStartedAtMs = now();
           try {
             const held = start();
-            const facts = await new Promise<O>((resolve, reject) => {
-              pending.set(id, { resolve, reject });
-              held.postMessage({ generation: id, input: captured });
-            });
+            const job = readId;
+            if (idle !== planeIdle) idle.transport.enqueue(job);
+            let facts: O;
+            try {
+              facts = await new Promise<O>((resolve, reject) => {
+                pending.set(id, { resolve, reject });
+                if (idle !== planeIdle) idle.transport.start(job);
+                held.postMessage({ generation: id, input: captured });
+              });
+            } finally {
+              if (idle !== planeIdle) idle.transport.finish(job);
+            }
             return freezeReadGeneration({ generation: id, source: "worker", readStartedAtMs, settledAtMs: now(), facts });
           } catch (error) {
             pending.delete(id);
             if (stopped) throw error;
             options.log("read_plane.inline", { generation: id, reason: String(error) });
             const inlineReadStartedAtMs = now();
-            idle.ownRead.fallbackAnswered(String(id));
+            idle.ownRead.fallbackAnswered(readId);
             const facts = await options.inline(captured);
             return freezeReadGeneration({ generation: id, source: "inline", readStartedAtMs: inlineReadStartedAtMs, settledAtMs: now(), facts });
           }
         } finally {
-          idle.ownRead.end(String(id));
+          idle.ownRead.end(readId);
         }
       };
       const result = tail.then(run);
