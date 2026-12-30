@@ -7,6 +7,7 @@ import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
+import { SWEEP_OPEN_PRS_STEP } from "../../lib/ledger-carry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
@@ -1417,6 +1418,14 @@ export function buildSweepHook(
           isMerged,
           ...planReads,
         }));
+      if (!tickRead) {
+        const repository = `${owner}/${repo}`;
+        const open_prs = [...new Set(openPrs.map(({ prNumber }) => `${repository}#${prNumber}`))].sort();
+        const previous = readLedgerLines(ledgerPath).findLast((row) => row.step === SWEEP_OPEN_PRS_STEP && row.repo === repository);
+        if (JSON.stringify(previous?.open_prs) !== JSON.stringify(open_prs)) {
+          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });
+        }
+      }
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);
       thisPassReviewInputViews = openPrs.map(({ prNumber, prUrl, headSha, reviewInputDigest, reviewState, taskId }) =>
