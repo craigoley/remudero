@@ -99,6 +99,7 @@ const CONTAINER_ENV_BY_MODE: Record<string, string[]> = {
   "tag-moved": containerEnvLines(),
   "pull-fail": containerEnvLines(),
   "wrong-image": containerEnvLines(),
+  "tag-moved-in-wait": containerEnvLines(),
   "hung-fixrung": containerEnvLines(),
   "busy-fixrung": containerEnvLines(),
   "busy-codex-fixrung": containerEnvLines(),
@@ -152,6 +153,7 @@ function bashCaseEchoLines(byMode: Record<string, string[]>, defaultLines: strin
  *   good              — pull succeeds; started image matches pulled
  *   pull-fail         — the pull is rejected for authentication
  *   wrong-image       — the started container's image id disagrees with the digest this run pulled
+ *   tag-moved-in-wait — another recycle's pull moved the shared tag to a newer image during this run's wait
  *   no-container      — no container by this name exists yet (first-ever run)
  *   image-env-unknown — `docker image inspect` for the Config.Env format FAILS, so the
  *                        undeclared-variable check cannot run and must be SKIPPED, not assumed
@@ -212,7 +214,7 @@ function writeStubs(dir: string): void {
     ...bashCaseEchoLines(CONTAINER_ENV_BY_MODE, containerEnvLines()).map((l) => `  ${l}`),
     "        exit 0 ;;",
     "      *.Image}}*)",
-    '        case "$STUB_MODE" in wrong-image) echo "sha256:WRONGID" ;; *) echo "sha256:PULLEDID" ;; esac',
+    '        case "$STUB_MODE" in wrong-image) echo "sha256:WRONGID" ;; tag-moved-in-wait) cat "$STUB_REC/started-image" 2>/dev/null || echo "sha256:OLDID" ;; *) echo "sha256:PULLEDID" ;; esac',
     "        exit 0 ;;",
     '      "{{.Id}}")',
     // W1-T3611: the RUNNING target container's own resolved id, read once per reclaim sweep. Only
@@ -276,7 +278,9 @@ function writeStubs(dir: string): void {
     "    exit 0 ;;",
     // W1-T4197: this mode models an operator replacing the recycle's PAUSE with their own mid-run.
     '  stop) [ "$STUB_MODE" = pause-swapped ] && printf \'%s\' \'{"reason":"operator hold","requestedAt":"2026-10-01T00:00:00.000Z"}\' > "$RMD_STATE_DIR/state/PAUSE"; if [ "$STUB_MODE" = private-final-revised ]; then if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then printf "\\n# revised after qualification\\n" >> "$RMD_SELECTED_INSTANCE_REGISTRY"; else printf "\\n# revised after qualification\\n" >> "$RMD_INSTANCE_REGISTRY"; fi; fi; exit 0 ;;',
-    '  run) case "$*" in *selected-registry-capability-*)',
+    // tag-moved-in-wait: a newer image took the tag after this run's pull, so only a launch by id gets the pulled image.
+    '  run) if [ "$STUB_MODE" = tag-moved-in-wait ]; then case " $* " in *" sha256:PULLEDID ./bin/rmd "*) echo "sha256:PULLEDID" ;; *) echo "sha256:NEWERID" ;; esac > "$STUB_REC/started-image"; fi',
+    '    case "$*" in *selected-registry-capability-*)',
     '    case "$STUB_MODE" in private-old-image|private-probe-fail) exit 2 ;; private-marker-only) echo selected-registry-capability-v1; exit 0 ;; esac',
     '    if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then source_file="$RMD_SELECTED_INSTANCE_REGISTRY"; else source_file="$RMD_INSTANCE_REGISTRY"; fi',
     '    case "$STUB_MODE" in private-alias|private-replaced|private-lost-binding) cp "$source_file" "$STUB_REC/same-bytes.yaml"; source_file="$STUB_REC/same-bytes.yaml" ;; esac',
@@ -1708,6 +1712,17 @@ test("W1-T1069: an undeclared runtime variable makes the recycle refuse and name
   assert.equal(run.calls.filter(isStop).length, 0, "the container must not be stopped");
   assert.equal(run.calls.filter(isRm).length, 0, "the container must not be removed");
   assert.equal(run.calls.filter(isRun).length, 0, "no replacement may start");
+});
+
+test("a recycle starts the image it tested when a newer one takes the tag during its wait", () => {
+  // 2026-12-23, 25 and 30: a build published during the wait, another recycle on the host pulled it, and the
+  // launch by tag started that image. The container ran, but the recycle ended as failed.
+  const run = runRecycle("tag-moved-in-wait");
+  assert.equal(run.status, 0, run.stderr);
+  assert.doesNotMatch(run.stderr, /FAILED RECYCLE/);
+  const launch = run.calls.filter((c) => isRun(c) && c.argv.includes("-d")).at(-1);
+  assert.ok(launch, "a replacement must start");
+  assert.equal(launch.argv[launch.argv.indexOf("./bin/rmd") - 1], "sha256:PULLEDID", "the launch names the tested image, not the tag");
 });
 
 test("an image env read from the container's own image survives another instance moving the shared tag", () => {

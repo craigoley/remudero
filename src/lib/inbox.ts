@@ -15,7 +15,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, loadPlan, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, filesCoverPath, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -2722,6 +2722,25 @@ function draftExpectedTestPath(files: readonly string[], slug: string): { path: 
   return { path: `test/${placed.folder}/${slug}.test.ts`, confidence: placed.confidence };
 }
 
+function draftWrittenPathViolations(task: Task, facts: DraftRepoFacts): DraftLintViolation[] {
+  const creates = new Set([...draftCreatedPaths(task)].map((path) => path.replace(/^\.\//, "")));
+  const missing = new Set<string>();
+  for (const line of (task.design ?? "").split(/\r?\n/)) {
+    for (const match of line.matchAll(/\b(?:writes|creates|adds|authors)[ \t]+(\S+)/gi)) {
+      const path = match[1].replace(/^[`'"]+/, "").replace(/[`'",.;:)\]]+$/, "").replace(/^\.\//, "");
+      if (!/^[\w@+./-]+$/.test(path)) continue;
+      if (!path.includes("/") && !/\.(?:[cm]?[jt]sx?|md|txt|json|ndjson|ya?ml|toml|html|css|scss|sh|sql|csv|tsv|xml|svg)$/i.test(path)) continue;
+      if (creates.has(path) || filesCoverPath(task.files ?? [], path)) continue;
+      if (facts.moduleExists(path) || facts.pathExistsAtBase?.(path) === true) continue;
+      missing.add(path);
+    }
+  }
+  if (missing.size === 0) return [];
+  return [{ check: "written-path-undeclared", severity: "block",
+    message: `${task.id}: design writes ${[...missing].join(", ")} but no files: entry covers them; add each to files: ` +
+      "and declare each new file with CREATES:" }];
+}
+
 function draftMissingPathViolations(task: import("./plan.js").Task, facts: DraftRepoFacts): DraftLintViolation[] {
   const slug = draftShardSlug(task.title);
   const creates = draftCreatedPaths(task);
@@ -2867,6 +2886,7 @@ export function lintDraftedFragment(
   const directoryGuidance = "; name the files the task changes, never a directory";
   for (const task of tasks) {
     violations.push(...draftMissingPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
+    violations.push(...draftWrittenPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...draftCallSiteAbsentViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
     violations.push(...planGateProofViolations(task)); // W1-T18828
