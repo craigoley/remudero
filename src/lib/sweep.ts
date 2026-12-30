@@ -38960,11 +38960,13 @@ function passReviewPickTrace(trace: ReviewPickTrace | undefined): void {
  *  is logged and changes no admission: the caller's refusal stands and its claims are still released. The text is
  *  `stand_down_reason`, not `reason`: the `repeated-refusal` invariant counts `*_refused` rows by `reason`, and a full
  *  lane refusing picks is no incident. */
-function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string): void {
+function recordReviewStartRefused(deps: SweepDeps, pr: OpenPrView, trace: ReviewPickTrace | undefined, reason: string,
+  holdClass?: ReviewHoldClass): void {
   if (trace === undefined || !openReviewPickTraces.delete(trace) || deps.dryRun) return;
   const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: "sweep.review_start_refused",
     pr_number: pr.prNumber, head_sha: pr.headSha, picked_at: fixedClock(trace.pickedAtMs).iso(),
-    stand_down_reason: reason, started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
+    stand_down_reason: reason, ...(holdClass === undefined ? {} : { hold_class: holdClass }),
+    started_since_pick: trace.startedSince.sort((a, b) => a.order - b.order)
       .map(({ pr_number, head_sha }) => ({ pr_number, head_sha })) };
   try {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, row);
@@ -40261,7 +40263,7 @@ async function runSweepLightPassCore(
       const firstUnselected = refillTail.findIndex(head => !spawningHeads.has(head.prNumber));
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
       const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
-      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal, "capacity");
       recordHoldClass?.("capacity");
       return refusal;
     }
@@ -40931,7 +40933,7 @@ async function runSweepLightPassCore(
           refilledHeads.delete(key);
           refillTail.splice(index, 0, next);
           const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
-          recordReviewStartRefused(deps, next, pickTrace, refusal);
+          recordReviewStartRefused(deps, next, pickTrace, refusal, "capacity");
           recordHoldClass?.("capacity");
           return refusal;
         }
