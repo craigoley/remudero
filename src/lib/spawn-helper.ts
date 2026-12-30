@@ -502,6 +502,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
 }
 
 export const SPAWN_ROUTED_STEP = "spawn.routed";
+export const SERVE_SPAWN_HELPER_STEP = "serve.spawn_helper";
 const hundredths = (ms: number): number => Math.round(ms * 100) / 100;
 
 type RowLog = (step: string, extra?: Record<string, unknown>) => void;
@@ -536,7 +537,7 @@ export function createRoutedSpawnWindow(log: RowLog, seams: {
   const timer = (seams.setInterval ?? setInterval)(flush, 60_000);
   timer.unref();
   return {
-    note(step, extra) {
+    note: (step, extra) => {
       if (step !== SPAWN_ROUTED_STEP) return log(step, extra);
       if (stopped) return;
       calls++;
@@ -733,7 +734,7 @@ export function bootSpawnHelper(
   }
   try {
     installedSpawnHelper()?.stop();
-    const summary = step === "serve.spawn_helper" ? { log, flush: () => {} } : summarizeRoutedStarts(log);
+    const summary = step === SERVE_SPAWN_HELPER_STEP ? { log, flush: () => {} } : summarizeRoutedStarts(log);
     const helper = keepSpawnHelper(step, { log: summary.log }, start);
     const stop = helper.stop;
     summariesAtExit.add(summary.flush);

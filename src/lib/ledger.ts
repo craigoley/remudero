@@ -674,6 +674,7 @@ export const RETIRED_LEDGER_STEPS: ReadonlySet<string> = new Set(["pr.rehome.sta
  * HEALTH_STEP_RETENTION_WINDOW_MS. Falsifier: test/ledger-rotation.test.ts.
  * W1-T244: docs/forensics/ledger.md#decision_relevant_ledger_steps. */
 export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
+  "serve.spawn_helper", // Serve reads its boot step to choose the per-window routed-row policy.
   "provider.refusal_hold", // Claude eligibility must retain unexpired refusals through rotation.
   // deployTickCadenceMs derives freshness rebuild handoff deadlines; deploy rows retain their health window.
   "deploy.pulled",
