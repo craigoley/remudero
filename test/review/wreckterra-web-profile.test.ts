@@ -70,12 +70,15 @@ test("W1-T10614: a failing Wreckterra test cannot produce a passing proof", (t) 
 test("managed discovery includes only the exact owned Wreckterra addition", () => {
   const registry = JSON.parse(readFileSync(join(REPO_ROOT, ".remudero/managed-repos.json"), "utf8"));
   // W1-T14552 adds oley-arcade for maintenance intake only; it registers no proof runner. W1-T17648 adds askthebot, W1-T17908 Word Isles,
-  // W1-T18662 Wild Trails and Neon Drift.
-  assert.deepEqual(registry.repos, ["craigoley/remudero-site", "craigoley/remudero-console", "craigoley/wreckterra", "craigoley/oley-arcade", "craigoley/askthebot", "craigoley/v0-word-archipelago", "craigoley/wild-trails", "craigoley/neon-drift"]);
+  // W1-T18662 Wild Trails and Neon Drift, W1-T20063 Rogue Descent.
+  assert.deepEqual(registry.repos, ["craigoley/remudero-site", "craigoley/remudero-console", "craigoley/wreckterra", "craigoley/oley-arcade", "craigoley/askthebot", "craigoley/v0-word-archipelago", "craigoley/wild-trails", "craigoley/neon-drift", "craigoley/rogue-descent"]);
 });
 
-test("W1-T18662: both games resolve a title proof and register test folders only", () => {
-  for (const repo of ["wild-trails", "neon-drift"]) {
+for (const [title, repos] of [
+  ["W1-T18662: both games resolve a title proof and register test folders only", ["wild-trails", "neon-drift"]],
+  ["W1-T20063: Rogue Descent resolves a title proof and registers test folders only", ["rogue-descent"]],
+] as const) test(title, () => {
+  for (const repo of repos) {
     const roots = targetProfileFor("craigoley", repo)?.suiteRoots.map((r) => r.root) ?? [];
     assert.ok(roots.length > 1, repo);
     // Core copies files under a registered folder to the comparison checkout, so product code must be under none.

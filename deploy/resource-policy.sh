@@ -61,7 +61,7 @@ RMD_HOST_RESERVE_MIB="${RMD_HOST_RESERVE_MIB:-${RMD_HOST_OVERHEAD_MIB}}"
 # The default fleet is every non-retired daemon in .remudero/daemon-instances.yaml plus remudero-serve.
 RMD_MEMORY_WEIGHTS="${RMD_MEMORY_WEIGHTS:-remudero-daemon=16 remudero-serve=10 remudero-console-daemon=3 remudero-site-daemon=2 \
 remudero-ops-daemon=2 remudero-oleyarcade-daemon=2 remudero-wreckterra-daemon=2 remudero-askthebot-daemon=2 \
-remudero-wordisles-daemon=2 remudero-wildtrails-daemon=2 remudero-neondrift-daemon=2}"
+remudero-wordisles-daemon=2 remudero-wildtrails-daemon=2 remudero-neondrift-daemon=2 remudero-roguedescent-daemon=2}"
 # Observed steady working sets plus headroom (MiB): core 4.5 GB main + one 3.5 GB tsc run; serve
 # ~5 GB before #10349; console ~1.5 GB; site ~1 GB. SITE IS SIZED BY ITS RESTART LINE, NOT ITS
 # WORKING SET (2026-10-15): the daemon's memory governor restarts at daemonMemory.restartShare 0.5
