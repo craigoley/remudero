@@ -232,7 +232,6 @@
     "review.task_metadata_recovered",
     "review.withheld_exhausted",
     "risk_judge.escalated",
-    "risk_judge.recorded",
     "risk_judge.stop_checked",
     "risk_judge.stop_outcome",
     "risk_stop.drop_asked",
