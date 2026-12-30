@@ -1016,6 +1016,12 @@
       "grepHint": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)"
     },
     {
+      "path": "docs/forensics/landing-review-stale-code-cause.md",
+      "title": "Name why the daemon kept reviewer code behind origin/main while finished landing reviews were withheld",
+      "summary": "Restart policy retained an older daemon before 18 of the 21 finished-review refusals in this window. The recorded reasons were six minimum-lifetime holds, elev…",
+      "grepHint": "Name why the daemon kept reviewer code behind origin/main while finished landing reviews were withheld"
+    },
+    {
       "path": "docs/forensics/launchd.md",
       "title": "launchd.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/launchd.ts`",
