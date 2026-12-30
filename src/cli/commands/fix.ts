@@ -8353,7 +8353,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         };
         amendment = await ask({});
         // W1-T12543: a refusal a fresh read can clear is asked once more before this round refuses its commit.
-        if (amendment.kind === "refused" && SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason)) amendment = await ask({ retry: 1 });
+        if (amendment.kind === "refused" && (SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason) || amendment.reason === "ops-landing-refused")) amendment = await ask({ retry: 1 });
       }
       if (amendment.kind !== "refused") {
         logFixDone(undefined, "scope_amendment_pending");
