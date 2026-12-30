@@ -75,6 +75,7 @@ function* computedImports(node: unknown): Generator<Ast> {
 }
 
 // @source-text-subject: the syntax of dynamic imports in the bundle graph is the subject.
+// @census-reads: src/ scripts/ packages/ — esbuild selects the source files from these trees.
 test("W1-T11155 criterion 2: bundle graphs have no computed relative imports", async () => {
   const esbuild = createRequire(join(REPO_ROOT, "package.json"))("esbuild") as typeof import("esbuild");
   const { metafile } = await esbuild.build({
