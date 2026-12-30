@@ -1,6 +1,7 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
+import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
 import { envelope as wrapUntrusted } from "./untrusted-envelope.js";
 import { withheldBesideTailStops } from "./reviewer-duration-tail.js";
@@ -25201,6 +25202,18 @@ export function consumeFixCiHandoff(
     head_sha: pr.headSha, round_id: latest.roundId, ci_wait_handoff: true, ci: resume.state });
   return true;
 }
+
+/** W1-T20179 — end the CI wait of a head that is green and has passed review. No repair and no review is left for its round,
+ *  so the pass writes the two rows a resumed child would write, and the merge does not wait for that child's memory. */
+function settlePassedFixCiHandoff(pr: OpenPrView, handoff: FixCiWaitHandoff, rows: readonly Record<string, unknown>[],
+  history: readonly Record<string, unknown>[] | undefined, log: (step: string, fields: Record<string, unknown>) => void): void {
+  if (!consumeFixCiHandoff(pr, { handoff, state: "green" }, rows, log) || handoff.workerRound === undefined) return;
+  const { runId, attempt, round } = handoff.workerRound;
+  const taskId = fixRungTaskId(pr, pr.headRefName);
+  log("fix.learnings_outcome", { run_id: runId, task_id: taskId, pr_number: pr.prNumber, pr_url: pr.prUrl,
+    round_id: handoff.roundId, attempt, round, head_sha: null, outcome: "green", pushed_head_sha: handoff.headSha,
+    ...(history === undefined ? {} : { rounds_to_green: fixLearningsRoundsToGreen(history, taskId) }) });
+}
 interface DetachedFixClaim {
   fixKey: string; release: () => void; abandon: AbortController; control: DetachedFixControl;
   run: <T>(fn: () => T | Promise<T>) => Promise<T>;
@@ -34411,11 +34424,19 @@ async function runSweepPinned(
     const ciHandoff = deps.dryRun ? undefined : pendingFixCiHandoff(await readCiWaitRows(), pr);
     const settled = (pr.checksState === "green" || pr.checksState === "red") &&
       (pr.pendingRequiredChecks?.length ?? 0) === 0;
+    // W1-T20179: a passed head keeps its merge action. Its handoff is settled here instead of by a queued child.
+    const passedHandoff = ciHandoff !== undefined && settled && disposition === "mergeable" &&
+      pr.checksState === "green" && pr.reviewState === "success";
+    if (ciHandoff !== undefined && passedHandoff && !inFlightFixResumes.has(fixLedgerTaskIdFor(pr))) {
+      const history = deps.readLedger !== undefined ? ledgerLines
+        : deps.repairAdmissionSurface === "light" ? undefined : await readRepairArchive();
+      settlePassedFixCiHandoff(pr, ciHandoff, await readCiWaitRows(), history, log);
+    }
     // A handoff coordinates CI and fix work. Other dispositions keep their own actions.
-    const handoffDisposition = disposition === "blocked-fixable" ||
+    const handoffDisposition = !passedHandoff && (disposition === "blocked-fixable" ||
       (disposition === "wait" && derived.disposition === "wait" &&
         (derived.blocker === "awaiting-ci" || (settled && derived.blocker === "awaiting-review"))) ||
-      (settled && (disposition === "mergeable" || isReviewLaneDisposition(disposition)));
+      (settled && (disposition === "mergeable" || isReviewLaneDisposition(disposition))));
     // A red ci-gate can conclude with checks that never registered. Let it and overdue red checks reach the normal recovery path.
     const recoverUnsettledCi = ciHandoff !== undefined && !settled && isBlockedCi(pr) &&
       (redCheckNames(pr).includes(CI_GATE_CHECK_NAME) ||
