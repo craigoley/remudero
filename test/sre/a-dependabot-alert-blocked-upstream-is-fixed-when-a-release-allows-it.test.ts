@@ -264,7 +264,8 @@ test("W1-T13745 criterion 3: resolves Semgrep through the SDK and groups both Py
   }
   assert.equal(proposal.raw.match(/Recompute its sha256 from the reviewed artifact/g)?.length, OTEL.length + 1);
   for (const ref of [`${QUALIFIER}:2`, `${POLICY}:2`, `${WORKFLOW}:2`, `${WORKFLOW}:3`, `${REVIEW}:1`,
-    "AUDITOR_SHA256 and SOURCE_POLICY_SHA256", "operator build", "W1-T12492's refusal for the moved members only"]) {
+    "AUDITOR_SHA256 and SOURCE_POLICY_SHA256", "asks the operator to edit", "only stages this proposal; it does not edit",
+    "W1-T12492's refusal for the moved members only"]) {
     assert.ok(proposal.raw.includes(ref), ref);
   }
   assert.deepEqual(f.rows().slice(2).map((row) => [row.step, row.alert, row.feedback_id]), [

@@ -629,7 +629,8 @@ async function pipProposal(root: string, registry: Registry, findings: Finding[]
     ...lines,
     "Update the version/hash bindings and rederive the auditor and source-policy digests at:",
     ...(await semgrepReferences(root, moves)).map((location) => `- ${location}`),
-    `This is an operator build because it edits ${SEMGREP_WORKFLOW}, including AUDITOR_SHA256 and SOURCE_POLICY_SHA256.`,
+    `This proposal asks the operator to edit ${SEMGREP_WORKFLOW}, including AUDITOR_SHA256 and SOURCE_POLICY_SHA256.`,
+    "The Dependabot check only stages this proposal; it does not edit the workflow or dependency files.",
     "This supersedes W1-T12492's refusal for the moved members only.",
   ];
 }
