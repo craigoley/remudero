@@ -748,6 +748,22 @@ if [ -n "$head_old_sha" ] && [ "$head_old_sha" != "$zero_sha" ] && [ "$head_sha"
 fi
 # END open-PR body proof precheck
 
+# A filing's identity exemption does not establish ownership. Judge every branch update from Git's
+# stdin, including pushes of a different commit or branch than the checkout's HEAD.
+if [ -n "$push_lines" ] && has task-id-reservation-gate.mjs tsx; then
+  while read -r filing_local_ref filing_sha filing_ref filing_old_sha; do
+    [ -n "$filing_sha" ] && [ "$filing_sha" != "$zero_sha" ] || continue
+    case "$filing_ref" in
+      refs/heads/*)
+        node --import "$tsx_loader" "$gate_root/scripts/task-id-reservation-gate.mjs" \
+          "$filing_sha" "$filing_ref" "${1:-origin}" "$gate_root" || fail=1
+        ;;
+    esac
+  done <<EOF_FILING_UPDATES
+$push_lines
+EOF_FILING_UPDATES
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "" >&2
   echo "pre-push REFUSED. These are checks CI runs on this diff; fixing them here costs one" >&2
