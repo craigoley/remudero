@@ -178,16 +178,16 @@ function parseCostExport(text: string): ExportRow[] {
   });
 }
 
-/** Azure abbreviates output as "Opt", cached input as "Cd Inp" and a cache write as "Cd Wr". A write is input, as {@link meteredRow}
- *  meters it. */
+/** Azure abbreviates output as "Opt" ("outpt" for GPT-5 nano, whose input is "Inpt"), cached input as "Cd Inp" and a
+ *  cache write as "Cd Wr". A write is input, as {@link meteredRow} meters it. */
 function meterOf(meterName: string): CashInvoiceMeter | undefined {
   const ordered = normalise(meterName).split(" ");
   const words = new Set(ordered);
   const cd = (...next: string[]): boolean => ordered.some((word, at) => word === "cd" && next.includes(ordered[at + 1] ?? ""));
   if (cd("wr", "write")) return "input";
   if (cd("inp", "input") || words.has("cached") || words.has("cache") || words.has("cchd")) return "cached input";
-  if (words.has("opt") || words.has("outp") || words.has("output") || words.has("out")) return "output";
-  if (words.has("inp") || words.has("input") || words.has("in")) return "input";
+  if (words.has("opt") || words.has("outp") || words.has("outpt") || words.has("output") || words.has("out")) return "output";
+  if (words.has("inp") || words.has("inpt") || words.has("input") || words.has("in")) return "input";
   return undefined;
 }
 
@@ -350,9 +350,17 @@ export function recordCashInvoiceFailure(stateDir: string, day: string, source: 
 export interface CostExportSource { path: string; digest: string; text: string }
 export type CostExportCandidate = CostExportSource & ({ day: string } | { refused: string });
 
+/** Azure writes the daily export in the middle of a day, so the file's own newest day holds only part of that day's bill, also
+ *  after midnight. It is never judged; the next file is. */
+function newestCompleteDay(days: readonly string[], today: string): string | undefined {
+  const ordered = [...new Set(days)].sort();
+  const last = ordered.pop();
+  return last === undefined ? undefined : ordered.filter((day) => day < today).pop();
+}
+
 /**
  * The measurement cadence's input: the newest `.csv` under `<state>/cost-exports/` (by modification time), and the
- * newest UTC day in it before `today` (today is not over). `undefined` when there is no directory or file, when the
+ * newest UTC day in it before `today` that the file holds whole ({@link newestCompleteDay}). `undefined` when there is no directory or file, when the
  * file has no such day, or when that day and file were already reconciled; so each day and file runs once. A file the
  * parser refuses comes back once as `refused`, so the cadence ledgers why, and is not read again until it changes.
  */
@@ -373,7 +381,7 @@ export async function newestCostExport(stateDir: string, today: string, read: (p
     if (history.some((row) => row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
     return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
   }
-  const day = days.filter((d) => d < today).sort().pop();
+  const day = newestCompleteDay(days, today);
   if (day === undefined || history.some((row) => row.day === day)) return undefined;
   return { path: newest.path, digest, text, day };
 }
@@ -404,7 +412,7 @@ export async function newestCostExportAsync(stateDir: string, today: string): Pr
     if (history.some((row) => row.export_digest === digest && row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
     return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
   }
-  const day = days.filter((d) => d < today).sort().pop();
+  const day = newestCompleteDay(days, today);
   if (day === undefined || history.some((row) => row.export_digest === digest && row.day === day)) return undefined;
   return { path: newest.path, digest, text, day };
 }

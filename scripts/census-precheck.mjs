@@ -821,7 +821,7 @@ export function censusReaderBudget(measurement, context, policy, nowMs, margin =
  * median a history budget is priced from is taken over this many newest measurements.
  */
 export const CENSUS_READER_HISTORY_WINDOW = 9;
-/** `act` lets a reader with history run once under its history budget; anything else (the default) is shadow. */
+/** Unset uses a full history, `act` also uses partial history, and other values select shadow. */
 export const CENSUS_READER_HISTORY_ENV = "RMD_CENSUS_READER_HISTORY";
 
 export function censusReaderHistoryPath(home = homedir()) {
@@ -1292,7 +1292,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
   readerRuntimePolicy, judgeRuntime = true, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
   platform = process.platform, observe,
-  history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
+  history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
   if (priority.reason) console.error(`census-precheck: census suites run at default priority - ${priority.reason}`);
   const child = priority.wrap(process.execPath, args);
@@ -1440,7 +1440,9 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
     const known = history?.path ? readCensusReaderHistory(history.path) : { runs: {}, reason: "history off" };
     const historyRuns = known.runs[historyKey] ?? [];
     const historyBudgetMs = censusReaderHistoryBudget(historyRuns, readerRuntimePolicy);
-    if (history?.mode === "act" && historyBudgetMs !== undefined) {
+    const useHistory = history?.mode === "act" ||
+      (history?.mode === undefined && historyRuns.length === CENSUS_READER_HISTORY_WINDOW);
+    if (useHistory && historyBudgetMs !== undefined) {
       // W1-T11100 act: one run under the history budget; an overrun falls back to the calibrate-then-qualify path below.
       options.timeout = historyBudgetMs;
       let single;

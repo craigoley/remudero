@@ -4178,6 +4178,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // W1-T13378: read own verbs from the committed commands diff and their registration rows from the diff against HEAD.
   const prVerbGit = (args: string[]) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 });
   const ownVerbRows = async () => ownVerbRegistrationPaths(await withPrAddedVerbs(host.readRegistrationChanges(opts.worktreePath, VERB_REGISTRATION_PATHS), prVerbGit));
+  const startConflictMerge = () => (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath);
   const scopeWork = (paths: string[], amendmentNumber: number) => ({ root: opts.config.root,
     worktreePath: opts.worktreePath, taskId: opts.taskId, prNumber: prNumber!, amendmentNumber, paths });
   // W1-T2671: at most one base-gap read/update per invocation. A successful update ends it, since update-branch is
@@ -6239,6 +6240,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         currentMergeConflict ??= conflict;
         conflictRepairMainSha = admitted;
       }
+      // Git starts no merge over changed files, so a conflict round takes main in first and the saved work is replayed onto
+      // it. OBSERVED 2026-12-30: PR #25652 lost both strikes in 71 seconds to its own restored work. The round start below
+      // finds this merge, or reports why it did not start.
+      if (currentMergeConflict !== undefined && scopeMergeSha === undefined && host.fixRoundGitOwnership(opts.config).harnessCommits) {
+        startConflictMerge();
+      }
       let recovery: Record<string, unknown>;
       let restored: readonly string[] | undefined;
       try {
@@ -6635,7 +6642,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T4458 (i): the harness starts the merge a shell-less round cannot run, so the worker only
     // resolves the conflict markers it leaves.
     const merged = fixHarnessOwnsGit && currentMergeConflict !== undefined
-      ? (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath) : undefined;
+      ? startConflictMerge() : undefined;
     // #10787: main is already in the branch and a red is known — route to it: no strike, no refused round.
     const mergeUpToDateRed = merged?.reason === host.MERGE_UP_TO_DATE_REASON && noReviewYet && (currentCiFailures?.length ?? 0) > 0;
     // W1-T13990: a round whose merge did not start is told apart by its id (adaptive-wip.ts reads the marker).

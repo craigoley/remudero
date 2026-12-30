@@ -36,8 +36,10 @@
 # a fifth time; its task merged on a later run (#25164), so the fire is a retry, not a verdict.
 # R162: W1-T19852-1798559985144 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148-R160 text a sixth
 # time; its task merged on a later run (#25498), so the fire is a retry, not a verdict.
+# R164: W1-T19939-1798590562587 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148-R162 text a
+# seventh time. No merge for the task is on this base yet. The falsifier does not match.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
-status: open
-falsifier: 'grep: retryOnNoObservation in src/lib/containment.ts'
+status: adopted
+falsifier: 'grep: state === "probe-never-ran" in src/lib/containment.ts'
 source: 'R27 mint; arm (i) shipped differently as #8334 (W1-T5005)'
