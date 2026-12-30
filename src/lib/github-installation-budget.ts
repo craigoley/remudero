@@ -9,14 +9,14 @@
  * shrinks as the other consumers spend.
  *
  * INVARIANT writes-keep-their-reserve: the budget only delays reads. No write calls `admit()`, and
- * reads stop while the remaining count is at or below the write reserve.
+ * ordinary reads stop at the write reserve. Act-time head reads have a lower floor.
  *
  * Pure apart from its clock. It imports neither the ledger nor config: `github-transport.ts` sits
  * below the ledger and holds the one process-wide budget, and the daemon writes the throttle rows.
  */
 import { clockFromMillisFn, type Clock } from "./clock.js";
 
-/** The share of the installation's limit that reads never spend, so merges, reviews and comments still land. */
+/** The share of the installation's limit held back from ordinary reads. */
 export const GITHUB_WRITE_RESERVE_FRACTION = 0.1;
 
 export const GITHUB_BUDGET_THROTTLED_STEP = "github.budget.throttled";
@@ -113,6 +113,8 @@ export interface InstallationBudget {
   noteRead(): void;
   /** Admit and count a transport read as one atomic operation across the daemon's threads. */
   claimRead(): InstallationBudgetAdmit;
+  /** Admit and count an act-time head read down to the pacer floor. */
+  claimReserveRead(floorFraction: number): InstallationBudgetAdmit;
   /** W1-T14892: take back one claimed read whose answer was a 304, which GitHub does not count. */
   refundRead?(): void;
   /** Deduplicate each window, preserving a later GitHub refusal even after its throttle was drained. */
@@ -215,14 +217,45 @@ export function createInstallationBudget(opts: {
   const reserveOf = (reading: InstallationBudgetReading): number => Math.ceil(reading.limit * reserveFraction);
   const allowanceOf = (reading: InstallationBudgetReading, shares: number): number =>
     Math.max(0, Math.floor((reading.remaining - reserveOf(reading)) / shares));
-  const decision = (reading: InstallationBudgetReading | undefined, spent: number): InstallationBudgetAdmit => {
+  const decision = (
+    reading: InstallationBudgetReading | undefined,
+    spent: number,
+    floorFraction?: number,
+  ): InstallationBudgetAdmit => {
     if (consumers === undefined || reading === undefined || reading.reset * 1000 <= opts.clock.now()) return { ok: true };
+    if (floorFraction !== undefined) {
+      if (reading.remaining - spent > reading.limit * floorFraction) return { ok: true };
+      return { ok: false, waitUntil: reading.reset, reason: "reserve", reading, allowance: 0, reads: spent };
+    }
     const allowance = allowanceOf(reading, consumers);
     if (reading.remaining <= reserveOf(reading)) {
       return { ok: false, waitUntil: reading.reset, reason: "reserve", reading, allowance, reads: spent };
     }
     if (spent >= allowance) return { ok: false, waitUntil: reading.reset, reason: "share", reading, allowance, reads: spent };
     return { ok: true };
+  };
+
+  const claim = (floorFraction?: number): InstallationBudgetAdmit => {
+    if (shared === undefined) {
+      const admitted = decision(latest, reads, floorFraction);
+      if (admitted.ok && current() !== undefined) {
+        windowReads += 1;
+        if (consumers !== undefined) reads += 1;
+      }
+      return admitted;
+    }
+    return withState(shared, () => {
+      const reading = shared[Slot.Limit] > 0n ? {
+        remaining: Number(shared[Slot.Remaining]), limit: Number(shared[Slot.Limit]),
+        reset: Number(shared[Slot.Reset]), resource: BUDGET_RESOURCE,
+      } : undefined;
+      const admitted = decision(reading, Number(shared[Slot.Reads]), floorFraction);
+      if (admitted.ok && reading !== undefined && reading.reset * 1000 > opts.clock.now()) {
+        shared[Slot.WindowReads] += 1n;
+        if (consumers !== undefined) shared[Slot.Reads] += 1n;
+      }
+      return admitted;
+    });
   };
 
   return {
@@ -264,28 +297,8 @@ export function createInstallationBudget(opts: {
         if (consumers !== undefined) Atomics.add(shared, Slot.Reads, 1n);
       }
     },
-    claimRead() {
-      if (shared === undefined) {
-        const admitted = decision(latest, reads);
-        if (admitted.ok && current() !== undefined) {
-          windowReads += 1;
-          if (consumers !== undefined) reads += 1;
-        }
-        return admitted;
-      }
-      return withState(shared, () => {
-        const reading = shared[Slot.Limit] > 0n ? {
-          remaining: Number(shared[Slot.Remaining]), limit: Number(shared[Slot.Limit]),
-          reset: Number(shared[Slot.Reset]), resource: BUDGET_RESOURCE,
-        } : undefined;
-        const admitted = decision(reading, Number(shared[Slot.Reads]));
-        if (admitted.ok && reading !== undefined && reading.reset * 1000 > opts.clock.now()) {
-          shared[Slot.WindowReads] += 1n;
-          if (consumers !== undefined) shared[Slot.Reads] += 1n;
-        }
-        return admitted;
-      });
-    },
+    claimRead: () => claim(),
+    claimReserveRead: (floorFraction) => claim(floorFraction),
     refundRead() {
       if (shared === undefined) {
         if (windowReads > 0) windowReads -= 1;

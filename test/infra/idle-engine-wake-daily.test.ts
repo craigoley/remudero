@@ -14,6 +14,7 @@ const BASE = "a".repeat(40);
 const SINCE = "2026-11-23T12:00:00.000Z";
 const START = Date.parse(SINCE) / 1000;
 const DAY = 86_400;
+const WAKE_PROBE_DEADLINE_MS = 60_000;
 type Row = Record<string, unknown>;
 
 function probe(t: TestContext) {
@@ -40,7 +41,7 @@ function probe(t: TestContext) {
     run: (elapsed: number, opts: { mode?: string; board?: string; target?: string; runs?: string; alerts?: string } = {}) => {
       const now = START + elapsed;
       const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, root, opts.mode ?? "full"], {
-        encoding: "utf8", timeout: 10_000,
+        encoding: "utf8", timeout: WAKE_PROBE_DEADLINE_MS,
         env: {
           ...ambient, PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, GH_TOKEN: "fixture",
           FIXTURE_NOW: String(now), FIXTURE_ISO: new Date(now * 1000).toISOString(), FIXTURE_GIT_CALLS: join(root, "git-calls"),
@@ -48,11 +49,20 @@ function probe(t: TestContext) {
           FIXTURE_RUNS: opts.runs ?? '{"workflow_runs":[]}', FIXTURE_ALERTS: opts.alerts ?? "[]",
         },
       });
+      assert.equal(result.error, undefined, `${result.error}\n${result.stderr}`);
       assert.equal(result.signal, null, result.stderr);
       return result;
     },
   };
 }
+
+test("W1-T20097 criterion 3: a quiet probe exits 0 and new work exits 10 under the named deadline", (t) => {
+  const p = probe(t);
+  const quiet = p.run(1);
+  assert.equal(quiet.status, 0, quiet.stderr);
+  const wake = p.run(2, { board: '[{"number":1}]' });
+  assert.equal(wake.status, 10, wake.stderr);
+});
 
 test("W1-T17909: a parked daemon stays parked for a day whatever core merges, then wakes once for upkeep", (t) => {
   const p = probe(t);

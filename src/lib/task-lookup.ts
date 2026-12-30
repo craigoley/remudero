@@ -267,15 +267,76 @@ function hashedParseVerdict(tasks: readonly Task[]): boolean | undefined {
 
 type MalformedComposition = { outcome: "malformed" } & (CompositionRecordFailure | { field?: undefined });
 
+interface ValidatedPlan {
+  tasks: Task[];
+  byId: Map<string, Task>;
+  records: readonly Task[];
+}
+
+const validatedPlans = new WeakMap<Plan, ValidatedPlan>();
+const mapGet = Map.prototype.get;
+
+/** Revision-store plans are frozen. A mutable record still needs the existing comparison at every depth. */
+function isFrozenTaskData(value: unknown, seen: WeakSet<object>): boolean {
+  if (value === null || typeof value !== "object") return typeof value !== "function";
+  if (seen.has(value)) return true;
+  if (types.isProxy(value) || !Object.isFrozen(value) || "toJSON" in value) return false;
+  if (Object.getPrototypeOf(value) !== Object.prototype && !isPlainList(value)) return false;
+  seen.add(value);
+  return Object.values(Object.getOwnPropertyDescriptors(value)).every(property =>
+    "value" in property && isFrozenTaskData(property.value, seen));
+}
+
+function taskAt(tasks: Task[], index: number): Task | undefined {
+  return Object.getOwnPropertyDescriptor(tasks, index)?.value as Task | undefined;
+}
+
+function immutableRecords(tasks: Task[]): readonly Task[] | undefined {
+  const frozen = Object.isFrozen(tasks);
+  const records: Task[] = [];
+  const seen = new WeakSet<object>();
+  for (let index = 0; index < tasks.length; index++) {
+    const task = taskAt(tasks, index);
+    if (task === undefined || !isFrozenTaskData(task, seen)) return undefined;
+    if (!frozen) records.push(task);
+  }
+  return frozen ? tasks : records;
+}
+
+function matchesValidatedPlan(checked: ValidatedPlan, tasks: Task[], byId: Map<string, Task>): boolean {
+  const { records } = checked;
+  if (checked.tasks !== tasks || checked.byId !== byId || records.length !== tasks.length) return false;
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]!;
+    if (records !== tasks && taskAt(tasks, index) !== record) return false;
+    // A Map's entries can change even when the Map itself is frozen.
+    if (byId.get(record.id) !== record) return false;
+  }
+  return true;
+}
+
 function malformedSnapshot(value: unknown, side: CompositionRecordFailure["side"]): MalformedComposition | undefined {
   const structural = { outcome: "malformed" } as const;
   try {
     if (value === null || typeof value !== "object") return structural;
     const plan = value as Plan;
-    if (!Array.isArray(plan.tasks) || !(plan.byId instanceof Map) || plan.byId.size !== plan.tasks.length) return structural;
+    const { tasks, byId } = plan;
+    if (!Array.isArray(tasks) || !(byId instanceof Map) || byId.size !== tasks.length) return structural;
+    const checked = validatedPlans.get(plan);
+    let records: readonly Task[] | undefined;
+    // Only individual records are serialized. The list may supply a toJSON function, but an accessor could have effects.
+    if (!types.isProxy(plan) && Object.getOwnPropertyDescriptor(plan, "tasks")?.value === tasks &&
+        Object.getOwnPropertyDescriptor(plan, "byId")?.value === byId &&
+        !types.isProxy(tasks) && isPlainList(tasks) && Object.getOwnPropertyDescriptor(tasks, "toJSON")?.get === undefined &&
+        !("toJSON" in Array.prototype) && !types.isProxy(byId) &&
+        Object.getPrototypeOf(byId) === Map.prototype && !Object.hasOwn(byId, "get") && byId.get === mapGet) {
+      if (checked !== undefined && matchesValidatedPlan(checked, tasks, byId)) return undefined;
+      records = immutableRecords(tasks);
+    }
+    if (checked !== undefined) validatedPlans.delete(plan);
     // A manually constructed snapshot can bypass parse-time constraints such as not_before and precondition.
     // Revalidate a detached serialization through the canonical plan parser before trusting any task.
-    const canonical = canonicalParseVerdict(plan.tasks);
+    const canonical = records === undefined ? canonicalParseVerdict(plan.tasks) : hashedParseVerdict(tasks) === true;
     const repeatsWithin = (count: number): boolean => hasRepeatedId(count, index => plan.tasks[index]!.id);
     for (let index = 0; index < plan.tasks.length; index++) {
       const task = plan.tasks[index]!;
@@ -297,7 +358,9 @@ function malformedSnapshot(value: unknown, side: CompositionRecordFailure["side"
       }
     }
     // Unique task ids, exact byId identity for each task, and equal sizes prove the map has no extra entries.
-    return canonical && !repeatsWithin(plan.tasks.length) ? undefined : structural;
+    if (!canonical || repeatsWithin(plan.tasks.length)) return structural;
+    if (records !== undefined) validatedPlans.set(plan, { tasks, byId, records });
+    return undefined;
   } catch (error: unknown) {
     // A hostile snapshot getter/proxy is malformed; never expose its value or partially trust it.
     void error;

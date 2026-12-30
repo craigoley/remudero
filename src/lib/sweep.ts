@@ -11396,6 +11396,19 @@ export function checkRequeueRequest(lines: ReadonlyArray<Record<string, unknown>
   return { ...(Number.isFinite(atMs) ? { atMs } : {}), ...(typeof row.job_id === "string" ? { jobId: row.job_id } : {}) };
 }
 
+/** The failures whose check was re-run at this head and failed again. GitHub gives a re-run a new job, so a failing job with
+ *  another id than the one that was sent back is the re-run's own result. A refused or failed request proves nothing. */
+export function checksFailedAgainAfterRerun<F extends { name: string; jobId?: string }>(
+  lines: Array<Record<string, unknown>>, headSha: string, failures: readonly F[],
+): F[] {
+  const asked = requeuedCheckKeysFromLedger(lines);
+  return failures.filter(({ name, jobId }) => {
+    const sent = checkRequeueRequest(lines, headSha, name)?.jobId;
+    return jobId !== undefined && sent !== undefined && sent !== jobId && asked.has(`${headSha}@${name}`) &&
+      !lines.some((l) => l.step === "fix.flake_requeue_failed" && l.head_sha === headSha && l.check_name === name);
+  });
+}
+
 /** What a fresh read of the attempts says of a presumed second cancellation: open the alarm of `kind`, or leave it for a later pass. */
 export type SecondCancellationFinding =
   | { alarm: true; kind: Extract<CancelledCheckEscalationKind, "cancelled-twice" | "rerun-unconfirmed">; reason: string }
