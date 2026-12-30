@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `feedback-summary`, field `cost`.
 
-  Coverage: 712/890 joined worker calls (80.0%) in the trailing 7-day window;
+  Coverage: 731/918 joined worker calls (79.6%) in the trailing 7-day window;
   trailing baseline 90.8% — below it by more than 10.0%.
 
   First seen: 2026-09-28T17:59:01.334Z.
@@ -30,21 +30,21 @@ answered_by: fb-1792030216299-e56dd6
 evidence_coverage_last_reopened: "79.7"
 evidence_coverage_revision:
   version: 2
-  mainSha: ebafa17f3bfecbfdfd43718ae376cecd23f00074
-  expectedRecordSha256: 2b0c925b79fd03872b23cb33d91c3337d8824a9686475878636dabed92063966
+  mainSha: c122521b84e5bdaacf1657b4bd3a1567c22a6763
+  expectedRecordSha256: 40ab964d6e08e93461801d085213d636f2a7c56127602cb20ea187b64d269d3c
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
     plan/tasks.d: 1925e62ed32b58b32b91d693d6d2783204536b77
   measurement:
     lane: feedback-summary
     field: cost
-    observed: 712
-    denominator: 890
+    observed: 731
+    denominator: 918
     floor: 0.9
     baseline: 0.9077134986225895
-    at: 2026-12-30T08:23:35.690Z
-    since: 2026-12-23T08:23:35.690Z
-    line: "Coverage: 712/890 joined worker calls (80.0%) in the trailing 7-day
+    at: 2026-12-30T14:33:44.824Z
+    since: 2026-12-23T14:33:44.824Z
+    line: "Coverage: 731/918 joined worker calls (79.6%) in the trailing 7-day
       window; trailing baseline 90.8% — below it by more than 10.0%."
   closure:
     eligible: false

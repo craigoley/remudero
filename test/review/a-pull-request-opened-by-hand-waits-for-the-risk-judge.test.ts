@@ -228,7 +228,7 @@ test("W1-T19157 criterion 6: a stopped pull request that merges is logged once a
   appendFileSync(ledgerPath, [...old, ...late].map((row) => `${JSON.stringify(row)}\n`).join(""));
   assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 60_000, now: () => new Date(NOW + 26 * 3_600_000) }).rotated, true);
   const kept = readLedgerLines(ledgerPath).filter((row) => row.action === "escalate").map((row) => row.pr_number);
-  assert.deepEqual(kept, [3, 8, 9], "3 is settled and stays for the records' own window; the settled rows of the other step went");
+  assert.deepEqual(kept, [8, 9], "3 is settled and older than the records' own window (W1-T20045), as the settled rows of the other step went");
   for (const n of [8, 9]) refs.set(url(n), { number: n, url: url(n), state: "MERGED", headRefOid: HEAD });
   reconcile();
   assert.deepEqual(outcomes().slice(-2), [[8, "unchanged"], [9, "unchanged"]]);
