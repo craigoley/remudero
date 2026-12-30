@@ -62,6 +62,7 @@ interface DriveOpts {
   /** "unwired" leaves both target-job deps off; "throws" makes the durable job read throw. */
   jobs?: ReadonlyArray<DaemonKick & { repo: string }> | "unwired" | "throws";
   outcome?: JobOutcome;
+  holdTargetUntilCore?: boolean;
   /** A core console kick, pending until the daemon clears it. */
   kick?: string;
   onTargetJobStalled?: (info: TargetJobStallInfo) => void | Promise<void>;
@@ -76,6 +77,10 @@ async function drive(opts: DriveOpts) {
   let kick = opts.kick;
   let tick = 0;
   let nowMs = opts.startMs ?? T0;
+  let settleTarget!: () => void;
+  const targetSettled = new Promise<void>((resolve) => { settleTarget = resolve; });
+  const coreWhileTargetUnsettled: Event[] = [];
+  let targetUnsettled = false;
   const settlers: Array<{ id: string; at?: number; settle: () => void }> = [];
   const settledChildren: Array<{ tick: number; id: string }> = [];
   const adopted = (opts.adopted ?? []).map((entry) => {
@@ -125,8 +130,11 @@ async function drive(opts: DriveOpts) {
       if (step === "dispatch.refill_bound") void settleInTurn();
     },
     runOne: async (id: string): Promise<RunResult> => {
-      events.push({ tick, kind: "core", id });
+      const event = { tick, kind: "core", id } as const;
+      events.push(event);
+      if (targetUnsettled) coreWhileTargetUnsettled.push(event);
       await flush();
+      settleTarget();
       done.add(id);
       return merged(id);
     },
@@ -139,6 +147,13 @@ async function drive(opts: DriveOpts) {
         events.push({ tick, kind: "target", id: job.taskId });
         const outcome = opts.outcome ?? "dispatch-and-end";
         if (outcome.startsWith("dispatch")) onDispatch?.();
+        if (opts.holdTargetUntilCore) {
+          targetUnsettled = true;
+          const fallback = setTimeout(settleTarget, 1000);
+          await targetSettled;
+          clearTimeout(fallback);
+          targetUnsettled = false;
+        }
         if (outcome === "dispatch-and-end") {
           pending = pending.filter((p) => p.origin !== job.origin);
           return { state: "ended" as const };
@@ -157,7 +172,7 @@ async function drive(opts: DriveOpts) {
   const inTick = (n: number) => rows.filter((r) => r.tick === n);
   const coreSelected = (n: number) => inTick(n).some((r) => (r.step === "dispatch.selection_timing" && r.fields.site === "tick")
     || r.step === "dispatch.wip_deferred" || r.step === "dispatch.lane_target_held");
-  return { summary, rows, events, stalls, settledChildren, inTick, coreSelected };
+  return { summary, rows, events, stalls, settledChildren, inTick, coreSelected, coreWhileTargetUnsettled };
 }
 
 function gateway() {
@@ -209,6 +224,12 @@ test("W1-T14600 criterion 1: only a job that dispatched in this tick ends the ti
   const run = await drive({ laneCount: 2, ticks: 1, core: ["C1"], outcome: "dispatch-and-resume" });
   assert.deepEqual(run.events.map((e) => [e.tick, e.kind, e.id]), [[1, "target", "WRECK-T1"]], "no core task started in the dispatching tick");
   assert.equal(run.coreSelected(1), false, "the dispatching tick ended before core selection");
+});
+
+test("W1-T19638 criterion 1: core refills a free lane while an admitted target job child is unsettled", async () => {
+  const run = await drive({ laneCount: 3, ticks: 1, core: ["C1", "C2"], holdTargetUntilCore: true,
+    admission: { wipLimit: 2, observedOpenCount: 0 } });
+  assert.deepEqual(run.coreWhileTargetUnsettled, [{ tick: 1, kind: "core", id: "C1" }]);
 });
 
 test("W1-T14600 criterion 2: with 3 lanes, WIP room for 3 and one core child in flight, the pending job runs in that tick", async () => {
