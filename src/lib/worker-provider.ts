@@ -5967,7 +5967,7 @@ type CashBudgetAttempt = {
   requestId: string; identity: CashRequestIdentity; atIso: string;
   reservation: ReturnType<typeof reserveOpenWeightBudget>;
   receipt?: CashReservation;
-  tokens?: { input: number; output: number; cacheRead: number; cacheCreation: number };
+  tokens?: CashRequestTokens;
 };
 
 export interface OpenWeightSpawnArgs {
@@ -6103,7 +6103,7 @@ export interface OpenWeightWorkerResult {
   /** Counts of actual adapter fetch invocations by observed parameter, including failures. */
   requestEfforts: readonly CashRequestEffortCount[];
   selectionAssignmentId?: string;
-  tokens: { input: number; output: number; cacheRead: number; cacheCreation: number };
+  tokens: CashRequestTokens & { longContext?: CashRequestTokens };
   modelUsage: Record<string, never>;
   /** W1-T4650: the model the provider's own responses named (see {@link cashServedModel}), or
    *  `null` beside a named {@link servedModelReason}. Never the requested deployment echoed back. */
@@ -6966,6 +6966,28 @@ export function cashServedModel(named: readonly (string | undefined)[]): { serve
   return latest === undefined ? { servedModel: null, servedModelReason: CASH_SERVED_MODEL_REASONS.unnamed } : { servedModel: latest };
 }
 
+/** One request's token counts, or the sum of several requests'. */
+export interface CashRequestTokens { input: number; output: number; cacheRead: number; cacheCreation: number }
+
+/** W1-T20106: Azure picks the long-context rate per REQUEST, and a run's receipt adds many requests up, so its total
+ *  cannot say which rate applied. This counts apart the tokens of each request above the line. Undefined for a model
+ *  with no long-context row, or one that bills every request at it. */
+function longContextTally(deployment: string): { tokens: CashRequestTokens; add: (request: CashRequestTokens | undefined) => void } | undefined {
+  // An unpriced deployment is refused where its first request is reserved, so it has nothing to count here.
+  const price = isFoundryClaudeDeployment(deployment) ? FOUNDRY_CLAUDE_PRICES[deployment] : OPENWEIGHT_PRICES[deployment];
+  const line = price?.longContext?.thresholdInputTokens;
+  if (line === undefined || line < 0) return undefined;
+  const tokens: CashRequestTokens = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+  return { tokens, add: (request) => {
+    // Foundry Claude reports uncached input apart from cache traffic; the chat adapters include both in it.
+    if (!request || request.input + (isFoundryClaudeDeployment(deployment) ? request.cacheRead + request.cacheCreation : 0) <= line) return;
+    tokens.input += request.input;
+    tokens.output += request.output;
+    tokens.cacheRead += request.cacheRead;
+    tokens.cacheCreation += request.cacheCreation;
+  } };
+}
+
 function openWeightResult(input: {
   model: string;
   effort: string;
@@ -6982,6 +7004,8 @@ function openWeightResult(input: {
   actualCostUsd?: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
+  /** W1-T20106: {@link longContextTally} of the same requests; absent when the model has no per-request line. */
+  longContextTokens?: CashRequestTokens;
   error?: unknown;
   budgetReservedUsd?: number;
   budgetHeldUsd?: number;
@@ -7022,7 +7046,8 @@ function openWeightResult(input: {
     model: input.model,
     effort: input.effort,
     requestEfforts: [...input.requestEfforts],
-    tokens: { input: input.promptTokens, output: input.completionTokens, cacheRead: input.cacheReadTokens ?? 0, cacheCreation: input.cacheCreationTokens ?? 0 },
+    tokens: { input: input.promptTokens, output: input.completionTokens, cacheRead: input.cacheReadTokens ?? 0, cacheCreation: input.cacheCreationTokens ?? 0,
+      ...(input.longContextTokens ? { longContext: { ...input.longContextTokens } } : {}) },
     modelUsage: {},
     ...cashServedModel(input.servedModels),
     compactionEvents: [],
@@ -7151,6 +7176,7 @@ export async function spawnFoundryClaudeWorker(
   let completionTokens = 0;
   let cacheReadTokens = 0;
   let cacheCreationTokens = 0;
+  const longContext = longContextTally(selection.model);
   let spentUsd = 0;
   let budgetReservedUsd = 0;
   let budgetSettledUsd = 0;
@@ -7261,6 +7287,8 @@ export async function spawnFoundryClaudeWorker(
         completionTokens += measured.output_tokens;
         cacheReadTokens += measured.cache_read_input_tokens;
         cacheCreationTokens += measured.cache_creation_input_tokens;
+        longContext?.add({ input: measured.input_tokens, output: measured.output_tokens,
+          cacheRead: measured.cache_read_input_tokens, cacheCreation: measured.cache_creation_input_tokens });
         const chargedUsd = pending!.receipt?.settledUsd ?? reservation.reservedUsd;
         if (pending!.receipt?.settledUsd == null) budgetHeldUsd += reservation.reservedUsd;
         else previousTurn = { body, outputTokens: measured.output_tokens,
@@ -7286,7 +7314,7 @@ export async function spawnFoundryClaudeWorker(
         if (!text.trim()) throw new Error(`cash ${label} ended with no visible text`);
         return reconcileBoundedProviderAttempt(openWeightResult({
           model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns,
-          promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens,
+          promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, longContextTokens: longContext?.tokens,
           actualCostUsd: spentUsd, budgetReservedUsd, budgetSettledUsd, budgetHeldUsd,
         }), args.externalEffect);
       }
@@ -7343,10 +7371,11 @@ export async function spawnFoundryClaudeWorker(
       completionTokens += pending.tokens?.output ?? 0;
       cacheReadTokens += pending.tokens?.cacheRead ?? 0;
       cacheCreationTokens += pending.tokens?.cacheCreation ?? 0;
+      longContext?.add(pending.tokens);
     }
     return reconcileBoundedProviderAttempt(openWeightResult({
       model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns,
-      promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens,
+      promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, longContextTokens: longContext?.tokens,
       actualCostUsd: spentUsd, budgetReservedUsd, budgetSettledUsd, budgetHeldUsd,
       budgetRefused: error instanceof OpenWeightAllowanceExhaustedError,
       ...(error instanceof OpenWeightDeploymentNotFoundError ? { deploymentAbsent: selection.model } : {}),
@@ -7390,6 +7419,7 @@ export async function spawnOpenWeightWorker(
   let completionTokens = 0;
   let cacheReadTokens = 0;
   let cacheCreationTokens = 0;
+  const longContext = longContextTally(selection.model);
   let turns = 0;
   let sessionId = "";
   let text = "";
@@ -7407,6 +7437,7 @@ export async function spawnOpenWeightWorker(
     completionTokens += pendingReservation.tokens?.output ?? 0;
     cacheReadTokens += pendingReservation.tokens?.cacheRead ?? 0;
     cacheCreationTokens += pendingReservation.tokens?.cacheCreation ?? 0;
+    longContext?.add(pendingReservation.tokens);
     pendingReservation = undefined;
   };
   const servedModels: Array<string | undefined> = [];
@@ -7542,6 +7573,7 @@ export async function spawnOpenWeightWorker(
       const turnWritten = validFoundryTokenCount(usage?.cache_creation_tokens) ? usage.cache_creation_tokens : 0;
       cacheReadTokens += turnCached;
       cacheCreationTokens += turnWritten;
+      longContext?.add({ input: turnPromptTokens, output: turnCompletionTokens, cacheRead: turnCached, cacheCreation: turnWritten });
       promptTokens += turnPromptTokens;
       completionTokens += turnCompletionTokens;
       if (actualUsd !== undefined) {
@@ -7583,7 +7615,7 @@ export async function spawnOpenWeightWorker(
           continue;
         }
         lineageEnd = "stream-ended";
-        const finished = openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd });
+        const finished = openWeightResult({ model: selection.model, effort: selection.effort, requestEfforts, servedModels, startedAt, clock, text, sessionId, turns, promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens, longContextTokens: longContext?.tokens, ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}), budgetReservedUsd, budgetSettledUsd, budgetHeldUsd, webSearchAttempted, webSearchAccepted, webSearchRefused, webSearchUsd });
         if (emptyReply) {
           if (nudgedEmpty) emptyReply.afterNudge = true;
           finished.openWeightEmptyReply = emptyReply;
@@ -7683,7 +7715,7 @@ export async function spawnOpenWeightWorker(
         turns,
         promptTokens,
         completionTokens,
-        cacheReadTokens, cacheCreationTokens,
+        cacheReadTokens, cacheCreationTokens, longContextTokens: longContext?.tokens,
         ...(usesResponses ? { actualCostUsd: budgetSettledUsd } : {}),
         error,
         budgetReservedUsd,
