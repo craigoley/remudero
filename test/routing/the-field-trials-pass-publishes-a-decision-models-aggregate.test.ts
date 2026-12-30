@@ -20,8 +20,10 @@ import {
 } from "#src/lib/field-trials-decision-models.js";
 import { decisionModelsSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
-import type { JudgeSettledFigures, JudgeTrialCell } from "#src/lib/field-trials-judges.js";
+import { judgeSettlementEvidence, judgeTrialCells, judgeTrialRows, projectJudgeTrialRow,
+  type JudgeSettledFigures, type JudgeTrialCell } from "#src/lib/field-trials-judges.js";
 import { SITE_DECISION_MODELS_FILE, SITE_DECISION_MODELS_SCRIPT, SITE_CONSENTED_DATA_BRANCH, syncFieldNoteSiteImport } from "#src/lib/field-trials-site-import.js";
+import { recordJudgePrimaryAnswer } from "#src/lib/judge-shadow.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import type { ReviewTriageScoreGroup } from "#src/lib/review-triage.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -260,9 +262,19 @@ test("W1-T15907 criterion 3: a model newly listed under decision_models appears 
 });
 
 test("W1-T16113 criterion 2: a cell with no recorded served model keeps its alias", async (t) => {
-  const derivation = derived({ asOf: NOW,
-    cells: [cell("fix-progress", "haiku", "2026-11-30", figures(12, 9), { modelSurface: "text", side: "primary" })],
-    triage: [], triageRequests: [] });
+  const headSha = "a".repeat(40);
+  const ledgerRows = Array.from({ length: 12 }, (_, index) => {
+    let judge: ReturnType<typeof projectJudgeTrialRow>;
+    recordJudgePrimaryAnswer((step, fields) => { judge = projectJudgeTrialRow({ step, ...fields }); },
+      { role: "fix-progress", key: `PR1@${headSha}`, model: "haiku", provider: undefined,
+        answer: "continue", costUsd: undefined, headSha });
+    assert.ok(judge);
+    return { fingerprint: String(index), ts: "2026-12-01T09:00:00.000Z", runId: null, judge };
+  });
+  const evidence = judgeSettlementEvidence(NOW, [{ number: 1, state: "closed", mergedAt: "2026-12-02T09:00:00.000Z",
+    closedAt: null, mergeCommitSha: null }], []);
+  const { rows } = judgeTrialRows("core", ledgerRows, evidence);
+  const derivation = derived({ asOf: NOW, cells: judgeTrialCells(rows, () => "2026-11-30"), triage: [], triageRequests: [] });
   const { pushed } = await importPass(t, derivation);
   const artifact = JSON.parse(pushed.get(SITE_DECISION_MODELS_FILE)!);
   assert.deepEqual(artifact.judges.map(({ modelId, primary, settled }: { modelId: string; primary: boolean; settled: number }) =>
