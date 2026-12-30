@@ -28,13 +28,11 @@ for (const [index, content, removed] of [
 
 const ref = 'refs/remotes/origin/heartbeat-azure';
 const warning = `warning: reflog of '${ref}' references pruned commits`;
-const base = execFileSync('git', ['show', 'origin/main:scripts/fleet-heartbeat.sh'], { cwd: REPO_ROOT, encoding: 'utf8' });
-
-function probe(dir: string, script: string) {
+function probe(dir: string, script: string, heal = true) {
   const start = script.indexOf('GC_VERDICT="unknown — gc probe unavailable"');
   const end = script.indexOf('\n# ── probe: refs of the install clone', start);
   assert.ok(start >= 0 && end > start);
-  const healing = script.includes('heal_own_gc_log()') ? `${repair}\nGC_REPAIRED="$(heal_own_gc_log)"` : 'GC_REPAIRED=none';
+  const healing = heal && script.includes('heal_own_gc_log()') ? `${repair}\nGC_REPAIRED="$(heal_own_gc_log)"` : 'GC_REPAIRED=none';
   return execFileSync('bash', ['-c', `
     gc_mount_targets() { printf 'tree\ttest\tdocker\t%s\n' "$INSTALL_DIR"; }
     ${healing}
@@ -69,7 +67,7 @@ test('W1-T13852 criterion 1: removed private store leaves a real pruned-commit w
   assert.ok(stderr.includes(warning), stderr);
   const log = join(repo.dir, '.git/gc.log');
   writeFileSync(log, `${warning}\n`);
-  const output = probe(repo.dir, base);
+  const output = probe(repo.dir, source, false);
   // The installed multi-tree probe calls a newly observed disabled gc first-seen.
   assert.match(output, /gc_verdict=first-seen/);
   assert.ok(output.includes(`gc_disabled_reason=${warning}`));
