@@ -3918,7 +3918,7 @@ function gateRedHeads(corpus: CiFailureCorpus, window: Pick<CiFailureCorpusInput
   watermarkPr: number): { pr: number; sha: string }[] {
   const heads = new Map<string, { pr: number; sha: string }>();
   const add = (pr: number, sha: string) => { heads.set(JSON.stringify([pr, sha]), { pr, sha }); };
-  for (const p of corpus.pairs) if (p.gate === gate && p.pr > watermarkPr) add(p.pr, p.redSha);
+  for (const p of corpus.pairs) if (p.gate === gate && p.pr > watermarkPr && !p.collected) add(p.pr, p.redSha);
   const recurred = new Set([...heads.values()].map((h) => h.pr));
   for (const pr of window?.prs ?? []) {
     if (!recurred.has(pr.number)) continue;
@@ -4189,6 +4189,7 @@ export function mintCiLearningShards(
     .sort((a, b) => a.gate.localeCompare(b.gate));
 
   const ordered = corpus.pairs
+    .filter((p) => !p.collected)
     .filter((p) => heldGates.has(p.gate)
       ? p.pr > (reopened.get(p.gate)?.prior.watermarkPr ?? Infinity)
       : p.state === "repaired" && !already.has(ciLearningShardId(p)))

@@ -164,8 +164,11 @@ function maskAttemptId(row: Row): Row {
 test("W1-T16879 criterion 2: the light pass, its refill and a full pass admit, skip and write exactly origin/main's rows", async () => {
   const { light, full, started } = await lightPassRefillAndFullPass();
   assert.deepEqual(started, [1, 3, 4], "the same heads are admitted, in the same order");
-  // The two new fields are the light pass's only change: every other field of every row, and every row, is main's.
-  const lightAsOnMain = light.map(({ reserved_to_start_ms: _wait, start_stages_ms: _stages, ...row }) => maskAttemptId(row));
+  // Those two new fields are this task's only change to the light pass: every other field of every row, and every row, is main's.
+  // W1-T19655 adds hold_class to a review row the pass did not admit, so it is read apart and only those rows carry it.
+  const lightAsOnMain = light.map(({ reserved_to_start_ms: _wait, start_stages_ms: _stages, hold_class: _hold, ...row }) => maskAttemptId(row));
+  assert.deepEqual(light.filter((row) => "hold_class" in row).map((row) => [row.pr_number, row.step, row.acted, row.hold_class]),
+    [[2, "sweep.disposed", false, "capacity"], [3, "sweep.disposed", false, "capacity"]]);
   assert.deepEqual(lightAsOnMain.map((row) => JSON.stringify(row)), MAIN_LIGHT_ROWS);
   assert.deepEqual(full.map((row) => JSON.stringify(maskAttemptId(row))), MAIN_FULL_ROWS);
 });

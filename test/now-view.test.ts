@@ -1134,6 +1134,54 @@ function liveLines(r: Rig): string[] {
   return readFileSync(join(r.ledgerDir, "ledger.ndjson"), "utf8").trim().split("\n");
 }
 
+function repeatedSweepWindow(t: TestCtx) {
+  const root = scratch(t), clock = stepped(), core = rig(t, root, "core", clock);
+  const view = viewOf(clock, [{ name: "core", ledgerDir: core.ledgerDir }], { listGrilling: () => [] });
+  const sweep = (taskId: string, pr: number) => ({ step: "sweep.disposed", task_id: taskId, pr_number: pr, disposition: "blocked" });
+  clock.set(T0 - 2 * NOW_LEGACY_ROW_WINDOW_MS);
+  core.append(sweep("W1-T1", 1), sweep("W1-T2", 2));
+  const oldRotation = archive(core, T0 - NOW_LEGACY_ROW_WINDOW_MS - 1_000, "gzip", liveLines(core));
+  writeFileSync(join(core.ledgerDir, "ledger.ndjson"), "");
+  clock.set(T0 - 40 * 60_000);
+  core.append({ step: "escalation.issue_opened", task_id: "W1-T1", issue_url: "https://github.com/o/r/issues/1", class: "MANUAL" });
+  clock.set(T0 - 30 * 60_000);
+  core.append({ step: "escalation.issue_opened", task_id: "W1-T2", issue_url: "https://github.com/o/r/issues/2", class: "MANUAL" });
+  clock.set(T0 - 20 * 60_000);
+  core.append(sweep("W1-T2", 2));
+  clock.set(T0 - 10 * 60_000);
+  core.append(sweep("W1-T1", 1));
+  clock.set(T0);
+  const [body] = view.materialize(ctxOf(clock, [core]));
+  assert.ok(body);
+  assert.deepEqual(body.data.board.groups.needsYou, ["W1-T2", "W1-T1"]);
+  return { view, core, body, oldRotation };
+}
+
+test("W1-T19961 criterion 2: the first sweep in the hour repeats the store's earlier disposition", (t) => {
+  const { view, core, body, oldRotation } = repeatedSweepWindow(t);
+  const legacy = view.legacy("instance=core", T0 + 30_000, body.data);
+  assert.ok(legacy);
+  assert.equal(legacy.inputs.windows.board.rotations.includes(oldRotation), false, "the predecessor is outside the legacy read");
+  assert.deepEqual(legacy.data.board.groups.needsYou, ["W1-T2", "W1-T1"]);
+  for (const [id, minutes] of [["W1-T1", 40], ["W1-T2", 30]] as const) {
+    const at = new Date(T0 - minutes * 60_000).toISOString();
+    assert.equal(legacy.data.board.tasks.find((task) => task.taskId === id)?.lastActivityAt, at);
+    assert.deepEqual(legacy.sortKeys["board.groups.needsYou"]?.[id], { legacy: `${id}#${at}`, view: `${id}#${at}` });
+  }
+  const diffs = compareNow(view, core, body, T0 + 30_000);
+  assert.deepEqual(diffs.filter((diff) => diff.classification === "real"), [], JSON.stringify(diffs));
+});
+
+test("W1-T19961 criterion 3: an order that disagrees with changed rows stays a real difference", (t) => {
+  const { view, core, body } = repeatedSweepWindow(t);
+  const legacy = view.legacy("instance=core", T0 + 30_000, body.data);
+  assert.ok(legacy);
+  assert.deepEqual(legacy.data.board.groups.needsYou, ["W1-T2", "W1-T1"], "the independent old side follows changed rows");
+  body.data.board.groups.needsYou = ["W1-T1", "W1-T2"];
+  const wrong = compareNow(view, core, body, T0 + 30_000).find((diff) => diff.path === "board.groups.needsYou");
+  assert.equal(wrong?.classification, "real", JSON.stringify(wrong));
+});
+
 test("legacy reads the newer sweep row a rotation before the build archived and matches the body", (t) => {
   // (a) The #8511 shape inside legacy's window: the 23:31:58 rotation, before the 23:35:23 build, archived PR 8495's newer
   // unacted blocked-fixable row and compaction kept its older acted post-review row live.

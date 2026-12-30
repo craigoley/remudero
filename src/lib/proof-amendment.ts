@@ -43,7 +43,7 @@ import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { taskIdFromRunBranch } from "./status.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
-import type { TaskFilesLandingResult, TaskFileInput } from "./feedback-landing.js";
+import { causeChain, type TaskFilesLandingResult, type TaskFileInput } from "./feedback-landing.js";
 import type { PlanDestinationRepository, PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { judgeStaleWriteOnlyRemoval, type InstrumentRound } from "./instrument-grant.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
@@ -1255,7 +1255,7 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
   try {
     result = await ports.land(at, { relPath: shard.path, content: amended.text, claim: first!.claim, proof }, shard.pin);
   } catch (error) {
-    return { kind: "refused", reason: "ops-landing-failed", detail: String(error) };
+    return { kind: "refused", reason: "ops-landing-failed", detail: error == null ? String(error) : causeChain(error) };
   }
   const refusal = [...result.refused, ...result.setAside].find((entry) => entry.path === shard.path);
   if (refusal) {
