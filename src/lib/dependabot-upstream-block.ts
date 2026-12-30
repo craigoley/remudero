@@ -101,8 +101,8 @@ function parseVersion(text: string, ecosystem: Ecosystem): Version {
 
 function compare(a: Version, b: Version): number {
   for (let i = 0; i < Math.max(a.parts.length, b.parts.length); i++) {
-    const difference = (a.parts[i] ?? 0) - (b.parts[i] ?? 0);
-    if (difference) return difference;
+    const componentDelta = (a.parts[i] ?? 0) - (b.parts[i] ?? 0);
+    if (componentDelta) return componentDelta;
   }
   if (a.pre.length === 0 || b.pre.length === 0) return Number(b.pre.length > 0) - Number(a.pre.length > 0);
   for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
@@ -112,8 +112,8 @@ function compare(a: Version, b: Version): number {
     const leftNumeric = /^\d+$/.test(left);
     const rightNumeric = /^\d+$/.test(right);
     if (leftNumeric && rightNumeric) {
-      const difference = Number(left) - Number(right);
-      if (difference) return difference;
+      const prereleaseDelta = Number(left) - Number(right);
+      if (prereleaseDelta) return prereleaseDelta;
     } else {
       return Number(rightNumeric) - Number(leftNumeric) || (left < right ? -1 : 1);
     }
@@ -330,8 +330,8 @@ class Registry {
         if (base && compare(parseVersion(base, ecosystem), since) < 0) continue;
         throw error;
       }
-      const difference = compare(order, since);
-      if (difference < 0 || (!includeLocked && difference === 0)) continue;
+      const lockedVersionOrder = compare(order, since);
+      if (lockedVersionOrder < 0 || (!includeLocked && lockedVersionOrder === 0)) continue;
       let publishedAt = time[version];
       if (ecosystem === "pip") {
         if (!Array.isArray(files)) throw new Error(`invalid PyPI artifact list for ${name} ${version}`);
@@ -724,7 +724,8 @@ async function reconcileAlerts(options: CheckOptions, alerts: DependabotAlertsRe
           groups.set(group, findings);
         }
       } catch (error) {
-        write(key, STEPS.unresolved, message(error), { alert: alert.number, ghsa_id: alert.ghsaId, package: alert.packageName });
+        const reason = message(error);
+        write(key, STEPS.unresolved, reason, { alert: alert.number, ghsa_id: alert.ghsaId, package: alert.packageName });
       }
     }
     for (const [group, findings] of groups) {
@@ -760,8 +761,9 @@ async function reconcileAlerts(options: CheckOptions, alerts: DependabotAlertsRe
           }, [alert, blocker, newest.version, reason, id], id);
         }
       } catch (error) {
+        const reason = message(error);
         for (const { alert } of ordered) {
-          write(`${scope}${alert.number}`, STEPS.unresolved, message(error), { alert: alert.number, ghsa_id: alert.ghsaId, package: alert.packageName });
+          write(`${scope}${alert.number}`, STEPS.unresolved, reason, { alert: alert.number, ghsa_id: alert.ghsaId, package: alert.packageName });
         }
       }
     }
