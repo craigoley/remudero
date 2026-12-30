@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { instanceBoardSnapshotSeed } from "./board-snapshot-cache.js";
+import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
+import { createGithubKeepWarm } from "./github-refresh-pacer.js";
 import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
@@ -365,8 +366,17 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
   const key = `${owner}/${repo}`;
   let gateway = independentQueueGateways.get(key);
   if (!gateway) {
-    gateway = buildBatchedGithub(owner, repo, { offLoop: true, snapshotCache: instanceBoardSnapshotSeed(owner, repo) });
+    gateway = buildBatchedGithub(owner, repo, {
+      offLoop: true, snapshotCache: instanceBoardSnapshotSeed(owner, repo),
+      ttlMs: OPEN_SNAPSHOT_RESAVE_MS, prewarmLeadMs: OPEN_SNAPSHOT_RESAVE_MS,
+    });
     independentQueueGateways.set(key, gateway);
+    const held = gateway;
+    // Keep this process-lifetime reader fresh between agreement passes, even with no board viewers.
+    createGithubKeepWarm({
+      refresh: () => held.warm?.(), telemetry: () => held.warmTelemetry?.(),
+      targetFreshnessMs: OPEN_SNAPSHOT_RESAVE_MS,
+    }).start();
   }
   return gateway;
 }
@@ -467,6 +477,8 @@ export async function checkReaderAgreement(options: ReaderAgreementOptions): Pro
     });
     (options.appendLine ?? appendLedger)(options.ledgerPath, {
       run_id: options.runId, task_id: "SWEEP", step: "reader.agreement",
+      queued_figure: board.queuedTaskCount !== undefined && independent.queuedTaskCount !== undefined ? "compared"
+        : !options.plan ? "no-plan" : board.queuedTaskCount === undefined ? "no-status-cache" : "stale-facts",
       lines_scanned: per(stats => stats.scanned), rows_kept: per(stats => stats.kept),
       heap_used_before_bytes: heapUsedBefore, heap_used_after_bytes: heapUsedAfter,
       duration_ms: Math.round(performance.now() - started), disagreements: findings.length,
