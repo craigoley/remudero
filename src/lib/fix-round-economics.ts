@@ -20,7 +20,7 @@
  */
 import { redSet, rowPrNumber, type FixProgressResult } from "./fix-progress-judge.js";
 import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
-import { isQueueDispatchRunStart } from "./ledger.js";
+import { isQueueDispatchRunStart, MAX_RETAINED_LINES_PER_STEP } from "./ledger.js";
 
 type Row = Record<string, unknown>;
 
@@ -318,9 +318,13 @@ function meanMergedRounds(prs: Iterable<PrRoundHistory>): number | undefined {
 /** Exactly `owner/name` in GitHub's alphabet; a dot-only segment is a relative path. */
 const OWNER_NAME = /^(?!\.+\/)[\w.-]+\/(?!\.+$)[\w.-]+$/;
 
-/** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
+/** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. A
+ *  review is added to a fix round and to a build, so its median counts the newest reviews only, as many as the live log
+ *  keeps of those two steps: since #21768 it keeps that many of each reviewer model, for the reviewer's time limit, and
+ *  models no longer in use then set the price (W1-T20062). */
 export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: number; buildMs?: number; buildMergeRate?: number } {
-  const fix: number[] = [], review: number[] = [];
+  const fix: number[] = [];
+  const reviews: Row[] = [];
   const builds = new Map<string, { taskId: string; repo?: string }>();
   const verdictDurations = new Map<string, number>();
   const mergeCredits: { taskId: string; repo?: string; runId?: string }[] = [];
@@ -338,7 +342,7 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
       owners.add(repo);
     }
     if (row.step === "fix.done" && ms !== undefined) fix.push(ms);
-    else if (row.step === "review.reviewer" && ms !== undefined) review.push(ms);
+    else if (row.step === "review.reviewer") reviews.push(row);
     // The lane also runs review tasks. The queue predicate distinguishes them from builds.
     else if (runId && taskId && (row.lane === "run-task" || row.lane === undefined) && isQueueDispatchRunStart(row)) builds.set(runId, { taskId, repo });
     if (row.step === "verdict" && runId && ms !== undefined) verdictDurations.set(runId, ms);
@@ -356,6 +360,7 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
     const key = taskKey(credit.taskId, repo);
     if (key !== undefined) merged.add(key);
   }
+  const review = reviews.slice(-MAX_RETAINED_LINES_PER_STEP).flatMap(row => num(row.worker_duration_ms) ?? []);
   const build: number[] = [];
   let mergedAttempts = 0;
   for (const [runId, { taskId, repo }] of builds) {

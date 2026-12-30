@@ -217,9 +217,9 @@ test("W1-T8533: refresh history is read once per PR per pass and reused by the c
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   await h.pass();
   // W1-T12954: the repair history loads the archive off the loop, once, for the candidate and its clearance.
-  // The cost-anomaly scan and PR-recovery shadow reader each add one stream.
+  // The other stream is the cost-anomaly scan's own read.
   assert.equal(reads, 0, "no synchronous read of the archive");
-  assert.equal(streams, 3, "the refresh candidate and its clearance share one union read");
+  assert.equal(streams, 2, "the refresh candidate and its clearance share one union read");
   assert.equal(h.clearance()?.history, "union");
   assert.deepEqual(h.refreshed, []);
 });

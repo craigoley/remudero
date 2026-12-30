@@ -15,6 +15,26 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
+test("W1-T20042: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const oldComments = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  assert.ok(comments < oldComments, `comment lines must decrease from ${oldComments}, observed ${comments}`);
+  t.diagnostic(`comment lines: ${oldComments} -> ${comments}`);
+});
+
+test("W1-T20042: the compressed file keeps its executable tokens", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = workerCompressionBase(sourcePath, t.name);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+});
+
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[SyntaxKind, string, boolean]> = [];

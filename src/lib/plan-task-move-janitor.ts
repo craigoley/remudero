@@ -40,7 +40,10 @@ export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
 export const PLAN_MOVE_STAND_DOWN = "plan.move.stand_down";
 export const PLAN_MOVE_JANITOR_STEP = "plan.move.janitor_step";
 
-/** The stand-down row lists every refusal and its counts in reason order. */
+/** W1-T20045: the refusals behind a stand-down, one by one, on a row of its own that only the archives keep: 221 KB on 2026-12-30. */
+export const PLAN_MOVE_REFUSALS = "plan.move.refusals";
+
+/** The refusals of a stand-down and their counts in reason order. */
 export function standDownRefusals(refusals: unknown): Json {
   if (!Array.isArray(refusals)) return {};
   const counts = new Map<string, number>();
@@ -256,7 +259,11 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
       const previous = memory.standDown === undefined ? {} : { previous_ticks: memory.standDownTicks ?? 0 };
       memory.standDown = signature;
       memory.standDownTicks = 1;
-      try { inputs.log(PLAN_MOVE_STAND_DOWN, { reason, ...(detail === undefined ? {} : { detail }), ...extra, ...previous }); }
+      const { refusals, ...counts } = extra;
+      try {
+        inputs.log(PLAN_MOVE_STAND_DOWN, { reason, ...(detail === undefined ? {} : { detail }), ...counts, ...previous });
+        if (refusals !== undefined) inputs.log(PLAN_MOVE_REFUSALS, { reason, refusals });
+      }
       catch (error) { void error; /* A row that cannot be written never takes a step. */ }
     }
     return { outcome: "stand_down", reason, ...(detail === undefined ? {} : { detail }) };
