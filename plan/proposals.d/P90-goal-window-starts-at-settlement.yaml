@@ -15,6 +15,10 @@
 # 0 priced USD and cost incomplete, beside the 'propose a lower priority or another remedy' prompt; no PENDING.
 # R161: the section names G-ci-redesign, G-model-evidence and G-pr-flow again, each with an after of null over 7 days,
 # 0 priced USD and cost incomplete, beside the same prompt; no PENDING.
+# R165: a second cause, read in src/lib/goals.ts. The three null after-values are not early windows: `remeasureSettledGoals` returns null for
+# every goal due in a pass when one shared read has any source problem (an unreadable archive, a malformed row or a spent row budget), and
+# otherwise when a metric has no sample. The gather omits the recorded reason (P48), so which one fired is not known. A later window
+# start would not repair a voided read.
 id: P90
 title: 'The goal-outcome rung judges a remedy on a trailing window read hours after it merged'
 status: open

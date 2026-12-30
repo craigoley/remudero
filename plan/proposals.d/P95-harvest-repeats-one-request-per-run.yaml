@@ -30,6 +30,8 @@
 # R164: one pass asks three times for the hosted-gate suite W1-T19888 (#25581) could not run, and three times to correct one doctrine sentence
 # (W1-T12508, #25601). A review finding's id changes with its wording, so W1-T11155's (#25595) one missing negative control is offered
 # under three ids and W1-T11751's (#25579) one path mismatch under two.
+# R165: one pass asks three times to retitle W1-T6013's PR (#25663), twice for W1-T9766's retainer paths (#25653), and twice to correct one
+# passage of deploy/mac/JANITOR.md (W1-T13760, #25654), once as a review finding and once as a task.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open
