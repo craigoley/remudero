@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createPlanTaskMover, PLAN_MOVE_STAND_DOWN, runPlanTaskMoveTick, type MovePin, type PlanTaskMoveSwitch } from "#src/lib/plan-task-move-janitor.js";
+import { createPlanTaskMover, PLAN_MOVE_REFUSALS, PLAN_MOVE_STAND_DOWN, runPlanTaskMoveTick, type MovePin, type PlanTaskMoveSwitch } from "#src/lib/plan-task-move-janitor.js";
 import { moveWorld, record } from "#test/helpers/plan-move-world.js";
 
 type Json = Record<string, unknown>;
@@ -34,9 +34,10 @@ test("W1-T14870 criterion 2: the nothing_to_move row carries the refusals, and a
   const rows: Array<{ step: string; data: Json }> = [];
   const tick = () => runPlanTaskMoveTick({ opsDispatchHold: undefined, log: (step, data) => { rows.push({ step, data }); } }, mover);
   const standDowns = () => rows.filter(row => row.step === PLAN_MOVE_STAND_DOWN);
+  const named = () => rows.filter(row => row.step === PLAN_MOVE_REFUSALS); // W1-T20045: the list has a row of its own
   assert.deepEqual(await tick(), { outcome: "stand_down", reason: "nothing_to_move" });
   assert.equal(standDowns().length, 1);
-  assert.deepEqual(standDowns()[0]!.data.refusals, refusals, "THE CLAIM: the row names each refused record and why");
+  assert.deepEqual(named()[0]!.data, { reason: "nothing_to_move", refusals }, "THE CLAIM: the row names each refused record and why");
   await tick();
   assert.equal(moves.length, 2, "positive control: the second tick asked the mover again");
   assert.equal(standDowns().length, 1, "THE CLAIM: an unchanged list writes no second row");
@@ -44,5 +45,5 @@ test("W1-T14870 criterion 2: the nothing_to_move row carries the refusals, and a
   await tick();
   assert.equal(moves.length, 3);
   assert.equal(standDowns().length, 2, "THE CLAIM: a changed list writes a new row");
-  assert.deepEqual(standDowns()[1]!.data.refusals, refusals, "and the new row names the new list");
+  assert.deepEqual(named()[1]!.data.refusals, refusals, "and the new row names the new list");
 });
