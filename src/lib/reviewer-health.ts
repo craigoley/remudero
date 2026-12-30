@@ -1,50 +1,9 @@
 /**
- * W1-T10269 — A REVIEWER REGRESSION HEALS ITSELF.
- *
- * On 2026-10-20 #12954 merged green and broke production review: every all-PASS review was withheld
- * and every shard without budget_usd was refused, for hours, and the two fix PRs could only be passed
- * by the broken reviewer. Main-health watches CI reds on main; a reviewer that WITHHOLDS is not red.
- *
- * This module measures the reviewer's own outcome mix per REVIEWER CODE SHA (the HEAD the judging
- * process loaded: the boot head in-process, the tree's sha in a fresh-tree child) and judges a
- * departure from its own history: the current sha's interval against the pooled interval of the shas
- * before it, at a family alpha split over every sha judged. No count, rate or time constant decides; a
- * thin sample reads `insufficient`, never healthy.
- *
- * W1-T13392 — THE STATISTICAL CONTRACT. Both intervals are EXACT binomial (Clopper-Pearson) bounds, each
- * side at the one-sided family tail REVIEWER_HEALTH_FAMILY_ALPHA / (2 * family); `z` is that tail's normal
- * quantile, reported only. Regressed: the sha's lower bound lies above the baseline's upper bound. Healthy:
- * not regressed, and an all-failing sample of the same size would have read regressed. The Wilson bound
- * this replaced puts ONE failure in one unit at 0.0455 against a clean baseline's 0.00397 (0 of 5267 at a
- * family of 2152), so a single unposted review opened an incident, and the same refused PR head re-read
- * regressed at every main commit; the exact lower bound of 1 of n is about tail / n (2.3e-6 at 1 of 1
- * against the exact upper 0.00246), which no lone failure crosses. For OPENING, a sha that does not read
- * regressed on its own sample is also judged on its RUN OF UNPROVEN SHAS: it is pooled with every
- * non-healed, non-regressed sha after the newest one whose own sample reads healthy, against the history
- * before that run, so a total outage spread thinly over a fast-moving main adds up. The replay numbers
- * this record's acceptance pins: 30 shas of 2 refused units each open at k=3 n=3 on the run and never per
- * sha; 200 shas of 7 posted reviews with one head refused at each, or one new head refused every 25 shas,
- * open nothing, where the Wilson bound judged 200 and 8 regressed; the 10-20 storm still opens at k=3 n=3.
- * Closing is not redesigned here (W1-T13393): returnedToBaseline and blameCleared judge
- * the current or healed pool through judgeCounts, so by the exact bound, and still compare it against the
- * regressed level's Wilson interval at the same tail's z, as before.
- *
- * A departure opens ONE incident naming the boot head at onset, the regressed reviewer code sha (they
- * differ: the 10-20 onset rows came from a fresh tree at the offending sha while the boot head predated
- * it), the last healthy sha, and the offending merge: the first first-parent commit in healthy..regressed
- * whose diff reaches a failure signature. While it is open the review runs from a HEALED tree, origin/main with
- * that merge reverted on top, so W1-T228 reads it fresh with no exemption; a revert PR is opened through
- * the main-repair path; and the incident closes when the current reviewer's outcomes return to baseline.
- *
- * Counts are kept incrementally in state/reviewer-health.json as ledger rows are read past a cursor,
- * never by re-scanning the ledger (core memory ruling 10-10). The first boot seeds them with one
- * streaming, step-filtered read of the ledger union.
- *
- * W1-T13850: a posted verdict is a healthy outcome for the sha judgment, so a reviewer MODEL that fails
- * nearly everything read healthy (2026-11-19: gpt-6.2-sol failed 29 of 31 fleet code PRs). Each posted
- * verdict also counts as a pass or a FAIL for its evaluator model, and {@link judgeEvaluatorModels} judges
- * each model's FAIL rate against the other models' the same Wilson way. It is observe-only: it opens one
- * incident per diverged model and changes no route, verdict or sha judgment.
+ * Reviewer health detects outcome regressions by loaded code SHA (W1-T10269).
+ * Exact binomial bounds compare each SHA or run of thin SHAs with prior outcomes (W1-T13392).
+ * An open incident attributes a merge and can route reviews through a tree that reverts it.
+ * The ledger cursor checkpoints counts so only initial seeding scans the full ledger union.
+ * Evaluator-model FAIL rates are measured separately and never affect routing (W1-T13850).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
@@ -76,37 +35,28 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const REVIEWER_HEALTH_VERSION = "reviewer-health-v1" as const;
 export const REVIEWER_HEALTH_FILENAME = "reviewer-health.json";
-/** PRIMARY CONTROL: the family-wise false-alarm rate, split evenly (Bonferroni) over every reviewer
- *  code sha that has outcomes, so a long history cannot inflate the alarm rate. Same value as
- *  model-drift's DRIFT_FAMILY_ALPHA. */
+/** PRIMARY CONTROL: Bonferroni splits this false-alarm budget across reviewer SHAs with outcomes. */
 export const REVIEWER_HEALTH_FAMILY_ALPHA = 0.01;
-/** BACKSTOP: per-sha unit maps kept in the state file; older shas pool into `pooled` (counts only),
- *  which still joins every later baseline and the Bonferroni family. */
+/** BACKSTOP: Evicted SHAs still contribute to the pooled baseline and family size. */
 export const MAX_TRACKED_REVIEWER_SHAS = 512;
 /** BACKSTOP: closed incidents remembered for re-opening on the same failure signature. */
 export const MAX_CLOSED_REVIEWER_INCIDENTS = 16;
 
-/** BACKSTOP: GitHub refuses an issue body longer than this. It is the platform's bound on how much of
- *  a model's latest FAILs a model-divergence incident can quote, not a tuning choice. */
+/** BACKSTOP: GitHub caps the issue body at this size. */
 export const GITHUB_ISSUE_BODY_LIMIT = 65_536;
-/** W1-T13850 — room a model-divergence incident leaves in its body for the footers tryEscalateAsync appends
- *  after rendering (the degraded-label note, the non-conforming-message note), so the body it DELIVERS stays
- *  within {@link GITHUB_ISSUE_BODY_LIMIT}. Both footers are a few hundred characters; this is their ceiling. */
+/** Reserve space for the escalation footers within GitHub's issue body limit. */
 export const ESCALATION_FOOTER_RESERVE = 4_096;
 /** review.ts's note on a criterion the reviewer downgraded though its proof passed; the clause follows it. */
 const SEMANTIC_DOWNGRADE_MARK = "(semantic downgrade):";
 const SETUP_REFUSAL_EVENT = "review.semantic_setup_refused";
 const SKIPPED_REVIEW_EVENT = "review.reviewer.skipped";
 
-/** The terminal review rows that record the judging process's code sha. */
 export const REVIEWER_HEALTH_STEPS = [
   "review.posted",
   "review.semantic_incomplete",
   SETUP_REFUSAL_EVENT,
   SKIPPED_REVIEW_EVENT,
 ] as const;
-/** A shadow review's rows are renamed under this prefix, so no other ledger reader can mistake one
- *  for a published review; only this module reads them. */
 export const REVIEWER_SHADOW_STEP_PREFIX = "shadow.";
 /** The shadow review's would-be terminal: it reached publication and published nothing. */
 export const REVIEWER_SHADOW_VERDICT_STEP = "review.shadow_verdict";
@@ -115,7 +65,6 @@ export const REVIEWER_SHADOW_FLAG = "--reviewer-shadow";
 export const REVIEWER_INCIDENT_FLAG = "--reviewer-incident";
 
 const ATTRIBUTION_STEPS = ["review.ran_from_fresh_tree", "daemon.boot"] as const;
-/** Every step the health reader streams: terminal rows, their shadow twins, and attribution rows. */
 export const REVIEWER_HEALTH_READ_STEPS: readonly string[] = [
   ...REVIEWER_HEALTH_STEPS,
   ...REVIEWER_HEALTH_STEPS.map((step) => `${REVIEWER_SHADOW_STEP_PREFIX}${step}`),
@@ -123,10 +72,7 @@ export const REVIEWER_HEALTH_READ_STEPS: readonly string[] = [
   ...ATTRIBUTION_STEPS,
 ];
 
-/** posted; withheld after the reviewer ran (success) or failed (provider health); refused at setup;
- *  withheld-pending: the first downgrade-unclassified hold for its head and input, which re-asks (W1-T13849);
- *  carried: a failure whose head and reason were already recorded at an earlier sha, with no post since (W1-T14321);
- *  repeated: a failure for a reason the healed reviewer was shown to repeat ({@link pairedRefusals}), so not the code's (W1-T17692). */
+/** Pending holds, carried failures and repeated healed refusals contribute no rated trial. */
 export type ReviewerOutcomeClass = "posted" | "withheld-success" | "withheld-failure" | "setup-refused" | "withheld-pending" | "carried" | "repeated";
 
 export interface ReviewerShaRecord {
@@ -147,21 +93,13 @@ export interface ReviewerShaRecord {
   lastUnratedRefusalAt?: string;
   /** Saved state without enough retained ledger rows to recover the original affected cases. */
   historyIncomplete?: true;
-  /** Most recent counted failure time for each unit, retained when the same SHA later posts. */
   unitFailureAt?: Record<string, string>;
-  /** Reasons of the failing units, the incident's failure signature. */
   reasons: Record<string, number>;
-  /** Host of the first failing unit: whose boot head was current at onset. */
   firstFailHost?: string;
   /** A regression judgment is final once made. */
   regressedAt?: string;
-  /** W1-T13393: the run of unproven shas this sha read regressed on (its judgment's `run`), whose level a close is
-   *  measured against; absent when its own sample read regressed, or in a file written before it. */
   regressedRun?: { k: number; n: number; shas: number; since: string | null; pooled?: string[] };
-  /** W1-T13850: per evaluator model, each posted code-PR decision and whether it passed or failed. Keyed by
-   *  the PR head and the posted review's own identity (its decision digest, else its attempt id), so a
-   *  replayed row counts once and a FAIL and a later PASS at one head both count. Absent in a file written
-   *  before it. */
+  /** Decision digests or attempt IDs deduplicate replays while preserving distinct verdicts on one head. */
   models?: EvaluatorModelUnits;
 }
 
@@ -170,22 +108,16 @@ type EvaluatorModelCounts = Record<string, { provider: string | null; pass: numb
 
 /** W1-T13850: what an ops-catalog review publishes in place of its reasons (src/cli/commands/review.ts). */
 export const REVIEW_EVIDENCE_RETAINED_ON_HOST = "detailed evidence retained on host";
-/** W1-T13850: a FAIL whose own evidence record is not readable on its PR yet. The review lane posts the status
- *  and the evidence comment as separate writes, so the record can follow the verdict; the open incident adds
- *  the clauses once it appears. */
 export const REVIEW_EVIDENCE_PENDING_PUBLICATION = "evidence pending publication on the PR; its clauses follow on this issue once published";
 
 /** The evaluator a posted verdict names: evaluator_provenance's routed, else served, else requested model. */
 export interface ReviewerEvaluator { provider: string | null; model: string }
 
-/** One of a model's FAILs, with the clauses its review row carries. `key` is its decision's identity
- *  (absent in a file written before it: the unit). `published` marks a review whose reasons its own
- *  publication already made public; any other FAIL's clauses stay on the host. */
+/** Only a FAIL whose own review published its reasons can expose its clauses. */
 export interface EvaluatorModelFail { unit: string; key?: string; sha: string; at: string; clauses: string[]; published?: true; inputDigest?: string;
   /** Delivery only: its own evidence record is not readable yet, so its clauses may still publish. */
   pending?: true }
 
-/** One model's FAIL rate against the other models' pooled, over one population of reviewer code shas. */
 export interface EvaluatorModelJudgment {
   model: string;
   provider: string | null;
@@ -199,12 +131,9 @@ export interface EvaluatorModelJudgment {
   interval: { lower: number; upper: number } | null;
   baselineInterval: { lower: number; upper: number } | null;
   z: number | null;
-  /** shared-shas: the shas this model and another both carry, tracked (`shas`) and pooled away
-   *  (`pooledShas`); healthy-shas: every never-regressed, never-healed sha, with the pooled-away ones' counts. */
   population: { kind: "shared-shas" | "healthy-shas"; shas: number; pooledShas: number };
 }
 
-/** One incident per model. An absent issue URL means delivery is pending. */
 export interface EvaluatorModelIncident {
   id: string;
   model: string;
@@ -212,8 +141,6 @@ export interface EvaluatorModelIncident {
   openedAt: string;
   evidence: EvaluatorModelJudgment;
   issueUrl?: string | null;
-  /** The FAILs the issue named as pending publication. A later evaluation adds each one's clauses once its
-   *  own record publishes them, then drops it, so each clause is added once. */
   pendingPublication?: EvaluatorModelFail[];
 }
 
@@ -234,31 +161,21 @@ export interface ReviewerIncident {
   revertPrUrl?: string;
   revertRefused?: { reason: string; paths: string[] };
   reopenedFrom?: string;
-  /** W1-T13393: the healed tree could not be built for THIS incident — its patch conflicts on origin/main, or main has
-   *  already reverted the blamed merge — as the review route last met it ({@link noteHealedTreeOutcome}); cleared when
-   *  the healed tree builds again. With no revert PR open and no operator heal, no heal is in effect. */
+  /** The route clears this build failure when it can borrow a healed tree again. */
   healedTree?: { state: "conflict" | "empty"; originMainSha: string; reason: string; paths: string[]; at: string };
   /** W1-T13393: when this incident's healed-tree conflict was escalated: once per incident, across main advances and restarts. */
   conflictEscalatedAt?: string;
-  /** W1-T14427: the issue that escalation landed on when it is not `issueUrl` (a first issue closed by hand makes it open
-   *  another). The incident's close closes it with its own comment. */
   conflictIssueUrl?: string;
-  /** The offending sha whose healed child's death before judging was escalated for THIS incident
-   *  ({@link claimHealedDeathEscalation}): once per incident and blamed merge, across main advances and restarts. */
   healedDeathEscalatedFor?: string;
-  /** W1-T16400: why the baseline route could not close this open incident at its last live evaluation
-   *  ({@link closeBlockedReason}); absent when nothing blocks it. No close, reopen or raise reads it. */
   closeBlockedReason?: ReviewerCloseBlockedReason;
 }
 
 export type ReviewerCloseBlockedReason = "no-counted-outcomes";
 
-/** Why an incident closed. `no-heal-not-regressed` (W1-T13393): no heal was in effect and today's reviewer did not read
- *  regressed on its run. Absent on a record written before W1-T13902: returned to baseline. */
+/** Older records omit the close reason and represent a return to baseline. */
 export type ReviewerIncidentCloseReason = "returned-to-baseline" | "blame-cleared" | "no-heal-not-regressed";
 
 export interface ReviewerHealthCursor {
-  /** The newest rotation already read whole. */
   afterRotation?: string;
   /** Where the live ledger's next unread line starts, and the inode that offset belongs to. */
   liveOffset: number;
@@ -276,18 +193,11 @@ export interface ReviewerHealthState {
   bootHeads: Record<string, string>;
   /** Legacy rows with no reviewer_code_sha, waiting for their fresh-tree row or the next boot. */
   pending: Record<string, Array<{ unit: string; cls: ReviewerOutcomeClass; reason: string | null; at: string; hold?: string } & VerdictFields>>;
-  /** `<unit>\u0000<input digest>` → the first downgrade-unclassified hold: its sha and row time. A later hold
-   *  on the same key is a second hold, which the review gate never writes while its ledger read works. */
   holds: Record<string, { sha: string; at: string }>;
-  /** W1-T14321: unit (a healed tree's under `healed\u0000<unit>`) → failure reason → where that failure was first
-   *  recorded (its sha and row time), and the newest time the unit posted after it. Pooled away with its sha, like a
-   *  hold. Absent in a file written before it. */
+  /** Carry records track the first SHA and the latest post for each head and failure reason. */
   carriedFailures?: Record<string, Record<string, { sha: string; at: string; postedAt?: string }>>;
   incident: ReviewerIncident | null;
-  /** `repeatedReasons` (W1-T17692): the signature reasons the healed reviewer repeated head for head. While the record
-   *  stands, a refusal for one is `repeated` and counts against no reviewer code. */
   closed: Array<ReviewerIncident & { closedAt: string; closedReason?: ReviewerIncidentCloseReason; repeatedReasons?: string[] }>;
-  /** The operator's explicit choice of a fix PR to heal with (reviewerHealCommand --with-pr <n>). */
   operatorHeal: { withPr: number; at: string } | null;
   coverage: { rows: number; unattributed: number };
   /** Eviction keeps model decisions keyed by sha so cursor re-reads dedupe and late verdicts can join. */
@@ -295,9 +205,7 @@ export interface ReviewerHealthState {
   /** Aggregate counts from a state written before model pooling retained sha identities. */
   pooledModels?: EvaluatorModelCounts;
   pooledSharedModels?: Record<string, { shas: number; models: EvaluatorModelCounts }>;
-  /** W1-T13850: model-divergence incidents pending delivery or open, by model. */
   modelIncidents: Record<string, EvaluatorModelIncident>;
-  /** W1-T13850: each model's newest FAILs, newest last, no more than an issue body can quote. */
   modelFails: Record<string, EvaluatorModelFail[]>;
 }
 
@@ -310,8 +218,6 @@ export function emptyReviewerHealthState(): ReviewerHealthState {
 const str = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 const SHA = /^[0-9a-f]{40,64}$/i;
 
-/** A posted code-PR verdict's evaluator, its row state, the posted review's identity, a FAIL's clauses and
- *  whether its review published them (W1-T13850). */
 type VerdictFields = { evaluator?: ReviewerEvaluator; state?: string; decision?: string; clauses?: string[]; published?: true; inputDigest?: string };
 
 type Classified =
@@ -328,8 +234,6 @@ function prNumberOf(row: Record<string, unknown>): string | null {
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.length > 0) : []);
 
-/** The clauses a FAIL row carries: each downgraded criterion's own clause, else its unmet criteria, else
- *  the failure line. */
 function failClauses(row: Record<string, unknown>): string[] {
   const downgraded = strings(row.reasons).flatMap((reason) => {
     const at = reason.indexOf(SEMANTIC_DOWNGRADE_MARK);
@@ -350,8 +254,7 @@ function verdictFields(row: Record<string, unknown>, shadow: boolean): VerdictFi
   const provenance = row.evaluator_provenance as Record<string, unknown> | undefined;
   const model = str(provenance?.routedModel) ?? str(provenance?.servedModel) ?? str(provenance?.requestedModel);
   if (model === undefined) return posted;
-  // The posted review's own identity: W1-T2722 gives one decision one digest (a second terminal on it is a
-  // replay or a conflict hold), so two digests are two decisions; the attempt id stands in for a row without one.
+  // The attempt ID substitutes for a missing decision digest.
   const decision = str(row.review_decision_digest) ?? str(row.review_attempt_id);
   const inputDigest = str(row.review_input_digest);
   const published = /^PR-\d+$/.test(str(row.task_id) ?? "");
@@ -361,7 +264,6 @@ function verdictFields(row: Record<string, unknown>, shadow: boolean): VerdictFi
       ...(inputDigest === undefined ? {} : { inputDigest }) } : {}) };
 }
 
-/** One ledger row as this module sees it, or undefined for a row it does not count. */
 export function classifyReviewerHealthRow(row: Record<string, unknown>): Classified | undefined {
   const rawStep = str(row.step) ?? "";
   const host = str(row.host) ?? "unknown";
@@ -419,7 +321,6 @@ function countModelUnits(units: Record<string, "pass" | "fail">): { pass: number
   return counts;
 }
 
-/** Count a posted verdict for its evaluator model under `rec`, and remember a FAIL's clauses. */
 function recordVerdict(state: ReviewerHealthState, rec: ReviewerShaRecord, outcome: Extract<Classified, { kind: "outcome" }>): void {
   if (outcome.cls !== "posted" || outcome.evaluator === undefined || (outcome.state !== "success" && outcome.state !== "failure")) return;
   const { model, provider } = outcome.evaluator;
@@ -444,7 +345,6 @@ function recordVerdict(state: ReviewerHealthState, rec: ReviewerShaRecord, outco
       ...(outcome.published ? { published: true as const } : {}), ...(outcome.inputDigest === undefined ? {} : { inputDigest: outcome.inputDigest }) });
     fails.sort((a, b) => a.at.localeCompare(b.at));
   }
-  // Never more than an issue body could quote: the oldest FAIL goes first.
   let chars = fails.reduce((sum, fail) => sum + failChars(fail), 0);
   while (fails.length > 1 && chars > GITHUB_ISSUE_BODY_LIMIT) chars -= failChars(fails.shift()!);
   state.modelFails = { ...state.modelFails, [model]: fails };
@@ -467,15 +367,7 @@ function reportModelHealthFailure(error: unknown, log?: ReviewerHealthLog): void
 const isFailure = (cls: ReviewerOutcomeClass | undefined): boolean => cls === "withheld-success" || cls === "setup-refused";
 const isCountedOutcome = (cls: ReviewerOutcomeClass): boolean => cls === "posted" || isFailure(cls);
 
-/**
- * W1-T14321 — is this failure of `unit` for `reason` at `sha` new evidence about `sha`? One PR head refused at every
- * main commit is one failure, not one per reviewer sha: a (unit, reason) first recorded at an earlier sha, with no post
- * of the unit since, is a `repeat` and joins neither k nor n here. `new` counts as on origin/main (the first record, a
- * failure at the recording sha itself, or one after the unit posted, which becomes the new record). `stale` is a row
- * older than the record at another sha: a re-read, which leaves any class the unit already has here as it was.
- * A healed tree's failures are carried among healed shas only: blameCleared compares the healed pool with the regressed
- * one, so each counts a head once on its own side.
- */
+/** A later SHA counts a repeated refusal only if the head posted since that refusal was recorded. */
 function carryOf(state: ReviewerHealthState, sha: string, unit: string, reason: string, at: string, healed: boolean): "new" | "repeat" | "stale" {
   const byReason = (state.carriedFailures ??= {})[carryKey(unit, healed)] ??= {};
   const first = byReason[reason];
@@ -503,13 +395,7 @@ function notePosted(state: ReviewerHealthState, unit: string, at: string): void 
   }
 }
 
-/**
- * W1-T17692 — the incident's failures compared HEAD FOR HEAD: each PR head that main's reviewer refused for a reason in
- * the incident's signature, against what the healed tree did with the same head. `helped`: the healed tree posted one of
- * them without ever refusing it for that reason, so the revert changed an outcome. `repeated`: it refused every head both
- * judged, for the same reason, so the cause is not the blamed merge. `no-pairs`: no head was judged by both. The pools
- * {@link blameCleared} compares cannot show this: the healed pool also holds heads main's reviewer never refused.
- */
+/** Compare both reviewers on identical heads to distinguish a helpful revert from repeated refusals. */
 export interface ReviewerPairedRefusals { answer: "repeated" | "helped" | "no-pairs"; pairs: number; reasons: string[] }
 
 export function pairedRefusals(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerPairedRefusals {
@@ -531,7 +417,6 @@ export function pairedRefusals(state: ReviewerHealthState, incident: ReviewerInc
   return { answer: pairs > 0 ? "repeated" : "no-pairs", pairs, reasons: [...reasons].sort() };
 }
 
-/** Counts the refusals `reasons` names against no reviewer code: an incident they made opens on none of them again. */
 function markRepeated(state: ReviewerHealthState, reasons: readonly string[]): void {
   for (const rec of Object.values(state.shas)) {
     if (rec.healed) continue;
@@ -586,7 +471,6 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     if ((prior === "posted" || (first !== undefined && first.at !== outcome.at))
       && outcome.at > (rec.lastUnratedRefusalAt ?? "")) rec.lastUnratedRefusalAt = outcome.at;
   }
-  // Freeze the trial before the health counters can carry a refusal or let a retry overwrite it.
   if (isCountedOutcome(cls) && (prior === undefined || (!isCountedOutcome(prior) && prior !== "carried"))) {
     (rec.unitFirstCounted ??= {})[outcome.unit] ??= { at: outcome.at, failed: isFailure(cls) };
   }
@@ -606,8 +490,7 @@ function recordOutcome(state: ReviewerHealthState, sha: string, outcome: Extract
     }
     else if (carry === "stale" && prior !== undefined) return;
   }
-  // A unit that ever posted at this sha is posted; otherwise its newest class stands. A pending hold, a carried
-  // failure or a repeated one never displaces a class the unit already has.
+  // Only a rated outcome can replace a prior failure class, and a post wins for this SHA.
   if (prior === "posted" || ((cls === "withheld-pending" || cls === "carried" || cls === "repeated") && prior !== undefined)) return;
   rec.units[outcome.unit] = cls;
   if (isCountedOutcome(cls) && (prior === undefined || !isCountedOutcome(prior) || isFailure(prior) !== isFailure(cls))) {
@@ -659,7 +542,6 @@ function pool(state: ReviewerHealthState, log?: ReviewerHealthLog): void {
   }
 }
 
-/** Fold rows into the state. Pure apart from the state object; replaying a row changes nothing. */
 export function ingestReviewerHealthRows(state: ReviewerHealthState, rows: Iterable<Record<string, unknown>>, log?: ReviewerHealthLog): string[] {
   const touched = new Set<string>();
   for (const row of rows) {
@@ -694,8 +576,7 @@ export function ingestReviewerHealthRows(state: ReviewerHealthState, rows: Itera
       touched.add(c.sha);
       continue;
     }
-    // A row written before reviewer_code_sha existed: its fresh-tree row (logged by the parent after the
-    // child exits) or the host's next boot says which code judged it.
+    // A fresh-tree row or the next boot identifies the code that judged legacy rows.
     const key = `${c.host}\u0000${c.pr ?? ""}`;
     (state.pending[key] ??= []).push({ unit: c.unit, cls: c.cls, reason: c.reason, at: c.at,
       ...(c.hold === undefined ? {} : { hold: c.hold }),
@@ -717,19 +598,12 @@ export interface ReviewerShaJudgment {
   baseline: { k: number; n: number };
   interval: { lower: number; upper: number } | null;
   baselineInterval: { lower: number; upper: number } | null;
-  /** The normal quantile of the family tail the exact bounds were read at: reported, it decides nothing. */
   z: number | null;
-  /** W1-T13392: present when the sha read regressed on its run of unproven shas rather than its own sample: k and n
-   *  pool `shas` shas, and `since` is the newest earlier sha whose own sample read healthy (null: none tracked).
-   *  `pooled` names the earlier shas that supplied counted outcomes when it was judged (absent in older files): a later
-   *  retry or post cannot change which shas fed the run. */
+  /** Freeze the SHAs that contributed to the judged run so retries cannot change its membership. */
   run?: { shas: number; since: string | null; pooled?: string[] };
 }
 
-/** k = units not posted though the reviewer ran or was refused by setup; n adds the posted units.
- *  Withheld after a reviewer FAILURE is provider health, not reviewer code: in neither. A first
- *  downgrade-unclassified hold has no outcome yet, its re-ask will: in neither. A carried failure was counted at the
- *  sha that first recorded it (W1-T14321): in neither. */
+/** Setup refusals and completed reviews withheld at publication count as failures for the SHA. */
 export function shaCounts(rec: ReviewerShaRecord): { k: number; n: number } {
   let k = 0, n = 0;
   for (const cls of Object.values(rec.units)) {
@@ -740,7 +614,6 @@ export function shaCounts(rec: ReviewerShaRecord): { k: number; n: number } {
   return { k, n };
 }
 
-/** The one-sided tail each bound is read at: the family alpha split (Bonferroni) over every sha with outcomes. */
 function familyTail(state: ReviewerHealthState): number {
   const family = Object.values(state.shas).filter((rec) => shaCounts(rec).n > 0).length + state.pooled.shas;
   return REVIEWER_HEALTH_FAMILY_ALPHA / (2 * Math.max(1, family));
@@ -765,7 +638,6 @@ function binomialAtMost(k: number, n: number, p: number): number {
 const binomialAtLeast = (k: number, n: number, p: number): number =>
   (k - 1 <= n - k ? 1 - binomialAtMost(k - 1, n, p) : binomialAtMost(n - k, n, 1 - p));
 
-/** The p in (0, 1) at which a monotone `f` crosses `target`; `rising` says which way `f` runs. */
 function solveProbability(f: (p: number) => number, target: number, rising: boolean): number {
   let lo = 0;
   let hi = 1;
@@ -776,19 +648,13 @@ function solveProbability(f: (p: number) => number, target: number, rising: bool
   return (lo + hi) / 2;
 }
 
-/**
- * W1-T13392 — the exact (Clopper-Pearson) interval of `k` in `n`, each side at the one-sided `tail`: the lower bound
- * is the p at which P(X >= k) = tail, the upper the p at which P(X <= k) = tail. Unlike Wilson's, its lower bound
- * for one failure is about tail / n whatever n is, so a lone failure cannot read far above a clean baseline.
- */
+/** Invert the binomial tails for Clopper–Pearson bounds so a lone failure cannot trigger an incident. */
 export function clopperPearsonInterval(k: number, n: number, tail: number): { lower: number; upper: number } {
   const lower = k <= 0 ? 0 : k >= n ? Math.exp(Math.log(tail) / n) : solveProbability((p) => binomialAtLeast(k, n, p), tail, true);
   const upper = k >= n ? 1 : k <= 0 ? -Math.expm1(Math.log(tail) / n) : solveProbability((p) => binomialAtMost(k, n, p), tail, false);
   return { lower, upper };
 }
 
-/** The pooled outcomes of the non-healed shas before `rec` that were never judged regressed, and
- *  never inside the open incident. */
 function baselineFor(state: ReviewerHealthState, rec: ReviewerShaRecord): { k: number; n: number } {
   let { k, n } = state.pooled;
   const incidentFrom = state.incident?.regressedSeq ?? Number.POSITIVE_INFINITY;
@@ -801,10 +667,7 @@ function baselineFor(state: ReviewerHealthState, rec: ReviewerShaRecord): { k: n
   return { k, n };
 }
 
-/** Judge outcomes {k, n} against a baseline, both by the exact bound at the family tail. Regressed: the
- *  interval lies wholly above the baseline's. Healthy: not regressed, AND the sample could have shown a
- *  regression — had every unit failed, that interval would lie above the baseline's. Anything else is
- *  insufficient. */
+/** A non-regressed sample is healthy only if an equally large all-failing sample would regress. */
 function judgeCounts(state: ReviewerHealthState, sha: string, k: number, n: number, baseline: { k: number; n: number }, regressedAt?: string): ReviewerShaJudgment {
   return judgeAtTail(familyTail(state), sha, k, n, baseline, regressedAt);
 }
@@ -821,7 +684,6 @@ function judgeAtTail(tail: number, sha: string, k: number, n: number, baseline: 
   return { ...judged, state: "healthy", reason: null };
 }
 
-/** Judge one sha against the pooled history before it. */
 export function judgeReviewerSha(state: ReviewerHealthState, sha: string): ReviewerShaJudgment {
   const rec = state.shas[sha];
   if (rec === undefined) {
@@ -831,21 +693,12 @@ export function judgeReviewerSha(state: ReviewerHealthState, sha: string): Revie
   return judgeCounts(state, sha, k, n, baselineFor(state, rec), rec.regressedAt);
 }
 
-/**
- * W1-T13392 — the judgment that opens or extends an incident: `sha`'s own sample, and when that does not read
- * regressed, its RUN OF UNPROVEN SHAS — it is pooled with every non-healed, non-regressed sha after the newest earlier
- * one whose own sample reads healthy, judged against the history before that run. Many thin shas of a total outage
- * add up; a sha whose own sample already reads regressed is never diluted by the thin clean shas before it.
- */
+/** Pool thin SHAs after the last healthy SHA so a distributed outage can open an incident. */
 function judgeForOpening(state: ReviewerHealthState, sha: string): ReviewerShaJudgment {
   return judgeRun(state, sha, false);
 }
 
-/**
- * W1-T13393 — the judgment that keeps an unhealed incident open: `sha`'s run as {@link judgeForOpening} reads it, except
- * that the incident's regressed shas stay IN the run (pooled, never a stop), so a storm that moves main on every
- * failure is not judged on one fresh sha's single outcome.
- */
+/** Keep the incident's regressed SHAs in the run when testing whether it can close without a heal. */
 function judgeForClosing(state: ReviewerHealthState, sha: string): ReviewerShaJudgment {
   return judgeRun(state, sha, true);
 }
@@ -893,15 +746,11 @@ function judgeRun(state: ReviewerHealthState, sha: string, keepRegressed: boolea
   return run.state === "regressed" || keepRegressed ? { ...run, run: { shas, since, pooled: contributors.reverse() } } : own;
 }
 
-/** The incident's regressed shas, newest last. */
 function incidentRegressed(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerShaRecord[] {
   return Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined && !rec.healed && rec.seq >= incident.regressedSeq)
     .sort((a, b) => a.seq - b.seq);
 }
 
-/** Every SHA this incident regressed, in record order. A SHA recorded before the opening can still regress after it
- *  opened: a review that spans a main advance records its refusal late, and its run extends this incident. A SHA that
- *  regressed before this incident opened belongs to an earlier one. */
 function regressedDuring(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerShaRecord[] {
   return Object.values(state.shas).filter((rec) => rec.regressedAt !== undefined && !rec.healed
     && (rec.seq >= incident.regressedSeq || rec.regressedAt >= incident.openedAt)).sort((a, b) => a.seq - b.seq);
@@ -917,9 +766,7 @@ function openingRunFrom(state: ReviewerHealthState, trigger: number, run: Review
   return contributing[run.shas - 1]?.seq;
 }
 
-/** The carry records of unhealed units, by the sha their failure was first counted at. A carry record outlives the
- *  unit's class: a same-sha retry that posted overwrites the class, and a checkpoint from before failure times were
- *  kept has no other record that the unit ever failed there. */
+/** Carry records survive same-SHA retries that overwrite the original failure class. */
 type CarriedFailures = ReadonlyMap<string, ReadonlyMap<string, { at: string; postedAt?: string }>>;
 function carriedFailuresBySha(state: ReviewerHealthState): CarriedFailures {
   const bySha = new Map<string, Map<string, { at: string; postedAt?: string }>>();
@@ -946,19 +793,11 @@ function failureTimes(rec: ReviewerShaRecord, carried: CarriedFailures): Record<
   return failures;
 }
 
-/** Which close test showed the current reviewer back below the regressed level: the fixed interval, or the always-valid
- *  sequential test, with that test's evidence. */
 export type ReviewerCloseTest =
   | { kind: "interval" }
   | { kind: "sequential"; logEvidence: number; logThreshold: number; levelLower: number };
 
-/**
- * Has the CURRENT reviewer returned to baseline? Its evidence is every non-healed sha since the
- * incident's newest regressed one (none of them regressed, or that one would be newest), pooled:
- * one sha rarely gathers enough outcomes alone before main moves on. It must read healthy against
- * the pre-incident baseline AND lie below the newest regressed sha's level, by either test: its interval wholly below
- * that level's, or the always-valid sequential test ({@link sequentialCloseEvidence}).
- */
+/** Pool newer unhealed outcomes against the latest regressed level to test for recovery. */
 export function returnedToBaseline(state: ReviewerHealthState, incident: ReviewerIncident, sha: string,
   orderedShas?: readonly string[]): { returned: boolean; judgment: ReviewerShaJudgment; test?: ReviewerCloseTest } {
   const regressed = incidentRegressed(state, incident);
@@ -976,11 +815,7 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   }
   const baseline = baselineFor(state, current);
   const judgment = judgeCounts(state, sha, k, n, baseline);
-  // Against the NEWEST regressed sha, the reviewer's most recent failure level: a total outage closes
-  // on a few clean reviews after its fix; a partial one (one PR refused in a handful) needs more.
-  // W1-T13393: a sha that read regressed on its RUN is measured at that run's level, never its own thin sample (2 of 2
-  // would set a bar a thin outage's fix never clears). The level keeps its Wilson interval at the family tail's z: the
-  // exact one moves the W1-T11448 reopened incident's close from 22 clean reviews to 31, past the 30 it must close on.
+  // Recovery uses the latest regressed run level and its Wilson interval (W1-T13393).
   const intervalLevel = regressedLevel(incident, regressed.at(-1));
   const intervalReady = current.seq > since && judgment.state === "healthy" && judgment.z !== null && judgment.interval !== null;
   if (intervalReady && intervalLevel.n > 0 && judgment.interval!.upper < wilsonInterval(intervalLevel.k, intervalLevel.n, judgment.z!).lower) {
@@ -988,8 +823,7 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   }
   if (!intervalReady && orderedShas === undefined) return { returned: false, judgment };
 
-  // Discovery order is retained for the interval. Sequential recovery uses the path of reviewer code that
-  // the caller proved from Git, including intermediate commits whose first review finished late.
+  // Use Git ancestry for sequential recovery because first results can arrive late.
   const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
   if (from === undefined) return { returned: false, judgment };
   const ordered = orderedShas?.map((key) => state.shas[key]).filter((rec): rec is ReviewerShaRecord => rec !== undefined)
@@ -1021,8 +855,6 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
   const sequentialJudgment = judgeCounts(state, sha, postFix.k, postFix.n, baseline);
   if (sequentialJudgment.state !== "healthy") return { returned: false, judgment };
 
-  // Reserve the clean observations in a multi-burst incident. Count posts on both burst SHAs and between them:
-  // another lull always adds a required observation, even when two evidence bounds cross on the same integer look.
   const newest = sequentialLevelLower(level);
   const lower = Math.min(newest, sequentialLevelLower({ k: wk, n: wn }));
   if (lower <= 0) return { returned: false, judgment };
@@ -1034,9 +866,6 @@ export function returnedToBaseline(state: ReviewerHealthState, incident: Reviewe
     : { returned: false, judgment };
 }
 
-/** Whether `rec` had a counted outcome (a post or a counted failure) by `at`, when a run that pooled it was judged. Only
- *  the unit's frozen first trial dates it: a later retry on the same SHA moves its completion and failure times. An
- *  outcome with no first trial (an older checkpoint), or a run without a judgment time, is taken as counted. */
 function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
   return Object.entries(rec.units).some(([unit, cls]) => {
     if (!isCountedOutcome(cls)) return false;
@@ -1045,25 +874,12 @@ function countedBy(rec: ReviewerShaRecord, at: string | undefined): boolean {
   });
 }
 
-/**
- * The reviewer SHAs on the code path from the incident's opening to `current`, in code order, for
- * {@link returnedToBaseline}'s sequential close; undefined when Git cannot prove that order. First results finish out of
- * code order (a parent's refusals can arrive after its descendant's, and a commit between bursts can post before the
- * opening SHA's first result), so neither end of the window is read from the record order. The path starts at the
- * common ancestor of the opening run, every SHA the incident regressed (one recorded before the opening included) and
- * every SHA pooled into a regressed SHA's run, and every recorded SHA on its first-parent ancestry path belongs to it,
- * whenever its first result was recorded.
- */
+/** Prove code order in Git because result completion order can differ from reviewer ancestry. */
 export async function sequentialCodeOrder(state: ReviewerHealthState, incident: ReviewerIncident, current: string, git: GitText,
   cache: Map<string, string> = new Map()): Promise<string[] | undefined> {
   const from = incident.openingRunFrom ?? openingRunFrom(state, incident.regressedSeq, incident.evidence.run);
   if (from === undefined) return undefined;
-  // A later regressed SHA's run pools every unproven SHA recorded after the healthy SHA before it (judgeRun), so a SHA
-  // whose own sample never read regressed still supplied refusals to the incident. Its code is a root too. A SHA in that
-  // range with no counted outcome when the run was judged (a carried refusal counts 0 of 0) supplied nothing, so it is
-  // not a root: it would start the window early and pull healthy pre-incident posts into the window's bound.
-  // A run judged with its contributors named is read from that list, which no later outcome can change. An older run
-  // falls back to the outcomes it could have counted by its judgment time.
+  // A pooled contributor must have supplied a counted outcome when the run was judged.
   const onset = state.shas[incident.regressedSha];
   const named = (list: string[] | undefined): Set<string> | null | undefined => {
     if (list === undefined) return undefined;
@@ -1122,17 +938,14 @@ export async function sequentialCodeOrder(state: ReviewerHealthState, incident: 
   return ordered.at(-1) === current ? ordered : undefined;
 }
 
-/** Use the timestamped outcomes recorded since upgrade. Known failures across older SHAs can interrupt the clean
- *  stretch without entering the newer reviewer's rate. Simultaneous posts and refusals cannot establish an order. */
+/** Untimed legacy failures can interrupt a clean stretch without entering the newer reviewer's rate. */
 function revalidatedPostFix(state: ReviewerHealthState, newer: ReadonlySet<string>, affected: ReadonlyMap<string, number>,
   carried: CarriedFailures): { k: number; n: number; stretch: number } | null {
   if (affected.size === 0) return null;
   const outcomes: { unit: string; at: number; failed: boolean }[] = [];
   const latestAffected = new Map<string, { at: number; failed: boolean }>();
   let startAfter = -Infinity;
-  // A post on post-fix code saved before completion times were kept still retests its head: it is on later code, and
-  // its head's newest failure came before it when that failure is undated too, or when its carry record shows the head
-  // posting after that failure. It joins no stretch.
+  // An untimed legacy post can retest its head without joining the clean stretch.
   const legacyRetested = new Set<string>();
   for (const rec of Object.values(state.shas)) {
     if (rec.healed) continue;
@@ -1200,7 +1013,6 @@ function revalidatedPostFix(state: ReviewerHealthState, newer: ReadonlySet<strin
   return { k, n: rated.size, stretch };
 }
 
-/** When the unit last posted after a counted failure, by its carry records; -Infinity with none. */
 function postedAfter(state: ReviewerHealthState, unit: string): number {
   let latest = -Infinity;
   for (const first of Object.values(state.carriedFailures?.[carryKey(unit, false)] ?? {})) {
@@ -1210,13 +1022,9 @@ function postedAfter(state: ReviewerHealthState, unit: string): number {
   return latest;
 }
 
-/** The error a sequential close may make: half bounds the regressed level from below, half the post-fix evidence. One
- *  test per incident, so the family split that guards the opening of an incident among thousands of shas is not owed. */
+/** Split the sequential-close error budget between the regressed level and post-fix evidence. */
 export const REVIEWER_CLOSE_ALPHA = REVIEWER_HEALTH_FAMILY_ALPHA;
 
-/** ln P(X >= k) for X ~ Binomial(n, p). Above the mean the tail is summed upward from k in log space, so a tail far
- *  smaller than one is never read as one minus the rest, where it would be rounding noise; at or below the mean the tail
- *  is not small, and the complement is exact enough. */
 function logBinomialAtLeast(k: number, n: number, p: number): number {
   if (k <= 0) return 0;
   if (k > n || p <= 0) return -Infinity;
@@ -1235,7 +1043,6 @@ function logBinomialAtLeast(k: number, n: number, p: number): number {
   return first + Math.log(sum);
 }
 
-/** ln C(n, k), summed over the shorter side. */
 function logChoose(n: number, k: number): number {
   const m = Math.min(k, n - k);
   let sum = 0;
@@ -1243,18 +1050,7 @@ function logChoose(n: number, k: number): number {
   return sum;
 }
 
-/**
- * Always-valid evidence that the current reviewer fails LESS often than the incident's regressed level. The null is
- * "the fix did not work": the post-fix failure rate p is at least p0, the regressed level's exact lower bound at
- * REVIEWER_CLOSE_ALPHA / 2. Against it, the likelihood ratio of k failures in n for any q < p0 is a supermartingale for
- * every p >= p0 conditional on the previous outcomes. A marginal failure rate with clustered outcomes is insufficient.
- * Mixing q uniformly over (0, p0) keeps it a supermartingale and has the closed form
- *   E = k! (n - k)! / (n + 1)! * P(Binomial(n + 1, p0) >= k + 1) / (p0^(k + 1) (1 - p0)^(n - k)).
- * By Ville's inequality the chance that E ever reaches 2 / REVIEWER_CLOSE_ALPHA while the fix did not work is at most
- * REVIEWER_CLOSE_ALPHA / 2 under that conditional null, at any number of looks (Wald's SPRT, made composite by the
- * mixture; Johari, Pekelis and Walsh, "Always Valid Inference", arXiv 1512.04922). A level with no failure, or no
- * post-fix outcome, is no evidence.
- */
+/** Test recovery against the regressed rate's exact lower bound with evidence valid at repeated looks. */
 export function sequentialCloseEvidence(k: number, n: number, level: { k: number; n: number }): { closes: boolean; logEvidence: number; logThreshold: number; levelLower: number } {
   return evidenceAtLowerBound(k, n, sequentialLevelLower(level));
 }
@@ -1271,8 +1067,6 @@ function evidenceAtLowerBound(k: number, n: number, levelLower: number) {
   return { closes: logEvidence >= logThreshold, logEvidence, logThreshold, levelLower };
 }
 
-/** W1-T13393 — the failure level a close is measured against: the newest regressed sha's run when it read regressed on
- *  one, else its own sample; with none tracked, the incident's opening evidence (its run's, when it opened on one). */
 function regressedLevel(incident: ReviewerIncident, newest: ReviewerShaRecord | undefined): { k: number; n: number } {
   if (newest === undefined) return { k: incident.evidence.k, n: incident.evidence.n };
   if (newest.regressedRun !== undefined) return { k: newest.regressedRun.k, n: newest.regressedRun.n };
@@ -1280,21 +1074,11 @@ function regressedLevel(incident: ReviewerIncident, newest: ReviewerShaRecord | 
   return shaCounts(newest);
 }
 
-/**
- * W1-T13393 — no heal is in effect for `incident`: no revert PR is open (`revertPr` is its read state, null with none),
- * no operator heal is chosen, and the review route recorded that its healed tree cannot be built (a conflicting or
- * empty revert). Such an incident is not healing anything, so it closes once today's reviewer is not regressed.
- * INVARIANT a-healed-incident-keeps-its-route: an incident whose blamed merge still reverts cleanly never is.
- */
+/** A recorded tree-build failure permits an unhealed close only without an open revert or operator fix. */
 export function noHealInEffect(state: ReviewerHealthState, incident: ReviewerIncident, revertPr: "open" | "closed" | "merged" | "unread" | null): boolean {
   return incident.healedTree !== undefined && state.operatorHeal === null && (revertPr === null || revertPr === "closed" || revertPr === "merged");
 }
 
-/**
- * W1-T13393 — has today's reviewer stopped reading regressed? Its run judgment ({@link judgeForClosing}: W1-T13392's run,
- * with the incident's regressed shas kept in it) is anything but regressed. A sha with no outcomes, a healed sha or one
- * itself judged regressed is no evidence of today's reviewer.
- */
 export function todaysReviewerNotRegressed(state: ReviewerHealthState, sha: string): { notRegressed: boolean; judgment: ReviewerShaJudgment } {
   const rec = state.shas[sha];
   if (rec === undefined || rec.healed || rec.regressedAt !== undefined || shaCounts(rec).n === 0) return { notRegressed: false, judgment: judgeReviewerSha(state, sha) };
@@ -1302,8 +1086,6 @@ export function todaysReviewerNotRegressed(state: ReviewerHealthState, sha: stri
   return { notRegressed: judgment.state !== "regressed", judgment };
 }
 
-/** W1-T16400 — `no-counted-outcomes` when `sha`, today's reviewer, has no record, a healed one or no counted outcome:
- *  it has shown nothing the baseline route can close `_incident` on. Null otherwise. */
 export function closeBlockedReason(state: ReviewerHealthState, _incident: ReviewerIncident, sha: string): ReviewerCloseBlockedReason | null {
   const rec = state.shas[sha];
   return rec === undefined || rec.healed || shaCounts(rec).n === 0 ? "no-counted-outcomes" : null;
@@ -1319,16 +1101,7 @@ export interface ReviewerBlameEvidence {
   repeated?: ReviewerPairedRefusals;
 }
 
-/**
- * W1-T13902 — INVARIANT healing-keeps-its-incident: has the healed tree failed no less often than the
- * code it was healed from? The healed pool is judged against the incident's pre-onset baseline with
- * judgeCounts (the exact bound at the family tail since W1-T13392; the regressed pool keeps its Wilson interval
- * at that tail's z), and is `insufficient` too when even all-posted healed reviews could not
- * have read clearly better than the regressed pool: `insufficient` never clears. When it is sufficient and its
- * interval's upper bound is not below the regressed pool's lower bound, reverting the blamed merge did
- * not help, so the blame was wrong and the incident closes. A healed reviewer clearly better than the
- * regressed shas keeps the incident open: the revert is working.
- */
+/** Healing keeps its incident until paired outcomes or sufficient pooled evidence clear the blame. */
 export function blameCleared(state: ReviewerHealthState, incident: ReviewerIncident): { cleared: boolean; evidence: ReviewerBlameEvidence } {
   const healed = { k: 0, n: 0, shas: 0 };
   for (const rec of Object.values(state.shas)) {
@@ -1343,8 +1116,7 @@ export function blameCleared(state: ReviewerHealthState, incident: ReviewerIncid
     : regressedShas.reduce((acc, rec) => { const c = shaCounts(rec); return { k: acc.k + c.k, n: acc.n + c.n }; }, { k: 0, n: 0 });
   let judgment = judgeCounts(state, incident.offending?.sha ?? incident.regressedSha, healed.k, healed.n, incident.evidence.baseline);
   const regressedInterval = judgment.z === null || regressed.n === 0 ? null : wilsonInterval(regressed.k, regressed.n, judgment.z);
-  // judgeCounts' thin-sample rule, mirrored against the regressed pool: had every healed unit posted, the
-  // healed interval must lie wholly below the regressed one, or the sample could not have shown recovery.
+  // Require enough healed trials to show recovery even if every trial posted.
   if (judgment.state !== "insufficient" && judgment.z !== null && regressedInterval !== null
     && wilsonInterval(0, healed.n, judgment.z).upper >= regressedInterval.lower) judgment = { ...judgment, state: "insufficient", reason: "thin-against-regressed" };
   const evidence = { healed, regressed, judgment, regressedInterval };
@@ -1352,22 +1124,13 @@ export function blameCleared(state: ReviewerHealthState, incident: ReviewerIncid
   return { cleared: judgment.interval.upper >= regressedInterval.lower, evidence };
 }
 
-/** Each evaluator model's posted verdicts under one sha: pass and fail counts, by model. */
 export function evaluatorModelCounts(state: ReviewerHealthState, sha: string): EvaluatorModelCounts {
   const models = state.pooledModelShas?.[sha]?.models ?? state.shas[sha]?.models ?? {};
   return Object.fromEntries(Object.entries(models).map(([model, entry]) =>
     [model, { provider: entry.provider, ...(entry.counts ?? countModelUnits(entry.units)) }]));
 }
 
-/**
- * Judge each evaluator model's FAIL rate against the pooled FAIL rate of every other model. The
- * population is the shas this model and another both carry when any exist, tracked or pooled away (the
- * same reviewer code judged by both), else every healthy sha (never regressed, never healed) with the
- * pooled-away ones, and the judgment names which. Diverged: the model's Wilson interval, at the family alpha split over every model
- * judged, lies wholly above the baseline's. Insufficient: no baseline, or a sample that could not show a
- * divergence even had every review failed. No count, rate or time decides. Observe-only: it reads the
- * state and writes nothing.
- */
+/** Compare models on shared code SHAs when available and escalate only unusually high FAIL rates. */
 export function judgeEvaluatorModels(state: ReviewerHealthState): EvaluatorModelJudgment[] {
   const archived = state.pooledModelShas ?? {};
   const countedModels = (counts: EvaluatorModelCounts) => Object.entries(counts).filter(([, c]) => c.pass + c.fail > 0);
@@ -1420,7 +1183,6 @@ export function judgeEvaluatorModels(state: ReviewerHealthState): EvaluatorModel
   });
 }
 
-/** A model judgment as the reviewer.model_divergence row carries it. */
 function evaluatorModelFields(j: EvaluatorModelJudgment): Record<string, unknown> {
   return { model: j.model, provider: j.provider, state: j.state, reason: j.reason, below: j.below, fail: j.fail, n: j.n,
     baseline_fail: j.baseline.fail, baseline_n: j.baseline.n, baseline_models: j.baseline.models, interval: j.interval,
@@ -1428,13 +1190,11 @@ function evaluatorModelFields(j: EvaluatorModelJudgment): Record<string, unknown
     pooled_shas: j.population.pooledShas };
 }
 
-/** Two intervals overlap when each starts at or before the other ends: both bounds intersect. */
 const intervalsOverlap = (a: { lower: number; upper: number }, b: { lower: number; upper: number }): boolean =>
   a.lower <= b.upper && b.lower <= a.upper;
 
 const pctRange = (i: { lower: number; upper: number } | null): string => (i === null ? "n/a" : `[${(100 * i.lower).toFixed(1)}%, ${(100 * i.upper).toFixed(1)}%]`);
 
-/** The divergence's counts and intervals, as the issue and its closing comment name them. */
 function evaluatorModelEvidenceText(j: EvaluatorModelJudgment): string {
   const population = j.population.kind === "shared-shas"
     ? `the ${j.population.shas + j.population.pooledShas} reviewer code sha(s) it shares with another model${j.population.pooledShas > 0 ? ` (${j.population.pooledShas} pooled)` : ""}`
@@ -1444,7 +1204,6 @@ function evaluatorModelEvidenceText(j: EvaluatorModelJudgment): string {
     `for ${j.baseline.models.join(", ") || "no other model"} (${pctRange(j.baselineInterval)}), over ${population}.`;
 }
 
-/** One FAIL as the issue lists it: its PR reference, then its clauses, or where its evidence is. */
 function evaluatorModelFailLines(f: EvaluatorModelFail): string[] {
   const reference = f.unit.replace(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)#/, "$1#$2 at ");
   const clauses = f.published ? f.clauses : [f.pending ? REVIEW_EVIDENCE_PENDING_PUBLICATION : REVIEW_EVIDENCE_RETAINED_ON_HOST];
@@ -1474,7 +1233,6 @@ function buildEvaluatorModelDivergenceEscalation(incident: EvaluatorModelInciden
   };
 }
 
-/** The newest FAILs the issue body holds. */
 function shownModelFails(incident: EvaluatorModelIncident, fails: readonly EvaluatorModelFail[]): EvaluatorModelFail[] {
   let shown = [...fails];
   while (shown.length > 0 &&
@@ -1482,16 +1240,10 @@ function shownModelFails(incident: EvaluatorModelIncident, fails: readonly Evalu
   return shown;
 }
 
-/** The divergence as an escalation: the evidence, the model's latest FAILs with their clauses (newest
- *  first, as many as the issue body holds; a FAIL whose review kept its reasons on the host is named with
- *  {@link REVIEW_EVIDENCE_RETAINED_ON_HOST}, and one whose record is not readable yet with
- *  {@link REVIEW_EVIDENCE_PENDING_PUBLICATION}), and the action. It asks for no ruling and changes no route.
- *  Use GitHub PR references for the FAILs and escape raw PR paths in quoted clauses so recovery owns closure. */
 export function evaluatorModelDivergenceEscalation(incident: EvaluatorModelIncident, fails: readonly EvaluatorModelFail[]): Escalation {
   return buildEvaluatorModelDivergenceEscalation(incident, fails, shownModelFails(incident, fails));
 }
 
-/** The comment that adds the clauses of FAILs the open issue named as pending publication. */
 function evaluatorModelPublishedEvidenceComment(incident: EvaluatorModelIncident, fails: readonly EvaluatorModelFail[]): string {
   return escapePullPaths([
     `Evidence published since this issue opened (W1-T13850): these ${incident.model} FAILs were pending publication, ` +
@@ -1500,19 +1252,12 @@ function evaluatorModelPublishedEvidenceComment(incident: EvaluatorModelIncident
   ].join("\n"));
 }
 
-/** `gh api` JSON, read as src/lib/review-evidence-record.ts reads a PR's evidence comments. */
 type EvidenceJsonReader = (args: string[], options: GhJsonReadOptions) => Promise<unknown>;
 
 const EVIDENCE_HEADER = "<!-- remudero-review-evidence:v1\n";
 const EVIDENCE_END = "\n-->";
 
-/** The clauses the fleet's own evidence records for exactly this FAIL (PR, head, review input, state failure)
- *  put on its PR. Publication is a fact about those records alone. Nothing posted after them (a status, a
- *  head, a review input or a verdict) can unpublish what they show, so no later state is read: whether the
- *  FAIL is still the PR's CURRENT verdict is readReviewEvidenceRecord's question, not this one. A record
- *  counts only as the publisher posted it: unedited, by the reviewer login, with its checksum intact.
- *  An ops review's record carries no reasons, so it publishes no clause. `recorded` is false while no such
- *  record is on the PR: that FAIL is pending publication, since its comment can follow its status. */
+/** Publication requires an evidence record matching the failed review's PR, head, input and state. */
 function publishedFailClauses(comments: readonly unknown[], fail: { prUrl: string; headSha: string; inputDigest: string }): { recorded: boolean; clauses: Set<string> } {
   const publisher = process.env[REVIEWER_IDENTITY_ENV]?.trim().toLowerCase() || "remudero-fleet[bot]";
   const approved = new Set<string>();
@@ -1541,9 +1286,7 @@ function publishedFailClauses(comments: readonly unknown[], fail: { prUrl: strin
   return { recorded, clauses: approved };
 }
 
-/** Filed reviews can supply their own published reasons. The ops producer removes those reasons. A FAIL whose
- *  own record is not readable yet (absent, or its PR's comments unread) is marked `pending`: it is pending
- *  publication, not unpublished, and the open incident adds its clauses once the record shows them. */
+/** Keep a FAIL pending while its evidence record is absent or unreadable. */
 async function publishedModelFails(fails: readonly EvaluatorModelFail[], readJson: EvidenceJsonReader, log: ReviewerHealthLog): Promise<EvaluatorModelFail[]> {
   const published: EvaluatorModelFail[] = [];
   const commentsOf = new Map<string, Promise<unknown[]>>();
@@ -1577,7 +1320,6 @@ async function publishedModelFails(fails: readonly EvaluatorModelFail[], readJso
 }
 
 export interface OffendingMerge { sha: string; subject: string; pr: number | null; reason: string }
-/** git in one checkout, off the event loop (the daemon review path must not block it). */
 export type GitText = ((args: string[]) => Promise<string>) & { readOrigin?: () => Promise<string> };
 
 async function reviewerSourceAt(git: GitText, sha: string, path: string): Promise<string | undefined> {
@@ -1594,9 +1336,6 @@ function relativeReviewModules(path: string, source: string): string[] {
     .map((specifier) => posix.join(posix.dirname(path), specifier.slice(0, -3) + ".ts"));
 }
 
-/** The src/lib modules the review path imports: src/lib/review.ts's own relative imports, and the
- *  import lines run-task.ts's review path reaches. #12954 added required-semantic-review.ts, which
- *  REVIEW_MATERIAL_ADVANCE_PATHS does not list. */
 export async function reviewPathImportedModules(git: GitText, sha: string): Promise<string[]> {
   const review = "src/lib/review.ts";
   const found = new Set(relativeReviewModules(review, (await reviewerSourceAt(git, sha, review)) ?? ""));
@@ -1620,7 +1359,6 @@ const REQUIRED_SEMANTIC_POLICY = "src/lib/required-semantic-review.ts";
 type ReviewSignatureKind = "literal" | "template" | "either";
 
 function textEmitsReviewSignature(source: string, signature: readonly string[], kind: ReviewSignatureKind): boolean {
-  // The policy uses literal reasons, named constants and a template for reviewer outcomes.
   for (const [, , value] of source.matchAll(/(?:\breason\s*:|\breturn\b|\bconst\s+\w+(?:\s*:[^=\r\n]+)?\s*=|=>)[ \t]*(?:\([ \t]*)*(["'`])([^"'`\r\n]+)\1/g)) {
     const prefix = /^([\w-]+)\$\{[\w.]+\}$/.exec(value)?.[1];
     if ((kind !== "template" && signature.includes(value)) || (kind !== "literal" && prefix !== undefined &&
@@ -1637,8 +1375,6 @@ function emitsReviewSignature(source: string, signature: readonly string[], kind
 type ReviewSourceSpan = { start: number; end: number };
 type SemanticClassifierScope = "outcome" | "verdicts";
 
-/** Find the reason and its immediate guard. The review command is large enough that even
- * another change in the same function can belong to a completely different review stage. */
 function reviewSignatureSpans(
   source: string, signature: readonly string[], expandGuard = true, kind: ReviewSignatureKind = "either",
 ): ReviewSourceSpan[] {
@@ -1683,7 +1419,6 @@ function unreadableReviewSyntax(error: unknown): boolean {
   return error instanceof SyntaxError || code === "ERR_INVALID_TYPESCRIPT_SYNTAX" || code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
 }
 
-/** Use source lines to select tokens without making formatting part of the evidence. */
 function runtimeReviewLines(source: string): ReviewToken[][] {
   try {
     const erased = stripTypeScriptTypes(source, { mode: "strip" });
@@ -2033,8 +1768,7 @@ function discardedReviewExpression(expression: Expression): Expression {
   return expression;
 }
 
-/** A replay-only edit can change the audit record without changing the refusal.
- *  Preserve argument evaluation that could call into the policy or mutate its inputs. */
+/** Ignore replay-only audit edits while retaining effects from evaluating their arguments. */
 function replayOnlyArgument(argument: Expression | SpreadElement): boolean {
   if (argument.type === "Identifier" || argument.type === "Literal") return true;
   return argument.type === "ObjectExpression" && argument.properties.every((property) => {
@@ -2111,8 +1845,7 @@ function diagnosticEventBindings(tree: AnyNode, uses: Map<Expression, Node[]>, n
   return unused;
 }
 
-/** Compare the AST nodes inside the evidence spans. Parsing makes optional punctuation
- *  invisible, while projecting the spans keeps edits elsewhere in the file out. */
+/** Compare AST nodes in the evidence spans to ignore formatting and unrelated edits. */
 function runtimeReviewShape(source: string, spans: ReviewSourceSpan[]): string | undefined {
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return undefined;
@@ -2257,8 +1990,7 @@ function runTaskClassifierSpans(source: string): ReviewSourceSpan[] {
     if (!unit.imports) continue;
     const statement = lines.slice(unit.start - 1, unit.end).join("\n");
     if (!relativeReviewModules(REVIEW_RUN_TASK, statement).includes(REVIEW_OUTCOME_CLASSIFIER)) continue;
-    // Select the runtime classifier binding itself. Type imports and other replay helpers
-    // can be referenced by review code without ever calling the outcome classifier.
+    // Follow only the runtime outcome-classifier binding.
     const named = /^\s*import\s*\{([^}]+)\}/.exec(statement)?.[1];
     for (const specifier of named?.split(",") ?? []) {
       const binding = /^classifyReviewOutcome(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(specifier.trim());
@@ -2320,8 +2052,6 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   else if (importedEmitter) paths.add(REVIEW_OUTCOME_CLASSIFIER);
   if (signature.includes(DOWNGRADE_UNCLASSIFIED)) addDependency({ path: REVIEW_HELPERS, symbol: "classifyDowngrade" });
   if (paths.has(REVIEW_OUTCOME_CLASSIFIER) || emitters.has(REVIEW_OUTCOME_CLASSIFIER) || signature.includes(DOWNGRADE_UNCLASSIFIED)) {
-    // The classifier imports a large review library, but a registry edit there cannot change
-    // setup admission or verdict parsing. Require evidence at the actual call or emitting site.
     paths.delete(REVIEW_HELPERS);
     const command = await reviewerSourceAt(git, sha, REVIEW_COMMAND);
     if (command !== undefined && classifierScope !== undefined) {
@@ -2338,10 +2068,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
       emitters.add(REVIEW_COMMAND);
       for (const imported of setupSignatureImports(REVIEW_COMMAND, command, signature)) addDependency(imported);
     }
-    // The outcome table is also consumed directly by run-task's review path. A signature in that
-    // table can be emitted there even when its source spelling is only the table's returned reason.
-    // Keep run-task scoped to code its own review-path scanner can reach; unrelated declarations
-    // and imports in this large file must not become blame candidates.
+    // Include the outcome table where the run-task review path uses it.
     const runTask = await reviewerSourceAt(git, sha, REVIEW_RUN_TASK);
     if (runTask !== undefined && (runTaskClassifierSpans(runTask).length > 0 ||
         emitsReviewSignature(stripComments(runTask), signature))) emitters.add(REVIEW_RUN_TASK);
@@ -2359,8 +2086,7 @@ async function reviewSignaturePaths(git: GitText, sha: string, signature: readon
   return { paths, emitters, dependencies, classifierScope };
 }
 
-/** The lexical splitter can reject valid TypeScript. Recover the original declaration
- * ranges through the compiler's source map so an unrelated construct can't hide a binding. */
+/** Fall back to compiler source ranges when the lexical splitter cannot parse a declaration. */
 function mappedReviewUnits(source: string): NonNullable<ReturnType<typeof topLevelUnits>> {
   const parsed = parseMappedReview(source);
   if (parsed === undefined) return [];
@@ -2387,8 +2113,6 @@ function reviewDeclarationUnits(source: string, roots: ReadonlySet<string>) {
   return [...selected];
 }
 
-/** The classifier has a dedicated policy call between setup refusal and publication. A
- *  worker failure is decided before the policy uses the verdict-parser arguments. */
 function classifierPolicySpans(source: string, scope: SemanticClassifierScope): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const units = topLevelUnits(source) ?? [];
@@ -2445,8 +2169,6 @@ function reviewCommandMetadataEvidence(
     for (const child of reviewAstChildren(node)) visit(child, branch);
   };
   visit(owner, []);
-  // Follow the refusal guard to the classifier input. Its shared replay object
-  // also holds verdict fields that the metadata decision never reads.
   const metadataFields = new Set(["required_semantic", "plan_only", "untasked", "head_task_resolved",
     "own_task_record_missing", "risk_present", "budget_present"]);
   const add = (node: Node, value: Node) => {
@@ -2488,8 +2210,6 @@ function reviewCommandSpawnEvidence(
   const marksSpawnFailure = (node: AnyNode): boolean =>
     (node.type === "AssignmentExpression" && node.left.type === "Identifier" && node.left.name === "reviewerSpawnFailed") ||
     (!reviewFunction(node) && reviewAstChildren(node).some(marksSpawnFailure));
-  // Verdict parsing runs after a worker starts. Inspect the acquisition calls so
-  // changing how the completed worker's text is interpreted cannot explain a spawn error.
   const acquisitionCalls = new Set(["withTempDir", "materializeReviewerSnapshot", "reviewerSpawnWorker", "spawnWorker", "assertReviewerSnapshotIntegrity"]);
   const collectCalls = (node: AnyNode) => {
     if (node.type === "CallExpression" && node.callee.type === "Identifier" && acquisitionCalls.has(node.callee.name)) {
@@ -2595,8 +2315,6 @@ function commandVerdictPromptEvidence(source: string, evidence: CommandFailureEv
       trace(binding.value, binding.owner);
       return;
     }
-    // The prompt expression covers the arguments at the call site. Follow the
-    // builder itself without treating its entire input object as imported roots.
     if (node.type === "CallExpression") {
       trace(node.callee, scope);
       return;
@@ -2621,7 +2339,6 @@ function commandVerdictPromptEvidence(source: string, evidence: CommandFailureEv
   visit(tree, root);
 }
 
-/** The command records the classifier's dynamic reason after enriching the worker input. */
 function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): { spans: ReviewSourceSpan[]; inputs: Set<string> } {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const importedInputs = new Set<string>();
@@ -2654,8 +2371,6 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
   for (let index = code.length - 1; index >= 0; index--) {
     const assignment = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)(?:\s*:[^=]+)?\s*=(?!=|>)(.*)$/.exec(code[index]!);
     if (assignment === null || !used.has(assignment[1])) continue;
-    // The no-criteria override applies before a worker is attempted. The call's arguments
-    // still determine the outcome of a worker that was launched.
     const workerCall = scope === "outcome" && assignment[1] === inputBinding && /^\s*(?:\w+\s*\?\s*NO_CRITERIA_REVIEWER_OUTCOME\s*:\s*)?reviewerOutcome\s*\(\s*\{\s*$/.test(assignment[2]);
     let end = index;
     let expression = assignment[2];
@@ -2682,8 +2397,7 @@ function commandPolicyEvidence(source: string, scope: SemanticClassifierScope): 
   return evidence;
 }
 
-/** A fixed return for another outcome still controls reachability. Its predicate matters,
- *  as do computed returns, but changing one unrelated return literal to another does not. */
+/** Preserve predicates for unrelated returns because they still control reachability. */
 function reviewerOutcomeEvidence(source: string, signature: readonly string[]): string | undefined {
   const unit = (topLevelUnits(source) ?? []).find((candidate) => !candidate.imports && candidate.names?.includes("reviewerOutcome"));
   if (unit === undefined) return undefined;
@@ -2725,8 +2439,6 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     if (endOfRefusal === undefined) continue;
     emitters.add(unit.start);
     const end = endOfRefusal - unit.start + 1;
-    // Include earlier input preparation and gates. A branch that returns only for a
-    // different outcome cannot affect the requested interpolated refusal.
     const template = code.match(/\breturn\s+`([\w-]+)\$\{([\w.]+)\}`/);
     const literalSpans = literalRefusals.flatMap(([reason, matches]) => {
       const first = matches.find(contains);
@@ -2738,8 +2450,6 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
     // Zero-criteria reviews were split out of the unattempted outcome at the calling site.
     if (outcomes.has("not_attempted")) outcomes.add(NO_CRITERIA_REVIEWER_OUTCOME);
     if (template !== null && literals.length > 0) {
-      // The outcome filter before the literal rule leaves one outcome that can reach it.
-      // If the guard is absent or its shape has changed, keep the earlier branches as evidence.
       const literal = Math.min(...literalSpans.map(({ start }) => start));
       const prior = body.slice(0, literal - unit.start).join("\n");
       const gate = [...prior.matchAll(/^  if \(([\w.]+) !== ["']([\w-]+)["']\) return `([\w-]+)\$\{([\w.]+)\}`;$/gm)]
@@ -2765,8 +2475,6 @@ function semanticPolicyEmitterSpans(source: string, signature: readonly string[]
       spans.push({ start: at, end: at });
     }
   }
-  // Follow module-level inputs from the relevant lines, after excluding bypasses
-  // that return only for different outcomes.
   return [...spans, ...reviewDeclarationUnits(source, references).filter((unit) => !emitters.has(unit.start))];
 }
 
@@ -2784,8 +2492,6 @@ function directReviewEmitterSpans(path: string, source: string, signature: reado
   return spans;
 }
 
-/** A legacy run-task refusal can be emitted directly from a guard over metadata defaults. Include
- *  only the local declarations feeding that guard so a change to those inputs reaches the refusal. */
 function runTaskLiteralEmitterSpans(source: string, signature: readonly string[]): ReviewSourceSpan[] {
   const lines = stripComments(source, { keepLines: true }).split("\n");
   const units = topLevelUnits(source) ?? [];
@@ -2814,7 +2520,6 @@ function runTaskLiteralEmitterSpans(source: string, signature: readonly string[]
   return result;
 }
 
-/** The first first-parent commit whose diff reaches an emitter of the regression's signature. */
 export async function findOffendingMerge(
   git: GitText, healthySha: string, regressedSha: string, signature: readonly string[],
 ): Promise<OffendingMerge | undefined> {
@@ -2868,15 +2573,12 @@ async function scanOffendingMerges(
   return undefined;
 }
 
-/** A healed reviewer tree: origin/main with the offending merge reverted (or an operator-named fix PR
- *  merged) on top, so its merge-base with origin/main IS origin/main. */
 export type HealedTree =
   | { state: "ready"; path: string; sha: string; originMainSha: string; patch: "revert" | "with-pr"; withPr?: number }
   | { state: "empty"; originMainSha: string }
   | { state: "conflict"; originMainSha: string; reason: string; paths: string[]; remembered?: true }
   | { state: "unavailable"; originMainSha: string | null; reason: string };
 
-/** Project a failed healed-tree result into the route's stable ledger/log fields. */
 export function reviewerHealedTreeUnavailableFields(healed: Exclude<HealedTree, { state: "ready" | "empty" }>): Record<string, unknown> {
   return {
     state: healed.state,
@@ -2895,8 +2597,6 @@ async function healedTreeIsDirectory(path: string): Promise<boolean> {
   return lstat(path).then((entry) => entry.isDirectory(), () => false);
 }
 
-/** Build (or reuse) the healed tree for `offendingSha` at origin/main. Never an old head, never an
- *  engine tree: every route here starts from origin/main. */
 export async function buildHealedReviewerTree(
   repoDir: string,
   offendingSha: string,
@@ -2999,7 +2699,6 @@ export async function buildHealedReviewerTree(
   return { state: "ready", path: tree, sha, originMainSha, patch, ...(opts.withPr === undefined ? {} : { withPr: opts.withPr }) };
 }
 
-/** Test seam: forget every healed tree this process built. */
 export function resetHealedReviewerTrees(): void {
   healedMemo.clear();
   healedConflictMemo.clear();
@@ -3008,18 +2707,11 @@ export function resetHealedReviewerTrees(): void {
   orphanSweptStarts.clear();
 }
 
-/** W1-T13393 — incidents whose conflict this process escalated while the state file could not record it. */
 const unrecordedConflictEscalations = new Set<string>();
 
-/** W1-T14427 — state files this process has swept for closed incidents' open issues since it started. */
 const orphanSweptStarts = new Set<string>();
 
-/**
- * W1-T13393 — the review route's record of a healed tree it built, or could not. A conflict or an empty patch is recorded
- * on `state.incident` (its reason, paths and origin/main sha) when that is still this incident, and a ready tree clears
- * it. The first conflict of an incident is escalated, and never again for it: not on a main advance, not after a restart,
- * since the claim is on the state file. When the file cannot be written the claim falls back to this process.
- */
+/** Persist the first healed-tree failure escalation claim per incident across restarts. */
 export async function noteHealedTreeOutcome(statePath: string, incident: ReviewerIncident, healed: HealedTree,
   escalation: EscalateDeps<AsyncIssueGateway>, log: ReviewerHealthLog, clock: Pick<Clock, "iso">): Promise<void> {
   if (healed.state === "unavailable") return;
@@ -3050,8 +2742,6 @@ export async function noteHealedTreeOutcome(statePath: string, incident: Reviewe
   if (!escalate || healed.state !== "conflict") return;
   // tryEscalateAsync never rejects; a failed filing is ledgered as escalation.failed.
   const url = await tryEscalateAsync(reviewerRegressionEscalation(incident, healed), escalation);
-  // W1-T14427: an issue other than the incident's own is recorded on it, so the incident's close closes that issue too. A
-  // file this call could not write is not tried again; the sweep after the incident's close finds the issue by its Task line.
   if (url === null || !recordable) return;
   try {
     withReviewerHealthStateLock(statePath, () => {
@@ -3066,14 +2756,7 @@ export async function noteHealedTreeOutcome(statePath: string, incident: Reviewe
   }
 }
 
-/**
- * W1-T14427 — close each open reviewer-regression issue whose incident the state file records as closed, with a comment
- * naming that close. One read of the escalation label; a failed read closes nothing and is ledgered (as an unavailable
- * health phase: the write-only ledger step ratchet admits no new step that nothing reads).
- * INVARIANT an-open-incidents-issue-stays-open: the open incident's own issue, and every issue that is not a
- * reviewer-regression escalation, is never closed here. Only a recorded close counts: a new incident's issue is open
- * before the state file names the incident.
- */
+/** Close only reviewer-regression issues whose incidents have a recorded close (W1-T14427). */
 async function closeClosedIncidentIssues(issues: AsyncIssueGateway, openId: string | undefined,
   closed: ReadonlyMap<string, ReviewerHealthState["closed"][number]>, closedHere: ReadonlySet<string>, log: ReviewerHealthLog): Promise<void> {
   if (!issues.listOpen || !issues.closeWithComment) return;
@@ -3151,7 +2834,6 @@ async function closeOrphanedReviewerReverts(statePath: string, readOrigin: () =>
   }
 }
 
-/** The outcome-mix evidence, as the revert PR body and the issue name it. */
 export function reviewerRegressionEvidenceText(incident: ReviewerIncident): string {
   const e = incident.evidence;
   const pct = (x: number) => `${(100 * x).toFixed(1)}%`;
@@ -3168,8 +2850,6 @@ export function reviewerRegressionEvidenceText(incident: ReviewerIncident): stri
   ].join("\n");
 }
 
-/** The incident as an escalation (an assigned issue: Remudero Issues are the alert channel). A
- *  healed tree that could not be built adds `conflict`: then reviews run as before the incident. */
 export function reviewerRegressionEscalation(incident: ReviewerIncident, conflict?: { reason: string; paths: readonly string[] }): Escalation {
   const pr = incident.offending?.pr ?? null;
   return {
@@ -3201,15 +2881,11 @@ export function reviewerRegressionEscalation(incident: ReviewerIncident, conflic
   };
 }
 
-/** W1-T14283 — the live ledger before a healed review child spawns: its inode, or null when absent, and its size. */
 export type HealedChildLedgerMark = { ino: number | null; size: number };
 
-/** W1-T14283 — PRIMARY CONTROL on how much ledger a healed child's death reads to prove it never started judging. A child that
- *  dies at module load appends nothing of its own; a tail longer than this reads as started, so it never falls back. */
+/** PRIMARY CONTROL: A longer ledger tail cannot establish that judging never started. */
 export const HEALED_CHILD_TAIL_MAX_BYTES = 8 * 1024 * 1024;
 
-/** W1-T14283 — mark the live ledger before a healed child spawns. Null when it cannot be read: then nothing proves the child
- *  never started, and {@link healedChildStartedJudging} reads it as started. */
 export function healedChildLedgerMark(ledgerPath: string): HealedChildLedgerMark | null {
   try {
     const { ino, size } = statSync(ledgerPath);
@@ -3220,11 +2896,7 @@ export function healedChildLedgerMark(ledgerPath: string): HealedChildLedgerMark
   }
 }
 
-/**
- * W1-T14283 — the record that a healed review child started judging: the `review.start_phases` row `rmd review` writes for its
- * pull request before it judges, appended after `mark`. Absence is proved only by a readable, unrotated, bounded tail; an
- * unknown pull request, an unreadable or rotated ledger or a longer tail reads as started, the answer that never falls back.
- */
+/** Prove a missing review-start row only from a readable, unrotated and bounded ledger tail. */
 export function healedChildStartedJudging(ledgerPath: string, mark: HealedChildLedgerMark | null, prNumber: number | undefined): boolean {
   if (mark === null || prNumber === undefined) return true;
   let fd: number;
@@ -3256,26 +2928,14 @@ export function healedChildStartedJudging(ledgerPath: string, mark: HealedChildL
   }
 }
 
-/**
- * W1-T14283 — a healed child died before it could judge, on positive evidence only: a non-zero exit with no signal, an exit
- * cause the child never reported (it died before `rmd review` could name one: an import crash), and no record that it started
- * judging. A FAIL verdict, a withheld post and a setup refusal each name their cause, and a signal is its own cause, so
- * INVARIANT a-judgement-never-falls-back: none of them is ever this.
- */
+/** Fallback requires a nonzero exit without a signal, a reported cause or a review-start row. */
 export function healedChildDiedBeforeJudging(code: number, exit: { cause: string; signal?: string } | undefined, started: () => boolean): boolean {
   return code !== 0 && exit !== undefined && exit.cause === "not-reported" && exit.signal === undefined && !started();
 }
 
-/** W1-T14283 — the incidents and offending shas whose healed child's death was escalated in this process: the route is rebuilt
- *  every poll, and a main advance or a later pull request must not escalate the same death again. */
 const escalatedHealedDeaths = new Set<string>();
 
-/**
- * W1-T14283 — true once for each incident and offending sha: the caller escalates only on true. With `statePath` the claim is
- * also recorded on the open incident (`healedDeathEscalatedFor`), as the conflict escalation's is, so a daemon restart does not
- * escalate the same death again; the issue would otherwise take one more observation of unchanged evidence per restart. When
- * the state file cannot be read or written, or no longer holds this incident, the claim falls back to this process.
- */
+/** Persist death escalation claims per incident and blamed SHA, with process-local fallback. */
 export function claimHealedDeathEscalation(incident: ReviewerIncident, statePath?: string): boolean {
   const offending = incident.offending?.sha ?? "";
   const key = `${incident.id}:${offending}`;
@@ -3298,7 +2958,6 @@ export function claimHealedDeathEscalation(incident: ReviewerIncident, statePath
   }
 }
 
-/** W1-T14283 — the incident as an escalation when its healed child dies before it can judge: reviews then run from today's path. */
 export function reviewerHealedChildDiedEscalation(incident: ReviewerIncident, failure: string): Escalation {
   const base = reviewerRegressionEscalation(incident, { reason: failure, paths: [] });
   // A ready healed tree clears the record W1-T13393's close reads, so no self-close is promised here, and the heal verb is not offered.
@@ -3321,8 +2980,6 @@ export type ReviewerHealthDecision =
   | { route: "normal"; reason: string; current: ReviewerShaJudgment | null }
   | { route: "healed"; incident: ReviewerIncident; shadow: boolean; withPr: number | null; current: ReviewerShaJudgment | null };
 
-/** An absent, unparseable or older-version file reads as empty, so the next evaluation re-seeds
- *  from the ledger union rather than judging on counts it cannot trust. */
 export function loadReviewerHealthState(path: string): ReviewerHealthState {
   const text = readOptional(path);
   if (text === undefined) return emptyReviewerHealthState();
@@ -3342,13 +2999,7 @@ export function saveReviewerHealthState(path: string, state: ReviewerHealthState
 
 const requireBuiltin = createRequire(import.meta.url);
 
-/**
- * W1-T13850 — the daemon and an `rmd sweep` process evaluate one state file at once. Each write re-reads
- * the file and writes it while this lock is held, so no process writes a copy it read before another
- * process's write. SQLite's BEGIN IMMEDIATE on a sidecar file is the process boundary, as in
- * src/lib/cash-allowance-lock.ts: a crashed holder releases its OS lock. The holder only reads and
- * writes the one file, so the wait is short.
- */
+/** A SQLite sidecar lock serializes state refresh and writes across processes. */
 export function withReviewerHealthStateLock<T>(statePath: string, action: () => T): T {
   const { DatabaseSync } = requireBuiltin("node:sqlite") as typeof import("node:sqlite");
   mkdirSync(dirname(statePath), { recursive: true });
@@ -3377,8 +3028,7 @@ function cursorIsAhead(disk: ReviewerHealthState, ours: ReviewerHealthState): bo
     a.liveIno === b.liveIno && a.liveOffset > b.liveOffset;
 }
 
-// A full model payload can fail to fit on disk even when the SHA checkpoint fits. Retain it for
-// the next write in this process, keyed to the checkpoint that actually made it to disk.
+// Keep an oversized model payload in memory under the saved SHA checkpoint identity.
 const unsavedModelStates = new Map<string, ReviewerHealthState>();
 
 function loadReviewerHealthForEvaluation(path: string): ReviewerHealthState {
@@ -3433,9 +3083,7 @@ function recoverSequentialHistory(state: ReviewerHealthState, legacyShas: Readon
       continue;
     }
     for (const [unit, at] of Object.entries(archived.unitFailureAt ?? {})) {
-      // The checkpoint classified this unit as carried from the carry's first SHA. Rotation can prune that row while
-      // this SHA's rows remain, and the replay then reads the repeat as a new failure. A counted failure here would
-      // have replaced the carried class, so the checkpoint's class is the better record.
+      // A checkpoint preserves carried status after rotation removes the original refusal.
       if (rec.units[unit] === "carried") continue;
       const times = rec.unitFailureAt ??= {};
       if (at > (times[unit] ?? "")) times[unit] = at;
@@ -3451,13 +3099,6 @@ function recoverSequentialHistory(state: ReviewerHealthState, legacyShas: Readon
   state.sequentialHistory = 1;
 }
 
-/**
- * Read the reviewer's new outcomes, judge them, open or close the incident, and say how THIS review
- * routes. `originMainSha` is the current reviewer: origin/main's code. The incident's effects reuse
- * the shapes their lanes already have — the escalation's {@link EscalateDeps} (its issue gateway also
- * closes the issue), the red-main {@link MainRepairLane} (the revert PR, its read and its close), the
- * {@link Clock} port — and git, the ledger reader and the log are plain functions.
- */
 export async function evaluateReviewerHealthNow(
   input: { originMainSha: string | null; readEvidenceJson?: EvidenceJsonReader },
   statePath: string,
@@ -3539,7 +3180,6 @@ export async function evaluateReviewerHealthNow(
     });
   };
 
-  /** The incident's outward effects: the assigned issue, then one revert PR of the offending merge. */
   const raiseIncident = async (incident: ReviewerIncident): Promise<void> => {
     // tryEscalateAsync never rejects: a failed filing is ledgered as escalation.failed and reads null.
     incident.issueUrl = await tryEscalateAsync(reviewerRegressionEscalation(incident), escalation);
@@ -3569,7 +3209,6 @@ export async function evaluateReviewerHealthNow(
     log("reviewer.regression_close_blocked", { incident_id: incident.id, reason: blocked, current_reviewer_code_sha: current });
   };
 
-  // W1-T14427: whether this evaluation closed an incident live, and the issues its close closed.
   let closedLive = false;
   const issuesClosedHere = new Set<string>();
   const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true,
@@ -3620,7 +3259,6 @@ export async function evaluateReviewerHealthNow(
         log("reviewer.regression_revert_close_failed", { incident_id: incident.id, revert_pr: incident.revertPrUrl, error: String((error as Error)?.message ?? error) });
       }
     }
-    // W1-T14427: every issue the incident recorded, its conflict escalation's included.
     for (const url of new Set([incident.issueUrl, incident.conflictIssueUrl])) {
       if (!url || !escalation.issues.closeWithComment) continue;
       try {
@@ -3651,9 +3289,7 @@ export async function evaluateReviewerHealthNow(
   const readJson: EvidenceJsonReader = input.readEvidenceJson ?? ((args, options) => ghJsonAsync(args, undefined, undefined, options));
   const withoutPendingMark = ({ pending: _pending, ...fail }: EvaluatorModelFail): EvaluatorModelFail => fail;
 
-  /** An open issue that named FAILs as pending publication gains the clauses their own records have since
-   *  published, in one comment on that issue, and drops each FAIL whose record is now on its PR. A FAIL still
-   *  unread stays for the next evaluation; a failed comment keeps them all, so nothing is added twice. */
+  /** Drop pending FAILs only after their published clauses are added to the open issue. */
   const catchUpPublishedEvidence = async (incident: EvaluatorModelIncident & { issueUrl: string }): Promise<EvaluatorModelIncident | undefined> => {
     const waiting = incident.pendingPublication ?? [];
     if (waiting.length === 0 || !escalation.issues.comment) return undefined;
@@ -3681,7 +3317,6 @@ export async function evaluateReviewerHealthNow(
     return stillPending.length === 0 ? rest : { ...rest, pendingPublication: stillPending };
   };
 
-  /** Reconcile this evaluation's evidence with the incidents left by earlier evaluations. */
   const reconcileModels = async (judged: EvaluatorModelJudgment[], failsByModel: ReviewerHealthState["modelFails"]): Promise<void> => {
     const previous = loadReviewerHealthForEvaluation(statePath).modelIncidents ?? {};
     const before = new Map(Object.entries(previous).map(([model, incident]) => [model, JSON.stringify(incident)]));
@@ -3691,8 +3326,6 @@ export async function evaluateReviewerHealthNow(
       const diverged = j.state === "diverged";
       const overlap = j.interval !== null && j.baselineInterval !== null && intervalsOverlap(j.interval, j.baselineInterval);
       if (pending?.issueUrl) {
-        // Whether the issue stays open or closes below, its quoted evidence first catches up with what has
-        // since published: a FAIL logged before its evidence comment still has its clauses on the issue.
         const caughtUp = await catchUpPublishedEvidence(pending as EvaluatorModelIncident & { issueUrl: string });
         if (caughtUp !== undefined) modelIncidents = { ...modelIncidents, [j.model]: caughtUp };
       }
@@ -3742,9 +3375,7 @@ export async function evaluateReviewerHealthNow(
     const changed = [...new Set([...Object.keys(previous), ...Object.keys(modelIncidents)])]
       .filter((model) => JSON.stringify(modelValue(modelIncidents, model)) !== before.get(model));
     if (changed.length === 0) return;
-    // Another process (the daemon, or rmd sweep) may have written the file since this job began. Re-read it
-    // under the state file's lock and change only the incidents this job changed: the cursor, the sha
-    // judgments and the other models' incidents stay as that process wrote them.
+    // Under the lock, merge only the model incidents this job changed.
     withReviewerHealthStateLock(statePath, () => {
       const latest = loadReviewerHealthForEvaluation(statePath);
       const incidents = new Map(Object.entries(latest.modelIncidents ?? {}));
@@ -3765,8 +3396,6 @@ export async function evaluateReviewerHealthNow(
     });
   };
 
-  /** Ingest `rows`, judge the shas they touched (oldest first, so the onset departs first), then test the
-   *  open incident's close against `current`. `live` false is the seed: history replayed, effects off. */
   const step = async (rows: Iterable<Record<string, unknown>>, current: string | null, live: boolean): Promise<void> => {
     const touched = ingestReviewerHealthRows(state, rows, log);
     const candidates = touched.map((sha) => state.shas[sha])
@@ -3795,8 +3424,7 @@ export async function evaluateReviewerHealthNow(
       if (back.test?.kind !== "interval" && state.sequentialHistory !== 1) {
         // A saved checkpoint loses the original class when a retry posts. Only the ledger can recover those cases.
         const history = await readRows(null).catch((error: unknown) => {
-          // An unreadable ledger is not a missing one: keep the checkpoint unrecovered, so this evaluation closes nothing
-          // sequentially and the next one reads the ledger again.
+          // Retry an unreadable ledger before allowing a sequential close.
           log("reviewer.sequential_history_unreadable", { error: String((error as Error)?.message ?? error) });
           return { unreadable: true as const };
         });
@@ -3842,23 +3470,19 @@ export async function evaluateReviewerHealthNow(
         await closeIncident(blame.evidence.judgment, live, blame.evidence);
       }
     }
-    // W1-T16400: judged after every close pass, so only an incident left open is named blocked. The seed has effects
-    // off: it records nothing, so the first live evaluation still logs.
     if (!live || state.incident === null || current === null) return;
     recordCloseBlocker(state.incident, closeBlockedReason(state, state.incident, current), current);
   };
 
   const seedRun = state.cursor === null;
   if (seedRun) {
-    // THE SEED replays history row by row with effects off, so a deploy mid-outage inherits the
-    // outage's incident (and its blame) rather than judging today against a poisoned baseline.
+    // Replay history with effects off so a mid-outage boot inherits the original blame.
     for (const row of read.rows) await step([row], newestReviewerSha(state), false);
     state.seededAt = clock.iso();
     log("reviewer.health_seeded", { shas: Object.keys(state.shas).length, pooled_shas: state.pooled.shas,
       rows: state.coverage.rows, unattributed: state.coverage.unattributed, open_incident: state.incident?.id ?? null,
       closed_incidents: state.closed.map((c) => c.id) });
-    // History's incident is raised only when today's reviewer is itself regressed; otherwise it is
-    // carried as closed, so a recurrence can reopen it and attribute the new range.
+    // Raise a replayed incident only if the current reviewer is regressed.
     if (state.incident !== null && (input.originMainSha === null || judgeReviewerSha(state, input.originMainSha).state !== "regressed")) {
       log("reviewer.regression_carried", { incident_id: state.incident.id, offending_sha: state.incident.offending?.sha ?? null,
         signature: state.incident.signature, reason: "today's reviewer code is not judged regressed" });
@@ -3879,14 +3503,11 @@ export async function evaluateReviewerHealthNow(
   }
   state.cursor = read.cursor;
   const commit = (): void => {
-    // An earlier model job, in this process or another, may have saved an incident while this evaluation
-    // was reading rows; and another process may have read the ledger further and saved first.
     let disk: ReviewerHealthState | undefined;
     try {
       disk = loadReviewerHealthForEvaluation(statePath);
       state.modelIncidents = disk.modelIncidents;
-      // W1-T13393: the review route owns the incident's healed-tree record (noteHealedTreeOutcome) and may have written
-      // it since this evaluation loaded the file; the file's copy stands, so a restart still knows it escalated.
+      // Preserve the route-owned healed-tree record from disk when saving the evaluation.
       if (state.incident !== null && disk.incident?.id === state.incident.id) {
         const { healedTree, conflictEscalatedAt, conflictIssueUrl, healedDeathEscalatedFor } = disk.incident;
         delete state.incident.healedTree;
@@ -3902,8 +3523,6 @@ export async function evaluateReviewerHealthNow(
       reportModelHealthFailure(error, log);
     }
     if (disk !== undefined && cursorIsAhead(disk, state)) {
-      // That file already holds every row this evaluation read, and more: writing this copy would move
-      // the cursor back and replace a newer sha judgment.
       try {
         log("reviewer.health_save_superseded", { cursor: state.cursor, saved_cursor: disk.cursor });
       } catch (error) {
@@ -3928,8 +3547,7 @@ export async function evaluateReviewerHealthNow(
     withReviewerHealthStateLock(statePath, () => { entered = true; commit(); saved = true; });
   } catch (error) {
     if (entered && !saved) throw error;
-    // The lock failed (its sidecar cannot be opened or released): report it, and when it never held,
-    // save as before the lock existed, so the route and the sha judgment stand.
+    // If the lock never held, fall back to the original checkpoint write.
     reportModelHealthFailure(error, log);
     if (!entered) commit();
   }
@@ -3942,8 +3560,7 @@ export async function evaluateReviewerHealthNow(
     ? { route: "normal", reason: "no open reviewer-regression incident", current }
     : incident.offending === null
       ? { route: "normal", reason: `incident ${incident.id} names no offending merge to revert`, current }
-      // Shadow the current reviewer only while its own sha has no judgment yet: judged regressed, it stops;
-      // returned to baseline, the incident has closed above.
+      // Shadow the current reviewer while its SHA has no judgment.
       : { route: "healed", incident, shadow: input.originMainSha !== null && current?.state !== "regressed",
         withPr: state.operatorHeal?.withPr ?? null, current };
   try {
@@ -3966,19 +3583,15 @@ export async function evaluateReviewerHealthNow(
   return decision;
 }
 
-/** W1-T13850 — model incident reconciliation runs serially for each state file. */
 const modelJudgments = new Map<string, Promise<void>>();
 
 function queueModelJudgment(statePath: string, job: () => Promise<void>, log: ReviewerHealthLog): void {
   const prior = modelJudgments.get(statePath) ?? Promise.resolve();
-  // The judgment's own failure (a ledger append, a lookup) is ledgered, and when even that append fails it goes to
-  // stderr; it never reaches the route already returned.
   const run = prior.then(job).catch((error: unknown) => reportModelHealthFailure(error, log) /* records reviewer.model_divergence_failed through log, or stderr when log throws */);
   modelJudgments.set(statePath, run);
   void run.finally(() => { if (modelJudgments.get(statePath) === run) modelJudgments.delete(statePath); });
 }
 
-/** Test seam and shutdown hook: wait for the queued model incident effects of `statePath`. */
 export async function settleReviewerModelJudgment(statePath: string): Promise<void> {
   for (let pending = modelJudgments.get(statePath); pending !== undefined; pending = modelJudgments.get(statePath)) {
     await pending;
@@ -3986,7 +3599,6 @@ export async function settleReviewerModelJudgment(statePath: string): Promise<vo
   }
 }
 
-/** The revert PR request for the main-repair lane: the outcome-mix evidence, not failing checks. */
 export function reviewerRegressionRevertRequest(incident: ReviewerIncident & { offending: OffendingMerge }): MainRepairRevertRequest {
   return {
     branch: "main", headSha: incident.regressedSha, offendingSha: incident.offending.sha,
@@ -3996,7 +3608,6 @@ export function reviewerRegressionRevertRequest(incident: ReviewerIncident & { o
   };
 }
 
-/** The newest non-healed sha the history names: the seed's stand-in for "origin/main then". */
 function newestReviewerSha(state: ReviewerHealthState): string | null {
   const newest = Object.values(state.shas).filter((rec) => !rec.healed).sort((a, b) => b.seq - a.seq)[0];
   return newest?.sha ?? null;
@@ -4005,11 +3616,7 @@ function newestReviewerSha(state: ReviewerHealthState): string | null {
 const chains = new Map<string, Promise<unknown>>();
 const seeding = new Map<string, Promise<unknown>>();
 
-/**
- * The daemon's entry: evaluations of one state file run one at a time (reviews run in parallel),
- * and the first boot's seed — a whole-union read — runs in the background while reviews route as
- * today. Any failure routes normally and is ledgered; it never blocks a review.
- */
+/** Serialize evaluations per state file and seed the first checkpoint off the review path. */
 export async function evaluateReviewerHealth(
   ...args: Parameters<typeof evaluateReviewerHealthNow>
 ): Promise<ReviewerHealthDecision> {
@@ -4034,13 +3641,10 @@ export async function evaluateReviewerHealth(
   }
 }
 
-/** Test seam: wait for a background seed of `statePath` to settle. */
 export async function settleReviewerHealthSeed(statePath: string): Promise<void> {
   await seeding.get(statePath);
 }
 
-/** The live ledger's inode and where its last complete line ends, from ONE open descriptor, so the
- *  size and the bytes read belong to the same file. An absent live ledger has no prefix. */
 function liveLedgerPrefix(path: string): { live: { ino: number } | undefined; prefix: number } {
   let fd: number;
   try {
@@ -4066,11 +3670,7 @@ function liveLedgerPrefix(path: string): { live: { ino: number } | undefined; pr
   }
 }
 
-/**
- * The incremental reader: rotations newer than the cursor whole, then the live ledger from the
- * cursor's offset while its inode holds (else from its start). A re-read row is harmless: counts are
- * sets of PR heads. With no cursor this is the seed: one streaming, step-filtered pass of the union.
- */
+/** Read new rotations and resume the live file at the cursor only while its inode matches. */
 export async function readReviewerHealthRows(stateDir: string, cursor: ReviewerHealthCursor | null): Promise<{ rows: Array<Record<string, unknown>>; cursor: ReviewerHealthCursor }> {
   let names: string[] = [];
   try {
@@ -4103,10 +3703,7 @@ export async function readReviewerHealthRows(stateDir: string, cursor: ReviewerH
   return { rows, cursor: { ...(newest === undefined ? {} : { afterRotation: newest }), liveOffset: prefix, ...(live === undefined ? {} : { liveIno: live.ino }) } };
 }
 
-/** The operator's explicit choice of a fix PR the healed reviewer merges instead of the revert, when the
- *  revert no longer applies (`--with-pr <n>`, or `--clear`). Its `rmd reviewer-heal` verb is not registered
- *  yet: a new CLI-only verb needs a row in the console-parity baseline, the operator's call, so a conflict's
- *  escalation no longer offers it (W1-T14351); it recommends letting the incident close itself. */
+/** An operator fix PR replaces the revert when building the healed tree. */
 export function reviewerHealCommand(rest: readonly string[], statePath: string, clock: Pick<Clock, "iso">,
   out: (line: string) => void, err: (line: string) => void): number {
   const state = loadReviewerHealthState(statePath);
@@ -4130,8 +3727,7 @@ export function reviewerHealCommand(rest: readonly string[], statePath: string, 
 
 let loadedSha: { value: string | null } | undefined;
 
-/** The HEAD of the checkout this module was loaded from: the boot head in the daemon, the tree's sha
- *  in a fresh-tree or healed child. Read once per process; nothing moves a reviewer checkout (W1-T445). */
+/** Read the loaded checkout's HEAD once per process for outcome attribution. */
 export function loadedReviewerCodeSha(read: () => string = () => checkoutHeadSha(fileURLToPath(new URL("../../", import.meta.url)))): string | null {
   if (loadedSha === undefined) {
     try {
@@ -4144,8 +3740,6 @@ export function loadedReviewerCodeSha(read: () => string = () => checkoutHeadSha
   return loadedSha.value;
 }
 
-/** A checkout's HEAD sha read from its git files, spawning nothing: `.git` (a dir, or a worktree's
- *  `gitdir:` pointer file), HEAD, then the ref it names in the worktree or common dir or packed-refs. */
 export function checkoutHeadSha(root: string): string {
   // Each file is read once and its absence classified from the read's own error: no check-then-read.
   const dotGit = join(root, ".git");
@@ -4171,8 +3765,7 @@ export function checkoutHeadSha(root: string): string {
   return line.split(" ")[0]!;
 }
 
-/** A file's text, or undefined when there is no FILE there (absent, or a directory). Any other
- *  failure — permissions, I/O — is thrown: it is not an absence. */
+/** Treat missing paths and directories as absent while propagating other read failures. */
 function readOptional(path: string): string | undefined {
   try {
     return readFileSync(path, "utf8");
@@ -4183,13 +3776,10 @@ function readOptional(path: string): string | undefined {
   }
 }
 
-/** Test seam: forget the memoized loaded sha. */
 export function resetLoadedReviewerCodeSha(): void {
   loadedSha = undefined;
 }
 
-/** The fields a review row adds so its outcome is attributable: the judging code's sha on every
- *  terminal row, and a healed child's incident id. Nothing on any other step. */
 export function reviewerHealthRowFields(step: string, incidentId: string | undefined, codeSha: () => string | null = loadedReviewerCodeSha): Record<string, unknown> {
   if (!(REVIEWER_HEALTH_STEPS as readonly string[]).includes(step) && step !== REVIEWER_SHADOW_VERDICT_STEP) return {};
   const sha = codeSha();
@@ -4197,17 +3787,14 @@ export function reviewerHealthRowFields(step: string, incidentId: string | undef
   return { ...(sha === null ? {} : { reviewer_code_sha: sha }), ...(incident === undefined ? {} : { incident_id: incident }) };
 }
 
-/** A shadow review's step: renamed so no other ledger reader can take it for a real one. */
 export function reviewerShadowStep(step: string, shadow: boolean): string {
   return shadow ? `${REVIEWER_SHADOW_STEP_PREFIX}${step}` : step;
 }
 
-/** The state file beside the ledger. */
 export function reviewerHealthStatePath(stateDir: string): string {
   return join(stateDir, REVIEWER_HEALTH_FILENAME);
 }
 
-/** Read the existing checkpoint as evidence only; never evaluate incidents or select a review route. */
 export function reviewerHealthEvidence(stateDir: string, codeSha: string | null = loadedReviewerCodeSha()) {
   const identity = { observe_only: true as const, reviewer_code_sha: codeSha };
   try {
@@ -4228,7 +3815,6 @@ export function reviewerHealthEvidence(stateDir: string, codeSha: string | null 
   }
 }
 
-/** git in a directory, for the default seams: the hardened leaf, off the event loop. */
 export function gitIn(dir: string): GitText {
   const git = (args: string[]) => hostWorktreeGitAsync(dir, args, { maxBuffer: 256 * 1024 * 1024 });
   return Object.assign(git, { readOrigin: () => git(["config", "--get", "--default", "", "remote.origin.url"]) });

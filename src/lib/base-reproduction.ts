@@ -71,6 +71,25 @@ export function topLevelTapFailures(output: string): TapFailure[] {
   return failures;
 }
 
+export function testsReproducedAcrossJobs(failures: readonly (Failure & { jobId?: string })[]): {
+  test: string; file: string; checks: string[];
+}[] {
+  const observations = new Map<string, { test: string; file: string; jobs: Map<string, string> }>();
+  for (const { name, logTail, jobId } of failures) {
+    if (!jobId) continue;
+    for (const { test, location } of topLevelTapFailures(logTail)) {
+      if (!test || !location) continue;
+      const file = posix.normalize(location.replace(/^file:\/\//, "").replaceAll("\\", "/"));
+      const key = JSON.stringify([test, file]);
+      const observation = observations.get(key) ?? { test, file, jobs: new Map<string, string>() };
+      observation.jobs.set(jobId, name);
+      observations.set(key, observation);
+    }
+  }
+  return [...observations.values()].filter(({ jobs }) => jobs.size >= 2)
+    .map(({ test, file, jobs }) => ({ test, file, checks: [...jobs.values()] }));
+}
+
 /** The text a log tail names its failing files in: each column-0 block's own location, else (an annotation tail
  *  carries no key) that block's own lines; and FLAKE-RETRY-FILES lines. A tail with no `not ok` is read whole. */
 function failingFileEvidence(logTail: string): string[] {

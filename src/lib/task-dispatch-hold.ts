@@ -6,7 +6,7 @@ import { defaultGitRunnerAsync, loadPlanAtRefAsync, type KeepsUnseenDependency }
 import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { ghJsonAsync } from "./github-transport.js";
-import { extractTaskTrailerId, isPlanOnlyFilingPr, resolveReviewTaskId, TASK_ID_SHAPE, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { isPlanOnlyFilingPr, resolveReviewTaskId, reviewTaskTrailerId, TASK_ID_SHAPE, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, type GhReadSteps } from "./open-prs-rest.js";
 
@@ -215,7 +215,7 @@ async function readCatalogedTaskHold(taskId: string | undefined,
 }
 
 /** W1-T14902: THE answer to "which task does this pull request name" — the review lane's own resolver
- *  ({@link resolveReviewTaskId}: an exact trailer wins, a positively identified plan-only filing names no task, else the
+ *  ({@link resolveReviewTaskId}: an applicable trailer wins, a positively identified plan-only filing names no task, else the
  *  task its run branch names), with its untasked classification applied to that id on that head. Every hold lookup
  *  (the review publisher, the fix lane through it, the arm) goes through {@link readPullRequestNamedTaskHold}, which
  *  builds this from one fresh read; nothing hands a hold an id of its own. It carries the head and body it was read
@@ -236,11 +236,11 @@ export interface PullRequestSnapshot {
 }
 
 /** {@link PullRequestTaskSubject} of a pull row already in hand — `{ body, head: { ref, sha } }`, REST's shape. */
-export function pullRequestTaskSubjectOf(pull: unknown, planOnlyFiling = false): PullRequestTaskSubject {
+export function pullRequestTaskSubjectOf(pull: unknown, planOnlyFiling = false, prNumber?: number): PullRequestTaskSubject {
   const row = pull as { body?: unknown; head?: { ref?: unknown; sha?: unknown } } | null | undefined;
   const headRefName = typeof row?.head?.ref === "string" ? row.head.ref : "";
   const body = typeof row?.body === "string" ? row.body : "";
-  const taskId = resolveReviewTaskId(body, headRefName, planOnlyFiling);
+  const taskId = resolveReviewTaskId(body, headRefName, planOnlyFiling, prNumber);
   return { taskId, headRefName, untasked: taskId === undefined || taskId.trim() === "" || usesUntaskedReviewMetadata(taskId, headRefName),
     snapshot: { headSha: typeof row?.head?.sha === "string" ? row.head.sha : undefined, body } };
 }
@@ -331,9 +331,9 @@ export async function resolvePullRequestTaskSubject(prUrl: string | undefined, r
   const target = pullRequestOfUrl(prUrl);
   if (target === undefined) throw new Error(`no pull request in ${JSON.stringify(prUrl)}`);
   const pull = await read(`repos/${target.owner}/${target.repo}/pulls/${target.number}`);
-  const byBranch = pullRequestTaskSubjectOf(pull);
-  if (byBranch.untasked || extractTaskTrailerId(byBranch.snapshot.body) !== undefined) return byBranch;
-  return pullRequestTaskSubjectOf(pull, await planOnlyFiling(prUrl!, { ...target, headSha: byBranch.snapshot.headSha }));
+  const byBranch = pullRequestTaskSubjectOf(pull, false, target.number);
+  if (byBranch.untasked || reviewTaskTrailerId(byBranch.snapshot.body, target.number) !== undefined) return byBranch;
+  return pullRequestTaskSubjectOf(pull, await planOnlyFiling(prUrl!, { ...target, headSha: byBranch.snapshot.headSha }), target.number);
 }
 
 /** A hold reading and the PR snapshot it was judged on (absent when the PR could not be read). */
@@ -357,7 +357,7 @@ export async function readPullRequestNamedTaskHold(prUrl: string | undefined, so
     if (subject.untasked) return { reading: { outcome: "clear" }, snapshot: subject.snapshot };
     const target = pullRequestOfUrl(prUrl)!;
     const named = { ...sources, repository: { owner: target.owner, repo: target.repo }, headRefName: subject.headRefName };
-    const branchOnlyUnminted = extractTaskTrailerId(subject.snapshot.body) === undefined && !TASK_ID_SHAPE.test(subject.taskId ?? "");
+    const branchOnlyUnminted = reviewTaskTrailerId(subject.snapshot.body, target.number) === undefined && !TASK_ID_SHAPE.test(subject.taskId ?? "");
     if (!branchOnlyUnminted) return { reading: await readTaskDispatchHold(subject.taskId, named), snapshot: subject.snapshot };
     const held = await readCatalogedTaskHold(subject.taskId, named);
     return { reading: held.outcome === "absent" ? { outcome: "clear" } : held, snapshot: subject.snapshot };

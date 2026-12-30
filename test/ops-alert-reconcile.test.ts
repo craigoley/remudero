@@ -18,10 +18,10 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { parse as parseYaml } from "yaml";
 
-import { captureFeedback, feedbackDir, listFeedback, stageFeedbackCapture } from "../src/lib/feedback.js";
-import { queuedFeedbackDir, queuedFeedbackLandings } from "../src/lib/feedback-landing.js";
-import { mergeFeedbackRecord } from "../src/lib/feedback-record-merge.js";
-import { DECISION_RELEVANT_LEDGER_STEPS } from "../src/lib/ledger.js";
+import { captureFeedback, feedbackDir, listFeedback, stageFeedbackCapture } from "#src/lib/feedback.js";
+import { queuedFeedbackDir, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
+import { belowFloorRetirementReason, mergeFeedbackRecord, recaptureReason } from "#src/lib/feedback-record-merge.js";
+import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import {
   alertFeedbackId,
   pollAlerts,
@@ -29,8 +29,8 @@ import {
   staleAlertFeedbackIds,
   type OpsPollDeps,
   type RawAlert,
-} from "../src/lib/ops.js";
-import { readLedgerLines } from "../src/lib/status.js";
+} from "#src/lib/ops.js";
+import { readLedgerLines } from "#src/lib/status.js";
 
 const SANDBOX = mkdtempSync(join(tmpdir(), "rmd-ev-reconcile-"));
 after(() => rmSync(SANDBOX, { recursive: true, force: true }));
@@ -256,9 +256,9 @@ describe("ops alert reconciliation below the capture floor", () => {
     const first = await poll(f, [graded(70, "medium")]);
     assert.deepEqual(first.reconciled, [id]);
     assert.equal(queuedRecord(f, id).status, "rejected");
-    assert.equal(queuedRecord(f, id).settled_reason, "below the capture floor");
+    assert.equal(queuedRecord(f, id).settled_reason, "below the capture floor (retirement #1)");
     assert.equal(recordText(feedbackDir(f.root), id), before, "no working-tree write");
-    assert.deepEqual(rowsFor(f.root, "ops.feedback_reconciled", id).map((r) => r.reason), ["below the capture floor"]);
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_reconciled", id).map((r) => r.reason), ["below the capture floor (retirement #1)"]);
 
     const second = await poll(f, [graded(70, "medium")]);
     assert.deepEqual(second.reconciled, [], "a second poll retires nothing");
@@ -296,6 +296,7 @@ describe("ops alert reconciliation below the capture floor", () => {
 
     const fallen = await poll(f, [graded(74, "low")]);
     assert.deepEqual(fallen.reconciled, [id], "a recaptured entry can be retired again");
+    assert.equal(queuedRecord(f, id).settled_reason, belowFloorRetirementReason(2));
   });
 
   it("a capture that exists only in the landing queue is retired and captured again", async () => {
@@ -330,48 +331,137 @@ describe("ops alert reconciliation below the capture floor", () => {
     assert.equal(recordText(queuedFeedbackDir(f.stateRoot), answered), waiting);
   });
 
-  it("a human rejection made after the retirement is not recaptured", async () => {
+  it("W1-T19951 criterion 5: a human rejection is never recaptured or successored", async () => {
     const f = flooredRoot();
     const id = captureAlertEntry(f.root, alert(78));
     await poll(f, [graded(78, "low")]);
     rmSync(queuedFeedbackDir(f.stateRoot), { recursive: true }); // landed, then a human rejected it on their own terms
     const bytes = moveRecordStatus(f.root, id, "rejected");
 
-    await poll(f, [graded(78, "critical")]);
+    assert.deepEqual((await poll(f, [graded(78, "critical")])).feedbackCreated, []);
 
     assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id), []);
     assert.deepEqual(queuedFeedbackLandings(f.stateRoot), []);
     assert.equal(recordText(feedbackDir(f.root), id), bytes);
   });
 
-  it("a landed retirement is captured again as one successor entry, and can retire and return again", async () => {
+  it("W1-T19951 criterion 1: a landed numbered retirement is recaptured in place with no successor filed", async () => {
     const f = flooredRoot();
     const id = captureAlertEntry(f.root, alert(79));
     await poll(f, [graded(79, "low")]);
+    assert.equal(queuedRecord(f, id).settled_reason, belowFloorRetirementReason(1));
+    land(f, id);
+    const landed = recordText(feedbackDir(f.root), id);
+
+    const risen = await poll(f, [graded(79, "critical")]);
+    assert.deepEqual(risen.feedbackCreated, []);
+    assert.equal(queuedRecord(f, id).status, "new");
+    assert.equal(queuedRecord(f, id).settled_reason, recaptureReason(1));
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${id}.yaml`]);
+    assert.equal(recordText(feedbackDir(f.root), id), landed);
+    assert.equal(mergeFeedbackRecord(landed, recordText(queuedFeedbackDir(f.stateRoot), id)).kind, "take-local");
+  });
+
+  it("W1-T19951 criterion 2: the second retirement of a recaptured entry is numbered #2 under the same id", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(84));
+    await poll(f, [graded(84, "low")]);
+    land(f, id);
+    await poll(f, [graded(84, "high")]);
+    land(f, id);
+
+    assert.deepEqual((await poll(f, [graded(84, "low")])).reconciled, [id]);
+    assert.equal(queuedRecord(f, id).status, "rejected");
+    assert.equal(queuedRecord(f, id).settled_reason, belowFloorRetirementReason(2));
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_reconciled", id).map((r) => r.reason), [
+      belowFloorRetirementReason(1), belowFloorRetirementReason(2),
+    ]);
+    land(f, id);
+    assert.deepEqual((await poll(f, [graded(84, "high")])).feedbackCreated, []);
+    assert.equal(queuedRecord(f, id).settled_reason, recaptureReason(2));
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${id}.yaml`]);
+  });
+
+  it("W1-T19951 criterion 3: the in-place recapture row names the entry and carries no successor", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(85));
+    await poll(f, [graded(85, "low")]);
+    land(f, id);
+    await poll(f, [graded(85, "high")]);
+
+    const rows = rowsFor(f.root, "ops.feedback_recaptured", id);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].feedback_id, id);
+    assert.equal(rows[0].reason, recaptureReason(1));
+    assert.ok(!Object.hasOwn(rows[0], "successor_id"));
+  });
+
+  it("W1-T19951 criterion 4: an unnumbered legacy retirement keeps its -risen successor entry", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(86));
+    await poll(f, [graded(86, "low")]);
+    const path = join(queuedFeedbackDir(f.stateRoot), `${id}.yaml`);
+    writeFileSync(path, readFileSync(path, "utf8").replace(belowFloorRetirementReason(1), "below the capture floor"));
     land(f, id);
     const landed = recordText(feedbackDir(f.root), id);
     const successor = `${id}-risen-1`;
 
-    const risen = await poll(f, [graded(79, "critical")]);
+    const risen = await poll(f, [graded(86, "critical")]);
     assert.deepEqual(risen.feedbackCreated.map((e) => e.id), [successor]);
     assert.equal(queuedRecord(f, successor).status, "new");
-    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${successor}.yaml`], "nothing moves backward");
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${successor}.yaml`]);
     assert.equal(recordText(feedbackDir(f.root), id), landed);
     assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id).map((r) => r.successor_id), [successor]);
-
-    const again = await poll(f, [graded(79, "critical")]);
-    assert.deepEqual([again.feedbackCreated, again.reconciled], [[], []], "exactly once");
-
-    assert.deepEqual((await poll(f, [graded(79, "low")])).reconciled, [successor]);
+    assert.deepEqual((await poll(f, [graded(86, "critical")])).feedbackCreated, []);
+    assert.deepEqual((await poll(f, [graded(86, "low")])).reconciled, [successor]);
     land(f, successor);
-    const second = await poll(f, [graded(79, "high")]);
-    assert.deepEqual(second.feedbackCreated.map((e) => e.id), [`${id}-risen-2`]);
+    assert.deepEqual((await poll(f, [graded(86, "high")])).feedbackCreated, []);
+    assert.equal(queuedRecord(f, successor).settled_reason, recaptureReason(1));
+  });
+
+  it("W1-T19951 criterion 6: a rise is recaptured once across repeated polls", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(87));
+    await poll(f, [graded(87, "low")]);
+    land(f, id);
+    await poll(f, [graded(87, "high")]);
+    const queued = recordText(queuedFeedbackDir(f.stateRoot), id);
+
+    for (let n = 0; n < 3; n++) {
+      const again = await poll(f, [graded(87, "high")]);
+      assert.deepEqual([again.feedbackCreated, again.reconciled], [[], []]);
+      assert.equal(recordText(queuedFeedbackDir(f.stateRoot), id), queued);
+    }
+    assert.equal(queuedRecord(f, id).settled_reason, recaptureReason(1));
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id).length, 1, "exactly once while queued");
+    land(f, id);
+    await poll(f, [graded(87, "high")]);
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id).length, 1, "exactly once after landing");
+  });
+
+  it("a landed recapture waiting for checkout sync is not repeated by inline polls", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(88));
+    await poll(f, [graded(88, "low")]);
+    land(f, id);
+    const landed = recordText(feedbackDir(f.root), id);
+    const inline = deps(f.root, [graded(88, "high")], [], []) as unknown as OpsPollDeps;
+
+    for (let n = 0; n < 3; n++) {
+      const result = await pollAlerts(OWNER, REPO, { ...inline, readLedger: readLedgerLines });
+      assert.deepEqual(result.feedbackCreated, []);
+    }
+    assert.equal(recordText(feedbackDir(f.root), id), landed);
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id).length, 1);
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id)[0].reason, recaptureReason(1));
   });
 
   it("a move back to new that the landed retirement overtook is replaced by a successor", async () => {
     const f = flooredRoot();
     const id = captureAlertEntry(f.root, alert(83));
     await poll(f, [graded(83, "low")]);
+    const path = join(queuedFeedbackDir(f.stateRoot), `${id}.yaml`);
+    writeFileSync(path, readFileSync(path, "utf8").replace(belowFloorRetirementReason(1), "below the capture floor"));
     const retired = recordText(queuedFeedbackDir(f.stateRoot), id);
     await poll(f, [graded(83, "critical")]); // moved back in the queue, then the open retirement PR merged
     writeFileSync(join(feedbackDir(f.root), `${id}.yaml`), retired);

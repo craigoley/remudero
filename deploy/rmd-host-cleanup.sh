@@ -100,7 +100,7 @@
 #   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
 #                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297).
 #                               The same window removes leftover .claude.json.tmp.* files directly
-#                               under the store root (W1-T16391).
+#                               under either fleet store root (W1-T16391, W1-T19914).
 #   RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT  W1-T15017: when set, the fleet's Claude transcripts are ARCHIVED
 #                               there instead of deleted (unset = the deletion above). Refused, with nothing moved,
 #                               when its disk is the state disk, the scratch disk, or a store's own disk. Each
@@ -4059,9 +4059,15 @@ sweep_claude_fleet_transcripts() {
 CLAUDE_FLEET_CONTAINER_STORE=/home/node/.claude/fleet-auth/claude
 sweep_claude_fleet_store_temps() {
   local summary_class=claude-fleet-store-temps summary_path=""
-  local store="${CLAUDE_FLEET_STORE%/}" real f name identity idle bytes window temps=()
+  local store="${1%/}" label="$2" real f name identity idle bytes window temps=()
   [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
   [ -d "$store" ] && [ ! -L "$store" ] || return 0
+  if [ "$label" = older ]; then
+    local active older
+    active="$(container_path_identity "$CLAUDE_FLEET_STORE" 2>/dev/null)" || active=""
+    older="$(container_path_identity "$store" 2>/dev/null)" || older=""
+    if [ -n "$older" ] && [ "$older" = "$active" ]; then return 0; fi
+  fi
   while IFS= read -r -d '' f; do temps+=("$f"); done \
     < <($FIND_CMD -P "$store" -xdev -maxdepth 1 -type f -name '.claude.json.tmp.*' -print0 2>/dev/null)
   [ "${#temps[@]}" -gt 0 ] || return 0
@@ -4076,7 +4082,7 @@ sweep_claude_fleet_store_temps() {
     summary_path="$f"; name="${f##*/}"
     identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
     case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
-    if is_open "$f" || is_open "$real/$name" || is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; then
+    if is_open "$f" || is_open "$real/$name" || { [ "$label" = active ] && is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; }; then
       log "KEEP $f: held open by a process"; continue
     fi
     idle="$($FIND_CMD -P "$f" -maxdepth 0 -mmin "+$window" -cmin "+$window" -print 2>/dev/null)" ||
@@ -4557,7 +4563,10 @@ if [ "$ONLY_TMP" != 1 ]; then
   sweep_codex_sessions
   # Its own class and reclaim-total line, timed inside this window: the phase list is pinned elsewhere.
   sweep_claude_fleet_transcripts
-  sweep_claude_fleet_store_temps
+  sweep_claude_fleet_store_temps "$CLAUDE_FLEET_STORE" active
+  if [ -n "$CLAUDE_FLEET_OLDER_STORE" ]; then
+    sweep_claude_fleet_store_temps "$CLAUDE_FLEET_OLDER_STORE" older
+  fi
   phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"

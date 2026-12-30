@@ -1927,7 +1927,7 @@ function introducedTaskIdsFromPlanPaths(paths: readonly string[]): string[] {
 }
 
 /**
- * Task identity shared by direct review and the board: exact trailer wins; a positive plan-only filing is
+ * Task identity shared by direct review and the board: an applicable trailer wins; a positive plan-only filing is
  * unattributed; else the run branch.
  */
 export { resolveReviewTaskId };
@@ -1940,7 +1940,7 @@ export { PR_PENDING_PLACEHOLDER, usesUntaskedReviewMetadata };
  * Why: docs/forensics/tick-read-worker.md#resolveopenprtaskid
  */
 function resolveOpenPrTaskId(pr: RawOpenPr, planOnlyFiling: boolean): string | undefined {
-  return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling);
+  return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling, pr.number);
 }
 
 /** W1-T15880: a taskless or `unfiled` PR reads its `PR-<n>` rows, never rows keyed by the shared sentinel. */

@@ -306,6 +306,7 @@ export function reclaimStaleLock<Holder>(
  *  holder type (`InflightLockInfo`, `DrainLockInfo`, ...) structurally satisfies. */
 export interface HolderIdentity {
   pid: number;
+  run_id?: string;
   /** `os.hostname()` of the process that wrote the lock, when the holder shape records one.
    *  Absent ⇒ the host check below is skipped (pre-W1-T368 behaviour). */
   host?: string;
@@ -335,6 +336,29 @@ export interface IsHolderStaleOpts {
  *  resolution, while `startedAt` carries milliseconds. */
 const STALE_START_TOLERANCE_MS = 2000;
 
+const OPERATOR_ORPHAN_LOCK_MS = 6 * 60 * 60_000;
+
+/** Only an old operator adopted by init with no children is abandoned; failed probes keep it live. */
+function isOperatorOrphan(held: HolderIdentity): boolean {
+  if (typeof held.run_id !== "string" || !held.run_id.startsWith("OPERATOR-") || held.startedAt === undefined || process.platform !== "linux") return false;
+  const ageMs = systemClock.now() - Date.parse(held.startedAt);
+  if (!(ageMs > OPERATOR_ORPHAN_LOCK_MS) || !Number.isSafeInteger(held.pid) || held.pid <= 1) return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${held.pid}/stat`, "utf8");
+    if (parseProcStartTicks(held.pid, stat) === undefined) return false;
+    // PPid is field 4, after the parenthesised comm and the state. comm may itself contain ')'.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    if (fields[1] !== "1") return false;
+    const tasks = fs.readdirSync(`/proc/${held.pid}/task`);
+    if (!tasks.includes(String(held.pid)) || !tasks.every((tid) => /^[1-9]\d*$/.test(tid))) return false;
+    // Children belong to the thread that spawned them, so checking only the leader is insufficient.
+    return tasks.every((tid) => fs.readFileSync(`/proc/${held.pid}/task/${tid}/children`, "utf8").trim() === "");
+  } catch (error) {
+    console.error(`[isHolderStale] keeping operator ${held.run_id} pid ${held.pid} live: orphan probe unreadable: ${String(error)}`);
+    return false;
+  }
+}
+
 /** True when `host` is shaped like a Docker container id (12 or 64 lowercase hex chars) — the
  *  same shape `os.hostname()` returns inside a container. Guards rung 1 below from treating an
  *  arbitrary or human-named host as "an earlier boot of this cell" merely because this process
@@ -350,7 +374,7 @@ function looksLikeContainerId(host: string): boolean {
 /**
  * Is `held` stale — safe to reclaim, sweep, or treat as not-running — or a genuinely live
  * holder? The one predicate every {@link reclaimStaleLock} caller and `deriveStatus`'s own
- * inflight-lock check share, checked in three rungs, each answering what it can and deferring
+ * inflight-lock check share, each rung answering what it can and deferring
  * what it can't rather than guessing: (1) Host — a `held.host` naming a different host is never
  * stale, since a pid means nothing off the host that assigned it, UNLESS this process is
  * containerized and `held.host` is shaped like a container id, in which case it names an earlier
@@ -359,7 +383,8 @@ function looksLikeContainerId(host: string): boolean {
  * boot's pid namespace. (3) Pid — dead ⇒ stale; alive ⇒ an actual start time later than
  * `held.startedAt` means the pid number was reused by a different process. Rung order is
  * load-bearing (W1-T396): a foreign pid must never fall through to rungs 2/3, which reason only
- * about this host's own process table.
+ * about this host's own process table. (4) Operator orphan — older than six hours, adopted by
+ * init (parent 1 in this pid namespace), and no children in any thread. Unreadable /proc keeps it live.
  * FALSIFIER: test/lock-holder-identity.test.ts, test/stale-lock-host-ordering.test.ts,
  * test/a-lock-whose-container-is-gone-is-reclaimed-not-waited-on.test.ts, test/drain-lock-restart-reclaim.test.ts.
  */
@@ -401,7 +426,7 @@ export function isHolderStale(held: HolderIdentity, opts: IsHolderStaleOpts): bo
     }
   }
 
-  return false;
+  return isOperatorOrphan(held);
 }
 
 /** The syscalls {@link defaultGetProcessStartTime} makes, injectable so a test can drive its

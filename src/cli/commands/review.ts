@@ -2,7 +2,7 @@ import { logText } from "../../lib/log-text.js";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { findTaskInCatalogs, catalogTaskContract, type TaskLookupOptions, type TaskLookupResult } from "../../lib/task-lookup.js";
-import { TASK_ID_SHAPE } from "../../lib/untasked-review.js";
+import { reviewTaskTrailerId, TASK_ID_SHAPE } from "../../lib/untasked-review.js";
 import type { WorkerStreamEvent } from "../../lib/worker.js";
 import type { GhApiFetcher } from "../../lib/open-prs-rest.js";
 import { type WorkerStateSensor, type ReviewRunResult, type MaterializationErrorClass, type MaterializationFailure, type CensusChildResult } from "./run-task-verb.js";
@@ -116,7 +116,7 @@ import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.
 import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
 import { asOwnerRepoUnresolvable } from "../../lib/owner-repo.js";
 import { flagValue } from "../../lib/cli-args.js";
-import { resolveReviewTarget, reviewTaskIdFromBody, reviewPrNumber, reviewViewArgs } from "../../lib/report-commands.js";
+import { resolveReviewTarget, reviewPrNumber, reviewViewArgs } from "../../lib/report-commands.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { UNTASKED_REVIEW_BUDGET_USD, isPlanOnlyFilingPr, resolveReviewTaskId, reviewStateFromRollup, reviewStatusHistoryFromRest, usesUntaskedReviewMetadata } from "../../lib/tick-read-worker.js";
 import { freshPullRowRead, resolvePullRequestTaskSubject, type PullRequestTaskSubject } from "../../lib/task-dispatch-hold.js";
@@ -4921,6 +4921,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     body,
     view.headRefName,
     reviewPlanOnlyFiling,
+    view.number,
   );
   let reviewKey = reviewLedgerKeyFor(taskId, view.number);
   // W1-T10269: a shadow review publishes nothing and its rows are renamed; every terminal row names the judging code's sha.
@@ -5039,7 +5040,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   let publicTaskAbsent = false;
   let opsRecord: Extract<TaskLookupResult, { outcome: "found" }> | undefined;
   // W1-T2846: a fleet PR can lose its trailer while retaining the task-bearing run branch.
-  if (taskId && !reviewTaskIdFromBody(body)) body = `Remudero-Task: ${taskId}`;
+  if (taskId && !reviewTaskTrailerId(body, view.number)) body = `Remudero-Task: ${taskId}`;
   const headCriteriaStartedAt = systemClock.now();
   const [recordHeadSuccess, recordHeadFailure] = startPhaseHandlers<Awaited<ReturnType<typeof resolvePlanCriteriaAtHeadAsync>>>(
     "head_criteria", headCriteriaStartedAt, ledgerPath, reviewKey,
@@ -5138,7 +5139,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       source = contract.source ?? source;
       headTaskResolved = true;
     }
-    if (found.outcome === "absent" && !reviewTaskIdFromBody(reportBody) && !TASK_ID_SHAPE.test(taskId) &&
+    if (found.outcome === "absent" && !reviewTaskTrailerId(reportBody, view.number) && !TASK_ID_SHAPE.test(taskId) &&
         !usesUntaskedReviewMetadata(taskId, view.headRefName)) {
       const branchTaskId = taskId;
       taskId = undefined;

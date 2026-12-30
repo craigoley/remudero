@@ -638,7 +638,7 @@ export const CI_FRICTION_PAYBACK_MS = 90 * 24 * 3_600_000;
 export function ciFrictionPaybackMinutes(rounds: readonly CiFrictionRound[], gateFireRates: GateFireRateReport | undefined, nowMs: number,
   records: readonly LedgerRecord[] = []): Record<string, number> {
   const undated = new Set(gateFireRates?.status === "measured"
-    ? gateFireRates.gates.filter(gatePricesRedRuns).map((g) => ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(g.gate) })) : []);
+    ? pricedGates(gateFireRates.gates).map((g) => ciFrictionCauseKey({ kind: "check", name: ciCheckFamily(g.gate) })) : []);
   const cost = new Map<string, { lost: number; recent: number }>();
   for (const r of rounds) {
     const key = ciFrictionCauseKey(r.cause);
@@ -725,9 +725,16 @@ export function ciFrictionClassSplit(prices: readonly CiFrictionCausePrice[]): {
     dominantShare: dominantClass === undefined ? 0 : perClassMinutes[dominantClass] / totalMinutes };
 }
 
-/** A gate prices friction only on red runs that cost minutes; {@link priceCiFrictionCauses} and
- *  {@link ciFrictionGatePricedPrs} share this rule so a PR is never charged by one and missed by the other. */
+/** A gate prices friction only on red runs that cost minutes. {@link priceCiFrictionCauses} and
+ *  {@link ciFrictionGatePricedPrs} share {@link pricedGates} so a PR is never charged by one and missed by the other. */
 const gatePricesRedRuns = (g: GateFireRate): g is GateFireRate & { redMinutes: number } => g.redMinutes !== undefined && g.redMinutes > 0;
+
+/** The gates a report prices. An aggregator is red because a producer was, so it is left out once a producer is priced. */
+function pricedGates(gates: readonly GateFireRate[]): Array<GateFireRate & { redMinutes: number }> {
+  const red = gates.filter(gatePricesRedRuns);
+  const producers = red.filter((g) => !CI_AGGREGATOR_FAMILIES.has(ciCheckFamily(g.gate)));
+  return producers.length > 0 ? producers : red;
+}
 
 function namedRedPrs(gate: GateFireRate): readonly number[] | undefined {
   const named = gate.redPrNumbers;
@@ -742,8 +749,7 @@ export function ciFrictionGatePricedPrs(report: GateFireRateReport | undefined):
   const prs = new Set<number>();
   const unnamed: string[] = [];
   if (report?.status !== "measured") return { prs, unnamed };
-  for (const g of report.gates) {
-    if (!gatePricesRedRuns(g)) continue;
+  for (const g of pricedGates(report.gates)) {
     const named = namedRedPrs(g);
     if (named !== undefined) {
       for (const pr of named) prs.add(pr);
@@ -776,8 +782,7 @@ export function priceCiFrictionCauses(
     // behind any of them. Matrix legs of one check are one cause (ciCheckFamily), as on the ci-log path. A report written
     // before `redMinutes` existed prices nothing rather than mistaking total runtime for friction.
     const families = new Map<string, { minutes: number; redRuns: number; redPrs: number }>();
-    for (const g of gateFireRates.gates) {
-      if (!gatePricesRedRuns(g)) continue;
+    for (const g of pricedGates(gateFireRates.gates)) {
       const family = families.get(ciCheckFamily(g.gate)) ?? { minutes: 0, redRuns: 0, redPrs: 0 };
       family.minutes += g.redMinutes;
       family.redRuns += g.redRuns;
@@ -1322,8 +1327,9 @@ function ciLogCauses(r: LedgerRecord, redByHead: ReadonlyMap<string, string[]>, 
   return [...byName].map(([name, checks]) => ({ cause: { kind: "check", name }, checks }));
 }
 
-/** W1-T9056: checks red only because a producer check was — never a cause of their own when one names it. */
-const CI_AGGREGATOR_FAMILIES: ReadonlySet<string> = new Set(["coverage-ratchet", "ci-required", "ci-gate"]);
+/** W1-T9056: checks red only because a producer check was — never a cause of their own when one names it.
+ *  These are the names checks report, not job ids: ci.yml's job `ci-required` reports as `ci`. */
+const CI_AGGREGATOR_FAMILIES: ReadonlySet<string> = new Set(["coverage-ratchet", "ci", "test-slow", "ci-gate"]);
 /** A signature that is exactly a failing test file's path (what {@link testRunnerFailureSignature} returns for one). */
 const CI_TEST_FILE_SIGNATURE = /^test\/[\w./-]+\.test\.[mc]?[jt]s$/;
 
