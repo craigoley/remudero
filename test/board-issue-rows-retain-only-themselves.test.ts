@@ -8,20 +8,24 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { boardClosedCollectionPath, createBoardSnapshotCache, writeSnapshotFileAsync } from "#src/lib/board-snapshot-cache.js";
 
-test("W1-T9766: dropping the issue rows frees only their own bytes", { timeout: 180_000 }, (t) => {
+test("W1-T9766: dropping the issue rows frees only their own bytes", { timeout: 600_000 }, (t) => {
   const scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}board-issue-retention-`));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
   const script = join(REPO_ROOT, "scripts/daemon-heap-census.mts");
   function reading(channel: string) {
-    const child = spawnSync(process.execPath, ["--expose-gc", "--import", "tsx", script,
+    // The flags the census gives its own measuring children. Coverage is blanked: it changes what V8 keeps on its heap.
+    const child = spawnSync(process.execPath, ["--expose-gc", "--import", "tsx",
+      "--no-concurrent-sparkplug", "--no-concurrent-recompilation", script,
       "--out", join(scratch, "out"), "--synthetic", join(scratch, "corpus"),
       "--rotations", "0", "--live-rows", "0", "--closed-prs", "12000", "--issues", "600",
-      "--only", channel], { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
-    assert.equal(child.status, 0, child.stderr);
+      "--only", channel], { cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, NODE_V8_COVERAGE: "" } });
+    assert.equal(child.status, 0, `signal=${child.signal} error=${child.error?.message}\n${child.stderr}`);
     const line = child.stdout.split("\n").find((row) => row.startsWith("CENSUS-READING "));
     assert.ok(line, child.stdout);
     const result = JSON.parse(line.slice("CENSUS-READING ".length));
     assert.equal(result.error, undefined);
+    t.diagnostic(child.stderr.split("\n").filter((row) => row.startsWith("[census] ")).join("; "));
     return result as { entries: number; retained_bytes: number };
   }
   const closed = reading("board snapshot cache, closed PR rows with bodies (rows().closed)");

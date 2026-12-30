@@ -40,9 +40,9 @@ if (!gc) {
   console.error("daemon-heap-census: run with node --expose-gc --import tsx (it measures retained heap by collecting)");
   process.exit(2);
 }
-// heapUsed includes unswept dead rows until concurrent sweeping finishes. Offline collections must finish that work
-// before sampling; otherwise the temporary loader's closed rows can be charged to the independent issue map.
-setFlagsFromString("--no-concurrent-sweeping");
+// V8 drops the bytecode of functions that have not run for a few collections. With run-task.ts loaded that can fall
+// between the held and the dropped reading, and would be charged to the holder.
+setFlagsFromString("--no-flush-bytecode");
 const out = flag("--out");
 const synthetic = flag("--synthetic");
 const stateCopy = flag("--state");
@@ -258,6 +258,47 @@ function mapByteCalibration(samples: readonly MapHeapReading[], sha: string, dat
   return { per_entry_bytes: ratio, entries, spread, census_sha: sha.slice(0, 12), census_date: date };
 }
 
+const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+/** Collect until the heap stops moving, so work still finishing in the background is in no holder's reading. */
+async function collectUntilSteady(): Promise<void> {
+  let last = Number.POSITIVE_INFINITY;
+  for (let round = 0, steady = 0; round < 20 && steady < 2; round++) {
+    await pause(25);
+    gc!();
+    const used = process.memoryUsage().heapUsed;
+    steady = Math.abs(used - last) < 64 * 1024 ? steady + 1 : 0;
+    last = used;
+  }
+}
+
+type BoardChannel = "closed" | "issues";
+
+/** One channel's rows from a one-shot loader, and weak references to the other channel's map and first row. Its own
+ *  synchronous frame, so that no async frame keeps a stale reference to the rows that are not measured. */
+function loadBoardChannel(channel: BoardChannel): { value: unknown; entries: number; others: WeakRef<object>[] } {
+  const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
+  const { closed, issues } = cache.rows!();
+  if (!cache.release!()) throw new Error("census cache still owns pending writes");
+  const [value, other] = channel === "closed" ? [closed, issues] : [issues, closed];
+  const first = other?.values().next().value;
+  return { value, entries: value?.size ?? 0, others: [other, first].filter((held) => held !== undefined).map((held) => new WeakRef<object>(held)) };
+}
+const collected = (refs: readonly WeakRef<object>[]): boolean => refs.every((ref) => ref.deref() === undefined);
+
+/** Hold one channel's rows and wait until the other channel's are collected. The wait is bounded and changes nothing
+ *  that is reachable: rows the held channel really pins outlive it, and are then counted in its reading. */
+async function holdBoardChannel(channel: BoardChannel): Promise<{ value: unknown; entries: number }> {
+  const loaded = loadBoardChannel(channel);
+  let rounds = 0;
+  for (; rounds < 60 && !collected(loaded.others); rounds++) {
+    await pause(50);
+    gc!();
+  }
+  log(`${channel} rows held: the other channel's rows ${collected(loaded.others) ? "were collected" : "are STILL REACHABLE"} after ${rounds} collections`);
+  return { value: loaded.value, entries: loaded.entries };
+}
+
 let creditMemoKeep: unknown;
 const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
   {
@@ -312,23 +353,12 @@ const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
   {
     name: "board snapshot cache, closed PR rows with bodies (rows().closed)", holder: "board-snapshot.closed", calibrationKey: "board.closed-pr",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts", "src/lib/status.ts"],
-    build: () => {
-      const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
-      const closed = cache.rows!().closed;
-      if (!cache.release!()) throw new Error("census cache still owns pending writes");
-      return { value: closed, entries: closed?.size ?? 0 };
-    },
+    build: () => holdBoardChannel("closed"),
   },
   {
-    // The one-shot loader owns both channels; release its references before measuring either extracted map.
     name: "board snapshot cache, issue rows (rows().issues)", holder: "board-snapshot.issues",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts"],
-    build: () => {
-      const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
-      const issues = cache.rows!().issues;
-      if (!cache.release!()) throw new Error("census cache still owns pending writes");
-      return { value: issues, entries: issues?.size ?? 0 };
-    },
+    build: () => holdBoardChannel("issues"),
   },
   {
     name: "gateway closed-PR seed (closedSeed() copy held by buildBatchedGithub's knownBoardPrs)", holder: "gateway.known-board-prs (not on the row)",
@@ -362,11 +392,13 @@ const only = flag("--only");
 if (only !== undefined) {
   const spec = specs.find((candidate) => candidate.name === only);
   if (!spec) throw new Error(`no census holder named ${only}`);
-  const [reading] = await census.measureHeapHolders([spec], { collect: () => gc(), heapUsed: () => process.memoryUsage().heapUsed, log });
+  const [reading] = await census.measureHeapHolders([spec], { collect: collectUntilSteady, heapUsed: () => process.memoryUsage().heapUsed, log });
   process.stdout.write(`CENSUS-READING ${JSON.stringify(reading)}\n`);
   process.exit(0);
 }
-const childArgs = (name: string): string[] => [...process.execArgv, fileURLToPath(import.meta.url), ...args.filter((arg) => arg !== "--write-calibration" && arg !== "--snapshot"), "--only", name];
+// A compile job still running on another thread keeps the objects it was given alive, and can hang process.exit
+// (NODE_EXIT_DEADLOCK_WORKAROUND_ARGS in scripts/test-tier-manifest.mjs), so a measuring child compiles on its own thread.
+const childArgs = (name: string): string[] => [...process.execArgv, "--no-concurrent-sparkplug", "--no-concurrent-recompilation", fileURLToPath(import.meta.url), ...args.filter((arg) => arg !== "--write-calibration" && arg !== "--snapshot"), "--only", name];
 for (const spec of specs) {
   if (spec.measure) continue;
   const name = spec.name;
