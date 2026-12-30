@@ -289,7 +289,7 @@ function failedStaticGateFixture() {
   `);
   f.git('add', '.'); f.git('commit', '-m', 'test: failed admitted static gate');
   const exitCode = mod.main([], { root: f.root });
-  return { exitCode, receipt: f.receipt() };
+  return { root: f.root, exitCode, receipt: f.receipt() };
 }
 
 test('the failed static gate case runs clear of an inherited slot marker (W1-T11623)', (t) => {
@@ -318,6 +318,21 @@ test('author static admission takes no suite slot for a failed static gate (W1-T
     assert.equal(receipt.testSlot, undefined);
     assert.equal(receipt.suiteQueue.outcome, 'cancelled');
   });
+});
+
+test("W1-T11618: an inherited slot marker cannot reach the failed-static fixture", (t) => {
+  const sentinel = JSON.stringify({ path: join(fixtureSlotDir, `unowned-${process.pid}`) });
+  withoutInheritedTestSlotContext(t, () => {
+    const isolated = failedStaticGateFixture();
+    assert.equal(isolated.receipt.steps[1].exitCode, 7);
+
+    process.env.RMD_TEST_SLOT_PARENT = sentinel;
+    const unisolated = failedStaticGateFixture();
+    const staticStep = unisolated.receipt.steps[1];
+    assert.equal(staticStep.exitCode, 1);
+    assert.match(readFileSync(join(unisolated.root, staticStep.diagnostics.stderr), 'utf8'),
+      /AssertionError.*failed static work never held a suite slot/);
+  }, sentinel);
 });
 
 test('author preflight refuses shared bare configuration before a real split-config migration can poison sibling worktrees', (t) => {
@@ -441,7 +456,7 @@ test('author preflight refuses a real shallow boundary before selection or expen
   assert.equal(f.git('rev-parse', '--is-shallow-repository'), 'false');
   assert.equal(mod.main(['--dry-run'], { root: f.root, select }), 0);
   assert.equal(selections, 1, 'positive control: complete history actually reaches selection');
-  assert.equal(f.receipt().selection, 'full-fallback');
+  assert.equal(f.receipt().selection, 'bounded-fallback');
   assert.deepEqual(f.receipt().gitHistory, { state: 'complete' });
   assert.equal(f.git('rev-parse', 'HEAD'), head);
 });
@@ -524,9 +539,10 @@ test('author preflight full fallback for unmodelled configuration selects every 
   f.git('add', '.'); f.git('commit', '-m', 'test: change dependency inputs');
   // W1-T9953: the changed leaf test runs; the unrelated suite is CI's full run, and the verdict is never green.
   assert.equal(mod.main([], { root: f.root }), 3);
-  assert.equal(f.receipt().selectedArm, 'full-fallback');
+  assert.equal(f.receipt().selectedArm, 'bounded-fallback');
   assert.equal(f.receipt().verdict, 'over-capacity');
-  assert.deepEqual(f.receipt().suites, ['test/leaf.test.ts', 'test/other.test.ts']);
+  // W1-T12507: the bounded set names the changed test; the suite nothing reaches is never listed, only counted for CI.
+  assert.deepEqual(f.receipt().suites, ['test/leaf.test.ts']);
   assert.deepEqual(f.receipt().partial.setAside, ['package-lock.json']);
   assert.deepEqual(f.receipt().partial.ran, ['test/leaf.test.ts']);
   assert.equal(f.receipt().partial.leftToCi, 1);
@@ -604,8 +620,9 @@ test('author preflight dry run never claims tests passed and empty selection fal
   assert.equal(mod.main(['--dry-run'], { root: f.root, select: () => ({ fullRun: false, suites: [], reasons: [] }) }), 0);
   assert.equal(f.receipt().verdict, 'not-run');
   assert.deepEqual(f.receipt().steps, []);
-  assert.equal(f.receipt().selection, 'full-fallback');
-  assert.equal(f.receipt().suites.length, 2);
+  assert.equal(f.receipt().selection, 'bounded-fallback');
+  // W1-T12507: an empty floor sets nothing aside, so the bounded set is the changed test alone.
+  assert.deepEqual(f.receipt().suites, ['test/leaf.test.ts']);
   assert.match(f.receipt().reasons[0], /zero-test green/);
 });
 
@@ -822,11 +839,14 @@ test('preflight-author runs the narrow selection and its receipt records both th
   assert.equal(f.receipt().selection, 'affected-floor');
   assert.equal(f.receipt().narrowSize, null);
   assert.equal(f.receipt().floorSize, f.receipt().suites.length);
-  // A full-run trigger still selects every suite, with no floor or narrow size.
+  const floor: string[] = f.receipt().suites;
+  // A full-run trigger is bounded (W1-T12507), with no floor or narrow size: the changed test and the modelled
+  // rest's floor run, and the suite nothing reaches is left to CI rather than listed.
   writeFileSync(join(f.root, 'package.json'), '{}\n');
   f.git('add', '.'); f.git('commit', '-m', 'test: unmodelled input');
   assert.equal(mod.main(['--dry-run'], { root: f.root }), 0);
-  assert.equal(f.receipt().selection, 'full-fallback');
+  assert.equal(f.receipt().selection, 'bounded-fallback');
   assert.deepEqual([f.receipt().floorSize, f.receipt().narrowSize], [null, null]);
-  assert.equal(f.receipt().suites.length, 4);
+  assert.deepEqual([...f.receipt().suites].sort(), [...floor].sort());
+  assert.ok(!f.receipt().suites.includes('test/other.test.ts'), 'the unreached suite is CI\'s');
 });

@@ -138,7 +138,7 @@ test("W1-T9871: a test under test/fixtures is still excluded", () => {
   }
 });
 
-test("W1-T9871: the census inspects exactly the tracked test suites outside test/fixtures", () => {
+test("W1-T9871: the census inspects the working-tree test suites outside test/fixtures", () => {
   assert.ok(countFixtureCopies(REPO_ROOT).gitInitSites > 0, "the real checkout passes the census's completeness guard");
   const repo = gitRepo({ kind: "census-completeness" });
   try {
@@ -149,7 +149,7 @@ test("W1-T9871: the census inspects exactly the tracked test suites outside test
     repo.git("add", ".");
     assert.equal(countFixtureCopies(repo.dir).gitInitSites, 2, "all tracked suites, excluding fixtures and the census itself");
     rmSync(join(repo.dir, "test", "x", "y.test.ts"));
-    assert.throws(() => countFixtureCopies(repo.dir), /complete tracked test suite population/);
+    assert.equal(countFixtureCopies(repo.dir).gitInitSites, 1, "a suite deleted from disk but still indexed is not counted");
     rmSync(join(repo.dir, "test", "top.test.ts"));
     assert.throws(() => countFixtureCopies(repo.dir), /must inspect at least one test suite/);
   } finally {

@@ -173,20 +173,45 @@ test("native cache creation is private and repeated preparation preserves the na
   });
 });
 
+function assertUnsafeAncestorRefusals(home: string) {
+  const parent = join(home, ".cache"); mkdirSync(parent); chmodSync(parent, 0o777);
+  assert.throws(() => prepareWorkerNativeCache(home), /untrusted directory/);
+  assert.equal(lstatSync(parent).mode & 0o7777, 0o777);
+  assert.equal(existsSync(join(parent, "remudero")), false);
+  chmodSync(parent, 0o700);
+  const root = join(parent, "remudero", "swc-native");
+  mkdirSync(join(parent, "remudero"), { mode: 0o700 });
+  mkdirSync(root, { mode: 0o755 });
+  chmodSync(root, 0o755);
+  assert.throws(() => prepareWorkerNativeCache(home), /private to its writer/);
+  assert.equal(lstatSync(root).mode & 0o7777, 0o755);
+  chmodSync(root, 0o500);
+  assert.throws(() => prepareWorkerNativeCache(home), /private to its writer/);
+  assert.equal(lstatSync(root).mode & 0o7777, 0o500);
+}
+
 test("native cache refuses unsafe ancestors and existing public namespaces without changing their modes", posix, () => {
-  cacheFixture(home => {
-    const parent = join(home, ".cache"); mkdirSync(parent); chmodSync(parent, 0o777);
-    assert.throws(() => prepareWorkerNativeCache(home), /untrusted directory/);
-    assert.equal(lstatSync(parent).mode & 0o7777, 0o777);
-    assert.equal(existsSync(join(parent, "remudero")), false);
-    chmodSync(parent, 0o700);
-    const root = join(parent, "remudero", "swc-native"); mkdirSync(root, { recursive: true }); chmodSync(root, 0o755);
-    assert.throws(() => prepareWorkerNativeCache(home), /private to its writer/);
-    assert.equal(lstatSync(root).mode & 0o7777, 0o755);
-    chmodSync(root, 0o500);
-    assert.throws(() => prepareWorkerNativeCache(home), /private to its writer/);
-    assert.equal(lstatSync(root).mode & 0o7777, 0o500);
-  });
+  cacheFixture(assertUnsafeAncestorRefusals);
+});
+
+test("native cache unsafe-ancestor refusals hold under umask 0002 and 0022", posix, () => {
+  for (const mask of [0o002, 0o022]) {
+    const prior = process.umask(mask);
+    try {
+      const directory = mkdtempSync(join(tmpdir(), "rmd-native-cache-umask-"));
+      try {
+        const probe = join(directory, "probe");
+        mkdirSync(probe);
+        assert.equal(lstatSync(probe).mode & 0o777, 0o777 & ~mask);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+
+      cacheFixture(assertUnsafeAncestorRefusals);
+    } finally {
+      process.umask(prior);
+    }
+  }
 });
 
 test("native cache rejects symlink and foreign-owner ancestors before granting a writable directory", posix, () => {
