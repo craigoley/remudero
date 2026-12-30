@@ -19,7 +19,8 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { isMainModule } from "./lib/argv.mjs";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 
@@ -212,8 +213,83 @@ function excludedRanges(text) {
   return ranges;
 }
 
+/** Resolve namespace prefixes by lexical binding, never by the spelling of the object. */
+function namespacePrefixCalls(text, file, repoRoot) {
+  const { parseSync } = createRequire(import.meta.url)("@swc/core");
+  let tree;
+  try { tree = parseSync(text, { syntax: "typescript", decorators: true }); }
+  catch (error) {
+    // Incomplete source still gets the existing fail-closed textual scan.
+    if (error.code !== "GenericFailure") throw error;
+    return new Set();
+  }
+  const nodes = [];
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type) nodes.push(node);
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value && typeof value === "object") visit(value);
+    }
+  };
+  visit(tree);
+  const key = (id) => `${id.ctxt}:${id.value}`;
+  const sanctionedModule = (specifier) => {
+    if (specifier === "#src/lib/tmp.js") return true;
+    if (!file || !specifier?.startsWith(".")) return false;
+    return resolve(repoRoot, dirname(file), specifier.replace(/\.js$/, ".ts")) ===
+      resolve(repoRoot, "src/lib/tmp.ts");
+  };
+  const namespaces = new Set();
+  const importedModule = (node) => node?.type === "CallExpression" && node.callee.type === "Import" &&
+    node.arguments.length === 1 && node.arguments[0].expression.type === "StringLiteral" &&
+    sanctionedModule(node.arguments[0].expression.value);
+  for (const node of nodes) {
+    if (node.type === "ImportDeclaration" && !node.typeOnly && sanctionedModule(node.source.value)) {
+      for (const spec of node.specifiers) {
+        if (spec.type === "ImportNamespaceSpecifier") namespaces.add(key(spec.local));
+      }
+    }
+    if (node.type !== "VariableDeclaration" || node.kind !== "const") continue;
+    for (const { id, init } of node.declarations) {
+      if (init?.type !== "AwaitExpression") continue;
+      if (id.type === "Identifier" && importedModule(init.argument)) namespaces.add(key(id));
+      const call = init.argument;
+      if (id.type !== "ArrayPattern" || call.type !== "CallExpression" ||
+          call.callee.type !== "MemberExpression" || call.callee.object.type !== "Identifier" ||
+          call.callee.object.value !== "Promise" || call.callee.property.type !== "Identifier" ||
+          call.callee.property.value !== "all" || call.arguments[0]?.expression.type !== "ArrayExpression") continue;
+      if (call.arguments[0].expression.elements.some((element) => element?.spread)) continue;
+      // A locally shadowed Promise could return arbitrary objects instead of module namespaces.
+      const shadowed = nodes.some((n) => n.type === "Identifier" && n.value === "Promise" &&
+        key(n) === key(call.callee.object) && n !== call.callee.object);
+      if (shadowed) continue;
+      id.elements.forEach((binding, i) => {
+        if (binding?.type === "Identifier" && importedModule(call.arguments[0].expression.elements[i]?.expression)) {
+          namespaces.add(key(binding));
+        }
+      });
+    }
+  }
+  const calls = new Set();
+  for (const node of nodes) {
+    if (node.type !== "CallExpression") continue;
+    const callee = node.callee.type === "MemberExpression" ? node.callee.property : node.callee;
+    if (callee.type !== "Identifier" || callee.value !== "mkdtempSync") continue;
+    const arg = node.arguments[0]?.expression;
+    const prefix = arg?.type === "CallExpression" ? arg.arguments[1]?.expression : undefined;
+    if (prefix?.type !== "TemplateLiteral" || prefix.quasis[0].raw !== "") continue;
+    const member = prefix.expressions[0];
+    if (member?.type === "MemberExpression" && member.object.type === "Identifier" &&
+        member.property.type === "Identifier" && member.property.value === "RMD_TMP_PREFIX" &&
+        namespaces.has(key(member.object))) calls.add(callee.span.start);
+  }
+  return calls;
+}
+
 /** Every `mkdtempSync` call in `text` as {line, arg, classification} rows outside excluded ranges. */
-export function scanFile(text) {
+export function scanFile(text, file = "", repoRoot = REPO_ROOT) {
+  const namespaceCalls = text.includes(".RMD_TMP_PREFIX") ? namespacePrefixCalls(text, file, repoRoot) : new Set();
   const rows = [];
   const excluded = excludedRanges(text);
   const inExcluded = (off) => excluded.some(([a, b]) => off >= a && off < b);
@@ -227,7 +303,11 @@ export function scanFile(text) {
     const args = splitTopLevelArgs(text.slice(openIdx + 1, closeIdx));
     if (args.length === 0) continue;
     const line = lineOf(text, m.index);
-    rows.push({ line, arg: args[0], classification: classifyMkdtempFirstArg(args[0]) });
+    let classification = classifyMkdtempFirstArg(args[0]);
+    if (classification === "bare-literal" && namespaceCalls.has(Buffer.byteLength(text.slice(0, m.index)) + 1)) {
+      classification = "sanctioned-const";
+    }
+    rows.push({ line, arg: args[0], classification });
   }
   return rows;
 }
@@ -270,7 +350,7 @@ export function collectRefusableCallsites(repoRoot) {
     try { text = readFileSync(join(repoRoot, f), "utf8"); } catch { continue; }
     if (!/\bmkdtempSync\s*\(/.test(text)) continue; // fast path — most files have no callsite
     scanned++;
-    for (const row of scanFile(text)) {
+    for (const row of scanFile(text, f, repoRoot)) {
       if (!REFUSED.has(row.classification)) continue;
       rows.push({ file: f, line: row.line, arg: row.arg, classification: row.classification });
     }
