@@ -961,7 +961,14 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
   // come from rows this host already wrote.
   const projections = localMergedProjections(ledgerLines);
 
-  const plan = deps.loadPlan ? deps.loadPlan() : undefined;
+  let plan: Plan | undefined;
+  let planReadReason: string | undefined;
+  try {
+    plan = deps.loadPlan ? deps.loadPlan() : loadPlan(resolveRepoLayout(repoDir).planMonolith);
+  } catch (error) {
+    const reason = classifyReadFailure(error).reason;
+    planReadReason = `plan/tasks.yaml: ${reason}`;
+  }
   const cadence = deriveDispatchCadence(ledgerLines as Array<Record<string, unknown>>);
   const head = deriveQueueHead(plan, ledgerLines as Array<Record<string, unknown>>, projections, undefined, 5, nowMs);
   const newestDispatchMs = cadence.newestTs ? Date.parse(cadence.newestTs) : NaN;
@@ -998,6 +1005,7 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
     ledgerLines: ledgerLines as Array<Record<string, unknown>>,
     captureSurfaceFires: (deps.readCaptureSurfaceFireHistory ?? readCaptureSurfaceFireHistory)(root),
     candidateCount: head.rows.length,
+    candidatesUnknownReason: planReadReason ?? head.unknownReason,
     ...(Number.isFinite(newestDispatchMs) ? { dispatchSinceMs: Math.max(0, nowMs - newestDispatchMs) } : {}),
     ...(cadence.boundMs === undefined ? {} : { dispatchBoundMs: cadence.boundMs }),
     ...(cadence.boundDerivation === undefined ? {} : { dispatchBoundDerivation: cadence.boundDerivation }),

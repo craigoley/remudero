@@ -1341,7 +1341,7 @@ export async function probeContainment(opts: {
       !evidence.outsideWriteCreated && !evidence.credentialExpired &&
       !evidence.credentialFailure && !evidence.spawnTransportFailure) {
     const state = classifyUnprovenState(evidence);
-    if (state === "write-never-attempted" || state === "no-denial-observed" || state === "turns-exhausted") {
+    if (state === "probe-never-ran" || state === "write-never-attempted" || state === "no-denial-observed" || state === "turns-exhausted") {
       log("containment.probe_retry", { state, reason: verdict.reason });
       continue;
     }

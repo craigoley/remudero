@@ -1849,7 +1849,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         // Retry only persistence: comparing again would count the same sample and requests twice.
         store: { ...store, save: (...args) => retryBusy(() => store.save(...args)) },
         ...(inboxPopulations ? { populations: inboxPopulations, populationViews: [INBOX_VIEW_NAME] } : {}),
-        evidence: (input) => readShadowEvidence(slots.flatMap((slot) => (slot.db ? [slot.db] : [])), input),
+        evidence: (input) => {
+          const instance = new URLSearchParams(input.key).get("instance");
+          const evidenceSlots = instance === null ? slots : slots.filter(slot => slot.instance.name === instance);
+          return readShadowEvidence(evidenceSlots.flatMap(slot => slot.db ? [slot.db] : []), input);
+        },
       }) };
     }
     return comparator.shadow;

@@ -193,7 +193,7 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
   riskStopFindings,
 } from "./ledger-carry.js";
 import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
@@ -4318,7 +4318,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log,
         // W1-T11149: the provider bound learns from this pass's ledger and from the sample's own provider reading.
         observeReviewPhases: (provider, width, legacyWidth) => {
-          seedReviewProviderBound(ledgerLines);
+          seedReviewProviderBound(ledgerLines, log);
           observeReviewProviderReading(provider, legacyWidth);
           observeOrdinaryWidth?.(legacyWidth);
           return startedReviewPhaseSplit(width);
@@ -11394,6 +11394,19 @@ export function checkRequeueRequest(lines: ReadonlyArray<Record<string, unknown>
   if (row === undefined) return undefined;
   const atMs = Date.parse(String(row.ts));
   return { ...(Number.isFinite(atMs) ? { atMs } : {}), ...(typeof row.job_id === "string" ? { jobId: row.job_id } : {}) };
+}
+
+/** The failures whose check was re-run at this head and failed again. GitHub gives a re-run a new job, so a failing job with
+ *  another id than the one that was sent back is the re-run's own result. A refused or failed request proves nothing. */
+export function checksFailedAgainAfterRerun<F extends { name: string; jobId?: string }>(
+  lines: Array<Record<string, unknown>>, headSha: string, failures: readonly F[],
+): F[] {
+  const asked = requeuedCheckKeysFromLedger(lines);
+  return failures.filter(({ name, jobId }) => {
+    const sent = checkRequeueRequest(lines, headSha, name)?.jobId;
+    return jobId !== undefined && sent !== undefined && sent !== jobId && asked.has(`${headSha}@${name}`) &&
+      !lines.some((l) => l.step === "fix.flake_requeue_failed" && l.head_sha === headSha && l.check_name === name);
+  });
 }
 
 /** What a fresh read of the attempts says of a presumed second cancellation: open the alarm of `kind`, or leave it for a later pass. */
@@ -39515,12 +39528,19 @@ export function sustainedReviewJudgeConcurrency(rows: ReadonlyArray<Record<strin
   return best > 0 ? best : undefined;
 }
 
-/** Seeds the provider bound once per process from the ledger it is first given. */
-export function seedReviewProviderBound(rows: ReadonlyArray<Record<string, unknown>>): void {
+/** Seeds the provider bound once per process from the ledger it is first given: the highest concurrency an earlier start
+ *  recorded, or a higher one in the calls the ledger holds, which it then records (W1-T20050). */
+export function seedReviewProviderBound(rows: ReadonlyArray<Record<string, unknown>>,
+  log?: (step: string, fields: Record<string, unknown>) => void): void {
   if (reviewProviderBoundSeeded) return;
   reviewProviderBoundSeeded = true;
-  const sustained = sustainedReviewJudgeConcurrency(rows);
-  if (sustained !== undefined && reviewProviderBoundValue === undefined) reviewProviderBoundValue = sustained;
+  const measured = sustainedReviewJudgeConcurrency(rows);
+  const recorded = rows.reduce((highest, row) => row.step === REVIEW_PROVIDER_SEED_STEP && typeof row.value === "number"
+    ? Math.max(highest, row.value) : highest, 0);
+  const sustained = Math.max(measured ?? 0, recorded);
+  if (sustained === 0) return;
+  if (sustained > recorded) log?.(REVIEW_PROVIDER_SEED_STEP, { value: sustained });
+  reviewProviderBoundValue ??= sustained;
 }
 
 /** One provider reading: a fresh refusal halves the bound once per refusal; an unreadable reading holds it. */

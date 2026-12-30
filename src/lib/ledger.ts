@@ -36,8 +36,8 @@ import { LEDGER_CARRIED_PREFIX_SUFFIX, LEDGER_FILENAME, LEDGER_RETAINED_STEPS_SU
 import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
-  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
+  carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, neededReviewerCalls, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -957,6 +957,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.base_refreshed", // ci-friction-gardener prices a round by it (CI_FRICTION_LEDGER_STEPS).
   "sweep.check_requeued", // W1-T5935: requeuedCheckKeysFromLedger (sweep.ts) bounds one requeue per head and check.
   "sweep.check_requeue.deferred", // W1-T5920: voids a spent key in that same fold.
+  "fix.flake_requeue_failed", // W1-T20112: checksFailedAgainAfterRerun; forgotten, a request that failed reads as a re-run.
   "sweep.ci_gate_reaggregated", // W1-T5958: reaggregatedCiGateKeysFromLedger, once per head and sibling run.
   "main.run_gap.dispatched", // mainRunGapHistoryFromLedger: lost, a gap commit's workflows dispatch again.
   "main.repair.bisecting", // W1-T7760 mainBisectionFromLedger: lost, a probe in flight is dispatched a second time.
@@ -1034,6 +1035,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // PR-21708: the record-only run receipt (review-record.ts REVIEW_RECORDED_STEP), which alone tells apart
   // unmarked judge rows from comparison shadows.
   "review.recorded",
+  REVIEW_PROVIDER_SEED_STEP,
   // reviewerDurationTail fits stops and a record-only judge's shadow-named calls and stops too (reviewer-duration-tail.ts).
   "review.reviewer.tail_stopped",
   "shadow.review.reviewer",
@@ -2492,8 +2494,15 @@ function rotateLedgerLocked(
     if (!key.startsWith("shadow.review.reviewer") || !key.endsWith("judged")) continue;
     for (const p of group) if (p.json?.record_only !== true && typeof p.json?.run_id === "string") legacyJudgeRuns.add(p.json.run_id);
   }
+  const reviewerCalls = neededReviewerCalls(candidates, MAX_RETAINED_LINES_PER_STEP);
   for (const [key, group] of byStep.entries()) {
     const step = key === STOPPED_CYCLE_QUOTA_KEY ? "daemon.restart_cycle" : key.split(MODEL_QUOTA_SEPARATOR)[0]!;
+    if (step === "review.reviewer" && reviewerCalls) {
+      const needed = group.filter((p) => reviewerCalls.has(p));
+      archivedLineCount += group.length - needed.length;
+      capped.push(...needed);
+      continue;
+    }
     if (
       step === "sweep.disposed" ||
       step === SWEEP_OPEN_PRS_STEP ||
