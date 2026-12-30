@@ -31,6 +31,6 @@
 # R162: W1-T19560 (#25415) and W1-T19865 (#25457) each ask for a fixture-copy census rerun after the harness commits the new test.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
-status: open
-falsifier: 'grep: stageBeforeVerify in src/lib/worker.ts'
+status: adopted
+falsifier: 'grep: workingTreeSuitePopulation in scripts/fixture-copy-census.mjs'
 source: 'R151 mint; DEBT (31)'
