@@ -180,7 +180,7 @@ export type StatusSource =
 
 /** Failed-read classification (W1-T119; overflow uses error `code`, W1-T181). Unknown means unavailable.
  *  `not_yet_collected` marks a cold cache, not a transport failure (W1-T3925). */
-export type GhFailureReason = "rate_limit" | "auth" | "transport" | "buffer_overflow" | "unknown" | "not_yet_collected";
+export type GhFailureReason = "rate_limit" | "auth" | "transport" | "buffer_overflow" | "unknown" | "not_yet_collected" | "commit_trailer_read_failed";
 
 /** W1-T2219: distinguish not-attempted/in-flight from a confirmed-clean read beyond the failure pair. */
 export type GhReadState = "not_attempted" | "in_flight" | "ok" | "failed";
@@ -428,6 +428,8 @@ export interface GitHub {
   /** W1-T119: failed differs from successful-empty, so defer. W1-T2219: sticky last completed verdict;
    *  never fetch here (asking used to perform the read). */
   readFailed?(): boolean;
+  /** Local history failed; consulted only after all credit rungs decline. Never fetches. */
+  commitTrailerReadFailed?(): boolean;
   /** The CLASSIFIED reason the most recent failed read failed (W1-T119); consulted only after `readFailed()`,
    *  absent ⇒ `"unknown"`. NEVER FORCES A FETCH. Scoped to the PR channel; the issue channel has its own. */
   readFailureReason?(): GhFailureReason | undefined;
@@ -3064,7 +3066,7 @@ function derivePrPrecedence(
           : branchClaimsOtherTask(head, task.id)
             ? "branch-claims-other-task"
             : "trailer-pr-not-merged";
-      return {
+      if (!deps.github.commitTrailerReadFailed?.()) return {
         taskId: task.id,
         status: "queued",
         merged: false,
@@ -3090,8 +3092,9 @@ function derivePrPrecedence(
   // No GitHub evidence: not merged. EXCEPT (W1-T119) when that "no evidence" is really "GitHub could not be
   // read", which must defer — a PARTIAL read too (W1-T415): by this line every rung has credited anything the
   // truncated view DID contain, so this arm catches only an absence, as unsound partial as failed.
-  if (deps.github.readFailed?.() || deps.github.readTruncated?.()) {
-    const unavailableReason = deps.github.readFailureReason?.() ?? "unknown";
+  if (deps.github.readFailed?.() || deps.github.readTruncated?.() || deps.github.commitTrailerReadFailed?.()) {
+    const unavailableReason = deps.github.commitTrailerReadFailed?.()
+      ? "commit_trailer_read_failed" : deps.github.readFailureReason?.() ?? "unknown";
     // MONOTONIC UNDER DARKNESS (W1-T179): a genuine FAILURE must never regress a previously observed status to
     // `queued`. Carry the prior conclusion forward and mark the gap. The stamp is the START of the current
     // unbroken run of failures, so consecutive failures report the same instant.
@@ -4314,6 +4317,7 @@ export const COMMIT_TRAILER_LOG_MAX_BYTES = 256 * 1024 * 1024;
 export type CommitTrailerIndexReader = (() => Map<string, PrRef[]> | null) & {
   /** Re-walks only when the ref's sha moved. Empty for a foreign checkout; null for a failed read. */
   reverts?: () => ReadonlyMap<number, RevertedMerge> | null;
+  failureReason?: () => string | undefined;
 };
 
 interface CommitHistoryIndexes {
@@ -4338,6 +4342,7 @@ export function buildCommitTrailerIndex(opts: {
   cwd?: string;
   exec?: CommitHistoryExec;
 }): CommitTrailerIndexReader {
+  let failure: string | undefined;
   const slug = opts.slug;
   const ref = opts.ref ?? "origin/main";
   let memo = commitHistoryMemo;
@@ -4358,6 +4363,7 @@ export function buildCommitTrailerIndex(opts: {
         maxBuffer: COMMIT_TRAILER_LOG_MAX_BYTES,
       }));
   const read = (requireSha: boolean): CommitHistoryIndexes | null => {
+    failure = undefined;
     // THE CHECKOUT MUST BE THIS GATEWAY'S OWN REPO, AND THIS IS A DEFECT THIS TASK SHIPPED ONCE AND CAUGHT. A
     // gateway is constructed for an explicit owner and repo, but `git log` reads whatever checkout the PROCESS
     // sits in, and the first draft consulted it unconditionally, so a fixture asking about one repo was
@@ -4399,7 +4405,7 @@ export function buildCommitTrailerIndex(opts: {
     } catch (error) {
       // The local commit surface could not be READ (no such ref, a shallow clone, a git that would not run).
       // `null` is this file's "unreadable", kept distinct from the empty map above (W1-T119).
-      void error;
+      failure = error instanceof Error ? error.message : String(error);
       return null;
     }
     const trailers = new Map<string, PrRef[]>();
@@ -4431,7 +4437,29 @@ export function buildCommitTrailerIndex(opts: {
   return Object.assign(() => {
     const trailers = read(false)?.trailers;
     return trailers ? new Map([...trailers].map(([id, refs]) => [id, refs.map((pr) => ({ ...pr }))])) : null;
-  }, { reverts: () => read(true)?.reverts ?? null });
+  }, { reverts: () => read(true)?.reverts ?? null, failureReason: () => failure });
+}
+
+/** Keep absence distinct from failure, and warn once even when a later pass retries. */
+function commitTrailerSurface(source: CommitTrailerIndexReader,
+  log: (event: string, extra?: Record<string, unknown>) => void) {
+  let index: Map<string, PrRef[]> | null | undefined;
+  let warned = false;
+  return {
+    lookup(taskId: string): PrRef[] {
+      if (index === undefined) {
+        index = source();
+        if (index === null && !warned) {
+          warned = true;
+          log("board_gateway.fetch_failed", { channel: "commit-trailer", reason: "commit_trailer_read_failed", message: source.failureReason?.() ?? "commit trailer index read returned null",
+            maxBytes: COMMIT_TRAILER_LOG_MAX_BYTES });
+        }
+      }
+      return index?.get(taskId) ?? [];
+    },
+    failed: () => index === null,
+    reset() { if (index === null) index = undefined; },
+  };
 }
 
 /** W1-T13662: {@link projectPlan} over a plan of the one named task, with the same deps; an id not in the plan
@@ -4910,6 +4938,7 @@ export function ghGateway(
     cwd?: string;
     /** W1-T2387: injectable stand-in for {@link buildCommitTrailerIndex}'s real `git log` read. */
     commitTrailerIndex?: CommitTrailerIndexReader;
+    log?: (event: string, extra?: Record<string, unknown>) => void;
   } = {},
 ): GitHub {
   const slug = `${owner}/${repo}`;
@@ -4917,11 +4946,9 @@ export function ghGateway(
   // W1-T2387 — THE COMMIT SURFACE, MEMOIZED AND LAZY: built at most ONCE per gateway instance and only once a task has missed on the body
   // surface. NOT TTL'd, commits being append-only, so a stale index can only LACK a very recent merge — the case the body surface answers.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug });
-  let commitIndex: Map<string, PrRef[]> | null | undefined;
-  const commitTrailerFallback = (taskId: string): PrRef[] => {
-    if (commitIndex === undefined) commitIndex = trailerSource();
-    return commitIndex?.get(taskId) ?? [];
-  };
+  const commitSurface = commitTrailerSurface(trailerSource,
+    opts.log ?? ((event, extra) => console.warn(event, extra)));
+  const commitTrailerFallback = (taskId: string): PrRef[] => commitSurface.lookup(taskId);
   // W1-T14302: one revert read per gateway; this gateway lives for one command.
   let revertIndex: ReadonlyMap<number, RevertedMerge> | null | undefined;
   const revertSource = trailerSource.reverts;
@@ -5108,6 +5135,7 @@ export function ghGateway(
       const view = tryJson<{ state?: string; title?: string }>(["api", `repos/${issueUrlRepository(url) ?? slug}/issues/${n}`]);
       return view && typeof view.state === "string" ? { state: view.state, title: view.title } : null;
     },
+    commitTrailerReadFailed: () => commitSurface.failed(),
     readFailed() {
       // Already non-forcing (W1-T2219): this gateway never shelled out on its own initiative.
       return failed;
@@ -5856,13 +5884,9 @@ export function buildBatchedGithub(
   // doc and same precedence. Built at most ONCE per gateway and only after a task has missed on the body index,
   // so a board whose PRs all carry the body trailer never shells out. Deliberately NOT TTL'd.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug: `${owner}/${repo}` });
-  let commitIndex: Map<string, PrRef[]> | null | undefined;
-  const commitTrailerFallback = (taskId: string): PrRef[] => {
-    if (commitIndex === undefined) {
-      commitIndex = trailerSource();
-    }
-    return commitIndex?.get(taskId) ?? [];
-  };
+  const commitSurface = commitTrailerSurface(trailerSource,
+    opts.log ?? ((event, extra) => console.warn(event, extra)));
+  const commitTrailerFallback = (taskId: string): PrRef[] => commitSurface.lookup(taskId);
   // W1-T14302: the standing reverts, read again after each resetFailureFlags() so a gateway that lives across
   // ticks sees a new revert; the source re-walks main only when its sha moved.
   let revertIndex: ReadonlyMap<number, RevertedMerge> | null | undefined;
@@ -6304,6 +6328,7 @@ export function buildBatchedGithub(
     },
     // W1-T2219: accessors must not fetch. They once blocked while reporting the previous verdict;
     // before any query they now report not attempted, and after queries retain the same verdict.
+    commitTrailerReadFailed: () => commitSurface.failed(),
     readFailed() {
       return unreadable();
     },
@@ -6327,6 +6352,7 @@ export function buildBatchedGithub(
     // it at the top of every tick for free. See `resetFailureFlags`'s own doc above.
     resetFailureFlags() {
       resetFailureFlags();
+      commitSurface.reset();
       revertIndex = undefined;
     },
     issueReadFailed() {
