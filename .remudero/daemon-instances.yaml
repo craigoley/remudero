@@ -201,8 +201,8 @@ instances:
     project: remudero
     github_repo: craigoley/rogue-descent
     escalation_repository: craigoley/remudero-ops
-    # W1-T20063 — joins as a shadow instance (operator ask 2026-12-30). It opens pull requests and never merges one.
-    mode: shadow
+    # W1-T20091 — PROMOTED TO LIVE (operator ruling 2026-12-30). `remudero-review` is a required check on the repo's main.
+    mode: live
     container_name: remudero-roguedescent-daemon
     state_dir: /mnt/rmd/remudero-roguedescent-state
     claude_dir: /home/craigoleyagent/.claude

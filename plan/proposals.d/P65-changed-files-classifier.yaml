@@ -11,6 +11,8 @@
 # classifier has not shipped.
 # R163: W1-T10345 #25491 and W1-T19974 #25521 merged before the gather's newest row and are credited in neither ship list. The classifier
 # has not shipped.
+# R164: ten task-trailered merges between #25554 and #25657 landed before the gather's newest row and are credited in neither ship list,
+# beside 106 gathered ships. The classifier has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open
