@@ -26,6 +26,7 @@ function staleRecord(): Task {
     reasons: ["Narrow scope"], judged_at: "2026-12-01T00:00:00.000Z", pin: taskRulingPin(task),
   };
   assert.equal(machineAuthorVerifyViolation(task), undefined);
+  assert.ok(task.acceptance);
   task.acceptance[0]!.claim = "Reports the refusal and remedy";
   assert.notEqual(task.risk_ruling.pin, taskRulingPin(task));
   return task;
