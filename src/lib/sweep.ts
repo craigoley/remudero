@@ -20063,6 +20063,13 @@ function isDetachedFixDispatchFailure(line: Record<string, unknown>): boolean {
   return line.step === "sweep.fix.dispatch_failed" && typeof line.pr_number === "number" && typeof line.head_sha === "string";
 }
 
+/** W1-T20054 — the daemon's row for a fix child that ended at a declined checkout claim. The child's own row, already in
+ *  `history`, names the checkout to probe again; this one does not, so read last it would hide a cause that can clear. */
+function restatesOwnerDecline(row: Record<string, unknown>, history: ReadonlyArray<Record<string, unknown>>): boolean {
+  return isDetachedFixDispatchFailure(row) && typeof row.child_run_id === "string" &&
+    history.some((earlier) => isOwnerClaimDecline(earlier) && earlier.run_id === row.child_run_id);
+}
+
 /** W1-T15455 — a hosted fix round the work host held for review precedence after its memory admission: no child started. */
 function isChildAdmissionYield(line: Record<string, unknown>): boolean {
   return line.step === FIX_CLAIM_YIELDED_STEP && line.surface === "child-admission";
@@ -20398,7 +20405,7 @@ function* fixDispatchHoldAtHeadSteps(
   const history: Record<string, unknown>[] = [];
   for (const row of lines) {
     if (fixDispatchSuccess(row, pr) && row.head_sha === pr.headSha) history.length = 0;
-    else if (atHead(row) && failed(row)) history.push(row);
+    else if (atHead(row) && failed(row) && !restatesOwnerDecline(row, history)) history.push(row);
   }
   const last = history.at(-1);
   if (!last) return undefined;
@@ -20480,7 +20487,8 @@ function* fixDispatchHoldAtHeadSteps(
   } else if (cause.startsWith("owner-held:")) {
     const path = String(last.worktree_path);
     if (!ownerWorktreeExists(path) || (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;
-    probe = "present";
+    // W1-T20054: a census that could not be read saw no owner, so its hold still ends with its delay.
+    if (last.owner_recovery_reason !== "process_cwd_probe_unreadable") probe = "present";
   } else if (cause.startsWith("preservation:") && typeof last.worktree_path === "string") {
     if (!ownerWorktreeExists(last.worktree_path) ||
         (yield* step(() => ownerReclaimable?.(pr, last))) === true) return undefined;

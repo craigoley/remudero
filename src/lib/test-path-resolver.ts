@@ -178,8 +178,8 @@ export interface ComputedPlacementOutcome {
 /** A `grep:` proof body split into its pattern and an explicit path token (the shape review.ts's DIALECT_GREP_PATH_RE reads). */
 export const GREP_PROOF_PATH_RE = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
 
-/** The markers a declared test's proofs require: each `grep: <pattern> in <declaredPath>` pattern, plus the titles of
- *  `unit test:` proofs when that declared test is the only eligible test the task declares. */
+/** The markers a declared test's proofs require: each `grep: <pattern> in <declaredPath>` pattern, plus
+ *  `unit test:` proofs naming that path or, for a sole declared test, any unit proof title. */
 export function placementMarkersFor(declaredPath: string, proofs: readonly string[], soleDeclaredTest: boolean): string[] {
   const markers: string[] = [];
   for (const proof of proofs) {
@@ -190,7 +190,7 @@ export function placementMarkersFor(declaredPath: string, proofs: readonly strin
       continue;
     }
     const unit = /^\s*unit test:\s*(.+)$/i.exec(proof);
-    if (unit && soleDeclaredTest) markers.push(unit[1]!.trim());
+    if (unit && (soleDeclaredTest || unit[1]!.trim() === declaredPath)) markers.push(unit[1]!.trim());
   }
   return markers;
 }
