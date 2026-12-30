@@ -169,7 +169,7 @@ test("census: every task-hold lookup goes through the one PR task resolver, fed 
   }
   assert.match(source(ARM_MODULE), /readBody: PullRowRead = freshPullRowRead/, "the arm's reader defaults to the fresh read");
   // Round 9 (C3): the subject is the review lane's OWN task-id rule, reused rather than restated.
-  assert.match(hold, /const taskId = resolveReviewTaskId\(body, headRefName, planOnlyFiling\);/);
+  assert.match(hold, /const taskId = resolveReviewTaskId\(body, headRefName, planOnlyFiling, prNumber\);/);
   assert.equal(callsOf("resolveReviewTaskId").filter((call) => call.file === HOLD_MODULE).length, 1);
   // Round 9 (C2): a fresh broker read never joins an upstream GET that already left.
   assert.match(source("src/lib/gh-read-broker.ts"), /!\(request\.fresh && inFlight\.job\.started\)/,

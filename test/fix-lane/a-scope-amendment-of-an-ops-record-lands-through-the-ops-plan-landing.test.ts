@@ -220,7 +220,7 @@ test("W1-T15229 criterion 1: the fix round lands the pinned ops record and recor
   assert.deepEqual(f.publicWrites, []);
 });
 
-test("an ops scope amendment built on a record ops main moved after its read lands nothing through the real plan landing", async t => {
+async function moveOpsRecordDuringAmendment(t: TestContext) {
   const f = fixture(t);
   const movedText = record().replace("title: scope fixture", "title: moved after the read");
   const ghCalls: string[][] = [];
@@ -243,12 +243,32 @@ test("an ops scope amendment built on a record ops main moved after its read lan
   });
   assert.deepEqual(reads, [f.pin]);
   const row = f.scopeRows().at(-1);
-  assert.deepEqual([row?.outcome, row?.reason, row?.detail], ["refused", "ops-landing-failed", "ops-status-source-moved"]);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", `ops-status-source-moved: caused by changed since the pin: ${recordPath}`]);
+  return { f, ghCalls, moved, movedText };
+}
+
+test("W1-T19963 criterion 2: the refusal row names the moved record's path", async t => {
+  await moveOpsRecordDuringAmendment(t);
+});
+
+test("W1-T19963 criterion 3: a record moved after its read lands nothing and leaves the identity free", async t => {
+  const { f, ghCalls, moved, movedText } = await moveOpsRecordDuringAmendment(t);
   assert.ok(f.scopeRows().every((entry) => entry.identity_key === undefined));
   assert.deepEqual(ghCalls, []);
   assert.equal(f.opsOrigin.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"), `refs/heads/main ${moved}`);
   assert.equal(f.opsOrigin.git("show", `main:${recordPath}`), movedText.trim());
   assert.deepEqual(stagedTaskFiles(f.root), []);
+});
+
+test("W1-T19963 criterion 1: a landing error's cause reaches the ops-landing-failed detail", async t => {
+  const f = fixture(t);
+  await f.round({ landTaskFiles: async () => {
+    throw new Error("landing threw", { cause: new Error("transport failed", { cause: new Error("connection closed") }) });
+  } });
+  const row = f.scopeRows().at(-1);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", "landing threw: caused by transport failed: caused by connection closed"]);
 });
 
 test("W1-T15229 criterion 2: merged ops scope waits for the catalog and restores work on the same head", async t => {
@@ -372,6 +392,27 @@ test("W1-T15229 criterion 3: failed ops asks log their cause and leave the ident
       }
     });
   }
+});
+
+test("W1-T19963 criterion 4: the refused and waiting details and reason codes stay exactly as they are", async t => {
+  const f = fixture(t);
+  for (const [result, reason, detail] of [
+    [landed({ landed: [], refused: [{ path: recordPath, reason: "preflight refused", rules: ["lint-plan"] }] }),
+      "ops-landing-refused", "preflight refused; lint-plan"],
+    [landed({ landed: [], waiting: [recordPath] }), "ops-landing-waiting", recordPath],
+  ] as const) {
+    f.repo.git("reset", "--hard", f.head);
+    await f.round({ landTaskFiles: async () => result });
+    const row = f.scopeRows().at(-1);
+    assert.deepEqual([row?.outcome, row?.reason, row?.detail], ["refused", reason, detail]);
+  }
+  f.repo.git("reset", "--hard", f.head);
+  await f.round({ landTaskFiles: async () => {
+    throw new Error("landing threw", { cause: "transport failed" });
+  } });
+  const row = f.scopeRows().at(-1);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", "landing threw: caused by transport failed"]);
 });
 
 test("W1-T15229 criterion 4: shared scope guards refuse invalid edits before the ops landing", async t => {

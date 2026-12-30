@@ -204,7 +204,7 @@ test("W1-T2426 (acceptance 7): the light pass names the admission bound as the r
     "the stand-down names which PRs consumed the configured bound");
   assert.match(text, /standDownReasonFor\?\.\(disposition\) \?\? "deferred to full sweep \(light pass\)"/,
     "the seam must FALL BACK to the generic sentence, so an unwired caller is byte-identical to today");
-  assert.match(text, /standDownReasonFor\?: \(d: Disposition\) => string \| undefined;/, "the seam is optional");
+  assert.match(text, /standDownReasonFor\?: \(d: Disposition, recordHoldClass\?: \(holdClass: ReviewHoldClass\) => void\) => string \| undefined;/, "the seam is optional");
 });
 
 // ── helpers ────────────────────────────────────────────────────────────────────────────────

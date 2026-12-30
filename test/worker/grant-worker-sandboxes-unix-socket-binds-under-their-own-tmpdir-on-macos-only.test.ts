@@ -67,17 +67,28 @@ async function spawned(dir: string, platform: NodeJS.Platform, env: Record<strin
 /** The CLI's per-uid directory below a CLAUDE_CODE_TMPDIR: the TMPDIR its sandboxed commands get. */
 const sandboxTmpdir = (base: string) => join(base, `claude-${process.getuid!()}`);
 
-test("a darwin render grants unix-socket binds under the worker TMPDIR only", async (t) => {
+function siblingSocketDir(tmpBase: string): string {
+  return sandboxTmpdir(tmpBase);
+}
+
+test("W1-T19965 criterion 2: a darwin spawn's socket grant names only its own claude-uid directory", async (t) => {
   const dir = scratch(t);
   const one = await spawned(dir, "darwin");
   const two = await spawned(dir, "darwin");
   const shared = claudeScratchRoot({ env: {}, platform: "darwin" })!;
 
-  for (const { settings, fileSettings, tmpBase, tmpBaseLived } of [one, two]) {
+  for (const [worker, sibling] of [[one, two], [two, one]]) {
+    const { settings, fileSettings, tmpBase, tmpBaseLived } = worker;
     assert.ok(tmpBase !== undefined && tmpBaseLived, "the spawn's own temp base exists while the worker runs");
+    assert.ok(sibling.tmpBase !== undefined);
     assert.equal(dirname(tmpBase), shared);
     assert.deepEqual(settings.sandbox.network.allowUnixSockets, [sandboxTmpdir(tmpBase)]);
     assert.deepEqual(fileSettings.sandbox.network.allowUnixSockets, [sandboxTmpdir(tmpBase)]);
+    for (const policy of [settings, fileSettings]) {
+      const grants = policy.sandbox.network.allowUnixSockets;
+      assert.ok(Array.isArray(grants));
+      assert.equal(grants.includes(siblingSocketDir(sibling.tmpBase)), false, "the sibling's socket directory is excluded");
+    }
     assert.equal("allowAllUnixSockets" in settings.sandbox.network, false);
     assert.doesNotThrow(() => validateWorkerSettings(settings));
     assert.equal(existsSync(tmpBase), false, "reaped with the spawn");

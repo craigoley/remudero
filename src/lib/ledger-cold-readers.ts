@@ -83,6 +83,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "onColdExcluded makes the answer report the count as incomplete" },
   { file: "src/run-task.ts", site: "auditedLifetimeTalliesFromArchives", cold: "refuses",
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
+  { file: "src/run-task.ts", site: "unreadStateRefusal", cold: "refuses",
+    reason: "a cold index that is unreadable or reaches the last day is no evidence of a gone daemon, so the release goes ahead" },
   ...declare("never-reaches", LIVE_ONLY, {
     "src/cli/commands/review.ts": "fetchLifecycle withdrawArmIfVerdictRefusesAsync reviewClaimLost keptVerdictPosted claimedReviewSpan " +
       "untasked unjudgedPassHold",

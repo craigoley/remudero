@@ -18,7 +18,7 @@ import { targetProfileFor } from "../../lib/target-profiles.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
 import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, standingClearProbe, type BaseProbeResult } from "../../lib/base-reproduction.js";
-import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
+import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, testsReproducedAcrossJobs, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-scope.js";
 import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields,
   FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
@@ -124,8 +124,8 @@ import { extractRefusal, refusalExcerptForNeedsDesign, refusalExcerptFromFixRepo
 import { activeNewPathScopeRefusal, newPathScopeRefusalPaths } from "../../lib/refusal-amendment.js";
 import type { CriterionRefusalClass } from "../../lib/review.js";
 import type { OpsMergeBaseScope } from "./review.js";
+import { reviewTaskTrailerId } from "../../lib/untasked-review.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
-import { reviewTaskIdFromBody } from "../../lib/report-commands.js";
 import { type RawOpenPr, type StrikeRegime, classifyPlanFiling, currentStrikeRegimeFor, defaultCiJobLogFetchAsync, deriveStrikeHistory, fetchCiFailures, fetchCiFailuresAsync, isPlanOnlyFilingPr, priorStrikesFor, remedyGeneratorNamedInLog, resolveReviewTaskId, reviewStateFromRollup, reviewSummaryFromLedger, reviewVerdictPostedAtFromRollup, unmetFromLedger } from "../../lib/tick-read-worker.js";
 
 /** W1-T14234: adapters without PR context use this optional stand-down check just before pushing. */
@@ -6487,6 +6487,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, lane: "fix" }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    const crossJobFailures = refutedFlake ? [] : testsReproducedAcrossJobs(priorCiFailures ?? []);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
       worktreePath: opts.worktreePath, skillsPart: fixSkillsPart, protocolInGitMetadata: true });
@@ -6521,6 +6522,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
+      ...(crossJobFailures.length > 0 ? [`Separate machines already reproduced these failed tests at ${priorHeadSha}: ` +
+        crossJobFailures.map(({ test, file, checks }) =>
+          `${JSON.stringify(test)} in ${JSON.stringify(file)} (jobs ${checks.map((check) => JSON.stringify(check)).join(", ")})`).join("; ") +
+        ". Each is not a flake. Make a real fix or answer NEEDS_SCOPE or BASE_RED."] : []),
       ...(proofRepairRound && proofDiscriminationNow
         ? proofRepairPromptLines({ proofs: proofDiscriminationNow.proofs, stageable: proofRepairStageable })
         : []),
@@ -9303,7 +9308,7 @@ export async function fixCommand(
   const ledger = readLedgerLines(ledgerPath);
   // W1-T12702: the sweep's resolver. Only a PR whose run branch alone names its task needs the changed-path read.
   const body = raw.body ?? "";
-  const branchOnly = reviewTaskIdFromBody(body) === undefined && resolveReviewTaskId(body, raw.headRefName, false) !== undefined;
+  const branchOnly = reviewTaskTrailerId(body, raw.number) === undefined && resolveReviewTaskId(body, raw.headRefName, false, raw.number) !== undefined;
   const emitterFiling = isPlanOnlyFilingPr(ledger, raw.url);
   const changedPaths = branchOnly && !emitterFiling
     ? (await runStepsAsync(hydratePlanFilingFilesSteps(owner, repo, [{ number: raw.number, headRefOid: raw.headRefOid }],
@@ -9311,7 +9316,7 @@ export async function fixCommand(
       .get(raw.number)
     : undefined;
   const planOnlyFiling = branchOnly && classifyPlanFiling(emitterFiling, changedPaths).isPlanFiling;
-  const taskId = resolveReviewTaskId(body, raw.headRefName, planOnlyFiling);
+  const taskId = resolveReviewTaskId(body, raw.headRefName, planOnlyFiling, raw.number);
   const reviewState = reviewStateFromRollup(raw.statusCheckRollup);
   // W1-T2299: same producer as buildOpenPrViews above — see OpenPrView.reviewVerdictPostedAt's doc.
   const reviewVerdictPostedAt = reviewVerdictPostedAtFromRollup(raw.statusCheckRollup);

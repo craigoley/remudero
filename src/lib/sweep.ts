@@ -264,7 +264,7 @@ import {
   prOwningTaskIds,
   TASK_ID_TRAILER_RE,
 } from "./status.js";
-import { resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { resolveReviewTaskId, reviewTaskTrailerId, usesUntaskedReviewMetadata } from "./untasked-review.js";
 import type { CreditBackfillReceipt, CreditStore } from "./status.js";
 import { liveLedgerRowsNow, readLiveLedgerRows } from "./live-ledger-tail.js";
 export { readLiveLedgerRows };
@@ -291,7 +291,6 @@ import {
   describeHoldSetter,
   cappedOverrideFromLedger,
   decideAutoMergeArm,
-  extractTaskTrailerId,
   acceptanceAuthorTimeCheck,
   isCriterionRefusal,
   judgeReview,
@@ -3508,20 +3507,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const daemonTaskReaders = sweepTaskReaders.getStore();
   const reloadPlanForFixImpl = deps.reloadPlanForFixImpl ?? daemonTaskReaders?.reloadPlanForFixImpl;
   const opsCatalogForContract = deps.opsCatalogForContract ?? daemonTaskReaders?.opsCatalogForContract;
-  // W1-T4460 (design ii): the real default reads this repo's OWN plan fresh off disk, swallowing a
-  // read failure (an unreadable plan on this one opportunistic re-read is never this dispatch's
-  // reason to throw — `fixRungTaskWithPlanReload` already degrades to the stale `plan` on `undefined`).
-  const reloadPlanForFix: () => Plan | undefined =
-    reloadPlanForFixImpl ??
-    (() => {
-      try {
-        return loadPlanReusingParses(join(repoDir, "plan", "tasks.yaml"), FIX_PLAN_BLOB_CACHE);
-      } catch {
-        // A torn read, a missing checkout or a duplicate-id refusal on this ONE opportunistic re-read is never this dispatch's problem to raise — the caller degrades to its stale
-        // snapshot on `undefined`, exactly as if no reloader had been wired at all.
-        return undefined;
-      }
-    });
+  const readLocalPlanForFix = (): { plan: Plan } | { error: unknown } => {
+    try {
+      return { plan: loadPlanReusingParses(join(repoDir, "plan", "tasks.yaml"), FIX_PLAN_BLOB_CACHE) };
+    } catch (cause) {
+      return { error: cause };
+    }
+  };
+  // W1-T4460: fix dispatch falls back to its snapshot if the opportunistic disk read fails.
+  const reloadPlanForFix = reloadPlanForFixImpl ?? (() => {
+    const read = readLocalPlanForFix();
+    return "plan" in read ? read.plan : undefined;
+  });
   const repoRoot = entrypointRepoRoot;
   const ciGateSource = deps.ciGateSource ?? resolveCiGateRequiredSource({ owner, repo }, {
     self: { owner, repo: localRepoName }, selfRoot: repoRoot, configRoot: config.root,
@@ -4081,9 +4078,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
 
   // A daemon pass can outlive its tick's plan. Standalone callers keep the opportunistic local re-read.
-  let reloadedForContract: { plan: Plan | undefined } | undefined;
+  let reloadedForContract: { plan: Plan | undefined } | { error: unknown } | undefined;
   const privateContractTasks = new Map<string, Task>();
-  const readContractTask = (taskId: string): Task | undefined => {
+  const readContractTask = (taskId: string, requireReadablePlan = false): Task | undefined => {
     if (opsCatalogForContract !== undefined) {
       const publicTask = (reloadPlanForFixImpl?.() ?? plan).byId.get(taskId);
       if (publicTask !== undefined) return publicTask;
@@ -4091,13 +4088,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     let task = plan.byId.get(taskId) ?? privateContractTasks.get(taskId);
     if (task === undefined) {
-      reloadedForContract ??= { plan: reloadPlanForFix() };
+      reloadedForContract ??= reloadPlanForFixImpl === undefined ? readLocalPlanForFix() : { plan: reloadPlanForFixImpl() };
+      if ("error" in reloadedForContract) {
+        if (requireReadablePlan) throw reloadedForContract.error;
+        return undefined;
+      }
       task = reloadedForContract.plan?.byId.get(taskId);
     }
     return task;
   };
-  const readTaskContractRevision = (taskId: string): string | undefined => {
-    const task = readContractTask(taskId);
+  const readTaskContractRevision = (taskId: string, requireReadablePlan = false): string | undefined => {
+    const task = readContractTask(taskId, requireReadablePlan);
     return task === undefined ? undefined : taskContractRevision(task);
   };
   const readTaskSemanticRevision = (taskId: string): string | undefined => {
@@ -4128,15 +4129,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // Escalations record **Contract:** so openEscalationStandDownReason can admit the fix rung after an amendment.
   // escalate.ts omits the line when the PR has no task revision to report.
-  const contractRevisionFor = (pr: { taskId?: string }): { contractRevision?: string } => {
-    let contractRevision: string | undefined;
+  const contractRevisionFor = ({ taskId }: { taskId?: string }, site?: "escalation_contract_line"): { contractRevision?: string } => {
+    if (!taskId) return {};
     try {
-      contractRevision = pr.taskId ? readTaskContractRevision(pr.taskId) : undefined;
-    } catch {
-      // An unreadable plan leaves the line off; it never stops the escalation from being filed.
-      contractRevision = undefined;
+      const contractRevision = readTaskContractRevision(taskId, site !== undefined);
+      return contractRevision ? { contractRevision } : {};
+    } catch (error) {
+      if (site !== undefined) {
+        try {
+          log("sweep.progress_contract_unreadable", { site, task_id: taskId, error: String(error) });
+        } catch (logError) {
+          console.error(`sweep could not log the unreadable escalation contract for ${taskId} (${String(error)}): ${String(logError)}`);
+        }
+      }
+      return {};
     }
-    return contractRevision ? { contractRevision } : {};
   };
   // W1-T13865: the hold at a head adopted after the sweep decided, read the way runSweep reads it.
   const priorRoundHoldAtHead = async (pr: OpenPrView): Promise<PriorRoundHold | undefined> => {
@@ -4963,7 +4970,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `required check "${check.name}" ${CANCELLED_CHECK_ESCALATION_SUMMARY[kind]} — ${pr.prUrl}`,
           detail: CANCELLED_CHECK_ESCALATION_DETAIL[kind](pr, check, reason),
           options: [
@@ -4994,7 +5001,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `auto-merge disabled again after ${rearms} sweep re-arms at one head — ${pr.prUrl}`,
           detail: (judgedReason ? `${judgedReason}\n\n` : "") +
             `GitHub disabled auto-merge on ${pr.prUrl} at head ${pr.headSha} after a sweep arm, and the ` +
@@ -5018,7 +5025,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           headSha: pr.headSha,
           cause: "ci",
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `required check "${check.name}" exhausted its bounded infrastructure retry — ${pr.prUrl}`,
           detail:
             `The failed-CI infrastructure classifier identified ${signature} for check "${check.name}" ` +
@@ -5372,7 +5379,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             ? { headDedup: "independent" as const }
             : {}),
           cause,
-          ...contractRevisionFor(pr),
+          ...contractRevisionFor(pr, "escalation_contract_line"),
           summary: `PR ${pr.prUrl} needs a clarification — ${stallIdentity ?? stalledStageEscalationSummary(reason)}`,
           ...(question.checks === undefined ? {} : { checks: question.checks }),
           detail:
@@ -14243,7 +14250,7 @@ export function filedTaskPlanRepairCandidate(pr: OpenPrView): boolean {
 // Only their own stale body proofs belong to this round; task contracts retain their exact grant.
 function planProofRoundCandidate(pr: OpenPrView): boolean {
   return pr.isPlanFiling === true && isPlanFilingHead(pr.headRefName) &&
-    extractTaskTrailerId(pr.body ?? "") === undefined &&
+    reviewTaskTrailerId(pr.body ?? "", pr.prNumber) === undefined &&
     pr.reviewState !== "failure" && (pr.cancelledRequiredChecks?.length ?? 0) === 0 &&
     (pr.redRequiredChecks ?? []).every(name => name === "proof-discrimination" || name === "ci-gate") &&
     proofDiscriminationEvidenceFromCheckLog(withoutDownstreamGateFailure(pr.ciFailures ?? [])) !== undefined;
@@ -19181,11 +19188,11 @@ export function proofDiscriminationEvidenceFromCheckLog(
 
 /** W1-T9278: does this PR name a plan task the way the proof-discrimination gate reads one? The body trailer first, then a
  *  run-<taskId>-<epochMs> head ref. A plan-only head, and a lane id with no plan record, recover nothing. */
-export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling">): boolean {
+export function carriesTaskTrailer(pr: Pick<OpenPrView, "taskId" | "body" | "headRefName" | "isPlanFiling"> & Partial<Pick<OpenPrView, "prNumber">>): boolean {
   if (pr.taskId === undefined) return false;
-  if (pr.body === undefined || extractTaskTrailerId(pr.body) !== undefined) return true;
+  if (pr.body === undefined || reviewTaskTrailerId(pr.body, pr.prNumber) !== undefined) return true;
   const head = pr.headRefName ?? "";
-  const recovered = resolveReviewTaskId(pr.body, head, pr.isPlanFiling === true);
+  const recovered = resolveReviewTaskId(pr.body, head, pr.isPlanFiling === true, pr.prNumber);
   return recovered === pr.taskId && !usesUntaskedReviewMetadata(recovered, head);
 }
 
@@ -20626,6 +20633,8 @@ export type FreshTaskContractRevision =
   | { outcome: "absent" }
   | { outcome: "unreadable"; code: string };
 
+type ReviewHoldClass = "capacity" | "build-memory" | "overtaken" | "restart" | "other";
+
 export interface SweepDeps {
   conflictGardenRepository?: {
     prPrefix: string;
@@ -20785,7 +20794,7 @@ export interface SweepDeps {
   /** Notify the owner once a reviewed head is waiting only for their merge. Omitted: no notification. */
   ownerMergeWait?: (pr: OpenPrView) => void | Promise<void>;
   /** Recheck an initial light-pass selection immediately before its review starts. */
-  beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean) => string | undefined;
+  beforeLightReviewStart?: (pr: OpenPrView, sharedSlot: boolean, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T16861 — the light pass admitted this PR's carry-over (reuse) review outside the semantic review admission bound. */
   reviewOutsideAdmissionBound?: true;
   /** The outer light pass supplies its ordinary width to detached launches after a plan expires. */
@@ -21080,8 +21089,9 @@ export interface SweepDeps {
   /** W1-T2426 — WHY {@link SweepDeps.actionable} REFUSED, when the caller can say. That predicate is
    *  bare, so every disposition it gates recorded one generic sentence — not legible for a
    *  `post-review` that was eligible and merely lost this pass's admission. Consulted ONLY after a
-   *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs. */
-  standDownReasonFor?: (d: Disposition) => string | undefined;
+   *  refusal, so it can never admit anything. // Why: 289 such rows across 18 PRs.
+   *  W1-T19655: a review held from admission names its hold class through `recordHoldClass`. */
+  standDownReasonFor?: (d: Disposition, recordHoldClass?: (holdClass: ReviewHoldClass) => void) => string | undefined;
   /** W1-T9569: set only by a review-only light pass; every `sweep.disposed` row it writes carries it. */
   lightPassScope?: LightPassScopeName;
   /** W1-T11502: told each PR's derived disposition and exact head just before the light pass acts on it, so an
@@ -25462,6 +25472,7 @@ class LaneChildPids extends Set<number> {
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
 interface ReviewRegistration {
   taskId?: string; prNumber?: number; headSha?: string; admittedAtMs: number; kind?: string; laneId?: string;
+  onAbandon?: () => void;
   latePlanClassification?: true;
   // W1-T16971: the mutex key this attempt claimed. A later view can name another one, since a body edit changes the key.
   reviewKey?: string;
@@ -25699,9 +25710,11 @@ export function abortInProcessReviewPastCeiling(prNumber: number, ceilingMs: num
 
 /** W1-T11340: forget an aborted review that never settled, so a restart drain and the review count stop waiting on it. */
 export function abandonInProcessReview(settled: Promise<void>): void {
+  const review = inFlightReviewRuns.get(settled);
   releaseLaneDecisionLocks(inFlightReviewStops.get(settled)?.signal); // W1-T16241: one it took after its abort
   if (inFlightReviewRuns.has(settled)) reviewLaneTransition(() => inFlightReviewRuns.delete(settled));
   inFlightReviewStops.delete(settled);
+  review?.onAbandon?.();
 }
 
 /** W1-T18594: each review of this process, with every head it holds and when it was admitted. */
@@ -27338,7 +27351,7 @@ function readSweepFlowShares(deps: SweepDeps, policy: SweepPolicy, at?: number, 
 /** Bridge the interval before a hosted review registers, and count in-process reviews across sweep processes.
  *  After a hosted launch returns, the host reservation already accounts for the child. */
 function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
-  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string } {
+  { claim?: SweepFlowWorkerClaim; governed?: boolean; reason?: string; holdClass?: ReviewHoldClass } {
   if (deps.dryRun || sweepFlowAllocationMode(deps) !== "enforce") return {};
   try {
     const { location, instance, claimOwner } = sweepFlowIdentity(deps);
@@ -27350,7 +27363,7 @@ function claimSweepFlowReview(deps: SweepDeps, policy: SweepPolicy):
         return { reason: `flow allocation occupancy unreadable (${current.occupancyError}) — review remains queued` };
       }
       if (current !== undefined && current.pendingReviews + current.runningReviews >= current.review) {
-        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued` };
+        return { reason: `flow allocation review share ${current.review} exhausted — review remains queued`, holdClass: "capacity" as const };
       }
       // An ordinary admission still needs a marker so an allocation published during its wait sees it.
       const claim = publishPendingSweepFlowWorker(location, instance, "review", { owner: claimOwner, hasPlan });
@@ -34394,8 +34407,9 @@ async function runSweepPinned(
       if (deps.actionable && !deps.actionable(disposition, pr) && !conflictNoWorkerOnly) {
         acted = false;
         // W1-T2426: the caller may name WHICH mechanism refused; absent, the generic sentence every gated disposition has always recorded, unchanged.
-        standDownReason =
-          deps.standDownReasonFor?.(disposition) ?? "deferred to full sweep (light pass)";
+        standDownReason = deps.standDownReasonFor?.(disposition, (holdClass) => {
+          extraDisposedFields = { ...extraDisposedFields, hold_class: holdClass };
+        }) ?? "deferred to full sweep (light pass)";
       } else {
         try {
           // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
@@ -37193,7 +37207,7 @@ async function runSweepPinned(
   };
 
   const finishUnadmittedReview = (job: (typeof orderedReviews)[number], disposition: Disposition, hold: string,
-    requeueReason?: string): Promise<void> => {
+    requeueReason: string | undefined, holdClass: ReviewHoldClass): Promise<void> => {
     const requeue = job.postRequeuePending !== undefined;
     if (requeue) {
       byDisposition["post-review"]--;
@@ -37201,7 +37215,7 @@ async function runSweepPinned(
     }
     return finalizeDisposition(job.index, job.pr, requeue ? "wait" : disposition,
       requeue ? requeueReason ?? reviewerCodeRequeueWait(job.reason, hold) : job.reason, job.question,
-      false, false, undefined, hold, undefined, undefined, undefined);
+      false, false, undefined, hold, undefined, undefined, undefined, undefined, { hold_class: holdClass });
   };
 
   const runReview = async (job: (typeof orderedReviews)[number], registration: ReviewRegistration, onPhase?: (phase: string) => void,
@@ -37239,19 +37253,20 @@ async function runSweepPinned(
       : fixRoundReviewHold(deps, job.pr, () => readLedger(deps.ledgerPath));
     if (roundHold !== undefined) {
       claim.release();
-      await finishUnadmittedReview(job, jobDisposition, roundHold);
+      await finishUnadmittedReview(job, jobDisposition, roundHold, undefined, "other");
       return;
     }
     // W1-T16861: a carry-over admitted outside the bound takes no review slot, so, like a restore, it claims none here.
     const slotless = reviewMode.kind === "restore" || (reviewMode.kind === "reuse" && reviewMode.outsideAdmissionBound === true);
     const flowSlot = slotless ? {} :
       claimSweepFlowReview(deps, policy);
+    let startHoldClass: ReviewHoldClass = flowSlot.holdClass ?? "other";
     const startHold = flowSlot.reason ?? (slotless ? undefined :
-      beforeStart?.(job.pr, flowSlot.governed === true));
+      beforeStart?.(job.pr, flowSlot.governed === true, (holdClass) => { startHoldClass = holdClass; }));
     if (startHold !== undefined) {
       flowSlot.claim?.release();
       claim.release();
-      await finishUnadmittedReview(job, jobDisposition, startHold);
+      await finishUnadmittedReview(job, jobDisposition, startHold, undefined, startHoldClass);
       return;
     }
     const slot = flowSlot.claim;
@@ -37433,7 +37448,7 @@ async function runSweepPinned(
       }
       if (admitRequeue !== undefined && !admitted && standDownReason !== undefined) {
         await finishUnadmittedReview(job, jobDisposition, standDownReason,
-          slot === undefined || requeueAdmission !== undefined ? reason : undefined);
+          slot === undefined || requeueAdmission !== undefined ? reason : undefined, "other");
       } else if (!deps.detachReviewWait || !admitted) await finalizeDisposition(
         job.index,
         job.pr,
@@ -37477,7 +37492,7 @@ async function runSweepPinned(
   const workerCount = Math.min(Math.max(poolWidth, codeLane.jobs.some(carriesOver) ? 1 : 0), codeLane.jobs.length);
   // W1-T11340: the review runs inside this lane's view of its PR, so its archive scans stay within the PR's lifetime.
   const startReview = (job: (typeof orderedReviews)[number], onPhase?: (phase: string) => void,
-    beforeStart?: SweepDeps["beforeLightReviewStart"]): Promise<void> => {
+    beforeStart?: SweepDeps["beforeLightReviewStart"], onAbandon?: () => void): Promise<void> => {
     const { pr } = job;
     const phase = (value: string): void => {
       if (!value.startsWith("plan-only:")) {
@@ -37500,6 +37515,7 @@ async function runSweepPinned(
         () => runReview(job, registration, phase, beforeStart)), {
       taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
       kind: reviewsInPlanLane(pr) ? "plan-review" : job.mode.kind, admittedAtMs: deps.now?.() ?? systemClock.now(),
+      onAbandon,
     });
   };
   const lightAdmitted = deps.repairAdmissionSurface === "light"; // its light pass already bounded and reserved each plan review
@@ -37594,7 +37610,7 @@ async function runSweepPinned(
           fullReviews.settled++;
           releaseReviewSlot();
         };
-        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot) => {
+        const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = pulledUnderFlow ? (_pr, sharedSlot, recordHoldClass) => {
           const pending = pendingFullReviewStarts;
           finishPendingStart();
           if (sharedSlot) return undefined;
@@ -37602,7 +37618,9 @@ async function runSweepPinned(
           const ordinaryWidth = ordinaryReviewWidth ?? measurePassReviewWidth(fullReviewQueueDepth ?? codeLane.jobs.length,
             deps.now?.() ?? systemClock.now()) ?? 0;
           const { bound, inFlight } = reviewAdmissionBound(Math.max(0, ordinaryWidth - fullReviews.overtaken), undefined, pending);
-          return bound > 0 ? undefined : `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
+          if (bound > 0) return undefined;
+          recordHoldClass?.("capacity");
+          return `not admitted this pass: semantic post-review admission bound 0${inFlightNote(inFlight)}`;
         } : undefined;
         // W1-T11149: an in-process review's judge and posting phases leave the CPU bound for the provider bound.
         const phases = trackInProcessReviewPhase();
@@ -37611,7 +37629,10 @@ async function runSweepPinned(
           phases.phase(phase);
           if (phase === "posted") release();
           else if (isReviewProviderPhase(phase)) releaseReviewSlot();
-        }, recheckOrdinaryRoom).finally(phases.done);
+        }, recheckOrdinaryRoom, countReviewSlots ? () => {
+          phases.done();
+          release();
+        } : undefined).finally(phases.done);
         const work = countReviewSlots ? tracked.finally(release) : tracked;
         if (written) {
           await handOffReview(job.index, written, work);
@@ -37632,17 +37653,20 @@ async function runSweepPinned(
   // pass may own it for a real active review. Ledger `acted:false` with no outcome key.
   for (const job of overtakenJobs) {
     await finishUnadmittedReview(job, "post-review",
-      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass");
+      "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass", undefined, "overtaken");
   }
   // W1-T14903: a held re-review is never pulled, so it is disposed here like the unstarted tail, or the pass leaves a hole.
   for (const job of heldReReviews) {
-    await finishUnadmittedReview(job, "post-review", RE_REVIEW_HELD_FOR_BUILD_REASON);
+    await finishUnadmittedReview(job, "post-review", RE_REVIEW_HELD_FOR_BUILD_REASON, undefined, "build-memory");
   }
   for (const [lane, job] of [codeLane, planLane].flatMap((lane) => lane.jobs.slice(lane.next).map((job) => [lane, job] as const))) {
+    const capacityStop = lane.stop ?? (lane === codeLane ? widthStopReason : planWidthStopReason);
+    const holdClass = admissionStopReason !== undefined ? "restart"
+      : capacityStop !== undefined ? "capacity" : overtakenJobs.length > 0 ? "overtaken" : "other";
     await finishUnadmittedReview(job, "post-review",
-      admissionStopReason ?? lane.stop ?? (lane === codeLane ? widthStopReason : planWidthStopReason) ?? (overtakenJobs.length > 0
+      admissionStopReason ?? capacityStop ?? (overtakenJobs.length > 0
         ? "review lanes taken by repairs queued before their reviews — re-derived next pass"
-        : "review admissions stopped — re-derived next pass"));
+        : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
 
   const summary: SweepSummary = {
@@ -40192,7 +40216,7 @@ async function runSweepLightPassCore(
     return recycleWait === undefined || recycleWait(reviewsInPlanLane(pr) ? "plan-review" : "review", releases.has(pr.prNumber) ? undefined : "light")
       ? undefined : `not admitted this pass: ${recycleWait.heldBy ?? "recycle pause"}`;
   };
-  const beforeLightReviewStart = (pr: OpenPrView, sharedSlot: boolean): string | undefined => {
+  const beforeLightReviewStart: NonNullable<SweepDeps["beforeLightReviewStart"]> = (pr, sharedSlot, recordHoldClass) => {
     const recycleHeld = recycleWaitRefusal(pr);
     if (recycleHeld !== undefined) {
       pickEnds.get(pr.prNumber)?.("refused");
@@ -40213,6 +40237,7 @@ async function runSweepLightPassCore(
       refillTail.splice(firstUnselected === -1 ? refillTail.length : firstUnselected, 0, pr);
       const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
       recordReviewStartRefused(deps, pr, pickTraces.get(pr.prNumber), refusal);
+      recordHoldClass?.("capacity");
       return refusal;
     }
     passReviewPickTrace(pickTraces.get(pr.prNumber));
@@ -40356,31 +40381,35 @@ async function runSweepLightPassCore(
               actionable: (d, current) => (isReviewLaneDisposition(d) ? false : baseActionable(d, current)),
               // W1-T2426: name the mechanism, not just the fact. A `post-review` refused HERE was
               // eligible and lost this pass's bounded admission — a different event from a lane the light pass never runs, and both used to write the same sentence.
-              standDownReasonFor: (d) =>
-                isReviewLaneDisposition(d)
-                  ? (latchHeld.has(pr.prNumber)
-                      ? latchHoldReason()
-                      : heldElsewhere.has(lightPassHeadKey(pr))
-                      // W1-T7955: the review is running, admitted by an overlapping pass — not a lost admission.
-                      ? "review already in flight for this head (admitted by an overlapping light pass)"
-                      : (taskHoldWait(pr) ?? eligibilityRefreshWait(pr)) !== undefined
-                      ? (taskHoldWait(pr) ?? eligibilityRefreshWait(pr))!
-                      : (pr as SweepPrView).requeueHoldUnread !== undefined
-                      ? `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`
-                      : planLaneEvidencePending(pr)
-                      ? PLAN_LANE_EVIDENCE_WAIT
-                      : mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)
-                      ? latchHoldReason()
-                      : reviewsInPlanLane(pr)
-                      ? `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`
-                      // W1-T17054: held for a waiting build, not by the bound, which may still have had room.
-                      : heldForBuild.has(pr.prNumber)
-                      ? RE_REVIEW_HELD_FOR_BUILD_REASON
-                      : `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
-                        inFlightNote(reviewsInFlight) +
-                        (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
-                        needsPersonNote(pr, selectionLedgerLines))
-                  : baseStandDownReasonFor?.(d),
+              standDownReasonFor: (d, recordHoldClass) => {
+                if (!isReviewLaneDisposition(d)) return baseStandDownReasonFor?.(d, recordHoldClass);
+                // W1-T19655: the class follows the branch that writes the hold; the sentence below is unchanged.
+                const hold = (holdClass: ReviewHoldClass, text: string): string => {
+                  recordHoldClass?.(holdClass);
+                  return text;
+                };
+                if (latchHeld.has(pr.prNumber)) return hold("restart", latchHoldReason());
+                // W1-T7955: the review is running, admitted by an overlapping light pass.
+                if (heldElsewhere.has(lightPassHeadKey(pr))) {
+                  return hold("other", "review already in flight for this head (admitted by an overlapping light pass)");
+                }
+                const wait = taskHoldWait(pr) ?? eligibilityRefreshWait(pr);
+                if (wait !== undefined) return hold("other", wait);
+                if ((pr as SweepPrView).requeueHoldUnread !== undefined) {
+                  return hold("other", `not admitted this pass: review holds unreadable (${(pr as SweepPrView).requeueHoldUnread})`);
+                }
+                if (planLaneEvidencePending(pr)) return hold("other", PLAN_LANE_EVIDENCE_WAIT);
+                if (mergeOnlyRecycle && !heldForBuild.has(pr.prNumber)) return hold("restart", latchHoldReason());
+                if (reviewsInPlanLane(pr)) {
+                  return hold("capacity", `not admitted this pass: plan-lane bound ${planBound.bound}, in-flight ${planBound.inFlight}`);
+                }
+                // W1-T17054: the admission bound may still have room when a build holds a re-review.
+                if (heldForBuild.has(pr.prNumber)) return hold("build-memory", RE_REVIEW_HELD_FOR_BUILD_REASON);
+                return hold("capacity", `not admitted this pass: semantic post-review admission bound ${semanticBound}` +
+                  inFlightNote(reviewsInFlight) +
+                  (admittedNumbers ? `; admitted ${admittedNumbers} ahead` : "") +
+                  needsPersonNote(pr, selectionLedgerLines));
+              },
             };
       if (carryOverNumbers.has(pr.prNumber)) {
         // W1-T16861: only the carry-over this head was admitted for may act in its review lane: should the walk derive
@@ -40407,8 +40436,8 @@ async function runSweepLightPassCore(
           ? turnStopReason() === undefined
           : (laneActionable ? laneActionable(d, current) : true);
         const laneReason = scopedDeps.standDownReasonFor;
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
-          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d);
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
+          ? turnStopReason() ?? laneReason?.(d) : laneReason?.(d, recordHoldClass);
 
         const arm = scopedDeps.arm;
         const append = scopedDeps.appendLine ?? appendLedger;
@@ -40445,9 +40474,9 @@ async function runSweepLightPassCore(
         const laneActionable = scopedDeps.actionable;
         const laneReason = scopedDeps.standDownReasonFor;
         scopedDeps.actionable = (d, current) => d !== "mergeable" && (laneActionable ? laneActionable(d, current) : true);
-        scopedDeps.standDownReasonFor = (d) => d === "mergeable"
+        scopedDeps.standDownReasonFor = (d, recordHoldClass) => d === "mergeable"
           ? planMergeStopReason(undefined, false) ?? "measured plan-merge budget did not admit this PR in the current pass"
-          : laneReason?.(d);
+          : laneReason?.(d, recordHoldClass);
       }
       if (pr.isPlanFiling === true) {
         const arm = scopedDeps.arm;
@@ -40867,7 +40896,7 @@ async function runSweepLightPassCore(
       const ordinaryWidth = effectiveReviewWidth(deps, policy, refillTail.length + 1, at, selectionLedgerLines, active, memoryPass);
       return reviewAdmissionBound(ordinaryWidth, undefined, 1);
     };
-    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot) => {
+    const recheckOrdinaryRoom: SweepDeps["beforeLightReviewStart"] = (_pr, sharedSlot, recordHoldClass) => {
       if (!sharedSlot) {
         const room = ordinaryRoomAtStart();
         const heldForEarlier = room.bound === 0 ? undefined
@@ -40878,6 +40907,7 @@ async function runSweepLightPassCore(
           refillTail.splice(index, 0, next);
           const refusal = heldForEarlier ?? `not admitted this pass: semantic post-review admission bound 0${inFlightNote(room.inFlight)}`;
           recordReviewStartRefused(deps, next, pickTrace, refusal);
+          recordHoldClass?.("capacity");
           return refusal;
         }
       }
@@ -42823,7 +42853,7 @@ export function closedPrFacts(
   for (const row of rows) {
     if ((row.state !== "MERGED" && row.state !== "CLOSED") || open.has(row.number)) continue;
     const time = at.get(row.number);
-    const taskId = extractTaskTrailerId(row.body ?? "") ?? taskIdFromRunBranch(row.headRefName);
+    const taskId = resolveReviewTaskId(row.body ?? "", row.headRefName ?? "", false, row.number);
     facts.push({ prUrl: row.url, prNumber: row.number, state: row.state === "MERGED" ? "merged" : "closed", ...(time ? { at: time } : {}),
       ...(row.headRefOid ? { headSha: row.headRefOid } : {}), ...(row.authorLogin ? { authorLogin: row.authorLogin } : {}), ...(taskId ? { taskId } : {}) });
   }

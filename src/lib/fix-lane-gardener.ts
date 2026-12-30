@@ -92,6 +92,7 @@ export const FIX_LANE_LADDER: LadderKind = {
     "arm_armed", "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD] },
   classKey: fixLaneClassKey,
   causeRules: handRepairRules,
+  refusalStillApplies: true,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
