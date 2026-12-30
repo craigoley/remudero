@@ -4,8 +4,8 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `daemon`, field `cost`.
 
-  Coverage: 6/33 joined worker calls (18.2%) in the trailing 7-day window; below
-  the field's 90.0% floor — a chronic gap no baseline excuses.
+  Coverage: 20/72 joined worker calls (27.8%) in the trailing 7-day window;
+  below the field's 90.0% floor — a chronic gap no baseline excuses.
 
   First seen: 2026-09-28T05:55:37.084Z.
 
@@ -43,20 +43,20 @@ thread_id: null
 answered_by: null
 evidence_coverage_revision:
   version: 2
-  mainSha: 9007780de7298b9323ca66b406ec62e43b40f5a0
-  expectedRecordSha256: 4399b2f1f396e70d5735632fbb872e63e0f15e84640de9802945ccec68cab230
+  mainSha: b405b58570118290e7621491bb8f8d3da91cabc2
+  expectedRecordSha256: a01a54ead4f84c8cca60f7cd4f0d7f52852d09ac69d385150490da835bb858d4
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
     plan/tasks.d: 1925e62ed32b58b32b91d693d6d2783204536b77
   measurement:
     lane: daemon
     field: cost
-    observed: 6
-    denominator: 33
+    observed: 20
+    denominator: 72
     floor: 0.9
-    at: 2026-12-29T19:59:56.370Z
-    since: 2026-12-22T19:59:56.370Z
-    line: "Coverage: 6/33 joined worker calls (18.2%) in the trailing 7-day window;
+    at: 2026-12-30T02:05:05.462Z
+    since: 2026-12-23T02:05:05.462Z
+    line: "Coverage: 20/72 joined worker calls (27.8%) in the trailing 7-day window;
       below the field's 90.0% floor — a chronic gap no baseline excuses."
   closure:
     eligible: false
