@@ -20,7 +20,8 @@ async function inspect(repoRoot: string, extra: Partial<DoctorDeps> = {}) {
   const printed: string[] = [];
   const rc = await doctorCommand(["--json"], {
     repoRoot,
-    loadConfig: () => ({ root: repoRoot, claudeBin: "/bin/true" }),
+    nowMs: Date.parse("2026-01-02T00:00:00Z"),
+    loadConfig: () => ({ root: join(repoRoot, "instance"), claudeBin: "/bin/true" }),
     readLedgerLines: () => [
       { step: "run.start", type: "implement", task_id: "W1-T2", run_id: "old-1", ts: "2026-01-01T00:00:00Z" },
       { step: "run.start", type: "implement", task_id: "W1-T3", run_id: "old-2", ts: "2026-01-01T00:01:00Z" },
@@ -54,6 +55,7 @@ test("doctorCommand reports unreadable plan UNKNOWN and readable empty plan zero
   const absent = await inspect(dir);
   assert.equal(absent.verdict, "WARN");
   assert.match(absent.measured, /eligible pool UNKNOWN.*ENOENT/);
+  assert.doesNotMatch(absent.measured, /0 eligible/);
   assert.match(absent.detail, /empty queue/);
   for (const [malformed, reason] of [["[unclosed", /flow sequence/i], [queued + queued, /duplicate task id 'W1-T1'/]] as const) {
     writeFileSync(join(dir, "plan/tasks.yaml"), malformed);
@@ -71,6 +73,7 @@ test("doctorCommand reports unreadable plan UNKNOWN and readable empty plan zero
   assert.equal(injected.verdict, "WARN");
   assert.match(injected.measured, /eligible pool UNKNOWN.*unreadable/);
   const thrown = await inspect(dir, { loadPlan: () => { throw new Error("reader failed"); } });
+  assert.equal(thrown.verdict, "WARN");
   assert.match(thrown.measured, /eligible pool UNKNOWN.*reader failed/);
 });
 
