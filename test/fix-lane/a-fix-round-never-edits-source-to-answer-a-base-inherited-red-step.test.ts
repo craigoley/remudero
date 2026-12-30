@@ -336,3 +336,20 @@ test("W1-T15064: an expectation diff that cannot be read records why and lets th
   assert.equal(await read(base), undefined);
   assert.match(unread[1]!, /^test\/a\.test\.ts: /);
 });
+
+test("W1-T15067: a merged main version that does not parse excuses no rewritten expectation", async (t) => {
+  const FILE = "test/a.test.ts";
+  const text = `assert.equal(one(), 1);\n`;
+  const { repo, put, read, unread, base } = seeded(t, { [FILE]: text });
+  repo.git("checkout", "-q", "main");
+  put(FILE, `${text}/*`);
+  repo.git("commit", "-q", "-am", "main breaks the test file");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  repo.git("checkout", "-q", "run");
+  repo.git("merge", "-q", "--no-ff", "--no-edit", "main");
+  put(FILE, text.replace("one(), 1", "one(), 2"));
+  repo.git("commit", "-q", "-am", "the round rewrites the expectation");
+  assert.match(String(await read(base, "HEAD")), /one\(\), 1/);
+  assert.equal(unread.length, 1);
+  assert.match(unread[0]!, /^test\/a\.test\.ts: /);
+});

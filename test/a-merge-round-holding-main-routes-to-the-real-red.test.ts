@@ -16,6 +16,10 @@ import type { Config } from "../src/lib/config.js";
 import type { FixProgressInput } from "../src/lib/fix-progress-judge.js";
 import { withTempDir } from "../src/lib/tmp.js";
 import type { WorkerResult } from "../src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+const FIXTURE_REPO = gitRepo({ kind: "merge-round" });
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 type Run = Parameters<typeof runFixRung>[0];
 type Row = { step: string } & Record<string, unknown>;
@@ -27,7 +31,7 @@ const CI_FAILURES = RED.map((name) => ({ name, logTail: `${name}: failed` }));
 function review(state: "success" | "failure"): Run["initialReview"] {
   return {
     state, criteria: [{ claim: "the census check reads one scan", proof: "proof", met: state === "success",
-      reason: "dirty", proof_exec: "not_executable" }], summary: state, headSha: "branch-head",
+      reason: "dirty", proof_exec: "not_executable" }], summary: state, headSha: HEAD,
     testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
     reviewerOutcome: "success",
   };
@@ -41,7 +45,7 @@ function fixture(root: string) {
     taskId: "W1-T6087X", runId: "W1-T6087X-run",
     task: { id: "W1-T6087X", title: "check the gate admission population", files: ["scripts/test-tier-manifest.json"] },
     prUrl: "https://github.com/acme/remudero/pull/10787", branch: "run-W1-T6087X-1",
-    worktreePath: root, initialSessionId: "initial", mount: MOUNT,
+    worktreePath: FIXTURE_REPO.dir, initialSessionId: "initial", mount: MOUNT,
     settingsFile: join(root, "settings.json"),
     config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 5, initialReview: review("failure"),
@@ -71,13 +75,17 @@ function fixture(root: string) {
       // The first merge starts; any later one finds main already in the branch, as on #10787.
       startShellLessMergeConflictMerge: () => ++counts.starts === 1
         ? { started: true } : { started: false, reason: MERGE_UP_TO_DATE_REASON },
-      harnessCommitForShellLessWorker: (input) => { input.onCommit?.(`head-${counts.spawns}`); return 1; },
+      harnessCommitForShellLessWorker: (input) => {
+        FIXTURE_REPO.git("commit", "--allow-empty", "-qm", `fix(ci): round ${counts.spawns}`);
+        input.onCommit?.(FIXTURE_REPO.git("rev-parse", "HEAD")); return 1;
+      },
       worktreeHasUncommittedChanges: () => false,
       waitForCiGreen: async () => "red",
       fetchCiFailures: async () => CI_FAILURES,
       readMergeFacts: () => { counts.mergeFacts++; return { mergeable: "MERGEABLE" }; },
       runReview: async () => review("failure"), fetchPrBody: async () => "REPORT",
       push: () => { counts.pushes++; },
+      readHeadShaForProvenance: () => FIXTURE_REPO.git("rev-parse", "HEAD"),
       issues: {
         create: () => "https://github.com/acme/remudero/issues/1",
         listOpen: () => [], comment: () => {},

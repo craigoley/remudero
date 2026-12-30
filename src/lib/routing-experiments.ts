@@ -382,6 +382,70 @@ export function intentionToTreatRow(
   };
 }
 
+/**
+ * W1-T12150: an effort experiment, beside the provider shape: one provider, one model, two efforts, one type of work. The
+ * model is the CURRENT Sol, the first Sol of the Codex balanced high row the caller read from the loaded mounts table, never
+ * a version literal; its id names that Sol, so a new Sol starts a new epoch and no arm mixes two Sol versions.
+ */
+export interface EffortExperiment {
+  id: string;
+  kind: "effort";
+  provider: "codex";
+  model: string;
+  capability: "balanced";
+  work: "build";
+  /** The effort a mount gives the work that joins; the other arm is the effort it is compared with. */
+  mountEffort: "high";
+  /** arm label -> the effort the arm runs at. */
+  arms: { medium: "medium"; high: "high" };
+  startedOn: string;
+  minTasksPerArm: number;
+  decision: RoutingExperiment["decision"];
+}
+
+export const SOL_EFFORT_EXPERIMENT = "sol-effort-medium-vs-high";
+
+/** The effort experiment on `currentSol`, or undefined when no Sol was read (an unreadable table assigns nothing). */
+export function solEffortExperiment(currentSol: string | undefined): EffortExperiment | undefined {
+  if (currentSol === undefined || !currentSol.endsWith("-sol")) return undefined;
+  return {
+    id: `${SOL_EFFORT_EXPERIMENT}:${currentSol}`, kind: "effort", provider: "codex", model: currentSol,
+    capability: "balanced", work: "build", mountEffort: "high", arms: { medium: "medium", high: "high" },
+    startedOn: "2026-12-30", minTasksPerArm: 20,
+    // W1-T12142's decision rule, read against the same standard as every other live experiment.
+    decision: { minimumDifference: 0.1, power: 0.8, confidence: 0.95, stopOn: "2027-03-30" },
+  };
+}
+
+/** The effort arm one assignment ran under: recorded on its worker.assignment row. */
+export interface EffortExperimentAssignment {
+  id: string;
+  unit: "task";
+  model: string;
+  mountEffort: string;
+  assignedArm: keyof EffortExperiment["arms"];
+  assignedEffort: string;
+  assignedProbability: number;
+  seed: string;
+}
+
+/**
+ * The effort arm of one assignment, or undefined when it is outside the experiment: a provider other than the experiment's
+ * (Claude among them), another model, capability, mount effort or type of work, or a generic unit. The draw has its own
+ * point, keyed on the task and the experiment alone, so it neither depends on the provider draw nor changes on a retry.
+ */
+export function effortExperimentArmForTask(experiment: EffortExperiment | undefined, input: {
+  taskId?: string; provider: WorkerProviderId; model?: string; capability?: string; effort?: string; work: string;
+}): EffortExperimentAssignment | undefined {
+  const taskId = experimentTaskIdentity(input.taskId);
+  if (!experiment || taskId === undefined || input.provider !== experiment.provider || input.model !== experiment.model
+    || input.capability !== experiment.capability || input.effort !== experiment.mountEffort || input.work !== experiment.work) return undefined;
+  const { arm, probability } = experimentArmForTask(experiment, taskId);
+  return { id: experiment.id, unit: "task", model: experiment.model, mountEffort: experiment.mountEffort, assignedArm: arm,
+    assignedEffort: experiment.arms[arm], assignedProbability: probability,
+    seed: routingDrawValue(experimentDrawSeed(experiment, taskId)).seed };
+}
+
 /** A generic lane label cannot be the randomization unit for independent work. */
 export function experimentTaskIdentity(taskId: string | undefined): string | undefined {
   return taskId && /^(?:W\d+-T\d+|PR-\d+|RETRO-\d+|T\d+)$/.test(taskId) ? taskId : undefined;
@@ -415,7 +479,9 @@ export function routingExperimentFor(
  * every attempt of a task reads the same value: the SAME weights still decide the served provider
  * (no share moves), while the assigned arm below is a pure function of the task.
  */
-export function experimentDrawSeed(experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment, taskId: string): RoutingDrawSeed {
+export function experimentDrawSeed(
+  experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment | EffortExperiment, taskId: string,
+): RoutingDrawSeed {
   return {
     unit: "task",
     taskId,
@@ -440,7 +506,10 @@ export interface ExperimentIntentionToTreat {
 export function experimentArmForTask(experiment: RoutingExperiment, taskId: string): { arm: string; probability: number };
 export function experimentArmForTask(experiment: CodexRoutingExperiment, taskId: string): { arm: CodexArm; probability: number };
 export function experimentArmForTask(experiment: SolModelExperiment, taskId: string): { arm: SolModelArm; probability: number };
-export function experimentArmForTask(experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment, taskId: string): { arm: string; probability: number } {
+export function experimentArmForTask(experiment: EffortExperiment, taskId: string): { arm: keyof EffortExperiment["arms"]; probability: number };
+export function experimentArmForTask(
+  experiment: RoutingExperiment | CodexRoutingExperiment | SolModelExperiment | EffortExperiment, taskId: string,
+): { arm: string; probability: number } {
   const seed = experimentDrawSeed(experiment, taskId);
   if ("allocation" in experiment) {
     // Use the registration's benchmark A/B parity draw, including its arm order.
@@ -713,6 +782,33 @@ function codexExperimentReports(rows: readonly Row[]) {
   });
 }
 
+/** W1-T12150: each effort epoch's arms. A task counts once, under the arm of its first assignment that recorded one. */
+export function effortExperimentReports(rows: readonly Row[]) {
+  const epochs = new Map<string, { assignments: number; first: Map<string, { ts: string; arm: string; model?: string }> }>();
+  for (const row of rows) {
+    if (row.step !== "worker.assignment") continue;
+    const task = experimentTaskIdentity(str(row.task_id));
+    const effort = record(record(record(row.worker_assignment).routing).effort_experiment);
+    const id = str(effort.id), arm = str(effort.assignedArm);
+    if (!task || !id || !arm) continue;
+    const epoch = epochs.get(id) ?? { assignments: 0, first: new Map() };
+    epoch.assignments += 1;
+    const ts = str(row.ts) ?? "";
+    const prior = epoch.first.get(task);
+    if (!prior || ts < prior.ts) epoch.first.set(task, { ts, arm, model: str(effort.model) });
+    epochs.set(id, epoch);
+  }
+  return [...epochs.entries()].map(([id, { assignments, first }]) => {
+    const merged = new Set(rows.filter(row => row.step === "verdict.merged" && first.has(String(row.task_id))
+      && String(row.ts) >= first.get(String(row.task_id))!.ts).map(row => String(row.task_id)));
+    const arms = ["medium", "high"].map(arm => {
+      const tasks = [...first.entries()].filter(([, entry]) => entry.arm === arm);
+      return { arm, tasks: tasks.length, merged: tasks.filter(([task]) => merged.has(task)).length };
+    });
+    return { id, model: [...first.values()][0]?.model ?? null, assignments, arms };
+  });
+}
+
 export function requiredSolModelTasksPerArm(experiment: SolModelExperiment, pooled = { successes: 0, tasks: 0 }): number {
   const { minimumDifference, power, confidence } = experiment.decision;
   const alpha = 1 - confidence;
@@ -953,12 +1049,14 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   const reports = ROUTING_EXPERIMENTS.map((experiment) => evaluateRoutingExperiment(rows, experiment, today, opts.classifyAttempt));
   const codexReports = codexExperimentReports(rows);
+  const effortReports = effortExperimentReports(rows);
   const solExperiment = readSolModelExperiment(stateDir);
   const solReport = firstSolModelTerminalResult(rows, today) ?? (solExperiment && today >= solExperiment.startedOn
     ? evaluateSolModelExperiment(rows, solExperiment, today) : undefined);
   if (rest.includes("--json")) {
     const models = solReport ? [...codexReports, solReport] : codexReports;
-    print(JSON.stringify({ stateDir, rowsRead: rows.length, reports, ...(models.length > 0 && { codexReports: models }) }));
+    print(JSON.stringify({ stateDir, rowsRead: rows.length, reports, ...(models.length > 0 && { codexReports: models }),
+      ...(effortReports.length > 0 && { effortReports }) }));
     return 0;
   }
   print(`state dir: ${stateDir} (${rows.length} ledger rows read)`);
@@ -981,6 +1079,10 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
     print(`${report.id}: ${report.assignments} assignments, ${report.crossovers} crossovers, ${report.missingServedModel} without served-model evidence`);
     for (const arm of report.arms) print(`  ${arm.arm} (${arm.model ?? "unobserved"}): ${arm.tasks} tasks, ${arm.merged} merged`);
     if (report.guardrails.length > 0) print(`  guardrails fired: ${report.guardrails.join(", ")}`);
+  }
+  for (const report of effortReports) {
+    print(`${report.id}: ${report.assignments} assignments on ${report.model ?? "an unrecorded model"}`);
+    for (const arm of report.arms) print(`  ${arm.arm} effort: ${arm.tasks} tasks, ${arm.merged} merged`);
   }
   if (solReport) {
     print(`${solReport.id}: ${solReport.status}; ${solReport.requiredTasksPerArm} tasks needed per arm; ` +

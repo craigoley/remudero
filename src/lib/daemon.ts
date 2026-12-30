@@ -264,11 +264,15 @@ import { updateProposalRegistryAsync } from "./inbox.js";
 import { feedbackCaptured, stageFeedbackCaptureAsync } from "./feedback.js";
 import { appendLedger, deriveLedgerActor, DISPATCH_PICK_SCORED_STEP, isDispatchPickWait, heldDispatchRunStarts } from "./ledger.js";
 import { LOG_REQUEST_PASS_FAILED_STEP } from "./log-request-answers.js";
+import { installCodexLogins, startCodexLoginInstaller, type CodexInstallPorts } from "./codex-fleet-login.js";
 import { liveReviewReasonsMirrorPorts, mirrorReviewReasons, REVIEW_REASONS_MIRROR_FAILED_STEP } from "./review-reasons-mirror.js";
 import { reportRetirableWorktrees, type WorktreeRetireOptions } from "./worktree-retire.js";
 import { createGateObservationState, observeGate } from "./gate-observations.js";
 import { isDeepStrictEqual } from "node:util";
 import { getHeapStatistics } from "node:v8";
+import { homedir } from "node:os";
+import { loadConfig } from "./config.js";
+import { workerCodexHome } from "./token-waste.js";
 import { clearBuildHeldForHostMemory, defaultLaneGovernorPorts, DISPATCH_LANE_CPU_CLASS, heldByHostMemoryAlone, initialLaneCpuLearner, LANE_TARGET_STEP, laneTarget, laneCpuHistoryChanged, laneCpuPayload, laneTargetPayload, noteBuildHeldForHostMemory, publishLaneCpuBound, publishLaneCpuClasses, readLaneCpu, relabelLaneCpu, REVIEW_LANE_CPU_CLASS, type LaneGovernorPorts, type LaneCpuLearnerSource, type LaneMemoryReading, type LaneTarget, type LaneTargetInputs, type RunningLane } from "./lane-governor.js";
 import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
 import {
@@ -1245,6 +1249,8 @@ export interface DaemonOpts {
   /** W1-T12230: `freshnessRestart.loopOnlyHorizonMs` (default `freshnessStalenessHorizonMs`, one horizon for both). */
   freshnessLoopOnlyHorizonMs?: number;
   freshnessRestartCaps?: RestartBoundCaps;
+  /** W1-T19904: the HOME that serve stages Codex logins in, and the CODEX_HOME they are installed to. Default: this process's own; none under test. */
+  codexLogins?: CodexInstallPorts;
 }
 
 /** W1-T3756: non-stale decision arm. `guarded` declines restart; `degraded` means unreadable freshness. Production always supplies it; test seams may omit it. */
@@ -5519,6 +5525,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   let repositoryMaintenanceTimer: ReturnType<typeof setInterval> | undefined;
   let dueRungsTimer: ReturnType<typeof setInterval> | undefined;
   let logRequestsTimer: ReturnType<typeof setInterval> | undefined;
+  let codexLoginInstaller: ReturnType<typeof startCodexLoginInstaller> | undefined;
   let dueRungsStopped = false;
   let repositoryMaintenanceStopped = false;
   let repositoryMaintenanceQueueBusy = false;
@@ -6580,6 +6587,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       try { stop(); }
       catch (reason) { /* Retained in the cleanup AggregateError, never converted into successful closure. */ failures.push(reason); }
     }
+    await codexLoginInstaller?.stop();
     // Attempt every owned cleanup once; semantic cleanup failures remain caller-visible.
     for (const child of children.values()) child.detach?.();
     if (failures.length) throw new AggregateError(failures, "owned daemon cleanup failed");
@@ -6696,6 +6704,12 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       ...takeSyncSpawn(deps, "pulse") }, log),
     // W1-T15983: the stage the current iteration awaits, read by the pulse's own timer while the iteration is held.
     pulseStage.read);
+  // W1-T19904: serve cannot reach the fleet's CODEX_HOME. A person waits for this, so it has its own short timer.
+  if (opts.codexLogins !== undefined || deriveLedgerActor() !== "test") {
+    let ports = opts.codexLogins;
+    codexLoginInstaller = startCodexLoginInstaller(() => installCodexLogins(ports ??= {
+      realHome: homedir(), codexHome: workerCodexHome(), codexBin: loadConfig().workerProviders?.codexBin }));
+  }
   const prActionPump = startPrActionPump(deps, pollIntervalMs, log);
   prActionPumpRef.stop = prActionPump.stop;
   prActionPumpRef.isBusy = prActionPump.isBusy;

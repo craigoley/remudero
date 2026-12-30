@@ -934,7 +934,7 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
   }
   # src/lib/ledger.ts STATE_BACKUP_EXCLUDED_RELPATHS, word for word; the estimate skips them too.
   # test/a-failed-nightly-backup-alarms-the-fleet.test.ts walks the TypeScript set against this one.
-  STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds cache/rotation-digests"
+  STATE_BACKUP_EXCLUDED_RELPATHS="status.json engines/worktrees daemon-slots proof-dependency-seeds cache/rotation-digests field-trials-code"
   # W1-T14396: the bytes one snapshot needs — every copied regular file, minus those the newest archive
   # holds at the same path, size and mtime second (hard-linked, W1-T16222), plus 5% (at least 64 MiB)
   # for a file rewritten inside that second. The live ledger always counts. GNU `stat -c`, BSD `-f`.

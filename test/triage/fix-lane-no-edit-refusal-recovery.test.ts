@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runFixRung } from "#test/helpers/run-task-test.js";
 import type { Config } from "#src/lib/config.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 function fixture(t: TestContext, reason = "the worker changed nothing", repairs = true, reportsFixed = true) {
-  const root = mkdtempSync(join(tmpdir(), "rmd-no-edit-recovery-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = gitRepo({ scope: t, kind: "no-edit-recovery" });
+  const root = repo.dir;
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const prompts: string[] = [];
   let pushes = 0;
   let commitAttempts = 0;
   const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
-  const review = { state: "failure" as const, headSha: "head-a", reviewerOutcome: "failure",
+  const review = { state: "failure" as const, headSha: repo.git("rev-parse", "HEAD"), reviewerOutcome: "failure",
     criteria: [{ claim: "repair", proof: "unit test: repair", met: false, reason: "still red", proof_exec: "not_executable" as const }],
     testTheater: false, summary: "blocked", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false };
   const options: Parameters<typeof runFixRung>[0] = {
@@ -40,7 +40,9 @@ function fixture(t: TestContext, reason = "the worker changed nothing", repairs 
         commitAttempts++;
         if (existsSync(join(root, "repair.txt"))) {
           assert.equal(readFileSync(join(root, "repair.txt"), "utf8"), "repaired\n");
-          input.onCommit?.("repaired-head", []);
+          repo.git("add", "repair.txt");
+          repo.git("commit", "-qm", "fix(worker): repair");
+          input.onCommit?.(repo.git("rev-parse", "HEAD"), []);
           return 1;
         }
         input.onRefusal?.(reason, []);
@@ -49,6 +51,7 @@ function fixture(t: TestContext, reason = "the worker changed nothing", repairs 
       worktreeHasUncommittedChanges: () => existsSync(join(root, "repair.txt")),
       commitsAhead: () => 0,
       push: () => { pushes++; },
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
       waitForCiGreen: async () => "green",
       runReview: async () => existsSync(join(root, "repair.txt"))
         ? { ...review, state: "success", summary: "repaired", criteria: [{ ...review.criteria[0], met: true }] } : review,

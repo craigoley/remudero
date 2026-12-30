@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdtempSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -14,12 +14,14 @@ import type { Mount } from "../src/lib/mounts.js";
 import type { ReviewVerdict } from "../src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
-// Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
-const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
+const FIXTURE_REPO = gitRepo({ kind: "fix-worktree" });
+const FIXTURE_CHECKOUT = FIXTURE_REPO.dir;
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): repair the check");
+const NEW_HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 const PROOF = "test/a-fall-through-fix-round-carries-its-signal-end.test.ts";
 const TASK = "W1-T6073X";
-const HEAD = "head-a";
 const NOW = Date.parse("2026-10-07T12:00:00Z");
 type Row = { step: string; task_id: string; ts: string } & Record<string, unknown>;
 
@@ -78,7 +80,7 @@ async function fixRound(t: TestContext, subtype: string, exit: WorkerResult["exi
       worktreeHasUncommittedChanges: () => true,
       harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input, {
         commit: () => pushed
-          ? { committed: true, sha: "new-head", undeclared: [] }
+          ? { committed: true, sha: NEW_HEAD, undeclared: [] }
           : { committed: false, reason: "undeclared paths", undeclared: ["outside.ts"] },
         ahead: () => 1,
       }),
@@ -114,11 +116,11 @@ test(`${PROOF}: a pushed signal-ended round retains its signal and earns the usu
   assert.equal(Object.hasOwn(row, "worker_subtype"), false);
   assert.equal(row.worker_exit, "signal");
   assert.equal(row.worker_exit_signal, "SIGKILL");
-  assert.equal(row.pushed_head_sha, "new-head");
+  assert.equal(row.pushed_head_sha, NEW_HEAD);
   const accepted = fixArmEvidence([row], NOW);
   assert.equal(accepted.signalExcluded, 0);
   assert.deepEqual(accepted.arms.map((arm) => [arm.rounds, arm.acceptedWeight, arm.refusedWeight]), [[1, 1, 0]]);
-  const red = fixArmEvidence([row, { step: "fix.ci_not_green", task_id: TASK, sha: "new-head" }], NOW);
+  const red = fixArmEvidence([row, { step: "fix.ci_not_green", task_id: TASK, sha: NEW_HEAD }], NOW);
   assert.equal(red.signalExcluded, 0);
   assert.deepEqual(red.arms.map((arm) => [arm.rounds, arm.acceptedWeight, arm.refusedWeight]), [[1, 0.5, 0.5]]);
 });
