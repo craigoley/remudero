@@ -5192,7 +5192,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const reviewerSteering: ReviewerSteering = { author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
     reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason };
-  log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, ...reviewerSteering,
+  const steeringEvidence = recordedDecision === undefined ? reviewerSteering
+    : recordedDecision.reviewer_steering == null ? { ...reviewerSteering, steered_by: "posting-host" }
+    : { ...recordedDecision.reviewer_steering, steered_by: "judge", judge_host: recordedDecision.recorded_host,
+        posting_host_view: { author_labs: reviewerSteering.author_labs, exclude_providers: reviewerSteering.exclude_providers,
+          reviewer_exclude_providers: reviewerSteering.reviewer_exclude_providers, reason: reviewerSteering.reason } };
+  log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, ...steeringEvidence,
     ...("reason" in coAuthorRead ? { co_authors_unread: coAuthorRead.reason } : {}) });
 
   let spawnReviewer = false, reviewerMount: Mount | undefined;
