@@ -110,7 +110,7 @@ import { taskTargetsRepo } from "../../lib/drain.js";
 import { asyncGit, checkHarnessReviewerCodeFreshnessAsync, harnessCheckoutRoot, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { acquireInflightLock, readInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { defaultIsPidAlive } from "../../lib/drain-lock.js";
-import { isHolderStale } from "../../lib/fs-race-safe.js";
+import { isHolderStale, writeAtomic } from "../../lib/fs-race-safe.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
@@ -4539,7 +4539,13 @@ export async function writeRecordOnlyReview(args: {
   const fields = { pr_url: args.prUrl, head_sha: record.head_sha, request_head_sha: record.request_head_sha,
     state: record.verdict.state, withheld: record.withheld, reviewer_code_status: reviewerCode.status,
     review_decision_digest: record.review_decision_digest, record_path: args.path };
+  let earlierRecord: Buffer | undefined;
   try {
+    try {
+      earlierRecord = readFileSync(args.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
     args.exit.as("record-unwritten");
@@ -4564,11 +4570,21 @@ export async function writeRecordOnlyReview(args: {
   try {
     args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
   } catch (logError) {
-    // A record without its row is evidence the posting host cannot vouch for: neither stays, and the command exits 1.
     args.exit.as("record-unwritten");
-    removeRecord(args.path, args.remove);
-    console.error(`rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
-      `(${String((logError as Error)?.message ?? logError)}); the record at ${args.path} was removed`);
+    const refused = `rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
+      `(${String((logError as Error)?.message ?? logError)}) for ${args.path}`;
+    if (earlierRecord === undefined) {
+      removeRecord(args.path, args.remove);
+    } else {
+      try {
+        writeAtomic(args.path, earlierRecord, { mode: 0o600, tmpTag: "record" });
+      } catch (restoreError) {
+        removeRecord(args.path, args.remove);
+        console.error(`rmd review: the earlier decision at ${args.path} was lost because it could not be restored ` +
+          `(${String((restoreError as Error)?.message ?? restoreError)})`);
+      }
+    }
+    console.error(refused);
     return 1;
   }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
